@@ -25,7 +25,7 @@ use super::{
 };
 use super::format::{
     fmt_relative_age, fmt_tokens, sanitize_terminal_multiline, sanitize_terminal_text,
-    sanitize_terminal_text_cow, truncate_display, wrap_plain, wrap_plain_exact,
+    sanitize_terminal_text_cow, truncate_display, wrap_plain,
 };
 use super::transcript::{render_markdown_rows, wrap_with_continuation_prefix};
 
@@ -1525,36 +1525,48 @@ fn render_wrapped_scrollable_lines(
         state.overlay_max_scroll.set(0);
         return;
     }
-    let text_w = if area.width > 2 {
-        area.width.saturating_sub(1)
-    } else {
-        area.width
-    };
-    let wrap_w = (text_w.max(1)) as usize;
-    let mut plain_buf = String::with_capacity(128);
-    let mut total_rows = 0usize;
-    for line in &lines {
-        plain_buf.clear();
-        for s in &line.spans {
-            plain_buf.push_str(s.content.as_ref());
+    /// Zero-allocation wrapped visual row count for `lines` at display width `wrap_w`
+    /// (approximating Ratatui's `Paragraph::wrap(Wrap { trim: false })` word-wrapping without
+    /// allocating temporary strings per line).
+    fn count_wrapped_rows(lines: &[Line<'static>], wrap_w: usize) -> usize {
+        use unicode_segmentation::UnicodeSegmentation as _;
+        let wrap_w = wrap_w.max(1);
+        let mut total = 0usize;
+        for line in lines {
+            let mut col = 0usize;
+            let mut rows = 1usize;
+            for span in &line.spans {
+                for g in span.content.graphemes(true) {
+                    let gw = g.width();
+                    if col > 0 && col + gw > wrap_w {
+                        rows += 1;
+                        col = gw;
+                    } else {
+                        col += gw;
+                    }
+                }
+            }
+            total += rows;
         }
-        if plain_buf.is_empty() || plain_buf.width() <= wrap_w {
-            total_rows += 1;
-        } else {
-            total_rows += wrap_plain_exact(&plain_buf, wrap_w).len().max(1);
-        }
+        total
     }
+
+    let raw_rows = count_wrapped_rows(&lines, area.width as usize);
+    let (total_rows, text_area) = if raw_rows > area.height as usize && area.width > 2 {
+        let narrow_w = area.width.saturating_sub(1);
+        (
+            count_wrapped_rows(&lines, narrow_w as usize),
+            Rect {
+                width: narrow_w,
+                ..area
+            },
+        )
+    } else {
+        (raw_rows, area)
+    };
     let max_scroll = total_rows.saturating_sub(area.height as usize);
     state.overlay_max_scroll.set(max_scroll);
     let scroll_top = scroll.min(max_scroll);
-    let text_area = if max_scroll > 0 && area.width > 2 {
-        Rect {
-            width: area.width.saturating_sub(1),
-            ..area
-        }
-    } else {
-        area
-    };
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })

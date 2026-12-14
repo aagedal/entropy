@@ -82,6 +82,7 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
         name: "bash".into(),
         arguments: r#"{"command":"cargo test"}"#.into(),
         diff_preview: Vec::new(),
+        ..Default::default()
     });
     state.subagent_order.push("sub_1".into());
     state.active_subagents.insert(
@@ -501,6 +502,7 @@ fn approval_bar_renders_pre_approval_diff_preview_for_edit() {
         name: "edit".into(),
         arguments: args.into(),
         diff_preview: preview,
+        ..Default::default()
     });
 
     let mut term = Terminal::new(TestBackend::new(100, 32)).unwrap();
@@ -1020,6 +1022,7 @@ fn inline_viewport_popups_shortcuts_scroll_skills_sanitization_and_cjk_approval_
             format!("-{}", "好".repeat(45)),
             format!("+{}", "世".repeat(45)),
         ],
+        ..Default::default()
     });
     let approval_frame = render(&state, 80, 24);
     assert!(

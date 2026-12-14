@@ -29,7 +29,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::state::{
     AppState, PendingApproval, SlashSuggestion, approval_label, truncate_inline,
 };
-use format::{fmt_tokens, sanitize_terminal_text, summarize_tool_args, truncate_display};
+use format::{fmt_tokens, sanitize_terminal_text, truncate_display};
 use overlays::draw_overlay;
 use transcript::draw_transcript;
 
@@ -870,7 +870,7 @@ pub(super) fn context_meter_bar(pct: u64, slots: usize) -> String {
 fn approval_action_rows(pending: &PendingApproval, has_feedback: bool, inner_w: usize) -> usize {
     if has_feedback {
         2
-    } else if pending.suggested_prefix().is_some() {
+    } else if pending.suggested_prefix_cached().is_some() {
         let est_cols: usize = if pending.name == "bash" { 96 } else { 84 };
         est_cols.div_ceil(inner_w.max(20)).max(1)
     } else {
@@ -884,7 +884,7 @@ fn draw_approval_bar(
     pending: &PendingApproval,
     feedback_draft: Option<&str>,
 ) {
-    let summary = summarize_tool_args(&pending.name, &pending.arguments);
+    let summary = pending.summary();
     let action_spans = if let Some(draft) = feedback_draft {
         vec![
             Span::styled(
@@ -902,8 +902,8 @@ fn draw_approval_bar(
             Span::styled("[y]", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
             Span::raw(" Allow  "),
         ];
-        if let Some(prefix) = pending.suggested_prefix() {
-            let short = truncate_inline(&prefix, 16);
+        if let Some(prefix) = pending.suggested_prefix_cached() {
+            let short = truncate_inline(prefix, 16);
             spans.push(Span::styled(
                 "[p]",
                 Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
@@ -945,7 +945,7 @@ fn draw_approval_bar(
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
-        Span::raw(truncate_display(&summary, summary_budget.max(8))),
+        Span::raw(truncate_display(summary, summary_budget.max(8))),
     ])];
 
     // Show colored unified-diff preview lines before approving `edit` / `write` calls.

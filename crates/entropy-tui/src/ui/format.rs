@@ -8,7 +8,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::state::truncate_inline;
 
-pub(super) fn summarize_tool_args(name: &str, raw_args: &str) -> String {
+pub(crate) fn summarize_tool_args(name: &str, raw_args: &str) -> String {
     let args: Value = serde_json::from_str(raw_args).unwrap_or_default();
     match name {
         "read" => {

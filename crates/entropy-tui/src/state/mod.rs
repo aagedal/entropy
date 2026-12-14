@@ -384,7 +384,9 @@ pub struct TranscriptCache {
     pub cached_total_lines: usize,
     /// Count of `Some(_)` slots currently resident in `rendered_messages`.
     pub cached_message_count: usize,
-    /// Incrementally indexed `tool_call_id -> (name, arguments)` for `messages[..indexed_messages]`.
+    /// Incrementally indexed `tool_call_id -> (name, summarized_args)` for `messages[..indexed_messages]`.
+    /// Stores the compact display summary rather than raw multi-100KB JSON tool arguments so
+    /// long sessions do not duplicate full file bodies in RAM or re-parse JSON on every redraw.
     pub call_meta: HashMap<String, (String, String)>,
     /// Maps `tool_call_id -> assistant message index` so completing a dangling call invalidates
     /// its cached assistant slot cleanly.
@@ -565,8 +567,9 @@ impl TranscriptCache {
                 for c in calls {
                     if let Some(id) = c["id"].as_str() {
                         let name = c["function"]["name"].as_str().unwrap_or("tool").to_string();
-                        let args = c["function"]["arguments"].as_str().unwrap_or("").to_string();
-                        self.call_meta.insert(id.to_string(), (name, args));
+                        let raw_args = c["function"]["arguments"].as_str().unwrap_or("");
+                        let summary = crate::ui::format::summarize_tool_args(&name, raw_args);
+                        self.call_meta.insert(id.to_string(), (name, summary));
                         self.call_owner.insert(id.to_string(), msg_idx);
                     }
                 }
@@ -938,7 +941,7 @@ impl SubagentObserver for TuiSubagentObserver {
 }
 
 /// A tool approval currently waiting for the user's `[y] / [n] / [a]` keypress.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PendingApproval {
     pub chat: String,
     pub call: String,
@@ -946,19 +949,57 @@ pub struct PendingApproval {
     pub arguments: String,
     /// Optional compact unified diff preview lines shown before approving `edit` / `write` calls.
     pub diff_preview: Vec<String>,
+    /// Lazily cached `summarize_tool_args(&self.name, &self.arguments)` so 80ms spinner ticks
+    /// never re-parse large JSON payloads per frame.
+    pub summary_cache: std::sync::OnceLock<String>,
+    /// Lazily cached `suggested_prefix()` so approval-bar layout & drawing never re-parse JSON.
+    pub suggested_prefix_cache: std::sync::OnceLock<Option<String>>,
 }
 
 impl PendingApproval {
+    pub fn new(
+        chat: String,
+        call: String,
+        name: String,
+        arguments: String,
+        diff_preview: Vec<String>,
+    ) -> Self {
+        Self {
+            chat,
+            call,
+            name,
+            arguments,
+            diff_preview,
+            summary_cache: std::sync::OnceLock::new(),
+            suggested_prefix_cache: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Returns the cached compact argument summary for rendering in the approval bar.
+    pub fn summary(&self) -> &str {
+        self.summary_cache
+            .get_or_init(|| crate::ui::format::summarize_tool_args(&self.name, &self.arguments))
+    }
+
     /// Returns a clean session-allow target for `[p]`: a command prefix (e.g. `"cargo fmt"`)
     /// for simple `bash` calls, or the scoped tool key (`session_tool_approval_key`) for non-bash tools.
     pub fn suggested_prefix(&self) -> Option<String> {
-        if self.name == "bash" {
-            let cmd = entropy::extract_bash_command(&self.arguments);
-            entropy::suggest_command_prefix(&cmd)
-        } else {
-            let key = entropy::session_tool_approval_key(&self.name, &self.arguments);
-            (!key.is_empty()).then_some(key)
-        }
+        self.suggested_prefix_cached().map(str::to_string)
+    }
+
+    /// Borrowed cached variant of [`Self::suggested_prefix`] for per-frame rendering.
+    pub fn suggested_prefix_cached(&self) -> Option<&str> {
+        self.suggested_prefix_cache
+            .get_or_init(|| {
+                if self.name == "bash" {
+                    let cmd = entropy::extract_bash_command(&self.arguments);
+                    entropy::suggest_command_prefix(&cmd)
+                } else {
+                    let key = entropy::session_tool_approval_key(&self.name, &self.arguments);
+                    (!key.is_empty()).then_some(key)
+                }
+            })
+            .as_deref()
     }
 }
 

@@ -701,6 +701,7 @@ fn approval_bar_ignores_enter_supports_full_view_and_scroll() {
         name: "bash".into(),
         arguments: r#"{"command":"echo line1\necho line2"}"#.into(),
         diff_preview: Vec::new(),
+        ..Default::default()
     });
     let (tx, _rx) = mpsc::unbounded_channel();
 
@@ -785,6 +786,7 @@ fn inline_approval_feedback_two_step_session_delete_grapheme_composer_and_backsl
         name: "bash".into(),
         arguments: r#"{"command":"rm foo"}"#.into(),
         diff_preview: Vec::new(),
+        ..Default::default()
     });
     input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), &tx);
     assert!(state.pending_approval.is_some());
@@ -914,6 +916,7 @@ fn paste_event_precedence_matches_key_event_priority() {
         name: "bash".into(),
         arguments: r#"{"command":"rm foo"}"#.into(),
         diff_preview: Vec::new(),
+        ..Default::default()
     });
     state.open_transcript_search();
     state.transcript_search.as_mut().unwrap().query = "orig".into();

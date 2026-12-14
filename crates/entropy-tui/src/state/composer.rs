@@ -31,7 +31,7 @@ fn history_file_path() -> Option<PathBuf> {
 struct ComposerSnapshot {
     text: String,
     cursor: usize,
-    pasted_blocks: Vec<(String, String)>,
+    pasted_blocks: Vec<(String, std::sync::Arc<str>)>,
 }
 
 #[derive(Debug, Default)]
@@ -58,7 +58,7 @@ pub struct Composer {
     undo_stack: Vec<ComposerSnapshot>,
     redo_stack: Vec<ComposerSnapshot>,
     /// Collapsed large-paste chips (`[Pasted #1 · 42 lines]` -> full text), expanded on submit or `$EDITOR`.
-    pasted_blocks: Vec<(String, String)>,
+    pasted_blocks: Vec<(String, std::sync::Arc<str>)>,
     next_paste_id: usize,
     text_gen: u64,
     layout_cache: RefCell<ComposerLayoutCache>,
@@ -188,7 +188,8 @@ impl Composer {
                 self.next_paste_id,
                 if line_count == 1 { "" } else { "s" }
             );
-            self.pasted_blocks.push((chip.clone(), normalized));
+            self.pasted_blocks
+                .push((chip.clone(), std::sync::Arc::<str>::from(normalized)));
             self.text.insert_str(self.cursor, &chip);
             self.cursor += chip.len();
             self.history_idx = None;

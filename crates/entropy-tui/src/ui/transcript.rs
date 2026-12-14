@@ -324,7 +324,14 @@ fn build_transcript_segments(
                         continue;
                     }
                     let name = call["function"]["name"].as_str().unwrap_or("tool");
-                    let args = call["function"]["arguments"].as_str().unwrap_or("");
+                    let summary_cow: std::borrow::Cow<'_, str> = cache
+                        .call_meta
+                        .get(id)
+                        .map(|(_, s)| std::borrow::Cow::Borrowed(s.as_str()))
+                        .unwrap_or_else(|| {
+                            let args = call["function"]["arguments"].as_str().unwrap_or("");
+                            std::borrow::Cow::Owned(summarize_tool_args(name, args))
+                        });
                     if let Some(live) = state.live_tool_outputs.get(id) {
                         let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
                         let elapsed_ms = state
@@ -332,7 +339,7 @@ fn build_transcript_segments(
                             .get(id)
                             .map(|s| s.elapsed().as_millis() as u64);
                         let hdr_line = build_live_tool_header_line(
-                            spin, name, args, elapsed_ms, width,
+                            spin, name, &summary_cow, elapsed_ms, width,
                         );
                         push_owned(
                             &mut segments,
@@ -367,7 +374,7 @@ fn build_transcript_segments(
                         );
                     } else {
                         let pending_line = render_pending_tool_call_line(
-                            name, args, state.busy, state.tick, width,
+                            name, &summary_cow, state.busy, state.tick, width,
                         );
                         push_owned(
                             &mut segments,
@@ -2233,13 +2240,12 @@ fn render_assistant_prefix_lines(
 /// Renders one compact pending/dangling tool-call status row.
 fn render_pending_tool_call_line(
     name: &str,
-    args: &str,
+    summary: &str,
     busy: bool,
     tick: u64,
     width: usize,
 ) -> Line<'static> {
     let clean_name = sanitize_terminal_text(name);
-    let summary = summarize_tool_args(name, args);
     let icon = if busy {
         format!("{} ", SPINNER[(tick as usize) % SPINNER.len()])
     } else {
@@ -2352,7 +2358,13 @@ fn render_message_lines(
                     }
                     has_dangling = true;
                     let name = call["function"]["name"].as_str().unwrap_or("tool");
-                    let args = call["function"]["arguments"].as_str().unwrap_or("");
+                    let summary_cow: std::borrow::Cow<'_, str> = call_meta
+                        .get(id)
+                        .map(|(_, s)| std::borrow::Cow::Borrowed(s.as_str()))
+                        .unwrap_or_else(|| {
+                            let args = call["function"]["arguments"].as_str().unwrap_or("");
+                            std::borrow::Cow::Owned(summarize_tool_args(name, args))
+                        });
                     if let Some(live) = state.live_tool_outputs.get(id) {
                         is_finalized = false;
                         let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
@@ -2361,7 +2373,7 @@ fn render_message_lines(
                             .get(id)
                             .map(|s| s.elapsed().as_millis() as u64);
                         out.push(build_live_tool_header_line(
-                            spin, name, args, elapsed_ms, width,
+                            spin, name, &summary_cow, elapsed_ms, width,
                         ));
                         out.extend(build_live_tool_body_lines(live, state.expand_tools, width));
                         continue;
@@ -2372,7 +2384,7 @@ fn render_message_lines(
                         is_finalized = false;
                     }
                     out.push(render_pending_tool_call_line(
-                        name, args, state.busy, state.tick, width,
+                        name, &summary_cow, state.busy, state.tick, width,
                     ));
                 }
             }
@@ -2951,11 +2963,10 @@ fn push_raw_message_lines(
         }
         "tool" => {
             let call_id = msg["tool_call_id"].as_str().unwrap_or("");
-            let (name, args) = call_meta
+            let (name, summary) = call_meta
                 .get(call_id)
-                .map(|(n, a)| (n.as_str(), a.as_str()))
+                .map(|(n, s)| (n.as_str(), s.as_str()))
                 .unwrap_or(("tool", ""));
-            let summary = summarize_tool_args(name, args);
             out.push(Line::from(Span::styled(
                 truncate_display(&format!("[{name} {summary}]"), width),
                 Style::default().fg(c_warn()),
@@ -3176,11 +3187,10 @@ pub fn format_plain_transcript(state: &AppState) -> String {
             }
             "tool" => {
                 let call_id = msg["tool_call_id"].as_str().unwrap_or("");
-                let (name, args) = call_meta
+                let (name, summary) = call_meta
                     .get(call_id)
-                    .map(|(n, a)| (n.as_str(), a.as_str()))
+                    .map(|(n, s)| (n.as_str(), s.as_str()))
                     .unwrap_or(("tool", ""));
-                let summary = summarize_tool_args(name, args);
                 out.push_str(&format!("[tool: {name} {summary}]\n"));
                 let content_cow = tool_display_text(msg);
                 let content = content_cow.trim();
@@ -3214,14 +3224,13 @@ pub fn format_plain_transcript(state: &AppState) -> String {
 fn build_live_tool_header_line(
     spinner: &str,
     tool_name: &str,
-    tool_args: &str,
+    summary: &str,
     elapsed_ms: Option<u64>,
     width: usize,
 ) -> Line<'static> {
     let inner_max = width.saturating_sub(5).max(16);
     let max_w = width.saturating_sub(5).max(12);
     let clean_name = sanitize_terminal_text(tool_name);
-    let summary = summarize_tool_args(tool_name, tool_args);
     let running_tag = match elapsed_ms {
         Some(ms) if ms >= 300 => format!(" (running · {})", crate::state::fmt_duration_ms(ms)),
         _ => " (running)".to_string(),
@@ -3451,7 +3460,7 @@ fn compact_readonly_tool_note(tool_name: &str, trimmed: &str) -> String {
 fn render_tool_card(
     out: &mut Vec<Line<'static>>,
     tool_name: &str,
-    tool_args: &str,
+    summary: &str,
     content: &str,
     expand_tools: bool,
     duration_ms: Option<u64>,
@@ -3465,7 +3474,6 @@ fn render_tool_card(
 
     let inner_max = width.saturating_sub(5).max(16);
     let clean_name = sanitize_terminal_text(tool_name);
-    let summary = summarize_tool_args(tool_name, tool_args);
     let has_diff = matches!(tool_name, "edit" | "write" | "lsp")
         && (trimmed.contains("\n@@") || trimmed.starts_with("@@"));
     let dur_label = duration_ms.and_then(|ms| {
@@ -4224,10 +4232,25 @@ fn wrap_highlighted_code_spans(
 }
 
 fn is_horizontal_rule(trimmed: &str) -> bool {
-    let chars: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    chars.len() >= 3
-        && matches!(chars[0], '-' | '*' | '_')
-        && chars.iter().all(|&c| c == chars[0])
+    let mut first = None;
+    let mut count = 0usize;
+    for c in trimmed.chars() {
+        if c.is_whitespace() {
+            continue;
+        }
+        match first {
+            None => {
+                if !matches!(c, '-' | '*' | '_') {
+                    return false;
+                }
+                first = Some(c);
+                count = 1;
+            }
+            Some(f) if c == f => count += 1,
+            Some(_) => return false,
+        }
+    }
+    count >= 3
 }
 
 fn parse_heading(trimmed: &str) -> Option<(usize, &str)> {
@@ -4610,6 +4633,7 @@ pub(super) fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec
     };
 
     let mut code_delim_len = 0usize;
+    let mut failed_link_paren_eof = false;
 
     while i < len {
         let ch = chars[i];
@@ -4651,9 +4675,10 @@ pub(super) fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec
             continue;
         }
         if !in_code {
-            // Markdown link: `[label](url)`
+            // Markdown link: `[label](url)` (with furthest-failed `)` bound to guarantee O(L))
             if ch == '['
-                && let Some((label, url, next_i)) = try_parse_md_link(&chars, i)
+                && let Some((label, url, next_i)) =
+                    try_parse_md_link(&chars, i, &mut failed_link_paren_eof)
             {
                 flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
                 spans.push(Span::styled(
@@ -4747,7 +4772,14 @@ pub(super) fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec
     spans
 }
 
-fn try_parse_md_link(chars: &[char], start: usize) -> Option<(String, String, usize)> {
+fn try_parse_md_link(
+    chars: &[char],
+    start: usize,
+    failed_paren_eof: &mut bool,
+) -> Option<(String, String, usize)> {
+    if *failed_paren_eof {
+        return None;
+    }
     let mut j = start + 1;
     while j < chars.len() && chars[j] != ']' {
         if chars[j] == '[' || chars[j] == '\n' {
@@ -4758,7 +4790,6 @@ fn try_parse_md_link(chars: &[char], start: usize) -> Option<(String, String, us
     if j >= chars.len() || j == start + 1 || j + 1 >= chars.len() || chars[j + 1] != '(' {
         return None;
     }
-    let label: String = chars[start + 1..j].iter().collect();
     let mut k = j + 2;
     while k < chars.len() && chars[k] != ')' {
         if chars[k].is_whitespace() {
@@ -4767,8 +4798,11 @@ fn try_parse_md_link(chars: &[char], start: usize) -> Option<(String, String, us
         k += 1;
     }
     if k >= chars.len() {
+        // Reached end of line without any `)`; no subsequent `[` on this line can find a `)` either.
+        *failed_paren_eof = true;
         return None;
     }
+    let label: String = chars[start + 1..j].iter().collect();
     let url: String = chars[j + 2..k].iter().collect();
     Some((label, url, k + 1))
 }

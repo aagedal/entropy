@@ -287,6 +287,7 @@ fn slash_autosuggest_filters_commands_and_subargs() {
             name: "bash".into(),
             arguments: r#"{"command":"cargo fmt --all"}"#.into(),
             diff_preview: Vec::new(),
+            ..Default::default()
         });
         assert_eq!(
             state
@@ -1229,6 +1230,7 @@ fn web_search_slash_command_blocks_offline_sandbox_and_shows_provider_config_not
             name: "bash".into(),
             arguments: r#"{"command":"ls"}"#.into(),
             diff_preview: Vec::new(),
+            ..Default::default()
         });
         state.answer_approval(true, true);
         assert!(waiter.await.unwrap());
@@ -1280,6 +1282,7 @@ fn approval_prefix_noop_on_blocked_commands_and_scoped_subagent_key_and_composer
         name: "bash".into(),
         arguments: r#"{"command":"echo a && echo b"}"#.into(),
         diff_preview: Vec::new(),
+        ..Default::default()
     });
     assert!(state.pending_approval.as_ref().unwrap().suggested_prefix().is_none());
     state.answer_approval_allow_prefix();
@@ -1295,6 +1298,7 @@ fn approval_prefix_noop_on_blocked_commands_and_scoped_subagent_key_and_composer
         name: "subagent".into(),
         arguments: r#"{"mode":"verify","prompt":"run tests"}"#.into(),
         diff_preview: Vec::new(),
+        ..Default::default()
     };
     assert_eq!(sub_pending.suggested_prefix().as_deref(), Some("subagent:verify"));
 

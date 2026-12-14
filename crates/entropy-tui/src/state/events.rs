@@ -87,13 +87,13 @@ impl AppState {
                 HarnessEvent::Approval { chat, call, name, arguments } if chat == self.chat.id => {
                     let diff_preview =
                         compute_approval_diff_preview(&self.workspace_root, &name, &arguments);
-                    self.pending_approval = Some(PendingApproval {
+                    self.pending_approval = Some(PendingApproval::new(
                         chat,
                         call,
                         name,
                         arguments,
                         diff_preview,
-                    });
+                    ));
                 }
                 HarnessEvent::Usage { chat, used, size, cached, cache_write, estimated, .. }
                     if chat == self.chat.id =>
@@ -215,7 +215,17 @@ impl AppState {
                 }
                 SubagentEvent::LiveText { id, text } => {
                     if let Some(sub) = self.active_subagents.get_mut(&id) {
-                        sub.live_text = Some(text);
+                        const MAX_SUBAGENT_LIVE_TEXT_BYTES: usize = 64 * 1024;
+                        let capped = if text.len() > MAX_SUBAGENT_LIVE_TEXT_BYTES {
+                            let mut start = text.len() - MAX_SUBAGENT_LIVE_TEXT_BYTES;
+                            while start < text.len() && !text.is_char_boundary(start) {
+                                start += 1;
+                            }
+                            text[start..].to_string()
+                        } else {
+                            text
+                        };
+                        sub.live_text = Some(capped);
                     }
                 }
                 SubagentEvent::Completed {
@@ -699,13 +709,13 @@ impl AppState {
                 arguments,
             } => {
                 if (turn_id == 0 || turn_id == self.active_turn_id) && chat == self.chat.id {
-                    self.pending_approval = Some(PendingApproval {
+                    self.pending_approval = Some(PendingApproval::new(
                         chat,
                         call,
                         name,
                         arguments,
-                        diff_preview: Vec::new(),
-                    });
+                        Vec::new(),
+                    ));
                 }
             }
             TuiEvent::ApprovalDiffReady {
