@@ -13,6 +13,9 @@ pub(super) struct CompactionCacheContext<'a> {
     pub tools: &'a [Value],
     pub chat_id: &'a str,
     pub budget: ContextBudget,
+    /// Optional override for `last_user_pos` (relative to compaction `start`) when `chat` was
+    /// pre-sliced for background compaction, preserving exact KV-cache prefix parity.
+    pub last_user_pos_override: Option<Option<usize>>,
 }
 
 /// Runs an explicit manual compaction (e.g. from `/compact`) on an idle chat.
@@ -125,12 +128,13 @@ pub(super) async fn run_compaction_summary_with_plan(
     //    fits comfortably inside the context window. Any error or empty reply falls through cleanly.
     if let Some(ctx) = cache_ctx {
         let wire = endpoint.wire_protocol();
-        let cached_msgs = context::build_cached_compaction_messages(
+        let cached_msgs = context::build_cached_compaction_messages_with_last_user_pos(
             chat,
             plan,
             wire,
             &ctx.budget,
             focus_instructions,
+            ctx.last_user_pos_override,
         );
         let sys_val = json!({ "role": "system", "content": ctx.system_prompt });
         let calibrator =

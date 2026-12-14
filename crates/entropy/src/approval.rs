@@ -277,6 +277,7 @@ impl ApprovalRules {
                 .allow_commands
                 .iter()
                 .any(|p| matches_command_prefix(trimmed, p))
+                && !has_dangerous_builtin_exec_flags(trimmed)
             {
                 return true;
             }
@@ -2034,7 +2035,34 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
         return false;
     };
     match first {
-        "diff" | "ls" | "stat" | "file" => !has_external_or_traversal_arg(command, args),
+        "ls" | "stat" => !has_external_or_traversal_arg(command, args),
+        "diff" => {
+            if has_external_or_traversal_arg(command, args) {
+                return false;
+            }
+            !args.iter().any(|t| {
+                t == "-X"
+                    || t == "--exclude-from"
+                    || t.starts_with("--exclude-from=")
+                    || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('X'))
+            })
+        }
+        "file" => {
+            if has_external_or_traversal_arg(command, args) {
+                return false;
+            }
+            !args.iter().any(|t| {
+                t == "-f"
+                    || t == "--files-from"
+                    || t.starts_with("--files-from=")
+                    || t == "-m"
+                    || t == "--magic-file"
+                    || t.starts_with("--magic-file=")
+                    || (t.starts_with('-')
+                        && !t.starts_with("--")
+                        && (t[1..].contains('f') || t[1..].contains('m')))
+            })
+        }
         "fd" => {
             if has_external_or_traversal_arg(command, args) {
                 return false;
@@ -2052,9 +2080,14 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
             if has_external_or_traversal_arg(command, args) {
                 return false;
             }
-            !args
-                .iter()
-                .any(|t| t == "--pre" || t.starts_with("--pre="))
+            !args.iter().any(|t| {
+                t == "--pre"
+                    || t.starts_with("--pre=")
+                    || t == "-f"
+                    || t == "--file"
+                    || t.starts_with("--file=")
+                    || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('f'))
+            })
         }
         "wc" => {
             if has_external_or_traversal_arg(command, args) {
@@ -2087,6 +2120,20 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
             // and positional branch creation args like `git branch -v newbranch`).
             if args.first().map(String::as_str) == Some("branch")
                 && !is_readonly_git_branch_args(&args[1..])
+            {
+                return false;
+            }
+            // `git grep -f <file>` / `--file=<file>` reads arbitrary external files as patterns.
+            if args.first().map(String::as_str) == Some("grep")
+                && (has_external_or_traversal_arg(command, args)
+                    || args.iter().any(|t| {
+                        let flag = t.split('=').next().unwrap_or(t.as_str());
+                        t == "-f"
+                            || (flag.starts_with("--")
+                                && flag.len() >= 4
+                                && "--file".starts_with(flag))
+                            || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('f'))
+                    }))
             {
                 return false;
             }
@@ -2669,16 +2716,36 @@ fn is_external_or_traversal_path(t: &str) -> bool {
         || has_drive_prefix
 }
 
+/// Returns `true` if a single-dash short option token attaches an external or traversal path
+/// without `=` (e.g. `-f/etc/passwd`, `-X../secrets`, `-If~/keys`).
+fn has_attached_short_flag_external_path(tok: &str) -> bool {
+    if !tok.starts_with('-') || tok.starts_with("--") || tok.len() <= 2 {
+        return false;
+    }
+    if is_external_or_traversal_path(&tok[2..]) {
+        return true;
+    }
+    // Also check after any leading ASCII-alpha short-flag bundle (e.g. `-If/etc/passwd`).
+    let bytes = tok.as_bytes();
+    let mut idx = 1usize;
+    while idx < bytes.len() && bytes[idx].is_ascii_alphabetic() {
+        idx += 1;
+    }
+    idx > 2 && idx < tok.len() && is_external_or_traversal_path(&tok[idx..])
+}
+
 /// Returns `true` if any raw whitespace-delimited token (after the command name) or any
-/// unquoted argument (including `--flag=value` values) references an absolute, home-relative,
-/// drive-prefixed, or `..`-traversing path outside the workspace.
+/// unquoted argument (including `--flag=value` and attached `-f/path` values) references an
+/// absolute, home-relative, drive-prefixed, or `..`-traversing path outside the workspace.
 fn has_external_or_traversal_arg(command: &str, args: &[String]) -> bool {
     if command
         .split_whitespace()
         .skip(1)
         .any(|raw| {
             let stripped = raw.trim_matches(['"', '\'']);
-            if is_external_or_traversal_path(stripped) {
+            if is_external_or_traversal_path(stripped)
+                || has_attached_short_flag_external_path(stripped)
+            {
                 return true;
             }
             if let Some((_, val)) = stripped.split_once('=') {
@@ -2694,6 +2761,9 @@ fn has_external_or_traversal_arg(command: &str, args: &[String]) -> bool {
             && t.starts_with('-')
         {
             return is_external_or_traversal_path(val);
+        }
+        if has_attached_short_flag_external_path(t) {
+            return true;
         }
         !t.starts_with('-') && is_external_or_traversal_path(t)
     })
@@ -4471,13 +4541,17 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
                     return Some("destructive working-tree discard (`git restore .`)");
                 }
                 "checkout"
-                    if rest.iter().skip(1).any(|t| t == "--")
-                        && rest
-                            .iter()
-                            .skip(1)
-                            .any(|t| matches!(t.as_str(), "." | "./" | ":/" | "*")) =>
+                    if rest
+                        .iter()
+                        .skip(1)
+                        .any(|t| {
+                            matches!(t.as_str(), "." | "./" | ":/" | "*")
+                                || t == "-f"
+                                || (t.len() >= 3 && "--force".starts_with(t.as_str()))
+                                || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('f'))
+                        }) =>
                 {
-                    return Some("destructive working-tree discard (`git checkout -- .`)");
+                    return Some("destructive working-tree discard (`git checkout .` / `-f`)");
                 }
                 "branch"
                     if orig_tokens.get(idx + 1..).is_some_and(|args| {
@@ -6290,5 +6364,50 @@ mod tests {
         assert!(matches_command_prefix("git status", "git status"));
         assert!(matches_command_prefix("  git\t\tstatus  -s ", " git  status "));
         assert!(matches_command_prefix("cargo test --workspace", "cargo test"));
+    }
+
+    #[test]
+    fn blocks_attached_short_flags_git_grep_file_allow_commands_exec_and_git_checkout_discard() {
+        let rules = ApprovalRules::default();
+        for cmd in [
+            "file -f/etc/passwd",
+            "file -m/tmp/magic foo",
+            "rg -f/etc/passwd .",
+            "rg -If/etc/passwd .",
+            "diff -X/etc/passwd a b",
+            "git grep -f /etc/passwd",
+            "git grep --file=/etc/passwd foo",
+            "git grep -if/etc/passwd foo",
+        ] {
+            assert_eq!(
+                rules.evaluate("bash", &bash_args(cmd), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected `{cmd}` to require approval"
+            );
+        }
+
+        // Configured `allow_commands` must still block built-in dangerous exec flags.
+        let custom = ApprovalRules {
+            allow_commands: vec!["git".into(), "rg".into(), "cargo".into()],
+            ..ApprovalRules::default()
+        };
+        for cmd in ["git -c core.sshCommand=id status", "rg --pre=sh foo .", "cargo --config=a=b check"] {
+            assert_eq!(
+                custom.evaluate("bash", &bash_args(cmd), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected configured allow_commands NOT to bypass dangerous flag on `{cmd}`"
+            );
+        }
+
+        // Destructive `git checkout .` / `-f` must hard-deny even without `--`.
+        for cmd in ["git checkout .", "git checkout HEAD .", "git checkout -f main", "git checkout --force"] {
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &bash_args(cmd), ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected `{cmd}` to be denied"
+            );
+        }
     }
 }

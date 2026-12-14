@@ -465,6 +465,14 @@ fn spawn_bg_compaction(
     let wire = endpoint.wire_protocol();
     let bg_client = client.clone();
     let bg_endpoint = endpoint.clone();
+    let start = chat
+        .compaction
+        .as_ref()
+        .map_or(0, |c| c.before_index)
+        .min(chat.messages.len());
+    let orig_last_user_pos = chat.messages[start..]
+        .iter()
+        .rposition(|m| m["role"].as_str() == Some("user"));
     let (bg_chat, bg_plan) = build_bg_compaction_chat(chat, &plan, wire);
     let bg_system = system_prompt.to_string();
     let bg_tools = tools.to_vec();
@@ -475,6 +483,7 @@ fn spawn_bg_compaction(
             tools: &bg_tools,
             chat_id: &bg_chat_id,
             budget,
+            last_user_pos_override: Some(orig_last_user_pos),
         };
         run_compaction_summary_with_plan(
             &bg_client,
@@ -647,9 +656,10 @@ pub async fn run_turn(
                     && !tool_call_needs_approval(&item.call, &cfg);
                 let content = if can_replay {
                     let call_path = extract_tool_path(&item.call.arguments);
-                    if let Some(hooks) = &cfg.hooks
+                    let pre_hook_outcome = if let Some(hooks) = &cfg.hooks
                         && hooks.has_event(HookEvent::PreTool)
-                        && let PreToolHookOutcome::Block { reason } = hooks
+                    {
+                        hooks
                             .run_pre_tool_with_args(
                                 &item.call.name,
                                 call_path.as_deref(),
@@ -657,27 +667,39 @@ pub async fn run_turn(
                                 stopped.clone(),
                             )
                             .await
-                    {
-                        interrupted_other += 1;
-                        format!("Error: Blocked by hook ({reason})")
-                    } else if item.call.name == "tasks" {
-                        replayed += 1;
-                        super::run_tasks_tool(chat, &item.call.arguments, sink.as_ref())
                     } else {
-                        replayed += 1;
-                        let t0 = Instant::now();
-                        let (_, out) = execute_readonly_call(
-                            &cfg,
-                            sink.clone(),
-                            &chat.id,
-                            &item.call,
-                            inline_cap,
-                            stopped.clone(),
-                            secret_masker.clone(),
-                        )
-                        .await;
-                        metrics_guard.tool_ms += t0.elapsed().as_millis() as u64;
-                        out
+                        PreToolHookOutcome::Allow
+                    };
+                    match pre_hook_outcome {
+                        PreToolHookOutcome::Block { reason } => {
+                            interrupted_other += 1;
+                            format!("Error: Blocked by hook ({reason})")
+                        }
+                        PreToolHookOutcome::Cancelled => {
+                            interrupted_other += 1;
+                            interrupted_tool_receipt(&item.call.name, policy)
+                        }
+                        PreToolHookOutcome::Allow => {
+                            if item.call.name == "tasks" {
+                                replayed += 1;
+                                super::run_tasks_tool(chat, &item.call.arguments, sink.as_ref())
+                            } else {
+                                replayed += 1;
+                                let t0 = Instant::now();
+                                let (_, out) = execute_readonly_call(
+                                    &cfg,
+                                    sink.clone(),
+                                    &chat.id,
+                                    &item.call,
+                                    inline_cap,
+                                    stopped.clone(),
+                                    secret_masker.clone(),
+                                )
+                                .await;
+                                metrics_guard.tool_ms += t0.elapsed().as_millis() as u64;
+                                out
+                            }
+                        }
                     }
                 } else {
                     if policy == ReplayPolicy::Unsafe {
@@ -861,8 +883,11 @@ pub async fn run_turn(
                 .and_then(PendingBackgroundCompaction::plan_split_index)
                 && split <= chat.messages.len()
             {
-                let mut tail_wire =
-                    context::active_messages_for_wire_slice(&chat.messages[split..], wire);
+                let mut tail_wire = context::active_messages_for_wire_slice_with_active_fallback(
+                    &chat.messages[split..],
+                    wire,
+                    true,
+                );
                 context::reapply_existing_pruning_stubs(&mut tail_wire, &budget, &chat.prune_state);
                 let tail_est_raw = context::estimate_request_tokens(&system, &tail_wire, &tools)
                     .saturating_add(800);
@@ -969,6 +994,7 @@ pub async fn run_turn(
                     tools: &tools,
                     chat_id: &chat.id,
                     budget,
+                    last_user_pos_override: None,
                 };
                 let compact_res = tokio::select! {
                     r = run_compaction_summary_with_plan(
@@ -1484,16 +1510,13 @@ pub async fn run_turn(
                 }
                 continue;
             }
-            // Single-shot recovery when a repetition loop aborted inside Reasoning or ToolArgs
-            // before any assistant text was emitted, so local thinking models recover cleanly
-            // instead of terminating the turn on a blank assistant message.
+            // Single-shot recovery when a repetition loop aborted inside Reasoning (with no visible
+            // text yet) or ToolArgs (where partial tool calls were dropped even after a brief
+            // preamble), so local models recover cleanly instead of terminating on an incomplete turn.
             if let Some(abort) = &reply.repetition_abort
-                && reply.content.trim().is_empty()
-                && matches!(
-                    abort.channel,
-                    crate::wire::RepetitionChannel::Reasoning
-                        | crate::wire::RepetitionChannel::ToolArgs
-                )
+                && (abort.channel == crate::wire::RepetitionChannel::ToolArgs
+                    || (abort.channel == crate::wire::RepetitionChannel::Reasoning
+                        && reply.content.trim().is_empty()))
                 && !recovery.repetition_recovered
                 && step + 1 < effective_max_steps
                 && !*stopped.borrow()
@@ -2061,6 +2084,19 @@ pub async fn run_turn(
                             auth_results.push(res);
                         }
                     }
+                    // Re-drain steering after the authorization loop so a steer that arrived while
+                    // awaiting approval cancels already-authorized subagents before launching them.
+                    while let Ok(steer_msg) = steer_rx.try_recv() {
+                        pending_steers.push(steer_msg);
+                    }
+                    if !pending_steers.is_empty() {
+                        for res in &mut auth_results {
+                            if res.is_ok() {
+                                *res = Err(SKIPPED_STEERED.to_string());
+                                steered_skipped += 1;
+                            }
+                        }
+                    }
                     if steered_skipped > 0 {
                         sink.emit(HarnessEvent::Notice {
                             chat: chat.id.clone(),
@@ -2169,7 +2205,7 @@ pub async fn run_turn(
                 )
             } else if let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PreTool)
-                && let PreToolHookOutcome::Block { reason } = hooks
+                && let Some(hook_short_circuit) = match hooks
                     .run_pre_tool_with_args(
                         &call.name,
                         call_path.as_deref(),
@@ -2177,13 +2213,20 @@ pub async fn run_turn(
                         stopped.clone(),
                     )
                     .await
+                {
+                    PreToolHookOutcome::Allow => None,
+                    PreToolHookOutcome::Cancelled => Some(NOT_RUN.to_string()),
+                    PreToolHookOutcome::Block { reason } => {
+                        let masked_reason = secret_masker.mask(&reason);
+                        sink.emit(HarnessEvent::Notice {
+                            chat: chat.id.clone(),
+                            text: format!("Hook blocked `{}`: {masked_reason}", call.name),
+                        });
+                        Some(format!("Error: Blocked by hook ({masked_reason})"))
+                    }
+                }
             {
-                let masked_reason = secret_masker.mask(&reason);
-                sink.emit(HarnessEvent::Notice {
-                    chat: chat.id.clone(),
-                    text: format!("Hook blocked `{}`: {masked_reason}", call.name),
-                });
-                format!("Error: Blocked by hook ({masked_reason})")
+                hook_short_circuit
             } else if call.name == "tasks" {
                 executed = true;
                 super::run_tasks_tool(chat, &call.arguments, sink.as_ref())

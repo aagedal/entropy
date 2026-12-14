@@ -972,29 +972,33 @@ pub(crate) fn is_sensitive_path(path: &Path, home_dir: Option<&Path>) -> bool {
             return true;
         }
     }
+    // Reject exact/subpath matches on cache credential files (e.g. `~/.cargo/credentials.toml`)
+    // without rejecting their parent cache dir (`~/.cargo`), which callers may allow as writable
+    // while withholding credential children.
+    for rel in SENSITIVE_CACHE_CREDENTIAL_RELPATHS {
+        let target = home.join(rel);
+        let canon_target = resolve_best_effort(&target);
+        if path_starts_with_fs(path, &target) || path_starts_with_fs(&canon_path, &canon_target) {
+            return true;
+        }
+    }
+    // Reject custom credential paths redirected via env vars (`GNUPGHOME`, `XDG_CONFIG_HOME`, etc.).
+    for target in custom_env_sensitive_targets_with_env(Some(home), None, |k| std::env::var(k).ok()) {
+        let canon_target = resolve_best_effort(&target);
+        if path_starts_with_fs(path, &target)
+            || path_starts_with_fs(&target, path)
+            || path_starts_with_fs(&canon_path, &canon_target)
+            || path_starts_with_fs(&canon_target, &canon_path)
+        {
+            return true;
+        }
+    }
     false
 }
 
-fn expand_env_override_path(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let path = if let Some(rest) = trimmed.strip_prefix("~/") {
-        home?.join(rest)
-    } else if trimmed == "~" {
-        home?.to_path_buf()
-    } else {
-        PathBuf::from(trimmed)
-    };
-    path.is_absolute().then_some(path)
-}
-
-fn sensitive_targets(home: Option<&Path>, workspace_root: Option<&Path>) -> Vec<PathBuf> {
-    sensitive_targets_with_env(home, workspace_root, |k| std::env::var(k).ok())
-}
-
-fn sensitive_targets_with_env(
+/// Collects validated custom credential paths redirected via environment variables
+/// (`XDG_CONFIG_HOME`, `CARGO_HOME`, `GNUPGHOME`, `DOCKER_CONFIG`, `AWS_*`, `KUBECONFIG`).
+fn custom_env_sensitive_targets_with_env(
     home: Option<&Path>,
     workspace_root: Option<&Path>,
     env_get: impl Fn(&str) -> Option<String>,
@@ -1005,22 +1009,7 @@ fn sensitive_targets_with_env(
             list.push(p);
         }
     };
-
     let canon_home = home.map(resolve_best_effort);
-    if let (Some(home), Some(canon_home)) = (home, canon_home.as_ref()) {
-        for rel in SENSITIVE_HOME_RELPATHS
-            .iter()
-            .chain(SENSITIVE_CACHE_CREDENTIAL_RELPATHS.iter())
-        {
-            let raw = home.join(rel);
-            push_unique(&mut out, raw.clone());
-            push_unique(&mut out, canon_home.join(rel));
-            if let Ok(canon) = std::fs::canonicalize(&raw) {
-                push_unique(&mut out, canon);
-            }
-        }
-    }
-
     let ws_pair = workspace_root.map(|ws| (ws, resolve_best_effort(ws)));
     let is_safe_custom_target = |raw: &Path, canon: &Path| -> bool {
         // Never mask filesystem root or top-level system root directories themselves.
@@ -1096,6 +1085,59 @@ fn sensitive_targets_with_env(
                 push_custom(path);
             }
         }
+    }
+
+    out
+}
+
+fn expand_env_override_path(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = if let Some(rest) = trimmed.strip_prefix("~/") {
+        home?.join(rest)
+    } else if trimmed == "~" {
+        home?.to_path_buf()
+    } else {
+        PathBuf::from(trimmed)
+    };
+    path.is_absolute().then_some(path)
+}
+
+fn sensitive_targets(home: Option<&Path>, workspace_root: Option<&Path>) -> Vec<PathBuf> {
+    sensitive_targets_with_env(home, workspace_root, |k| std::env::var(k).ok())
+}
+
+fn sensitive_targets_with_env(
+    home: Option<&Path>,
+    workspace_root: Option<&Path>,
+    env_get: impl Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let push_unique = |list: &mut Vec<PathBuf>, p: PathBuf| {
+        if !list.contains(&p) {
+            list.push(p);
+        }
+    };
+
+    let canon_home = home.map(resolve_best_effort);
+    if let (Some(home), Some(canon_home)) = (home, canon_home.as_ref()) {
+        for rel in SENSITIVE_HOME_RELPATHS
+            .iter()
+            .chain(SENSITIVE_CACHE_CREDENTIAL_RELPATHS.iter())
+        {
+            let raw = home.join(rel);
+            push_unique(&mut out, raw.clone());
+            push_unique(&mut out, canon_home.join(rel));
+            if let Ok(canon) = std::fs::canonicalize(&raw) {
+                push_unique(&mut out, canon);
+            }
+        }
+    }
+
+    for custom in custom_env_sensitive_targets_with_env(home, workspace_root, env_get) {
+        push_unique(&mut out, custom);
     }
 
     out
@@ -1493,7 +1535,7 @@ pub fn build_linux_landlock_policy(
 
     // Precompute canonical home & sensitive targets once so `$HOME` enumeration is O(entries)
     // instead of repeating O(entries * relpaths) `resolve_best_effort` syscalls.
-    let home_ctx = home_dir.map(HomeSensitiveContext::new);
+    let home_ctx = home_dir.map(|h| HomeSensitiveContext::new(h, Some(workspace_root)));
 
     // Enumerate non-sensitive top-level entries inside `$HOME` (descending through nested
     // sensitive containers like `~/.config` so `~/.config/git` remains readable while
@@ -1575,9 +1617,9 @@ struct HomeSensitiveContext {
 }
 
 impl HomeSensitiveContext {
-    fn new(home: &Path) -> Self {
+    fn new(home: &Path, workspace_root: Option<&Path>) -> Self {
         let canon_home = resolve_best_effort(home);
-        let sensitive_home_targets = SENSITIVE_HOME_RELPATHS
+        let mut sensitive_home_targets: Vec<(PathBuf, PathBuf, PathBuf)> = SENSITIVE_HOME_RELPATHS
             .iter()
             .map(|rel| {
                 let raw = home.join(rel);
@@ -1586,6 +1628,12 @@ impl HomeSensitiveContext {
                 (raw, canon, via_canon)
             })
             .collect();
+        for custom in custom_env_sensitive_targets_with_env(Some(home), workspace_root, |k| {
+            std::env::var(k).ok()
+        }) {
+            let canon = resolve_best_effort(&custom);
+            sensitive_home_targets.push((custom.clone(), canon.clone(), canon));
+        }
         let cache_cred_targets = SENSITIVE_CACHE_CREDENTIAL_RELPATHS
             .iter()
             .map(|rel| {
@@ -2135,11 +2183,14 @@ mod landlock {
                     libc::close(fd);
                 }
                 if rc < 0 {
-                    let err = std::io::Error::last_os_error();
-                    unsafe {
-                        libc::close(ruleset_fd);
+                    if rule.required {
+                        let err = std::io::Error::last_os_error();
+                        unsafe {
+                            libc::close(ruleset_fd);
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
+                    continue;
                 }
             }
 

@@ -748,12 +748,26 @@ pub fn active_messages_for_wire(chat: &Chat, wire: WireProtocol) -> Vec<Value> {
 /// preserving interleaved `reasoning_content` inside the active user turn and repairing any
 /// dangling `tool_calls` that lack matching `role: "tool"` results.
 pub fn active_messages_for_wire_slice(messages: &[Value], wire: WireProtocol) -> Vec<Value> {
+    active_messages_for_wire_slice_with_active_fallback(messages, wire, false)
+}
+
+/// Like [`active_messages_for_wire_slice`], with an explicit fallback for `in_active_turn` when
+/// `messages` contains no `role: "user"` message (e.g., estimating a split-turn tail that will
+/// immediately follow a compaction summary `role: "user"` message).
+pub fn active_messages_for_wire_slice_with_active_fallback(
+    messages: &[Value],
+    wire: WireProtocol,
+    fallback_active: bool,
+) -> Vec<Value> {
     let last_user_pos = messages
         .iter()
         .rposition(|m| m["role"].as_str() == Some("user"));
     let mut out = Vec::with_capacity(messages.len());
     for (idx, m) in messages.iter().enumerate() {
-        let in_active_turn = last_user_pos.is_some_and(|u| idx > u);
+        let in_active_turn = match last_user_pos {
+            Some(u) => idx > u,
+            None => fallback_active,
+        };
         out.push(for_model_with_wire_options(m, wire, in_active_turn));
     }
     repair_dangling_wire_tool_calls(&mut out);
@@ -2565,6 +2579,27 @@ pub fn build_cached_compaction_messages(
     budget: &ContextBudget,
     focus_instructions: Option<&str>,
 ) -> Vec<Value> {
+    build_cached_compaction_messages_with_last_user_pos(
+        chat,
+        plan,
+        wire,
+        budget,
+        focus_instructions,
+        None,
+    )
+}
+
+/// Like [`build_cached_compaction_messages`], allowing background compaction to supply the
+/// original active-turn `last_user_pos` (relative to `start`) before `chat.messages` was sliced
+/// at `plan.split_index`, keeping `in_active_turn` reasoning stripping identical to the live KV cache.
+pub fn build_cached_compaction_messages_with_last_user_pos(
+    chat: &Chat,
+    plan: &CompactionPlan,
+    wire: WireProtocol,
+    budget: &ContextBudget,
+    focus_instructions: Option<&str>,
+    last_user_pos_override: Option<Option<usize>>,
+) -> Vec<Value> {
     let prefix_end = if wire == WireProtocol::AnthropicMessages {
         chat.messages.len()
     } else {
@@ -2573,9 +2608,10 @@ pub fn build_cached_compaction_messages(
     let (start, summary_msg) = build_compaction_summary_message(chat);
     let start = start.min(prefix_end);
     let tail = &chat.messages[start..];
-    let last_user_pos = tail
-        .iter()
-        .rposition(|m| m["role"].as_str() == Some("user"));
+    let last_user_pos = last_user_pos_override.unwrap_or_else(|| {
+        tail.iter()
+            .rposition(|m| m["role"].as_str() == Some("user"))
+    });
     let has_summary = summary_msg.is_some();
     let prefix_slice = &chat.messages[start..prefix_end];
     let mut prefix = Vec::with_capacity(prefix_slice.len() + usize::from(has_summary) + 1);
@@ -4305,5 +4341,42 @@ pub const ETA_VALUE: usize = 7007;
             .as_str()
             .unwrap()
             .contains("Context compaction request"));
+    }
+
+    #[test]
+    fn cached_compaction_override_preserves_kv_prefix_when_active_user_sliced_off() {
+        let mut chat = Chat::new("proj");
+        chat.messages = vec![
+            json!({"role": "user", "content": "turn 1"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "reasoning": "old reasoning that was stripped on live turn 2",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+            json!({"role": "assistant", "content": "done 1"}),
+        ];
+        let plan = CompactionPlan {
+            split_index: 4,
+            is_split_turn: false,
+            turn_user_index: None,
+            read_files: Vec::new(),
+            modified_files: Vec::new(),
+        };
+        let budget = ContextBudget::for_window(128_000);
+        // Simulate original chat having a turn-2 user message at index 4 (sliced off for bg compaction).
+        let cached = build_cached_compaction_messages_with_last_user_pos(
+            &chat,
+            &plan,
+            WireProtocol::OpenAiCompletions,
+            &budget,
+            None,
+            Some(Some(4)),
+        );
+        assert!(
+            cached[1].get("reasoning_content").is_none(),
+            "historical turn-1 reasoning must stay stripped to preserve KV cache prefix"
+        );
     }
 }

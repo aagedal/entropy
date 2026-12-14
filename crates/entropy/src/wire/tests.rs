@@ -4548,3 +4548,40 @@ fn repetition_detector_handles_shifted_utf8_tail_and_window_eviction() {
         .expect("A/B cycle after eviction should trigger");
     assert_eq!(hit.kind, RepetitionKind::RepeatedLines);
 }
+
+#[test]
+fn gemini_schema_sanitizer_breaks_cyclic_refs_without_exponential_blowup() {
+    let cyclic_tool = json!({
+        "type": "function",
+        "function": {
+            "name": "query_tree",
+            "description": "Query recursive AST filter",
+            "parameters": {
+                "type": "object",
+                "$defs": {
+                    "Node": {
+                        "type": "object",
+                        "properties": {
+                            "left": { "$ref": "#/$defs/Node" },
+                            "right": { "$ref": "#/$defs/Node" },
+                            "val": { "type": "string" }
+                        }
+                    }
+                },
+                "properties": {
+                    "root": { "$ref": "#/$defs/Node" }
+                }
+            }
+        }
+    });
+    let req = build_gemini_request_for_window(
+        "gemini-2.5-pro",
+        &[json!({"role": "user", "content": "hi"})],
+        &[cyclic_tool],
+        None,
+        None,
+        crate::models::ReasoningEffort::Auto,
+        Some(1_000_000),
+    );
+    assert!(req["tools"][0]["functionDeclarations"][0].is_object());
+}
