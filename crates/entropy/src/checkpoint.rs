@@ -39,17 +39,13 @@ mod base64_snapshot_map {
     where
         S: Serializer,
     {
-        let encoded: BTreeMap<String, Option<String>> = map
-            .iter()
-            .map(|(path, bytes)| {
-                let key = path.to_string_lossy().into_owned();
-                let val = bytes
-                    .as_ref()
-                    .map(|b| base64::engine::general_purpose::STANDARD.encode(b));
-                (key, val)
-            })
-            .collect();
-        encoded.serialize(serializer)
+        serializer.collect_map(map.iter().map(|(path, bytes)| {
+            let key = path.to_string_lossy();
+            let val = bytes
+                .as_ref()
+                .map(|b| base64::engine::general_purpose::STANDARD.encode(b));
+            (key, val)
+        }))
     }
 
     pub fn deserialize<'de, D>(
@@ -238,32 +234,16 @@ enum CheckpointRead {
 
 fn read_checkpoint_regular_file(path: &Path) -> anyhow::Result<CheckpointRead> {
     use std::io::Read;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    let file = opts.open(path)?;
+    let file = match crate::fs_util::open_regular_file_nonblocking(path, true) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
+            return Ok(CheckpointRead::NotRegular);
+        }
+        Err(err) => return Err(err.into()),
+    };
     let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Ok(CheckpointRead::NotRegular);
-    }
     if meta.len() > MAX_CHECKPOINT_FILE_BYTES {
         return Ok(CheckpointRead::Oversized);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let fd = file.as_raw_fd();
-        // SAFETY: `fd` is a valid open file descriptor; clearing `O_NONBLOCK` after confirming regular file.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags >= 0 {
-            unsafe {
-                let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
-            }
-        }
     }
     let mut buf = Vec::with_capacity(meta.len() as usize);
     file.take(MAX_CHECKPOINT_FILE_BYTES + 1)
@@ -527,34 +507,55 @@ impl CheckpointRecorder {
     }
 
     /// Captures the current on-disk state of `path` if not already captured during this turn.
+    ///
+    /// Never holds the recorder mutexes across filesystem metadata or file-read I/O so concurrent
+    /// tool workers do not block one another while snapshotting large files.
     pub fn record_before_write(&self, path: &Path) {
+        {
+            let guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
+            let skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.contains_key(path) || skipped.contains(path) {
+                return;
+            }
+        }
+
+        enum Captured {
+            Snapshot(Option<Vec<u8>>),
+            Skip,
+        }
+
+        let captured = match std::fs::symlink_metadata(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Captured::Snapshot(None),
+            Err(_) => {
+                // Unreadable/permission error on an existing or indeterminate path: never record
+                // `None` (which would cause `/undo` to delete a pre-existing file).
+                Captured::Skip
+            }
+            Ok(meta) => {
+                if !meta.is_file() || meta.len() > MAX_CHECKPOINT_FILE_BYTES {
+                    Captured::Skip
+                } else {
+                    match read_checkpoint_regular_file(path) {
+                        Ok(CheckpointRead::Ok(bytes)) => Captured::Snapshot(Some(bytes)),
+                        Ok(CheckpointRead::Oversized | CheckpointRead::NotRegular) | Err(_) => {
+                            Captured::Skip
+                        }
+                    }
+                }
+            }
+        };
+
         let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let mut skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
         if guard.contains_key(path) || skipped.contains(path) {
             return;
         }
-        match std::fs::symlink_metadata(path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                guard.insert(path.to_path_buf(), None);
+        match captured {
+            Captured::Snapshot(bytes) => {
+                guard.insert(path.to_path_buf(), bytes);
             }
-            Err(_) => {
-                // Unreadable/permission error on an existing or indeterminate path: never record
-                // `None` (which would cause `/undo` to delete a pre-existing file).
+            Captured::Skip => {
                 skipped.insert(path.to_path_buf());
-            }
-            Ok(meta) => {
-                if !meta.is_file() || meta.len() > MAX_CHECKPOINT_FILE_BYTES {
-                    skipped.insert(path.to_path_buf());
-                    return;
-                }
-                match read_checkpoint_regular_file(path) {
-                    Ok(CheckpointRead::Ok(bytes)) => {
-                        guard.insert(path.to_path_buf(), Some(bytes));
-                    }
-                    Ok(CheckpointRead::Oversized | CheckpointRead::NotRegular) | Err(_) => {
-                        skipped.insert(path.to_path_buf());
-                    }
-                }
             }
         }
     }
@@ -577,9 +578,26 @@ impl CheckpointRecorder {
         guard.insert(path.to_path_buf(), original);
     }
 
-    /// Consumes the recorded snapshots into a [`TurnCheckpoint`], or `None` if no files changed.
+    /// Clones the recorded snapshots into a [`TurnCheckpoint`], or `None` if no files changed.
     pub fn finish(&self) -> Option<TurnCheckpoint> {
         let files = self.files.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if files.is_empty() {
+            return None;
+        }
+        Some(TurnCheckpoint {
+            turn_message_index: self.turn_message_index,
+            label: self.label.clone(),
+            files,
+        })
+    }
+
+    /// Moves the recorded snapshots out into a [`TurnCheckpoint`] without cloning file buffers,
+    /// or returns `None` if no files changed. Clears the recorder's internal maps.
+    pub fn take_finish(&self) -> Option<TurnCheckpoint> {
+        let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let mut skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
+        let files = std::mem::take(&mut *guard);
+        skipped.clear();
         if files.is_empty() {
             return None;
         }
@@ -861,6 +879,79 @@ mod tests {
         assert_eq!(mode, 0o444);
 
         let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_record_before_write_and_take_finish_preserve_first_snapshots() {
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("entropy-ckpt-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let paths: Vec<PathBuf> = (0..8)
+            .map(|i| {
+                let p = dir.join(format!("file_{i}.txt"));
+                std::fs::write(&p, format!("initial-{i}\n")).unwrap();
+                p
+            })
+            .collect();
+        let nonexistent = dir.join("brand_new.txt");
+
+        let rec = Arc::new(CheckpointRecorder::new(4, "concurrent turn"));
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let rec = Arc::clone(&rec);
+            let paths = paths.clone();
+            let nonexistent = nonexistent.clone();
+            handles.push(std::thread::spawn(move || {
+                for idx in 0..paths.len() {
+                    rec.record_before_write(&paths[(idx + t) % paths.len()]);
+                }
+                rec.record_before_write(&nonexistent);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let ckpt = rec.take_finish().expect("expected non-empty checkpoint");
+        assert_eq!(ckpt.file_count(), paths.len() + 1);
+        for (i, p) in paths.iter().enumerate() {
+            assert_eq!(
+                ckpt.files.get(p).and_then(|v| v.as_deref()),
+                Some(format!("initial-{i}\n").as_bytes())
+            );
+        }
+        assert_eq!(ckpt.files.get(&nonexistent), Some(&None));
+        // `take_finish` moved the map out and cleared the recorder.
+        assert!(rec.take_finish().is_none());
+        assert!(rec.finish().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_checkpoint_regular_file_handles_non_regular_paths_via_fs_util() {
+        let dir = std::env::temp_dir().join(format!("entropy-ckpt-nonreg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(matches!(
+            read_checkpoint_regular_file(&dir).unwrap(),
+            CheckpointRead::NotRegular
+        ));
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("target.txt");
+            std::fs::write(&target, "hello").unwrap();
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(read_checkpoint_regular_file(&link).is_err());
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

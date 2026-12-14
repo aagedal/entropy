@@ -120,7 +120,7 @@ pub use sandbox::{
 };
 pub use secrets::{
     MIN_MASKABLE_SECRET_LEN, PROVIDER_SECRET_ENV_VARS, SecretMasker, StreamingSecretMasker,
-    collect_config_secret_env_vars, strip_provider_env,
+    collect_config_direct_secrets, collect_config_secret_env_vars, strip_provider_env,
 };
 pub use skills::{Skill, SkillScope, format_skill_index};
 pub use subagent::{
@@ -136,9 +136,9 @@ pub use wire::{
     CacheHint, DEFAULT_STREAM_IDLE_TIMEOUT, MAIN_CACHE_SLOT, MIN_ANSWER_HEADROOM_TOKENS,
     RepetitionAbort, RepetitionChannel, RepetitionDetector, RepetitionKind, SUBAGENT_CACHE_SLOT,
     StreamOptions, StreamRepetitionGuard, answer_headroom_tokens, apply_cache_hints,
-    compute_thinking_budget, find_tool_parameters_schema, http_client, is_context_overflow_error,
-    repair_tool_arguments, repair_tool_arguments_with_schema, stream_chat_with_cache,
-    warm_prompt_cache,
+    clear_endpoint_capability_caches, compute_thinking_budget, find_tool_parameters_schema,
+    http_client, is_context_overflow_error, repair_tool_arguments,
+    repair_tool_arguments_with_schema, stream_chat_with_cache, warm_prompt_cache,
 };
 pub use tools::{
     BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry,

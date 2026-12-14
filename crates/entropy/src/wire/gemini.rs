@@ -377,32 +377,47 @@ fn is_empty_object_schema(schema: &Value) -> bool {
     }
 }
 
+const MAX_SCHEMA_DEPTH: usize = 24;
+
 fn has_empty_object_schema(schema: &Value) -> bool {
+    has_empty_object_schema_inner(schema, 0)
+}
+
+fn has_empty_object_schema_inner(schema: &Value, depth: usize) -> bool {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return false;
+    }
     if is_empty_object_schema(schema) {
         return true;
     }
     match schema {
         Value::Object(map) => {
             if let Some(Value::Object(props)) = map.get("properties")
-                && props.values().any(has_empty_object_schema)
+                && props
+                    .values()
+                    .any(|v| has_empty_object_schema_inner(v, depth + 1))
             {
                 return true;
             }
             if let Some(items) = map.get("items")
-                && has_empty_object_schema(items)
+                && has_empty_object_schema_inner(items, depth + 1)
             {
                 return true;
             }
             for key in ["anyOf", "oneOf", "allOf"] {
                 if let Some(Value::Array(arr)) = map.get(key)
-                    && arr.iter().any(has_empty_object_schema)
+                    && arr
+                        .iter()
+                        .any(|v| has_empty_object_schema_inner(v, depth + 1))
                 {
                     return true;
                 }
             }
             false
         }
-        Value::Array(arr) => arr.iter().any(has_empty_object_schema),
+        Value::Array(arr) => arr
+            .iter()
+            .any(|v| has_empty_object_schema_inner(v, depth + 1)),
         _ => false,
     }
 }
@@ -430,11 +445,11 @@ fn sanitize_gemini_schema_inner(
     defs: &serde_json::Map<String, Value>,
     depth: usize,
 ) -> Value {
-    const MAX_REF_DEPTH: usize = 16;
     match schema {
+        Value::Object(_) if depth >= MAX_SCHEMA_DEPTH => json!({}),
+        Value::Array(_) if depth >= MAX_SCHEMA_DEPTH => json!([]),
         Value::Object(map) => {
-            if depth < MAX_REF_DEPTH
-                && let Some(ref_str) = map.get("$ref").and_then(Value::as_str)
+            if let Some(ref_str) = map.get("$ref").and_then(Value::as_str)
                 && let Some(def_name) = ref_str
                     .strip_prefix("#/$defs/")
                     .or_else(|| ref_str.strip_prefix("#/definitions/"))
@@ -461,7 +476,7 @@ fn sanitize_gemini_schema_inner(
                     for (prop_name, prop_schema) in props {
                         clean_props.insert(
                             prop_name.clone(),
-                            sanitize_gemini_schema_inner(prop_schema, defs, depth),
+                            sanitize_gemini_schema_inner(prop_schema, defs, depth + 1),
                         );
                     }
                     clean.insert(k.clone(), Value::Object(clean_props));
@@ -494,13 +509,13 @@ fn sanitize_gemini_schema_inner(
                 ) {
                     continue;
                 }
-                clean.insert(k.clone(), sanitize_gemini_schema_inner(v, defs, depth));
+                clean.insert(k.clone(), sanitize_gemini_schema_inner(v, defs, depth + 1));
             }
             Value::Object(clean)
         }
         Value::Array(arr) => Value::Array(
             arr.iter()
-                .map(|item| sanitize_gemini_schema_inner(item, defs, depth))
+                .map(|item| sanitize_gemini_schema_inner(item, defs, depth + 1))
                 .collect(),
         ),
         other => other.clone(),

@@ -189,13 +189,6 @@ pub struct Chat {
     /// Seconds since 1970.
     pub created: u64,
     pub updated: u64,
-    pub messages: Vec<Value>,
-    /// Latest compaction checkpoint, if this chat was compacted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compaction: Option<Compaction>,
-    /// Persistent Stage 1 pruning epoch state so KV-cache prefixes stay stable across turns.
-    #[serde(default, skip_serializing_if = "PruneState::is_empty")]
-    pub prune_state: PruneState,
     /// Parent chat id when forked from an earlier chat (Pi-style branching).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
@@ -217,6 +210,13 @@ pub struct Chat {
     /// Cumulative completion tokens across turns in this session (persisted across resumes).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub session_completion_tokens: u64,
+    pub messages: Vec<Value>,
+    /// Latest compaction checkpoint, if this chat was compacted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<Compaction>,
+    /// Persistent Stage 1 pruning epoch state so KV-cache prefixes stay stable across turns.
+    #[serde(default, skip_serializing_if = "PruneState::is_empty")]
+    pub prune_state: PruneState,
 }
 
 fn is_zero_f64(v: &f64) -> bool {
@@ -291,8 +291,9 @@ impl ChatStore {
         Ok(serde_json::from_str(&raw)?)
     }
 
-    pub fn save(&self, chat: &mut Chat) -> anyhow::Result<()> {
+    fn prepare_chat_for_save(&self, chat: &mut Chat) -> anyhow::Result<PathBuf> {
         anyhow::ensure!(valid_id(&chat.id), "bad chat id");
+        let dir = self.folder(&chat.project)?;
         chat.updated = now();
         if chat.title == "New chat"
             && let Some(first) = chat
@@ -303,9 +304,25 @@ impl ChatStore {
         {
             chat.title = title(&first);
         }
-        let dir = self.folder(&chat.project)?;
-        write_private_json(&dir.join(format!("{}.json", chat.id)), chat)?;
+        Ok(dir.join(format!("{}.json", chat.id)))
+    }
+
+    pub fn save(&self, chat: &mut Chat) -> anyhow::Result<()> {
+        let path = self.prepare_chat_for_save(chat)?;
+        write_private_json(&path, chat)?;
         Ok(())
+    }
+
+    /// Async variant of [`Self::save`] that updates `chat.updated` (and derives a title when
+    /// still `"New chat"`) on the caller's `&mut Chat`, then offloads JSON serialization, atomic
+    /// temp-file write, `sync_all`, and rename onto Tokio's blocking pool so async worker threads
+    /// are never stalled by `fsync`.
+    pub async fn save_async(&self, chat: &mut Chat) -> anyhow::Result<()> {
+        let path = self.prepare_chat_for_save(chat)?;
+        let snapshot = chat.clone();
+        tokio::task::spawn_blocking(move || write_private_json(&path, &snapshot))
+            .await
+            .map_err(|e| anyhow::anyhow!("chat save task failed: {e}"))?
     }
 
     /// A project's top-level chats (excluding sub-agent child transcripts), most recently updated first.
@@ -480,9 +497,9 @@ impl ChatStore {
 
     /// Lists all persisted sub-agent child transcripts belonging to `parent_chat`, oldest first.
     ///
-    /// Streams only a lightweight header per file first (skipping `messages` without allocating
-    /// `serde_json::Value` trees or whole-file strings) so large unrelated top-level chats never
-    /// stall turn startup.
+    /// Reads only a lightweight prefix/header per file first (stopping before `messages` on
+    /// newly saved chats and skipping `messages` without allocating `serde_json::Value` trees on
+    /// legacy chats) so large unrelated top-level chats never stall turn startup.
     pub fn list_children(&self, project: &str, parent_chat: &str) -> Vec<Chat> {
         use std::io::{Seek as _, SeekFrom};
 
@@ -495,9 +512,8 @@ impl ChatStore {
             .flatten()
             .filter(|e| is_chat_json_path(&e.path()))
             .filter_map(|e| {
-                let file = std::fs::File::open(e.path()).ok()?;
-                let mut reader = std::io::BufReader::new(file);
-                let header = serde_json::from_reader::<_, ChildParentHeader>(&mut reader).ok()?;
+                let mut file = std::fs::File::open(e.path()).ok()?;
+                let header = read_child_parent_header(&mut file)?;
                 let matches = header
                     .subagent
                     .as_ref()
@@ -505,8 +521,8 @@ impl ChatStore {
                 if !matches {
                     return None;
                 }
-                reader.seek(SeekFrom::Start(0)).ok()?;
-                serde_json::from_reader::<_, Chat>(reader).ok()
+                file.seek(SeekFrom::Start(0)).ok()?;
+                serde_json::from_reader::<_, Chat>(std::io::BufReader::new(file)).ok()
             })
             .filter(|c| {
                 c.subagent
@@ -519,11 +535,52 @@ impl ChatStore {
     }
 
     /// Marks any persisted child sub-agent chats for `parent_chat` that were left in `"running"`
-    /// state (e.g. after a crash or unclean exit) as `"interrupted"`, repairs any dangling tool
-    /// calls in their transcripts, and saves them back to disk.
+    /// or `"synthesizing"` state (e.g. after a crash or unclean exit) as `"interrupted"`, repairs
+    /// any dangling tool calls in their transcripts, and saves them back to disk.
+    ///
+    /// Checks [`ChildParentHeader`] first so completed/interrupted children are skipped without
+    /// seeking to byte 0 or deserializing their full `Chat` transcript.
     pub fn reconcile_orphaned_subagents(&self, project: &str, parent_chat: &str) -> usize {
+        use std::io::{Seek as _, SeekFrom};
+
+        let Ok(dir) = self.folder(project) else {
+            return 0;
+        };
         let mut repaired = 0usize;
-        for mut child in self.list_children(project, parent_chat) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if !is_chat_json_path(&path) {
+                continue;
+            }
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let Some(header) = read_child_parent_header(&mut file) else {
+                continue;
+            };
+            let Some(meta) = header.subagent.as_ref() else {
+                continue;
+            };
+            if meta.parent_chat != parent_chat {
+                continue;
+            }
+            // Only children still in an active state (or legacy children with missing status)
+            // require full transcript inspection and repair.
+            let needs_check = matches!(
+                meta.status.as_deref(),
+                None | Some("running" | "synthesizing")
+            );
+            if !needs_check {
+                continue;
+            }
+            if file.seek(SeekFrom::Start(0)).is_err() {
+                continue;
+            }
+            let Ok(mut child) =
+                serde_json::from_reader::<_, Chat>(std::io::BufReader::new(file))
+            else {
+                continue;
+            };
             let was_running = child
                 .subagent
                 .as_ref()
@@ -560,12 +617,39 @@ impl ChatStore {
 
     /// Finds the persisted sub-agent child chat for a given `(parent_chat, call_id)`.
     pub fn find_child_by_call(&self, project: &str, parent_chat: &str, call_id: &str) -> Option<Chat> {
-        self.list_children(project, parent_chat)
+        use std::io::{Seek as _, SeekFrom};
+
+        let dir = self.folder(project).ok()?;
+        let mut matches: Vec<Chat> = std::fs::read_dir(dir)
             .into_iter()
-            .find(|c| c.subagent.as_ref().is_some_and(|m| m.call_id == call_id))
+            .flatten()
+            .flatten()
+            .filter(|e| is_chat_json_path(&e.path()))
+            .filter_map(|e| {
+                let mut file = std::fs::File::open(e.path()).ok()?;
+                let header = read_child_parent_header(&mut file)?;
+                let meta = header.subagent.as_ref()?;
+                if meta.parent_chat != parent_chat || meta.call_id != call_id {
+                    return None;
+                }
+                file.seek(SeekFrom::Start(0)).ok()?;
+                serde_json::from_reader::<_, Chat>(std::io::BufReader::new(file)).ok()
+            })
+            .filter(|c| {
+                c.subagent
+                    .as_ref()
+                    .is_some_and(|m| m.parent_chat == parent_chat && m.call_id == call_id)
+            })
+            .collect();
+        matches.sort_by_key(|c| (c.created, c.id.clone()));
+        matches.into_iter().next()
     }
 
     /// Loads persisted per-turn file checkpoints for `chat_id` (empty if none exist or unreadable).
+    ///
+    /// On non-`NotFound` read or JSON parse errors, logs a warning and backs up corrupt sidecar
+    /// files (`*.checkpoints.json.corrupt.<ts>`) so subsequent `save_checkpoints` calls do not
+    /// silently overwrite and permanently destroy `/undo` history.
     pub fn load_checkpoints(&self, project: &str, chat_id: &str) -> Vec<TurnCheckpoint> {
         if !valid_id(chat_id) {
             return Vec::new();
@@ -574,10 +658,33 @@ impl ChatStore {
             return Vec::new();
         };
         let path = dir.join(format!("{chat_id}.checkpoints.json"));
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Vec<TurnCheckpoint>>(&raw).ok())
-            .unwrap_or_default()
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to read checkpoints sidecar"
+                );
+                if err.kind() == std::io::ErrorKind::InvalidData {
+                    backup_corrupt_checkpoints_file(&path);
+                }
+                return Vec::new();
+            }
+        };
+        match serde_json::from_str::<Vec<TurnCheckpoint>>(&raw) {
+            Ok(ckpts) => ckpts,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "corrupt checkpoints sidecar; backing up before resetting"
+                );
+                backup_corrupt_checkpoints_file(&path);
+                Vec::new()
+            }
+        }
     }
 
     /// Persists per-turn file checkpoints for `chat_id` (retaining at most the newest 50 turns).
@@ -818,6 +925,10 @@ impl Chat {
     where
         F: Fn(&ToolCall) -> ReplayPolicy,
     {
+        if !has_dangling_tool_calls(&self.messages) {
+            return ReconcileReport::default();
+        }
+
         let mut report = ReconcileReport::default();
         let mut rebuilt = Vec::with_capacity(self.messages.len());
         let mut new_before_index = self.compaction.as_ref().map(|c| c.before_index);
@@ -941,17 +1052,165 @@ pub(crate) fn extract_tool_calls_from_message(msg: &Value) -> Vec<ToolCall> {
         .collect()
 }
 
-/// Lightweight streaming header used by [`ChatStore::list_children`] to check
-/// `subagent.parent_chat` while skipping `messages` without allocating JSON trees.
+/// Fast read-only scan checking whether any assistant message has an unanswered `tool_call`.
+/// Avoids allocating `rebuilt` or cloning `serde_json::Value` messages on clean transcripts.
+fn has_dangling_tool_calls(messages: &[Value]) -> bool {
+    let len = messages.len();
+    let mut i = 0usize;
+    while i < len {
+        if messages[i]["role"].as_str() != Some("assistant") {
+            i += 1;
+            continue;
+        }
+        let Some(calls) = messages[i]["tool_calls"].as_array() else {
+            i += 1;
+            continue;
+        };
+        let mut call_ids = calls
+            .iter()
+            .filter_map(|c| c["id"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .peekable();
+        if call_ids.peek().is_none() {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut answered: HashSet<&str> = HashSet::new();
+        while j < len && messages[j]["role"].as_str() == Some("tool") {
+            if let Some(id) = messages[j]["tool_call_id"].as_str() {
+                answered.insert(id);
+            }
+            j += 1;
+        }
+        if call_ids.any(|id| !answered.contains(id)) {
+            return true;
+        }
+        i = j;
+    }
+    false
+}
+
+fn backup_corrupt_checkpoints_file(path: &Path) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CORRUPT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let ts = now();
+    let mut backup = path.with_file_name(format!("{file_name}.corrupt.{ts}"));
+    if backup.exists() {
+        let seq = CORRUPT_SEQ.fetch_add(1, Ordering::Relaxed);
+        backup = path.with_file_name(format!("{file_name}.corrupt.{ts}.{seq}"));
+    }
+    if let Err(err) = std::fs::rename(path, &backup) {
+        tracing::warn!(
+            path = %path.display(),
+            backup = %backup.display(),
+            error = %err,
+            "failed to back up corrupt checkpoints sidecar"
+        );
+    }
+}
+
+/// Maximum prefix scanned for top-level `"subagent"` before falling back to full streaming parse.
+const CHILD_HEADER_PREFIX_BYTES: usize = 8 * 1024;
+
+/// Lightweight header used by [`ChatStore::list_children`], [`ChatStore::reconcile_orphaned_subagents`],
+/// and [`ChatStore::find_child_by_call`] to inspect `subagent` metadata without allocating JSON trees.
 #[derive(Deserialize)]
 struct ChildParentHeader {
     #[serde(default)]
-    subagent: Option<SubagentParentOnly>,
+    subagent: Option<SubagentHeader>,
 }
 
 #[derive(Deserialize)]
-struct SubagentParentOnly {
+struct SubagentHeader {
     parent_chat: String,
+    #[serde(default)]
+    call_id: String,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+/// Scans top-level JSON keys from a small prefix buffer so newly saved subagent chats (which
+/// serialize `subagent` before `messages`) return immediately without ever reading or lexing
+/// multi-MB `messages`. Returns `None` when the prefix is inconclusive (e.g. legacy files where
+/// `subagent` follows `messages`, or headers larger than 8 KiB) so the caller falls back to full
+/// streaming deserialization.
+fn scan_child_header_prefix(slice: &[u8]) -> Option<ChildParentHeader> {
+    let skip_ws = |mut pos: usize| -> usize {
+        while pos < slice.len() && matches!(slice[pos], b' ' | b'\t' | b'\r' | b'\n') {
+            pos += 1;
+        }
+        pos
+    };
+    let mut pos = skip_ws(0);
+    if slice.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+    loop {
+        pos = skip_ws(pos);
+        match slice.get(pos) {
+            Some(b'}') => return Some(ChildParentHeader { subagent: None }),
+            Some(b'"') => {}
+            _ => return None,
+        }
+        let mut key_stream = serde_json::Deserializer::from_slice(&slice[pos..]).into_iter::<String>();
+        let key = key_stream.next()?.ok()?;
+        pos += key_stream.byte_offset();
+        pos = skip_ws(pos);
+        if slice.get(pos) != Some(&b':') {
+            return None;
+        }
+        pos += 1;
+        pos = skip_ws(pos);
+        if pos >= slice.len() {
+            return None;
+        }
+        if key == "subagent" {
+            let mut val_stream = serde_json::Deserializer::from_slice(&slice[pos..])
+                .into_iter::<Option<SubagentHeader>>();
+            let subagent = val_stream.next()?.ok()?;
+            return Some(ChildParentHeader { subagent });
+        }
+        if key == "messages" {
+            // `subagent` did not appear before `messages`; fall back so legacy files with
+            // `subagent` serialized after `messages` are still discovered accurately.
+            return None;
+        }
+        let mut val_stream = serde_json::Deserializer::from_slice(&slice[pos..])
+            .into_iter::<serde::de::IgnoredAny>();
+        val_stream.next()?.ok()?;
+        pos += val_stream.byte_offset();
+        pos = skip_ws(pos);
+        match slice.get(pos) {
+            Some(b',') => pos += 1,
+            Some(b'}') => return Some(ChildParentHeader { subagent: None }),
+            _ => return None,
+        }
+    }
+}
+
+fn read_child_parent_header(file: &mut std::fs::File) -> Option<ChildParentHeader> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let mut prefix = [0u8; CHILD_HEADER_PREFIX_BYTES];
+    let mut filled = 0usize;
+    while filled < prefix.len() {
+        match file.read(&mut prefix[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if let Some(header) = scan_child_header_prefix(&prefix[..filled]) {
+        return Some(header);
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    serde_json::from_reader::<_, ChildParentHeader>(std::io::BufReader::new(file)).ok()
 }
 
 /// Lightweight header representation used by [`ChatStore::list`] to avoid allocating full
@@ -1195,21 +1454,94 @@ fn extract_searchable_message_text(content: &Value) -> String {
     }
 }
 
+/// Zero-allocation ASCII case-insensitive substring search returning the matching byte offset.
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return Some(0);
+    }
+    let h = haystack.as_bytes();
+    if n.len() > h.len() {
+        return None;
+    }
+    let first_lo = n[0].to_ascii_lowercase();
+    let first_hi = n[0].to_ascii_uppercase();
+    let limit = h.len() - n.len();
+    let mut i = 0usize;
+    while i <= limit {
+        let b = h[i];
+        if (b == first_lo || b == first_hi) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
 /// Builds a single-line UTF-8-safe snippet of up to `max_chars` characters centered
 /// around the first case-insensitive occurrence of `anchor` in `text`.
+///
+/// Locates the match byte offset on `&text` first and normalizes only a bounded byte window
+/// around the match so large tool outputs (100 KiB+) do not allocate full `Vec<char>` copies.
 fn build_search_snippet(text: &str, anchor: &str, max_chars: usize) -> String {
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 {
+        return String::new();
+    }
+    let match_byte = find_ascii_case_insensitive(text, anchor)
+        .or_else(|| {
+            anchor
+                .split_whitespace()
+                .next()
+                .and_then(|tok| find_ascii_case_insensitive(text, tok))
+        })
+        .unwrap_or(0);
+
+    let window_margin = max_chars.saturating_mul(8).max(512);
+    let win_start = floor_char_boundary(text, match_byte.saturating_sub(window_margin));
+    let win_end = ceil_char_boundary(
+        text,
+        match_byte
+            .saturating_add(anchor.len())
+            .saturating_add(window_margin),
+    );
+    let has_before = text[..win_start].chars().any(|c| !c.is_whitespace());
+    let has_after = text[win_end..].chars().any(|c| !c.is_whitespace());
+
+    let normalized = text[win_start..win_end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let chars: Vec<char> = normalized.chars().collect();
-    if chars.len() <= max_chars {
+    if chars.len() <= max_chars && !has_before && !has_after {
         return normalized;
     }
-    let anchor_lower = anchor.to_ascii_lowercase();
-    let norm_lower = normalized.to_ascii_lowercase();
-    let match_char_idx = norm_lower
-        .find(&anchor_lower)
+    let anchor_norm = anchor.split_whitespace().collect::<Vec<_>>().join(" ");
+    let match_char_idx = find_ascii_case_insensitive(&normalized, &anchor_norm)
+        .or_else(|| {
+            anchor_norm
+                .split_whitespace()
+                .next()
+                .and_then(|tok| find_ascii_case_insensitive(&normalized, tok))
+        })
         .map(|byte_idx| normalized[..byte_idx].chars().count())
         .unwrap_or(0);
-    let anchor_chars = anchor.chars().count();
+    let anchor_chars = anchor_norm.chars().count();
     let half = max_chars.saturating_sub(anchor_chars) / 2;
     let mut start = match_char_idx.saturating_sub(half);
     if start + max_chars > chars.len() {
@@ -1217,8 +1549,8 @@ fn build_search_snippet(text: &str, anchor: &str, max_chars: usize) -> String {
     }
     let end = (start + max_chars).min(chars.len());
     let slice: String = chars[start..end].iter().collect();
-    let prefix = if start > 0 { "…" } else { "" };
-    let suffix = if end < chars.len() { "…" } else { "" };
+    let prefix = if start > 0 || has_before { "…" } else { "" };
+    let suffix = if end < chars.len() || has_after { "…" } else { "" };
     format!("{prefix}{}{suffix}", slice.trim())
 }
 
@@ -1583,5 +1915,243 @@ mod tests {
         assert_eq!(regex_hits[0].chat_id, c1.id);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chat_serializes_metadata_before_messages_and_scans_prefix_for_new_and_legacy_headers() {
+        use std::io::Seek as _;
+
+        let root = std::env::temp_dir().join(format!("entropy-header-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ChatStore::in_data_dir(&root);
+
+        let mut child = Chat::new_subagent("p1", "parent01", "call_big", "Explore", "Big scan", "local");
+        child.messages.push(json!({
+            "role": "assistant",
+            "content": "x".repeat(120_000),
+        }));
+        store.save(&mut child).unwrap();
+
+        let child_path = root.join("chats/p1").join(format!("{}.json", child.id));
+        let raw = std::fs::read_to_string(&child_path).unwrap();
+        let sub_pos = raw.find("\"subagent\"").expect("missing subagent field");
+        let msg_pos = raw.find("\"messages\"").expect("missing messages field");
+        assert!(
+            sub_pos < msg_pos,
+            "expected subagent ({sub_pos}) before messages ({msg_pos})"
+        );
+
+        let mut f = std::fs::File::open(&child_path).unwrap();
+        let header = read_child_parent_header(&mut f).expect("prefix scan should parse header");
+        let meta = header.subagent.expect("subagent metadata expected");
+        assert_eq!(meta.parent_chat, "parent01");
+        assert_eq!(meta.call_id, "call_big");
+        assert_eq!(meta.status.as_deref(), Some("running"));
+        let pos = f.stream_position().unwrap() as usize;
+        assert!(
+            pos <= CHILD_HEADER_PREFIX_BYTES,
+            "header scan read {pos} bytes (should stop in prefix before 120KB messages)"
+        );
+
+        // Legacy-order file where `subagent` appears AFTER large `messages` must still parse.
+        let legacy_path = root.join("chats/p1/legacy01.json");
+        let legacy_json = json!({
+            "id": "legacy01",
+            "project": "p1",
+            "title": "Legacy child",
+            "created": 100,
+            "updated": 100,
+            "messages": [{"role": "assistant", "content": "y".repeat(20_000)}],
+            "subagent": {
+                "parent_chat": "parent01",
+                "call_id": "call_legacy",
+                "role": "Explore",
+                "model": "local",
+                "status": "completed"
+            }
+        });
+        std::fs::write(&legacy_path, serde_json::to_string(&legacy_json).unwrap()).unwrap();
+        let mut lf = std::fs::File::open(&legacy_path).unwrap();
+        let legacy_header = read_child_parent_header(&mut lf).expect("legacy fallback should parse");
+        let legacy_meta = legacy_header.subagent.expect("legacy subagent expected");
+        assert_eq!(legacy_meta.parent_chat, "parent01");
+        assert_eq!(legacy_meta.call_id, "call_legacy");
+        assert_eq!(legacy_meta.status.as_deref(), Some("completed"));
+        assert!(store.find_child_by_call("p1", "parent01", "call_legacy").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_orphaned_subagents_skips_completed_and_interrupted_children() {
+        let root = std::env::temp_dir().join(format!("entropy-orphan-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ChatStore::in_data_dir(&root);
+
+        let mut parent = Chat::new("p1");
+        store.save(&mut parent).unwrap();
+
+        // Completed child: must be skipped without rewriting.
+        let mut completed = Chat::new_subagent("p1", &parent.id, "call_done", "Explore", "Done", "local");
+        completed.subagent.as_mut().unwrap().status = Some("completed".into());
+        store.save(&mut completed).unwrap();
+        let completed_path = root.join("chats/p1").join(format!("{}.json", completed.id));
+        let completed_before = std::fs::read(&completed_path).unwrap();
+
+        // Already-interrupted child: must also be skipped without rewriting.
+        let mut interrupted = Chat::new_subagent("p1", &parent.id, "call_int", "Explore", "Int", "local");
+        interrupted.subagent.as_mut().unwrap().status = Some("interrupted".into());
+        store.save(&mut interrupted).unwrap();
+        let interrupted_path = root.join("chats/p1").join(format!("{}.json", interrupted.id));
+        let interrupted_before = std::fs::read(&interrupted_path).unwrap();
+
+        // Synthesizing child with dangling tool call: must be reconciled and marked interrupted.
+        let mut synth = Chat::new_subagent("p1", &parent.id, "call_synth", "Explore", "Synth", "local");
+        synth.subagent.as_mut().unwrap().status = Some("synthesizing".into());
+        synth.messages.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+        }));
+        store.save(&mut synth).unwrap();
+
+        // Legacy child with `status: None` and dangling tool call: must still repair transcript.
+        let mut legacy = Chat::new_subagent("p1", &parent.id, "call_none", "Explore", "Legacy", "local");
+        legacy.subagent.as_mut().unwrap().status = None;
+        legacy.messages.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+        }));
+        store.save(&mut legacy).unwrap();
+
+        assert_eq!(store.reconcile_orphaned_subagents("p1", &parent.id), 1);
+        assert_eq!(std::fs::read(&completed_path).unwrap(), completed_before);
+        assert_eq!(std::fs::read(&interrupted_path).unwrap(), interrupted_before);
+
+        let synth_after = store.find_child_by_call("p1", &parent.id, "call_synth").unwrap();
+        assert_eq!(synth_after.subagent.as_ref().unwrap().status.as_deref(), Some("interrupted"));
+        assert!(synth_after.dangling_tool_calls().is_empty());
+
+        let legacy_after = store.find_child_by_call("p1", &parent.id, "call_none").unwrap();
+        assert!(legacy_after.dangling_tool_calls().is_empty());
+
+        // Second pass finds nothing left to repair.
+        assert_eq!(store.reconcile_orphaned_subagents("p1", &parent.id), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_interrupted_fast_path_leaves_clean_chat_unchanged() {
+        let mut chat = Chat::new("p1");
+        chat.messages = vec![
+            json!({"role": "user", "content": "hi"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+            json!({"role": "assistant", "content": "done"}),
+        ];
+        chat.set_compaction(2, "Summary".into());
+        let before = chat.messages.clone();
+
+        let report = chat.reconcile_interrupted();
+        assert!(report.is_empty());
+        assert_eq!(chat.messages, before);
+        assert_eq!(chat.compaction.as_ref().unwrap().before_index, 2);
+    }
+
+    #[tokio::test]
+    async fn save_async_updates_metadata_derives_title_and_persists() {
+        let root = std::env::temp_dir().join(format!("entropy-save-async-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ChatStore::in_data_dir(&root);
+
+        let mut chat = Chat::new("p1");
+        chat.updated = 0;
+        chat.messages.push(json!({"role": "user", "content": "Investigate async chat persistence"}));
+        store.save_async(&mut chat).await.unwrap();
+
+        assert!(chat.updated > 0);
+        assert_eq!(chat.title, "Investigate async chat persistence");
+        let loaded = store.load("p1", &chat.id).unwrap();
+        assert_eq!(loaded.title, chat.title);
+        assert_eq!(loaded.updated, chat.updated);
+        assert_eq!(loaded.messages.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_checkpoints_backs_up_corrupt_sidecar_instead_of_silently_losing_it() {
+        let root = std::env::temp_dir().join(format!("entropy-corrupt-ckpt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ChatStore::in_data_dir(&root);
+
+        let mut chat = Chat::new("p1");
+        store.save(&mut chat).unwrap();
+        let sidecar = root.join("chats/p1").join(format!("{}.checkpoints.json", chat.id));
+        let corrupt_payload = "{not valid json [[[";
+        std::fs::write(&sidecar, corrupt_payload).unwrap();
+
+        // Loading corrupt sidecar returns empty AND moves corrupt file to a `.corrupt.*` backup.
+        let loaded = store.load_checkpoints("p1", &chat.id);
+        assert!(loaded.is_empty());
+        assert!(!sidecar.exists(), "corrupt sidecar should be moved aside");
+
+        let backups: Vec<PathBuf> = std::fs::read_dir(root.join("chats/p1"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&format!("{}.checkpoints.json.corrupt.", chat.id)))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "expected exactly one corrupt backup file");
+        assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), corrupt_payload);
+
+        // Saving new checkpoints succeeds while preserving the corrupt backup file.
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(PathBuf::from("/tmp/a.rs"), Some(b"ok".to_vec()));
+        let fresh = TurnCheckpoint {
+            turn_message_index: 0,
+            label: "fresh".into(),
+            files,
+        };
+        store
+            .save_checkpoints("p1", &chat.id, std::slice::from_ref(&fresh))
+            .unwrap();
+        assert_eq!(store.load_checkpoints("p1", &chat.id), vec![fresh]);
+        assert!(backups[0].exists(), "backup must remain preserved after save_checkpoints");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_search_snippet_handles_large_text_and_multibyte_utf8() {
+        let padding = "αβγ─ ".repeat(20_000); // > 160 KiB multi-byte UTF-8
+        let middle = format!("{padding}IMPORTANT_NEEDLE_TOKEN{padding}");
+        let snip = build_search_snippet(&middle, "important_needle_token", 120);
+        assert!(snip.contains("IMPORTANT_NEEDLE_TOKEN"), "snippet: {snip}");
+        assert!(snip.starts_with('…') && snip.ends_with('…'), "snippet: {snip}");
+        assert!(snip.chars().count() <= 122, "snippet too long: {}", snip.chars().count());
+
+        let at_start = format!("TargetStartToken {padding}");
+        let start_snip = build_search_snippet(&at_start, "targetstarttoken", 80);
+        assert!(start_snip.starts_with("TargetStartToken"), "snippet: {start_snip}");
+        assert!(start_snip.ends_with('…'), "snippet: {start_snip}");
+
+        let at_end = format!("{padding} TargetEndToken");
+        let end_snip = build_search_snippet(&at_end, "targetendtoken", 80);
+        assert!(end_snip.starts_with('…'), "snippet: {end_snip}");
+        assert!(end_snip.ends_with("TargetEndToken"), "snippet: {end_snip}");
+
+        assert_eq!(build_search_snippet("short text", "short", 0), "");
+        assert_eq!(build_search_snippet("  hello   \n  world ", "world", 50), "hello world");
     }
 }

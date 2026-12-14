@@ -345,7 +345,7 @@ pub fn save_cached_calibrator(url: &str, model: &str, calibrator: TokenCalibrato
 
 /// Persistent pruning epoch state keeping pruned prefixes byte-for-byte stable
 /// across consecutive steps and user turns so `llama-server` / MLX retain their KV cache prefix.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct PruneState {
     /// `tool_call_id`s already stubbed in previous epochs.
     #[serde(default)]
@@ -356,12 +356,27 @@ pub struct PruneState {
     /// Number of discrete pruning epochs triggered so far.
     #[serde(default)]
     pub epoch: usize,
+    /// In-memory cache of generated stub strings keyed by unique `tool_call_id` so subsequent
+    /// steps reuse already-built stubs without re-parsing tool metadata or re-scanning output lines.
+    #[serde(skip)]
+    stub_cache: HashMap<String, String>,
 }
+
+impl PartialEq for PruneState {
+    fn eq(&self, other: &Self) -> bool {
+        self.pruned_call_ids == other.pruned_call_ids
+            && self.pruned_reasoning_call_ids == other.pruned_reasoning_call_ids
+            && self.epoch == other.epoch
+    }
+}
+
+impl Eq for PruneState {}
 
 impl PruneState {
     pub fn reset(&mut self) {
         self.pruned_call_ids.clear();
         self.pruned_reasoning_call_ids.clear();
+        self.stub_cache.clear();
         self.epoch = 0;
     }
 
@@ -383,6 +398,7 @@ impl PruneState {
     /// (used when branching/forking or compacting a chat).
     pub fn retain_existing_calls(&mut self, messages: &[Value]) {
         if self.pruned_call_ids.is_empty() && self.pruned_reasoning_call_ids.is_empty() {
+            self.stub_cache.clear();
             return;
         }
         let present_tools: BTreeSet<&str> = messages
@@ -392,6 +408,8 @@ impl PruneState {
             .collect();
         self.pruned_call_ids
             .retain(|id| present_tools.contains(id.as_str()));
+        self.stub_cache
+            .retain(|id, _| self.pruned_call_ids.contains(id));
 
         let present_reasoning: BTreeSet<&str> = messages
             .iter()
@@ -626,6 +644,28 @@ pub fn active_messages(chat: &Chat) -> Vec<Value> {
     active_messages_for_wire(chat, WireProtocol::OpenAiCompletions)
 }
 
+/// Returns `true` only when `summary` already contains a line-anchored `<tag> ... </tag>`
+/// section (opening `<tag>` on its own trimmed line followed by `</tag>` on a later trimmed line),
+/// so inline prose mentioning `<read_files>` / `<tasks>` never suppresses harness metadata blocks.
+fn has_xml_section(summary: &str, tag: &str) -> bool {
+    let mut saw_open = false;
+    for line in summary.lines() {
+        let trimmed = line.trim();
+        if !saw_open {
+            if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+                && inner == tag
+            {
+                saw_open = true;
+            }
+        } else if let Some(inner) = trimmed.strip_prefix("</").and_then(|s| s.strip_suffix('>'))
+            && inner == tag
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn build_compaction_summary_message(chat: &Chat) -> (usize, Option<Value>) {
     match &chat.compaction {
         Some(Compaction {
@@ -640,7 +680,7 @@ fn build_compaction_summary_message(chat: &Chat) -> (usize, Option<Value>) {
             let start = (*before_index).min(chat.messages.len());
             let mut body = String::from("[Conversation summary of earlier turns — continue from here]");
             if let Some(pinned) = pinned_user_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                && !summary.contains("<user_request>")
+                && !has_xml_section(summary, "user_request")
             {
                 body.push_str("\n\n<user_request>\n");
                 body.push_str(pinned);
@@ -648,17 +688,17 @@ fn build_compaction_summary_message(chat: &Chat) -> (usize, Option<Value>) {
             }
             body.push_str("\n\n");
             body.push_str(summary);
-            if !read_files.is_empty() && !summary.contains("<read_files>") {
+            if !read_files.is_empty() && !has_xml_section(summary, "read_files") {
                 body.push_str("\n\n<read_files>\n");
                 body.push_str(&read_files.join("\n"));
                 body.push_str("\n</read_files>");
             }
-            if !modified_files.is_empty() && !summary.contains("<modified_files>") {
+            if !modified_files.is_empty() && !has_xml_section(summary, "modified_files") {
                 body.push_str("\n\n<modified_files>\n");
                 body.push_str(&modified_files.join("\n"));
                 body.push_str("\n</modified_files>");
             }
-            if !tasks.is_empty() && !summary.contains("<tasks>") {
+            if !tasks.is_empty() && !has_xml_section(summary, "tasks") {
                 body.push_str("\n\n<tasks>\n");
                 body.push_str(&crate::chat::format_task_list(tasks));
                 body.push_str("\n</tasks>");
@@ -1436,6 +1476,38 @@ pub(crate) fn apply_pruning_epoch_with_calibrator(
     apply_pruning_epoch_with_observed(system, messages, tools, budget, state, calibrator, None)
 }
 
+fn is_prunable_tool_content(content: &Value) -> bool {
+    match content {
+        Value::String(s) => !is_pruned_stub(s),
+        Value::Array(parts) => {
+            let mut first_text: Option<&str> = None;
+            let mut multiple_text = false;
+            for part in parts {
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    if first_text.is_none() {
+                        first_text = Some(t);
+                    } else {
+                        multiple_text = true;
+                    }
+                } else if matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("image_url" | "input_image")
+                ) {
+                    return true;
+                }
+            }
+            let Some(first) = first_text else {
+                return false;
+            };
+            if !multiple_text {
+                return !first.is_empty() && !is_pruned_stub(first);
+            }
+            tool_content_for_pruning(content).is_some()
+        }
+        _ => false,
+    }
+}
+
 /// Deterministically re-applies already-pruned tool output stubs and pruned assistant
 /// `reasoning_content` removals from `state` onto `messages` without opening a new pruning epoch.
 pub fn reapply_existing_pruning_stubs(
@@ -1443,42 +1515,89 @@ pub fn reapply_existing_pruning_stubs(
     budget: &ContextBudget,
     state: &PruneState,
 ) -> usize {
-    reapply_existing_pruning_stubs_detailed(messages, budget, state).0
+    if state.pruned_call_ids.is_empty() && state.pruned_reasoning_call_ids.is_empty() {
+        return 0;
+    }
+    let tool_indices: Vec<usize> = if state.pruned_call_ids.is_empty() {
+        Vec::new()
+    } else {
+        messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (m["role"].as_str() == Some("tool")).then_some(i))
+            .collect()
+    };
+    let asst_indices: Vec<usize> = if state.pruned_reasoning_call_ids.is_empty() {
+        Vec::new()
+    } else {
+        messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| assistant_reasoning_key(m).map(|_| i))
+            .collect()
+    };
+    let mut meta_by_idx = None;
+    reapply_existing_pruning_stubs_detailed(
+        messages,
+        budget,
+        state,
+        &tool_indices,
+        &asst_indices,
+        &mut meta_by_idx,
+        None,
+    )
+    .0
 }
 
 fn reapply_existing_pruning_stubs_detailed(
     messages: &mut [Value],
     budget: &ContextBudget,
     state: &PruneState,
+    tool_indices: &[usize],
+    asst_indices: &[usize],
+    meta_by_idx: &mut Option<Vec<Option<ToolCallMeta>>>,
+    mut new_stub_cache_entries: Option<&mut Vec<(String, String)>>,
 ) -> (usize, usize) {
     let mut total_stubbed = 0usize;
-    if !state.pruned_call_ids.is_empty() {
-        let tool_indices: Vec<usize> = messages
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| (m["role"].as_str() == Some("tool")).then_some(i))
-            .collect();
+    if !state.pruned_call_ids.is_empty() && !tool_indices.is_empty() {
         let cutoff = tool_indices.len().saturating_sub(budget.keep_recent_tools);
         let protected_start_idx = tool_indices.get(cutoff).copied().unwrap_or(usize::MAX);
         let mut id_counts: HashMap<String, usize> = HashMap::new();
-        for &idx in &tool_indices {
+        for &idx in tool_indices {
             if let Some(call_id) = messages[idx]["tool_call_id"].as_str() {
                 *id_counts.entry(call_id.to_string()).or_insert(0) += 1;
             }
         }
-        let meta_by_idx = build_tool_call_meta_by_index(messages);
-        for &idx in &tool_indices {
+        for &idx in tool_indices {
             let Some(call_id) = messages[idx]["tool_call_id"].as_str() else {
                 continue;
             };
             if !state.pruned_call_ids.contains(call_id) {
                 continue;
             }
-            if idx >= protected_start_idx && id_counts.get(call_id).copied().unwrap_or(0) > 1 {
+            let count = id_counts.get(call_id).copied().unwrap_or(0);
+            if idx >= protected_start_idx && count > 1 {
+                continue;
+            }
+            // Reuse cached stub directly for unique call IDs without building tool metadata or
+            // re-scanning tool output content.
+            if count == 1
+                && let Some(cached_stub) = state.stub_cache.get(call_id)
+            {
+                if is_prunable_tool_content(&messages[idx]["content"]) {
+                    messages[idx]["content"] = Value::String(cached_stub.clone());
+                    total_stubbed += 1;
+                }
                 continue;
             }
             if let Some((content, _)) = tool_content_for_pruning(&messages[idx]["content"]) {
-                let stub = format_pruned_stub(meta_by_idx[idx].as_ref(), &content);
+                let meta = meta_by_idx.get_or_insert_with(|| build_tool_call_meta_by_index(messages));
+                let stub = format_pruned_stub(meta[idx].as_ref(), &content);
+                if count == 1
+                    && let Some(updates) = new_stub_cache_entries.as_deref_mut()
+                {
+                    updates.push((call_id.to_string(), stub.clone()));
+                }
                 messages[idx]["content"] = Value::String(stub);
                 total_stubbed += 1;
             }
@@ -1486,23 +1605,18 @@ fn reapply_existing_pruning_stubs_detailed(
     }
 
     let mut total_pruned_reasoning = 0usize;
-    if !state.pruned_reasoning_call_ids.is_empty() {
-        let asst_indices: Vec<usize> = messages
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| assistant_reasoning_key(m).map(|_| i))
-            .collect();
+    if !state.pruned_reasoning_call_ids.is_empty() && !asst_indices.is_empty() {
         let asst_cutoff = asst_indices
             .len()
             .saturating_sub(budget.keep_recent_reasoning);
         let protected_asst_start = asst_indices.get(asst_cutoff).copied().unwrap_or(usize::MAX);
         let mut asst_id_counts: HashMap<String, usize> = HashMap::new();
-        for &idx in &asst_indices {
+        for &idx in asst_indices {
             if let Some(key) = assistant_reasoning_key(&messages[idx]) {
                 *asst_id_counts.entry(key.to_string()).or_insert(0) += 1;
             }
         }
-        for &idx in &asst_indices {
+        for &idx in asst_indices {
             let Some(key) = assistant_reasoning_key(&messages[idx]) else {
                 continue;
             };
@@ -1556,9 +1670,22 @@ pub(crate) fn apply_pruning_epoch_with_observed(
         .saturating_sub(budget.keep_recent_reasoning);
 
     // 1. Deterministically re-apply already-pruned tool outputs and assistant reasoning removals
-    //    so the prefix never drifts between pruning epochs.
-    let (mut total_stubbed, mut total_pruned_reasoning) =
-        reapply_existing_pruning_stubs_detailed(messages, budget, state);
+    //    so the prefix never drifts between pruning epochs, sharing `meta_by_idx` lazily so
+    //    `build_tool_call_meta_by_index` never runs more than once per step.
+    let mut meta_by_idx: Option<Vec<Option<ToolCallMeta>>> = None;
+    let mut stub_cache_updates: Vec<(String, String)> = Vec::new();
+    let (mut total_stubbed, mut total_pruned_reasoning) = reapply_existing_pruning_stubs_detailed(
+        messages,
+        budget,
+        state,
+        &tool_indices,
+        &asst_indices,
+        &mut meta_by_idx,
+        Some(&mut stub_cache_updates),
+    );
+    if !stub_cache_updates.is_empty() {
+        state.stub_cache.extend(stub_cache_updates);
+    }
 
     // 2. Hysteresis check: only open a new epoch if we crossed the high-water threshold
     //    and have at least one eligible tool message or older assistant reasoning turn outside
@@ -1580,10 +1707,10 @@ pub(crate) fn apply_pruning_epoch_with_observed(
         );
     }
 
-    let meta_by_idx = build_tool_call_meta_by_index(messages);
+    let meta_by_idx = meta_by_idx.get_or_insert_with(|| build_tool_call_meta_by_index(messages));
     let target = budget.prune_target();
     let min_savings = budget.min_prune_epoch_savings();
-    let superseded = find_superseded_tool_indices(&tool_indices, &meta_by_idx);
+    let superseded = find_superseded_tool_indices(&tool_indices, meta_by_idx);
 
     let mut superseded_candidates: Vec<usize> = Vec::new();
     let mut regular_candidates: Vec<usize> = Vec::new();
@@ -1721,11 +1848,24 @@ pub(crate) fn apply_pruning_epoch_with_observed(
     }
 
     let newly_pruned = planned.len();
-    for item in planned {
-        if let Some(id) = item.call_id {
-            state.pruned_call_ids.insert(id);
+    if !planned.is_empty() {
+        let mut tool_id_counts: HashMap<String, usize> = HashMap::new();
+        for &idx in &tool_indices {
+            if let Some(call_id) = messages[idx]["tool_call_id"].as_str() {
+                *tool_id_counts.entry(call_id.to_string()).or_insert(0) += 1;
+            }
         }
-        messages[item.idx]["content"] = item.new_val;
+        for item in planned {
+            if let Some(id) = item.call_id {
+                if tool_id_counts.get(&id).copied().unwrap_or(0) == 1
+                    && let Some(stub) = item.new_val.as_str()
+                {
+                    state.stub_cache.insert(id.clone(), stub.to_string());
+                }
+                state.pruned_call_ids.insert(id);
+            }
+            messages[item.idx]["content"] = item.new_val;
+        }
     }
     let newly_pruned_reasoning = planned_reasoning.len();
     for item in planned_reasoning {
@@ -1776,6 +1916,13 @@ pub fn emergency_prune_tool_outputs(messages: &mut [Value], state: &mut PruneSta
     let cutoff = tool_indices.len().saturating_sub(1);
     let mut newly_pruned = 0usize;
 
+    let mut tool_id_counts: HashMap<String, usize> = HashMap::new();
+    for &idx in &tool_indices {
+        if let Some(call_id) = messages[idx]["tool_call_id"].as_str() {
+            *tool_id_counts.entry(call_id.to_string()).or_insert(0) += 1;
+        }
+    }
+
     for &idx in &tool_indices[..cutoff] {
         let Some((content, has_image)) = tool_content_for_pruning(&messages[idx]["content"]) else {
             continue;
@@ -1791,6 +1938,9 @@ pub fn emergency_prune_tool_outputs(messages: &mut [Value], state: &mut PruneSta
             continue;
         }
         if let Some(id) = call_id {
+            if tool_id_counts.get(&id).copied().unwrap_or(0) == 1 {
+                state.stub_cache.insert(id.clone(), stub.clone());
+            }
             state.pruned_call_ids.insert(id);
         }
         messages[idx]["content"] = Value::String(stub);
@@ -2394,9 +2544,16 @@ pub fn build_compaction_prompt_with_scale(
     ]
 }
 
-/// Builds a KV/prompt-cache-reusing compaction message list consisting of the exact active prefix
-/// already sent to the model up to `plan.split_index` (with existing `chat.prune_state` stubs
-/// re-applied) plus a trailing `role: "user"` summarization directive.
+/// Builds a KV/prompt-cache-reusing compaction message list consisting of the active prefix
+/// already sent to the model (with existing `chat.prune_state` stubs re-applied) plus a trailing
+/// `role: "user"` summarization directive.
+///
+/// - For token-level prefix caches (OpenAI, Gemini, local `llama-server`), slices at
+///   `plan.split_index` so only the compacted history is summarized while still hitting the prefix
+///   cache on `chat.messages[start..split_index]`.
+/// - For `WireProtocol::AnthropicMessages`, preserves the full active prefix `chat.messages[start..]`
+///   so Anthropic's explicit last-two-user-message `cache_control` breakpoints stay anchored on the
+///   warm cached turn instead of shifting backward past a recent pruning epoch or expired TTL.
 ///
 /// Sending this with the conversation's existing `system_prompt` and `tools` (and `tool_choice: none`)
 /// lets Anthropic, OpenAI, Gemini, and local `llama-server` reuse ~90%+ of the warm prefix cache
@@ -2408,15 +2565,19 @@ pub fn build_cached_compaction_messages(
     budget: &ContextBudget,
     focus_instructions: Option<&str>,
 ) -> Vec<Value> {
-    let split_end = plan.split_index.min(chat.messages.len());
+    let prefix_end = if wire == WireProtocol::AnthropicMessages {
+        chat.messages.len()
+    } else {
+        plan.split_index.min(chat.messages.len())
+    };
     let (start, summary_msg) = build_compaction_summary_message(chat);
-    let start = start.min(split_end);
+    let start = start.min(prefix_end);
     let tail = &chat.messages[start..];
     let last_user_pos = tail
         .iter()
         .rposition(|m| m["role"].as_str() == Some("user"));
     let has_summary = summary_msg.is_some();
-    let prefix_slice = &chat.messages[start..split_end];
+    let prefix_slice = &chat.messages[start..prefix_end];
     let mut prefix = Vec::with_capacity(prefix_slice.len() + usize::from(has_summary) + 1);
     if let Some(msg) = summary_msg {
         prefix.push(msg);
@@ -3954,5 +4115,195 @@ pub const ETA_VALUE: usize = 7007;
                 "window={window}: min_save={min_save} must stay below compact_gap={compact_gap}"
             );
         }
+    }
+
+    #[test]
+    fn compaction_summary_attaches_metadata_blocks_even_when_prose_mentions_tags() {
+        assert!(!has_xml_section(
+            "Updated <read_files> and <modified_files> handling plus <tasks> and <user_request>.",
+            "read_files"
+        ));
+        assert!(!has_xml_section("<read_files>inline</read_files>", "read_files"));
+        assert!(!has_xml_section("<read_files>\nunclosed only", "read_files"));
+        assert!(!has_xml_section("</read_files>\n<read_files>", "read_files"));
+        assert!(has_xml_section(
+            "Notes:\n  <read_files>  \nsrc/lib.rs\n  </read_files>  \nDone.",
+            "read_files"
+        ));
+
+        let mut chat = Chat::new("entropy");
+        chat.messages = vec![
+            json!({"role": "user", "content": "Fix XML tag anchoring in context.rs"}),
+            json!({"role": "assistant", "content": "Inspecting context.rs"}),
+            json!({"role": "assistant", "content": "Continuing"}),
+        ];
+        chat.tasks = vec![crate::chat::TaskItem {
+            id: "1".into(),
+            title: "Anchor XML section checks".into(),
+            status: crate::chat::TaskStatus::InProgress,
+        }];
+        // Summary prose mentions every tag name inline, which must NOT suppress harness blocks.
+        let prose_summary = "\
+            - Fixed `build_compaction_summary_message` checks for <user_request>, <read_files>, \
+            <modified_files>, and <tasks> so inline mentions don't drop metadata.\n\
+            - Even a line mentioning <read_files> and </read_files> inline is prose, not a section.";
+        chat.set_compaction_with_files(
+            2,
+            prose_summary.into(),
+            vec!["crates/entropy/src/context.rs".into()],
+            vec!["crates/entropy/src/engine/sse.rs".into()],
+        );
+
+        let active = active_messages(&chat);
+        let content = active[0]["content"].as_str().unwrap();
+        assert!(
+            content.contains("\n<user_request>\nFix XML tag anchoring in context.rs\n</user_request>"),
+            "missing pinned <user_request> block:\n{content}"
+        );
+        assert!(
+            content.contains("\n<read_files>\ncrates/entropy/src/context.rs\n</read_files>"),
+            "missing <read_files> block:\n{content}"
+        );
+        assert!(
+            content.contains("\n<modified_files>\ncrates/entropy/src/engine/sse.rs\n</modified_files>"),
+            "missing <modified_files> block:\n{content}"
+        );
+        assert!(
+            content.contains("\n<tasks>\nTasks (0/1 done):\n1. [>] Anchor XML section checks\n</tasks>"),
+            "missing <tasks> block:\n{content}"
+        );
+
+        // If the summary genuinely already contains a line-anchored `<read_files>...</read_files>`
+        // section, it must NOT be duplicated.
+        chat.set_compaction_with_files(
+            2,
+            "Summary body.\n\n<read_files>\nalready/included.rs\n</read_files>".into(),
+            vec!["crates/entropy/src/context.rs".into()],
+            vec![],
+        );
+        let deduped = active_messages(&chat)[0]["content"].as_str().unwrap().to_string();
+        assert_eq!(deduped.matches("\n<read_files>\n").count(), 1, "{deduped}");
+        assert!(!deduped.contains("crates/entropy/src/context.rs"), "{deduped}");
+    }
+
+    #[test]
+    fn pruning_state_caches_stubs_preserves_equality_and_reuses_across_steps() {
+        let system = json!({"role": "system", "content": "sys"});
+        let big_read = format!(
+            "  1 | pub const CACHE_MAGIC: u64 = 42;\n{}",
+            "  2 | // filler line\n".repeat(400)
+        );
+        let base_msgs = vec![
+            json!({"role": "user", "content": "inspect"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"src/a.rs"}"#}},
+                    {"id": "call_2", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"src/b.rs"}"#}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": big_read.clone()}),
+            json!({"role": "tool", "tool_call_id": "call_2", "content": "recent"}),
+        ];
+        let budget = ContextBudget {
+            context_window: 2_000,
+            prune_ratio: 0.40,
+            prune_target_ratio: 0.20,
+            compact_ratio: 0.85,
+            keep_recent_tools: 1,
+            keep_recent_reasoning: 3,
+            keep_recent_messages: 2,
+            keep_recent_tokens: 500,
+        };
+        let mut state = PruneState::default();
+
+        // Step 1: triggers epoch 1 and caches the generated stub for `call_1`.
+        let mut step1 = base_msgs.clone();
+        let (r1, _) = apply_pruning_epoch_with_observed(&system, &mut step1, &[], &budget, &mut state, None, None);
+        assert!(r1.epoch_triggered);
+        assert_eq!(r1.newly_pruned, 1);
+        let expected_stub = step1[2]["content"].as_str().unwrap().to_string();
+        assert_eq!(state.stub_cache.get("call_1").map(String::as_str), Some(expected_stub.as_str()));
+
+        // Serde round-trip drops `#[serde(skip)] stub_cache`, yet `PartialEq` still holds!
+        let serialized = serde_json::to_string(&state).unwrap();
+        assert!(!serialized.contains("stub_cache"), "stub_cache must not serialize: {serialized}");
+        let mut reloaded: PruneState = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(state, reloaded, "PruneState PartialEq must ignore transient stub_cache");
+        assert!(reloaded.stub_cache.is_empty());
+
+        // Step 2 with warm cache re-applies the identical stub directly from `stub_cache`.
+        let mut step2 = base_msgs.clone();
+        let (r2, _) = apply_pruning_epoch_with_observed(&system, &mut step2, &[], &budget, &mut state, None, None);
+        assert!(!r2.epoch_triggered);
+        assert_eq!(r2.total_stubbed, 1);
+        assert_eq!(step2[2]["content"].as_str(), Some(expected_stub.as_str()));
+
+        // Step 2 with cold deserialized state repopulates `stub_cache` on first reapply and matches byte-for-byte.
+        let mut step2_reloaded = base_msgs.clone();
+        let (r2_cold, _) = apply_pruning_epoch_with_observed(
+            &system,
+            &mut step2_reloaded,
+            &[],
+            &budget,
+            &mut reloaded,
+            None,
+            None,
+        );
+        assert!(!r2_cold.epoch_triggered);
+        assert_eq!(step2_reloaded[2]["content"].as_str(), Some(expected_stub.as_str()));
+        assert_eq!(reloaded.stub_cache.get("call_1").map(String::as_str), Some(expected_stub.as_str()));
+
+        // `retain_existing_calls` and `reset` both evict stale cache entries.
+        reloaded.retain_existing_calls(&base_msgs[..1]);
+        assert!(reloaded.stub_cache.is_empty());
+        state.reset();
+        assert!(state.stub_cache.is_empty());
+    }
+
+    #[test]
+    fn cached_compaction_preserves_full_prefix_for_anthropic_breakpoints() {
+        let mut chat = Chat::new("p1");
+        chat.messages = vec![
+            json!({"role": "user", "content": "step 1"}),
+            json!({"role": "assistant", "content": "reply 1"}),
+            json!({"role": "user", "content": "step 2"}),
+            json!({"role": "assistant", "content": "reply 2"}),
+            json!({"role": "user", "content": "step 3"}),
+        ];
+        let plan = CompactionPlan {
+            split_index: 2,
+            is_split_turn: false,
+            turn_user_index: None,
+            read_files: Vec::new(),
+            modified_files: Vec::new(),
+        };
+        let budget = ContextBudget::for_window(200_000);
+
+        let openai_cached = build_cached_compaction_messages(
+            &chat,
+            &plan,
+            WireProtocol::OpenAiCompletions,
+            &budget,
+            None,
+        );
+        assert_eq!(openai_cached.len(), 3); // messages[..2] + compaction instruction
+
+        let anthropic_cached = build_cached_compaction_messages(
+            &chat,
+            &plan,
+            WireProtocol::AnthropicMessages,
+            &budget,
+            None,
+        );
+        // Preserves full active prefix (5 messages) + compaction instruction so Anthropic's
+        // last-two-user-message `cache_control` breakpoints stay anchored on the warm turn.
+        assert_eq!(anthropic_cached.len(), 6);
+        assert_eq!(anthropic_cached[4]["content"], "step 3");
+        assert!(anthropic_cached[5]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Context compaction request"));
     }
 }

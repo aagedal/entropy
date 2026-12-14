@@ -251,36 +251,96 @@ pub fn load_project_memory(workspace_root: &Path) -> Option<String> {
     Some(clip(trimmed, MAX_MEMORY_CHARS))
 }
 
-/// Appends a single bullet note to `.entropy/MEMORY.md` (creating `.entropy/` if needed and
-/// skipping case-insensitive duplicates). Returns `(path, added)`.
-pub fn append_project_memory(workspace_root: &Path, note: &str) -> anyhow::Result<(PathBuf, bool)> {
-    let raw = note.trim();
+fn normalize_memory_bullet(raw: &str) -> String {
+    let raw = raw.trim();
     let stripped = raw
         .strip_prefix("- ")
         .or_else(|| raw.strip_prefix("* "))
         .or_else(|| raw.strip_prefix("• "))
         .unwrap_or(raw);
-    let cleaned: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-    anyhow::ensure!(!cleaned.is_empty(), "memory note cannot be empty");
-    let path = validate_memory_write_path(workspace_root)?;
-    let existing = read_contained_project_file(workspace_root, PROJECT_MEMORY_FILE).unwrap_or_default();
-    let bullet = format!("- {cleaned}");
-    let cleaned_lower = cleaned.to_ascii_lowercase();
-    let is_duplicate = existing.lines().any(|line| {
-        let trimmed = line.trim();
-        let body = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-            .or_else(|| trimmed.strip_prefix("• "))
-            .unwrap_or(trimmed);
-        let normalized: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
-        normalized.to_ascii_lowercase() == cleaned_lower
-    });
-    if is_duplicate {
-        return Ok((path, false));
+    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Reads an existing `.entropy/MEMORY.md` in full before mutating it.
+///
+/// Returns `Ok(String::new())` ONLY when the file does not yet exist (`ErrorKind::NotFound`).
+/// Any I/O, permission, non-regular-file/symlink, UTF-8, or size-cap error is returned as `Err`
+/// so callers never silently wipe or truncate existing project memory.
+fn read_existing_project_memory_for_write(path: &Path) -> anyhow::Result<String> {
+    match crate::fs_util::read_bounded_utf8(path, MAX_PROJECT_PROMPT_FILE_BYTES, true) {
+        Ok(content) => Ok(content),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(anyhow::anyhow!(
+            "cannot safely read existing `{PROJECT_MEMORY_FILE}` before updating: {err}"
+        )),
     }
+}
+
+fn atomic_write_project_memory(path: &Path, content: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static MEMORY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
+    }
+
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..16 {
+        let seq = MEMORY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("md.tmp.{pid}.{seq}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&tmp) {
+            Ok(f) => {
+                opened = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let (tmp, mut file) = opened.ok_or_else(|| {
+        anyhow::anyhow!("failed to allocate temporary file for `{PROJECT_MEMORY_FILE}`")
+    })?;
+
+    let write_res: std::io::Result<()> = (|| {
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// Appends a single bullet note to `.entropy/MEMORY.md` (creating `.entropy/` if needed and
+/// skipping case-insensitive duplicates). Returns `(path, added)`.
+pub fn append_project_memory(workspace_root: &Path, note: &str) -> anyhow::Result<(PathBuf, bool)> {
+    let cleaned = normalize_memory_bullet(note);
+    anyhow::ensure!(!cleaned.is_empty(), "memory note cannot be empty");
+    let path = validate_memory_write_path(workspace_root)?;
+    let existing = read_existing_project_memory_for_write(&path)?;
+    let bullet = format!("- {cleaned}");
+    let cleaned_lower = cleaned.to_ascii_lowercase();
+    let is_duplicate = existing
+        .lines()
+        .any(|line| normalize_memory_bullet(line).to_ascii_lowercase() == cleaned_lower);
+    if is_duplicate {
+        return Ok((path, false));
     }
     let mut updated = existing;
     if updated.trim().is_empty() {
@@ -292,29 +352,7 @@ pub fn append_project_memory(workspace_root: &Path, note: &str) -> anyhow::Resul
         updated.push_str(&bullet);
         updated.push('\n');
     }
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static MEMORY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    let seq = MEMORY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("md.tmp.{}.{seq}", std::process::id()));
-    let write_res: std::io::Result<()> = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(updated.as_bytes())?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    if let Err(err) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err.into());
-    }
+    atomic_write_project_memory(&path, &updated)?;
     Ok((path, true))
 }
 
@@ -398,6 +436,8 @@ pub fn parse_learned_memory_bullets(raw: &str) -> Vec<String> {
 }
 
 /// Appends non-duplicate bullets to `.entropy/MEMORY.md` while strictly respecting [`MAX_MEMORY_CHARS`].
+///
+/// Batches the entire update into a single read and at most one atomic write + `sync_all` + rename.
 pub fn append_project_memory_bullets_capped(
     workspace_root: &Path,
     bullets: &[String],
@@ -407,20 +447,54 @@ pub fn append_project_memory_bullets_capped(
     let mut skipped_duplicates = 0usize;
     let mut skipped_over_cap = 0usize;
 
+    if bullets.is_empty() {
+        return Ok(LearnMemoryResult {
+            path,
+            added,
+            skipped_duplicates,
+            skipped_over_cap,
+        });
+    }
+
+    let mut updated = read_existing_project_memory_for_write(&path)?;
+    let mut seen: std::collections::HashSet<String> = updated
+        .lines()
+        .map(|line| normalize_memory_bullet(line).to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut existing_len = updated.trim().chars().count();
+
     for raw in bullets {
-        let existing_len = read_contained_project_file(workspace_root, PROJECT_MEMORY_FILE)
-            .map(|s| s.trim().chars().count())
-            .unwrap_or(0);
+        let cleaned = normalize_memory_bullet(raw);
+        let cleaned_lower = cleaned.to_ascii_lowercase();
+        if !cleaned_lower.is_empty() && seen.contains(&cleaned_lower) {
+            skipped_duplicates += 1;
+            continue;
+        }
         // Estimate the length after appending `- <note>\n` (plus `# Project Memory\n\n` if new).
         let overhead = if existing_len == 0 { 22 } else { 4 };
         if existing_len + overhead + raw.trim().chars().count() > MAX_MEMORY_CHARS {
             skipped_over_cap += 1;
             continue;
         }
-        match append_project_memory(workspace_root, raw)? {
-            (_, true) => added.push(raw.trim().to_string()),
-            (_, false) => skipped_duplicates += 1,
+        anyhow::ensure!(!cleaned.is_empty(), "memory note cannot be empty");
+        let bullet = format!("- {cleaned}");
+        if updated.trim().is_empty() {
+            updated = format!("# Project Memory\n\n{bullet}\n");
+        } else {
+            if !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str(&bullet);
+            updated.push('\n');
         }
+        existing_len = updated.trim().chars().count();
+        seen.insert(cleaned_lower);
+        added.push(raw.trim().to_string());
+    }
+
+    if !added.is_empty() {
+        atomic_write_project_memory(&path, &updated)?;
     }
 
     Ok(LearnMemoryResult {
@@ -444,7 +518,11 @@ pub async fn distill_project_memory(
         "conversation is empty — nothing to learn yet"
     );
 
-    let existing = load_project_memory(workspace_root).unwrap_or_default();
+    let root_for_load = workspace_root.to_path_buf();
+    let existing = tokio::task::spawn_blocking(move || load_project_memory(&root_for_load))
+        .await
+        .map_err(|e| anyhow::anyhow!("project memory load task failed: {e}"))?
+        .unwrap_or_default();
     let remaining_budget = MAX_MEMORY_CHARS.saturating_sub(existing.chars().count());
     anyhow::ensure!(
         remaining_budget >= 40,
@@ -497,7 +575,12 @@ pub async fn distill_project_memory(
     let client = crate::wire::http_client();
     let raw = crate::wire::complete_text(&client, endpoint, system, &user, 350, Some(0.1)).await?;
     let bullets = parse_learned_memory_bullets(&raw);
-    append_project_memory_bullets_capped(workspace_root, &bullets)
+    let root_for_save = workspace_root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        append_project_memory_bullets_capped(&root_for_save, &bullets)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("project memory save task failed: {e}"))?
 }
 
 /// Configuration for building the harness system prompt.
@@ -1010,12 +1093,13 @@ mod tests {
             .expect("valid UTF-8 file truncated mid-codepoint must still load");
         assert_eq!(loaded.len(), MAX_PROJECT_PROMPT_FILE_BYTES - 1);
 
-        // Appending a note must not wipe existing content when the file exceeded the cap.
-        let (_, added) = append_project_memory(&root, "fresh note").unwrap();
-        assert!(added);
-        let updated = std::fs::read_to_string(project_memory_path(&root)).unwrap();
-        assert!(updated.len() > MAX_PROJECT_PROMPT_FILE_BYTES - 10);
-        assert!(updated.contains("- fresh note"));
+        // Appending a note must refuse to mutate an oversized file (avoiding silent truncation
+        // or wipe) and leave the original bytes completely untouched on disk.
+        let err = append_project_memory(&root, "fresh note")
+            .expect_err("oversized MEMORY.md must return error instead of truncating");
+        assert!(err.to_string().contains("limit") || err.to_string().contains("cannot safely read"), "{err}");
+        let untouched = std::fs::read_to_string(project_memory_path(&root)).unwrap();
+        assert_eq!(untouched, content);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1094,5 +1178,76 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn append_project_memory_refuses_to_wipe_invalid_utf8_or_oversized_files() {
+        let root = std::env::temp_dir().join(format!("entropy-mem-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".entropy")).unwrap();
+
+        let mem_path = project_memory_path(&root);
+        let invalid_bytes = vec![0xffu8, 0xfe, 0x00, b'k', b'e', b'e', b'p'];
+        std::fs::write(&mem_path, &invalid_bytes).unwrap();
+
+        let err_single = append_project_memory(&root, "new durable note")
+            .expect_err("invalid UTF-8 MEMORY.md must fail instead of wiping");
+        assert!(err_single.to_string().contains("cannot safely read"), "{err_single}");
+        assert_eq!(std::fs::read(&mem_path).unwrap(), invalid_bytes);
+
+        let err_batch = append_project_memory_bullets_capped(&root, &["new durable note".into()])
+            .expect_err("batched append must also refuse to wipe invalid UTF-8 MEMORY.md");
+        assert!(err_batch.to_string().contains("cannot safely read"), "{err_batch}");
+        assert_eq!(std::fs::read(&mem_path).unwrap(), invalid_bytes);
+
+        // Oversized (> 256 KiB) file must also error and remain untouched under batched append.
+        let oversized = "b".repeat(MAX_PROJECT_PROMPT_FILE_BYTES + 32);
+        std::fs::write(&mem_path, &oversized).unwrap();
+        assert!(
+            append_project_memory_bullets_capped(&root, &["another note".into()]).is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&mem_path).unwrap(), oversized);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn append_project_memory_bullets_capped_dedups_within_batch_and_skips_noop_write() {
+        let root = std::env::temp_dir().join(format!("entropy-mem-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let batch = vec![
+            "Run cargo clippy before PR".to_string(),
+            "run   cargo clippy before pr".to_string(), // in-batch duplicate
+            "Keep prompts compact".to_string(),
+        ];
+        let res1 = append_project_memory_bullets_capped(&root, &batch).unwrap();
+        assert_eq!(res1.added.len(), 2);
+        assert_eq!(res1.skipped_duplicates, 1);
+        assert_eq!(res1.skipped_over_cap, 0);
+
+        let mem_path = project_memory_path(&root);
+        let content = std::fs::read_to_string(&mem_path).unwrap();
+        assert_eq!(content.matches("Run cargo clippy before PR").count(), 1);
+        assert_eq!(content.matches("Keep prompts compact").count(), 1);
+
+        #[cfg(unix)]
+        let inode_before = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::metadata(&mem_path).unwrap().ino()
+        };
+
+        // Re-running with all duplicates must perform zero rewrites (inode unchanged).
+        let res2 = append_project_memory_bullets_capped(&root, &batch).unwrap();
+        assert!(res2.added.is_empty());
+        assert_eq!(res2.skipped_duplicates, 3);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(std::fs::metadata(&mem_path).unwrap().ino(), inode_before);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
