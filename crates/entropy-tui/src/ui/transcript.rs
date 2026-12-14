@@ -1500,27 +1500,6 @@ fn smooth_wave(tick: usize, period: usize) -> f32 {
     tri * tri * (3.0 - 2.0 * tri)
 }
 
-/// Returns a subtle twinkling orbital spark character around the launch prism.
-#[inline]
-fn orbital_spark(tick: usize, offset: usize) -> (&'static str, f32) {
-    const SPARKS: &[(&str, f32)] = &[
-        (" ", 0.0),
-        (" ", 0.0),
-        ("·", 0.25),
-        ("✧", 0.65),
-        ("✦", 1.0),
-        ("✧", 0.65),
-        ("·", 0.25),
-        (" ", 0.0),
-        (" ", 0.0),
-        ("∘", 0.35),
-        (" ", 0.0),
-        (" ", 0.0),
-    ];
-    let idx = ((tick / 3) + offset) % SPARKS.len();
-    SPARKS[idx]
-}
-
 fn render_welcome_card(out: &mut Vec<Line<'static>>, state: &AppState, width: usize) {
     let card_max = width.saturating_sub(6).clamp(24, 78);
     let card_inner = card_max.saturating_sub(4).max(16);
@@ -1531,52 +1510,28 @@ fn render_welcome_card(out: &mut Vec<Line<'static>>, state: &AppState, width: us
     // Gentle continuous breathing phase on the launch screen (slightly livelier while connecting).
     let period = if state.connection.connecting { 24 } else { 40 };
     let breath = smooth_wave(tick, period);
-    let breath_alt = smooth_wave(tick + period / 3, period);
 
     let mut body: Vec<Vec<Span<'static>>> = Vec::new();
-    // Show a compact animated geometric Entropy prism crest + shimmering wordmark + live theme
-    // swatch + traveling signal rule on comfortable terminals; collapse gracefully on narrow splits.
+    // Show a rotating 3D Unicode Braille `"E"` entropy-cycle animation (order & pulse -> particle
+    // dispersion -> contracting gravity wave -> re-order) alongside the shimmering wordmark,
+    // theme swatch, and traveling signal rule; collapse gracefully on narrow splits.
     if card_inner >= 50 {
+        const STAGE_COLS: usize = 20;
+        const STAGE_ROWS: usize = 6;
         let ver = concat!("v", env!("CARGO_PKG_VERSION"));
         let tagline = welcome_tagline(&state.chat.id);
         let theme_name = super::active_theme_name();
+        let braille_rows =
+            super::entropy_3d::render_entropy_3d_rows(tick, STAGE_COLS, STAGE_ROWS, has_color);
 
-        const CREST_FRAMES: &[&str] = &["◢◈◆◈◣", "◢◇❖◇◣", "◢◆◈◆◣", "◢◈◇◈◣"];
-        let crest_step = if state.connection.connecting { 3 } else { 6 };
-        let crest_phase = (tick / crest_step) % CREST_FRAMES.len();
-        let crest_mid_core = CREST_FRAMES[crest_phase];
+        let cycle_t = (tick % super::entropy_3d::LOOP_TICKS) as f32
+            / (super::entropy_3d::LOOP_TICKS as f32);
+        let entropy_phase = super::entropy_3d::EntropyPhase::from_unit(cycle_t);
 
-        let top_col = blend_color(c_accent(), c_accent_alt(), breath);
-        let mid_col = blend_color(c_accent_alt(), c_accent(), breath_alt);
-        let bot_col = blend_color(c_branch(), c_accent(), breath * 0.6);
-
-        let (sp_tl, sp_tl_b) = orbital_spark(tick, 0);
-        let (sp_tr, sp_tr_b) = orbital_spark(tick, 5);
-        let (sp_ml, sp_ml_b) = orbital_spark(tick, 9);
-        let (sp_mr, sp_mr_b) = orbital_spark(tick, 3);
-        let (sp_bl, sp_bl_b) = orbital_spark(tick, 7);
-        let (sp_br, sp_br_b) = orbital_spark(tick, 11);
-
-        let spark_span = |glyph: &'static str, brightness: f32, col: Color| {
-            let fg = blend_color(c_border_subtle(), col, brightness);
-            Span::styled(glyph, Style::default().fg(fg))
-        };
-
-        // Periodic light-shimmer sweep across the `ENTROPY` wordmark (every ~3.5s, resting crisp between sweeps).
+        // Periodic light-shimmer sweep across the `ENTROPY` wordmark.
         const WORDMARK: &[&str] = &["E", "N", "T", "R", "O", "P", "Y"];
-        let sweep_cycle = tick % 44;
-        let mut crest_top = vec![
-            Span::raw(" "),
-            spark_span(sp_tl, sp_tl_b, c_accent()),
-            Span::raw(" "),
-            Span::styled(
-                "◢▲◣",
-                Style::default().fg(top_col).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            spark_span(sp_tr, sp_tr_b, c_accent_alt()),
-            Span::raw(" "),
-        ];
+        let sweep_cycle = tick % 64;
+        let mut wordmark_row = Vec::new();
         if has_color && (2..16).contains(&sweep_cycle) {
             let center = (sweep_cycle as f32 - 2.0) * 0.65 - 1.0;
             for (i, ch) in WORDMARK.iter().enumerate() {
@@ -1587,64 +1542,44 @@ fn render_welcome_card(out: &mut Vec<Line<'static>>, state: &AppState, width: us
                 } else {
                     c_surface_fg()
                 };
-                crest_top.push(Span::styled(
+                wordmark_row.push(Span::styled(
                     *ch,
                     Style::default().fg(col).add_modifier(Modifier::BOLD),
                 ));
             }
         } else {
-            crest_top.push(Span::styled(
+            wordmark_row.push(Span::styled(
                 "ENTROPY",
                 Style::default()
                     .fg(c_surface_fg())
                     .add_modifier(Modifier::BOLD),
             ));
         }
-        crest_top.extend([
+        wordmark_row.extend([
             Span::styled(format!(" {ver}"), Style::default().fg(c_muted())),
             Span::styled("  ·  ", Style::default().fg(c_border_subtle())),
             Span::styled(theme_name.to_string(), Style::default().fg(c_branch())),
         ]);
-        if card_inner >= 56 && has_color {
+        if card_inner >= 60 && has_color {
             let swatch_colors = [c_accent(), c_accent_alt(), c_branch(), c_ok()];
-            let active_dot = if tick == 0 { None } else { Some((tick / 7) % 4) };
-            crest_top.push(Span::raw(" "));
+            let active_dot = if tick == 0 { None } else { Some((tick / 10) % 4) };
+            wordmark_row.push(Span::raw(" "));
             for (idx, col) in swatch_colors.into_iter().enumerate() {
                 let glyph = if active_dot == Some(idx) { "◉" } else { "●" };
-                crest_top.push(Span::styled(glyph, Style::default().fg(col)));
+                wordmark_row.push(Span::styled(glyph, Style::default().fg(col)));
             }
         }
-        body.push(crest_top);
 
-        // Row 2: shimmering prism core (`◢◈◆◈◣`) + italic tagline.
-        body.push(vec![
-            spark_span(sp_ml, sp_ml_b, c_branch()),
-            Span::raw(" "),
-            Span::styled(
-                crest_mid_core,
-                Style::default().fg(mid_col).add_modifier(Modifier::BOLD),
-            ),
-            spark_span(sp_mr, sp_mr_b, c_accent()),
-            Span::raw(" "),
-            Span::styled(
-                tagline.to_string(),
-                Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
-            ),
-        ]);
+        let right_budget = card_inner.saturating_sub(STAGE_COLS + 2);
+        let tagline_row = vec![Span::styled(
+            truncate_display(tagline, right_budget),
+            Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
+        )];
 
-        // Row 3: lower prism facet + traveling "entropy → order" signal pulse along the divider rule.
-        let rule_len = card_inner.saturating_sub(9).min(46);
-        let mut rule_row = vec![
-            Span::raw(" "),
-            spark_span(sp_bl, sp_bl_b, c_accent_alt()),
-            Span::raw(" "),
-            Span::styled("◥▼◤", Style::default().fg(bot_col)),
-            Span::raw(" "),
-            spark_span(sp_br, sp_br_b, c_branch()),
-            Span::raw(" "),
-        ];
+        // Traveling "entropy -> order" signal pulse along the divider rule.
+        let rule_len = right_budget.min(44);
+        let mut rule_row = Vec::new();
         if rule_len >= 12 {
-            // Smooth bounce pulse traveling across the divider rule.
             let span_len = rule_len.saturating_sub(1).max(1);
             let travel = tick % (span_len * 2);
             let pos = if travel <= span_len {
@@ -1676,13 +1611,44 @@ fn render_welcome_card(out: &mut Vec<Line<'static>>, state: &AppState, width: us
                     Style::default().fg(c_border_subtle()),
                 ));
             }
-        } else {
+        } else if rule_len > 0 {
             rule_row.push(Span::styled(
                 "─".repeat(rule_len),
                 Style::default().fg(c_border_subtle()),
             ));
         }
-        body.push(rule_row);
+
+        let (phase_glyph, phase_col) = match entropy_phase {
+            super::entropy_3d::EntropyPhase::OrderPulse => ("◆", c_accent()),
+            super::entropy_3d::EntropyPhase::Dispersion => ("✧", c_accent_alt()),
+            super::entropy_3d::EntropyPhase::GravityWave => ("◎", c_branch()),
+            super::entropy_3d::EntropyPhase::Reformation => ("✦", c_ok()),
+        };
+        let phase_row = vec![
+            Span::styled(format!("{phase_glyph} "), Style::default().fg(phase_col)),
+            Span::styled(
+                entropy_phase.label(),
+                Style::default().fg(blend_color(c_muted(), phase_col, 0.55)),
+            ),
+        ];
+
+        let right_rows: [Vec<Span<'static>>; STAGE_ROWS] = [
+            Vec::new(),
+            wordmark_row,
+            tagline_row,
+            rule_row,
+            phase_row,
+            Vec::new(),
+        ];
+
+        for (braille, right) in braille_rows.into_iter().zip(right_rows) {
+            let mut row = braille;
+            if !right.is_empty() {
+                row.push(Span::raw("  "));
+                row.extend(right);
+            }
+            body.push(row);
+        }
         body.push(vec![]);
     }
 

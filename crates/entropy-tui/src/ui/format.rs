@@ -12,18 +12,42 @@ pub(crate) fn summarize_tool_args(name: &str, raw_args: &str) -> String {
     let args: Value = serde_json::from_str(raw_args).unwrap_or_default();
     match name {
         "read" => {
-            let path = args["path"].as_str().unwrap_or("");
-            if args["outline"].as_bool().unwrap_or(false) {
-                format!("{path} (outline)")
+            if let Some(arr) = args["paths"].as_array().filter(|a| !a.is_empty()) {
+                let mut names: Vec<&str> = Vec::new();
+                if let Some(p) = args["path"].as_str().filter(|s| !s.is_empty()) {
+                    names.push(p);
+                }
+                for item in arr {
+                    if let Some(s) = item.as_str().filter(|s| !s.is_empty())
+                        && !names.contains(&s)
+                    {
+                        names.push(s);
+                    }
+                }
+                let shown = if names.len() <= 2 {
+                    names.join(", ")
+                } else {
+                    format!("{}, {} (+{})", names[0], names[1], names.len() - 2)
+                };
+                if args["outline"].as_bool().unwrap_or(false) {
+                    format!("{shown} (outline)")
+                } else {
+                    shown
+                }
             } else {
-                let start = args["offset"].as_u64().or_else(|| args["start_line"].as_u64());
-                let limit = args["limit"].as_u64();
-                let end = args["end_line"].as_u64();
-                match (start, end, limit) {
-                    (Some(s), Some(e), _) => format!("{path}:{s}-{e}"),
-                    (Some(s), None, Some(l)) => format!("{path}:{s}+{}", l),
-                    (Some(s), None, None) => format!("{path}:{s}+"),
-                    _ => path.to_string(),
+                let path = args["path"].as_str().unwrap_or("");
+                if args["outline"].as_bool().unwrap_or(false) {
+                    format!("{path} (outline)")
+                } else {
+                    let start = args["offset"].as_u64().or_else(|| args["start_line"].as_u64());
+                    let limit = args["limit"].as_u64();
+                    let end = args["end_line"].as_u64();
+                    match (start, end, limit) {
+                        (Some(s), Some(e), _) => format!("{path}:{s}-{e}"),
+                        (Some(s), None, Some(l)) => format!("{path}:{s}+{}", l),
+                        (Some(s), None, None) => format!("{path}:{s}+"),
+                        _ => path.to_string(),
+                    }
                 }
             }
         }

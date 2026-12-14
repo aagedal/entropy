@@ -830,6 +830,8 @@ where
                         prompt_cfg.subagents = cfg.capabilities.subagents;
                         prompt_cfg.skills = discovered_skills;
                         prompt_cfg.trust_project_prompts = cfg.workspace_trusted;
+                        prompt_cfg.model =
+                            (!cfg.connection.model.is_empty()).then(|| cfg.connection.model.clone());
                         let system_val = json!({
                             "role": "system",
                             "content": entropy::prompt::build(&prompt_cfg)
@@ -1747,6 +1749,8 @@ fn spawn_rpc_turn(
         runner: host_runner,
         workspace_trusted: cfg.workspace_trusted,
         goal: None,
+        pending_mcp: None,
+        minimal_context: cfg.config.minimal_context == Some(true) && cfg.capabilities.bash,
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(
         project_name,

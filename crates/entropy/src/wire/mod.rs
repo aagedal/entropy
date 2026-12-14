@@ -92,7 +92,7 @@ pub fn compute_thinking_budget(
         ReasoningEffort::Auto | ReasoningEffort::Off => return None,
         ReasoningEffort::Low => 2_048,
         ReasoningEffort::Medium => 8_192,
-        ReasoningEffort::High => high_cap,
+        ReasoningEffort::High | ReasoningEffort::XHigh => high_cap,
     };
     let effective_out = remaining_window.map_or(max_tokens, |rem| {
         max_tokens.min(rem.min(u32::MAX as u64) as u32)
@@ -176,15 +176,15 @@ fn normalize_cache_key(prefix: &str, raw_id: &str) -> Option<String> {
 const CAPABILITY_CACHE_MAX_ENTRIES: usize = 256;
 const CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
-fn get_cached_ttl<V: Copy>(
+fn get_cached_ttl<V: Clone>(
     map: &mut HashMap<String, (V, Instant)>,
     key: &str,
     now: Instant,
     ttl: Duration,
 ) -> Option<V> {
-    if let Some(&(val, inserted_at)) = map.get(key) {
-        if now.saturating_duration_since(inserted_at) < ttl {
-            return Some(val);
+    if let Some((val, inserted_at)) = map.get(key) {
+        if now.saturating_duration_since(*inserted_at) < ttl {
+            return Some(val.clone());
         }
         map.remove(key);
     }
@@ -338,9 +338,111 @@ pub fn record_local_total_slots(url: &str, total_slots: usize) {
     }
 }
 
+fn local_thinking_levels_table()
+-> &'static Mutex<HashMap<String, (Vec<ReasoningEffort>, Instant)>> {
+    static TABLE: OnceLock<Mutex<HashMap<String, (Vec<ReasoningEffort>, Instant)>>> =
+        OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns cached thinking effort levels advertised by a local `llama-server` `/props` chat
+/// template for `url`, when discovered.
+pub fn cached_local_thinking_levels(url: &str) -> Option<Vec<ReasoningEffort>> {
+    let key = local_origin_key(url)?;
+    let mut table = local_thinking_levels_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    get_cached_ttl(&mut table, &key, Instant::now(), CAPABILITY_CACHE_TTL)
+}
+
+fn record_local_thinking_levels(url: &str, levels: Vec<ReasoningEffort>) {
+    if levels.is_empty() {
+        return;
+    }
+    if let Some(key) = local_origin_key(url) {
+        let mut table = local_thinking_levels_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        insert_cached_ttl(
+            &mut table,
+            key,
+            levels,
+            Instant::now(),
+            CAPABILITY_CACHE_MAX_ENTRIES,
+            CAPABILITY_CACHE_TTL,
+        );
+    }
+}
+
+/// Extracts supported reasoning effort levels from a `llama-server` `GET /props` JSON payload.
+///
+/// Inspects explicit `effort_levels` / `reasoning_efforts` arrays when provided, or scans the
+/// model's Jinja `chat_template` for explicit `reasoning_effort` comparisons (e.g. Qwen3.8
+/// templates exposing `low`, `medium`, `xhigh`) or `enable_thinking` support.
+pub fn parse_llama_props_thinking_levels(body: &Value) -> Option<Vec<ReasoningEffort>> {
+    let mut found: Vec<ReasoningEffort> = Vec::new();
+    fn push_unique(found: &mut Vec<ReasoningEffort>, e: ReasoningEffort) {
+        if !matches!(e, ReasoningEffort::Auto | ReasoningEffort::Off) && !found.contains(&e) {
+            found.push(e);
+        }
+    }
+
+    for ptr in [
+        "/reasoning_efforts",
+        "/effort_levels",
+        "/chat_template_caps/reasoning_efforts",
+        "/default_generation_settings/reasoning_efforts",
+    ] {
+        if let Some(arr) = body.pointer(ptr).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(effort) = item.as_str().and_then(ReasoningEffort::parse) {
+                    push_unique(&mut found, effort);
+                }
+            }
+        }
+    }
+    if !found.is_empty() {
+        return Some(found);
+    }
+
+    let tpl = body
+        .get("chat_template")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if tpl.is_empty() {
+        return None;
+    }
+    let lower = tpl.to_ascii_lowercase();
+    if lower.contains("reasoning_effort") {
+        for (needle, effort) in [
+            ("low", ReasoningEffort::Low),
+            ("medium", ReasoningEffort::Medium),
+            ("high", ReasoningEffort::High),
+            ("xhigh", ReasoningEffort::XHigh),
+        ] {
+            let quoted_double = format!("\"{needle}\"");
+            let quoted_single = format!("'{needle}'");
+            if lower.contains(&quoted_double) || lower.contains(&quoted_single) {
+                push_unique(&mut found, effort);
+            }
+        }
+        if !found.is_empty() {
+            return Some(found);
+        }
+    }
+    if lower.contains("enable_thinking") {
+        return Some(vec![
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+        ]);
+    }
+    None
+}
+
 /// Best-effort probe of `GET <origin>/props` on a local `llama-server`-compatible endpoint to learn
-/// its configured `total_slots` (`-np N`) without stalling startup or turns. Results are cached per
-/// local server origin.
+/// its configured `total_slots` (`-np N`) and advertised chat-template thinking effort levels
+/// without stalling startup or turns. Results are cached per local server origin.
 pub async fn probe_local_total_slots(url: &str, api_key: &str) -> Option<usize> {
     if !is_local_url(url) {
         return None;
@@ -362,6 +464,9 @@ pub async fn probe_local_total_slots(url: &str, api_key: &str) -> Option<usize> 
         return None;
     }
     let body: Value = resp.json().await.ok()?;
+    if let Some(levels) = parse_llama_props_thinking_levels(&body) {
+        record_local_thinking_levels(url, levels);
+    }
     let slots = body
         .get("total_slots")
         .and_then(Value::as_u64)
@@ -410,6 +515,14 @@ pub fn clear_endpoint_capability_caches(url: &str) {
     let local = is_local_url(url);
     let origin = local.then(|| local_origin_key(url)).flatten();
 
+    {
+        let mut table = local_thinking_levels_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        table.retain(|k, _| {
+            k != url && !(origin.is_some() && local_origin_key(k) == origin)
+        });
+    }
     {
         let mut table = local_cache_table()
             .lock()
@@ -1505,7 +1618,10 @@ pub fn build_cached_prefix_text_request(
                         body["reasoning_effort"] = json!("none");
                         body["chat_template_kwargs"] = json!({ "enable_thinking": false });
                     }
-                    ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High => {
+                    ReasoningEffort::Low
+                    | ReasoningEffort::Medium
+                    | ReasoningEffort::High
+                    | ReasoningEffort::XHigh => {
                         body["reasoning_effort"] = json!(endpoint.reasoning_effort.config_value());
                         body["chat_template_kwargs"] = json!({ "enable_thinking": true });
                     }
@@ -2321,12 +2437,18 @@ pub fn build_stream_request_for_window_with_summary(
             // Dynamically temper explicit reasoning effort when the remaining context window
             // leaves barely enough headroom for the final answer / tool call.
             let effective_effort = match (reasoning_effort, remaining_window) {
-                (ReasoningEffort::Medium | ReasoningEffort::High, Some(rem))
+                (
+                    ReasoningEffort::Medium | ReasoningEffort::High | ReasoningEffort::XHigh,
+                    Some(rem),
+                )
                     if rem < u64::from(MIN_ANSWER_HEADROOM_TOKENS) + 512 =>
                 {
                     ReasoningEffort::Off
                 }
-                (ReasoningEffort::Medium | ReasoningEffort::High, Some(rem))
+                (
+                    ReasoningEffort::Medium | ReasoningEffort::High | ReasoningEffort::XHigh,
+                    Some(rem),
+                )
                     if rem < u64::from(MIN_ANSWER_HEADROOM_TOKENS) * 3 =>
                 {
                     ReasoningEffort::Low
@@ -2339,7 +2461,10 @@ pub fn build_stream_request_for_window_with_summary(
                     body["reasoning_effort"] = json!("none");
                     body["chat_template_kwargs"] = json!({ "enable_thinking": false });
                 }
-                ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High => {
+                ReasoningEffort::Low
+                | ReasoningEffort::Medium
+                | ReasoningEffort::High
+                | ReasoningEffort::XHigh => {
                     body["reasoning_effort"] = json!(effective_effort.config_value());
                     body["chat_template_kwargs"] = json!({ "enable_thinking": true });
                 }

@@ -3368,6 +3368,165 @@ impl ToolProvider for McpManager {
     }
 }
 
+/// Default wait limit when a turn invokes a tool on an MCP namespace that is still connecting.
+const PENDING_MCP_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Non-blocking [`ToolProvider`] wrapper for MCP servers still connecting in the background.
+///
+/// Advertises `mcp_discover` / `mcp_call` immediately (listing connecting server namespaces) so
+/// turns never block startup waiting for slow MCP servers; if the model actually invokes an MCP
+/// tool before connection completes, the call waits cleanly (bounded by timeout or cancellation)
+/// and dispatches as soon as the real [`McpManager`] arrives.
+#[derive(Debug, Clone)]
+pub struct PendingMcpProvider {
+    server_names: Vec<String>,
+    rx: watch::Receiver<Option<Arc<McpManager>>>,
+}
+
+impl PendingMcpProvider {
+    pub fn new(
+        server_names: Vec<String>,
+        rx: watch::Receiver<Option<Arc<McpManager>>>,
+    ) -> Self {
+        Self { server_names, rx }
+    }
+
+    pub fn server_names(&self) -> &[String] {
+        &self.server_names
+    }
+
+    pub fn ready_manager(&self) -> Option<Arc<McpManager>> {
+        self.rx.borrow().clone()
+    }
+}
+
+impl ToolProvider for PendingMcpProvider {
+    fn definitions(&self) -> Vec<Value> {
+        if let Some(mgr) = self.ready_manager() {
+            return mgr.definitions();
+        }
+        if self.server_names.is_empty() {
+            return Vec::new();
+        }
+        let listed: Vec<&str> = self.server_names.iter().map(String::as_str).take(8).collect();
+        let servers_label = listed.join(", ");
+        vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "mcp_discover",
+                    "description": format!("Search MCP tools (connecting: {servers_label}; waits until ready)."),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "description": "Filter by name/description" },
+                            "server": { "type": "string", "description": "Filter by server" }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "mcp_call",
+                    "description": format!("Invoke an MCP tool (connecting: {servers_label}; waits until ready)."),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string", "description": "Tool name from mcp_discover" },
+                            "arguments": { "type": "object" }
+                        },
+                        "required": ["name"]
+                    }
+                }
+            }),
+        ]
+    }
+
+    fn handles(&self, name: &str) -> bool {
+        if let Some(mgr) = self.ready_manager() {
+            return mgr.handles(name);
+        }
+        !self.server_names.is_empty() && matches!(name, "mcp_discover" | "mcp_call")
+    }
+
+    fn needs_approval(&self, name: &str, policy: ApprovalPolicy) -> bool {
+        if let Some(mgr) = self.ready_manager() {
+            return mgr.needs_approval(name, policy);
+        }
+        if name == "mcp_discover" {
+            return false;
+        }
+        policy != ApprovalPolicy::Never
+    }
+
+    fn needs_approval_for_args(&self, name: &str, arguments: &str, policy: ApprovalPolicy) -> bool {
+        if let Some(mgr) = self.ready_manager() {
+            return mgr.needs_approval_for_args(name, arguments, policy);
+        }
+        self.needs_approval(name, policy)
+    }
+
+    fn replay_policy(&self, name: &str) -> crate::tools::ReplayPolicy {
+        if let Some(mgr) = self.ready_manager() {
+            return mgr.replay_policy(name);
+        }
+        if name == "mcp_discover" {
+            crate::tools::ReplayPolicy::Safe
+        } else {
+            crate::tools::ReplayPolicy::Unsafe
+        }
+    }
+
+    fn replay_policy_for_args(&self, name: &str, arguments: &str) -> crate::tools::ReplayPolicy {
+        if let Some(mgr) = self.ready_manager() {
+            return mgr.replay_policy_for_args(name, arguments);
+        }
+        self.replay_policy(name)
+    }
+
+    fn run(
+        &self,
+        name: &str,
+        arguments: &str,
+        mut cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+    ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+        let name = name.to_string();
+        let args = arguments.to_string();
+        let mut rx = self.rx.clone();
+        let servers_label = self.server_names.join(", ");
+        Box::pin(async move {
+            let mgr = if let Some(ready) = rx.borrow().clone() {
+                ready
+            } else {
+                let waited = tokio::select! {
+                    _ = wait_cancelled(&mut cancel) => {
+                        return "Cancelled while waiting for MCP servers to connect.".into();
+                    }
+                    res = tokio::time::timeout(PENDING_MCP_WAIT_TIMEOUT, rx.wait_for(|v| v.is_some())) => res,
+                };
+                match waited {
+                    Ok(Ok(guard)) => match guard.clone() {
+                        Some(m) => m,
+                        None => return format!("Error: MCP servers ({servers_label}) did not become ready."),
+                    },
+                    Ok(Err(_)) => {
+                        return format!("Error: MCP connection task ended before servers ({servers_label}) became ready.");
+                    }
+                    Err(_) => {
+                        return format!(
+                            "Error: timed out after {}s waiting for MCP servers ({servers_label}) to connect.",
+                            PENDING_MCP_WAIT_TIMEOUT.as_secs()
+                        );
+                    }
+                }
+            };
+            mgr.run(&name, &args, cancel, on_output).await
+        })
+    }
+}
+
 async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
     if *cancel.borrow() {
         return;

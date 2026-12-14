@@ -1402,6 +1402,53 @@ class ContextBenchTests(unittest.TestCase):
         self.assertIn("context::tests::token_calibrator_ignores_tiny_estimates", calls[1])
         self.assertIn("--exact", calls[1])
 
+    def test_build_a0lite_harness_command_and_pipe_output_extraction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ws = tmp_path / "repo"
+            ws.mkdir()
+            cmd, env = run_bench.build_harness_command(
+                "a0lite",
+                "hello\nworld",
+                "http://127.0.0.1:9999",
+                "http://127.0.0.1:8080/v1",
+                "qwen4-35b-a3b",
+                ws,
+                "entropy",
+                25,
+                temp_dir=tmp_path,
+                writable=True,
+                context_window=16384,
+            )
+            self.assertEqual(cmd[-2:], ["--isolated", "pipe"])
+            a0_home = Path(env["A0LITE_HOME"])
+            self.assertEqual(env["HOME"], str(a0_home))
+            cfg = json.loads((a0_home / "config" / ".a0lite" / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["provider"], "bench")
+            self.assertEqual(cfg["model"], "qwen4-35b-a3b")
+            self.assertEqual(cfg["providers"]["bench"]["url"], "http://127.0.0.1:9999/v1")
+            self.assertEqual(cfg["context"], {"compact": 12288, "limit": 16384})
+            self.assertEqual(cfg["update"], "off")
+            trust = json.loads((a0_home / "trust.json").read_text(encoding="utf-8"))
+            self.assertIs(trust[str(ws)], False)
+
+            stdin_payload = run_bench.build_harness_stdin("a0lite", "hello\nworld")
+            self.assertEqual(json.loads(stdin_payload or ""), {"message": "hello\nworld"})
+            self.assertIsNone(run_bench.build_harness_stdin("entropy", "hello"))
+
+            pipe_stdout = "\n".join(
+                [
+                    json.dumps({"session": "abc123"}),
+                    json.dumps({"tool": "ls"}),
+                    json.dumps({"assistant": "MAX_STEPS = 100"}),
+                    json.dumps({"done": True}),
+                ]
+            )
+            self.assertEqual(
+                run_bench.extract_final_text_for_verify("a0lite", pipe_stdout),
+                "MAX_STEPS = 100",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

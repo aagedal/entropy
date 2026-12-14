@@ -637,6 +637,7 @@ pub struct CliConfigOverrides {
     pub web_fetch: bool,
     pub web_search: bool,
     pub persistent_shell: bool,
+    pub minimal_context: bool,
 }
 
 impl std::fmt::Debug for CliConfigOverrides {
@@ -655,6 +656,7 @@ impl std::fmt::Debug for CliConfigOverrides {
             .field("web_fetch", &self.web_fetch)
             .field("web_search", &self.web_search)
             .field("persistent_shell", &self.persistent_shell)
+            .field("minimal_context", &self.minimal_context)
             .finish()
     }
 }
@@ -1501,6 +1503,7 @@ pub enum Overlay {
     },
     Mcp,
     TrustWorkspace,
+    MinimalConfirm,
     Shortcuts {
         scroll: usize,
     },
@@ -1606,6 +1609,11 @@ pub struct AppState {
     pub capabilities: WorkspaceCapabilities,
     pub build_capabilities: WorkspaceCapabilities,
     pub plan_mode: bool,
+    /// Minimal context (bash-only) mode: exposes only `bash` and turns off interactive approvals
+    /// while keeping catastrophic + non-`/tmp` recursive `rm` safety guards active.
+    pub minimal_context: bool,
+    /// Approval policy active before entering minimal context mode, restored when exiting it.
+    pub saved_approvals_before_minimal: Option<ApprovalPolicy>,
     pub approvals: ApprovalPolicy,
     pub sandbox: SandboxMode,
     pub skills: Vec<Skill>,
@@ -1614,6 +1622,8 @@ pub struct AppState {
     pub workspace_files_gen: u64,
     pub git: Option<GitSummary>,
     pub mcp_manager: Option<Arc<McpManager>>,
+    /// Non-blocking placeholder provider while MCP servers connect in the background.
+    pub mcp_pending: Option<Arc<entropy::PendingMcpProvider>>,
     pub mcp_statuses: Vec<McpServerStatus>,
 
     pub chat: Chat,
@@ -1781,6 +1791,8 @@ impl AppState {
         let sandbox = config.sandbox_mode().unwrap_or(SandboxMode::Off);
         let persistent_shell = config.persistent_shell.unwrap_or(false);
         let plan_mode = !capabilities.edits && !capabilities.bash;
+        let minimal_context =
+            config.minimal_context == Some(true) && capabilities.bash && !plan_mode;
 
         let mut notices = Vec::new();
         if let Some(warn) = &connection.startup_warning {
@@ -1815,6 +1827,8 @@ impl AppState {
             capabilities,
             build_capabilities: capabilities,
             plan_mode,
+            minimal_context,
+            saved_approvals_before_minimal: None,
             approvals,
             sandbox,
             // Skills are discovered asynchronously in the background after first render so TUI launch is instant.
@@ -1823,6 +1837,7 @@ impl AppState {
             workspace_files_gen: 0,
             git: None,
             mcp_manager: None,
+            mcp_pending: None,
             mcp_statuses: Vec::new(),
             chat: initial_chat,
             notices,
@@ -2033,6 +2048,7 @@ impl AppState {
         self.max_steps = max_steps.max(1);
         if start_in_plan_mode {
             self.plan_mode = true;
+            self.minimal_context = false;
             self.capabilities.edits = false;
             self.capabilities.bash = false;
         }
@@ -2107,6 +2123,9 @@ impl AppState {
         if pending.cli_overrides.persistent_shell {
             merged.persistent_shell = Some(true);
         }
+        if pending.cli_overrides.minimal_context {
+            merged.minimal_context = Some(true);
+        }
 
         let approvals = pending
             .cli_overrides
@@ -2171,6 +2190,8 @@ impl AppState {
 
         let reconnect_mcp = !merged.mcp.is_empty();
         let next_persistent_shell = merged.persistent_shell.unwrap_or(false);
+        let next_minimal_context =
+            merged.minimal_context == Some(true) && self.capabilities.bash && !self.plan_mode;
         if connect.is_none() {
             let resolved = merged.resolve_endpoint(
                 pending.cli_overrides.profile.as_deref(),
@@ -2201,6 +2222,18 @@ impl AppState {
         }
         self.sandbox = sandbox;
         self.persistent_shell = next_persistent_shell;
+        if next_minimal_context && !self.minimal_context {
+            self.saved_approvals_before_minimal = Some(self.approvals);
+            self.minimal_context = true;
+            if !approvals_specified {
+                self.approvals = ApprovalPolicy::Never;
+            }
+        } else if !next_minimal_context && self.minimal_context {
+            self.minimal_context = false;
+            if !approvals_specified && let Some(prev) = self.saved_approvals_before_minimal.take() {
+                self.approvals = prev;
+            }
+        }
         // Rebuild persistent runner on next turn so updated sandbox_writable_paths/mode apply.
         self.persistent_runner = None;
         self.post_edit_check = post_edit_check;
@@ -3406,10 +3439,26 @@ impl AppState {
         let prev_bash = self.capabilities.bash;
         self.plan_mode = !self.plan_mode;
         if self.plan_mode {
+            let exited_minimal = if self.minimal_context {
+                self.minimal_context = false;
+                if let Some(prev) = self.saved_approvals_before_minimal.take() {
+                    self.approvals = prev;
+                }
+                true
+            } else {
+                false
+            };
             self.capabilities.edits = false;
             self.capabilities.bash = false;
+            let extra = if exited_minimal {
+                " Exited minimal context mode and restored approvals."
+            } else {
+                ""
+            };
             self.push_notice(
-                "Switched to Plan mode (read-only: `read`, `glob`, `grep`, `subagent`; fewer schema tokens). Press Shift+Tab or `/plan` to return to Build mode.",
+                format!(
+                    "Switched to Plan mode (read-only: `read`, `glob`, `grep`, `subagent`; fewer schema tokens). Press Shift+Tab or `/plan` to return to Build mode.{extra}"
+                ),
                 false,
             );
         } else {
@@ -3423,6 +3472,74 @@ impl AppState {
         } else {
             CommandAction::None
         }
+    }
+
+    /// Enables Minimal Context (bash-only) mode after the user acknowledges the security warning.
+    /// Switches exposed tools to `bash` only, turns off interactive approvals (`Never`), keeps
+    /// catastrophic + non-`/tmp` recursive `rm` safety guards active, and optionally enables
+    /// workspace OS sandboxing.
+    pub fn enable_minimal_context(&mut self, enable_sandbox: bool) {
+        if !self.build_capabilities.bash {
+            self.push_notice(
+                "Cannot enable minimal context mode when shell execution is disabled (`--no-bash`).",
+                true,
+            );
+            return;
+        }
+        if self.plan_mode {
+            self.plan_mode = false;
+            self.capabilities = self.build_capabilities;
+        }
+        if !self.minimal_context {
+            self.saved_approvals_before_minimal = Some(self.approvals);
+        }
+        self.minimal_context = true;
+        self.approvals = ApprovalPolicy::Never;
+        if enable_sandbox && !self.sandbox.is_enabled() {
+            self.sandbox = SandboxMode::Workspace;
+            self.persistent_runner = None;
+        }
+        let sb_note = if self.sandbox.is_enabled() {
+            format!(" OS sandbox: {}.", self.sandbox.config_value())
+        } else {
+            " Consider `/sandbox workspace` to confine writes.".into()
+        };
+        self.push_notice(
+            format!(
+                "Minimal context mode ON (bash-only, approvals OFF; catastrophic commands & non-/tmp `rm -rf` remain guarded).{sb_note} Use `/minimal off` to restore full tools & approvals."
+            ),
+            true,
+        );
+        self.set_warn_toast("Minimal context ON (bash-only)");
+    }
+
+    /// Exits Minimal Context (bash-only) mode and restores the prior approval policy.
+    pub fn disable_minimal_context(&mut self) {
+        if !self.minimal_context {
+            self.push_notice("Minimal context mode is already off.", false);
+            return;
+        }
+        self.minimal_context = false;
+        let restored = self
+            .saved_approvals_before_minimal
+            .take()
+            .unwrap_or(ApprovalPolicy::Commands);
+        self.approvals = restored;
+        if restored != ApprovalPolicy::Never {
+            self.sessions.set_auto_allow_session(false);
+        }
+        let policy_label = match restored {
+            ApprovalPolicy::Commands => "commands",
+            ApprovalPolicy::Everything => "everything",
+            ApprovalPolicy::Never => "never",
+        };
+        self.push_notice(
+            format!(
+                "Minimal context mode OFF — restored full toolset and approvals (`{policy_label}`)."
+            ),
+            false,
+        );
+        self.set_toast("Minimal context OFF");
     }
 
     pub fn open_skills_overlay(&mut self) {

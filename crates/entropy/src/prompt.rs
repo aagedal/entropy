@@ -620,6 +620,12 @@ pub struct PromptConfig {
     /// Optional active autonomous `/goal` objective injected into the system prompt so the agent
     /// stays focused across compactions and verifies completion before stopping.
     pub goal: Option<String>,
+    /// Optional active model identifier (e.g. `"qwen4-35b-a3b"`). Naming the model in the system
+    /// prompt improves reasoning consistency on local models (such as Qwen4) across agent turns.
+    pub model: Option<String>,
+    /// Minimal context (bash-only) mode: uses an ultra-lean bash-only prompt and omits the
+    /// `<available_skills>` index to minimize Step-0 token overhead.
+    pub minimal_context: bool,
 }
 
 impl PromptConfig {
@@ -641,6 +647,8 @@ impl PromptConfig {
             skills: Vec::new(),
             trust_project_prompts: false,
             goal: None,
+            model: None,
+            minimal_context: false,
         }
     }
 
@@ -728,14 +736,27 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
         }
     }
 
-    let mut prompt = format!(
-        "You are Entropy, a coding agent working on \"{name}\". \
-         For greetings or simple questions, reply directly without calling tools. \
-         For coding tasks, inspect relevant code before editing, make focused changes, and verify when possible. Keep replies concise.\n\n\
-         Main folder: {main}\n",
-        name = cfg.project_name,
-        main = cfg.display_main,
-    );
+    let mut prompt = if cfg.minimal_context {
+        format!(
+            "You are Entropy, a coding agent working on \"{name}\" in minimal context (bash-only) mode. \
+             Use `bash` to inspect, search, edit, and verify files directly. Combine related shell operations when practical, make focused changes, and verify when possible. Keep replies concise.\n\n\
+             Main folder: {main}\n",
+            name = cfg.project_name,
+            main = cfg.display_main,
+        )
+    } else {
+        format!(
+            "You are Entropy, a coding agent working on \"{name}\". \
+             For greetings or simple questions, reply directly without calling tools. \
+             For coding tasks, inspect relevant code before editing, make focused changes, and verify when possible. Keep replies concise.\n\n\
+             Main folder: {main}\n",
+            name = cfg.project_name,
+            main = cfg.display_main,
+        )
+    };
+    if let Some(model) = cfg.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        prompt.push_str(&format!("Model: {model}\n"));
+    }
 
     if !cfg.display_related.is_empty() {
         for (path, writable) in &cfg.display_related {
@@ -754,28 +775,37 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
         }
     }
 
-    prompt.push('\n');
-    match (cfg.edits, cfg.subagents) {
-        (true, true) => prompt.push_str(
-            "Batch independent tool calls in parallel and same-file edits in one `edit` (`edits` array). Use `grep` for targeted lookups, `read(outline: true)` on directories/files for broad surveys, and `subagent` for deep multi-file traces so raw reads stay out of main context.\n",
-        ),
-        (true, false) => prompt.push_str(
-            "Batch independent tool calls in parallel and same-file edits in one `edit` (`edits` array).\n",
-        ),
-        (false, true) => prompt.push_str(
-            "Batch independent tool calls in parallel; use `grep` for targeted lookups, `read(outline: true)` on directories/files for broad surveys, and `subagent` for deep multi-file traces so raw reads stay out of main context.\n",
-        ),
-        (false, false) => prompt.push_str("Batch independent tool calls in parallel.\n"),
-    }
+    if !cfg.minimal_context {
+        prompt.push('\n');
+        match (cfg.edits, cfg.subagents) {
+            (true, true) => prompt.push_str(
+                "Batch independent tool calls in parallel, multi-file reads via `read(paths: [...])`, and same-file edits in one `edit` (`edits` array). Use `grep` for targeted lookups, `read(outline: true)` on directories/files for broad surveys, and `subagent` for deep multi-file traces so raw reads stay out of main context.\n",
+            ),
+            (true, false) => prompt.push_str(
+                "Batch independent tool calls in parallel, multi-file reads via `read(paths: [...])`, and same-file edits in one `edit` (`edits` array).\n",
+            ),
+            (false, true) => prompt.push_str(
+                "Batch independent tool calls in parallel and multi-file reads via `read(paths: [...])`; use `grep` for targeted lookups, `read(outline: true)` on directories/files for broad surveys, and `subagent` for deep multi-file traces so raw reads stay out of main context.\n",
+            ),
+            (false, false) => prompt.push_str(
+                "Batch independent tool calls in parallel and multi-file reads via `read(paths: [...])`.\n",
+            ),
+        }
 
-    if !cfg.edits && !cfg.commands {
-        prompt.push_str("This session is read-only (Plan mode): file edits and shell commands are disabled; suggest changes instead.\n");
-    } else if !cfg.edits {
-        prompt.push_str("This project is read-only: suggest changes instead of editing files.\n");
+        if !cfg.edits && !cfg.commands {
+            prompt.push_str("This session is read-only (Plan mode): file edits and shell commands are disabled; suggest changes instead.\n");
+        } else if !cfg.edits {
+            prompt.push_str("This project is read-only: suggest changes instead of editing files.\n");
+        }
     }
 
     if let Some(note) = &cfg.environment_note {
         prompt.push_str(&format!("\n{note}\n"));
+    } else if cfg.minimal_context {
+        prompt.push_str(&format!(
+            "\nEnvironment: commands run in {env}; catastrophic destructive commands are blocked.\n",
+            env = cfg.environment,
+        ));
     } else {
         prompt.push_str(&format!(
             "\nEnvironment: commands run in {env} (writes limited to project writable folders and temp space; credentials and private files are blocked). \
@@ -801,7 +831,7 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
     append_project_instructions(&cfg.main_folder, &mut out.project_instructions);
     append_project_memory_section(&cfg.main_folder, &mut out.memory);
 
-    if !cfg.skills.is_empty() {
+    if !cfg.minimal_context && !cfg.skills.is_empty() {
         let index = format_skill_index(&cfg.skills, &cfg.main_folder);
         if !index.is_empty() {
             out.skills = format!("\n{index}\n");
@@ -1351,6 +1381,46 @@ mod tests {
         assert!(bd.goal.contains("Refactor parser"));
         assert!(bd.goal.contains("<goal_complete>"));
         assert_eq!(bd.combined(), build(&cfg));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn minimal_context_prompt_is_bash_only_and_omits_skills_index() {
+        let root = std::env::temp_dir().join(format!(
+            "entropy-prompt-min-{}-{}",
+            std::process::id(),
+            crate::chat::now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "Run cargo check.").unwrap();
+
+        let mut standard = PromptConfig::local("demo", root.clone(), "bash");
+        standard.model = Some("qwen4-35b-a3b".into());
+        standard.skills = vec![Skill {
+            name: "sample-skill".into(),
+            description: "Example skill description".into(),
+            instructions: "Do something.".into(),
+            scope: crate::skills::SkillScope::Project,
+            path: root.join("SKILL.md"),
+        }];
+        let mut minimal = standard.clone();
+        minimal.minimal_context = true;
+        minimal.environment_note = None;
+
+        let std_bd = build_breakdown(&standard);
+        let min_bd = build_breakdown(&minimal);
+
+        assert!(min_bd.system_prompt.contains("minimal context (bash-only) mode"));
+        assert!(min_bd.system_prompt.contains("Model: qwen4-35b-a3b"));
+        assert!(!min_bd.system_prompt.contains("read(paths:"));
+        assert!(!min_bd.system_prompt.contains("subagent"));
+        assert!(min_bd.skills.is_empty(), "minimal mode should omit skills index");
+        assert!(min_bd.project_instructions.contains("Run cargo check."));
+        assert!(
+            min_bd.combined().len() < std_bd.combined().len(),
+            "minimal prompt should be strictly shorter than standard prompt"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

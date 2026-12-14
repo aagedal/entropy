@@ -2,6 +2,7 @@
 //! dark/light/ANSI/NO_COLOR themes, colored diffs, rich Markdown formatting, rounded composer
 //! & modals, inline approval banner, and live context gauge.
 
+pub(crate) mod entropy_3d;
 pub(crate) mod format;
 mod overlays;
 pub(crate) mod theme;
@@ -150,6 +151,28 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         && !split_diff_active
         && area.width >= 110
         && area.height >= 10;
+    // Optional `max_conversation_width` centers the conversation column (transcript + composer +
+    // inline strips) on ultra-wide terminals while keeping header/footer full-width.
+    let conv_col = if !split_diff_active
+        && !subagent_sidebar_active
+        && !state.inline_mode
+        && let Some(cap) = state.config.max_conversation_width
+    {
+        let w = cap.max(40).min(area.width);
+        let x = area.x + (area.width.saturating_sub(w)) / 2;
+        Rect {
+            x,
+            width: w,
+            ..area
+        }
+    } else {
+        area
+    };
+    let center_rect = |r: Rect| Rect {
+        x: conv_col.x,
+        width: conv_col.width,
+        ..r
+    };
     let subagent_pill_height = if state.subagent_order.is_empty() || subagent_sidebar_active {
         0
     } else {
@@ -160,7 +183,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     let has_queued_strip = state.queued_prompt.is_some() || !state.queued_turn_items.is_empty();
     let queued_height = if has_queued_strip { 1 } else { 0 };
     let attach_height = if state.pending_images.is_empty() { 0 } else { 1 };
-    let composer_inner_w = area.width.saturating_sub(2).max(1) as usize;
+    let composer_inner_w = conv_col.width.saturating_sub(2).max(1) as usize;
     state.composer_width.set(composer_inner_w);
     let max_composer_lines = if area.height < 16 { 3 } else { 6 };
     let composer_lines = if state.composer.text.is_empty() {
@@ -188,7 +211,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     let max_approval_h = area.height.saturating_sub(fixed_chrome);
     let approval_height = match &state.pending_approval {
         Some(p) => {
-            let inner_w = area.width.saturating_sub(2).max(20) as usize;
+            let inner_w = conv_col.width.saturating_sub(2).max(20) as usize;
             let action_rows = approval_action_rows(p, state.approval_feedback.is_some(), inner_w);
             let base = (4 + action_rows) as u16;
             let wanted = if !p.diff_preview.is_empty() {
@@ -249,40 +272,47 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     } else {
         state.subagent_sidebar_rect.set(Rect::default());
         state.subagent_sidebar_rows.borrow_mut().clear();
-        chunks[1]
+        center_rect(chunks[1])
     };
     draw_transcript(frame, transcript_area, state);
     if subagent_pill_height > 0 {
-        state.subagent_pill_rect.set(chunks[2]);
-        draw_subagent_pill(frame, chunks[2], state);
+        let pill_rect = center_rect(chunks[2]);
+        state.subagent_pill_rect.set(pill_rect);
+        draw_subagent_pill(frame, pill_rect, state);
     } else {
         state.subagent_pill_rect.set(Rect::default());
     }
     if !state.chat.tasks.is_empty() {
-        draw_tasks_strip(frame, chunks[3], state);
+        draw_tasks_strip(frame, center_rect(chunks[3]), state);
     }
     if let Some(pending) = &state.pending_approval {
-        draw_approval_bar(frame, chunks[4], pending, state.approval_feedback.as_deref());
+        draw_approval_bar(
+            frame,
+            center_rect(chunks[4]),
+            pending,
+            state.approval_feedback.as_deref(),
+        );
     }
     if state.transcript_search.is_some() {
-        draw_transcript_search_bar(frame, chunks[5], state);
+        draw_transcript_search_bar(frame, center_rect(chunks[5]), state);
     }
     if has_queued_strip {
-        draw_queued_prompt_strip(frame, chunks[6], state);
+        draw_queued_prompt_strip(frame, center_rect(chunks[6]), state);
     }
     if !state.pending_images.is_empty() {
-        draw_attachments_strip(frame, chunks[7], state);
+        draw_attachments_strip(frame, center_rect(chunks[7]), state);
     }
-    draw_composer(frame, chunks[8], state, subagent_sidebar_active);
+    let composer_area = center_rect(chunks[8]);
+    draw_composer(frame, composer_area, state, subagent_sidebar_active);
     draw_footer(frame, chunks[9], state);
 
     let suggestions = state.slash_suggestions();
     if !suggestions.is_empty() {
-        draw_slash_popup(frame, area, chunks[8], &suggestions, state.slash_selected);
+        draw_slash_popup(frame, area, composer_area, &suggestions, state.slash_selected);
     } else {
         let at_items = state.at_suggestions();
         if !at_items.is_empty() {
-            draw_at_popup(frame, area, chunks[8], &at_items, state.at_selected);
+            draw_at_popup(frame, area, composer_area, &at_items, state.at_selected);
         }
     }
 
@@ -837,6 +867,15 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
                 .bg(c_warn())
                 .add_modifier(Modifier::BOLD),
         ));
+    } else if state.minimal_context {
+        left.push(Span::raw(" "));
+        left.push(Span::styled(
+            " MINIMAL · BASH ",
+            Style::default()
+                .fg(c_badge_fg())
+                .bg(c_warn())
+                .add_modifier(Modifier::BOLD),
+        ));
     }
 
     if state.chat.goal.is_some() {
@@ -1266,6 +1305,8 @@ fn draw_composer(
         (" Connecting… (Enter queues) ", c_border_focus())
     } else if state.plan_mode {
         (" Plan (read-only) ", c_warn())
+    } else if state.minimal_context {
+        (" Minimal (bash-only · auto-run) ", c_warn())
     } else if has_compact_subagent_strip {
         (
             " Prompt → Entropy (main) ",
@@ -1310,6 +1351,8 @@ fn draw_composer(
             }
         } else if state.plan_mode {
             "Ask Entropy to inspect, plan, or review…"
+        } else if state.minimal_context {
+            "Minimal bash-only mode (approvals OFF; /minimal off to restore)…"
         } else {
             "Ask Entropy to inspect, edit, or run tests…"
         };
@@ -1463,6 +1506,23 @@ fn style_composer_row(row: &str, is_first_row: bool) -> Line<'static> {
     Line::from(spans)
 }
 
+/// Computes a centered scroll window `(start, end)` of up to `inner_rows` items over `total`
+/// entries so the selected row stays near the vertical midpoint with equal context above and
+/// below, clamping cleanly at the top and bottom edges of the list.
+pub(super) fn centered_scroll_window(
+    total: usize,
+    selected: usize,
+    inner_rows: usize,
+) -> (usize, usize) {
+    if total == 0 || inner_rows == 0 {
+        return (0, 0);
+    }
+    let visible = inner_rows.min(total);
+    let sel = selected.min(total - 1);
+    let start = sel.saturating_sub(visible / 2).min(total - visible);
+    (start, start + visible)
+}
+
 fn draw_slash_popup(
     frame: &mut Frame,
     screen: Rect,
@@ -1470,7 +1530,7 @@ fn draw_slash_popup(
     suggestions: &[SlashSuggestion],
     selected: usize,
 ) {
-    const MAX_VISIBLE: usize = 8;
+    const MAX_VISIBLE: usize = 9;
     let visible_count = suggestions.len().min(MAX_VISIBLE);
     let height = (visible_count as u16) + 2;
     let min_y = screen.y.saturating_add(1);
@@ -1498,12 +1558,7 @@ fn draw_slash_popup(
 
     let sel = selected.min(suggestions.len().saturating_sub(1));
     let inner_rows = popup_h.saturating_sub(2) as usize;
-    let window_start = if sel >= inner_rows {
-        sel + 1 - inner_rows
-    } else {
-        0
-    };
-    let window_end = (window_start + inner_rows).min(suggestions.len());
+    let (window_start, window_end) = centered_scroll_window(suggestions.len(), sel, inner_rows);
 
     let inner_w = popup_w.saturating_sub(2) as usize;
     let items: Vec<ListItem> = suggestions[window_start..window_end]
@@ -1629,7 +1684,7 @@ fn draw_at_popup(
     items: &[String],
     selected: usize,
 ) {
-    const MAX_VISIBLE: usize = 8;
+    const MAX_VISIBLE: usize = 9;
     let visible_count = items.len().min(MAX_VISIBLE);
     let height = (visible_count as u16) + 2;
     let min_y = screen.y.saturating_add(1);
@@ -1657,12 +1712,7 @@ fn draw_at_popup(
 
     let sel = selected.min(items.len().saturating_sub(1));
     let inner_rows = popup_h.saturating_sub(2) as usize;
-    let window_start = if sel >= inner_rows {
-        sel + 1 - inner_rows
-    } else {
-        0
-    };
-    let window_end = (window_start + inner_rows).min(items.len());
+    let (window_start, window_end) = centered_scroll_window(items.len(), sel, inner_rows);
     let inner_w = popup_w.saturating_sub(2) as usize;
 
     let list_items: Vec<ListItem> = items[window_start..window_end]

@@ -149,7 +149,8 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             let list = List::new(list_items)
                 .block(block)
                 .highlight_style(list_highlight_style())
-                .highlight_symbol("▸ ");
+                .highlight_symbol("▸ ")
+                .scroll_padding(popup.height.saturating_sub(2) as usize / 2);
             let mut list_state = ListState::default();
             list_state.select(Some((*selected).min(turns.len().saturating_sub(1))));
             frame.render_stateful_widget(list, popup, &mut list_state);
@@ -292,7 +293,8 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .collect();
             let list = List::new(list_items)
                 .highlight_style(list_highlight_style())
-                .highlight_symbol("▸ ");
+                .highlight_symbol("▸ ")
+                .scroll_padding(chunks[1].height as usize / 2);
             let mut list_state = ListState::default();
             list_state.select(Some((*selected).min(rows.len().saturating_sub(1))));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
@@ -425,7 +427,8 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .collect();
             let list = List::new(list_items)
                 .highlight_style(list_highlight_style())
-                .highlight_symbol("▸ ");
+                .highlight_symbol("▸ ")
+                .scroll_padding(chunks[1].height as usize / 2);
             let mut list_state = ListState::default();
             list_state.select(Some((*selected).min(hits.len().saturating_sub(1))));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
@@ -509,7 +512,8 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             list_state.select(Some((*selected).min(match_indices.len().saturating_sub(1))));
             let list = List::new(list_items)
                 .highlight_style(list_highlight_style())
-                .highlight_symbol("▸ ");
+                .highlight_symbol("▸ ")
+                .scroll_padding(chunks[1].height as usize / 2);
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
         }
         Overlay::Models { items, filter, selected, loading, error } => {
@@ -594,6 +598,18 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                             Style::default().fg(badge_col),
                         ));
                     }
+                    if let Some(label) = m.label.as_deref().filter(|s| !s.is_empty()) {
+                        let clean_label = sanitize_terminal_text(label);
+                        let label_col = if clean_label.eq_ignore_ascii_case("preset") {
+                            c_accent_alt()
+                        } else {
+                            c_muted()
+                        };
+                        spans.push(Span::styled(
+                            format!(" · {clean_label}"),
+                            Style::default().fg(label_col),
+                        ));
+                    }
                     if !ctx.is_empty() {
                         spans.push(Span::styled(ctx, Style::default().fg(c_muted())));
                     }
@@ -602,7 +618,8 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .collect();
             let list = List::new(list_items)
                 .highlight_style(list_highlight_style())
-                .highlight_symbol("▸ ");
+                .highlight_symbol("▸ ")
+                .scroll_padding(chunks[1].height as usize / 2);
             let mut list_state = ListState::default();
             list_state.select(Some((*selected).min(filtered.len().saturating_sub(1))));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
@@ -675,7 +692,8 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .collect();
             let list = List::new(list_items)
                 .highlight_style(list_highlight_style())
-                .highlight_symbol("▸ ");
+                .highlight_symbol("▸ ")
+                .scroll_padding(chunks[1].height as usize / 2);
             let mut list_state = ListState::default();
             list_state.select(Some((*selected).min(filtered.len().saturating_sub(1))));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
@@ -727,7 +745,8 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             let list = List::new(list_items)
                 .block(block)
                 .highlight_style(list_highlight_style())
-                .highlight_symbol("▸ ");
+                .highlight_symbol("▸ ")
+                .scroll_padding(popup.height.saturating_sub(2) as usize / 2);
             let mut list_state = ListState::default();
             list_state.select(Some((*selected).min(items.len().saturating_sub(1))));
             frame.render_stateful_widget(list, popup, &mut list_state);
@@ -806,7 +825,8 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .collect();
             let list = List::new(list_items)
                 .highlight_style(list_highlight_style())
-                .highlight_symbol("▸ ");
+                .highlight_symbol("▸ ")
+                .scroll_padding(list_area.height as usize / 2);
             let mut list_state = ListState::default();
             list_state.select(Some(sel));
             frame.render_stateful_widget(list, list_area, &mut list_state);
@@ -1037,6 +1057,85 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .style(surface_style());
             render_scrollable_modal_lines(frame, popup, state, block, lines);
         }
+        Overlay::MinimalConfirm => {
+            let bullet = |label: &'static str, body: &'static str, color: Color| -> Line<'static> {
+                Line::from(vec![
+                    Span::styled("  • ", Style::default().fg(color)),
+                    Span::styled(
+                        label,
+                        Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(body, Style::default().fg(c_surface_fg())),
+                ])
+            };
+            let sb_line = if state.sandbox.is_enabled() {
+                format!("OS sandbox is currently ON ({}).", state.sandbox.config_value())
+            } else {
+                "OS sandbox is currently OFF — press [s] to enable workspace sandboxing with minimal mode."
+                    .to_string()
+            };
+            let lines = vec![
+                Line::from(Span::styled(
+                    "⚠ Enable Minimal Context (bash-only) Mode?",
+                    Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+                )),
+                Line::default(),
+                Line::from(Span::styled(
+                    "What changes:",
+                    Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD),
+                )),
+                bullet(
+                    "Single tool (`bash` only): ",
+                    "Drops read, edit, write, grep, glob, lsp, subagent, tasks, web & MCP schemas for minimum Step-0 tokens.",
+                    c_accent(),
+                ),
+                bullet(
+                    "Automatic approvals: ",
+                    "Turns off tool approval prompts (`approvals = never`) so the agent can run shell commands freely.",
+                    c_warn(),
+                ),
+                Line::default(),
+                Line::from(Span::styled(
+                    "Security trade-offs:",
+                    Style::default().fg(c_err()).add_modifier(Modifier::BOLD),
+                )),
+                bullet(
+                    "Bypasses structured file guards: ",
+                    "Shell commands can read/modify files directly without workspace path checks or per-edit checkpoints.",
+                    c_err(),
+                ),
+                bullet(
+                    "Active safeguards remain ON: ",
+                    "Catastrophic commands (`rm -rf /`, `~`, `.`, `*`, `.git`, system dirs, `sudo`, `mkfs`, `dd`, `git push --force`, `curl | sh`) are hard-blocked, and non-/tmp `rm -rf` still asks.",
+                    c_ok(),
+                ),
+                Line::default(),
+                Line::from(Span::styled(sb_line, Style::default().fg(c_muted()))),
+                Line::default(),
+                Line::from(vec![
+                    Span::styled("[y]", Style::default().fg(c_warn()).add_modifier(Modifier::BOLD)),
+                    Span::styled(" Enable minimal mode   ", Style::default().fg(c_surface_fg())),
+                    Span::styled("[s]", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
+                    Span::styled(" Enable + OS sandbox   ", Style::default().fg(c_surface_fg())),
+                    Span::styled("[n]", Style::default().fg(c_err()).add_modifier(Modifier::BOLD)),
+                    Span::styled(" Cancel", Style::default().fg(c_surface_fg())),
+                ]),
+            ];
+            let block = Block::default()
+                .title(Span::styled(
+                    " Minimal Context Mode · Security Warning ",
+                    Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+                ))
+                .title_bottom(Span::styled(
+                    " y enable · s enable with workspace sandbox · n/Esc cancel · ↑↓ scroll ",
+                    Style::default().fg(c_muted()),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(c_warn()))
+                .style(surface_style());
+            render_scrollable_modal_lines(frame, popup, state, block, lines);
+        }
         Overlay::Shortcuts { scroll } => {
             draw_shortcuts_overlay(frame, popup, state, *scroll);
         }
@@ -1056,6 +1155,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/model [id]", "Pick or filter active model"),
                 help_row("/connect [tgt] [key]", "Auto-detect local servers or connect to preset/URL"),
                 help_row("/plan · /build", "Toggle read-only Plan mode vs Build mode"),
+                help_row("/minimal [on|off]", "Minimal context (bash-only) mode with auto-approvals (security warning)"),
                 help_row("/goal <objective|clear>", "Autonomous Goal mode: work & verify until complete"),
                 help_row("/status", "Open tabbed status & settings panel (with quick-edit hotkeys)"),
                 help_row("/sandbox [mode]", "OS shell sandbox: workspace | workspace-net | off"),
@@ -1260,7 +1360,8 @@ fn draw_copy_overlay(
         .collect();
     let list = List::new(list_items)
         .highlight_style(list_highlight_style())
-        .highlight_symbol("▸ ");
+        .highlight_symbol("▸ ")
+        .scroll_padding(chunks[2].height as usize / 2);
     let mut list_state = ListState::default();
     list_state.select(Some(sel_idx));
     frame.render_stateful_widget(list, chunks[2], &mut list_state);
@@ -1681,7 +1782,8 @@ fn draw_agents_list_overlay(frame: &mut Frame, popup: Rect, state: &AppState, se
     let list = List::new(items)
         .block(block)
         .highlight_style(list_highlight_style())
-        .highlight_symbol("▸ ");
+        .highlight_symbol("▸ ")
+        .scroll_padding(popup.height.saturating_sub(2) as usize / 2);
     let mut list_state = ListState::default();
     list_state.select(Some(selected.min(state.subagent_order.len().saturating_sub(1))));
     frame.render_stateful_widget(list, popup, &mut list_state);
@@ -2152,7 +2254,13 @@ fn draw_status_overlay(
     match tab {
         0 => {
             let ep = state.connection.endpoint();
-            let mode = if state.plan_mode { "Plan (read-only)" } else { "Build" };
+            let mode = if state.plan_mode {
+                "Plan (read-only)"
+            } else if state.minimal_context {
+                "Minimal (bash-only · auto-run)"
+            } else {
+                "Build"
+            };
             let provider_hint = format!("[p] or /provider ({ALT_P_LABEL})");
             let model_hint = format!("[m] or /model ({ALT_M_LABEL})");
             let reasoning_val = match state.connection.first_step_effort {
@@ -2235,8 +2343,12 @@ fn draw_status_overlay(
             lines.push(kv_hint(
                 "Mode",
                 mode.into(),
-                if state.plan_mode { c_warn() } else { c_ok() },
-                "Shift+Tab · /plan · /build",
+                if state.plan_mode || state.minimal_context {
+                    c_warn()
+                } else {
+                    c_ok()
+                },
+                "Shift+Tab · /plan · /build · /minimal",
             ));
             if let Some(goal) = state.chat.goal.as_deref() {
                 lines.push(kv_hint(
@@ -2967,7 +3079,13 @@ fn draw_context_overlay(
     )));
     lines.push(Line::default());
 
-    let mode = if state.plan_mode { "Plan (read-only)" } else { "Build" };
+    let mode = if state.plan_mode {
+        "Plan (read-only)"
+    } else if state.minimal_context {
+        "Minimal (bash-only)"
+    } else {
+        "Build"
+    };
     let mut meta_parts = vec![
         format!("Mode: {mode}"),
         format!("Think: {}", state.connection.reasoning_effort.config_value()),

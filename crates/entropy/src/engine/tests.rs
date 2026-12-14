@@ -196,6 +196,7 @@ async fn readonly_batch_executes_concurrently_in_deterministic_order() {
         extra_tools: Vec::new(),
         hooks: None,
         compaction: crate::config::CompactionConfig::default(),
+        minimal_context: false,
         max_steps: 10,
     };
 
@@ -304,6 +305,7 @@ async fn mid_batch_steer_skips_remaining_calls_and_followup_waits_for_empty_call
         })],
         hooks: None,
         compaction: crate::config::CompactionConfig::default(),
+        minimal_context: false,
         max_steps: 10,
     };
 
@@ -491,6 +493,7 @@ async fn recovers_from_server_context_overflow_and_persists_prune_state() {
         extra_tools: Vec::new(),
         hooks: None,
         compaction: crate::config::CompactionConfig::default(),
+        minimal_context: false,
         max_steps: 5,
     };
 
@@ -559,6 +562,7 @@ async fn headless_mode_auto_allows_safe_commands_declines_prompted_and_blocks_da
         extra_tools: Vec::new(),
         hooks: None,
         compaction: crate::config::CompactionConfig::default(),
+        minimal_context: false,
         max_steps: 5,
     };
 
@@ -668,6 +672,7 @@ async fn batches_post_edit_check_across_contiguous_edits_and_runs_lifecycle_hook
         extra_tools: Vec::new(),
         hooks: Some(hooks),
         compaction: crate::config::CompactionConfig::default(),
+        minimal_context: false,
         max_steps: 5,
     };
 
@@ -833,6 +838,7 @@ async fn auto_compaction_resets_stale_reported_tokens_and_tracks_files() {
         extra_tools: Vec::new(),
         hooks: None,
         compaction: crate::config::CompactionConfig::default(),
+        minimal_context: false,
         max_steps: 5,
     };
 
@@ -1047,6 +1053,7 @@ async fn recovers_from_truncated_tool_call_across_all_three_wire_formats() {
             extra_tools: Vec::new(),
             hooks: None,
             compaction: crate::config::CompactionConfig::default(),
+        minimal_context: false,
             max_steps: 6,
         };
 
@@ -1175,6 +1182,7 @@ async fn recovers_from_truncated_mid_text_once_across_wire_formats_and_prunes_ne
             extra_tools: Vec::new(),
             hooks: None,
             compaction: crate::config::CompactionConfig::default(),
+        minimal_context: false,
             max_steps: 6,
         };
 
@@ -1243,6 +1251,7 @@ async fn recovers_from_truncated_mid_text_once_across_wire_formats_and_prunes_ne
         extra_tools: Vec::new(),
         hooks: None,
         compaction: crate::config::CompactionConfig::default(),
+        minimal_context: false,
         max_steps: 5,
     };
 
@@ -1328,6 +1337,7 @@ async fn run_turn_replays_safe_tail_calls_and_marks_unsafe_calls_interrupted() {
         extra_tools: Vec::new(),
         hooks: None,
         compaction: crate::config::CompactionConfig::default(),
+        minimal_context: false,
         max_steps: 4,
     };
 
@@ -1405,6 +1415,7 @@ async fn run_turn_reconciles_historical_dangling_calls_before_new_user_prompt() 
         extra_tools: Vec::new(),
         hooks: None,
         compaction: crate::config::CompactionConfig::default(),
+        minimal_context: false,
         max_steps: 4,
     };
 
@@ -1539,6 +1550,7 @@ async fn parallel_worktree_subagents_execute_concurrently_and_preserve_order() {
         extra_tools: Vec::new(),
         hooks: None,
         compaction: crate::config::CompactionConfig::default(),
+        minimal_context: false,
         max_steps: 4,
     };
 
@@ -1636,6 +1648,7 @@ async fn queued_follow_up_on_final_step_completes_without_max_steps_bail() {
         extra_tools: Vec::new(),
         hooks: None,
         compaction: crate::config::CompactionConfig::default(),
+        minimal_context: false,
         max_steps: 1,
     };
 
@@ -2767,6 +2780,7 @@ async fn main_turn_injects_soft_and_final_step_budget_nudges_and_finishes_cleanl
         extra_tools: Vec::new(),
         hooks: None,
         compaction: crate::config::CompactionConfig::default(),
+        minimal_context: false,
         max_steps: 6,
     };
 

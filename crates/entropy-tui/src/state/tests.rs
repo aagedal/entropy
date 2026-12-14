@@ -1415,16 +1415,8 @@ fn trust_plan_mode_rewind_models_memory_and_provider_target_hardening() {
     conn.reachable = true;
     conn.model = "m2".into();
     conn.available_models = vec![
-        entropy::ModelInfo {
-            id: "m1".into(),
-            context_window: Some(32_000),
-            load_status: None,
-        },
-        entropy::ModelInfo {
-            id: "m2".into(),
-            context_window: Some(64_000),
-            load_status: None,
-        },
+        entropy::ModelInfo::new("m1", Some(32_000)),
+        entropy::ModelInfo::new("m2", Some(64_000)),
     ];
     state.apply_event(TuiEvent::Connected { seq: 1, connection: conn });
     // Stale ModelsLoaded must be ignored without reverting the updated overlay.
@@ -2576,6 +2568,44 @@ fn goal_slash_command_lifecycle_and_accurate_context_breakdown() {
     // 5. `/goal clear` exits Goal mode cleanly.
     assert!(matches!(state.handle_slash_command("/goal clear"), CommandAction::None));
     assert!(state.chat.goal.is_none());
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn minimal_context_command_opens_warning_updates_approvals_and_shrinks_context() {
+    let mut state = test_state();
+    assert!(!state.minimal_context);
+    assert_eq!(state.approvals, ApprovalPolicy::Commands);
+    let std_bd = state.compute_context_breakdown();
+    assert!(std_bd.tool_count >= 5);
+
+    // 1. `/minimal` opens the security warning modal without enabling minimal mode yet.
+    assert!(matches!(state.handle_slash_command("/minimal"), CommandAction::None));
+    assert!(matches!(state.overlay, Some(Overlay::MinimalConfirm)));
+    assert!(!state.minimal_context);
+
+    // 2. Enabling with sandbox (`[s]`) activates bash-only minimal mode, sets approvals=Never,
+    //    enables workspace sandbox, and shrinks exposed tool schemas to just `bash`.
+    state.overlay = None;
+    state.enable_minimal_context(true);
+    assert!(state.minimal_context);
+    assert_eq!(state.approvals, ApprovalPolicy::Never);
+    assert_eq!(state.sandbox, SandboxMode::Workspace);
+
+    let min_bd = state.compute_context_breakdown();
+    assert_eq!(min_bd.tool_count, 1, "minimal mode should expose only `bash`");
+    assert!(
+        min_bd.tool_definitions_tokens < std_bd.tool_definitions_tokens,
+        "minimal tool schema tokens ({}) should be lower than standard ({})",
+        min_bd.tool_definitions_tokens,
+        std_bd.tool_definitions_tokens
+    );
+
+    // 3. `/minimal off` exits minimal mode and restores the prior approval policy.
+    assert!(matches!(state.handle_slash_command("/minimal off"), CommandAction::None));
+    assert!(!state.minimal_context);
+    assert_eq!(state.approvals, ApprovalPolicy::Commands);
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

@@ -895,6 +895,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("provider", "[name]", PROVIDER_CMD_DESC, false),
     ("model", "[id]", MODEL_CMD_DESC, false),
     ("plan", "", "Toggle read-only Plan mode vs Build mode (Shift+Tab)", false),
+    ("minimal", "[on|off]", "Toggle minimal context (bash-only) mode with auto-approvals (shows security warning)", false),
     ("goal", "<objective|status|clear>", "Autonomous Goal mode: work thoroughly & verify until complete", true),
     ("status", "", "Open tabbed live status panel (overview, context/cost, sandbox, tools)", false),
     ("context", "[text]", "Open visual context window breakdown & auto-compact gauge", false),
@@ -931,9 +932,10 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("config", "[save|project|show|edit]", "Save defaults, pin project config, inspect, or edit config.toml", false),
     ("trust", "[status|revoke]", "Review, trust, or revoke sensitive .entropy/config.toml settings", false),
     ("skills", "[import ...]", "Browse discovered SKILL.md skills or import from other harnesses", false),
-    ("think", "<level>", "Set model reasoning budget: auto | off | low | medium | high", true),
+    ("think", "<level>", "Set model reasoning budget: auto | off | low | medium | high | xhigh", true),
     ("thinking", "", "Toggle reasoning visibility (Ctrl+T)", false),
     ("theme", "[preset]", "Open live theme picker or switch palette (dark, tokyo, catppuccin, gruvbox, synthwave, nord, rose-pine, light, ansi, mono)", false),
+    ("width", "[cols|off]", "Cap max conversation column width on wide terminals (e.g. /width 100 or /width off)", false),
     ("keys", "", "Open keyboard shortcuts viewer (? or F1)", false),
     ("help", "", "Show slash commands", false),
     ("quit", "", "Exit Entropy", false),
@@ -1246,6 +1248,25 @@ impl AppState {
                             arg_hint: String::new(),
                             description: (*desc).to_string(),
                             badge: Some("Sandbox".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "minimal" | "minimal-context" => {
+                    const MINIMAL_OPTIONS: &[(&str, &str)] = &[
+                        ("on", "Enable bash-only minimal context mode (prompts security warning)"),
+                        ("off", "Disable minimal context mode and restore full tools + approvals"),
+                        ("status", "Show current minimal context mode & safety guard status"),
+                    ];
+                    return MINIMAL_OPTIONS
+                        .iter()
+                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/minimal {opt}"),
+                            label: format!("/minimal {opt}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some("Mode".into()),
                             needs_more_input: false,
                         })
                         .collect();

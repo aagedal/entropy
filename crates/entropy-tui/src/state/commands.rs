@@ -556,6 +556,7 @@ impl AppState {
         )
         .with_compaction_buffer(self.config.compaction.buffer.as_deref());
 
+        let minimal = self.minimal_context && self.capabilities.bash;
         let mut prompt_cfg = entropy::PromptConfig::local(
             &self.project_name,
             self.workspace_root.clone(),
@@ -567,13 +568,21 @@ impl AppState {
                 "Environment: commands run in an OS sandbox (writes confined to workspace + temp, credentials blocked; internet {}).",
                 if self.sandbox.allows_network() { "on" } else { "off" }
             ));
+        } else if minimal {
+            prompt_cfg.environment_note = Some(
+                "Environment: commands run locally in shell inside the project folder; catastrophic destructive commands are blocked."
+                    .to_string(),
+            );
         }
         prompt_cfg.edits = self.capabilities.edits;
         prompt_cfg.commands = self.capabilities.bash;
-        prompt_cfg.subagents = self.capabilities.subagents;
+        prompt_cfg.subagents = self.capabilities.subagents && !minimal;
         prompt_cfg.trust_project_prompts = self.is_workspace_trusted();
-        prompt_cfg.skills = self.skills.clone();
+        prompt_cfg.skills = if minimal { Vec::new() } else { self.skills.clone() };
         prompt_cfg.goal = self.chat.goal.clone();
+        prompt_cfg.model =
+            (!self.connection.model.is_empty()).then(|| self.connection.model.clone());
+        prompt_cfg.minimal_context = minimal;
 
         let pb = entropy::prompt::build_breakdown(&prompt_cfg);
         let mut system_prompt_tokens = context::estimate_value_tokens(
@@ -597,58 +606,64 @@ impl AppState {
         }];
         let mut tool_defs: Vec<serde_json::Value> =
             Workspace::new(&folders, shell_runner.clone(), self.capabilities.edits)
-                .map(|ws| ws.definitions())
+                .map(|ws| ws.with_bash_only(minimal).definitions())
                 .unwrap_or_default();
-        if self.capabilities.subagents {
-            let sub = DefaultSubagentHandler {
-                project_name: self.project_name.clone(),
-                folders,
-                endpoint: self.connection.endpoint(),
-                observer: None,
-                persistence: Some(entropy::SubagentPersistence {
-                    store: self.store.clone(),
-                    project_id: self.project_id.clone(),
-                }),
-                sessions: None,
-                max_steps: self.config.subagent.max_steps,
-                max_tokens: self.config.subagent.max_tokens,
-                max_duration_secs: self.config.subagent.max_duration_secs,
-                lsp: None,
-                capabilities: SubagentCapabilities {
-                    runner: shell_runner.clone(),
-                    sandbox: self.sandbox,
-                    sandbox_writable_paths: Vec::new(),
-                    allow_worktree: self.capabilities.edits,
-                    rules: self.config.permissions.clone(),
-                    secret_env_vars: Vec::new(),
-                },
-            };
-            tool_defs.push(sub.tool_definition());
-        }
-        if self.config.web_fetch == Some(true) && self.sandbox.allows_network() {
-            let cap = entropy::inline_output_cap(budget.context_window)
-                .min(DEFAULT_WEB_FETCH_MAX_CHARS);
-            tool_defs.extend(WebFetchProvider::new(cap).definitions());
-        }
-        if self.config.web_search.is_enabled() && self.sandbox.allows_network() {
-            let cap = entropy::inline_output_cap(budget.context_window)
-                .min(DEFAULT_WEB_SEARCH_MAX_CHARS);
-            tool_defs.extend(WebSearchProvider::from_config(&self.config.web_search, cap).definitions());
-        }
-        if !self.config.tools.is_empty()
-            && let Some(runner) = shell_runner
-        {
-            tool_defs.extend(CustomToolRegistry::new(self.config.tools.clone(), runner).definitions());
-        }
         let mut mcp_tool_count = 0usize;
-        let allow_mcp = (self.capabilities.edits || self.capabilities.bash)
-            && self.sandbox.allows_network();
-        if allow_mcp
-            && let Some(mcp) = &self.mcp_manager
-            && mcp.tool_count() > 0
-        {
-            mcp_tool_count = mcp.tool_count();
-            tool_defs.extend(mcp.definitions());
+        if !minimal {
+            if self.capabilities.subagents {
+                let sub = DefaultSubagentHandler {
+                    project_name: self.project_name.clone(),
+                    folders,
+                    endpoint: self.connection.endpoint(),
+                    observer: None,
+                    persistence: Some(entropy::SubagentPersistence {
+                        store: self.store.clone(),
+                        project_id: self.project_id.clone(),
+                    }),
+                    sessions: None,
+                    max_steps: self.config.subagent.max_steps,
+                    max_tokens: self.config.subagent.max_tokens,
+                    max_duration_secs: self.config.subagent.max_duration_secs,
+                    lsp: None,
+                    capabilities: SubagentCapabilities {
+                        runner: shell_runner.clone(),
+                        sandbox: self.sandbox,
+                        sandbox_writable_paths: Vec::new(),
+                        allow_worktree: self.capabilities.edits,
+                        rules: self.config.permissions.clone(),
+                        secret_env_vars: Vec::new(),
+                    },
+                };
+                tool_defs.push(sub.tool_definition());
+            }
+            if self.config.web_fetch == Some(true) && self.sandbox.allows_network() {
+                let cap = entropy::inline_output_cap(budget.context_window)
+                    .min(DEFAULT_WEB_FETCH_MAX_CHARS);
+                tool_defs.extend(WebFetchProvider::new(cap).definitions());
+            }
+            if self.config.web_search.is_enabled() && self.sandbox.allows_network() {
+                let cap = entropy::inline_output_cap(budget.context_window)
+                    .min(DEFAULT_WEB_SEARCH_MAX_CHARS);
+                tool_defs.extend(
+                    WebSearchProvider::from_config(&self.config.web_search, cap).definitions(),
+                );
+            }
+            if !self.config.tools.is_empty()
+                && let Some(runner) = shell_runner
+            {
+                tool_defs.extend(
+                    CustomToolRegistry::new(self.config.tools.clone(), runner).definitions(),
+                );
+            }
+            let allow_mcp = (self.capabilities.edits || self.capabilities.bash)
+                && self.sandbox.allows_network();
+            if allow_mcp
+                && let Some(mcp) = &self.mcp_manager
+                && mcp.tool_count() > 0
+            {
+                mcp_tool_count = mcp.tool_count();
+                tool_defs.extend(mcp.definitions());
+            }
         }
         let tool_count = tool_defs.len();
         let mut tool_definitions_tokens: u64 = tool_defs
@@ -772,7 +787,13 @@ impl AppState {
         let tool_toks = bd.tool_definitions_tokens;
         let used = bd.used_tokens;
         let pct = ((used as f64 / bd.context_window as f64) * 100.0).round() as u64;
-        let mode = if self.plan_mode { "Plan (read-only)" } else { "Build" };
+        let mode = if self.plan_mode {
+            "Plan (read-only)"
+        } else if self.minimal_context {
+            "Minimal (bash-only)"
+        } else {
+            "Build"
+        };
         let compacted = self
             .chat
             .compaction
@@ -980,6 +1001,48 @@ impl AppState {
                             self.push_notice(err, true);
                         }
                     }
+                }
+                CommandAction::None
+            }
+            "width" => {
+                let arg = rest.trim().to_ascii_lowercase();
+                if arg.is_empty() {
+                    match self.config.max_conversation_width {
+                        Some(w) => self.push_notice(
+                            format!("Max conversation width: `{w}` cols. Use `/width <cols>` (min 40) or `/width off`."),
+                            false,
+                        ),
+                        None => self.push_notice(
+                            "Max conversation width: `full` (unbounded). Use `/width <cols>` (e.g. `/width 100`) to cap on wide terminals.",
+                            false,
+                        ),
+                    }
+                } else if matches!(arg.as_str(), "off" | "none" | "full" | "reset" | "auto" | "0") {
+                    self.config.max_conversation_width = None;
+                    if !cfg!(test)
+                        && let Some(path) = EntropyConfig::global_path()
+                    {
+                        let _ = super::mutate_global_config_file(&path, |global| {
+                            global.max_conversation_width = None;
+                        });
+                    }
+                    self.set_toast("Conversation width set to full terminal width.");
+                } else if let Ok(cols) = arg.parse::<u16>() {
+                    let clamped = cols.max(40);
+                    self.config.max_conversation_width = Some(clamped);
+                    if !cfg!(test)
+                        && let Some(path) = EntropyConfig::global_path()
+                    {
+                        let _ = super::mutate_global_config_file(&path, |global| {
+                            global.max_conversation_width = Some(clamped);
+                        });
+                    }
+                    self.set_toast(format!("Max conversation width set to {clamped} cols."));
+                } else {
+                    self.push_notice(
+                        format!("Invalid width `{rest}`. Use a column count (e.g. `/width 100`) or `/width off`."),
+                        true,
+                    );
                 }
                 CommandAction::None
             }
@@ -1239,6 +1302,56 @@ impl AppState {
                 CommandAction::None
             }
             "plan" => self.toggle_plan_mode(),
+            "minimal" | "minimal-context" => {
+                let arg = rest.trim().to_ascii_lowercase();
+                match arg.as_str() {
+                    "off" | "false" | "disable" => {
+                        self.disable_minimal_context();
+                    }
+                    "status" => {
+                        if self.minimal_context {
+                            self.push_notice(
+                                format!(
+                                    "Minimal context mode: ON (bash-only, approvals: never, OS sandbox: {}). Catastrophic commands & non-/tmp `rm -rf` remain guarded. Use `/minimal off` to exit.",
+                                    self.sandbox.config_value()
+                                ),
+                                false,
+                            );
+                        } else {
+                            self.push_notice(
+                                "Minimal context mode: OFF (standard structured toolset). Run `/minimal on` to enable bash-only mode.",
+                                false,
+                            );
+                        }
+                    }
+                    "" if self.minimal_context => {
+                        self.disable_minimal_context();
+                    }
+                    "" | "on" | "true" | "enable" => {
+                        if self.minimal_context {
+                            self.push_notice(
+                                "Minimal context mode is already active (use `/minimal off` to disable).",
+                                false,
+                            );
+                        } else if !self.build_capabilities.bash {
+                            self.push_notice(
+                                "Cannot enable minimal context mode when shell execution is disabled (`--no-bash`).",
+                                true,
+                            );
+                        } else {
+                            self.overlay_scroll = 0;
+                            self.overlay = Some(Overlay::MinimalConfirm);
+                        }
+                    }
+                    _ => {
+                        self.push_notice(
+                            "Usage: `/minimal [on|off|status]` — bash-only mode with automatic approvals (catastrophic commands & non-/tmp `rm -rf` guarded).",
+                            true,
+                        );
+                    }
+                }
+                CommandAction::None
+            }
             "build" => {
                 if self.plan_mode {
                     self.toggle_plan_mode()
@@ -2002,9 +2115,20 @@ impl AppState {
                         .first_step_effort
                         .map(|e| format!(" · first-step: `{}`", e.config_value()))
                         .unwrap_or_default();
+                    let template_levels = entropy::cached_local_thinking_levels(&self.connection.base_url);
+                    let options = match template_levels.as_deref() {
+                        Some(levels) if !levels.is_empty() => {
+                            let names: Vec<&str> = levels
+                                .iter()
+                                .map(|e| e.config_value())
+                                .collect();
+                            format!("auto|off|{} (from llama.cpp template)", names.join("|"))
+                        }
+                        _ => "auto|off|low|medium|high|xhigh".to_string(),
+                    };
                     self.push_notice(
                         format!(
-                            "Reasoning budget: `{}`{first_note} · Responses summary: `{}`. Use `/think auto|off|low|medium|high`, `/think first <effort|clear>`, or `/think summary auto|concise|detailed|none`.",
+                            "Reasoning budget: `{}`{first_note} · Responses summary: `{}`. Use `/think {options}`, `/think first <effort|clear>`, or `/think summary auto|concise|detailed|none`.",
                             self.connection.reasoning_effort.config_value(),
                             self.connection.reasoning_summary.config_value()
                         ),

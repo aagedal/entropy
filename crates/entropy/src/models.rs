@@ -50,8 +50,9 @@ impl RequestOverrides {
 /// - [`ReasoningEffort::Auto`] leaves server/model defaults untouched (safest across all gateways).
 /// - [`ReasoningEffort::Off`] disables thinking tokens where supported (e.g. `reasoning_effort: "none"`
 ///   and `chat_template_kwargs.enable_thinking = false` on local Qwen3/Gemma/DeepSeek servers).
-/// - [`ReasoningEffort::Low`] / [`ReasoningEffort::Medium`] / [`ReasoningEffort::High`] configure
-///   native thinking budgets across OpenAI Completions, Anthropic Messages, and OpenAI Responses.
+/// - [`ReasoningEffort::Low`] / [`ReasoningEffort::Medium`] / [`ReasoningEffort::High`] /
+///   [`ReasoningEffort::XHigh`] configure native thinking budgets across OpenAI Completions,
+///   Anthropic Messages, Google GenAI, and OpenAI Responses (including `llama.cpp` chat templates).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReasoningEffort {
@@ -61,6 +62,7 @@ pub enum ReasoningEffort {
     Low,
     Medium,
     High,
+    XHigh,
 }
 
 impl ReasoningEffort {
@@ -70,7 +72,8 @@ impl ReasoningEffort {
             "off" | "none" | "false" | "0" | "disabled" => Some(Self::Off),
             "low" | "min" | "minimal" => Some(Self::Low),
             "medium" | "med" | "normal" => Some(Self::Medium),
-            "high" | "max" => Some(Self::High),
+            "high" => Some(Self::High),
+            "xhigh" | "extra-high" | "extra_high" | "max" => Some(Self::XHigh),
             _ => None,
         }
     }
@@ -82,6 +85,7 @@ impl ReasoningEffort {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
         }
     }
 
@@ -516,6 +520,10 @@ pub struct ModelInfo {
     pub context_window: Option<u64>,
     /// Optional router-mode load status (`loaded`, `loading`, `unloaded`) reported by `llama-server`.
     pub load_status: Option<ModelLoadStatus>,
+    /// Optional human-readable origin/role label (e.g. `"preset"`, `"hf cache"`, `"draft for <preset>"`).
+    pub label: Option<String>,
+    /// Optional sort rank (lower sorts earlier in `/model` pickers and `--list-models`).
+    pub rank: Option<u32>,
 }
 
 impl ModelInfo {
@@ -524,7 +532,38 @@ impl ModelInfo {
             id: id.into(),
             context_window,
             load_status: None,
+            label: None,
+            rank: None,
         }
+    }
+
+    /// Computes effective display rank for sorting `/model` lists:
+    /// explicit `rank` > `loaded` > `loading` > `preset` > default > `hf cache` > `draft`.
+    pub fn effective_rank(&self) -> (u8, u32) {
+        if let Some(explicit) = self.rank {
+            let load_tier = self.load_status.map_or(1, ModelLoadStatus::sort_rank);
+            return (load_tier, explicit);
+        }
+        let load_tier = match self.load_status {
+            Some(ModelLoadStatus::Loaded) => 0,
+            Some(ModelLoadStatus::Loading) => 1,
+            Some(ModelLoadStatus::Unloaded) | None => 2,
+        };
+        let label_lower = self
+            .label
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let kind_tier = if label_lower.starts_with("draft") {
+            50
+        } else if label_lower.contains("cache") {
+            40
+        } else if label_lower == "preset" {
+            10
+        } else {
+            25
+        };
+        (load_tier, kind_tier)
     }
 }
 
@@ -752,17 +791,72 @@ pub fn parse_models_response(body: &Value) -> Vec<ModelInfo> {
             .as_str()
             .or_else(|| item["status"].as_str())
             .and_then(ModelLoadStatus::parse);
+        let label = infer_model_label(item);
+        let rank = item["rank"]
+            .as_u64()
+            .or_else(|| item["meta"]["rank"].as_u64())
+            .and_then(|v| u32::try_from(v).ok());
         out.push(ModelInfo {
             id: id.to_string(),
             context_window,
             load_status,
+            label,
+            rank,
         });
     }
-    if out.iter().any(|m| m.load_status.is_some()) {
-        // Stable sort so loaded router models surface first while preserving server order within each group.
-        out.sort_by_key(|m| m.load_status.map_or(1, ModelLoadStatus::sort_rank));
+    if out
+        .iter()
+        .any(|m| m.load_status.is_some() || m.label.is_some() || m.rank.is_some())
+    {
+        // Stable sort so loaded models and presets surface above cache copies and drafts while
+        // preserving server order within each tier.
+        out.sort_by_key(ModelInfo::effective_rank);
     }
     out
+}
+
+/// Extracts or infers a concise origin/role badge for `/model` pickers (`preset`, `hf cache`,
+/// `draft for <preset>`, etc.) from `llama-server` router metadata or custom provider fields.
+fn infer_model_label(item: &Value) -> Option<String> {
+    if let Some(explicit) = item["label"]
+        .as_str()
+        .or_else(|| item["meta"]["label"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(explicit.to_string());
+    }
+    if let Some(draft_for) = item["draft_for"]
+        .as_str()
+        .or_else(|| item["meta"]["draft_for"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format!("draft for {draft_for}"));
+    }
+    if item["is_draft"].as_bool() == Some(true)
+        || item["meta"]["is_draft"].as_bool() == Some(true)
+    {
+        return Some("draft".to_string());
+    }
+    if item["is_preset"].as_bool() == Some(true)
+        || item["preset"].as_bool() == Some(true)
+        || item["source"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("preset"))
+    {
+        return Some("preset".to_string());
+    }
+    if item["in_cache"].as_bool() == Some(true)
+        || item["source"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("hf_cache") || s.eq_ignore_ascii_case("hf-cache") || s.eq_ignore_ascii_case("cache"))
+        || item["path"]
+            .as_str()
+            .or_else(|| item["status"]["args"].as_array().and_then(|a| a.iter().filter_map(Value::as_str).find(|s| s.contains("huggingface") || s.contains("llama.cpp"))))
+            .is_some_and(|p| p.contains("huggingface") || p.contains("/.cache/"))
+    {
+        return Some("hf cache".to_string());
+    }
+    None
 }
 
 /// Estimated cloud API pricing in USD per 1,000,000 tokens.
@@ -1238,5 +1332,51 @@ mod tests {
         assert!(!is_models_list_payload(&json!({ "error": "not found" })));
         assert!(!is_models_list_payload(&json!({ "data": "not-an-array" })));
         assert!(!is_models_list_payload(&json!([])));
+    }
+
+    #[test]
+    fn ranks_and_labels_models_and_parses_llama_props_thinking_levels() {
+        assert_eq!(ReasoningEffort::parse("xhigh"), Some(ReasoningEffort::XHigh));
+        assert_eq!(ReasoningEffort::XHigh.config_value(), "xhigh");
+
+        let payload = json!({
+            "data": [
+                { "id": "qwen-draft", "status": { "value": "unloaded" }, "draft_for": "qwen4-35b" },
+                { "id": "hf-cached-model", "status": { "value": "unloaded" }, "in_cache": true },
+                { "id": "qwen4-preset", "status": { "value": "unloaded" }, "is_preset": true },
+                { "id": "qwen4-live", "status": { "value": "loaded" }, "is_preset": true }
+            ]
+        });
+        let models = parse_models_response(&payload);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["qwen4-live", "qwen4-preset", "hf-cached-model", "qwen-draft"]);
+        assert_eq!(models[1].label.as_deref(), Some("preset"));
+        assert_eq!(models[2].label.as_deref(), Some("hf cache"));
+        assert_eq!(models[3].label.as_deref(), Some("draft for qwen4-35b"));
+
+        // llama.cpp `/props` chat template effort detection (e.g. Qwen3.8 low/medium/xhigh).
+        let qwen_props = json!({
+            "total_slots": 2,
+            "chat_template": "{% if reasoning_effort == 'low' %}...{% elif reasoning_effort == 'medium' %}...{% elif reasoning_effort == 'xhigh' %}...{% endif %}"
+        });
+        assert_eq!(
+            crate::wire::parse_llama_props_thinking_levels(&qwen_props),
+            Some(vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::XHigh,
+            ])
+        );
+        let enable_thinking_props = json!({
+            "chat_template": "{% if enable_thinking %}<think>{% endif %}"
+        });
+        assert_eq!(
+            crate::wire::parse_llama_props_thinking_levels(&enable_thinking_props),
+            Some(vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+            ])
+        );
     }
 }

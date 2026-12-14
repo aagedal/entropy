@@ -97,9 +97,9 @@ pub use lsp::{
 pub use mcp::{
     LAZY_MCP_THRESHOLD, MCP_STATELESS_PROTOCOL_VERSION, McpAuthOutcome, McpManager,
     McpOAuthTokenRecord, McpPromptArgument, McpPromptInfo, McpPromptMessage, McpResourceInfo,
-    McpServerStatus, McpTokenStore, McpToolInfo, OAuthMetadata, PkcePair, RegisteredClient,
-    authorize_mcp_oauth, discover_oauth_metadata, generate_pkce_pair, load_or_refresh_stored_token,
-    refresh_oauth_token, register_oauth_client,
+    McpServerStatus, McpTokenStore, McpToolInfo, OAuthMetadata, PendingMcpProvider, PkcePair,
+    RegisteredClient, authorize_mcp_oauth, discover_oauth_metadata, generate_pkce_pair,
+    load_or_refresh_stored_token, refresh_oauth_token, register_oauth_client,
 };
 pub use models::{
     BUILTIN_PROVIDERS, CacheWarmingMode, ModelInfo, ModelLoadStatus, ModelPricing, ProviderPreset,
@@ -136,9 +136,10 @@ pub use wire::{
     CacheHint, DEFAULT_STREAM_IDLE_TIMEOUT, MAIN_CACHE_SLOT, MIN_ANSWER_HEADROOM_TOKENS,
     RepetitionAbort, RepetitionChannel, RepetitionDetector, RepetitionKind, SUBAGENT_CACHE_SLOT,
     StreamOptions, StreamRepetitionGuard, answer_headroom_tokens, apply_cache_hints,
-    clear_endpoint_capability_caches, compute_thinking_budget, find_tool_parameters_schema,
-    http_client, is_context_overflow_error, repair_tool_arguments,
-    repair_tool_arguments_with_schema, stream_chat_with_cache, warm_prompt_cache,
+    cached_local_thinking_levels, clear_endpoint_capability_caches, compute_thinking_budget,
+    find_tool_parameters_schema, http_client, is_context_overflow_error,
+    parse_llama_props_thinking_levels, repair_tool_arguments, repair_tool_arguments_with_schema,
+    stream_chat_with_cache, warm_prompt_cache,
 };
 pub use tools::{
     BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry,

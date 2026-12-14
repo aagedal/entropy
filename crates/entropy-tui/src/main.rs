@@ -98,6 +98,7 @@ enum ThinkArg {
     Low,
     Medium,
     High,
+    XHigh,
 }
 
 impl From<ThinkArg> for ReasoningEffort {
@@ -108,6 +109,7 @@ impl From<ThinkArg> for ReasoningEffort {
             ThinkArg::Low => ReasoningEffort::Low,
             ThinkArg::Medium => ReasoningEffort::Medium,
             ThinkArg::High => ReasoningEffort::High,
+            ThinkArg::XHigh => ReasoningEffort::XHigh,
         }
     }
 }
@@ -257,6 +259,11 @@ struct Cli {
     /// Persist working directory (`cd`) and exported environment variables across `bash` tool calls.
     #[arg(long)]
     persistent_shell: bool,
+
+    /// Minimal context (bash-only) mode: exposes only `bash` and turns off interactive approvals
+    /// (catastrophic commands and non-/tmp recursive `rm` remain guarded). Off by default.
+    #[arg(long, alias = "minimal-context", conflicts_with = "no_bash")]
+    minimal: bool,
 }
 
 #[tokio::main]
@@ -376,6 +383,7 @@ async fn main() -> anyhow::Result<()> {
         web_fetch: cli.web_fetch,
         web_search: cli.web_search,
         persistent_shell: cli.persistent_shell,
+        minimal_context: cli.minimal,
     };
     if let Some(check_cmd) = cli.check {
         config.post_edit_check = Some(check_cmd);
@@ -389,6 +397,9 @@ async fn main() -> anyhow::Result<()> {
     if cli.persistent_shell {
         config.persistent_shell = Some(true);
     }
+    if cli.minimal {
+        config.minimal_context = Some(true);
+    }
 
     let spec = ConnectionSpec::from_cli_and_config(
         &config,
@@ -400,11 +411,17 @@ async fn main() -> anyhow::Result<()> {
         cli.context,
         cli.think.map(Into::into),
     );
-    let approvals: ApprovalPolicy = cli
+    let minimal_active = config.minimal_context == Some(true) && !cli.plan && !cli.no_bash;
+    let base_approvals: ApprovalPolicy = cli
         .approvals
         .map(Into::into)
         .or_else(|| config.approval_policy())
         .unwrap_or(ApprovalPolicy::Commands);
+    let approvals: ApprovalPolicy = if minimal_active && cli.approvals.is_none() {
+        ApprovalPolicy::Never
+    } else {
+        base_approvals
+    };
     let sandbox: SandboxMode = cli
         .sandbox
         .map(Into::into)
@@ -512,6 +529,11 @@ async fn main() -> anyhow::Result<()> {
             eprintln!("Warning: {warn}");
         }
         warn_untrusted_non_interactive(&loaded.trust);
+        if minimal_active {
+            eprintln!(
+                "[entropy] Warning: minimal context mode (bash-only) active — interactive approvals are OFF (catastrophic commands and non-/tmp recursive rm remain guarded). Consider `--sandbox workspace`."
+            );
+        }
         let connection = resolve_connection_spec(spec).await;
         let res = run_headless(
             workspace_root,
@@ -633,6 +655,8 @@ pub(crate) struct TurnHostOverrides {
     pub runner: Option<Arc<dyn CommandRunner>>,
     pub workspace_trusted: bool,
     pub goal: Option<String>,
+    pub pending_mcp: Option<Arc<entropy::PendingMcpProvider>>,
+    pub minimal_context: bool,
 }
 
 /// Constructs a session-scoped [`entropy::PersistentShellRunner`] that applies OS sandboxing (if
@@ -741,26 +765,38 @@ pub(crate) fn build_turn_config_with_host(
         .bash
         .then(|| shell_runner.clone());
 
-    let mut prompt_cfg = PromptConfig::local(project_name, workspace_root.clone(), shell_label);
+    let minimal_context = host.minimal_context && capabilities.bash;
+    let mut prompt_cfg = PromptConfig::local(project_name, workspace_root.clone(), shell_label.clone());
     if sandbox.is_enabled() {
         prompt_cfg.internet = sandbox.allows_network();
         prompt_cfg.environment_note = Some(format!(
             "Environment: commands run in an OS sandbox (writes confined to workspace + temp, credentials blocked; internet {}).",
             if sandbox.allows_network() { "on" } else { "off" }
         ));
+    } else if minimal_context {
+        prompt_cfg.environment_note = Some(format!(
+            "Environment: commands run locally in {shell_label} inside the project folder; catastrophic destructive commands are blocked."
+        ));
     }
     prompt_cfg.commands = capabilities.bash;
     prompt_cfg.edits = capabilities.edits;
-    prompt_cfg.subagents = capabilities.subagents;
+    prompt_cfg.subagents = capabilities.subagents && !minimal_context;
     prompt_cfg.trust_project_prompts = host.workspace_trusted;
-    prompt_cfg.skills = discovered_skills.to_vec();
+    prompt_cfg.skills = if minimal_context {
+        Vec::new()
+    } else {
+        discovered_skills.to_vec()
+    };
     prompt_cfg.goal = host.goal;
+    prompt_cfg.model = (!connection.model.is_empty()).then(|| connection.model.clone());
+    prompt_cfg.minimal_context = minimal_context;
 
     let endpoint = connection.endpoint();
     let runtime_profile = entropy::RuntimeProfile::detect(&endpoint);
     let mut workspace = Workspace::new(&folders, runner.clone(), capabilities.edits)?
         .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
-        .with_secret_env_vars(config_secret_env_vars.clone());
+        .with_secret_env_vars(config_secret_env_vars.clone())
+        .with_bash_only(minimal_context);
     if let Some(host_fs) = host.host_fs {
         workspace = workspace.with_host_fs(host_fs);
     }
@@ -786,8 +822,8 @@ pub(crate) fn build_turn_config_with_host(
         workspace = workspace.with_post_edit_check(cmd, timeout);
     }
     // Gate unsandboxed host LSP subprocesses identically to stdio MCP servers so `--sandbox`,
-    // `--plan`, and `--no-bash` never launch host language servers outside the sandbox.
-    let effective_lsp = if capabilities.bash && !sandbox.is_enabled() {
+    // `--plan`, `--minimal`, and `--no-bash` never launch host language servers unnecessarily.
+    let effective_lsp = if capabilities.bash && !sandbox.is_enabled() && !minimal_context {
         lsp
     } else {
         None
@@ -798,11 +834,15 @@ pub(crate) fn build_turn_config_with_host(
 
     let mut effective_rules = config.permissions.clone();
     effective_rules.allow_trusted_verify = host.workspace_trusted || sandbox.is_enabled();
+    if minimal_context {
+        effective_rules.default_deny_dangerous = true;
+        effective_rules.ask_on_recursive_rm = true;
+    }
 
     let subagent_endpoint = config
         .resolve_subagent_endpoint(&endpoint)
         .unwrap_or_else(|| endpoint.clone());
-    let subagents: Option<Arc<dyn SubagentHandler>> = capabilities.subagents.then(|| {
+    let subagents: Option<Arc<dyn SubagentHandler>> = (capabilities.subagents && !minimal_context).then(|| {
         Arc::new(DefaultSubagentHandler {
             project_name: project_name.to_string(),
             folders,
@@ -838,6 +878,7 @@ pub(crate) fn build_turn_config_with_host(
     };
 
     let mut extra_tools: Vec<Arc<dyn ToolProvider>> = Vec::new();
+    if !minimal_context {
     if config.web_fetch == Some(true) && sandbox.allows_network() {
         let cap = entropy::inline_output_cap(endpoint.context_window)
             .min(DEFAULT_WEB_FETCH_MAX_CHARS);
@@ -884,12 +925,27 @@ pub(crate) fn build_turn_config_with_host(
                             })
                     })
             })
+            || host.pending_mcp.as_ref().is_some_and(|p| {
+                !p.server_names().is_empty()
+                    && p.server_names().iter().all(|name| {
+                        config
+                            .mcp
+                            .get(name)
+                            .is_some_and(entropy::McpServerConfig::is_http)
+                    })
+            })
     };
-    if allow_mcp
-        && let Some(mcp_mgr) = mcp
-        && mcp_mgr.tool_count() > 0
-    {
-        extra_tools.push(mcp_mgr);
+    if allow_mcp {
+        if let Some(mcp_mgr) = mcp {
+            if mcp_mgr.tool_count() > 0 {
+                extra_tools.push(mcp_mgr);
+            }
+        } else if let Some(pending) = host.pending_mcp
+            && !pending.server_names().is_empty()
+        {
+            extra_tools.push(pending);
+        }
+    }
     }
 
     Ok(TurnConfig {
@@ -904,6 +960,7 @@ pub(crate) fn build_turn_config_with_host(
         extra_tools,
         hooks,
         compaction: config.compaction.clone(),
+        minimal_context,
         max_steps: MAX_STEPS,
     })
 }
@@ -1102,6 +1159,19 @@ async fn run_tui(
     .with_workspace_trust(workspace_trust, pending_trust);
     app_state.pending_images = initial_images;
     app_state.inline_mode = inline_mode;
+    if app_state.minimal_context {
+        app_state.saved_approvals_before_minimal = Some(
+            app_state
+                .cli_overrides
+                .approvals
+                .or_else(|| app_state.config.approval_policy())
+                .unwrap_or(ApprovalPolicy::Commands),
+        );
+        app_state.push_notice(
+            "Minimal context mode ON (bash-only, approvals OFF; catastrophic commands & non-/tmp `rm -rf` remain guarded). Use `/minimal off` to restore full tools & approvals.",
+            true,
+        );
+    }
     for warn in config_warnings {
         app_state.push_notice(warn, true);
     }
@@ -1232,6 +1302,9 @@ async fn tui_event_loop(
     let mut term_events = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Dedicated 20 FPS ticker for the looping 3D Braille welcome animation (0% CPU once chat starts).
+    let mut welcome_ticker = tokio::time::interval(Duration::from_millis(50));
+    welcome_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut term_signals = TermSignals::install();
     let mut last_screen_buffer: Option<ratatui::buffer::Buffer> = None;
     let mut ws_refresh_in_flight = false;
@@ -1289,10 +1362,17 @@ async fn tui_event_loop(
     if !allowed_mcp.is_empty() {
         state.mcp_seq = state.mcp_seq.wrapping_add(1);
         let mcp_seq = state.mcp_seq;
+        let server_names: Vec<String> = allowed_mcp.keys().cloned().collect();
+        let (mcp_watch_tx, mcp_watch_rx) = tokio::sync::watch::channel(None);
+        state.mcp_pending = Some(Arc::new(entropy::PendingMcpProvider::new(
+            server_names,
+            mcp_watch_rx,
+        )));
         let root = state.workspace_root.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
             let mgr = Arc::new(McpManager::connect_all(&allowed_mcp, &root).await);
+            let _ = mcp_watch_tx.send(Some(mgr.clone()));
             let _ = tx.send(TuiEvent::McpReady {
                 seq: mcp_seq,
                 manager: mgr,
@@ -1303,9 +1383,7 @@ async fn tui_event_loop(
     let mut dirty = true;
     let mut urgent_draw = true;
     const FRAME_BUDGET: Duration = Duration::from_millis(16);
-    const WELCOME_INTRO_WINDOW: Duration = Duration::from_secs(10);
     let mut last_draw_at = Instant::now() - FRAME_BUDGET;
-    let mut welcome_anim_started: Option<Instant> = None;
     let mut osc7577 = resume::Osc7577Resume::from_env();
     let mut idle_check = tokio::time::interval(Duration::from_secs(15));
     idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1370,13 +1448,7 @@ async fn tui_event_loop(
             && state.streaming_reasoning.is_empty()
             && state.overlay.is_none()
             && state.pending_approval.is_none();
-        let welcome_animating = if welcome_visible {
-            let started = *welcome_anim_started.get_or_insert_with(Instant::now);
-            started.elapsed() < WELCOME_INTRO_WINDOW
-        } else {
-            welcome_anim_started = None;
-            false
-        };
+        let welcome_animating = welcome_visible && !state.busy && !state.inline_mode;
         let needs_animation = state.busy
             || state.connection.connecting
             || welcome_animating
@@ -1622,7 +1694,15 @@ async fn tui_event_loop(
             _ = tokio::time::sleep(pending_frame_wait.unwrap_or(Duration::from_secs(3600))), if pending_frame_wait.is_some() => {
                 urgent_draw = true;
             }
-            _ = ticker.tick(), if needs_animation => {
+            _ = welcome_ticker.tick(), if welcome_animating => {
+                if state.toast.is_some() && state.active_toast().is_none() {
+                    state.toast = None;
+                }
+                state.tick = state.tick.wrapping_add(1);
+                dirty = true;
+                urgent_draw = true;
+            }
+            _ = ticker.tick(), if needs_animation && !welcome_animating => {
                 if state.toast.is_some() && state.active_toast().is_none() {
                     state.toast = None;
                 }
@@ -1657,6 +1737,8 @@ async fn tui_event_loop(
                             .then(|| state.persistent_shell_runner()),
                         workspace_trusted,
                         goal: state.chat.goal.clone(),
+                        pending_mcp: state.mcp_pending.clone(),
+                        minimal_context: state.minimal_context,
                     };
                     if let Ok(turn_cfg) = build_turn_config_with_host(
                         &state.project_name,
@@ -2922,6 +3004,8 @@ fn launch_turn_task(
             .then(|| state.persistent_shell_runner()),
         workspace_trusted,
         goal: state.chat.goal.clone(),
+        pending_mcp: state.mcp_pending.clone(),
+        minimal_context: state.minimal_context,
     };
     let mut cfg = match build_turn_config_with_host(
         &state.project_name,
