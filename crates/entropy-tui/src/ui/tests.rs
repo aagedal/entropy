@@ -579,8 +579,9 @@ fn transcript_cache_caches_finalized_messages_invalidates_on_layout_and_merges_n
         is_error: false,
     });
 
-    // Frame 1: user message (idx 0) is finalized and cached; assistant message (idx 1) has an
-    // incomplete tool call so it must NOT be cached yet.
+    // Frame 1: while busy, user message (idx 0) is finalized and cached; assistant message (idx 1)
+    // has an active pending tool call so it must NOT be cached in `rendered_messages` yet.
+    state.busy = true;
     let mut term = Terminal::new(TestBackend::new(90, 40)).unwrap();
     term.draw(|f| draw(f, &state)).unwrap();
     let screen1 = render_buf_text(term.backend().buffer());
@@ -592,13 +593,14 @@ fn transcript_cache_caches_finalized_messages_invalidates_on_layout_and_merges_n
         assert!(cache.rendered_messages[0].is_some(), "user msg should be cached");
         assert!(
             cache.rendered_messages[1].is_none(),
-            "assistant msg with pending tool call must stay dynamic"
+            "assistant msg with pending tool call must stay dynamic while busy"
         );
         assert!(cache.call_meta.contains_key("call_pending"));
         assert!(!cache.completed_calls.contains("call_pending"));
     }
 
-    // Appending the matching tool receipt finalizes idx 1 and idx 2 on the next frame.
+    // Appending the matching tool receipt and finishing the turn finalizes idx 1 and idx 2.
+    state.busy = false;
     state.chat.messages.push(json!({
         "role": "tool",
         "tool_call_id": "call_pending",
@@ -2288,7 +2290,7 @@ fn transcript_mouse_selection_unwraps_soft_wrapped_bash_strips_gutters_and_highl
         anchor: ls,
         head: le,
         dragging: false,
-        mode: crate::state::SelectionMode::Line,
+        mode: crate::state::SelectionMode::Line(ls, le),
     };
     assert_eq!(
         extract_transcript_selection(&state, line_sel).as_deref(),
@@ -2305,7 +2307,7 @@ fn transcript_mouse_selection_unwraps_soft_wrapped_bash_strips_gutters_and_highl
         anchor: ws,
         head: we,
         dragging: false,
-        mode: crate::state::SelectionMode::Word,
+        mode: crate::state::SelectionMode::Word(ws, we),
     };
     assert_eq!(
         extract_transcript_selection(&state, word_sel).as_deref(),
@@ -2371,4 +2373,194 @@ fn copy_overlay_and_screen_selection_render_and_extract_cleanly() {
     assert_eq!(extracted, "docker compose");
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn zero_size_resize_preserves_transcript_cache() {
+    let (mut state, root) = selection_test_state("zero-resize");
+    state.chat.messages.push(json!({ "role": "user", "content": "hello" }));
+    state.chat.messages.push(json!({ "role": "assistant", "content": "world" }));
+
+    let mut term = Terminal::new(TestBackend::new(90, 30)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let key_before = state.transcript_cache.borrow().key;
+    assert!(key_before.is_some());
+    assert!(state.transcript_cache.borrow().rendered_messages[0].is_some());
+    assert!(state.transcript_cache.borrow().rendered_messages[1].is_some());
+
+    // Transient 0x0, 0x20, and 40x0 frames must short-circuit without clobbering TranscriptCache.
+    for (w, h) in [(0, 0), (0, 20), (40, 0)] {
+        let mut tiny = Terminal::new(TestBackend::new(w, h)).unwrap();
+        tiny.draw(|f| draw(f, &state)).unwrap();
+    }
+    assert_eq!(state.transcript_cache.borrow().key, key_before);
+    assert!(state.transcript_cache.borrow().rendered_messages[0].is_some());
+    assert!(state.transcript_cache.borrow().rendered_messages[1].is_some());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn past_turn_dangling_tool_calls_are_cached_and_live_tool_bodies_reuse_cache() {
+    let (mut state, root) = selection_test_state("dangling-cache");
+    state.chat.messages.push(json!({ "role": "user", "content": "run tests" }));
+    state.chat.messages.push(json!({
+        "role": "assistant",
+        "content": "Running cargo test now.",
+        "tool_calls": [{
+            "id": "call_interrupted",
+            "type": "function",
+            "function": { "name": "bash", "arguments": "{\"command\":\"cargo test\"}" }
+        }]
+    }));
+    // Idle (`!state.busy`): dangling call from interrupted past turn must be cached as finalized!
+    state.busy = false;
+    let mut term = Terminal::new(TestBackend::new(90, 30)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    assert!(
+        state.transcript_cache.borrow().rendered_messages[1].is_some(),
+        "dangling tool call while idle should be finalized in TranscriptCache"
+    );
+
+    // Resuming (`state.busy = true`) with live tool output invalidates the static slot, caches
+    // the immutable Markdown prefix and wrapped live tool body, and reuses them across ticks.
+    state.busy = true;
+    state
+        .live_tool_outputs
+        .insert("call_interrupted".into(), "line 1\nline 2\nline 3\n".into());
+    state.live_tool_output_gen = 1;
+    term.draw(|f| draw(f, &state)).unwrap();
+    {
+        let cache = state.transcript_cache.borrow();
+        assert!(cache.rendered_messages[1].is_none());
+        assert!(
+            cache.assistant_prefix_cache.contains_key(&1),
+            "immutable assistant prefix should be cached separately from pending tool calls"
+        );
+        let body = cache
+            .live_tool_bodies
+            .get("call_interrupted")
+            .expect("live tool body should be cached");
+        assert_eq!(body.output_gen, 1);
+        assert!(!body.lines.is_empty());
+    }
+
+    // Advance spinner tick without changing output_gen: body cache stays valid & output renders.
+    state.tick += 1;
+    term.draw(|f| draw(f, &state)).unwrap();
+    assert_eq!(
+        state
+            .transcript_cache
+            .borrow()
+            .live_tool_bodies
+            .get("call_interrupted")
+            .unwrap()
+            .output_gen,
+        1
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn inline_markdown_is_linear_time_on_many_unclosed_delimiters() {
+    let pathological = format!(
+        "{}{}{}{}{}",
+        "_a ".repeat(4_000),
+        "*b ".repeat(4_000),
+        "**c ".repeat(2_000),
+        "~~d ".repeat(2_000),
+        "` ".repeat(2_000),
+    );
+    let started = std::time::Instant::now();
+    let spans = super::transcript::parse_inline_spans_with_base(
+        &pathological,
+        ratatui::style::Style::default(),
+    );
+    let elapsed = started.elapsed();
+    assert!(!spans.is_empty());
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "inline markdown parser took {elapsed:?} on pathological unclosed delimiters (should be O(L))"
+    );
+
+    // Mixed valid and unclosed spans still render accurately.
+    let mixed = super::transcript::parse_inline_spans_with_base(
+        "plain **bold** and _italic_ and `code *not_italic*` plus _unclosed and **unclosed",
+        ratatui::style::Style::default(),
+    );
+    assert!(mixed.iter().any(|s| s.content == "bold" && s.style.add_modifier.contains(ratatui::style::Modifier::BOLD)));
+    assert!(mixed.iter().any(|s| s.content == "italic" && s.style.add_modifier.contains(ratatui::style::Modifier::ITALIC)));
+    assert!(mixed.iter().any(|s| s.content == "code *not_italic*"));
+}
+
+#[test]
+fn streaming_cache_gen_epoch_o1_hit_and_odelta_append() {
+    let mut cache = crate::state::StreamingRenderCache::default();
+    let width = 64;
+    let theme_gen = super::theme_generation();
+
+    // Initial render at (gen=1, epoch=1).
+    let s1 = "First line\nSecond ";
+    super::transcript::update_streaming_content_cache_versioned(&mut cache, s1, 1, 1, width, theme_gen);
+    assert_eq!(cache.content_gen, 1);
+    assert_eq!(cache.content_epoch, 1);
+    assert_eq!(cache.synced_bytes, s1.len());
+    assert_eq!(cache.prefix_lines.len(), 1);
+    assert_eq!(cache.tail_lines.len(), 1);
+
+    // Same (gen=1, epoch=1) -> O(1) cache hit preserves exact lines without reparsing.
+    let prefix_ptr = cache.prefix_lines.as_ptr();
+    let tail_ptr = cache.tail_lines.as_ptr();
+    super::transcript::update_streaming_content_cache_versioned(&mut cache, s1, 1, 1, width, theme_gen);
+    assert_eq!(cache.prefix_lines.as_ptr(), prefix_ptr);
+    assert_eq!(cache.tail_lines.as_ptr(), tail_ptr);
+
+    // Append at (gen=2, epoch=1) -> O(delta) append commits second line into prefix_lines.
+    let s2 = "First line\nSecond line\nThird";
+    super::transcript::update_streaming_content_cache_versioned(&mut cache, s2, 2, 1, width, theme_gen);
+    assert_eq!(cache.content_gen, 2);
+    assert_eq!(cache.content_epoch, 1);
+    assert_eq!(cache.synced_bytes, s2.len());
+    assert_eq!(cache.prefix_lines.len(), 2);
+    assert_eq!(cache.tail_lines.len(), 1);
+
+    // Epoch bump (gen=3, epoch=2) resets cache cleanly.
+    let s3 = "Reset content";
+    super::transcript::update_streaming_content_cache_versioned(&mut cache, s3, 3, 2, width, theme_gen);
+    assert_eq!(cache.content_epoch, 2);
+    assert_eq!(cache.prefix_lines.len(), 0);
+    assert_eq!(cache.tail_lines.len(), 1);
+
+    // Streaming thinking cache: O(1) hit and O(delta) char_count update.
+    let mut tcache = crate::state::StreamingThinkingCache::default();
+    let r1 = "Step 1\nStep ";
+    super::transcript::update_streaming_thinking_cache_versioned(
+        &mut tcache, r1, 1, 1, true, width, theme_gen,
+    );
+    assert_eq!(tcache.char_count, r1.chars().count());
+    assert_eq!(tcache.prefix_lines.len(), 1);
+    let r2 = "Step 1\nStep 2\nStep 3";
+    super::transcript::update_streaming_thinking_cache_versioned(
+        &mut tcache, r2, 2, 1, true, width, theme_gen,
+    );
+    assert_eq!(tcache.char_count, r2.chars().count());
+    assert_eq!(tcache.prefix_lines.len(), 2);
+    assert_eq!(tcache.tail_lines.len(), 1);
+}
+
+#[test]
+fn grapheme_truncate_and_exact_small_width_wrap() {
+    use unicode_width::UnicodeWidthStr as _;
+
+    // Grapheme-aware truncation never splits ZWJ emoji (`👨‍👩‍👧‍👦`) or combining mark (`e\u{0301}`).
+    let trunc = super::format::truncate_display("a👨‍👩‍👧‍👦b", 3);
+    assert!(trunc.width() <= 3, "width {}: {trunc:?}", trunc.width());
+    assert_eq!(trunc, "a…");
+    assert_eq!(super::format::truncate_display("e\u{0301}x", 2), "e\u{0301}x");
+    assert_eq!(super::format::truncate_display("e\u{0301}xyz", 2), "e\u{0301}…");
+
+    // `wrap_plain_exact` honors widths < 8 (matching Paragraph::wrap on narrow modals).
+    let wrapped = super::format::wrap_plain_exact("abcdefgh", 4);
+    assert_eq!(wrapped, vec!["abcd", "efgh"]);
 }

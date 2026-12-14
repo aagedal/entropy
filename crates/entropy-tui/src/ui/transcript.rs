@@ -31,10 +31,19 @@ use super::format::{
     sanitize_terminal_text_cow, summarize_tool_args, truncate_display, wrap_plain,
 };
 
-/// Lightweight segment referencing cached finalized messages or streaming caches directly
-/// so 80ms spinner ticks, scrolling, and mouse selection clone ONLY the lines they need.
+/// Lightweight segment referencing cached finalized messages, notices, live tool bodies,
+/// or streaming caches directly so 80ms spinner ticks, scrolling, and mouse selection clone
+/// ONLY the lines they need.
 enum TranscriptSegment {
     Cached(usize),
+    /// Evicted far-offscreen finalized message whose exact line count is still known.
+    Evicted {
+        msg_idx: usize,
+        line_count: usize,
+    },
+    CachedNotice(usize),
+    AssistantPrefix(usize),
+    LiveToolBody(String),
     StreamingThinkPrefix,
     StreamingThinkTail,
     /// Slice of `cache.streaming.prefix_lines[..end]`.
@@ -44,12 +53,49 @@ enum TranscriptSegment {
     Owned(Vec<Line<'static>>),
 }
 
+fn seg_len(seg: &TranscriptSegment, cache: &crate::state::TranscriptCache) -> usize {
+    match seg {
+        TranscriptSegment::Cached(idx) => cache.rendered_messages[*idx].as_deref().map_or(0, <[_]>::len),
+        TranscriptSegment::Evicted { line_count, .. } => *line_count,
+        TranscriptSegment::CachedNotice(slot) => cache
+            .rendered_notices
+            .get(*slot)
+            .map_or(0, |(_, lines)| lines.len()),
+        TranscriptSegment::AssistantPrefix(idx) => cache
+            .assistant_prefix_cache
+            .get(idx)
+            .map_or(0, Vec::len),
+        TranscriptSegment::LiveToolBody(id) => cache
+            .live_tool_bodies
+            .get(id)
+            .map_or(0, |b| b.lines.len()),
+        TranscriptSegment::StreamingThinkPrefix => cache.streaming_thinking.prefix_lines.len(),
+        TranscriptSegment::StreamingThinkTail => cache.streaming_thinking.tail_lines.len(),
+        TranscriptSegment::StreamingContentPrefix(end) => *end,
+        TranscriptSegment::StreamingContentTail(end) => *end,
+        TranscriptSegment::Owned(v) => v.len(),
+    }
+}
+
 fn seg_slice<'a>(
     seg: &'a TranscriptSegment,
     cache: &'a crate::state::TranscriptCache,
 ) -> &'a [Line<'static>] {
     match seg {
         TranscriptSegment::Cached(idx) => cache.rendered_messages[*idx].as_deref().unwrap_or(&[]),
+        TranscriptSegment::Evicted { .. } => &[],
+        TranscriptSegment::CachedNotice(slot) => cache
+            .rendered_notices
+            .get(*slot)
+            .map_or(&[], |(_, lines)| lines.as_slice()),
+        TranscriptSegment::AssistantPrefix(idx) => cache
+            .assistant_prefix_cache
+            .get(idx)
+            .map_or(&[], Vec::as_slice),
+        TranscriptSegment::LiveToolBody(id) => cache
+            .live_tool_bodies
+            .get(id)
+            .map_or(&[], |b| b.lines.as_slice()),
         TranscriptSegment::StreamingThinkPrefix => cache.streaming_thinking.prefix_lines.as_slice(),
         TranscriptSegment::StreamingThinkTail => cache.streaming_thinking.tail_lines.as_slice(),
         TranscriptSegment::StreamingContentPrefix(end) => &cache.streaming.prefix_lines[..*end],
@@ -58,12 +104,47 @@ fn seg_slice<'a>(
     }
 }
 
+fn ensure_segment_materialized(
+    seg: &mut TranscriptSegment,
+    state: &AppState,
+    cache: &mut crate::state::TranscriptCache,
+    width: usize,
+) {
+    if let TranscriptSegment::Evicted { msg_idx, .. } = *seg {
+        if cache.rendered_messages[msg_idx].is_none() {
+            let msg = &state.chat.messages[msg_idx];
+            let (msg_lines, _, has_dangling) = render_message_lines(
+                msg_idx,
+                msg,
+                state,
+                &cache.call_meta,
+                &cache.completed_calls,
+                width,
+            );
+            cache.store_rendered_message(msg_idx, msg_lines);
+            if has_dangling && !cache.dangling_cached_indices.contains(&msg_idx) {
+                cache.dangling_cached_indices.push(msg_idx);
+            }
+        }
+        *seg = TranscriptSegment::Cached(msg_idx);
+    }
+}
+
+fn assistant_has_pending_tool_calls(msg: &Value, completed_calls: &HashSet<String>) -> bool {
+    msg["tool_calls"].as_array().is_some_and(|calls| {
+        calls.iter().any(|call| {
+            let id = call["id"].as_str().unwrap_or("");
+            id.is_empty() || !completed_calls.contains(id)
+        })
+    })
+}
+
 fn build_transcript_segments(
     state: &AppState,
     cache: &mut crate::state::TranscriptCache,
     width: usize,
     theme_gen: u64,
-) -> (Vec<TranscriptSegment>, usize, TranscriptLayoutKey) {
+) -> (Vec<TranscriptSegment>, Vec<usize>, usize, TranscriptLayoutKey) {
     let layout_key = TranscriptLayoutKey {
         width,
         show_thinking: state.show_thinking,
@@ -75,6 +156,44 @@ fn build_transcript_segments(
     cache.sync_metadata(&state.chat.messages);
     cache.prepare_layout(layout_key, state.chat.messages.len());
 
+    // If a turn is running again, invalidate any assistant messages that were cached with
+    // static `⚙` dangling tool calls while idle so they immediately animate/update.
+    if state.busy && !cache.dangling_cached_indices.is_empty() {
+        let to_evict = std::mem::take(&mut cache.dangling_cached_indices);
+        for idx in to_evict {
+            cache.invalidate_message_slot(idx);
+        }
+    }
+    if !cache.live_tool_bodies.is_empty() {
+        cache
+            .live_tool_bodies
+            .retain(|id, _| state.live_tool_outputs.contains_key(id));
+    }
+
+    // Refresh cached rendered inline notices only when notices, width, or theme change.
+    let notices_hit = cache.notices_width == width
+        && cache.notices_theme_gen == theme_gen
+        && cache.notices_gen == state.notices_gen
+        && cache.notices_count == state.notices.len()
+        && (state.notices.is_empty() || !cache.rendered_notices.is_empty());
+    if !notices_hit {
+        cache.rendered_notices.clear();
+        if !state.notices.is_empty() {
+            let mut walker = NoticeWalker::new(&state.notices);
+            while let Some(after_msg) = walker.peek_after_message() {
+                let mut bucket = Vec::new();
+                walker.push_at(&mut bucket, after_msg, width);
+                if !bucket.is_empty() {
+                    cache.rendered_notices.push((after_msg, bucket));
+                }
+            }
+        }
+        cache.notices_width = width;
+        cache.notices_theme_gen = theme_gen;
+        cache.notices_gen = state.notices_gen;
+        cache.notices_count = state.notices.len();
+    }
+
     let start_idx = if state.inline_mode {
         state.emitted_message_count.min(state.chat.messages.len())
     } else {
@@ -82,20 +201,38 @@ fn build_transcript_segments(
     };
 
     let mut segments: Vec<TranscriptSegment> = Vec::new();
+    let mut seg_starts: Vec<usize> = Vec::new();
     let mut total_lines: usize = 0;
+
+    fn push_seg(
+        segments: &mut Vec<TranscriptSegment>,
+        seg_starts: &mut Vec<usize>,
+        total_lines: &mut usize,
+        seg: TranscriptSegment,
+        len: usize,
+    ) {
+        if len > 0 {
+            seg_starts.push(*total_lines);
+            *total_lines += len;
+            segments.push(seg);
+        }
+    }
 
     fn push_owned(
         segments: &mut Vec<TranscriptSegment>,
+        seg_starts: &mut Vec<usize>,
         total_lines: &mut usize,
         lines: Vec<Line<'static>>,
     ) {
-        if !lines.is_empty() {
-            *total_lines += lines.len();
+        let len = lines.len();
+        if len > 0 {
+            seg_starts.push(*total_lines);
+            *total_lines += len;
             segments.push(TranscriptSegment::Owned(lines));
         }
     }
 
-    push_owned(&mut segments, &mut total_lines, vec![Line::default()]);
+    push_owned(&mut segments, &mut seg_starts, &mut total_lines, vec![Line::default()]);
 
     if state.chat.messages.is_empty()
         && state.streaming_content.is_empty()
@@ -103,22 +240,146 @@ fn build_transcript_segments(
     {
         let mut welcome = Vec::new();
         render_welcome_card(&mut welcome, state, width);
-        push_owned(&mut segments, &mut total_lines, welcome);
+        push_owned(&mut segments, &mut seg_starts, &mut total_lines, welcome);
     }
 
-    let mut notices = NoticeWalker::new(&state.notices);
+    let notice_bucket_count = cache.rendered_notices.len();
+    let mut notice_cursor = 0usize;
+    while notice_cursor < notice_bucket_count && cache.rendered_notices[notice_cursor].0 < start_idx
     {
-        let mut lead_notices = Vec::new();
-        notices.push_at(&mut lead_notices, start_idx, width);
-        push_owned(&mut segments, &mut total_lines, lead_notices);
+        notice_cursor += 1;
+    }
+    while notice_cursor < notice_bucket_count && cache.rendered_notices[notice_cursor].0 == start_idx
+    {
+        let len = cache.rendered_notices[notice_cursor].1.len();
+        push_seg(
+            &mut segments,
+            &mut seg_starts,
+            &mut total_lines,
+            TranscriptSegment::CachedNotice(notice_cursor),
+            len,
+        );
+        notice_cursor += 1;
     }
 
     for (idx, msg) in state.chat.messages.iter().enumerate().skip(start_idx) {
         if let Some(cached) = cache.rendered_messages[idx].as_ref() {
-            total_lines += cached.len();
-            segments.push(TranscriptSegment::Cached(idx));
+            let len = cached.len();
+            push_seg(
+                &mut segments,
+                &mut seg_starts,
+                &mut total_lines,
+                TranscriptSegment::Cached(idx),
+                len,
+            );
+        } else if let Some(line_count) = cache.cached_line_counts[idx] {
+            push_seg(
+                &mut segments,
+                &mut seg_starts,
+                &mut total_lines,
+                TranscriptSegment::Evicted {
+                    msg_idx: idx,
+                    line_count,
+                },
+                line_count,
+            );
+        } else if !state.raw_mode
+            && state.busy
+            && msg["role"].as_str() == Some("assistant")
+            && assistant_has_pending_tool_calls(msg, &cache.completed_calls)
+        {
+            // Cache the immutable thinking + Markdown prefix independently of pending tool calls,
+            // and cache rendered live tool body lines so 80ms spinner ticks only build header rows.
+            if let Some(comp) = &state.chat.compaction
+                && comp.before_index == idx
+            {
+                let mut div = Vec::with_capacity(2);
+                push_centered_divider(
+                    &mut div,
+                    "compacted earlier turns into summary",
+                    width,
+                    c_branch(),
+                );
+                div.push(Line::default());
+                push_owned(&mut segments, &mut seg_starts, &mut total_lines, div);
+            }
+            let prefix_len = cache
+                .assistant_prefix_cache
+                .entry(idx)
+                .or_insert_with(|| render_assistant_prefix_lines(msg, state.show_thinking, width))
+                .len();
+            if prefix_len > 0 {
+                push_seg(
+                    &mut segments,
+                    &mut seg_starts,
+                    &mut total_lines,
+                    TranscriptSegment::AssistantPrefix(idx),
+                    prefix_len,
+                );
+            }
+            if let Some(calls) = msg["tool_calls"].as_array() {
+                for call in calls {
+                    let id = call["id"].as_str().unwrap_or("");
+                    if !id.is_empty() && cache.completed_calls.contains(id) {
+                        continue;
+                    }
+                    let name = call["function"]["name"].as_str().unwrap_or("tool");
+                    let args = call["function"]["arguments"].as_str().unwrap_or("");
+                    if let Some(live) = state.live_tool_outputs.get(id) {
+                        let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+                        let elapsed_ms = state
+                            .tool_started_at
+                            .get(id)
+                            .map(|s| s.elapsed().as_millis() as u64);
+                        let hdr_line = build_live_tool_header_line(
+                            spin, name, args, elapsed_ms, width,
+                        );
+                        push_owned(
+                            &mut segments,
+                            &mut seg_starts,
+                            &mut total_lines,
+                            vec![hdr_line],
+                        );
+                        let body_entry = cache
+                            .live_tool_bodies
+                            .entry(id.to_string())
+                            .or_default();
+                        if body_entry.output_gen != state.live_tool_output_gen
+                            || body_entry.width != width
+                            || body_entry.expand_tools != state.expand_tools
+                            || body_entry.theme_gen != theme_gen
+                            || body_entry.lines.is_empty()
+                        {
+                            body_entry.lines =
+                                build_live_tool_body_lines(live, state.expand_tools, width);
+                            body_entry.output_gen = state.live_tool_output_gen;
+                            body_entry.width = width;
+                            body_entry.expand_tools = state.expand_tools;
+                            body_entry.theme_gen = theme_gen;
+                        }
+                        let body_len = body_entry.lines.len();
+                        push_seg(
+                            &mut segments,
+                            &mut seg_starts,
+                            &mut total_lines,
+                            TranscriptSegment::LiveToolBody(id.to_string()),
+                            body_len,
+                        );
+                    } else {
+                        let pending_line = render_pending_tool_call_line(
+                            name, args, state.busy, state.tick, width,
+                        );
+                        push_owned(
+                            &mut segments,
+                            &mut seg_starts,
+                            &mut total_lines,
+                            vec![pending_line],
+                        );
+                    }
+                }
+            }
         } else {
-            let (msg_lines, is_finalized) = render_message_lines(
+            let (msg_lines, is_finalized, has_dangling) = render_message_lines(
                 idx,
                 msg,
                 state,
@@ -127,30 +388,57 @@ fn build_transcript_segments(
                 width,
             );
             if is_finalized {
-                total_lines += msg_lines.len();
-                cache.rendered_messages[idx] = Some(msg_lines);
-                segments.push(TranscriptSegment::Cached(idx));
+                let len = msg_lines.len();
+                cache.store_rendered_message(idx, msg_lines);
+                if has_dangling && !cache.dangling_cached_indices.contains(&idx) {
+                    cache.dangling_cached_indices.push(idx);
+                }
+                push_seg(
+                    &mut segments,
+                    &mut seg_starts,
+                    &mut total_lines,
+                    TranscriptSegment::Cached(idx),
+                    len,
+                );
             } else {
-                push_owned(&mut segments, &mut total_lines, msg_lines);
+                push_owned(&mut segments, &mut seg_starts, &mut total_lines, msg_lines);
             }
         }
-        let mut after_notices = Vec::new();
-        notices.push_at(&mut after_notices, idx + 1, width);
-        push_owned(&mut segments, &mut total_lines, after_notices);
+        while notice_cursor < notice_bucket_count
+            && cache.rendered_notices[notice_cursor].0 == idx + 1
+        {
+            let len = cache.rendered_notices[notice_cursor].1.len();
+            push_seg(
+                &mut segments,
+                &mut seg_starts,
+                &mut total_lines,
+                TranscriptSegment::CachedNotice(notice_cursor),
+                len,
+            );
+            notice_cursor += 1;
+        }
     }
-    {
-        let mut rem_notices = Vec::new();
-        notices.push_remaining(&mut rem_notices, width);
-        push_owned(&mut segments, &mut total_lines, rem_notices);
+    while notice_cursor < notice_bucket_count {
+        let len = cache.rendered_notices[notice_cursor].1.len();
+        push_seg(
+            &mut segments,
+            &mut seg_starts,
+            &mut total_lines,
+            TranscriptSegment::CachedNotice(notice_cursor),
+            len,
+        );
+        notice_cursor += 1;
     }
 
     // Live streaming reasoning & assistant output (incrementally cached for O(1) spinner ticks).
     if state.busy {
         let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
         if !state.streaming_reasoning.is_empty() {
-            update_streaming_thinking_cache(
+            update_streaming_thinking_cache_versioned(
                 &mut cache.streaming_thinking,
                 &state.streaming_reasoning,
+                state.streaming_reasoning_gen,
+                state.streaming_reasoning_epoch,
                 state.show_thinking,
                 width,
                 theme_gen,
@@ -165,33 +453,48 @@ fn build_transcript_segments(
                     Some(spin),
                 );
                 collapsed.push(Line::default());
-                push_owned(&mut segments, &mut total_lines, collapsed);
+                push_owned(&mut segments, &mut seg_starts, &mut total_lines, collapsed);
             } else {
                 let hdr = vec![build_thinking_header_line(
                     cache.streaming_thinking.char_count,
                     Some(spin),
                     width,
                 )];
-                push_owned(&mut segments, &mut total_lines, hdr);
+                push_owned(&mut segments, &mut seg_starts, &mut total_lines, hdr);
                 if !cache.streaming_thinking.prefix_lines.is_empty() {
-                    total_lines += cache.streaming_thinking.prefix_lines.len();
-                    segments.push(TranscriptSegment::StreamingThinkPrefix);
+                    let len = cache.streaming_thinking.prefix_lines.len();
+                    push_seg(
+                        &mut segments,
+                        &mut seg_starts,
+                        &mut total_lines,
+                        TranscriptSegment::StreamingThinkPrefix,
+                        len,
+                    );
                 }
                 if !cache.streaming_thinking.tail_lines.is_empty() {
-                    total_lines += cache.streaming_thinking.tail_lines.len();
-                    segments.push(TranscriptSegment::StreamingThinkTail);
+                    let len = cache.streaming_thinking.tail_lines.len();
+                    push_seg(
+                        &mut segments,
+                        &mut seg_starts,
+                        &mut total_lines,
+                        TranscriptSegment::StreamingThinkTail,
+                        len,
+                    );
                 }
                 push_owned(
                     &mut segments,
+                    &mut seg_starts,
                     &mut total_lines,
                     vec![build_thinking_footer_line(width), Line::default()],
                 );
             }
         }
         if !state.streaming_content.is_empty() {
-            update_streaming_content_cache(
+            update_streaming_content_cache_versioned(
                 &mut cache.streaming,
                 &state.streaming_content,
+                state.streaming_content_gen,
+                state.streaming_content_epoch,
                 width,
                 theme_gen,
             );
@@ -205,6 +508,7 @@ fn build_transcript_segments(
             // Header row (` ⠋ Entropy`).
             push_owned(
                 &mut segments,
+                &mut seg_starts,
                 &mut total_lines,
                 vec![Line::from(vec![
                     Span::raw(" "),
@@ -221,27 +525,53 @@ fn build_transcript_segments(
             let tail_len = cache.streaming.tail_lines.len();
             if tail_len > 0 {
                 if prefix_len > 0 {
-                    total_lines += prefix_len;
-                    segments.push(TranscriptSegment::StreamingContentPrefix(prefix_len));
+                    push_seg(
+                        &mut segments,
+                        &mut seg_starts,
+                        &mut total_lines,
+                        TranscriptSegment::StreamingContentPrefix(prefix_len),
+                        prefix_len,
+                    );
                 }
                 if tail_len > 1 {
-                    total_lines += tail_len - 1;
-                    segments.push(TranscriptSegment::StreamingContentTail(tail_len - 1));
+                    push_seg(
+                        &mut segments,
+                        &mut seg_starts,
+                        &mut total_lines,
+                        TranscriptSegment::StreamingContentTail(tail_len - 1),
+                        tail_len - 1,
+                    );
                 }
                 let mut last_line = cache.streaming.tail_lines[tail_len - 1].clone();
                 last_line.spans.push(cursor_span);
-                push_owned(&mut segments, &mut total_lines, vec![last_line, Line::default()]);
+                push_owned(
+                    &mut segments,
+                    &mut seg_starts,
+                    &mut total_lines,
+                    vec![last_line, Line::default()],
+                );
             } else if prefix_len > 0 {
                 if prefix_len > 1 {
-                    total_lines += prefix_len - 1;
-                    segments.push(TranscriptSegment::StreamingContentPrefix(prefix_len - 1));
+                    push_seg(
+                        &mut segments,
+                        &mut seg_starts,
+                        &mut total_lines,
+                        TranscriptSegment::StreamingContentPrefix(prefix_len - 1),
+                        prefix_len - 1,
+                    );
                 }
                 let mut last_line = cache.streaming.prefix_lines[prefix_len - 1].clone();
                 last_line.spans.push(cursor_span);
-                push_owned(&mut segments, &mut total_lines, vec![last_line, Line::default()]);
+                push_owned(
+                    &mut segments,
+                    &mut seg_starts,
+                    &mut total_lines,
+                    vec![last_line, Line::default()],
+                );
             } else {
                 push_owned(
                     &mut segments,
+                    &mut seg_starts,
                     &mut total_lines,
                     vec![Line::from(vec![Span::raw("  "), cursor_span]), Line::default()],
                 );
@@ -265,11 +595,11 @@ fn build_transcript_segments(
                 width,
             );
             live_lines.push(Line::default());
-            push_owned(&mut segments, &mut total_lines, live_lines);
+            push_owned(&mut segments, &mut seg_starts, &mut total_lines, live_lines);
         }
     }
 
-    (segments, total_lines, layout_key)
+    (segments, seg_starts, total_lines, layout_key)
 }
 
 pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -285,14 +615,15 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
     // Sync metadata & populate cache for finalized messages without cloning the entire chat per frame.
     let theme_gen = super::theme_generation();
     let mut cache = state.transcript_cache.borrow_mut();
-    let (segments, total_lines, layout_key) =
+    let (mut segments, seg_starts, total_lines, layout_key) =
         build_transcript_segments(state, &mut cache, width, theme_gen);
 
     let max_scroll = total_lines.saturating_sub(visible);
     state.max_scroll.set(max_scroll);
 
     // If in-transcript search (`Ctrl+F`) is active, reuse cached match line indices whenever the
-    // query & transcript dimensions haven't changed (O(1) on scroll/next/prev/tick).
+    // query & transcript dimensions haven't changed (O(1) on scroll/next/prev/tick), and reuse
+    // per-message finalized matches so streaming only scans the active tail.
     let search_needle = state
         .transcript_search
         .as_ref()
@@ -305,28 +636,108 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
             && cache.search.total_lines == total_lines
             && cache.search.message_count == state.chat.messages.len()
             && cache.search.notice_count == state.notices.len()
+            && cache.search.notices_gen == state.notices_gen
             && cache.search.streaming_content_len == state.streaming_content.len()
+            && cache.search.streaming_content_gen == state.streaming_content_gen
+            && cache.search.streaming_content_epoch == state.streaming_content_epoch
             && cache.search.streaming_reasoning_len == state.streaming_reasoning.len()
+            && cache.search.streaming_reasoning_gen == state.streaming_reasoning_gen
+            && cache.search.streaming_reasoning_epoch == state.streaming_reasoning_epoch
             && cache.search.live_tool_bytes == live_tool_bytes
             && cache.search.live_tool_output_gen == state.live_tool_output_gen;
 
         if !search_cache_hit {
+            if cache.search.layout_key != Some(layout_key) || cache.search.query_lower != *needle {
+                cache.search.per_message_matches.clear();
+                cache.search.per_notice_matches.clear();
+            }
+            if cache.search.per_notice_gen != state.notices_gen
+                || cache.search.per_notice_count != state.notices.len()
+            {
+                cache.search.per_notice_matches.clear();
+                cache.search.per_notice_gen = state.notices_gen;
+                cache.search.per_notice_count = state.notices.len();
+            }
+            let msg_len = state.chat.messages.len();
+            if cache.search.per_message_matches.len() != msg_len {
+                cache.search.per_message_matches.resize(msg_len, None);
+            }
+            let notice_buckets = cache.rendered_notices.len();
+            if cache.search.per_notice_matches.len() != notice_buckets {
+                cache.search.per_notice_matches.resize(notice_buckets, None);
+            }
+
             let mut match_lines = Vec::new();
-            let mut line_idx = 0usize;
-            // Reuse a single scratch buffer across all transcript lines instead of allocating per line.
             let mut scratch = String::with_capacity(256);
-            for seg in &segments {
-                let slice = seg_slice(seg, &cache);
-                for line in slice {
+
+            let scan_slice = |slice: &[Line<'static>],
+                              needle: &str,
+                              scratch: &mut String|
+             -> Vec<usize> {
+                let mut rel = Vec::new();
+                for (off, line) in slice.iter().enumerate() {
                     scratch.clear();
                     for s in &line.spans {
                         scratch.push_str(s.content.as_ref());
                     }
                     scratch.make_ascii_lowercase();
-                    if scratch.contains(needle.as_str()) {
-                        match_lines.push(line_idx);
+                    if scratch.contains(needle) {
+                        rel.push(off);
                     }
-                    line_idx += 1;
+                }
+                rel
+            };
+
+            for (seg_idx, seg) in segments.iter_mut().enumerate() {
+                let line_base = seg_starts[seg_idx];
+                match *seg {
+                    TranscriptSegment::Cached(msg_idx) => {
+                        if cache.search.per_message_matches[msg_idx].is_none() {
+                            let slice = cache.rendered_messages[msg_idx].as_deref().unwrap_or(&[]);
+                            let rel = scan_slice(slice, needle.as_str(), &mut scratch);
+                            cache.search.per_message_matches[msg_idx] = Some(rel);
+                        }
+                        if let Some(rel) = cache.search.per_message_matches[msg_idx].as_ref() {
+                            match_lines.extend(rel.iter().map(|&r| line_base + r));
+                        }
+                    }
+                    TranscriptSegment::Evicted { msg_idx, .. } => {
+                        if cache.search.per_message_matches[msg_idx].is_none() {
+                            ensure_segment_materialized(seg, state, &mut cache, width);
+                            let slice = cache.rendered_messages[msg_idx].as_deref().unwrap_or(&[]);
+                            let rel = scan_slice(slice, needle.as_str(), &mut scratch);
+                            cache.search.per_message_matches[msg_idx] = Some(rel);
+                        }
+                        if let Some(rel) = cache.search.per_message_matches[msg_idx].as_ref() {
+                            match_lines.extend(rel.iter().map(|&r| line_base + r));
+                        }
+                    }
+                    TranscriptSegment::CachedNotice(slot) => {
+                        if cache.search.per_notice_matches[slot].is_none() {
+                            let slice = cache
+                                .rendered_notices
+                                .get(slot)
+                                .map_or(&[][..], |(_, lines)| lines.as_slice());
+                            let rel = scan_slice(slice, needle.as_str(), &mut scratch);
+                            cache.search.per_notice_matches[slot] = Some(rel);
+                        }
+                        if let Some(rel) = cache.search.per_notice_matches[slot].as_ref() {
+                            match_lines.extend(rel.iter().map(|&r| line_base + r));
+                        }
+                    }
+                    _ => {
+                        let slice = seg_slice(seg, &cache);
+                        for (off, line) in slice.iter().enumerate() {
+                            scratch.clear();
+                            for s in &line.spans {
+                                scratch.push_str(s.content.as_ref());
+                            }
+                            scratch.make_ascii_lowercase();
+                            if scratch.contains(needle.as_str()) {
+                                match_lines.push(line_base + off);
+                            }
+                        }
+                    }
                 }
             }
             cache.search.query_lower.clear();
@@ -335,8 +746,13 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
             cache.search.layout_key = Some(layout_key);
             cache.search.message_count = state.chat.messages.len();
             cache.search.notice_count = state.notices.len();
+            cache.search.notices_gen = state.notices_gen;
             cache.search.streaming_content_len = state.streaming_content.len();
+            cache.search.streaming_content_gen = state.streaming_content_gen;
+            cache.search.streaming_content_epoch = state.streaming_content_epoch;
             cache.search.streaming_reasoning_len = state.streaming_reasoning.len();
+            cache.search.streaming_reasoning_gen = state.streaming_reasoning_gen;
+            cache.search.streaming_reasoning_epoch = state.streaming_reasoning_epoch;
             cache.search.live_tool_bytes = live_tool_bytes;
             cache.search.live_tool_output_gen = state.live_tool_output_gen;
             cache.search.match_lines = match_lines;
@@ -407,15 +823,29 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
         None
     };
 
-    // Clone ONLY the lines inside the visible viewport (`scroll_top..end`).
+    // Jump directly to the first visible segment via binary search and clone ONLY `scroll_top..end`.
     let mut visible_lines: Vec<Line<'static>> = Vec::with_capacity(end.saturating_sub(scroll_top));
-    let mut cursor = 0usize;
-    for seg in &segments {
-        let slice = seg_slice(seg, &cache);
-        let seg_end = cursor + slice.len();
-        if seg_end > scroll_top && cursor < end {
+    let mut vis_msg_min = usize::MAX;
+    let mut vis_msg_max = 0usize;
+    let first_seg = seg_starts
+        .partition_point(|&s| s <= scroll_top)
+        .saturating_sub(1);
+    for seg_idx in first_seg..segments.len() {
+        let cursor = seg_starts[seg_idx];
+        if cursor >= end {
+            break;
+        }
+        let slen = seg_len(&segments[seg_idx], &cache);
+        let seg_end = cursor + slen;
+        if seg_end > scroll_top {
+            ensure_segment_materialized(&mut segments[seg_idx], state, &mut cache, width);
+            if let TranscriptSegment::Cached(msg_idx) = segments[seg_idx] {
+                vis_msg_min = vis_msg_min.min(msg_idx);
+                vis_msg_max = vis_msg_max.max(msg_idx);
+            }
+            let slice = seg_slice(&segments[seg_idx], &cache);
             let local_start = scroll_top.saturating_sub(cursor);
-            let local_end = end.min(seg_end).saturating_sub(cursor);
+            let local_end = end.min(seg_end).saturating_sub(cursor).min(slice.len());
             for (off, raw_line) in slice[local_start..local_end].iter().enumerate() {
                 let abs_line = cursor + local_start + off;
                 let mut line = raw_line.clone();
@@ -444,10 +874,9 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
                 visible_lines.push(line);
             }
         }
-        cursor = seg_end;
-        if cursor >= end {
-            break;
-        }
+    }
+    if vis_msg_min <= vis_msg_max {
+        cache.evict_offscreen_if_needed(vis_msg_min, vis_msg_max);
     }
     drop(cache);
 
@@ -750,7 +1179,8 @@ pub fn extract_transcript_selection(
     let width = state.transcript_render_width.get().max(16);
     let theme_gen = super::theme_generation();
     let mut cache = state.transcript_cache.borrow_mut();
-    let (segments, total_lines, _) = build_transcript_segments(state, &mut cache, width, theme_gen);
+    let (mut segments, seg_starts, total_lines, _) =
+        build_transcript_segments(state, &mut cache, width, theme_gen);
     if total_lines == 0 || start.line >= total_lines {
         return None;
     }
@@ -758,15 +1188,23 @@ pub fn extract_transcript_selection(
     let multi_line = start.line < last_line;
 
     let mut out = String::new();
-    let mut cursor = 0usize;
     let mut first_emitted = false;
+    let first_seg = seg_starts
+        .partition_point(|&s| s <= start.line)
+        .saturating_sub(1);
 
-    for seg in &segments {
-        let slice = seg_slice(seg, &cache);
-        let seg_end = cursor + slice.len();
-        if seg_end > start.line && cursor <= last_line {
+    for seg_idx in first_seg..segments.len() {
+        let cursor = seg_starts[seg_idx];
+        if cursor > last_line {
+            break;
+        }
+        let slen = seg_len(&segments[seg_idx], &cache);
+        let seg_end = cursor + slen;
+        if seg_end > start.line {
+            ensure_segment_materialized(&mut segments[seg_idx], state, &mut cache, width);
+            let slice = seg_slice(&segments[seg_idx], &cache);
             let local_start = start.line.saturating_sub(cursor);
-            let local_end = (last_line + 1).min(seg_end).saturating_sub(cursor);
+            let local_end = (last_line + 1).min(seg_end).saturating_sub(cursor).min(slice.len());
             for (off, line) in slice[local_start..local_end].iter().enumerate() {
                 let abs_line = cursor + local_start + off;
                 let plain = line_content_text(line);
@@ -804,10 +1242,6 @@ pub fn extract_transcript_selection(
                 }
             }
         }
-        cursor = seg_end;
-        if cursor > last_line {
-            break;
-        }
     }
 
     (!out.is_empty()).then_some(out)
@@ -832,21 +1266,28 @@ fn classify_word_char(ch: char) -> WordCharClass {
     }
 }
 
+/// Binary-searches segment prefix sums to read `target_line` in O(log S) time.
 fn transcript_line_plain_at(
-    segments: &[TranscriptSegment],
-    cache: &crate::state::TranscriptCache,
+    segments: &mut [TranscriptSegment],
+    seg_starts: &[usize],
+    state: &AppState,
+    cache: &mut crate::state::TranscriptCache,
+    width: usize,
     target_line: usize,
 ) -> Option<String> {
-    let mut cursor = 0usize;
-    for seg in segments {
-        let slice = seg_slice(seg, cache);
-        let seg_end = cursor + slice.len();
-        if target_line >= cursor && target_line < seg_end {
-            return Some(line_content_text(&slice[target_line - cursor]));
-        }
-        cursor = seg_end;
+    let idx = seg_starts.partition_point(|&start| start <= target_line);
+    if idx == 0 {
+        return None;
     }
-    None
+    let seg_i = idx - 1;
+    let cursor = seg_starts[seg_i];
+    let slen = seg_len(&segments[seg_i], cache);
+    if target_line >= cursor + slen {
+        return None;
+    }
+    ensure_segment_materialized(&mut segments[seg_i], state, cache, width);
+    let slice = seg_slice(&segments[seg_i], cache);
+    slice.get(target_line - cursor).map(line_content_text)
 }
 
 /// Computes word-selection bounds `(start, end)` around `pt` (for double-click selection).
@@ -857,11 +1298,13 @@ pub fn select_transcript_word(
     let width = state.transcript_render_width.get().max(16);
     let theme_gen = super::theme_generation();
     let mut cache = state.transcript_cache.borrow_mut();
-    let (segments, total_lines, _) = build_transcript_segments(state, &mut cache, width, theme_gen);
+    let (mut segments, seg_starts, total_lines, _) =
+        build_transcript_segments(state, &mut cache, width, theme_gen);
     if pt.line >= total_lines {
         return None;
     }
-    let plain = transcript_line_plain_at(&segments, &cache, pt.line)?;
+    let plain =
+        transcript_line_plain_at(&mut segments, &seg_starts, state, &mut cache, width, pt.line)?;
     let mut spans: Vec<(usize, usize, WordCharClass)> = Vec::new();
     let mut col = 0usize;
     for ch in plain.chars() {
@@ -908,7 +1351,8 @@ pub fn select_transcript_line(
     let width = state.transcript_render_width.get().max(16);
     let theme_gen = super::theme_generation();
     let mut cache = state.transcript_cache.borrow_mut();
-    let (segments, total_lines, _) = build_transcript_segments(state, &mut cache, width, theme_gen);
+    let (mut segments, seg_starts, total_lines, _) =
+        build_transcript_segments(state, &mut cache, width, theme_gen);
     if line_idx >= total_lines {
         return None;
     }
@@ -916,7 +1360,14 @@ pub fn select_transcript_line(
     // Walk backward if clicked on a soft-wrapped continuation (`  ↳ `).
     let mut start_line = line_idx;
     while start_line > 0 {
-        let Some(cur_plain) = transcript_line_plain_at(&segments, &cache, start_line) else {
+        let Some(cur_plain) = transcript_line_plain_at(
+            &mut segments,
+            &seg_starts,
+            state,
+            &mut cache,
+            width,
+            start_line,
+        ) else {
             break;
         };
         if matches!(decorative_gutter_cols(&cur_plain), Some((_, true))) {
@@ -929,7 +1380,14 @@ pub fn select_transcript_line(
     // Walk forward across any immediately following soft-wrapped continuations (`  ↳ `).
     let mut end_line = line_idx;
     while end_line + 1 < total_lines {
-        let Some(next_plain) = transcript_line_plain_at(&segments, &cache, end_line + 1) else {
+        let Some(next_plain) = transcript_line_plain_at(
+            &mut segments,
+            &seg_starts,
+            state,
+            &mut cache,
+            width,
+            end_line + 1,
+        ) else {
             break;
         };
         if matches!(decorative_gutter_cols(&next_plain), Some((_, true))) {
@@ -939,8 +1397,22 @@ pub fn select_transcript_line(
         }
     }
 
-    let first_plain = transcript_line_plain_at(&segments, &cache, start_line)?;
-    let last_plain = transcript_line_plain_at(&segments, &cache, end_line)?;
+    let first_plain = transcript_line_plain_at(
+        &mut segments,
+        &seg_starts,
+        state,
+        &mut cache,
+        width,
+        start_line,
+    )?;
+    let last_plain = transcript_line_plain_at(
+        &mut segments,
+        &seg_starts,
+        state,
+        &mut cache,
+        width,
+        end_line,
+    )?;
     let start_col = match decorative_gutter_cols(&first_plain) {
         Some((gutter_cols, _)) => gutter_cols,
         None if first_plain.starts_with("  ") => 2,
@@ -1727,7 +2199,101 @@ fn push_centered_divider(out: &mut Vec<Line<'static>>, text: &str, width: usize,
     ]));
 }
 
-/// Renders one transcript message and returns `(lines, is_finalized)`.
+/// Renders the immutable thinking + Markdown content prefix of an assistant message.
+fn render_assistant_prefix_lines(
+    msg: &Value,
+    show_thinking: bool,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let reasoning = msg["reasoning"].as_str().unwrap_or("").trim();
+    let content = msg["content"].as_str().unwrap_or("").trim();
+
+    if !reasoning.is_empty() {
+        render_thinking(&mut out, reasoning, show_thinking, width, false);
+    }
+
+    if !content.is_empty() {
+        let body_w = width.saturating_sub(3).max(16);
+        let body = render_markdown_rows(content, body_w);
+        render_assistant_block(
+            &mut out,
+            vec![Span::styled(
+                "◆ Entropy",
+                Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
+            )],
+            body,
+            width,
+        );
+        out.push(Line::default());
+    }
+    out
+}
+
+/// Renders one compact pending/dangling tool-call status row.
+fn render_pending_tool_call_line(
+    name: &str,
+    args: &str,
+    busy: bool,
+    tick: u64,
+    width: usize,
+) -> Line<'static> {
+    let clean_name = sanitize_terminal_text(name);
+    let summary = summarize_tool_args(name, args);
+    let icon = if busy {
+        format!("{} ", SPINNER[(tick as usize) % SPINNER.len()])
+    } else {
+        "⚙ ".to_string()
+    };
+    let icon_color = if busy { c_accent() } else { c_warn() };
+    let row_bg = (c_tool_bg() != Color::Reset).then(c_tool_bg);
+    let apply_bg = |st: Style| match row_bg {
+        Some(bg) => st.bg(bg),
+        None => st,
+    };
+    let max_w = width.saturating_sub(5).max(12);
+    let sum_budget = max_w.saturating_sub(clean_name.width() + 7);
+    let sum_text = if summary.is_empty() || sum_budget < 4 {
+        String::new()
+    } else {
+        format!(" {}", truncate_display(&summary, sum_budget))
+    };
+    let name_pill = format!(" {clean_name} ");
+    let used = 2 + name_pill.width() + sum_text.width();
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled("┃ ", apply_bg(Style::default().fg(icon_color))),
+        Span::styled(
+            icon,
+            apply_bg(Style::default().fg(icon_color).add_modifier(Modifier::BOLD)),
+        ),
+        Span::styled(
+            name_pill,
+            Style::default()
+                .fg(icon_color)
+                .bg(if c_key_bg() != Color::Reset {
+                    c_key_bg()
+                } else {
+                    row_bg.unwrap_or(Color::Reset)
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if !sum_text.is_empty() {
+        spans.push(Span::styled(
+            sum_text,
+            apply_bg(Style::default().fg(c_surface_fg())),
+        ));
+    }
+    if let Some(bg) = row_bg
+        && used < max_w
+    {
+        spans.push(Span::styled(" ".repeat(max_w - used), Style::default().bg(bg)));
+    }
+    Line::from(spans)
+}
+
+/// Renders one transcript message and returns `(lines, is_finalized, has_dangling_calls)`.
 fn render_message_lines(
     idx: usize,
     msg: &Value,
@@ -1735,11 +2301,11 @@ fn render_message_lines(
     call_meta: &HashMap<String, (String, String)>,
     completed_calls: &HashSet<String>,
     width: usize,
-) -> (Vec<Line<'static>>, bool) {
+) -> (Vec<Line<'static>>, bool, bool) {
     let mut out = Vec::new();
     if state.raw_mode {
         push_raw_message_lines(&mut out, msg, call_meta, state.show_thinking, width);
-        return (out, true);
+        return (out, true, false);
     }
     if let Some(comp) = &state.chat.compaction
         && comp.before_index == idx
@@ -1749,6 +2315,7 @@ fn render_message_lines(
     }
 
     let mut is_finalized = true;
+    let mut has_dangling = false;
     match msg["role"].as_str().unwrap_or("") {
         "user" => {
             let text = extract_text(&msg["content"]);
@@ -1775,103 +2342,38 @@ fn render_message_lines(
             out.push(Line::default());
         }
         "assistant" => {
-            let reasoning = msg["reasoning"].as_str().unwrap_or("").trim();
-            let content = msg["content"].as_str().unwrap_or("").trim();
-            let calls = msg["tool_calls"].as_array();
+            out.extend(render_assistant_prefix_lines(msg, state.show_thinking, width));
 
-            if !reasoning.is_empty() {
-                render_thinking(&mut out, reasoning, state.show_thinking, width, false);
-            }
-
-            if !content.is_empty() {
-                let body_w = width.saturating_sub(3).max(16);
-                let body = render_markdown_rows(content, body_w);
-                render_assistant_block(
-                    &mut out,
-                    vec![Span::styled(
-                        "◆ Entropy",
-                        Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
-                    )],
-                    body,
-                    width,
-                );
-                out.push(Line::default());
-            }
-
-            if let Some(calls) = calls {
+            if let Some(calls) = msg["tool_calls"].as_array() {
                 for call in calls {
                     let id = call["id"].as_str().unwrap_or("");
                     if !id.is_empty() && completed_calls.contains(id) {
                         continue;
                     }
-                    is_finalized = false;
+                    has_dangling = true;
                     let name = call["function"]["name"].as_str().unwrap_or("tool");
                     let args = call["function"]["arguments"].as_str().unwrap_or("");
                     if let Some(live) = state.live_tool_outputs.get(id) {
+                        is_finalized = false;
                         let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
                         let elapsed_ms = state
                             .tool_started_at
                             .get(id)
                             .map(|s| s.elapsed().as_millis() as u64);
-                        render_live_tool_card(
-                            &mut out,
-                            spin,
-                            name,
-                            args,
-                            live,
-                            elapsed_ms,
-                            state.expand_tools,
-                            width,
-                        );
-                        out.push(Line::default());
+                        out.push(build_live_tool_header_line(
+                            spin, name, args, elapsed_ms, width,
+                        ));
+                        out.extend(build_live_tool_body_lines(live, state.expand_tools, width));
                         continue;
                     }
-                    let clean_name = sanitize_terminal_text(name);
-                    let summary = summarize_tool_args(name, args);
-                    let icon = if state.busy {
-                        format!("{} ", SPINNER[(state.tick as usize) % SPINNER.len()])
-                    } else {
-                        "⚙ ".to_string()
-                    };
-                    let icon_color = if state.busy { c_accent() } else { c_warn() };
-                    let row_bg = (c_tool_bg() != Color::Reset).then(c_tool_bg);
-                    let apply_bg = |st: Style| match row_bg {
-                        Some(bg) => st.bg(bg),
-                        None => st,
-                    };
-                    let max_w = width.saturating_sub(5).max(12);
-                    let sum_budget = max_w.saturating_sub(clean_name.width() + 7);
-                    let sum_text = if summary.is_empty() || sum_budget < 4 {
-                        String::new()
-                    } else {
-                        format!(" {}", truncate_display(&summary, sum_budget))
-                    };
-                    let name_pill = format!(" {clean_name} ");
-                    let used = 2 + name_pill.width() + sum_text.width();
-                    let mut spans = vec![
-                        Span::raw("  "),
-                        Span::styled("┃ ", apply_bg(Style::default().fg(icon_color))),
-                        Span::styled(icon, apply_bg(Style::default().fg(icon_color).add_modifier(Modifier::BOLD))),
-                        Span::styled(
-                            name_pill,
-                            Style::default()
-                                .fg(icon_color)
-                                .bg(if c_key_bg() != Color::Reset { c_key_bg() } else { row_bg.unwrap_or(Color::Reset) })
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ];
-                    if !sum_text.is_empty() {
-                        spans.push(Span::styled(
-                            sum_text,
-                            apply_bg(Style::default().fg(c_surface_fg())),
-                        ));
+                    // When `!state.busy`, dangling tool calls from cancelled/interrupted turns
+                    // render with a static `⚙` badge and can be cached as finalized.
+                    if state.busy {
+                        is_finalized = false;
                     }
-                    if let Some(bg) = row_bg
-                        && used < max_w
-                    {
-                        spans.push(Span::styled(" ".repeat(max_w - used), Style::default().bg(bg)));
-                    }
-                    out.push(Line::from(spans));
+                    out.push(render_pending_tool_call_line(
+                        name, args, state.busy, state.tick, width,
+                    ));
                 }
             }
         }
@@ -1925,7 +2427,7 @@ fn render_message_lines(
         _ => {}
     }
 
-    (out, is_finalized)
+    (out, is_finalized, has_dangling)
 }
 
 /// Linear-time O(M + K) merge-walker for inline transcript notices.
@@ -1961,20 +2463,16 @@ impl<'a> NoticeWalker<'a> {
         }
     }
 
+    fn peek_after_message(&self) -> Option<usize> {
+        (self.cursor < self.notices.len()).then(|| self.entry_at(self.cursor).after_message)
+    }
+
     fn push_at(&mut self, out: &mut Vec<Line<'static>>, idx: usize, width: usize) {
         let len = self.notices.len();
         while self.cursor < len && self.entry_at(self.cursor).after_message < idx {
             self.cursor += 1;
         }
         while self.cursor < len && self.entry_at(self.cursor).after_message == idx {
-            render_notice_entry(out, self.entry_at(self.cursor), width);
-            self.cursor += 1;
-        }
-    }
-
-    fn push_remaining(&mut self, out: &mut Vec<Line<'static>>, width: usize) {
-        let len = self.notices.len();
-        while self.cursor < len {
             render_notice_entry(out, self.entry_at(self.cursor), width);
             self.cursor += 1;
         }
@@ -2222,47 +2720,94 @@ fn build_thinking_footer_line(viewport_width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// Incrementally updates `StreamingThinkingCache` so 80ms spinner ticks do O(1) work and long
-/// streaming `<think>` traces only wrap newly appended lines.
-fn update_streaming_thinking_cache(
+#[inline]
+fn streaming_tail_matches(text: &str, synced_bytes: usize, tail: &[u8; 32], tail_len: u8) -> bool {
+    let tlen = tail_len as usize;
+    if synced_bytes > text.len() || tlen > synced_bytes {
+        return false;
+    }
+    let start = synced_bytes - tlen;
+    text.as_bytes()[start..synced_bytes] == tail[..tlen]
+}
+
+#[inline]
+fn store_streaming_tail(text: &str, tail: &mut [u8; 32], tail_len: &mut u8) {
+    let bytes = text.as_bytes();
+    let take = bytes.len().min(32);
+    let start = bytes.len() - take;
+    tail[..take].copy_from_slice(&bytes[start..]);
+    *tail_len = take as u8;
+}
+
+/// Incrementally updates `StreamingThinkingCache` using `(gen, epoch, synced_bytes)` + a 32-byte
+/// tail check so unchanged 80ms spinner ticks are O(1) integer checks, appends slice in O(delta),
+/// and no duplicate full `reasoning` buffer is retained.
+pub(super) fn update_streaming_thinking_cache_versioned(
     cache: &mut StreamingThinkingCache,
     reasoning: &str,
+    reasoning_gen: u64,
+    reasoning_epoch: u64,
     show_thinking: bool,
     viewport_width: usize,
     theme_gen: u64,
 ) {
-    if cache.width == viewport_width
+    let layout_matches = cache.width == viewport_width
         && cache.show_thinking == show_thinking
-        && cache.theme_gen == theme_gen
-        && cache.reasoning == reasoning
-    {
-        return;
+        && cache.theme_gen == theme_gen;
+
+    // Fast O(1) hit: unchanged gen/epoch/length (or tail check for direct-mutation callers).
+    if layout_matches && cache.synced_bytes == reasoning.len() {
+        if reasoning_gen != 0
+            && cache.reasoning_gen == reasoning_gen
+            && cache.reasoning_epoch == reasoning_epoch
+        {
+            return;
+        }
+        if reasoning_gen == 0
+            && cache.reasoning_gen == 0
+            && streaming_tail_matches(
+                reasoning,
+                cache.synced_bytes,
+                &cache.synced_tail,
+                cache.synced_tail_len,
+            )
+        {
+            return;
+        }
     }
 
-    let appended = cache.width == viewport_width
-        && cache.show_thinking == show_thinking
-        && cache.theme_gen == theme_gen
-        && !cache.reasoning.is_empty()
-        && reasoning.len() >= cache.reasoning.len()
-        && reasoning.starts_with(cache.reasoning.as_str());
+    let appended = layout_matches
+        && cache.synced_bytes > 0
+        && reasoning.len() >= cache.synced_bytes
+        && reasoning_epoch == cache.reasoning_epoch
+        && streaming_tail_matches(
+            reasoning,
+            cache.synced_bytes,
+            &cache.synced_tail,
+            cache.synced_tail_len,
+        );
 
     if appended {
-        let delta = &reasoning[cache.reasoning.len()..];
+        let delta = &reasoning[cache.synced_bytes..];
         cache.char_count += delta.chars().count();
-        cache.reasoning.push_str(delta);
+        cache.synced_bytes = reasoning.len();
+        cache.reasoning_gen = reasoning_gen;
+        store_streaming_tail(reasoning, &mut cache.synced_tail, &mut cache.synced_tail_len);
     } else {
         cache.clear();
-        cache.reasoning.push_str(reasoning);
         cache.width = viewport_width;
         cache.show_thinking = show_thinking;
         cache.theme_gen = theme_gen;
+        cache.reasoning_gen = reasoning_gen;
+        cache.reasoning_epoch = reasoning_epoch;
+        cache.synced_bytes = reasoning.len();
+        store_streaming_tail(reasoning, &mut cache.synced_tail, &mut cache.synced_tail_len);
         cache.char_count = reasoning.chars().count();
     }
 
     if !show_thinking {
         // Only inspect the tail from the last non-empty line for collapsed live preview.
-        cache.preview_snippet = cache
-            .reasoning
+        cache.preview_snippet = reasoning
             .lines()
             .rev()
             .map(str::trim)
@@ -2272,10 +2817,10 @@ fn update_streaming_thinking_cache(
     }
 
     let inner_max = viewport_width.saturating_sub(5).max(16);
-    let tail_slice = &cache.reasoning[cache.prefix_bytes..];
+    let tail_slice = &reasoning[cache.prefix_bytes..];
     if let Some(rel_nl) = tail_slice.rfind('\n') {
         let commit_end = cache.prefix_bytes + rel_nl + 1;
-        let committed = &cache.reasoning[cache.prefix_bytes..commit_end - 1];
+        let committed = &reasoning[cache.prefix_bytes..commit_end - 1];
         for line in wrap_plain(committed, inner_max) {
             cache
                 .prefix_lines
@@ -2284,7 +2829,7 @@ fn update_streaming_thinking_cache(
         cache.prefix_bytes = commit_end;
     }
     cache.tail_lines.clear();
-    let rem = &cache.reasoning[cache.prefix_bytes..];
+    let rem = &reasoning[cache.prefix_bytes..];
     if !rem.is_empty() {
         for line in wrap_plain(rem, inner_max) {
             cache
@@ -2664,18 +3209,17 @@ pub fn format_plain_transcript(state: &AppState) -> String {
     sanitize_terminal_multiline(&out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_live_tool_card(
-    out: &mut Vec<Line<'static>>,
+/// Builds only the animated header row (`  ┏━ ⠋ tool ... (running)`) for an active live tool card
+/// so 80ms spinner ticks reuse the cached body lines without re-wrapping tool output.
+fn build_live_tool_header_line(
     spinner: &str,
     tool_name: &str,
     tool_args: &str,
-    live_output: &str,
     elapsed_ms: Option<u64>,
-    expand_tools: bool,
     width: usize,
-) {
+) -> Line<'static> {
     let inner_max = width.saturating_sub(5).max(16);
+    let max_w = width.saturating_sub(5).max(12);
     let clean_name = sanitize_terminal_text(tool_name);
     let summary = summarize_tool_args(tool_name, tool_args);
     let running_tag = match elapsed_ms {
@@ -2717,6 +3261,58 @@ fn render_live_tool_card(
         Span::styled(running_tag, Style::default().fg(c_accent())),
     ];
 
+    let corner_style = match tool_bg {
+        Some(bg) => Style::default().fg(c_accent()).bg(bg),
+        None => Style::default().fg(c_accent()),
+    };
+    let mut hdr = vec![Span::raw("  "), Span::styled("┏━ ", corner_style)];
+    let mut hdr_w = 0usize;
+    let hdr_budget = max_w.saturating_sub(1);
+    for span in label_spans {
+        let clean = sanitize_terminal_text_cow(&span.content);
+        let sw = clean.width();
+        if hdr_w >= hdr_budget {
+            break;
+        }
+        let style = match (span.style.bg, tool_bg) {
+            (None, Some(bg)) => span.style.bg(bg),
+            _ => span.style,
+        };
+        if hdr_w + sw <= hdr_budget {
+            hdr.push(Span::styled(clean.into_owned(), style));
+            hdr_w += sw;
+        } else {
+            let cut = truncate_display(&clean, hdr_budget.saturating_sub(hdr_w));
+            hdr_w += cut.width();
+            hdr.push(Span::styled(cut, style));
+            break;
+        }
+    }
+    if let Some(bg) = tool_bg
+        && hdr_w < hdr_budget
+    {
+        hdr.push(Span::styled(
+            " ".repeat(hdr_budget - hdr_w),
+            Style::default().bg(bg),
+        ));
+    }
+    Line::from(hdr)
+}
+
+/// Builds the wrapped body rows + bottom cap + trailing spacer for an active live tool card.
+/// Cached by `(call_id, live_tool_output_gen, width, expand_tools, theme_gen)`.
+fn build_live_tool_body_lines(
+    live_output: &str,
+    expand_tools: bool,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let inner_max = width.saturating_sub(5).max(16);
+    let max_w = width.saturating_sub(5).max(12);
+    let tool_bg = (c_tool_bg() != Color::Reset).then(c_tool_bg);
+    let bar_style = match tool_bg {
+        Some(bg) => Style::default().fg(c_accent()).bg(bg),
+        None => Style::default().fg(c_accent()),
+    };
     let raw_trimmed = live_output.trim_end();
     let max_lines = if expand_tools { 120 } else { 10 };
     let total_lines = raw_trimmed.lines().count();
@@ -2726,33 +3322,74 @@ fn render_live_tool_card(
     } else {
         c_text_fg()
     };
-    let mut body: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut body_rows: Vec<Vec<Span<'static>>> = Vec::new();
     if start > 0 {
-        body.push(vec![Span::styled(
+        body_rows.push(vec![Span::styled(
             format!("… ({start} earlier lines · Ctrl+E to toggle full output)"),
             Style::default().fg(c_muted()),
         )]);
     }
     for line in raw_trimmed.lines().skip(start) {
         for wrapped in wrap_plain(line, inner_max) {
-            body.push(vec![Span::styled(wrapped, Style::default().fg(body_fg))]);
+            body_rows.push(vec![Span::styled(wrapped, Style::default().fg(body_fg))]);
         }
     }
-    if body.is_empty() {
-        body.push(vec![Span::styled("running…", Style::default().fg(c_muted()))]);
+    if body_rows.is_empty() {
+        body_rows.push(vec![Span::styled("running…", Style::default().fg(c_muted()))]);
     }
-    render_framed_rail_block(
-        out,
-        "┏━ ",
-        "┃ ",
-        "┗",
-        '━',
-        label_spans,
-        body,
-        width,
-        c_accent(),
-        tool_bg,
-    );
+
+    let mut out = Vec::with_capacity(body_rows.len() + 2);
+    for row in body_rows {
+        let mut line_spans = vec![Span::raw("  "), Span::styled("┃ ", bar_style)];
+        let mut used_w = 0usize;
+        for span in row {
+            let clean = sanitize_terminal_text_cow(&span.content);
+            let sw = clean.width();
+            if used_w >= max_w {
+                break;
+            }
+            let style = match (span.style.bg, tool_bg) {
+                (None, Some(bg)) => span.style.bg(bg),
+                _ => span.style,
+            };
+            if used_w + sw <= max_w {
+                line_spans.push(Span::styled(clean.into_owned(), style));
+                used_w += sw;
+            } else {
+                let cut = truncate_display(&clean, max_w.saturating_sub(used_w));
+                used_w += cut.width();
+                line_spans.push(Span::styled(cut, style));
+                break;
+            }
+        }
+        if let Some(bg) = tool_bg
+            && used_w < max_w
+        {
+            line_spans.push(Span::styled(" ".repeat(max_w - used_w), Style::default().bg(bg)));
+        }
+        out.push(Line::from(line_spans));
+    }
+
+    let cap_len = max_w.min(28);
+    let mut cap_str = String::with_capacity("┗".len() + cap_len * 3);
+    cap_str.push('┗');
+    for _ in 0..cap_len {
+        cap_str.push('━');
+    }
+    let mut cap = vec![Span::raw("  "), Span::styled(cap_str, bar_style)];
+    if let Some(bg) = tool_bg {
+        let used_cap = 1 + cap_len;
+        let full_w = max_w + "┃ ".width();
+        if used_cap < full_w {
+            cap.push(Span::styled(
+                " ".repeat(full_w - used_cap),
+                Style::default().bg(bg),
+            ));
+        }
+    }
+    out.push(Line::from(cap));
+    out.push(Line::default());
+    out
 }
 
 fn is_bash_nonzero_exit(trimmed: &str) -> bool {
@@ -3338,42 +3975,67 @@ fn parse_markdown_block_step(
 }
 
 /// Incrementally updates `StreamingRenderCache` with newly streamed assistant content.
-/// Completed lines before the last newline (outside open GFM tables) are formatted once into
-/// `prefix_lines` along with fence/comment state so streaming a long code response is O(N) total
-/// rather than O(N²), and unchanged 80ms spinner ticks return in O(1).
-pub(super) fn update_streaming_content_cache(
+/// Unchanged 80ms ticks return in O(1) via `(content_gen, content_epoch, synced_bytes)` + a
+/// 32-byte tail check, and token appends slice `&content[cache.prefix_bytes..]` without keeping
+/// a duplicate full `content` buffer or running O(N) `starts_with` scans.
+pub(super) fn update_streaming_content_cache_versioned(
     cache: &mut StreamingRenderCache,
     content: &str,
+    content_gen: u64,
+    content_epoch: u64,
     viewport_width: usize,
     theme_gen: u64,
 ) {
-    if cache.width == viewport_width
-        && cache.theme_gen == theme_gen
-        && cache.content == content
-    {
-        return;
+    let layout_matches = cache.width == viewport_width && cache.theme_gen == theme_gen;
+    if layout_matches && cache.synced_bytes == content.len() {
+        if content_gen != 0
+            && cache.content_gen == content_gen
+            && cache.content_epoch == content_epoch
+        {
+            return;
+        }
+        if content_gen == 0
+            && cache.content_gen == 0
+            && streaming_tail_matches(
+                content,
+                cache.synced_bytes,
+                &cache.synced_tail,
+                cache.synced_tail_len,
+            )
+        {
+            return;
+        }
     }
 
-    let is_append = cache.width == viewport_width
-        && cache.theme_gen == theme_gen
-        && !cache.content.is_empty()
-        && content.len() >= cache.content.len()
-        && content.starts_with(cache.content.as_str());
+    let is_append = layout_matches
+        && cache.synced_bytes > 0
+        && content.len() >= cache.synced_bytes
+        && content_epoch == cache.content_epoch
+        && streaming_tail_matches(
+            content,
+            cache.synced_bytes,
+            &cache.synced_tail,
+            cache.synced_tail_len,
+        );
 
     if is_append {
-        let delta = &content[cache.content.len()..];
-        cache.content.push_str(delta);
+        cache.synced_bytes = content.len();
+        cache.content_gen = content_gen;
+        store_streaming_tail(content, &mut cache.synced_tail, &mut cache.synced_tail_len);
     } else {
         cache.clear();
-        cache.content.push_str(content);
         cache.width = viewport_width;
         cache.theme_gen = theme_gen;
+        cache.content_gen = content_gen;
+        cache.content_epoch = content_epoch;
+        cache.synced_bytes = content.len();
+        store_streaming_tail(content, &mut cache.synced_tail, &mut cache.synced_tail_len);
     }
 
     let body_w = viewport_width.saturating_sub(3).max(16);
     let max_body_w = viewport_width.saturating_sub(3).max(12);
     let tail_start = cache.prefix_bytes;
-    let tail_str = &cache.content[tail_start..];
+    let tail_str = &content[tail_start..];
     let entries = split_lines_with_offsets(tail_str);
     let raw_lines: Vec<&str> = entries.iter().map(|(l, _, _)| *l).collect();
 
@@ -3426,6 +4088,16 @@ pub(super) fn update_streaming_content_cache(
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn update_streaming_content_cache(
+    cache: &mut StreamingRenderCache,
+    content: &str,
+    viewport_width: usize,
+    theme_gen: u64,
+) {
+    update_streaming_content_cache_versioned(cache, content, 0, 0, viewport_width, theme_gen);
 }
 
 /// Renders rich Markdown (code blocks with soft-wrap & uniform backgrounds, GFM tables, nested
@@ -3759,9 +4431,139 @@ fn render_gfm_table(rows: &mut Vec<Vec<Span<'static>>>, table: &[Vec<String>], w
     }
 }
 
+/// Precomputed O(L) closing-delimiter index for a single Markdown line so inline parsing never
+/// degrades to O(L²) on lines with thousands of unclosed `_`, `*`, `~`, or backticks.
+struct InlineDelimIndex {
+    /// Maps each opening backtick-run start index to the index immediately after its matching
+    /// closing backtick run (only present for backtick runs that have a closing match).
+    backtick_close_after: HashMap<usize, usize>,
+    /// Contiguous segments separated by unclosed backtick runs, storing the largest valid closing
+    /// position for each delimiter kind (`**`, `~~`, `*`, `_`) within `[start, end)`.
+    segments: Vec<InlineDelimSegment>,
+}
+
+#[derive(Clone, Copy)]
+struct InlineDelimSegment {
+    end: usize,
+    last_bold: usize,
+    last_strike: usize,
+    last_star: usize,
+    last_under: usize,
+}
+
+impl InlineDelimIndex {
+    fn build(chars: &[char]) -> Self {
+        let len = chars.len();
+        // 1. Collect all backtick runs `(start, run_len)` and link each run to the next run of the
+        //    same length in one O(L) reverse pass.
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0usize;
+        while i < len {
+            if chars[i] == '`' {
+                let mut count = 1usize;
+                while i + count < len && chars[i + count] == '`' {
+                    count += 1;
+                }
+                runs.push((i, count));
+                i += count;
+            } else {
+                i += 1;
+            }
+        }
+        let mut backtick_close_after: HashMap<usize, usize> = HashMap::new();
+        if !runs.is_empty() {
+            let mut next_by_len: HashMap<usize, usize> = HashMap::new();
+            for &(start, count) in runs.iter().rev() {
+                if let Some(&close_end) = next_by_len.get(&count) {
+                    backtick_close_after.insert(start, close_end);
+                }
+                next_by_len.insert(count, start + count);
+            }
+        }
+
+        // 2. One O(L) forward pass skipping matched backtick spans, splitting segments at unclosed
+        //    backticks and recording the last valid closing position of each delimiter per segment.
+        let mut segments: Vec<InlineDelimSegment> = Vec::new();
+        let mut cur = InlineDelimSegment {
+            end: len,
+            last_bold: 0,
+            last_strike: 0,
+            last_star: 0,
+            last_under: 0,
+        };
+        let mut j = 0usize;
+        while j < len {
+            let ch = chars[j];
+            if ch == '`' {
+                if let Some(&after) = backtick_close_after.get(&j) {
+                    j = after;
+                    continue;
+                }
+                // Unclosed backtick ends the current lookahead segment (matching `skip_backtick_span`
+                // returning `None`).
+                cur.end = j;
+                segments.push(cur);
+                let mut ticks = 1usize;
+                while j + ticks < len && chars[j + ticks] == '`' {
+                    ticks += 1;
+                }
+                j += ticks;
+                cur = InlineDelimSegment {
+                    end: len,
+                    last_bold: 0,
+                    last_strike: 0,
+                    last_star: 0,
+                    last_under: 0,
+                };
+                continue;
+            }
+            if j > 0 && !chars[j - 1].is_whitespace() {
+                match ch {
+                    '*' => {
+                        cur.last_star = j;
+                        if j + 1 < len && chars[j + 1] == '*' {
+                            cur.last_bold = j;
+                        }
+                    }
+                    '~' => {
+                        if j + 1 < len && chars[j + 1] == '~' {
+                            cur.last_strike = j;
+                        }
+                    }
+                    '_' if !(j + 1 < len && chars[j + 1].is_alphanumeric()) => {
+                        cur.last_under = j;
+                    }
+                    _ => {}
+                }
+            }
+            j += 1;
+        }
+        cur.end = len;
+        segments.push(cur);
+
+        Self {
+            backtick_close_after,
+            segments,
+        }
+    }
+
+    #[inline]
+    fn has_closing_backticks(&self, opening_pos: usize) -> bool {
+        self.backtick_close_after.contains_key(&opening_pos)
+    }
+
+    #[inline]
+    fn segment_for(&self, seg_cursor: &mut usize, start: usize) -> InlineDelimSegment {
+        while *seg_cursor + 1 < self.segments.len() && start >= self.segments[*seg_cursor].end {
+            *seg_cursor += 1;
+        }
+        self.segments[*seg_cursor]
+    }
+}
+
 /// Parses inline Markdown spans (`**bold**`, `*italic*`, `_italic_`, `~~strike~~`, `` `code` ``,
-/// and `[label](url)`) using `base_style` BEFORE wrapping.
-fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec<Span<'static>> {
+/// and `[label](url)`) using `base_style` BEFORE wrapping, in guaranteed O(L) time.
+pub(super) fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec<Span<'static>> {
     // Fast path: plain prose lines without any inline Markdown markers skip `Vec<char>` allocation.
     if !line
         .bytes()
@@ -3776,6 +4578,8 @@ fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec<Span<'stat
     let mut buf = String::new();
     let chars: Vec<char> = line.chars().collect();
     let len = chars.len();
+    let delim_index = InlineDelimIndex::build(&chars);
+    let mut seg_cursor = 0usize;
     let mut i = 0usize;
     let mut in_code = false;
     let mut in_bold = false;
@@ -3819,7 +4623,7 @@ fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec<Span<'stat
             i += 2;
             continue;
         }
-        // Inline code spans (supports single `` `...` `` and double `` ``...`` `` backticks, with lookahead).
+        // Inline code spans (supports single `` `...` `` and double `` ``...`` `` backticks, O(1) lookup).
         if ch == '`' {
             let mut ticks = 1usize;
             while i + ticks < len && chars[i + ticks] == '`' {
@@ -3833,7 +4637,7 @@ fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec<Span<'stat
                     i += ticks;
                     continue;
                 }
-            } else if has_closing_backticks(&chars, i + ticks, ticks) {
+            } else if delim_index.has_closing_backticks(i) {
                 flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
                 in_code = true;
                 code_delim_len = ticks;
@@ -3866,7 +4670,12 @@ fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec<Span<'stat
             }
             // Bold `**...**` (require closing `**` when opening so `glob **/*.rs` stays literal).
             if ch == '*' && i + 1 < len && chars[i + 1] == '*' {
-                if in_bold || has_closing_pair(&chars, i + 2, '*') {
+                let start = i + 2;
+                let has_close = in_bold
+                    || (start < len
+                        && !chars[start].is_whitespace()
+                        && delim_index.segment_for(&mut seg_cursor, start).last_bold > start);
+                if has_close {
                     flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
                     in_bold = !in_bold;
                 } else {
@@ -3877,7 +4686,12 @@ fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec<Span<'stat
             }
             // Strikethrough `~~...~~`
             if ch == '~' && i + 1 < len && chars[i + 1] == '~' {
-                if in_strike || has_closing_pair(&chars, i + 2, '~') {
+                let start = i + 2;
+                let has_close = in_strike
+                    || (start < len
+                        && !chars[start].is_whitespace()
+                        && delim_index.segment_for(&mut seg_cursor, start).last_strike > start);
+                if has_close {
                     flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
                     in_strike = !in_strike;
                 } else {
@@ -3888,12 +4702,16 @@ fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec<Span<'stat
             }
             // Italic `*...*` (branch on `in_italic` so the closing `*` properly closes!)
             if ch == '*' {
+                let start = i + 1;
                 if in_italic {
                     flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
                     in_italic = false;
                     i += 1;
                     continue;
-                } else if has_closing_delim(&chars, i + 1, '*') {
+                } else if start < len
+                    && !chars[start].is_whitespace()
+                    && delim_index.segment_for(&mut seg_cursor, start).last_star > start
+                {
                     flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
                     in_italic = true;
                     i += 1;
@@ -3903,12 +4721,18 @@ fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec<Span<'stat
             if ch == '_' {
                 let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
                 let next_alnum = i + 1 < len && chars[i + 1].is_alphanumeric();
+                let start = i + 1;
                 if in_italic && !next_alnum {
                     flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
                     in_italic = false;
                     i += 1;
                     continue;
-                } else if !in_italic && !prev_alnum && has_closing_delim(&chars, i + 1, '_') {
+                } else if !in_italic
+                    && !prev_alnum
+                    && start < len
+                    && !chars[start].is_whitespace()
+                    && delim_index.segment_for(&mut seg_cursor, start).last_under > start
+                {
                     flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
                     in_italic = true;
                     i += 1;
@@ -3921,101 +4745,6 @@ fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec<Span<'stat
     }
     flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
     spans
-}
-
-fn has_closing_backticks(chars: &[char], start: usize, ticks: usize) -> bool {
-    let mut j = start;
-    while j < chars.len() {
-        if chars[j] == '`' {
-            let mut count = 1usize;
-            while j + count < chars.len() && chars[j + count] == '`' {
-                count += 1;
-            }
-            if count == ticks {
-                return true;
-            }
-            j += count;
-        } else {
-            j += 1;
-        }
-    }
-    false
-}
-
-/// Skips over an inline backtick code span starting at `chars[pos] == '`'`, returning the index
-/// immediately after the matching closing backtick run (or `None` if unclosed).
-fn skip_backtick_span(chars: &[char], pos: usize) -> Option<usize> {
-    let mut ticks = 0usize;
-    while pos + ticks < chars.len() && chars[pos + ticks] == '`' {
-        ticks += 1;
-    }
-    if ticks == 0 {
-        return None;
-    }
-    let mut j = pos + ticks;
-    while j < chars.len() {
-        if chars[j] == '`' {
-            let mut count = 0usize;
-            while j + count < chars.len() && chars[j + count] == '`' {
-                count += 1;
-            }
-            if count == ticks {
-                return Some(j + count);
-            }
-            j += count;
-        } else {
-            j += 1;
-        }
-    }
-    None
-}
-
-fn has_closing_pair(chars: &[char], start: usize, delim: char) -> bool {
-    if start >= chars.len() || chars[start].is_whitespace() {
-        return false;
-    }
-    let mut j = start;
-    while j + 1 < chars.len() {
-        if chars[j] == '`' {
-            if let Some(after) = skip_backtick_span(chars, j) {
-                j = after;
-                continue;
-            }
-            return false;
-        }
-        if chars[j] == delim && chars[j + 1] == delim && j > start && !chars[j - 1].is_whitespace() {
-            return true;
-        }
-        j += 1;
-    }
-    false
-}
-
-fn has_closing_delim(chars: &[char], start: usize, delim: char) -> bool {
-    if start >= chars.len() || chars[start].is_whitespace() {
-        return false;
-    }
-    let mut j = start;
-    while j < chars.len() {
-        if chars[j] == '`' {
-            if let Some(after) = skip_backtick_span(chars, j) {
-                j = after;
-                continue;
-            }
-            return false;
-        }
-        if chars[j] == delim && j > start && !chars[j - 1].is_whitespace() {
-            // For `_italic_`, require non-alphanumeric after the closing `_` (matching the
-            // parser's closing condition) so `_snake_case` identifiers never leak italics.
-            if delim == '_' && j + 1 < chars.len() && chars[j + 1].is_alphanumeric() {
-                j += 1;
-                continue;
-            }
-            return true;
-        }
-        j += 1;
-    }
-    false
 }
 
 fn try_parse_md_link(chars: &[char], start: usize) -> Option<(String, String, usize)> {

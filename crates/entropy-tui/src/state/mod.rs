@@ -21,7 +21,8 @@ pub use tree::{
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use entropy::{
@@ -43,6 +44,11 @@ use crate::connect::{Connection, ConnectionSpec};
 pub(crate) const MAX_PERSISTED_CHECKPOINTS: usize = 50;
 /// Maximum byte length of tool output retained per sub-agent step in TUI memory.
 pub(crate) const MAX_SUBAGENT_STEP_OUTPUT_BYTES: usize = 64 * 1024;
+/// Maximum number of inline ephemeral notices retained in memory.
+pub(crate) const MAX_NOTICES: usize = 500;
+/// Upper bounds on cached rendered transcript messages/lines before far-offscreen messages are evicted.
+pub(crate) const MAX_CACHED_TRANSCRIPT_MESSAGES: usize = 2_000;
+pub(crate) const MAX_CACHED_TRANSCRIPT_LINES: usize = 100_000;
 
 /// Visual severity for short-lived footer toasts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,11 +78,13 @@ pub struct SelectionPoint {
 }
 
 /// Mouse text-selection granularity (single-click drag, double-click word, triple-click line).
+/// Word and Line modes retain the original anchor unit's `(start, end)` bounds so backward drags
+/// keep the originally clicked word/line selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionMode {
     Char,
-    Word,
-    Line,
+    Word(SelectionPoint, SelectionPoint),
+    Line(SelectionPoint, SelectionPoint),
 }
 
 /// Active mouse text selection inside the chat transcript viewport.
@@ -139,10 +147,15 @@ pub struct TranscriptLayoutKey {
 ///
 /// Finalized lines before the last `\n` (outside open GFM tables) are parsed and highlighted once
 /// into `prefix_lines` along with fence/comment parser state; subsequent token appends only parse
-/// the small active tail, and 80ms spinner ticks reuse both slices with zero re-parsing or cloning.
+/// the small active tail using `(content_gen, content_epoch, synced_bytes)` + a 32-byte tail check
+/// without duplicating the full streaming buffer, and unchanged 80ms ticks hit in O(1).
 #[derive(Debug, Default)]
 pub struct StreamingRenderCache {
-    pub content: String,
+    pub content_gen: u64,
+    pub content_epoch: u64,
+    pub synced_bytes: usize,
+    pub synced_tail: [u8; 32],
+    pub synced_tail_len: u8,
     pub width: usize,
     pub theme_gen: u64,
     /// Byte offset in `content` up to which `prefix_lines` is finalized.
@@ -158,7 +171,13 @@ pub struct StreamingRenderCache {
 
 impl StreamingRenderCache {
     pub fn clear(&mut self) {
-        self.content.clear();
+        self.content_gen = 0;
+        self.content_epoch = 0;
+        self.synced_bytes = 0;
+        self.synced_tail = [0; 32];
+        self.synced_tail_len = 0;
+        self.width = 0;
+        self.theme_gen = 0;
         self.prefix_bytes = 0;
         self.prefix_fence = None;
         self.prefix_lang = crate::highlight::Lang::Generic;
@@ -169,10 +188,14 @@ impl StreamingRenderCache {
 }
 
 /// Incremental cache for live streaming reasoning tokens (`<think>`), avoiding O(N) re-wrapping on
-/// 80ms spinner ticks and O(N²) re-wrapping as long reasoning traces append.
+/// 80ms spinner ticks, O(N²) prefix scans, and duplicate full-string buffers.
 #[derive(Debug, Default)]
 pub struct StreamingThinkingCache {
-    pub reasoning: String,
+    pub reasoning_gen: u64,
+    pub reasoning_epoch: u64,
+    pub synced_bytes: usize,
+    pub synced_tail: [u8; 32],
+    pub synced_tail_len: u8,
     pub width: usize,
     pub show_thinking: bool,
     pub theme_gen: u64,
@@ -189,7 +212,13 @@ pub struct StreamingThinkingCache {
 
 impl StreamingThinkingCache {
     pub fn clear(&mut self) {
-        self.reasoning.clear();
+        self.reasoning_gen = 0;
+        self.reasoning_epoch = 0;
+        self.synced_bytes = 0;
+        self.synced_tail = [0; 32];
+        self.synced_tail_len = 0;
+        self.width = 0;
+        self.theme_gen = 0;
         self.char_count = 0;
         self.prefix_bytes = 0;
         self.prefix_lines.clear();
@@ -198,7 +227,8 @@ impl StreamingThinkingCache {
     }
 }
 
-/// Cached in-transcript `Ctrl+F` match line indices so scrolling and match navigation are O(1).
+/// Cached in-transcript `Ctrl+F` match line indices so scrolling and match navigation are O(1),
+/// and streaming updates reuse per-message finalized matches instead of rescanning history.
 #[derive(Debug, Default)]
 pub struct TranscriptSearchCache {
     pub query_lower: String,
@@ -206,11 +236,22 @@ pub struct TranscriptSearchCache {
     pub layout_key: Option<TranscriptLayoutKey>,
     pub message_count: usize,
     pub notice_count: usize,
+    pub notices_gen: u64,
     pub streaming_content_len: usize,
+    pub streaming_content_gen: u64,
+    pub streaming_content_epoch: u64,
     pub streaming_reasoning_len: usize,
+    pub streaming_reasoning_gen: u64,
+    pub streaming_reasoning_epoch: u64,
     pub live_tool_bytes: usize,
     pub live_tool_output_gen: u64,
     pub match_lines: Vec<usize>,
+    /// Per-finalized-message relative match line offsets under `(layout_key, query_lower)`.
+    pub per_message_matches: Vec<Option<Vec<usize>>>,
+    /// Per-rendered-notice-bucket relative match line offsets under `(layout_key, notices_gen, query_lower)`.
+    pub per_notice_matches: Vec<Option<Vec<usize>>>,
+    pub per_notice_gen: u64,
+    pub per_notice_count: usize,
 }
 
 impl TranscriptSearchCache {
@@ -218,9 +259,89 @@ impl TranscriptSearchCache {
         self.query_lower.clear();
         self.total_lines = 0;
         self.layout_key = None;
+        self.message_count = 0;
+        self.notice_count = 0;
+        self.notices_gen = 0;
+        self.streaming_content_len = 0;
+        self.streaming_content_gen = 0;
+        self.streaming_content_epoch = 0;
+        self.streaming_reasoning_len = 0;
+        self.streaming_reasoning_gen = 0;
+        self.streaming_reasoning_epoch = 0;
+        self.live_tool_bytes = 0;
         self.live_tool_output_gen = 0;
         self.match_lines.clear();
+        self.per_message_matches.clear();
+        self.per_notice_matches.clear();
+        self.per_notice_gen = 0;
+        self.per_notice_count = 0;
     }
+
+    pub fn invalidate_per_message(&mut self) {
+        self.per_message_matches.clear();
+        self.per_notice_matches.clear();
+    }
+}
+
+/// Cached wrapped body + bottom cap lines for an active streaming tool card, keyed by
+/// `(output_gen, width, expand_tools, theme_gen)` so 80ms spinner ticks only swap the header row.
+#[derive(Debug, Default)]
+pub struct CachedLiveToolBody {
+    pub output_gen: u64,
+    pub width: usize,
+    pub expand_tools: bool,
+    pub theme_gen: u64,
+    pub lines: Vec<Line<'static>>,
+}
+
+/// Cached slash-command autosuggest results so 80ms ticks don't re-scan commands or env vars.
+#[derive(Debug, Default)]
+pub struct SlashSuggestCache {
+    pub valid: bool,
+    pub composer_text: String,
+    pub skills_len: usize,
+    pub skills_first_name: String,
+    pub models_len: usize,
+    pub models_first_id: String,
+    pub active_model: String,
+    pub active_source: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub theme_gen: u64,
+    pub profiles_len: usize,
+    pub items: Vec<SlashSuggestion>,
+}
+
+/// One cached owned row for `Overlay::Sessions` tree display.
+#[derive(Debug, Clone)]
+pub struct CachedSessionRow {
+    pub item_idx: usize,
+    pub prefix: String,
+    pub depth: usize,
+    pub orphaned_branch: bool,
+}
+
+/// Cached hierarchical session tree for `Overlay::Sessions`.
+#[derive(Debug, Default)]
+pub struct SessionTreeCache {
+    pub valid: bool,
+    pub items_ptr: usize,
+    pub items_len: usize,
+    pub first_id: String,
+    pub last_id: String,
+    pub first_updated: u64,
+    pub filter: String,
+    pub rows: Vec<CachedSessionRow>,
+}
+
+/// Cached filtered prompt history indices for `Overlay::HistorySearch`.
+#[derive(Debug, Default)]
+pub struct HistorySearchCache {
+    pub valid: bool,
+    pub history_len: usize,
+    pub history_last: String,
+    pub query: String,
+    /// Indices into `Composer::history` in reverse chronological display order.
+    pub match_indices: Vec<usize>,
 }
 
 /// Cached wrapped & colorized lines for `Overlay::Diff` so scrolling large diffs is O(visible_height).
@@ -254,12 +375,36 @@ pub struct AtSuggestCache {
 pub struct TranscriptCache {
     pub key: Option<TranscriptLayoutKey>,
     /// Cached rendered lines per message index (`None` while a message still has incomplete/live
-    /// tool calls and therefore must re-render until finalized).
+    /// tool calls or was evicted while far offscreen).
     pub rendered_messages: Vec<Option<Vec<Line<'static>>>>,
+    /// Known finalized line count per message index so evicted far-offscreen messages retain exact
+    /// scroll offsets without keeping all `Line<'static>` allocations in memory.
+    pub cached_line_counts: Vec<Option<usize>>,
+    /// Total cached lines currently resident in `rendered_messages`.
+    pub cached_total_lines: usize,
+    /// Count of `Some(_)` slots currently resident in `rendered_messages`.
+    pub cached_message_count: usize,
     /// Incrementally indexed `tool_call_id -> (name, arguments)` for `messages[..indexed_messages]`.
     pub call_meta: HashMap<String, (String, String)>,
+    /// Maps `tool_call_id -> assistant message index` so completing a dangling call invalidates
+    /// its cached assistant slot cleanly.
+    pub call_owner: HashMap<String, usize>,
     /// Incrementally indexed completed `tool_call_id`s for `messages[..indexed_messages]`.
     pub completed_calls: HashSet<String>,
+    /// Message indices cached as finalized while `!state.busy` even though they carry dangling tool
+    /// calls; drained and evicted immediately if a turn resumes (`state.busy == true`).
+    pub dangling_cached_indices: Vec<usize>,
+    /// Immutable thinking + Markdown prefix cached per assistant message index while its tool calls
+    /// are still running.
+    pub assistant_prefix_cache: HashMap<usize, Vec<Line<'static>>>,
+    /// Cached wrapped body lines for active live-streaming tool cards, keyed by `call_id`.
+    pub live_tool_bodies: HashMap<String, CachedLiveToolBody>,
+    /// Cached rendered inline notice buckets sorted by `after_message`.
+    pub notices_width: usize,
+    pub notices_theme_gen: u64,
+    pub notices_gen: u64,
+    pub notices_count: usize,
+    pub rendered_notices: Vec<(usize, Vec<Line<'static>>)>,
     /// Number of messages already reflected in `call_meta` and `completed_calls`.
     pub indexed_messages: usize,
     /// Incremental cached lines for the active streaming assistant reply.
@@ -274,12 +419,88 @@ impl TranscriptCache {
     pub fn invalidate(&mut self) {
         self.key = None;
         self.rendered_messages.clear();
+        self.cached_line_counts.clear();
+        self.cached_total_lines = 0;
+        self.cached_message_count = 0;
         self.call_meta.clear();
+        self.call_owner.clear();
         self.completed_calls.clear();
+        self.dangling_cached_indices.clear();
+        self.assistant_prefix_cache.clear();
+        self.live_tool_bodies.clear();
+        self.notices_width = 0;
+        self.notices_theme_gen = 0;
+        self.notices_gen = 0;
+        self.notices_count = 0;
+        self.rendered_notices.clear();
         self.indexed_messages = 0;
         self.streaming.clear();
         self.streaming_thinking.clear();
         self.search.clear();
+    }
+
+    /// Stores a finalized message's rendered lines and updates line-count/memory accounting.
+    pub fn store_rendered_message(&mut self, idx: usize, lines: Vec<Line<'static>>) {
+        let len = lines.len();
+        if idx < self.rendered_messages.len() {
+            if let Some(prev) = self.rendered_messages[idx].replace(lines) {
+                self.cached_total_lines = self.cached_total_lines.saturating_sub(prev.len());
+            } else {
+                self.cached_message_count += 1;
+            }
+            self.cached_total_lines += len;
+        }
+        if idx < self.cached_line_counts.len() {
+            self.cached_line_counts[idx] = Some(len);
+        }
+        self.assistant_prefix_cache.remove(&idx);
+    }
+
+    /// Drops a message's cached lines AND its known line count (forcing a full re-render).
+    pub fn invalidate_message_slot(&mut self, idx: usize) {
+        if let Some(slot) = self.rendered_messages.get_mut(idx)
+            && let Some(prev) = slot.take()
+        {
+            self.cached_total_lines = self.cached_total_lines.saturating_sub(prev.len());
+            self.cached_message_count = self.cached_message_count.saturating_sub(1);
+        }
+        if let Some(cnt) = self.cached_line_counts.get_mut(idx) {
+            *cnt = None;
+        }
+        self.assistant_prefix_cache.remove(&idx);
+        if let Some(pm) = self.search.per_message_matches.get_mut(idx) {
+            *pm = None;
+        }
+    }
+
+    /// Evicts far-offscreen cached `Vec<Line<'static>>` payloads while preserving `cached_line_counts`
+    /// when a very long session exceeds memory budgets (`MAX_CACHED_TRANSCRIPT_MESSAGES` / `LINES`).
+    pub fn evict_offscreen_if_needed(&mut self, keep_min: usize, keep_max: usize) {
+        if self.cached_message_count <= MAX_CACHED_TRANSCRIPT_MESSAGES
+            && self.cached_total_lines <= MAX_CACHED_TRANSCRIPT_LINES
+        {
+            return;
+        }
+        let guard_lo = keep_min.saturating_sub(200);
+        let guard_hi = keep_max.saturating_add(200);
+        let target_msgs = MAX_CACHED_TRANSCRIPT_MESSAGES * 3 / 4;
+        let target_lines = MAX_CACHED_TRANSCRIPT_LINES * 3 / 4;
+        for idx in 0..self.rendered_messages.len() {
+            if self.cached_message_count <= target_msgs && self.cached_total_lines <= target_lines {
+                break;
+            }
+            if idx >= guard_lo && idx <= guard_hi {
+                continue;
+            }
+            if let Some(prev) = self.rendered_messages[idx].take() {
+                let len = prev.len();
+                self.cached_total_lines = self.cached_total_lines.saturating_sub(len);
+                self.cached_message_count = self.cached_message_count.saturating_sub(1);
+                if idx < self.cached_line_counts.len() {
+                    self.cached_line_counts[idx] = Some(len);
+                }
+            }
+        }
     }
 
     /// Incrementally reconciles the cache after reloading a persisted chat at turn completion:
@@ -295,8 +516,15 @@ impl TranscriptCache {
             // Earlier history changed (e.g. compaction or rewind): `completed_calls` and
             // `next_is_compact_ro` may have changed for earlier messages, so clear all cached renders.
             self.rendered_messages.clear();
+            self.cached_line_counts.clear();
+            self.cached_total_lines = 0;
+            self.cached_message_count = 0;
             self.call_meta.clear();
+            self.call_owner.clear();
             self.completed_calls.clear();
+            self.dangling_cached_indices.clear();
+            self.assistant_prefix_cache.clear();
+            self.live_tool_bodies.clear();
             self.indexed_messages = 0;
             self.sync_metadata(new_messages);
         } else {
@@ -307,7 +535,17 @@ impl TranscriptCache {
             } else {
                 common
             };
-            self.rendered_messages.truncate(keep);
+            if keep < self.rendered_messages.len() {
+                for lines in self.rendered_messages[keep..].iter().flatten() {
+                    self.cached_total_lines =
+                        self.cached_total_lines.saturating_sub(lines.len());
+                    self.cached_message_count = self.cached_message_count.saturating_sub(1);
+                }
+                self.rendered_messages.truncate(keep);
+            }
+            self.cached_line_counts.truncate(keep);
+            self.dangling_cached_indices.retain(|&idx| idx < keep);
+            self.assistant_prefix_cache.retain(|&idx, _| idx < keep);
             self.sync_metadata(new_messages);
         }
         self.streaming.clear();
@@ -320,21 +558,29 @@ impl TranscriptCache {
         if messages.len() < self.indexed_messages {
             self.invalidate();
         }
-        for msg in &messages[self.indexed_messages..] {
+        let mut invalidated_owners: Vec<usize> = Vec::new();
+        for (offset, msg) in messages[self.indexed_messages..].iter().enumerate() {
+            let msg_idx = self.indexed_messages + offset;
             if let Some(calls) = msg["tool_calls"].as_array() {
                 for c in calls {
                     if let Some(id) = c["id"].as_str() {
                         let name = c["function"]["name"].as_str().unwrap_or("tool").to_string();
                         let args = c["function"]["arguments"].as_str().unwrap_or("").to_string();
                         self.call_meta.insert(id.to_string(), (name, args));
+                        self.call_owner.insert(id.to_string(), msg_idx);
                     }
                 }
             }
             if msg["role"].as_str() == Some("tool")
                 && let Some(id) = msg["tool_call_id"].as_str()
+                && self.completed_calls.insert(id.to_string())
+                && let Some(&owner_idx) = self.call_owner.get(id)
             {
-                self.completed_calls.insert(id.to_string());
+                invalidated_owners.push(owner_idx);
             }
+        }
+        for owner_idx in invalidated_owners {
+            self.invalidate_message_slot(owner_idx);
         }
         self.indexed_messages = messages.len();
     }
@@ -344,12 +590,29 @@ impl TranscriptCache {
         if self.key != Some(key) {
             self.key = Some(key);
             self.rendered_messages.clear();
+            self.cached_line_counts.clear();
+            self.cached_total_lines = 0;
+            self.cached_message_count = 0;
+            self.dangling_cached_indices.clear();
+            self.assistant_prefix_cache.clear();
+            self.live_tool_bodies.clear();
+            self.search.invalidate_per_message();
         }
         if self.rendered_messages.len() > message_count {
+            for lines in self.rendered_messages[message_count..].iter().flatten() {
+                self.cached_total_lines = self.cached_total_lines.saturating_sub(lines.len());
+                self.cached_message_count = self.cached_message_count.saturating_sub(1);
+            }
             self.rendered_messages.truncate(message_count);
         }
         if self.rendered_messages.len() < message_count {
             self.rendered_messages.resize(message_count, None);
+        }
+        if self.cached_line_counts.len() > message_count {
+            self.cached_line_counts.truncate(message_count);
+        }
+        if self.cached_line_counts.len() < message_count {
+            self.cached_line_counts.resize(message_count, None);
         }
     }
 }
@@ -483,6 +746,27 @@ pub enum TuiEvent {
     ClipboardImageLoaded {
         result: Result<ImageAttachment, String>,
     },
+    DroppedImageLoaded {
+        pasted: String,
+        image: Option<ImageAttachment>,
+    },
+    DeltaAvailable {
+        coalescer: Arc<DeltaCoalescer>,
+        barrier_gen: u64,
+    },
+    ApprovalPending {
+        turn_id: u64,
+        chat: String,
+        call: String,
+        name: String,
+        arguments: String,
+    },
+    ApprovalDiffReady {
+        turn_id: u64,
+        chat: String,
+        call: String,
+        diff_preview: Vec<String>,
+    },
     TurnFinished {
         chat_id: String,
         turn_id: u64,
@@ -491,18 +775,154 @@ pub enum TuiEvent {
     },
 }
 
-/// Bridges `entropy::EventSink` into the TUI's `mpsc::UnboundedSender<TuiEvent>`.
+/// Coalesces rapid cumulative `HarnessEvent::Delta` snapshots into a single shared slot so at
+/// most one `TuiEvent::DeltaAvailable` sits in the unbounded channel per step.
+#[derive(Debug, Default)]
+pub struct DeltaCoalescer {
+    inner: Mutex<DeltaCoalescerState>,
+    notified: AtomicBool,
+}
+
+#[derive(Debug, Default)]
+struct DeltaCoalescerState {
+    barrier_gen: u64,
+    latest: Option<(u64, String, String, String)>,
+}
+
+impl DeltaCoalescer {
+    /// Stores the latest cumulative delta and returns `Some(gen)` if the caller should send a
+    /// wakeup `TuiEvent::DeltaAvailable` (or `None` if one is already pending in the channel).
+    pub fn push(
+        &self,
+        turn_id: u64,
+        chat: String,
+        content: String,
+        reasoning: String,
+    ) -> Option<u64> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.latest = Some((turn_id, chat, content, reasoning));
+        let barrier_gen = guard.barrier_gen;
+        if !self.notified.swap(true, Ordering::AcqRel) {
+            Some(barrier_gen)
+        } else {
+            None
+        }
+    }
+
+    /// Advances the barrier generation and drops any unconsumed delta before a finalized `Message`
+    /// or `State { busy: false }` event so stale wakeups never steal deltas from a later step.
+    pub fn on_barrier(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.barrier_gen = guard.barrier_gen.wrapping_add(1);
+        guard.latest = None;
+        self.notified.store(false, Ordering::Release);
+    }
+
+    /// Drains the latest coalesced delta if `expected_gen` still matches the active step barrier.
+    pub fn take(&self, expected_gen: u64) -> Option<(u64, String, String, String)> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.barrier_gen != expected_gen {
+            return None;
+        }
+        self.notified.store(false, Ordering::Release);
+        guard.latest.take()
+    }
+}
+
+/// Bridges `entropy::EventSink` into the TUI's `mpsc::UnboundedSender<TuiEvent>`, coalescing
+/// cumulative `Delta` updates and offloading blocking approval diff previews off the UI thread.
 pub struct TuiEventSink {
     pub tx: mpsc::UnboundedSender<TuiEvent>,
     pub turn_id: u64,
+    pub workspace_root: PathBuf,
+    pub coalescer: Arc<DeltaCoalescer>,
+}
+
+impl TuiEventSink {
+    pub fn new(tx: mpsc::UnboundedSender<TuiEvent>, turn_id: u64, workspace_root: PathBuf) -> Self {
+        Self {
+            tx,
+            turn_id,
+            workspace_root,
+            coalescer: Arc::new(DeltaCoalescer::default()),
+        }
+    }
 }
 
 impl EventSink for TuiEventSink {
     fn emit(&self, event: HarnessEvent) {
-        let _ = self.tx.send(TuiEvent::Harness {
-            turn_id: self.turn_id,
-            event,
-        });
+        match event {
+            HarnessEvent::Delta {
+                chat,
+                content,
+                reasoning,
+            } => {
+                if let Some(barrier_gen) =
+                    self.coalescer.push(self.turn_id, chat, content, reasoning)
+                {
+                    let _ = self.tx.send(TuiEvent::DeltaAvailable {
+                        coalescer: Arc::clone(&self.coalescer),
+                        barrier_gen,
+                    });
+                }
+            }
+            HarnessEvent::Approval {
+                chat,
+                call,
+                name,
+                arguments,
+            } => {
+                let needs_diff = name == "edit" || name == "write";
+                let _ = self.tx.send(TuiEvent::ApprovalPending {
+                    turn_id: self.turn_id,
+                    chat: chat.clone(),
+                    call: call.clone(),
+                    name: name.clone(),
+                    arguments: arguments.clone(),
+                });
+                if needs_diff {
+                    let root = self.workspace_root.clone();
+                    let tx = self.tx.clone();
+                    let turn_id = self.turn_id;
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn_blocking(move || {
+                            let diff_preview =
+                                compute_approval_diff_preview(&root, &name, &arguments);
+                            if !diff_preview.is_empty() {
+                                let _ = tx.send(TuiEvent::ApprovalDiffReady {
+                                    turn_id,
+                                    chat,
+                                    call,
+                                    diff_preview,
+                                });
+                            }
+                        });
+                    } else {
+                        let diff_preview = compute_approval_diff_preview(&root, &name, &arguments);
+                        if !diff_preview.is_empty() {
+                            let _ = tx.send(TuiEvent::ApprovalDiffReady {
+                                turn_id,
+                                chat,
+                                call,
+                                diff_preview,
+                            });
+                        }
+                    }
+                }
+            }
+            other => {
+                if matches!(
+                    &other,
+                    HarnessEvent::Message { .. } | HarnessEvent::State { busy: false, .. }
+                ) {
+                    self.coalescer.on_barrier();
+                }
+                let _ = self.tx.send(TuiEvent::Harness {
+                    turn_id: self.turn_id,
+                    event: other,
+                });
+            }
+        }
     }
 }
 
@@ -1038,6 +1458,8 @@ pub struct AppState {
 
     pub chat: Chat,
     pub notices: Vec<NoticeEntry>,
+    /// Monotonic generation bumped whenever `notices` is pushed, cleared, or modified.
+    pub notices_gen: u64,
     pub busy: bool,
     pub active_turn_id: u64,
     pub max_steps: usize,
@@ -1048,7 +1470,15 @@ pub struct AppState {
     /// Visible mid-turn queued steers (`true`) and follow-ups (`false`) shown in a persistent strip while busy.
     pub queued_turn_items: Vec<(bool, String)>,
     pub streaming_content: String,
+    /// Monotonic generation bumped whenever `streaming_content` changes via `set_streaming_delta` / `clear_streaming`.
+    pub streaming_content_gen: u64,
+    /// Monotonic epoch bumped only when `streaming_content` is reset/cleared/diverged (not on append).
+    pub streaming_content_epoch: u64,
     pub streaming_reasoning: String,
+    /// Monotonic generation bumped whenever `streaming_reasoning` changes via `set_streaming_delta` / `clear_streaming`.
+    pub streaming_reasoning_gen: u64,
+    /// Monotonic epoch bumped only when `streaming_reasoning` is reset/cleared/diverged (not on append).
+    pub streaming_reasoning_epoch: u64,
     pub live_tool_outputs: HashMap<String, String>,
     /// Monotonic generation bumped on every live tool output update/clear (handles 16 KiB rolling cap).
     pub live_tool_output_gen: u64,
@@ -1115,7 +1545,11 @@ pub struct AppState {
     pub diff_cache: RefCell<DiffOverlayCache>,
     pub diff_overlay_seq: u64,
     pub at_suggest_cache: RefCell<AtSuggestCache>,
+    pub slash_suggest_cache: RefCell<SlashSuggestCache>,
+    pub session_tree_cache: RefCell<SessionTreeCache>,
+    pub history_search_cache: RefCell<HistorySearchCache>,
     pub search_seq: u64,
+    pub search_cancel_gen: Arc<AtomicU64>,
     pub connect_seq: u64,
     pub models_seq: u64,
     pub mcp_seq: u64,
@@ -1224,6 +1658,7 @@ impl AppState {
             mcp_statuses: Vec::new(),
             chat: initial_chat,
             notices,
+            notices_gen: 0,
             busy: false,
             active_turn_id: 0,
             max_steps: entropy::MAX_STEPS,
@@ -1232,7 +1667,11 @@ impl AppState {
             queued_prompt: None,
             queued_turn_items: Vec::new(),
             streaming_content: String::new(),
+            streaming_content_gen: 0,
+            streaming_content_epoch: 0,
             streaming_reasoning: String::new(),
+            streaming_reasoning_gen: 0,
+            streaming_reasoning_epoch: 0,
             live_tool_outputs: HashMap::new(),
             live_tool_output_gen: 0,
             tool_started_at: HashMap::new(),
@@ -1283,7 +1722,11 @@ impl AppState {
             diff_cache: RefCell::new(DiffOverlayCache::default()),
             diff_overlay_seq: 0,
             at_suggest_cache: RefCell::new(AtSuggestCache::default()),
+            slash_suggest_cache: RefCell::new(SlashSuggestCache::default()),
+            session_tree_cache: RefCell::new(SessionTreeCache::default()),
+            history_search_cache: RefCell::new(HistorySearchCache::default()),
             search_seq: 0,
+            search_cancel_gen: Arc::new(AtomicU64::new(0)),
             connect_seq: 0,
             models_seq: 0,
             mcp_seq: 0,
@@ -1802,9 +2245,49 @@ impl AppState {
             is_error,
             text: text.into(),
         });
+        if self.notices.len() > MAX_NOTICES {
+            let excess = self.notices.len() - MAX_NOTICES;
+            self.notices.drain(..excess);
+        }
+        self.notices_gen = self.notices_gen.wrapping_add(1);
         if self.auto_follow {
             self.scroll_from_bottom = 0;
         }
+    }
+
+    /// Updates `streaming_content` and `streaming_reasoning` from a cumulative `HarnessEvent::Delta`,
+    /// maintaining O(1) `(gen, epoch)` counters so `StreamingRenderCache` and `StreamingThinkingCache`
+    /// detect unchanged frames and pure appends without O(N) prefix scans.
+    pub fn set_streaming_delta(&mut self, content: String, reasoning: String) {
+        update_streaming_field(
+            &mut self.streaming_content,
+            &mut self.streaming_content_gen,
+            &mut self.streaming_content_epoch,
+            content,
+        );
+        update_streaming_field(
+            &mut self.streaming_reasoning,
+            &mut self.streaming_reasoning_gen,
+            &mut self.streaming_reasoning_epoch,
+            reasoning,
+        );
+    }
+
+    /// Clears both live streaming buffers and advances their epochs so incremental caches reset.
+    pub fn clear_streaming(&mut self) {
+        if !self.streaming_content.is_empty() {
+            self.streaming_content.clear();
+            self.streaming_content_epoch = self.streaming_content_epoch.wrapping_add(1);
+            self.streaming_content_gen = self.streaming_content_gen.wrapping_add(1);
+        }
+        if !self.streaming_reasoning.is_empty() {
+            self.streaming_reasoning.clear();
+            self.streaming_reasoning_epoch = self.streaming_reasoning_epoch.wrapping_add(1);
+            self.streaming_reasoning_gen = self.streaming_reasoning_gen.wrapping_add(1);
+        }
+        let mut cache = self.transcript_cache.borrow_mut();
+        cache.streaming.clear();
+        cache.streaming_thinking.clear();
     }
 
     pub fn refresh_skills(&mut self) {
@@ -2029,21 +2512,23 @@ impl AppState {
     }
 
     pub fn jump_transcript_search(&mut self, delta: isize) {
-        let matches = self.transcript_search_matches.borrow().clone();
-        let Some(search) = self.transcript_search.as_mut() else {
-            return;
+        let target_line = {
+            let matches = self.transcript_search_matches.borrow();
+            let Some(search) = self.transcript_search.as_mut() else {
+                return;
+            };
+            if matches.is_empty() {
+                return;
+            }
+            let len = matches.len();
+            search.current = if delta >= 0 {
+                (search.current + delta as usize) % len
+            } else {
+                let back = (-delta) as usize % len;
+                (search.current + len - back) % len
+            };
+            matches[search.current]
         };
-        if matches.is_empty() {
-            return;
-        }
-        let len = matches.len();
-        search.current = if delta >= 0 {
-            (search.current + delta as usize) % len
-        } else {
-            let back = (-delta) as usize % len;
-            (search.current + len - back) % len
-        };
-        let target_line = matches[search.current];
         self.scroll_to_line(target_line);
     }
 
@@ -2052,9 +2537,9 @@ impl AppState {
     pub(crate) fn reset_transient_session_state(&mut self, clear_checkpoints: bool, clear_notices: bool) {
         if clear_notices {
             self.notices.clear();
+            self.notices_gen = self.notices_gen.wrapping_add(1);
         }
-        self.streaming_content.clear();
-        self.streaming_reasoning.clear();
+        self.clear_streaming();
         self.live_tool_outputs.clear();
         self.live_tool_output_gen = self.live_tool_output_gen.wrapping_add(1);
         self.diff_cache.borrow_mut().clear();
@@ -2850,93 +3335,50 @@ pub fn approval_label(policy: ApprovalPolicy) -> &'static str {
     }
 }
 
+/// Updates a cumulative streaming buffer in O(1), bumping `rev` on any change and `epoch` only
+/// when the buffer shrinks, clears, or diverges at its old boundary.
+fn update_streaming_field(buf: &mut String, rev: &mut u64, epoch: &mut u64, next: String) {
+    let old_len = buf.len();
+    let new_len = next.len();
+    if new_len == old_len {
+        if new_len == 0 {
+            return;
+        }
+        let unchanged = if new_len <= 128 {
+            buf.as_bytes() == next.as_bytes()
+        } else {
+            let mid = new_len / 2;
+            let tail = new_len - 32;
+            buf.as_bytes()[..32] == next.as_bytes()[..32]
+                && buf.as_bytes()[mid - 16..mid + 16] == next.as_bytes()[mid - 16..mid + 16]
+                && buf.as_bytes()[tail..] == next.as_bytes()[tail..]
+        };
+        if unchanged {
+            return;
+        }
+        *buf = next;
+        *epoch = epoch.wrapping_add(1);
+        *rev = rev.wrapping_add(1);
+        return;
+    }
+    if new_len > old_len && old_len > 0 {
+        let check_start = old_len.saturating_sub(32);
+        let is_append = buf.as_bytes()[check_start..old_len] == next.as_bytes()[check_start..old_len]
+            && buf.as_bytes()[..old_len.min(32)] == next.as_bytes()[..old_len.min(32)];
+        *buf = next;
+        if !is_append {
+            *epoch = epoch.wrapping_add(1);
+        }
+        *rev = rev.wrapping_add(1);
+        return;
+    }
+    // Shrunk, cleared, or started fresh from empty.
+    *buf = next;
+    *epoch = epoch.wrapping_add(1);
+    *rev = rev.wrapping_add(1);
+}
+
 pub fn truncate_inline(s: &str, max_cols: usize) -> String {
-    use unicode_width::UnicodeWidthChar;
-
-    if max_cols == 0 {
-        return String::new();
-    }
-    // Single streaming pass: strip ANSI escapes, collapse whitespace runs to a single space,
-    // and stop as soon as `max_cols` display columns are exceeded (O(max_cols) even on MB strings).
-    let limit = max_cols.saturating_sub(1);
-    let mut out = String::with_capacity(max_cols.min(s.len()).saturating_add(4));
-    let mut used = 0usize;
-    let mut limit_byte_len = 0usize;
-    let mut overflowed = false;
-    let mut pending_space = false;
-    let mut seen_non_ws = false;
-
-    let mut push_ch = |ch: char| -> bool {
-        let cw = ch.width().unwrap_or(0);
-        if used + cw > max_cols {
-            overflowed = true;
-            return false;
-        }
-        out.push(ch);
-        used += cw;
-        if used <= limit {
-            limit_byte_len = out.len();
-        }
-        true
-    };
-
-    let mut chars = s.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\x1b' => match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            },
-            c if c.is_whitespace() => {
-                if seen_non_ws {
-                    pending_space = true;
-                }
-            }
-            c if c.is_control() => {}
-            c => {
-                if pending_space {
-                    pending_space = false;
-                    if !push_ch(' ') {
-                        break;
-                    }
-                }
-                seen_non_ws = true;
-                if !push_ch(c) {
-                    break;
-                }
-            }
-        }
-    }
-
-    if overflowed {
-        if max_cols <= 1 {
-            return "…".into();
-        }
-        out.truncate(limit_byte_len);
-        out.push('…');
-    }
-    out
+    crate::ui::format::truncate_inline_display(s, max_cols)
 }
 

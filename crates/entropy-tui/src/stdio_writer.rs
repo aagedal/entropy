@@ -90,14 +90,22 @@ impl AsyncFrameWriter {
         let _ = self.transport_closed_tx.send(true);
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        *self.writer_closed_tx.borrow()
+    }
+
     /// Serializes `val` as a newline-terminated JSON frame and enqueues it asynchronously.
     ///
     /// Uses a lock-free `try_send` fast path; if the bounded channel is full, applies bounded
     /// async backpressure while still aborting promptly if the writer fails or the peer
     /// stalls indefinitely (preventing bidirectional stdio pipe deadlocks).
     pub(crate) async fn send_json<T: serde::Serialize + ?Sized>(&self, val: &T) -> bool {
-        let Some(buf) = encode_json_line(val) else {
-            return true;
+        let buf = match encode_json_line(val) {
+            Ok(buf) => buf,
+            Err(err) => {
+                eprintln!("entropy: failed to serialize stdio JSON frame: {err}");
+                return false;
+            }
         };
         if *self.writer_closed_tx.borrow() {
             return false;
@@ -130,8 +138,12 @@ impl AsyncFrameWriter {
     /// Sheds the frame on `TrySendError::Full` without tearing down the transport;
     /// signals `transport_closed` only if the writer thread has exited (`Closed`).
     pub(crate) fn try_send_json<T: serde::Serialize + ?Sized>(&self, val: &T) -> bool {
-        let Some(buf) = encode_json_line(val) else {
-            return true;
+        let buf = match encode_json_line(val) {
+            Ok(buf) => buf,
+            Err(err) => {
+                eprintln!("entropy: failed to serialize stdio JSON frame: {err}");
+                return false;
+            }
         };
         if *self.writer_closed_tx.borrow() {
             return false;
@@ -147,11 +159,11 @@ impl AsyncFrameWriter {
     }
 }
 
-fn encode_json_line<T: serde::Serialize + ?Sized>(val: &T) -> Option<Vec<u8>> {
+fn encode_json_line<T: serde::Serialize + ?Sized>(val: &T) -> Result<Vec<u8>, serde_json::Error> {
     let mut buf = Vec::with_capacity(256);
-    serde_json::to_writer(&mut buf, val).ok()?;
+    serde_json::to_writer(&mut buf, val)?;
     buf.push(b'\n');
-    Some(buf)
+    Ok(buf)
 }
 
 /// Awaits until `closed_rx` observes `true` (or sender drops).
@@ -294,5 +306,36 @@ mod tests {
         let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines, vec![r#"{"n":1}"#, r#"{"n":2}"#]);
+    }
+
+    #[tokio::test]
+    async fn returns_false_on_non_serializable_value_without_closing_transport() {
+        struct AlwaysFailSerialize;
+        impl serde::Serialize for AlwaysFailSerialize {
+            fn serialize<S: serde::Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("intentional serialization error"))
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let (writer, writer_closed_rx, done_rx) =
+            AsyncFrameWriter::spawn(Box::new(CaptureWriter(captured.clone())), 8, closed_tx);
+
+        assert!(!writer.send_json(&AlwaysFailSerialize).await);
+        assert!(!writer.try_send_json(&AlwaysFailSerialize));
+        assert!(!writer.is_closed());
+        assert!(!*closed_rx.borrow());
+        assert!(!*writer_closed_rx.borrow());
+
+        // Subsequent valid frames must still be delivered normally.
+        assert!(writer.send_json(&serde_json::json!({"ok": true})).await);
+        drop(writer);
+        tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("writer thread should drain cleanly")
+            .unwrap();
+        let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.lines().collect::<Vec<_>>(), vec![r#"{"ok":true}"#]);
     }
 }

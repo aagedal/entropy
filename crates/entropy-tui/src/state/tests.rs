@@ -2232,3 +2232,137 @@ echo streaming_cmd";
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn composer_grapheme_wrapping_cursor_and_cache_handle_zwj_and_combining() {
+    use unicode_segmentation::UnicodeSegmentation as _;
+
+    // 1. Multi-codepoint ZWJ emoji (`👨‍👩‍👧‍👦`, width 2), skin-tone emoji (`👍🏽`, width 2),
+    //    flag (`🇺🇸`, width 2), and combining accent (`e\u{0301}`, width 1) never split across rows.
+    let mut c = Composer::default();
+    let sample = "ab👨‍👩‍👧‍👦👍🏽e\u{0301}x";
+    c.insert_str(sample);
+
+    // Width 5:
+    // Row 0: "ab" (2) + "👨‍👩‍👧‍👦" (2) = 4 cols; next "👍🏽" (2) would exceed 5 -> wraps intact!
+    // Row 1: "👍🏽" (2) + "e\u{0301}" (1) + "x" (1) = 4 cols.
+    let (rows, (cur_row, cur_col)) = c.wrapped_layout(5);
+    assert_eq!(rows, vec!["ab👨‍👩‍👧‍👦", "👍🏽e\u{0301}x"]);
+    assert_eq!((cur_row, cur_col), (1, 4));
+
+    // Move left across 'x' -> cursor sits at end of "e\u{0301}" (col 3 on row 1).
+    c.move_left();
+    let (_, pos_after_e) = c.wrapped_layout(5);
+    assert_eq!(pos_after_e, (1, 3));
+
+    // Move left across "e\u{0301}" -> lands atomically before 'e', never inside combining accent!
+    c.move_left();
+    assert_eq!(&c.text[c.cursor..], "e\u{0301}x");
+    let (_, pos_before_e) = c.wrapped_layout(5);
+    assert_eq!(pos_before_e, (1, 2));
+
+    // Move visual up from col 2 on row 1 -> lands cleanly on "👨‍👩‍👧‍👦" (col 2 on row 0), never inside ZWJ!
+    assert!(c.move_visual_up(5));
+    assert_eq!(&c.text[c.cursor..], "👨‍👩‍👧‍👦👍🏽e\u{0301}x");
+    let (_, pos_row0) = c.wrapped_layout(5);
+    assert_eq!(pos_row0, (0, 2));
+
+    // Move visual down back to row 1 -> lands cleanly on "e\u{0301}" (col 2 on row 1), never mid-cluster!
+    assert!(c.move_visual_down(5));
+    assert_eq!(&c.text[c.cursor..], "e\u{0301}x");
+
+    // Verify logical Up/Down with combining accent on previous line also preserves grapheme boundary.
+    let mut c2 = Composer::default();
+    c2.insert_str("e\u{0301}z\n12");
+    // Cursor at end of line 2 (col 2); move_up to col 2 on line 1 -> end of line 1.
+    assert!(c2.move_up());
+    assert_eq!(c2.cursor, "e\u{0301}z".len());
+    // Move to col 1 on line 2 and move_up -> must land on 'z' (after whole "e\u{0301}"), NOT between 'e' and '\u{0301}'!
+    assert!(c2.move_down());
+    c2.move_left(); // before '2' (col 1)
+    assert!(c2.move_up());
+    assert_eq!(&c2.text[c2.cursor..c2.cursor + 1], "z");
+    assert!(
+        c2.text[..c2.cursor].graphemes(true).count() == 1,
+        "cursor must sit cleanly after full combining cluster"
+    );
+}
+
+#[test]
+fn streaming_delta_gen_epoch_coalescer_and_notice_cap_behave_cleanly() {
+    let mut state = test_state();
+
+    // 1. Notice cap at MAX_NOTICES (500) evicts oldest notices and bumps notices_gen.
+    let gen0 = state.notices_gen;
+    for i in 0..(MAX_NOTICES + 25) {
+        state.push_notice(format!("notice-{i}"), false);
+    }
+    assert_eq!(state.notices.len(), MAX_NOTICES);
+    assert_eq!(state.notices[0].text, "notice-25");
+    assert_eq!(state.notices.last().unwrap().text, format!("notice-{}", MAX_NOTICES + 24));
+    assert_ne!(state.notices_gen, gen0);
+
+    // 2. set_streaming_delta bumps gen on append while preserving epoch, ignores unchanged,
+    //    and bumps epoch on clear/divergence.
+    state.set_streaming_delta("Hello".into(), "Think 1".into());
+    let c_gen1 = state.streaming_content_gen;
+    let c_ep1 = state.streaming_content_epoch;
+    let r_gen1 = state.streaming_reasoning_gen;
+    let r_ep1 = state.streaming_reasoning_epoch;
+
+    // Identical snapshot -> O(1) no-op (neither gen nor epoch changes).
+    state.set_streaming_delta("Hello".into(), "Think 1".into());
+    assert_eq!(state.streaming_content_gen, c_gen1);
+    assert_eq!(state.streaming_content_epoch, c_ep1);
+    assert_eq!(state.streaming_reasoning_gen, r_gen1);
+    assert_eq!(state.streaming_reasoning_epoch, r_ep1);
+
+    // Pure append on content (reasoning unchanged) -> only content gen advances, epoch unchanged!
+    state.set_streaming_delta("Hello world".into(), "Think 1".into());
+    assert_eq!(state.streaming_content_gen, c_gen1 + 1);
+    assert_eq!(state.streaming_content_epoch, c_ep1);
+    assert_eq!(state.streaming_reasoning_gen, r_gen1);
+    assert_eq!(state.streaming_reasoning_epoch, r_ep1);
+
+    // Divergent replacement -> both gen and epoch bump.
+    state.set_streaming_delta("Completely different".into(), "Think 1".into());
+    assert_eq!(state.streaming_content_gen, c_gen1 + 2);
+    assert_eq!(state.streaming_content_epoch, c_ep1 + 1);
+
+    // Clear bumps epoch too.
+    state.clear_streaming();
+    assert_eq!(state.streaming_content_epoch, c_ep1 + 2);
+    assert_eq!(state.streaming_reasoning_epoch, r_ep1 + 1);
+
+    // 3. DeltaCoalescer collapses rapid cumulative deltas into a single wakeup and barrier prevents
+    //    stale wakeups from stealing a later step's delta.
+    let coalescer = DeltaCoalescer::default();
+    let g0 = coalescer.push(1, "c1".into(), "a".into(), String::new());
+    assert_eq!(g0, Some(0));
+    assert_eq!(
+        coalescer.push(1, "c1".into(), "ab".into(), String::new()),
+        None,
+        "second push before drain must coalesce without extra wakeup"
+    );
+    assert_eq!(
+        coalescer.push(1, "c1".into(), "abc".into(), String::new()),
+        None
+    );
+    assert_eq!(
+        coalescer.take(0),
+        Some((1, "c1".into(), "abc".into(), String::new()))
+    );
+
+    // Barrier invalidates pending gen=0 wakeup so it cannot steal gen=1 delta.
+    let stale_gen = coalescer.push(1, "c1".into(), "step1".into(), String::new()).unwrap();
+    coalescer.on_barrier();
+    let fresh_gen = coalescer.push(1, "c1".into(), "step2".into(), String::new()).unwrap();
+    assert_ne!(stale_gen, fresh_gen);
+    assert_eq!(coalescer.take(stale_gen), None);
+    assert_eq!(
+        coalescer.take(fresh_gen),
+        Some((1, "c1".into(), "step2".into(), String::new()))
+    );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

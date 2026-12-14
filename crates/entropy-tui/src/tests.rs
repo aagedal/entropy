@@ -1386,3 +1386,104 @@ fn copy_overlay_shortcut_and_mouse_drag_selection_copy_text() {
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn backward_word_and_line_mouse_drag_preserves_anchor_unit_and_pop_grapheme_is_atomic() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let root = std::env::temp_dir().join(format!("entropy-tui-back-drag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let project_id = project_id_for_path(&root);
+    let conn = Connection::pending(&ConnectionSpec {
+        model: Some("qwen3-coder".into()),
+        context_window: Some(32_768),
+        ..Default::default()
+    });
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new(&project_id),
+    );
+    state.chat.messages.push(serde_json::json!({
+        "role": "assistant",
+        "content": "alpha beta gamma\nsecond line here\nthird line here"
+    }));
+
+    let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    term.draw(|f| ui::draw(f, &state)).unwrap();
+
+    let vp = state.transcript_viewport.get();
+    let buf = term.backend().buffer();
+    let find_text = |needle: &str| -> (u16, u16) {
+        for r in vp.y..(vp.y + vp.height) {
+            let mut row_s = String::new();
+            for c in vp.x..(vp.x + vp.width) {
+                row_s.push_str(buf.cell((c, r)).unwrap().symbol());
+            }
+            if let Some(byte_idx) = row_s.find(needle) {
+                let rel_c = unicode_width::UnicodeWidthStr::width(&row_s[..byte_idx]);
+                return (vp.x + rel_c as u16, r);
+            }
+        }
+        panic!("expected `{needle}` in rendered transcript");
+    };
+
+    let (alpha_x, line1_y) = find_text("alpha");
+    let (gamma_x, _) = find_text("gamma");
+    let (third_x, line3_y) = find_text("third");
+
+    let mk_mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    // 1. Double-click on `gamma`, then drag BACKWARD onto `alpha` -> `gamma` stays selected!
+    state.last_mouse_click = None;
+    let _ = handle_mouse_event(&mut state, mk_mouse(MouseEventKind::Down(MouseButton::Left), gamma_x + 1, line1_y));
+    let _ = handle_mouse_event(&mut state, mk_mouse(MouseEventKind::Up(MouseButton::Left), gamma_x + 1, line1_y));
+    let _ = handle_mouse_event(&mut state, mk_mouse(MouseEventKind::Down(MouseButton::Left), gamma_x + 1, line1_y));
+    let _ = handle_mouse_event(&mut state, mk_mouse(MouseEventKind::Drag(MouseButton::Left), alpha_x + 1, line1_y));
+    match handle_mouse_event(&mut state, mk_mouse(MouseEventKind::Up(MouseButton::Left), alpha_x + 1, line1_y)) {
+        MouseEffect::CopyText { text, .. } => assert_eq!(text, "alpha beta gamma"),
+        _ => panic!("expected CopyText with full range including anchor word"),
+    }
+
+    // 2. Triple-click on line 3 (`third line here`), then drag BACKWARD up to line 1 -> line 3 stays selected!
+    state.last_mouse_click = None;
+    let _ = handle_mouse_event(&mut state, mk_mouse(MouseEventKind::Down(MouseButton::Left), third_x, line3_y));
+    let _ = handle_mouse_event(&mut state, mk_mouse(MouseEventKind::Up(MouseButton::Left), third_x, line3_y));
+    let _ = handle_mouse_event(&mut state, mk_mouse(MouseEventKind::Down(MouseButton::Left), third_x, line3_y));
+    let _ = handle_mouse_event(&mut state, mk_mouse(MouseEventKind::Up(MouseButton::Left), third_x, line3_y));
+    let _ = handle_mouse_event(&mut state, mk_mouse(MouseEventKind::Down(MouseButton::Left), third_x, line3_y));
+    let _ = handle_mouse_event(&mut state, mk_mouse(MouseEventKind::Drag(MouseButton::Left), alpha_x, line1_y));
+    match handle_mouse_event(&mut state, mk_mouse(MouseEventKind::Up(MouseButton::Left), alpha_x, line1_y)) {
+        MouseEffect::CopyText { text, .. } => {
+            assert_eq!(text, "alpha beta gamma\n  second line here\n  third line here");
+        }
+        _ => panic!("expected CopyText with all 3 lines including anchor line"),
+    }
+
+    // 3. `pop_grapheme` deletes multi-codepoint emoji / combining clusters atomically on Backspace.
+    let mut filter = String::from("hi 👨‍👩‍👧‍👦");
+    crate::input::pop_grapheme(&mut filter);
+    assert_eq!(filter, "hi ");
+    filter.push_str("e\u{0301}");
+    crate::input::pop_grapheme(&mut filter);
+    assert_eq!(filter, "hi ");
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

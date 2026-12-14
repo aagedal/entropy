@@ -1239,10 +1239,157 @@ async fn rpc_mcp_read_resource_and_get_prompt_respect_runtime_mode_and_sandbox()
     // `sync_rpc_mcp_manager` clears disallowed MCP servers on mode/sandbox transitions.
     let mut active_cfgs = unit_cfg.config.mcp.clone();
     let mut mgr_opt = Some(Arc::new(empty_mgr));
-    sync_rpc_mcp_manager(&unit_cfg, &mut active_cfgs, &mut mgr_opt).await;
+    let sync_gen = Arc::new(AtomicU64::new(0));
+    let (internal_tx, _internal_rx) = mpsc::unbounded_channel();
+    sync_rpc_mcp_manager(&unit_cfg, &mut active_cfgs, &mut mgr_opt, &sync_gen, &internal_tx);
     assert!(active_cfgs.is_empty());
     assert!(mgr_opt.is_none());
+    assert_eq!(sync_gen.load(Ordering::Acquire), 1);
 
     mock_mcp.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rpc_set_mode_and_set_sandbox_do_not_block_stdin_loop_on_slow_mcp_connect() {
+    // Hanging TCP listener simulating an unresponsive HTTP MCP server (would otherwise block 20s).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hanging_addr = listener.local_addr().unwrap();
+    let accept_task = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            sockets.push(sock);
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-rpc-mcp-nonblock-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    let project_id = project_id_for_path(&dir);
+    let mut chat = Chat::new(&project_id);
+    store.save(&mut chat).unwrap();
+
+    let mut entropy_cfg = EntropyConfig::default();
+    entropy_cfg.mcp.insert(
+        "slow_http".into(),
+        entropy::McpServerConfig {
+            url: Some(format!("http://{hanging_addr}/mcp")),
+            enabled: true,
+            ..Default::default()
+        },
+    );
+
+    // Start in `plan` mode so startup does not connect to the hanging MCP server.
+    let cfg = RpcConfig {
+        workspace_root: dir.clone(),
+        store,
+        connection: Connection {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key: String::new(),
+            model: "mock-model".into(),
+            context_window: 32_768,
+            available_models: Vec::new(),
+            source_label: "mock".into(),
+            profile: None,
+            provider: Some("mock".into()),
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: entropy::ReasoningEffort::Off,
+            reasoning_summary: entropy::ReasoningSummary::Auto,
+            cache_warming: entropy::CacheWarmingMode::Off,
+            stream_idle_timeout_secs: None,
+            request_overrides: entropy::RequestOverrides::default(),
+            first_step_effort: None,
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            auto_detected: false,
+            startup_warning: None,
+        },
+        config: entropy_cfg,
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: true,
+        initial_chat: chat,
+        max_steps: 4,
+        include_deltas: false,
+        workspace_trusted: false,
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuf(out_buf.clone()));
+    let server = tokio::spawn(async move {
+        run_rpc_io(cfg, BufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    let ready = wait_for_event(&out_buf, |v| v["type"] == "ready").await;
+    assert_eq!(ready["mode"], "plan");
+
+    // Switching to `build` triggers background MCP connect to the hanging server; response and
+    // subsequent commands must arrive well under 2s (not blocked for 20s).
+    let start = std::time::Instant::now();
+    client_tx
+        .write_all(
+            b"{\"id\":\"m_build\",\"cmd\":\"set_mode\",\"mode\":\"build\"}\n\
+              {\"id\":\"st1\",\"cmd\":\"state\"}\n\
+              {\"id\":\"sb_off\",\"cmd\":\"set_sandbox\",\"mode\":\"off\"}\n\
+              {\"id\":\"m_plan\",\"cmd\":\"set_mode\",\"mode\":\"plan\"}\n",
+        )
+        .await
+        .unwrap();
+
+    let m_build = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        wait_for_event(&out_buf, |v| v["id"] == "m_build"),
+    )
+    .await
+    .expect("set_mode=build must not block on slow MCP connect");
+    assert_eq!(m_build["ok"], true);
+    assert_eq!(m_build["mode"], "build");
+
+    let st1 = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        wait_for_event(&out_buf, |v| v["id"] == "st1"),
+    )
+    .await
+    .expect("state command must stay responsive during background MCP connect");
+    assert_eq!(st1["ok"], true);
+
+    let m_plan = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        wait_for_event(&out_buf, |v| v["id"] == "m_plan"),
+    )
+    .await
+    .expect("set_mode=plan must respond immediately");
+    assert_eq!(m_plan["ok"], true);
+    assert_eq!(m_plan["mode"], "plan");
+
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(3),
+        "RPC loop took too long ({:?}), likely blocked on MCP connect",
+        start.elapsed()
+    );
+
+    client_tx
+        .write_all(b"{\"id\":\"q\",\"cmd\":\"quit\"}\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        .await
+        .expect("quit must exit promptly even with background MCP connect in flight")
+        .unwrap();
+
+    accept_task.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

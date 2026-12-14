@@ -2316,3 +2316,274 @@ async fn acp_refresh_mcp_updates_active_configs_and_clears_manager_on_mode_and_s
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn acp_sink_long_stream_monotonic_deltas_divergence_and_tool_output_under_light_load() {
+    use entropy::{EventSink, HarnessEvent};
+
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-acp-sink-perf-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (closed_tx, _closed_rx) = watch::channel(false);
+    let (writer, _closed_rx2, writer_done) =
+        AsyncFrameWriter::spawn(Box::new(SharedBuffer(out_buf.clone())), 256, closed_tx);
+    let sessions = Arc::new(SessionManager::new());
+    let pending_reqs = Arc::new(Mutex::new(HashMap::new()));
+    let next_id = Arc::new(AtomicU64::new(1));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (acp_sink, flusher) = sink::AcpEventSink::new(
+        "s_perf".into(),
+        dir.clone(),
+        writer.clone(),
+        sessions,
+        pending_reqs,
+        next_id,
+        cancelled,
+    );
+
+    // 1. Long monotonic stream (> 1KB, exceeding 512B tail window) emits exact incremental chunks
+    //    and finalizes with only the unemitted suffix.
+    let mut acc = String::new();
+    for i in 0..40 {
+        acc.push_str(&format!("chunk-{i:02}-payload-🚀 "));
+        acp_sink.emit(HarnessEvent::Delta {
+            chat: "s_perf".into(),
+            content: acc.clone(),
+            reasoning: String::new(),
+        });
+    }
+    let expected_final = format!("{acc}FINAL!");
+    acp_sink.emit(HarnessEvent::Message {
+        chat: "s_perf".into(),
+        message: json!({
+            "role": "assistant",
+            "content": expected_final,
+            "tool_calls": [{
+                "id": "call_fast",
+                "type": "function",
+                "function": { "name": "bash", "arguments": r#"{"command":"echo fast"}"# }
+            }]
+        }),
+    });
+    // 2. Immediately emit ToolOutput while the durable `tool_call` is still queued (pending_durable >= 1):
+    //    must NOT be dropped and must arrive in FIFO order after `tool_call`.
+    acp_sink.emit(HarnessEvent::ToolOutput {
+        chat: "s_perf".into(),
+        call: "call_fast".into(),
+        chunk: "fast-stdout-line\n".into(),
+    });
+    acp_sink.emit(HarnessEvent::Message {
+        chat: "s_perf".into(),
+        message: json!({
+            "role": "tool",
+            "tool_call_id": "call_fast",
+            "content": "fast-stdout-line\n"
+        }),
+    });
+
+    // Wait briefly for durable items to drain before testing long-stream divergence & stripped prefix.
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+    // 3. Long stream (> 600B) with head divergence resets cleanly; then stripped `<think>` prefix
+    //    on long body does not duplicate the body and emits only the trailing unemitted suffix.
+    let long_a = format!("HEAD-A-{}", "x".repeat(600));
+    let long_b = format!("HEAD-B-{}", "x".repeat(600));
+    acp_sink.emit(HarnessEvent::Delta {
+        chat: "s_perf".into(),
+        content: long_a,
+        reasoning: String::new(),
+    });
+    acp_sink.emit(HarnessEvent::Delta {
+        chat: "s_perf".into(),
+        content: long_b.clone(),
+        reasoning: String::new(),
+    });
+    // Repetition-abort truncation on > 600B stream: final content is a shorter prefix -> emit nothing.
+    acp_sink.emit(HarnessEvent::Message {
+        chat: "s_perf".into(),
+        message: json!({
+            "role": "assistant",
+            "content": &long_b[..100]
+        }),
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let body = "BodySegment-".repeat(60); // 720 bytes
+    acp_sink.emit(HarnessEvent::Delta {
+        chat: "s_perf".into(),
+        content: format!("<think>internal</think>{body}"),
+        reasoning: String::new(),
+    });
+    acp_sink.emit(HarnessEvent::Message {
+        chat: "s_perf".into(),
+        message: json!({
+            "role": "assistant",
+            "content": format!("{body}TAIL_ONLY")
+        }),
+    });
+
+    drop(acp_sink);
+    let _ = flusher.await;
+    drop(writer);
+    let _ = writer_done.await;
+
+    let emitted = read_emitted_json(&out_buf);
+    let updates: Vec<&Value> = emitted
+        .iter()
+        .filter(|m| m.get("method").and_then(Value::as_str) == Some("session/update"))
+        .map(|m| &m["params"]["update"])
+        .collect();
+
+    // Verify ToolOutput arrived AFTER `tool_call` and BEFORE `completed`.
+    let call_idx = updates
+        .iter()
+        .position(|u| u["sessionUpdate"] == "tool_call" && u["toolCallId"] == "call_fast")
+        .expect("expected tool_call for call_fast");
+    let output_idx = updates
+        .iter()
+        .position(|u| {
+            u["sessionUpdate"] == "tool_call_update"
+                && u["toolCallId"] == "call_fast"
+                && u["status"] == "in_progress"
+                && u["content"][0]["content"]["text"] == "fast-stdout-line\n"
+        })
+        .expect("ToolOutput under light durable queue load must not be dropped");
+    let done_idx = updates
+        .iter()
+        .position(|u| {
+            u["sessionUpdate"] == "tool_call_update"
+                && u["toolCallId"] == "call_fast"
+                && u["status"] == "completed"
+        })
+        .expect("expected completed tool_call_update");
+    assert!(
+        call_idx < output_idx && output_idx < done_idx,
+        "expected FIFO ordering tool_call ({call_idx}) < ToolOutput ({output_idx}) < completed ({done_idx})"
+    );
+
+    // Verify long monotonic stream reconstructed exact text before the tool call without duplication.
+    let first_turn_text: String = updates[..call_idx]
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
+        .filter_map(|u| u["content"]["text"].as_str())
+        .collect();
+    assert_eq!(first_turn_text, expected_final);
+
+    // Verify head divergence emitted `long_b`, repetition-abort emitted no duplicate, and stripped
+    // `<think>` on long body emitted only `TAIL_ONLY`.
+    let later_chunks: Vec<&str> = updates[done_idx + 1..]
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
+        .filter_map(|u| u["content"]["text"].as_str())
+        .collect();
+    assert!(
+        later_chunks.iter().any(|c| c.starts_with("HEAD-B-")),
+        "expected divergent HEAD-B chunk: {later_chunks:?}"
+    );
+    assert_eq!(
+        later_chunks.last().copied(),
+        Some("TAIL_ONLY"),
+        "expected only unemitted tail after stripped <think> on long body: {later_chunks:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn limited_line_reader_rejects_invalid_utf8_and_acp_returns_parse_error() {
+    // 1. Direct `LimitedLineReader::next_line` rejects invalid UTF-8 and recovers on the next line.
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"{\"ok\":1}\n");
+    bytes.extend_from_slice(&[0xff, 0xfe, b'\n']);
+    bytes.extend_from_slice(b"{\"ok\":2}\n");
+    let mut lr = LimitedLineReader::new(TokioBufReader::new(std::io::Cursor::new(bytes)), 1024);
+    assert_eq!(lr.next_line().await.unwrap().as_deref(), Some("{\"ok\":1}"));
+    assert!(matches!(lr.next_line().await, Err(ReadLineError::InvalidUtf8)));
+    assert_eq!(lr.next_line().await.unwrap().as_deref(), Some("{\"ok\":2}"));
+    assert_eq!(lr.next_line().await.unwrap(), None);
+
+    // 2. End-to-end ACP returns JSON-RPC -32700 (`JSONRPC_PARSE_ERROR`) on invalid UTF-8 frame.
+    let root = std::env::temp_dir().join(format!("entropy-acp-utf8-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let cfg = AcpConfig {
+        workspace_root: root.clone(),
+        store: ChatStore::at(root.join("chats")),
+        connection: mock_connection("http://127.0.0.1:1/v1".into()),
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Commands,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        max_steps: 2,
+        workspace_trusted: false,
+        cli_overrides: crate::state::CliConfigOverrides::default(),
+    };
+    let (mut client_tx, server_rx) = tokio::io::duplex(16_384);
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuffer(out_buf.clone()));
+    let server = tokio::spawn(async move {
+        run_acp_io(cfg, TokioBufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    client_tx.write_all(&[0xff, 0xfe, b'\n']).await.unwrap();
+    client_tx
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+        .await
+        .unwrap();
+    drop(client_tx);
+    server.await.unwrap();
+
+    let msgs = read_emitted_json(&out_buf);
+    assert!(
+        msgs.iter()
+            .any(|m| m["error"]["code"] == JSONRPC_PARSE_ERROR
+                && m["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("UTF-8")),
+        "expected JSON-RPC -32700 parse error for invalid UTF-8: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.get("id") == Some(&json!(7)) && m["result"]["protocolVersion"] == 1),
+        "server should continue serving valid frames after invalid UTF-8: {msgs:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cancel_pending_client_requests_recovers_from_poisoned_mutex() {
+    let pending: PendingClientRequests = Arc::new(Mutex::new(HashMap::new()));
+    let (tx, _rx) = oneshot::channel();
+    pending.lock().unwrap().insert(
+        42,
+        PendingClientRequest {
+            session_id: "sess_poison".into(),
+            tx: Some(tx),
+            on_cancelled_result: None,
+            created_at: std::time::Instant::now(),
+        },
+    );
+    let pending_clone = pending.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = pending_clone.lock().unwrap();
+        panic!("intentional poison");
+    })
+    .join();
+    assert!(pending.lock().is_err());
+
+    cancel_pending_client_requests(&pending, "sess_poison");
+    assert!(pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+}

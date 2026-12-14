@@ -135,6 +135,9 @@ pub(super) fn c_badge_fg() -> Color { theme().badge_fg }
 
 pub fn draw(frame: &mut Frame, state: &AppState) {
     let area = frame.area();
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let subagent_pill_height = if state.subagent_order.is_empty() { 0 } else { 1 };
     let tasks_strip_height = if state.chat.tasks.is_empty() { 0 } else { 1 };
     let search_bar_height = if state.transcript_search.is_some() { 1 } else { 0 };
@@ -144,12 +147,14 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     let composer_inner_w = area.width.saturating_sub(2).max(1) as usize;
     state.composer_width.set(composer_inner_w);
     let max_composer_lines = if area.height < 16 { 3 } else { 6 };
-    let (composer_layout, composer_lines) = if state.composer.text.is_empty() {
-        (None, 1)
+    let composer_lines = if state.composer.text.is_empty() {
+        1
     } else {
-        let layout = state.composer.wrapped_layout(composer_inner_w);
-        let lines = layout.0.len().clamp(1, max_composer_lines);
-        (Some(layout), lines)
+        state
+            .composer
+            .with_wrapped_layout(composer_inner_w, |rows, _| {
+                rows.len().clamp(1, max_composer_lines)
+            })
     };
     let composer_height = (composer_lines as u16) + 2;
 
@@ -234,7 +239,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     if !state.pending_images.is_empty() {
         draw_attachments_strip(frame, chunks[7], state);
     }
-    draw_composer(frame, chunks[8], state, composer_layout, composer_inner_w);
+    draw_composer(frame, chunks[8], state);
     draw_footer(frame, chunks[9], state);
 
     let suggestions = state.slash_suggestions();
@@ -973,13 +978,7 @@ fn draw_approval_bar(
     frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
 }
 
-fn draw_composer(
-    frame: &mut Frame,
-    area: Rect,
-    state: &AppState,
-    precomputed_layout: Option<(Vec<String>, (usize, usize))>,
-    precomputed_width: usize,
-) {
+fn draw_composer(frame: &mut Frame, area: Rect, state: &AppState) {
     let (title, border_color) = if state.pending_approval.is_some() {
         (" Approval ", c_warn())
     } else if state.composer.text.starts_with('!') && !state.busy {
@@ -1045,19 +1044,25 @@ fn draw_composer(
 
     let inner_w = inner.width.max(1) as usize;
     let inner_h = inner.height.max(1) as usize;
-    let (wrapped_rows, (cursor_row, cursor_col)) = if inner_w == precomputed_width
-        && let Some(layout) = precomputed_layout
-    {
-        layout
-    } else {
-        state.composer.wrapped_layout(inner_w)
-    };
-    let total_rows = wrapped_rows.len();
-    let scroll_y = if cursor_row >= inner_h {
-        cursor_row + 1 - inner_h
-    } else {
-        0
-    };
+    let (total_rows, cursor_row, cursor_col, scroll_y, visible_lines) =
+        state
+            .composer
+            .with_wrapped_layout(inner_w, |wrapped_rows, (cursor_row, cursor_col)| {
+                let total_rows = wrapped_rows.len();
+                let scroll_y = if cursor_row >= inner_h {
+                    cursor_row + 1 - inner_h
+                } else {
+                    0
+                };
+                let visible_lines: Vec<Line<'static>> = wrapped_rows
+                    .iter()
+                    .enumerate()
+                    .skip(scroll_y)
+                    .take(inner_h)
+                    .map(|(row_idx, row)| style_composer_row(row, row_idx == 0))
+                    .collect();
+                (total_rows, cursor_row, cursor_col, scroll_y, visible_lines)
+            });
     let est_draft_chars = state.composer.expanded_char_estimate();
     let draft_tok_hint = (est_draft_chars >= 240).then(|| format!("~{} tok", est_draft_chars.div_ceil(4)));
     let right_badge = match (total_rows > inner_h, draft_tok_hint) {
@@ -1081,13 +1086,6 @@ fn draw_composer(
     } else {
         block
     };
-    let visible_lines: Vec<Line<'static>> = wrapped_rows
-        .into_iter()
-        .enumerate()
-        .skip(scroll_y)
-        .take(inner_h)
-        .map(|(row_idx, row)| style_composer_row(&row, row_idx == 0))
-        .collect();
     frame.render_widget(Paragraph::new(visible_lines).block(block), area);
 
     if state.overlay.is_none()
