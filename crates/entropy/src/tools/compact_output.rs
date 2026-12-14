@@ -698,8 +698,15 @@ fn compact_node_tap_output(lines: &[&str]) -> Option<String> {
             i = cursor;
             continue;
         }
-        out.push(Cow::Borrowed(lines[i]));
-        i += 1;
+        if cursor > start {
+            for l in &lines[start..cursor] {
+                out.push(Cow::Borrowed(*l));
+            }
+            i = cursor;
+        } else {
+            out.push(Cow::Borrowed(lines[i]));
+            i += 1;
+        }
     }
     compacted_any.then(|| join_lines(&out))
 }

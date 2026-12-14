@@ -506,6 +506,17 @@ impl CheckpointRecorder {
         }
     }
 
+    /// Returns `true` if `path` has already been captured or skipped during this turn.
+    pub fn has_recorded(&self, path: &Path) -> bool {
+        let guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.contains_key(path) {
+            return true;
+        }
+        drop(guard);
+        let skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
+        skipped.contains(path)
+    }
+
     /// Captures the current on-disk state of `path` if not already captured during this turn.
     ///
     /// Never holds the recorder mutexes across filesystem metadata or file-read I/O so concurrent

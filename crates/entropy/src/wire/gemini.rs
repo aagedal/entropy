@@ -437,13 +437,15 @@ fn sanitize_gemini_schema(schema: &Value) -> Value {
             }
         }
     }
-    sanitize_gemini_schema_inner(schema, &defs, 0)
+    let mut active_refs = Vec::new();
+    sanitize_gemini_schema_inner(schema, &defs, 0, &mut active_refs)
 }
 
-fn sanitize_gemini_schema_inner(
-    schema: &Value,
-    defs: &serde_json::Map<String, Value>,
+fn sanitize_gemini_schema_inner<'a>(
+    schema: &'a Value,
+    defs: &'a serde_json::Map<String, Value>,
     depth: usize,
+    active_refs: &mut Vec<&'a str>,
 ) -> Value {
     match schema {
         Value::Object(_) if depth >= MAX_SCHEMA_DEPTH => json!({}),
@@ -455,7 +457,18 @@ fn sanitize_gemini_schema_inner(
                     .or_else(|| ref_str.strip_prefix("#/definitions/"))
                 && let Some(target) = defs.get(def_name)
             {
-                let mut resolved = sanitize_gemini_schema_inner(target, defs, depth + 1);
+                if active_refs.contains(&def_name) {
+                    let mut fallback = serde_json::Map::new();
+                    fallback.insert("type".into(), json!("object"));
+                    if let Some(desc) = map.get("description") {
+                        fallback.insert("description".into(), desc.clone());
+                    }
+                    return Value::Object(fallback);
+                }
+                active_refs.push(def_name);
+                let mut resolved =
+                    sanitize_gemini_schema_inner(target, defs, depth + 1, active_refs);
+                active_refs.pop();
                 // Preserve sibling annotations like `description` alongside `$ref`.
                 if let Value::Object(ref mut res_map) = resolved
                     && let Some(desc) = map.get("description")
@@ -476,7 +489,7 @@ fn sanitize_gemini_schema_inner(
                     for (prop_name, prop_schema) in props {
                         clean_props.insert(
                             prop_name.clone(),
-                            sanitize_gemini_schema_inner(prop_schema, defs, depth + 1),
+                            sanitize_gemini_schema_inner(prop_schema, defs, depth + 1, active_refs),
                         );
                     }
                     clean.insert(k.clone(), Value::Object(clean_props));
@@ -509,13 +522,16 @@ fn sanitize_gemini_schema_inner(
                 ) {
                     continue;
                 }
-                clean.insert(k.clone(), sanitize_gemini_schema_inner(v, defs, depth + 1));
+                clean.insert(
+                    k.clone(),
+                    sanitize_gemini_schema_inner(v, defs, depth + 1, active_refs),
+                );
             }
             Value::Object(clean)
         }
         Value::Array(arr) => Value::Array(
             arr.iter()
-                .map(|item| sanitize_gemini_schema_inner(item, defs, depth + 1))
+                .map(|item| sanitize_gemini_schema_inner(item, defs, depth + 1, active_refs))
                 .collect(),
         ),
         other => other.clone(),

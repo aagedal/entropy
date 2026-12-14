@@ -1378,6 +1378,58 @@ fn handle_overlay_key(
                 _ => {}
             }
         }
+        Overlay::Context { breakdown, scroll } => {
+            let max_scroll = state.overlay_max_scroll.get();
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    state.overlay = None;
+                    return LoopEffect::None;
+                }
+                KeyCode::Char('q') if no_ctrl_alt => {
+                    state.overlay = None;
+                    return LoopEffect::None;
+                }
+                KeyCode::Up => {
+                    *scroll = (*scroll).min(max_scroll).saturating_sub(1);
+                }
+                KeyCode::Char('k') if no_ctrl_alt => {
+                    *scroll = (*scroll).min(max_scroll).saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    *scroll = scroll.saturating_add(1).min(max_scroll);
+                }
+                KeyCode::Char('j') if no_ctrl_alt => {
+                    *scroll = scroll.saturating_add(1).min(max_scroll);
+                }
+                KeyCode::PageUp => {
+                    *scroll = (*scroll).min(max_scroll).saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    *scroll = scroll.saturating_add(10).min(max_scroll);
+                }
+                KeyCode::Char('g') if no_ctrl_alt => {
+                    *scroll = 0;
+                }
+                KeyCode::Char('G') if no_ctrl_alt => {
+                    *scroll = max_scroll;
+                }
+                KeyCode::Char('r') if no_ctrl_alt => {
+                    **breakdown = state.compute_context_breakdown();
+                    *scroll = 0;
+                }
+                KeyCode::Char('s') if no_ctrl_alt => {
+                    state.overlay = Some(Overlay::Status { tab: 1, scroll: 0 });
+                    return LoopEffect::None;
+                }
+                KeyCode::Char('c') if no_ctrl_alt => {
+                    state.overlay = None;
+                    let action = state.handle_slash_command("/compact");
+                    return dispatch_action(state, action, tx);
+                }
+                _ => {}
+            }
+            return LoopEffect::None;
+        }
         Overlay::Status { tab, scroll } => {
             const STATUS_TABS: usize = 4;
             let max_scroll = state.overlay_max_scroll.get();
@@ -1829,6 +1881,7 @@ fn handle_overlay_key(
                                 ConnectionSpec::from_provider_target(&state.config, &opt.kind);
                             state.connection.connecting = true;
                             state.pin_after_connect = true;
+                            state.persist_after_connect = false;
                             state.push_notice(
                                 format!("Switching to {} and pinning project config…", opt.label),
                                 false,
@@ -1862,6 +1915,7 @@ fn handle_overlay_key(
                                 ConnectionSpec::from_provider_target(&state.config, &opt.kind);
                             state.connection.connecting = true;
                             state.pin_after_connect = false;
+                            state.persist_after_connect = true;
                             state.push_notice(format!("Switching to {}…", opt.label), false);
                             return dispatch_action(state, CommandAction::Connect(spec), tx);
                         }
@@ -2079,7 +2133,8 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
         }
         Overlay::Shortcuts { scroll }
         | Overlay::Diff { scroll, .. }
-        | Overlay::Status { scroll, .. } => {
+        | Overlay::Status { scroll, .. }
+        | Overlay::Context { scroll, .. } => {
             if up {
                 *scroll = (*scroll).min(max_scroll).saturating_sub(step);
             } else {
@@ -2306,6 +2361,43 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                 return MouseEffect::Redraw;
             }
             state.screen_selection = None;
+            // Clicking inside the docked right-hand Sub-agents sidebar opens the clicked
+            // sub-agent's detail inspector (or the `/agents` list on empty sidebar space).
+            let sb = state.subagent_sidebar_rect.get();
+            if sb.width > 0
+                && sb.height > 0
+                && mouse.column >= sb.x
+                && mouse.column < sb.x.saturating_add(sb.width)
+                && mouse.row >= sb.y
+                && mouse.row < sb.y.saturating_add(sb.height)
+            {
+                state.transcript_selection = None;
+                let clicked_idx = state
+                    .subagent_sidebar_rows
+                    .borrow()
+                    .iter()
+                    .find(|&&(y0, y1, _)| mouse.row >= y0 && mouse.row < y1)
+                    .map(|&(_, _, idx)| idx);
+                if let Some(idx) = clicked_idx {
+                    state.open_agent_detail(idx);
+                } else {
+                    state.open_agents_overlay();
+                }
+                return MouseEffect::Redraw;
+            }
+            // Clicking the narrow-screen compact sub-agent status pill opens `/agents`.
+            let pill = state.subagent_pill_rect.get();
+            if pill.width > 0
+                && pill.height > 0
+                && mouse.column >= pill.x
+                && mouse.column < pill.x.saturating_add(pill.width)
+                && mouse.row >= pill.y
+                && mouse.row < pill.y.saturating_add(pill.height)
+            {
+                state.transcript_selection = None;
+                state.open_agents_overlay();
+                return MouseEffect::Redraw;
+            }
             let vp = state.transcript_viewport.get();
             let inside_transcript = mouse.column >= vp.x
                 && mouse.column < vp.x.saturating_add(state.transcript_text_width.get())
@@ -2991,6 +3083,7 @@ pub(crate) fn dispatch_action(
             if let Some(spec) = connect {
                 state.connection.connecting = true;
                 state.pin_after_connect = false;
+                state.persist_after_connect = false;
                 state.connect_seq = state.connect_seq.wrapping_add(1);
                 state.models_seq = state.models_seq.wrapping_add(1);
                 let connect_seq = state.connect_seq;

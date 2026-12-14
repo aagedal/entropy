@@ -354,6 +354,25 @@ fn mark_subagent_reconciled(project: &str, chat_id: &str) {
     guard.insert((project.to_string(), chat_id.to_string()));
 }
 
+/// Completion marker emitted by the model when running in autonomous `/goal` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoalMarker {
+    None,
+    Complete,
+    Blocked,
+}
+
+fn detect_goal_marker(text: &str) -> GoalMarker {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("<goal_blocked>") || lower.contains("[goal_blocked]") {
+        GoalMarker::Blocked
+    } else if lower.contains("<goal_complete>") || lower.contains("[goal_complete]") {
+        GoalMarker::Complete
+    } else {
+        GoalMarker::None
+    }
+}
+
 /// Recovery counters and per-prompt state reset whenever new user input (steering / follow-up)
 /// arrives mid-turn.
 struct TurnRecoveryState {
@@ -363,6 +382,7 @@ struct TurnRecoveryState {
     intent_nudges: usize,
     malformed_tool_nudges: usize,
     stop_hook_retries: usize,
+    goal_continuations: usize,
     is_first_request_of_prompt: bool,
 }
 
@@ -375,6 +395,7 @@ impl TurnRecoveryState {
             intent_nudges: 0,
             malformed_tool_nudges: 0,
             stop_hook_retries: 0,
+            goal_continuations: 0,
             is_first_request_of_prompt: true,
         }
     }
@@ -394,6 +415,7 @@ impl TurnRecoveryState {
         self.intent_nudges = 0;
         self.malformed_tool_nudges = 0;
         self.stop_hook_retries = 0;
+        self.goal_continuations = 0;
         self.is_first_request_of_prompt = true;
         doom_guard.reset_nudges();
     }
@@ -436,6 +458,7 @@ pub(super) fn build_bg_compaction_chat(
         forked_at: None,
         subagent: None,
         tasks: Vec::new(),
+        goal: chat.goal.clone(),
         session_cost_usd: 0.0,
         session_prompt_tokens: 0,
         session_completion_tokens: 0,
@@ -465,6 +488,14 @@ fn spawn_bg_compaction(
     let wire = endpoint.wire_protocol();
     let bg_client = client.clone();
     let bg_endpoint = endpoint.clone();
+    let start = chat
+        .compaction
+        .as_ref()
+        .map_or(0, |c| c.before_index)
+        .min(chat.messages.len());
+    let orig_last_user_pos = chat.messages[start..]
+        .iter()
+        .rposition(|m| m["role"].as_str() == Some("user"));
     let (bg_chat, bg_plan) = build_bg_compaction_chat(chat, &plan, wire);
     let bg_system = system_prompt.to_string();
     let bg_tools = tools.to_vec();
@@ -475,6 +506,7 @@ fn spawn_bg_compaction(
             tools: &bg_tools,
             chat_id: &bg_chat_id,
             budget,
+            last_user_pos_override: Some(orig_last_user_pos),
         };
         run_compaction_summary_with_plan(
             &bg_client,
@@ -492,7 +524,31 @@ fn spawn_bg_compaction(
 /// Runs one full agent turn (streaming replies, concurrent read-only tool batches, mid-batch
 /// steering, separate follow-up queue, KV-cache-friendly pruning epochs, doom-loop detection,
 /// temp-file output offloading, and auto-compacting when approaching the context limit).
+///
+/// Heap-pins the inner turn state machine via `Box::pin` so callers (`headless`, `acp`, `rpc`,
+/// `tui`) do not embed a ~20 KiB future inline on their async stack frames.
 pub async fn run_turn(
+    sessions: &SessionManager,
+    sink: Arc<dyn EventSink>,
+    cfg: TurnConfig,
+    chat: &mut Chat,
+    stopped: watch::Receiver<bool>,
+    steer_rx: mpsc::UnboundedReceiver<Value>,
+    follow_up_rx: mpsc::UnboundedReceiver<Value>,
+) -> anyhow::Result<()> {
+    Box::pin(run_turn_inner(
+        sessions,
+        sink,
+        cfg,
+        chat,
+        stopped,
+        steer_rx,
+        follow_up_rx,
+    ))
+    .await
+}
+
+async fn run_turn_inner(
     sessions: &SessionManager,
     sink: Arc<dyn EventSink>,
     mut cfg: TurnConfig,
@@ -529,6 +585,7 @@ pub async fn run_turn(
     const MAX_INTENT_NUDGES: usize = 1;
     const MAX_MALFORMED_TOOL_NUDGES: usize = 2;
     const MAX_STOP_HOOK_RETRIES: usize = 2;
+    const MAX_GOAL_CONTINUATIONS: usize = 6;
     let mut soft_step_nudged = false;
     let mut final_step_nudged = false;
     let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
@@ -647,9 +704,10 @@ pub async fn run_turn(
                     && !tool_call_needs_approval(&item.call, &cfg);
                 let content = if can_replay {
                     let call_path = extract_tool_path(&item.call.arguments);
-                    if let Some(hooks) = &cfg.hooks
+                    let pre_hook_outcome = if let Some(hooks) = &cfg.hooks
                         && hooks.has_event(HookEvent::PreTool)
-                        && let PreToolHookOutcome::Block { reason } = hooks
+                    {
+                        hooks
                             .run_pre_tool_with_args(
                                 &item.call.name,
                                 call_path.as_deref(),
@@ -657,27 +715,39 @@ pub async fn run_turn(
                                 stopped.clone(),
                             )
                             .await
-                    {
-                        interrupted_other += 1;
-                        format!("Error: Blocked by hook ({reason})")
-                    } else if item.call.name == "tasks" {
-                        replayed += 1;
-                        super::run_tasks_tool(chat, &item.call.arguments, sink.as_ref())
                     } else {
-                        replayed += 1;
-                        let t0 = Instant::now();
-                        let (_, out) = execute_readonly_call(
-                            &cfg,
-                            sink.clone(),
-                            &chat.id,
-                            &item.call,
-                            inline_cap,
-                            stopped.clone(),
-                            secret_masker.clone(),
-                        )
-                        .await;
-                        metrics_guard.tool_ms += t0.elapsed().as_millis() as u64;
-                        out
+                        PreToolHookOutcome::Allow
+                    };
+                    match pre_hook_outcome {
+                        PreToolHookOutcome::Block { reason } => {
+                            interrupted_other += 1;
+                            format!("Error: Blocked by hook ({reason})")
+                        }
+                        PreToolHookOutcome::Cancelled => {
+                            interrupted_other += 1;
+                            interrupted_tool_receipt(&item.call.name, policy)
+                        }
+                        PreToolHookOutcome::Allow => {
+                            if item.call.name == "tasks" {
+                                replayed += 1;
+                                super::run_tasks_tool(chat, &item.call.arguments, sink.as_ref())
+                            } else {
+                                replayed += 1;
+                                let t0 = Instant::now();
+                                let (_, out) = execute_readonly_call(
+                                    &cfg,
+                                    sink.clone(),
+                                    &chat.id,
+                                    &item.call,
+                                    inline_cap,
+                                    stopped.clone(),
+                                    secret_masker.clone(),
+                                )
+                                .await;
+                                metrics_guard.tool_ms += t0.elapsed().as_millis() as u64;
+                                out
+                            }
+                        }
                     }
                 } else {
                     if policy == ReplayPolicy::Unsafe {
@@ -754,7 +824,11 @@ pub async fn run_turn(
 
     const MAX_FOLLOW_UP_STEP_EXTENSIONS: usize = 8;
     let mut next_step = 0usize;
-    let mut effective_max_steps = cfg.max_steps;
+    let mut effective_max_steps = if chat.goal.is_some() {
+        cfg.max_steps.max(super::GOAL_MAX_STEPS)
+    } else {
+        cfg.max_steps
+    };
     let mut follow_up_extensions = 0usize;
 
     while next_step < effective_max_steps {
@@ -861,8 +935,11 @@ pub async fn run_turn(
                 .and_then(PendingBackgroundCompaction::plan_split_index)
                 && split <= chat.messages.len()
             {
-                let mut tail_wire =
-                    context::active_messages_for_wire_slice(&chat.messages[split..], wire);
+                let mut tail_wire = context::active_messages_for_wire_slice_with_active_fallback(
+                    &chat.messages[split..],
+                    wire,
+                    true,
+                );
                 context::reapply_existing_pruning_stubs(&mut tail_wire, &budget, &chat.prune_state);
                 let tail_est_raw = context::estimate_request_tokens(&system, &tail_wire, &tools)
                     .saturating_add(800);
@@ -969,6 +1046,7 @@ pub async fn run_turn(
                     tools: &tools,
                     chat_id: &chat.id,
                     budget,
+                    last_user_pos_override: None,
                 };
                 let compact_res = tokio::select! {
                     r = run_compaction_summary_with_plan(
@@ -1484,16 +1562,13 @@ pub async fn run_turn(
                 }
                 continue;
             }
-            // Single-shot recovery when a repetition loop aborted inside Reasoning or ToolArgs
-            // before any assistant text was emitted, so local thinking models recover cleanly
-            // instead of terminating the turn on a blank assistant message.
+            // Single-shot recovery when a repetition loop aborted inside Reasoning (with no visible
+            // text yet) or ToolArgs (where partial tool calls were dropped even after a brief
+            // preamble), so local models recover cleanly instead of terminating on an incomplete turn.
             if let Some(abort) = &reply.repetition_abort
-                && reply.content.trim().is_empty()
-                && matches!(
-                    abort.channel,
-                    crate::wire::RepetitionChannel::Reasoning
-                        | crate::wire::RepetitionChannel::ToolArgs
-                )
+                && (abort.channel == crate::wire::RepetitionChannel::ToolArgs
+                    || (abort.channel == crate::wire::RepetitionChannel::Reasoning
+                        && reply.content.trim().is_empty()))
                 && !recovery.repetition_recovered
                 && step + 1 < effective_max_steps
                 && !*stopped.borrow()
@@ -1797,6 +1872,89 @@ pub async fn run_turn(
                     ),
                 });
             }
+            if let Some(active_goal) = chat.goal.clone()
+                && !*stopped.borrow()
+                && !reply.is_repetition_aborted()
+                && !reply.is_refusal()
+            {
+                let goal_status = detect_goal_marker(&reply.content);
+                let open_tasks: Vec<String> = chat
+                    .tasks
+                    .iter()
+                    .filter(|t| !matches!(t.status, crate::chat::TaskStatus::Done))
+                    .map(|t| format!("{} {}", t.status.symbol(), t.title))
+                    .collect();
+                match goal_status {
+                    GoalMarker::Blocked => {
+                        sink.emit(HarnessEvent::Notice {
+                            chat: chat.id.clone(),
+                            text: "Goal paused: agent reported a blocker (reply to unblock, or run `/goal clear` to exit).".into(),
+                        });
+                    }
+                    GoalMarker::Complete if open_tasks.is_empty() => {
+                        chat.goal = None;
+                        let _ = cfg.store.save_async(chat).await;
+                        sink.emit(HarnessEvent::Notice {
+                            chat: chat.id.clone(),
+                            text: "Goal verified complete.".into(),
+                        });
+                    }
+                    GoalMarker::Complete | GoalMarker::None => {
+                        if recovery.goal_continuations < MAX_GOAL_CONTINUATIONS
+                            && step + 2 < effective_max_steps
+                        {
+                            recovery.goal_continuations += 1;
+                            let nudge = if goal_status == GoalMarker::Complete {
+                                format!(
+                                    "You marked the goal complete, but {} task(s) are still incomplete:\n{}\n\n\
+                                     Finish or update the remaining tasks, re-verify the active goal (\"{active_goal}\"), \
+                                     and end with `<goal_complete>` once verified (or `<goal_blocked>` if genuinely blocked on user input).",
+                                    open_tasks.len(),
+                                    open_tasks.join("\n"),
+                                )
+                            } else {
+                                let task_hint = if open_tasks.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("\nRemaining tasks:\n{}\n", open_tasks.join("\n"))
+                                };
+                                format!(
+                                    "Goal mode is active — do not stop early. Re-check the full goal:\n\"{active_goal}\"{task_hint}\n\
+                                     Verify your work (run builds, tests, or checks where applicable), complete any remaining gaps, \
+                                     and end your final response with `<goal_complete>` once everything is genuinely complete \
+                                     (or `<goal_blocked>` if genuinely blocked on user input)."
+                                )
+                            };
+                            sink.emit(HarnessEvent::Notice {
+                                chat: chat.id.clone(),
+                                text: format!(
+                                    "Goal mode: verifying completion ({}/{MAX_GOAL_CONTINUATIONS})…",
+                                    recovery.goal_continuations
+                                ),
+                            });
+                            append_and_save(
+                                sessions,
+                                sink.as_ref(),
+                                &cfg.store,
+                                chat,
+                                json!({ "role": "user", "content": nudge }),
+                            )
+                            .await?;
+                            if wire == crate::WireProtocol::OpenAiCompletions {
+                                recovery.last_reported_prompt_tokens = None;
+                            }
+                            continue;
+                        }
+                        sink.emit(HarnessEvent::Notice {
+                            chat: chat.id.clone(),
+                            text: format!(
+                                "Goal mode paused after {} verification check(s) (run `/continue` to keep going, or `/goal clear` to exit).",
+                                recovery.goal_continuations
+                            ),
+                        });
+                    }
+                }
+            }
             if let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PostTurn)
                 && !*stopped.borrow()
@@ -2061,6 +2219,19 @@ pub async fn run_turn(
                             auth_results.push(res);
                         }
                     }
+                    // Re-drain steering after the authorization loop so a steer that arrived while
+                    // awaiting approval cancels already-authorized subagents before launching them.
+                    while let Ok(steer_msg) = steer_rx.try_recv() {
+                        pending_steers.push(steer_msg);
+                    }
+                    if !pending_steers.is_empty() {
+                        for res in &mut auth_results {
+                            if res.is_ok() {
+                                *res = Err(SKIPPED_STEERED.to_string());
+                                steered_skipped += 1;
+                            }
+                        }
+                    }
                     if steered_skipped > 0 {
                         sink.emit(HarnessEvent::Notice {
                             chat: chat.id.clone(),
@@ -2169,7 +2340,7 @@ pub async fn run_turn(
                 )
             } else if let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PreTool)
-                && let PreToolHookOutcome::Block { reason } = hooks
+                && let Some(hook_short_circuit) = match hooks
                     .run_pre_tool_with_args(
                         &call.name,
                         call_path.as_deref(),
@@ -2177,13 +2348,20 @@ pub async fn run_turn(
                         stopped.clone(),
                     )
                     .await
+                {
+                    PreToolHookOutcome::Allow => None,
+                    PreToolHookOutcome::Cancelled => Some(NOT_RUN.to_string()),
+                    PreToolHookOutcome::Block { reason } => {
+                        let masked_reason = secret_masker.mask(&reason);
+                        sink.emit(HarnessEvent::Notice {
+                            chat: chat.id.clone(),
+                            text: format!("Hook blocked `{}`: {masked_reason}", call.name),
+                        });
+                        Some(format!("Error: Blocked by hook ({masked_reason})"))
+                    }
+                }
             {
-                let masked_reason = secret_masker.mask(&reason);
-                sink.emit(HarnessEvent::Notice {
-                    chat: chat.id.clone(),
-                    text: format!("Hook blocked `{}`: {masked_reason}", call.name),
-                });
-                format!("Error: Blocked by hook ({masked_reason})")
+                hook_short_circuit
             } else if call.name == "tasks" {
                 executed = true;
                 super::run_tasks_tool(chat, &call.arguments, sink.as_ref())
@@ -3258,6 +3436,7 @@ mod tests {
             intent_nudges: 1,
             malformed_tool_nudges: 2,
             stop_hook_retries: 2,
+            goal_continuations: 0,
             is_first_request_of_prompt: false,
         };
         recovery.reset_on_user_input(WireProtocol::AnthropicMessages, &mut guard);
@@ -3272,6 +3451,27 @@ mod tests {
 
         recovery.reset_on_user_input(WireProtocol::OpenAiCompletions, &mut guard);
         assert_eq!(recovery.last_reported_prompt_tokens, None);
+    }
+
+    #[test]
+    fn detect_goal_marker_recognizes_complete_and_blocked_tags() {
+        assert_eq!(detect_goal_marker("Working on step 2..."), GoalMarker::None);
+        assert_eq!(
+            detect_goal_marker("All tests pass.\n<goal_complete>"),
+            GoalMarker::Complete
+        );
+        assert_eq!(
+            detect_goal_marker("Done [GOAL_COMPLETE]"),
+            GoalMarker::Complete
+        );
+        assert_eq!(
+            detect_goal_marker("Need API token <goal_blocked>"),
+            GoalMarker::Blocked
+        );
+        assert_eq!(
+            detect_goal_marker("Blocked even if mentioning <goal_complete>: [GOAL_BLOCKED]"),
+            GoalMarker::Blocked
+        );
     }
 }
 

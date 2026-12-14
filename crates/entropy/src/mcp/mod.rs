@@ -283,9 +283,10 @@ impl StdioProcess {
         });
         let mut line = serde_json::to_string(&payload)?;
         line.push('\n');
+        let deadline = tokio::time::Instant::now() + MCP_REQUEST_TIMEOUT;
         let (ack_tx, ack_rx) = oneshot::channel();
-        tokio::time::timeout(
-            MCP_REQUEST_TIMEOUT,
+        tokio::time::timeout_at(
+            deadline,
             self.writer_tx.send(StdioWriteItem {
                 line,
                 ack: Some(ack_tx),
@@ -294,7 +295,7 @@ impl StdioProcess {
         .await
         .with_context(|| format!("MCP notify `{method}` timed out"))?
         .map_err(|_| anyhow::anyhow!("MCP server `{}` writer closed", self.shared.server_name))?;
-        tokio::time::timeout(MCP_REQUEST_TIMEOUT, ack_rx)
+        tokio::time::timeout_at(deadline, ack_rx)
             .await
             .with_context(|| format!("MCP notify `{method}` timed out"))?
             .map_err(|_| {
@@ -360,9 +361,10 @@ impl StdioProcess {
             send_cancel_on_drop: false,
         };
 
+        let deadline = tokio::time::Instant::now() + MCP_REQUEST_TIMEOUT;
         let (ack_tx, ack_rx) = oneshot::channel();
-        let enqueue_res = tokio::time::timeout(
-            MCP_REQUEST_TIMEOUT,
+        let enqueue_res = tokio::time::timeout_at(
+            deadline,
             self.writer_tx.send(StdioWriteItem {
                 line,
                 ack: Some(ack_tx),
@@ -387,7 +389,7 @@ impl StdioProcess {
             }
         }
 
-        match tokio::time::timeout(MCP_REQUEST_TIMEOUT, ack_rx).await {
+        match tokio::time::timeout_at(deadline, ack_rx).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(err))) => {
                 guard.send_cancel_on_drop = false;
@@ -407,7 +409,7 @@ impl StdioProcess {
             }
         }
 
-        match tokio::time::timeout(MCP_REQUEST_TIMEOUT, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(res)) => {
                 guard.send_cancel_on_drop = false;
                 res
@@ -994,16 +996,46 @@ fn validate_mcp_http_url(raw: &str) -> anyhow::Result<String> {
     Ok(parsed.to_string())
 }
 
+/// Shared redirect-disabled HTTP client reused across all Streamable HTTP MCP servers so TLS
+/// root certificates and connection pools are initialized once.
+fn shared_mcp_http_client() -> anyhow::Result<reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    match CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(MCP_REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(c) => Ok(c.clone()),
+        Err(e) => bail!("building Streamable HTTP MCP client: {e}"),
+    }
+}
+
+/// TTL for caching negative PKCE token lookups so unauthenticated or static-header HTTP MCP
+/// servers do not lock and re-parse `mcp-tokens.json` from disk on every JSON-RPC POST.
+const NEGATIVE_OAUTH_CACHE_TTL: Duration = Duration::from_secs(5);
+
+enum CachedOAuthState {
+    Unchecked,
+    Absent(Instant),
+    Present(CachedOAuthToken),
+}
+
 struct HttpMcpClient {
     name: String,
     url: String,
     cfg: McpServerConfig,
+    /// Pre-parsed custom HTTP headers from `[mcp.<name>].headers`, applied before protocol and
+    /// auth headers so custom entries can never clobber negotiated sessions or refreshed OAuth tokens.
+    custom_headers: reqwest::header::HeaderMap,
     /// Redirect-disabled HTTP client for JSON-RPC POSTs so custom headers, `Mcp-Session-Id`,
     /// bearer tokens, and POST bodies are never forwarded across origins on redirects.
     http: reqwest::Client,
     session_id: Mutex<Option<String>>,
     reinit_lock: Mutex<()>,
-    oauth_token: Mutex<Option<CachedOAuthToken>>,
+    oauth_token: Mutex<CachedOAuthState>,
     pkce_refresh_available: Mutex<Option<bool>>,
     token_store_path: Option<PathBuf>,
     capabilities: Mutex<ServerCapabilities>,
@@ -1048,11 +1080,7 @@ impl HttpMcpClient {
             .filter(|s| !s.is_empty())
             .context("Streamable HTTP MCP server missing `url`")?;
         let url = validate_mcp_http_url(raw_url)?;
-        let http = reqwest::Client::builder()
-            .timeout(MCP_REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .context("building Streamable HTTP MCP client")?;
+        let http = shared_mcp_http_client()?;
         let configured_proto = cfg
             .protocol
             .as_deref()
@@ -1078,14 +1106,33 @@ impl HttpMcpClient {
         } else {
             ServerCapabilities::default()
         };
+        let mut custom_headers = reqwest::header::HeaderMap::new();
+        for (k, v) in &cfg.headers {
+            match (
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                reqwest::header::HeaderValue::from_str(v),
+            ) {
+                (Ok(hname), Ok(hval)) => {
+                    custom_headers.insert(hname, hval);
+                }
+                _ => {
+                    tracing::warn!(
+                        server = %name,
+                        header = %k,
+                        "ignoring invalid custom HTTP header in MCP server config"
+                    );
+                }
+            }
+        }
         let client = Self {
             name: name.to_string(),
             url,
             cfg,
+            custom_headers,
             http,
             session_id: Mutex::new(None),
             reinit_lock: Mutex::new(()),
-            oauth_token: Mutex::new(None),
+            oauth_token: Mutex::new(CachedOAuthState::Unchecked),
             pkce_refresh_available: Mutex::new(None),
             token_store_path,
             capabilities: Mutex::new(initial_caps),
@@ -1176,7 +1223,7 @@ impl HttpMcpClient {
             && !oauth.is_pkce()
         {
             let mut guard = self.oauth_token.lock().await;
-            if let Some(cached) = guard.as_ref()
+            if let CachedOAuthState::Present(cached) = &*guard
                 && Instant::now() < cached.expires_at
             {
                 let already_refreshed =
@@ -1188,25 +1235,32 @@ impl HttpMcpClient {
             let fetched =
                 fetch_oauth_client_credentials(&self.name, &self.url, oauth).await?;
             let token = fetched.access_token.clone();
-            *guard = Some(fetched);
+            *guard = CachedOAuthState::Present(fetched);
             return Ok(Some(token));
         }
 
         // 2. Interactive PKCE OAuth tokens persisted in `~/.config/entropy/mcp-tokens.json`
         //    (works both with explicit `[mcp.<name>.oauth]` and zero-config RFC 9728/8414/7591).
         let mut guard = self.oauth_token.lock().await;
-        if let Some(cached) = guard.as_ref()
-            && Instant::now() < cached.expires_at
-        {
-            let already_refreshed =
-                force_refresh && failed_token.is_some_and(|ft| ft != cached.access_token);
-            if !force_refresh || already_refreshed {
-                return Ok(Some(cached.access_token.clone()));
+        match &*guard {
+            CachedOAuthState::Present(cached) if Instant::now() < cached.expires_at => {
+                let already_refreshed =
+                    force_refresh && failed_token.is_some_and(|ft| ft != cached.access_token);
+                if !force_refresh || already_refreshed {
+                    return Ok(Some(cached.access_token.clone()));
+                }
             }
+            CachedOAuthState::Absent(checked_at)
+                if !force_refresh && checked_at.elapsed() < NEGATIVE_OAUTH_CACHE_TTL =>
+            {
+                return Ok(None);
+            }
+            _ => {}
         }
 
         let Some(store_path) = self.resolved_token_store_path() else {
             *self.pkce_refresh_available.lock().await = Some(false);
+            *guard = CachedOAuthState::Absent(Instant::now());
             return Ok(None);
         };
 
@@ -1226,9 +1280,7 @@ impl HttpMcpClient {
         );
 
         let Some(record) = record_opt else {
-            if force_refresh {
-                *guard = None;
-            }
+            *guard = CachedOAuthState::Absent(Instant::now());
             return Ok(None);
         };
         let now_unix = std::time::SystemTime::now()
@@ -1244,7 +1296,7 @@ impl HttpMcpClient {
         let expires_at = Instant::now()
             .checked_add(Duration::from_secs(ttl_secs))
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(3_600));
-        *guard = Some(CachedOAuthToken {
+        *guard = CachedOAuthState::Present(CachedOAuthToken {
             access_token: token.clone(),
             expires_at,
         });
@@ -1386,10 +1438,11 @@ impl HttpMcpClient {
         failed_token: Option<&str>,
     ) -> anyhow::Result<(reqwest::RequestBuilder, Option<String>, Option<String>)> {
         let proto = self.protocol_version.lock().await.clone();
-        let mut req = self
-            .http
-            .post(&self.url)
-            .timeout(MCP_REQUEST_TIMEOUT)
+        let mut req = self.http.post(&self.url).timeout(MCP_REQUEST_TIMEOUT);
+        if !self.custom_headers.is_empty() {
+            req = req.headers(self.custom_headers.clone());
+        }
+        req = req
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", proto)
@@ -1407,18 +1460,6 @@ impl HttpMcpClient {
             .await?;
         if let Some(ref token) = sent_token {
             req = req.bearer_auth(token);
-        }
-        let mut custom_headers = reqwest::header::HeaderMap::new();
-        for (k, v) in &self.cfg.headers {
-            if let (Ok(name), Ok(val)) = (
-                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
-                reqwest::header::HeaderValue::from_str(v),
-            ) {
-                custom_headers.insert(name, val);
-            }
-        }
-        if !custom_headers.is_empty() {
-            req = req.headers(custom_headers);
         }
         Ok((req, sid, sent_token))
     }
@@ -3390,7 +3431,6 @@ fn format_mcp_result(result: &Value) -> String {
         let is_error = result["isError"].as_bool().unwrap_or(false);
         let mut text_parts = Vec::new();
         let mut first_image: Option<(String, String, usize)> = None;
-        let mut extra_images = 0usize;
 
         for item in content {
             if let Some(text) = item["text"].as_str() {
@@ -3412,10 +3452,17 @@ fn format_mcp_result(result: &Value) -> String {
                     normalized_mime.as_str(),
                     "image/png" | "image/jpeg" | "image/webp" | "image/gif"
                 );
-                let clean_b64: String = raw_data
-                    .chars()
-                    .filter(|c| !c.is_ascii_whitespace())
-                    .collect();
+                let clean_b64: std::borrow::Cow<'_, str> =
+                    if raw_data.bytes().any(|b| b.is_ascii_whitespace()) {
+                        std::borrow::Cow::Owned(
+                            raw_data
+                                .chars()
+                                .filter(|c| !c.is_ascii_whitespace())
+                                .collect(),
+                        )
+                    } else {
+                        std::borrow::Cow::Borrowed(raw_data)
+                    };
                 let approx_bytes = (clean_b64.len() * 3) / 4;
                 if !supported_mime {
                     text_parts.push(format!(
@@ -3426,18 +3473,40 @@ fn format_mcp_result(result: &Value) -> String {
                         "[image omitted ({normalized_mime}, ~{approx_bytes} bytes exceeds {} byte limit)]",
                         crate::attachments::MAX_IMAGE_BYTES
                     ));
-                } else if base64::engine::general_purpose::STANDARD
-                    .decode(&clean_b64)
-                    .is_err()
-                {
-                    text_parts.push(format!(
-                        "[image omitted ({normalized_mime}, invalid base64 payload)]"
-                    ));
-                } else if !is_error && first_image.is_none() {
-                    first_image = Some((normalized_mime, clean_b64, approx_bytes));
                 } else {
-                    extra_images += 1;
-                    text_parts.push(format!("[image ({normalized_mime}, ~{approx_bytes} bytes)]"));
+                    match base64::engine::general_purpose::STANDARD.decode(clean_b64.as_bytes()) {
+                        Err(_) => {
+                            text_parts.push(format!(
+                                "[image omitted ({normalized_mime}, invalid base64 payload)]"
+                            ));
+                        }
+                        Ok(decoded) => {
+                            let Some(detected_mime) = crate::attachments::detect_mime(&decoded) else {
+                                text_parts.push(format!(
+                                    "[image omitted ({normalized_mime}, unrecognized image bytes)]"
+                                ));
+                                continue;
+                            };
+                            let actual_bytes = decoded.len();
+                            drop(decoded);
+                            if actual_bytes > crate::attachments::MAX_IMAGE_BYTES {
+                                text_parts.push(format!(
+                                    "[image omitted ({detected_mime}, {actual_bytes} bytes exceeds {} byte limit)]",
+                                    crate::attachments::MAX_IMAGE_BYTES
+                                ));
+                            } else if !is_error && first_image.is_none() {
+                                first_image = Some((
+                                    detected_mime.to_string(),
+                                    clean_b64.into_owned(),
+                                    actual_bytes,
+                                ));
+                            } else {
+                                text_parts.push(format!(
+                                    "[image ({detected_mime}, ~{actual_bytes} bytes)]"
+                                ));
+                            }
+                        }
+                    }
                 }
             } else {
                 text_parts.push(item.to_string());
@@ -3454,9 +3523,6 @@ fn format_mcp_result(result: &Value) -> String {
             if !text_parts.is_empty() {
                 let joined_notes = clip(&text_parts.join("\n"), MCP_MAX_TOOL_OUTPUT_CHARS);
                 let note = format!("\n{joined_notes}");
-                crate::attachments::append_tool_result_note(&mut encoded, &note);
-            } else if extra_images > 0 {
-                let note = format!("\n(+{extra_images} additional image(s) omitted)");
                 crate::attachments::append_tool_result_note(&mut encoded, &note);
             }
             return encoded;

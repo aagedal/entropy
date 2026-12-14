@@ -171,17 +171,21 @@ impl StreamReply {
     }
 }
 
-/// Normalizes leading inline `<think>...</think>` reasoning blocks emitted inside `reply.content`
+/// Normalizes leading inline `<think>...</think>`, `<thought>...</thought>`, and
+/// `<|thought|>...<|/thought|>` reasoning blocks (case-insensitive) emitted inside `reply.content`
 /// by local servers that do not split thinking into `reasoning_content`.
 ///
-/// - Closed `<think>...</think>` blocks are moved cleanly into `reply.reasoning` and stripped from
+/// - Closed thinking blocks are moved cleanly into `reply.reasoning` and stripped from
 ///   `reply.content` so downstream `<tool_call>` extraction and UI rendering never confuse thoughts
 ///   with final output.
-/// - An unclosed leading `<think>...` block (e.g. truncated at `max_tokens`) is cleanly closed into
+/// - An unclosed leading thinking block (e.g. truncated at `max_tokens`) is cleanly closed into
 ///   `reply.reasoning`, `reply.content` is cleared, and `reply.cut_mid_thought` is set to `true`.
 pub fn normalize_inline_thinking(reply: &mut StreamReply) {
-    const OPEN: &str = "<think>";
-    const CLOSE: &str = "</think>";
+    const TAGS: &[(&str, &str)] = &[
+        ("<think>", "</think>"),
+        ("<thought>", "</thought>"),
+        ("<|thought|>", "<|/thought|>"),
+    ];
 
     let mut rest = reply.content.as_str();
     let mut extracted_any = false;
@@ -189,11 +193,20 @@ pub fn normalize_inline_thinking(reply: &mut StreamReply) {
 
     loop {
         let trimmed_start = rest.trim_start();
-        let Some(after_open) = trimmed_start.strip_prefix(OPEN) else {
+        let matched = TAGS.iter().copied().find(|(open, _)| {
+            trimmed_start.len() >= open.len()
+                && trimmed_start.as_bytes()[..open.len()].eq_ignore_ascii_case(open.as_bytes())
+        });
+        let Some((open, close)) = matched else {
             break;
         };
+        let after_open = &trimmed_start[open.len()..];
         extracted_any = true;
-        if let Some(close_pos) = after_open.find(CLOSE) {
+        let close_pos = after_open
+            .as_bytes()
+            .windows(close.len())
+            .position(|w| w.eq_ignore_ascii_case(close.as_bytes()));
+        if let Some(close_pos) = close_pos {
             let thought = after_open[..close_pos].trim();
             if !thought.is_empty() {
                 if !reply.reasoning.is_empty() && !reply.reasoning.ends_with('\n') {
@@ -201,10 +214,10 @@ pub fn normalize_inline_thinking(reply: &mut StreamReply) {
                 }
                 reply.reasoning.push_str(thought);
             }
-            rest = &after_open[close_pos + CLOSE.len()..];
+            rest = &after_open[close_pos + close.len()..];
         } else {
-            // Unclosed `<think>` at end of stream: move the partial thought into `reasoning`
-            // and flag `cut_mid_thought` so the turn engine can recover cleanly.
+            // Unclosed leading thinking block at end of stream: move the partial thought into
+            // `reasoning` and flag `cut_mid_thought` so the turn engine can recover cleanly.
             let thought = after_open.trim();
             if !thought.is_empty() {
                 if !reply.reasoning.is_empty() && !reply.reasoning.ends_with('\n') {

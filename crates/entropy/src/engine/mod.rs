@@ -35,6 +35,8 @@ use crate::tools::{Kind, ToolProvider, Workspace, kind};
 
 /// Model replies in one turn before the agent pauses and hands back to the user.
 pub const MAX_STEPS: usize = 100;
+/// Elevated step ceiling automatically granted while autonomous `/goal` mode is active.
+pub const GOAL_MAX_STEPS: usize = 250;
 /// How often streamed reply deltas are flushed to the UI.
 pub(super) const DELTA_EVERY: Duration = Duration::from_millis(50);
 

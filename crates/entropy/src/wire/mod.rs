@@ -1562,8 +1562,7 @@ pub fn build_cached_prefix_text_request(
             body
         }
         WireProtocol::GoogleGenAi => {
-            let lower_model = endpoint.model.to_ascii_lowercase();
-            let effective_max = if lower_model.contains("2.5") || lower_model.contains("gemini-3") {
+            let effective_max = if is_gemini_thinking_model(&endpoint.model) {
                 max_tokens.saturating_add(1_024)
             } else {
                 max_tokens
@@ -2447,10 +2446,9 @@ pub fn build_text_request(
         }
         WireProtocol::GoogleGenAi => {
             let msgs = vec![json!({ "role": "user", "content": user_prompt })];
-            // `gemini-2.5-pro` / `gemini-3` charge thinking tokens against `maxOutputTokens` and
-            // reject `thinkingBudget: 0`, so add headroom on thinking-capable models.
-            let lower_model = model.to_ascii_lowercase();
-            let effective_max = if lower_model.contains("2.5") || lower_model.contains("gemini-3") {
+            // `gemini-2.5-pro` / `gemini-3` / `gemini-4` charge thinking tokens against
+            // `maxOutputTokens` and reject `thinkingBudget: 0`, so add headroom on thinking models.
+            let effective_max = if is_gemini_thinking_model(model) {
                 max_tokens.saturating_add(1_024)
             } else {
                 max_tokens

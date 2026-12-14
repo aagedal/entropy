@@ -29,7 +29,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::state::{
     AppState, PendingApproval, SlashSuggestion, approval_label, truncate_inline,
 };
-use format::{fmt_tokens, sanitize_terminal_text, summarize_tool_args, truncate_display};
+use format::{fmt_tokens, sanitize_terminal_text, truncate_display};
 use overlays::draw_overlay;
 use transcript::draw_transcript;
 
@@ -138,7 +138,23 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let subagent_pill_height = if state.subagent_order.is_empty() { 0 } else { 1 };
+    let split_diff_active = matches!(
+        state.overlay,
+        Some(crate::state::Overlay::Diff { split_pane: true, .. })
+    ) && area.width >= 110
+        && area.height >= 8;
+    // On wide terminals, dock sub-agents into a dedicated right-hand sidebar (styled in purple)
+    // instead of a strip directly above the composer so typing clearly targets the main agent.
+    let subagent_sidebar_active = !state.subagent_order.is_empty()
+        && !state.inline_mode
+        && !split_diff_active
+        && area.width >= 110
+        && area.height >= 10;
+    let subagent_pill_height = if state.subagent_order.is_empty() || subagent_sidebar_active {
+        0
+    } else {
+        1
+    };
     let tasks_strip_height = if state.chat.tasks.is_empty() { 0 } else { 1 };
     let search_bar_height = if state.transcript_search.is_some() { 1 } else { 0 };
     let has_queued_strip = state.queued_prompt.is_some() || !state.queued_turn_items.is_empty();
@@ -203,26 +219,44 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         .split(area);
 
     draw_header(frame, chunks[0], state);
-    // When side-by-side split-pane `/diff` is active on a wide terminal, narrow the transcript
-    // viewport to the left half so chat actually reflows cleanly beside the diff pane.
-    let split_diff_active = matches!(
-        state.overlay,
-        Some(crate::state::Overlay::Diff { split_pane: true, .. })
-    ) && area.width >= 110
-        && area.height >= 8;
+    // When side-by-side split-pane `/diff` or the docked Sub-agents sidebar is active on a wide
+    // terminal, narrow the transcript viewport to the left side so chat reflows cleanly beside it.
     let transcript_area = if split_diff_active {
         let split_w = (area.width / 2).max(52).min(area.width);
         let left_w = area.width.saturating_sub(split_w).max(20);
+        state.subagent_sidebar_rect.set(Rect::default());
+        state.subagent_sidebar_rows.borrow_mut().clear();
+        Rect {
+            width: left_w,
+            ..chunks[1]
+        }
+    } else if subagent_sidebar_active {
+        let sidebar_w = (area.width / 3)
+            .clamp(32, 42)
+            .min(area.width.saturating_sub(44));
+        let left_w = area.width.saturating_sub(sidebar_w).max(20);
+        let sidebar_area = Rect {
+            x: chunks[1].x + left_w,
+            y: chunks[1].y,
+            width: sidebar_w,
+            height: chunks[1].height,
+        };
+        draw_subagent_sidebar(frame, sidebar_area, state);
         Rect {
             width: left_w,
             ..chunks[1]
         }
     } else {
+        state.subagent_sidebar_rect.set(Rect::default());
+        state.subagent_sidebar_rows.borrow_mut().clear();
         chunks[1]
     };
     draw_transcript(frame, transcript_area, state);
-    if !state.subagent_order.is_empty() {
+    if subagent_pill_height > 0 {
+        state.subagent_pill_rect.set(chunks[2]);
         draw_subagent_pill(frame, chunks[2], state);
+    } else {
+        state.subagent_pill_rect.set(Rect::default());
     }
     if !state.chat.tasks.is_empty() {
         draw_tasks_strip(frame, chunks[3], state);
@@ -239,7 +273,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     if !state.pending_images.is_empty() {
         draw_attachments_strip(frame, chunks[7], state);
     }
-    draw_composer(frame, chunks[8], state);
+    draw_composer(frame, chunks[8], state, subagent_sidebar_active);
     draw_footer(frame, chunks[9], state);
 
     let suggestions = state.slash_suggestions();
@@ -517,7 +551,9 @@ fn draw_subagent_pill(frame: &mut Frame, area: Rect, state: &AppState) {
 
     let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
     let (badge_icon, badge_color) = if running > 0 {
-        (spin, c_accent())
+        // Distinct violet/purple (`c_branch`) so sub-agents never share the teal (`c_accent`)
+        // color of the main Entropy composer directly below on narrow screens.
+        (spin, c_branch())
     } else if failed > 0 {
         ("◇", c_warn())
     } else {
@@ -543,7 +579,10 @@ fn draw_subagent_pill(frame: &mut Frame, area: Rect, state: &AppState) {
     let mut spans = vec![
         Span::raw(" "),
         Span::styled(
-            format!(" {badge_icon} {total} agent{} ", if total == 1 { "" } else { "s" }),
+            format!(
+                " {badge_icon} {total} sub-agent{} ",
+                if total == 1 { "" } else { "s" }
+            ),
             Style::default()
                 .fg(c_badge_fg())
                 .bg(badge_color)
@@ -565,15 +604,210 @@ fn draw_subagent_pill(frame: &mut Frame, area: Rect, state: &AppState) {
     }
     if !latest_label.is_empty() {
         spans.push(Span::styled(
-            format!(" · {}", truncate_inline(&latest_label, 36)),
+            format!(" · {}", truncate_inline(&latest_label, 34)),
             Style::default().fg(c_muted()),
         ));
     }
     spans.push(Span::styled(
         "  (Ctrl+A /agents)",
-        Style::default().fg(c_accent()),
+        Style::default().fg(c_branch()),
     ));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// Docked right-hand Sub-agents sidebar rendered on wide terminals (`width >= 110`) in distinct
+/// violet/purple (`c_branch`) so sub-agents are spatially and visually separated from the main
+/// Entropy conversation and composer.
+fn draw_subagent_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
+    state.subagent_sidebar_rect.set(area);
+    let mut hit_rows = state.subagent_sidebar_rows.borrow_mut();
+    hit_rows.clear();
+
+    if area.width < 12 || area.height < 4 {
+        return;
+    }
+
+    let total = state.subagent_order.len();
+    let mut running = 0usize;
+    let mut failed = 0usize;
+    for id in &state.subagent_order {
+        if let Some(sub) = state.active_subagents.get(id) {
+            if sub.is_running() {
+                running += 1;
+            } else if sub.status != "done" {
+                failed += 1;
+            }
+        }
+    }
+
+    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+    let (hdr_icon, accent_color) = if running > 0 {
+        (spin, c_branch())
+    } else if failed > 0 {
+        ("◇", c_warn())
+    } else {
+        ("◇", c_ok())
+    };
+    let title = if running > 0 {
+        format!(" {hdr_icon} Sub-agents ({running}/{total} active) ")
+    } else {
+        format!(" {hdr_icon} Sub-agents ({total}) ")
+    };
+
+    let block = Block::default()
+        .title_top(Line::from(Span::styled(
+            title,
+            Style::default()
+                .fg(accent_color)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_top(
+            Line::from(Span::styled(" Ctrl+A ", Style::default().fg(c_muted()))).right_aligned(),
+        )
+        .title_bottom(
+            Line::from(Span::styled(
+                " click to inspect · read-only ",
+                Style::default().fg(c_muted()),
+            ))
+            .right_aligned(),
+        )
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if running > 0 {
+            c_branch()
+        } else {
+            c_border_subtle()
+        }));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let inner_w = inner.width as usize;
+    let max_rows = inner.height as usize;
+
+    // Show running sub-agents first, then most recent completed ones so active work is always visible.
+    let mut ordered: Vec<usize> = (0..state.subagent_order.len()).collect();
+    ordered.sort_by_key(|&idx| {
+        let is_running = state
+            .active_subagents
+            .get(&state.subagent_order[idx])
+            .is_some_and(|s| s.is_running());
+        (if is_running { 0u8 } else { 1u8 }, std::cmp::Reverse(idx))
+    });
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut rendered_agents = 0usize;
+    for idx in ordered {
+        let Some(sub) = state.active_subagents.get(&state.subagent_order[idx]) else {
+            continue;
+        };
+        let remaining = max_rows.saturating_sub(lines.len());
+        if remaining < 2 {
+            break;
+        }
+        let y_start = inner.y + (lines.len() as u16);
+
+        let (st_icon, st_color) = if sub.is_running() {
+            (spin, c_branch())
+        } else if sub.status == "done" {
+            ("✓", c_ok())
+        } else if sub.status == "cancelled" {
+            ("■", c_warn())
+        } else {
+            ("✗", c_err())
+        };
+        let elapsed_s = (sub.elapsed_ms_now() as f64) / 1000.0;
+        let meta_str = if sub.tokens > 0 {
+            format!(" {elapsed_s:.0}s · {}", fmt_tokens(sub.tokens))
+        } else {
+            format!(" {elapsed_s:.0}s")
+        };
+        let clean_role = sanitize_terminal_text(&sub.role);
+        let role_budget = inner_w.saturating_sub(meta_str.width() + 4).max(6);
+        let role_shown = truncate_display(&clean_role, role_budget);
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{st_icon} "),
+                Style::default().fg(st_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                role_shown,
+                Style::default()
+                    .fg(if sub.is_running() { c_branch() } else { c_text_fg() })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(meta_str, Style::default().fg(c_muted())),
+        ]));
+
+        // Line 2: current running step if any, else the sub-agent's task title.
+        let active_step = sub
+            .steps
+            .iter()
+            .rev()
+            .find(|s| s.status == "running")
+            .or_else(|| sub.steps.last().filter(|_| sub.is_running()));
+        let subtitle = if let Some(step) = active_step {
+            format!("↳ {}", sanitize_terminal_text(&step.label()))
+        } else {
+            sanitize_terminal_text(&sub.title)
+        };
+        lines.push(Line::from(Span::styled(
+            format!("  {}", truncate_display(&subtitle, inner_w.saturating_sub(2))),
+            Style::default().fg(if sub.is_running() {
+                c_surface_fg()
+            } else {
+                c_muted()
+            }),
+        )));
+
+        // Optional Line 3: worktree patch badge or latest live streaming line if space allows.
+        let left_after = max_rows.saturating_sub(lines.len());
+        if left_after >= 1 {
+            if sub.patch_status.is_none() && sub.patch_path.is_some() && sub.patch_exists {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  {}",
+                        truncate_display("● worktree patch ready", inner_w.saturating_sub(2))
+                    ),
+                    Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+                )));
+            } else if sub.is_running()
+                && let Some(live) = sub.live_text.as_deref()
+                && let Some(last_line) = live.lines().rev().find(|l| !l.trim().is_empty())
+            {
+                let clean = sanitize_terminal_text(last_line.trim());
+                lines.push(Line::from(Span::styled(
+                    format!("  {}", truncate_display(&clean, inner_w.saturating_sub(2))),
+                    Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
+                )));
+            }
+        }
+
+        let y_end = inner.y + (lines.len() as u16);
+        hit_rows.push((y_start, y_end, idx));
+        rendered_agents += 1;
+
+        if lines.len() < max_rows {
+            lines.push(Line::default());
+        }
+    }
+
+    if rendered_agents < total && max_rows > 0 {
+        let more = total - rendered_agents;
+        let more_line = Line::from(Span::styled(
+            format!("  +{more} more (Ctrl+A)"),
+            Style::default().fg(c_branch()),
+        ));
+        if lines.len() >= max_rows {
+            lines.truncate(max_rows.saturating_sub(1));
+        }
+        lines.push(more_line);
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -601,6 +835,17 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
             Style::default()
                 .fg(c_badge_fg())
                 .bg(c_warn())
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if state.chat.goal.is_some() {
+        left.push(Span::raw(" "));
+        left.push(Span::styled(
+            " GOAL ",
+            Style::default()
+                .fg(c_badge_fg())
+                .bg(c_accent_alt())
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -643,6 +888,18 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
                     format!("  {spin} {total_secs:.1}s"),
                     Style::default().fg(c_accent()),
                 ));
+                if let Some(activity) = state.main_agent_activity()
+                    && let Some(label) = activity.header_label()
+                {
+                    let act_color = match activity {
+                        crate::state::MainAgentActivity::WaitingOnSubagents { .. } => c_branch(),
+                        crate::state::MainAgentActivity::WaitingApproval(_) => c_warn(),
+                        crate::state::MainAgentActivity::RunningTool { .. } => c_tool_accent(),
+                        _ => c_muted(),
+                    };
+                    left.push(Span::styled(" · ", Style::default().fg(c_border_subtle())));
+                    left.push(Span::styled(label, Style::default().fg(act_color)));
+                }
             }
         } else {
             left.push(Span::styled(format!("  {spin}"), Style::default().fg(c_accent())));
@@ -870,7 +1127,7 @@ pub(super) fn context_meter_bar(pct: u64, slots: usize) -> String {
 fn approval_action_rows(pending: &PendingApproval, has_feedback: bool, inner_w: usize) -> usize {
     if has_feedback {
         2
-    } else if pending.suggested_prefix().is_some() {
+    } else if pending.suggested_prefix_cached().is_some() {
         let est_cols: usize = if pending.name == "bash" { 96 } else { 84 };
         est_cols.div_ceil(inner_w.max(20)).max(1)
     } else {
@@ -884,7 +1141,7 @@ fn draw_approval_bar(
     pending: &PendingApproval,
     feedback_draft: Option<&str>,
 ) {
-    let summary = summarize_tool_args(&pending.name, &pending.arguments);
+    let summary = pending.summary();
     let action_spans = if let Some(draft) = feedback_draft {
         vec![
             Span::styled(
@@ -902,8 +1159,8 @@ fn draw_approval_bar(
             Span::styled("[y]", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
             Span::raw(" Allow  "),
         ];
-        if let Some(prefix) = pending.suggested_prefix() {
-            let short = truncate_inline(&prefix, 16);
+        if let Some(prefix) = pending.suggested_prefix_cached() {
+            let short = truncate_inline(prefix, 16);
             spans.push(Span::styled(
                 "[p]",
                 Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
@@ -945,7 +1202,7 @@ fn draw_approval_bar(
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
-        Span::raw(truncate_display(&summary, summary_budget.max(8))),
+        Span::raw(truncate_display(summary, summary_budget.max(8))),
     ])];
 
     // Show colored unified-diff preview lines before approving `edit` / `write` calls.
@@ -978,14 +1235,27 @@ fn draw_approval_bar(
     frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
 }
 
-fn draw_composer(frame: &mut Frame, area: Rect, state: &AppState) {
+fn draw_composer(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    subagent_sidebar_active: bool,
+) {
+    let has_running_subagents = state.running_subagent_count() > 0;
+    let has_compact_subagent_strip = !state.subagent_order.is_empty() && !subagent_sidebar_active;
     let (title, border_color) = if state.pending_approval.is_some() {
         (" Approval ", c_warn())
     } else if state.composer.text.starts_with('!') && !state.busy {
         (" Shell ! ", c_warn())
     } else if state.busy {
         (
-            if cfg!(target_os = "macos") {
+            if has_running_subagents {
+                if cfg!(target_os = "macos") {
+                    " Steer Entropy (main) · Opt+Enter follow-up "
+                } else {
+                    " Steer Entropy (main) · Alt+Enter follow-up "
+                }
+            } else if cfg!(target_os = "macos") {
                 " Steer · Opt+Enter follow-up "
             } else {
                 " Steer · Alt+Enter follow-up "
@@ -996,6 +1266,15 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &AppState) {
         (" Connecting… (Enter queues) ", c_border_focus())
     } else if state.plan_mode {
         (" Plan (read-only) ", c_warn())
+    } else if has_compact_subagent_strip {
+        (
+            " Prompt → Entropy (main) ",
+            if !state.composer.text.is_empty() {
+                c_border_focus()
+            } else {
+                c_border_subtle()
+            },
+        )
     } else if !state.composer.text.is_empty() {
         (" Prompt ", c_border_focus())
     } else {
@@ -1018,7 +1297,13 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &AppState) {
 
     if state.composer.text.is_empty() {
         let placeholder = if state.busy {
-            if cfg!(target_os = "macos") {
+            if has_running_subagents {
+                if cfg!(target_os = "macos") {
+                    "Message main Entropy agent (sub-agents run independently) · Opt+Enter follow-up…"
+                } else {
+                    "Message main Entropy agent (sub-agents run independently) · Alt+Enter follow-up…"
+                }
+            } else if cfg!(target_os = "macos") {
                 "Type to steer mid-turn · Opt+Enter to queue follow-up…"
             } else {
                 "Type to steer mid-turn · Alt+Enter to queue follow-up…"

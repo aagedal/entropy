@@ -104,6 +104,9 @@ impl HookConfig {
 pub enum PreToolHookOutcome {
     Allow,
     Block { reason: String },
+    /// The turn was cancelled before or while a `pre-tool` hook ran; callers must fail closed
+    /// (skip tool execution without emitting a hook-block error).
+    Cancelled,
 }
 
 /// Result of running `stop` hooks before an agent turn finishes.
@@ -163,7 +166,7 @@ impl HookRunner {
     ) -> PreToolHookOutcome {
         for hook in &self.hooks {
             if *cancel.borrow() {
-                return PreToolHookOutcome::Allow;
+                return PreToolHookOutcome::Cancelled;
             }
             if !hook.matches(HookEvent::PreTool, Some(tool_name)) {
                 continue;
@@ -175,7 +178,7 @@ impl HookRunner {
                 Ok(out) if out.exit_summary == "exit code 0" => {}
                 Ok(out) => {
                     if *cancel.borrow() {
-                        return PreToolHookOutcome::Allow;
+                        return PreToolHookOutcome::Cancelled;
                     }
                     let tail = hook_tail(&out.output);
                     let reason = if tail.is_empty() {
@@ -187,7 +190,7 @@ impl HookRunner {
                 }
                 Err(err) => {
                     if *cancel.borrow() {
-                        return PreToolHookOutcome::Allow;
+                        return PreToolHookOutcome::Cancelled;
                     }
                     return PreToolHookOutcome::Block {
                         reason: format!("pre-tool hook error: {err}"),
@@ -922,16 +925,16 @@ mod tests {
         }];
         let hr = HookRunner::new(hooks, Arc::clone(&runner) as Arc<dyn CommandRunner>);
 
-        // 1. Pre-cancelled turn must not spawn the hook and must not misreport as Block.
+        // 1. Pre-cancelled turn must not spawn the hook and must fail closed as Cancelled.
         let (tx_pre, rx_pre) = watch::channel(true);
         let _ = tx_pre;
         assert_eq!(
             hr.run_pre_tool_with_args("bash", None, Some("{}"), rx_pre).await,
-            PreToolHookOutcome::Allow
+            PreToolHookOutcome::Cancelled
         );
         assert!(!touched.exists(), "cancelled pre-tool hook must not spawn");
 
-        // 2. Cancelling while a pre-tool hook is running returns Allow (not Block) promptly.
+        // 2. Cancelling while a pre-tool hook is running returns Cancelled (not Allow/Block) promptly.
         let slow_hooks = vec![HookConfig {
             event: HookEvent::PreTool,
             command: "sleep 5 && exit 1".into(),
@@ -950,7 +953,7 @@ mod tests {
             .run_pre_tool_with_args("bash", None, Some("{}"), rx)
             .await;
         cancel_task.await.unwrap();
-        assert_eq!(outcome, PreToolHookOutcome::Allow);
+        assert_eq!(outcome, PreToolHookOutcome::Cancelled);
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "expected prompt cancellation, elapsed {:?}",

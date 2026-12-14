@@ -231,11 +231,12 @@ impl WireProtocol {
     /// (e.g. `/chat/completions`, `/messages`, `/responses`, `:streamGenerateContent`, or a native
     /// Gemini host), or `None` for bare base URLs that should fall back to preset lookup.
     pub fn explicit_from_endpoint_url(url: &str) -> Option<Self> {
-        let trimmed = url.trim().to_ascii_lowercase();
-        let path = trimmed
+        let trimmed = url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let path = lower
             .split('?')
             .next()
-            .unwrap_or(&trimmed)
+            .unwrap_or(&lower)
             .trim_end_matches('/');
         if path.ends_with("/chat/completions") {
             Some(Self::OpenAiCompletions)
@@ -245,7 +246,7 @@ impl WireProtocol {
             Some(Self::OpenAiResponses)
         } else if path.ends_with(":streamgeneratecontent")
             || path.ends_with(":generatecontent")
-            || (path.contains("generativelanguage.googleapis.com") && !path.contains("/openai"))
+            || is_native_gemini_url(trimmed)
         {
             Some(Self::GoogleGenAi)
         } else {
@@ -661,11 +662,10 @@ pub async fn fetch_models_with_timeout(
     let mut req = client.get(&url).timeout(timeout);
     let key = api_key.trim();
     if !key.is_empty() {
-        let lower_url = url.to_ascii_lowercase();
         // Google Gemini native `/v1beta/models` expects `x-goog-api-key` rather than Bearer auth.
-        if lower_url.contains("generativelanguage.googleapis.com") && !lower_url.contains("/openai/") {
+        if is_native_gemini_url(&url) {
             req = req.header("x-goog-api-key", key);
-        } else if lower_url.contains("api.anthropic.com") {
+        } else if is_anthropic_api_url(&url) {
             // Anthropic's `/v1/models` endpoint uses `x-api-key` + `anthropic-version`.
             req = req
                 .header("x-api-key", key)
@@ -678,12 +678,15 @@ pub async fn fetch_models_with_timeout(
         .send()
         .await
         .with_context(|| format!("couldn't reach {url}"))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        bail!("GET {url} returned {status}: {text}");
+    const MAX_MODELS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+    let status = resp.status();
+    let raw_bytes = read_bounded_response_bytes(resp, MAX_MODELS_RESPONSE_BYTES).await?;
+    if !status.is_success() {
+        let text = String::from_utf8_lossy(&raw_bytes);
+        bail!("GET {url} returned {status}: {}", crate::tools::clip(&text, 500));
     }
-    let body: Value = resp.json().await.context("invalid JSON from /v1/models")?;
+    let body: Value =
+        serde_json::from_slice(&raw_bytes).context("invalid JSON from /v1/models")?;
     if !is_models_list_payload(&body) {
         bail!("GET {url} returned JSON without a `data` or `models` model list");
     }
@@ -818,10 +821,65 @@ pub fn is_local_url(url: &str) -> bool {
         return false;
     };
     let lower = host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0" | "host.docker.internal"
-    ) || lower.ends_with(".local")
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        let is_loopback = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+        return is_loopback;
+    }
+    matches!(lower.as_str(), "localhost" | "host.docker.internal") || lower.ends_with(".local")
+}
+
+fn parsed_url_host(url: &str) -> Option<(String, String)> {
+    let parsed = reqwest::Url::parse(url.trim())
+        .or_else(|_| reqwest::Url::parse(&format!("https://{}", url.trim())))
+        .ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+    Some((host, path))
+}
+
+fn is_native_gemini_url(url: &str) -> bool {
+    let Some((host, path)) = parsed_url_host(url) else {
+        return false;
+    };
+    host == "generativelanguage.googleapis.com"
+        && !(path.contains("/openai/") || path.ends_with("/openai"))
+}
+
+fn is_anthropic_api_url(url: &str) -> bool {
+    parsed_url_host(url).is_some_and(|(host, _)| host == "api.anthropic.com")
+}
+
+async fn read_bounded_response_bytes(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
+    use futures_util::StreamExt;
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        bail!("HTTP response body exceeded {max_bytes} byte limit ({len} bytes)");
+    }
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("reading HTTP response body")?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("HTTP response body exceeded {max_bytes} byte limit");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 /// Best-effort USD pricing lookup for common cloud API models.

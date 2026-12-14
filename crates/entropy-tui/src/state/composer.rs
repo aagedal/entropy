@@ -31,7 +31,7 @@ fn history_file_path() -> Option<PathBuf> {
 struct ComposerSnapshot {
     text: String,
     cursor: usize,
-    pasted_blocks: Vec<(String, String)>,
+    pasted_blocks: Vec<(String, std::sync::Arc<str>)>,
 }
 
 #[derive(Debug, Default)]
@@ -58,7 +58,7 @@ pub struct Composer {
     undo_stack: Vec<ComposerSnapshot>,
     redo_stack: Vec<ComposerSnapshot>,
     /// Collapsed large-paste chips (`[Pasted #1 · 42 lines]` -> full text), expanded on submit or `$EDITOR`.
-    pasted_blocks: Vec<(String, String)>,
+    pasted_blocks: Vec<(String, std::sync::Arc<str>)>,
     next_paste_id: usize,
     text_gen: u64,
     layout_cache: RefCell<ComposerLayoutCache>,
@@ -188,7 +188,8 @@ impl Composer {
                 self.next_paste_id,
                 if line_count == 1 { "" } else { "s" }
             );
-            self.pasted_blocks.push((chip.clone(), normalized));
+            self.pasted_blocks
+                .push((chip.clone(), std::sync::Arc::<str>::from(normalized)));
             self.text.insert_str(self.cursor, &chip);
             self.cursor += chip.len();
             self.history_idx = None;
@@ -894,8 +895,9 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("provider", "[name]", PROVIDER_CMD_DESC, false),
     ("model", "[id]", MODEL_CMD_DESC, false),
     ("plan", "", "Toggle read-only Plan mode vs Build mode (Shift+Tab)", false),
+    ("goal", "<objective|status|clear>", "Autonomous Goal mode: work thoroughly & verify until complete", true),
     ("status", "", "Open tabbed live status panel (overview, context/cost, sandbox, tools)", false),
-    ("context", "", "Show live context token breakdown & thresholds", false),
+    ("context", "[text]", "Open visual context window breakdown & auto-compact gauge", false),
     ("connect", "[target] [key]", "Connect to local, preset (openai/anthropic/openrouter/...), profile, or URL", false),
     ("agents", "", "Inspect, navigate, or cancel sub-agents (Ctrl+A)", false),
     ("diff", "[args]", "Show colored working-tree git diff", false),
@@ -1028,6 +1030,11 @@ const COPY_OPTIONS: &[(&str, &str)] = &[
     ("code", "Open picker filtered to all fenced code blocks"),
     ("last", "Copy the last assistant response immediately (Ctrl+O)"),
     ("all", "Open picker showing all snippets, commands, outputs & replies"),
+];
+
+const GOAL_OPTIONS: &[(&str, &str)] = &[
+    ("status", "Show active goal, step budget, and task checklist progress"),
+    ("clear", "Clear active goal and return to normal turn mode"),
 ];
 
 impl AppState {
@@ -1398,6 +1405,20 @@ impl AppState {
                             arg_hint: String::new(),
                             description: (*desc).to_string(),
                             badge: Some("Copy".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "goal" => {
+                    return GOAL_OPTIONS
+                        .iter()
+                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/goal {opt}"),
+                            label: format!("/goal {opt}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some("Goal".into()),
                             needs_more_input: false,
                         })
                         .collect();

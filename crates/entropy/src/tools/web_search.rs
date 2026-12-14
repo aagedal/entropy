@@ -739,11 +739,15 @@ pub(crate) fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<Searc
             let s_after = &region[sp..];
             if let Some(gt) = s_after.find('>') {
                 let inner = &s_after[gt + 1..];
-                let mut end = inner
-                    .find("</a>")
-                    .or_else(|| inner.find("</div>"))
-                    .or_else(|| inner.find("</span>"))
-                    .unwrap_or_else(|| inner.len().min(600));
+                let mut end = [
+                    inner.find("</a>"),
+                    inner.find("</div>"),
+                    inner.find("</span>"),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or_else(|| inner.len().min(600));
                 while end > 0 && !inner.is_char_boundary(end) {
                     end -= 1;
                 }

@@ -4,16 +4,112 @@ use std::path::Path;
 use std::sync::Arc;
 
 use entropy::{
-    ApprovalPolicy, ContextBudget, EntropyConfig, ImportSource, LspManager, MAX_MEMORY_CHARS,
-    ModelInfo, PROJECT_MEMORY_FILE, ReasoningEffort, ReasoningSummary, SandboxMode,
-    SandboxedShellRunner, WireProtocol, WorkspaceTrustStatus, WorkspaceTrustStore,
-    append_project_memory, apply_imports_to_config, clear_project_memory, config_sha256_hex,
-    context, discover_imports, format_usd, load_project_memory, project_memory_path, skills,
+    ApprovalPolicy, CommandRunner, ContextBudget, CustomToolRegistry, DEFAULT_WEB_FETCH_MAX_CHARS,
+    DEFAULT_WEB_SEARCH_MAX_CHARS, DefaultSubagentHandler, EntropyConfig, ImportSource,
+    LocalShellRunner, LspManager, MAX_MEMORY_CHARS, ModelInfo, PROJECT_MEMORY_FILE,
+    ReasoningEffort, ReasoningSummary, SandboxMode, SandboxedShellRunner, SubagentCapabilities,
+    SubagentHandler, ToolProvider, WebFetchProvider, WebSearchProvider, WireProtocol, Workspace,
+    WorkspaceFolder, WorkspaceTrustStatus, WorkspaceTrustStore, append_project_memory,
+    apply_imports_to_config, clear_project_memory, config_sha256_hex, context, discover_imports,
+    format_usd, load_project_memory, project_memory_path, skills,
 };
 use serde_json::json;
 
 use super::{AppState, CommandAction, Overlay, approval_label, fmt_duration_ms};
 use crate::connect::ConnectionSpec;
+
+/// Applies `conn`'s provider/profile/endpoint/model fields onto `to_save`, preserving auto-detect
+/// mode (by clearing any previously pinned endpoint) and never carrying old credentials across
+/// endpoint changes.
+pub(crate) fn apply_connection_to_config(
+    conn: &crate::connect::Connection,
+    to_save: &mut EntropyConfig,
+) {
+    if conn.auto_detected {
+        // Preserve auto-detect mode instead of pinning whichever local server
+        // happened to respond (or an offline fallback) into global config.toml.
+        if to_save.profile.is_some()
+            || to_save.provider.is_some()
+            || to_save.base_url.is_some()
+        {
+            to_save.api_key = None;
+            to_save.api_key_env = None;
+        }
+        to_save.profile = None;
+        to_save.provider = None;
+        to_save.base_url = None;
+        to_save.wire = None;
+        to_save.model = None;
+        to_save.context_window = None;
+    } else {
+        let endpoint_changed = to_save.profile != conn.profile
+            || to_save.provider != conn.provider
+            || (conn.profile.is_none()
+                && conn.provider.is_none()
+                && to_save.base_url.as_deref() != Some(conn.base_url.as_str()));
+        to_save.profile = None;
+        to_save.provider = None;
+        to_save.base_url = None;
+        to_save.wire = None;
+        if endpoint_changed {
+            // Never carry an old provider's secret key or env var over to a different endpoint.
+            to_save.api_key = None;
+            to_save.api_key_env = None;
+        }
+        if let Some(profile) = &conn.profile {
+            to_save.profile = Some(profile.clone());
+            // Only record top-level `model`/`context_window` overrides when they diverge from the
+            // named profile's own settings, so editing `[profiles.<name>]` later isn't shadowed.
+            let prof_cfg = to_save.profiles.get(profile);
+            let prof_model = prof_cfg.and_then(|p| p.model.as_deref());
+            if !conn.model.is_empty() && prof_model != Some(conn.model.as_str()) {
+                to_save.model = Some(conn.model.clone());
+            } else {
+                to_save.model = None;
+            }
+            let prof_ctx = prof_cfg
+                .and_then(|p| p.context_window)
+                .or_else(|| entropy::infer_context_window(&conn.model))
+                .unwrap_or(crate::connect::DEFAULT_CONTEXT_WINDOW);
+            to_save.context_window = (conn.context_window != prof_ctx).then_some(conn.context_window);
+        } else {
+            if let Some(provider) = &conn.provider {
+                to_save.provider = Some(provider.clone());
+                if let Some(env) = &conn.api_key_env {
+                    to_save.api_key_env = Some(env.clone());
+                }
+            } else if !conn.base_url.is_empty() {
+                to_save.base_url = Some(conn.base_url.clone());
+                if conn.wire != WireProtocol::OpenAiCompletions {
+                    to_save.wire = Some(conn.wire);
+                }
+                if let Some(env) = &conn.api_key_env {
+                    to_save.api_key_env = Some(env.clone());
+                }
+            }
+            if !conn.model.is_empty() {
+                to_save.model = Some(conn.model.clone());
+            } else {
+                to_save.model = None;
+            }
+            to_save.context_window = (conn.context_window
+                != crate::connect::DEFAULT_CONTEXT_WINDOW)
+                .then_some(conn.context_window);
+        }
+    }
+}
+
+/// Applies `conn`'s reasoning preferences onto `to_save`.
+pub(crate) fn apply_reasoning_to_config(
+    conn: &crate::connect::Connection,
+    to_save: &mut EntropyConfig,
+) {
+    to_save.reasoning_effort = (conn.reasoning_effort != ReasoningEffort::Auto)
+        .then_some(conn.reasoning_effort);
+    to_save.first_step_effort = conn.first_step_effort;
+    to_save.reasoning_summary = (conn.reasoning_summary != ReasoningSummary::Auto)
+        .then_some(conn.reasoning_summary);
+}
 
 impl AppState {
     /// Saves current TUI defaults to the given global config path (e.g. `~/.config/entropy/config.toml`).
@@ -37,63 +133,7 @@ impl AppState {
         } else {
             EntropyConfig::default()
         };
-        if self.connection.auto_detected {
-            // Preserve auto-detect mode instead of pinning whichever local server
-            // happened to respond (or an offline fallback) into global config.toml.
-            if to_save.profile.is_some()
-                || to_save.provider.is_some()
-                || to_save.base_url.is_some()
-            {
-                to_save.api_key = None;
-                to_save.api_key_env = None;
-            }
-            to_save.profile = None;
-            to_save.provider = None;
-            to_save.base_url = None;
-            to_save.wire = None;
-            to_save.model = None;
-            to_save.context_window = None;
-        } else {
-            let endpoint_changed = to_save.profile != self.connection.profile
-                || to_save.provider != self.connection.provider
-                || (self.connection.profile.is_none()
-                    && self.connection.provider.is_none()
-                    && to_save.base_url.as_deref()
-                        != Some(self.connection.base_url.as_str()));
-            to_save.profile = None;
-            to_save.provider = None;
-            to_save.base_url = None;
-            to_save.wire = None;
-            if endpoint_changed {
-                // Never carry an old provider's secret key or env var over to a different endpoint.
-                to_save.api_key = None;
-                to_save.api_key_env = None;
-            }
-            if let Some(profile) = &self.connection.profile {
-                to_save.profile = Some(profile.clone());
-            } else if let Some(provider) = &self.connection.provider {
-                to_save.provider = Some(provider.clone());
-                if let Some(env) = &self.connection.api_key_env {
-                    to_save.api_key_env = Some(env.clone());
-                }
-            } else if !self.connection.base_url.is_empty() {
-                to_save.base_url = Some(self.connection.base_url.clone());
-                if self.connection.wire != WireProtocol::OpenAiCompletions {
-                    to_save.wire = Some(self.connection.wire);
-                }
-                if let Some(env) = &self.connection.api_key_env {
-                    to_save.api_key_env = Some(env.clone());
-                }
-            }
-            if !self.connection.model.is_empty() {
-                to_save.model = Some(self.connection.model.clone());
-            } else {
-                to_save.model = None;
-            }
-            to_save.context_window = (self.connection.context_window
-                != crate::connect::DEFAULT_CONTEXT_WINDOW)
-                .then_some(self.connection.context_window);
-        }
+        apply_connection_to_config(&self.connection, &mut to_save);
         to_save.approvals = Some(
             match self.approvals {
                 ApprovalPolicy::Commands => "commands",
@@ -103,11 +143,7 @@ impl AppState {
             .to_string(),
         );
         to_save.sandbox = Some(self.sandbox.config_value().to_string());
-        to_save.reasoning_effort = (self.connection.reasoning_effort != ReasoningEffort::Auto)
-            .then_some(self.connection.reasoning_effort);
-        to_save.first_step_effort = self.connection.first_step_effort;
-        to_save.reasoning_summary = (self.connection.reasoning_summary != ReasoningSummary::Auto)
-            .then_some(self.connection.reasoning_summary);
+        apply_reasoning_to_config(&self.connection, &mut to_save);
         to_save.show_thinking = Some(self.show_thinking);
         to_save.expand_tools = Some(self.expand_tools);
         if self.config.theme.is_some() {
@@ -462,44 +498,280 @@ impl AppState {
             Err(e) => self.push_notice(format!("Couldn't save project config: {e:#}"), true),
         }
     }
+}
 
-    /// Computes a local, zero-LLM-call context token breakdown for `/context`.
-    pub fn context_breakdown(&self) -> String {
+/// Accurate component-level context window breakdown for `/context` and `/status`.
+#[derive(Debug, Clone)]
+pub struct ContextBreakdown {
+    pub context_window: u64,
+    pub compact_threshold: u64,
+    pub compact_ratio: f32,
+    pub prune_threshold: u64,
+    pub prune_ratio: f32,
+    pub prune_target_ratio: f32,
+    pub bg_compact_threshold: Option<u64>,
+    /// Core system prompt (+ trusted SYSTEM/APPEND_SYSTEM + active `/goal` directive).
+    pub system_prompt_tokens: u64,
+    /// Project instructions (`AGENTS.md`/`CLAUDE.md`) + user/project `MEMORY.md`.
+    pub memory_and_rules_tokens: u64,
+    /// Token estimate of `.entropy/MEMORY.md` alone (for legacy text notes/tests).
+    pub project_memory_tokens: u64,
+    /// Serialized token estimate of all exposed tool JSON schemas.
+    pub tool_definitions_tokens: u64,
+    pub tool_count: usize,
+    pub mcp_tool_count: usize,
+    /// Progressive-disclosure `<available_skills>` section in the system prompt.
+    pub skills_tokens: u64,
+    pub skills_count: usize,
+    /// Active user + assistant messages (including compaction summary, excluding `role: "tool"`).
+    pub conversation_tokens: u64,
+    pub conversation_messages: usize,
+    /// Active `role: "tool"` messages (reflecting any pruned stubs).
+    pub tool_outputs_tokens: u64,
+    pub tool_output_messages: usize,
+    /// Effective used tokens (`max(usage_used, estimated_total_tokens)`).
+    pub used_tokens: u64,
+    /// True when `used_tokens` reflects server-reported `usage.prompt_tokens`.
+    pub used_is_reported: bool,
+    /// Remaining headroom before `compact_threshold`.
+    pub free_space_tokens: u64,
+    /// Reserved compaction buffer (`context_window - compact_threshold`, or remaining window if past threshold).
+    pub compaction_buffer_tokens: u64,
+}
+
+fn estimate_str_tokens(s: &str) -> u64 {
+    if s.is_empty() {
+        0
+    } else {
+        context::estimate_value_tokens(&serde_json::Value::String(s.to_string()))
+    }
+}
+
+impl AppState {
+    /// Computes an accurate, zero-LLM-call component breakdown of the active context window.
+    pub fn compute_context_breakdown(&self) -> ContextBreakdown {
         let budget = ContextBudget::for_window_and_wire(
             self.connection.context_window,
             self.connection.wire,
         )
         .with_compaction_buffer(self.config.compaction.buffer.as_deref());
-        let active = context::active_messages(&self.chat);
+
         let mut prompt_cfg = entropy::PromptConfig::local(
             &self.project_name,
             self.workspace_root.clone(),
             "shell",
         );
+        if self.sandbox.is_enabled() {
+            prompt_cfg.internet = self.sandbox.allows_network();
+            prompt_cfg.environment_note = Some(format!(
+                "Environment: commands run in an OS sandbox (writes confined to workspace + temp, credentials blocked; internet {}).",
+                if self.sandbox.allows_network() { "on" } else { "off" }
+            ));
+        }
         prompt_cfg.edits = self.capabilities.edits;
         prompt_cfg.commands = self.capabilities.bash;
         prompt_cfg.subagents = self.capabilities.subagents;
         prompt_cfg.trust_project_prompts = self.is_workspace_trusted();
         prompt_cfg.skills = self.skills.clone();
-        let system_val = json!({ "role": "system", "content": entropy::prompt::build(&prompt_cfg) });
-        let sys_toks = context::estimate_value_tokens(&system_val);
-        let mem_note = load_project_memory(&self.workspace_root)
-            .map(|m| {
-                format!(
-                    " (incl. memory ~{})",
-                    context::estimate_value_tokens(&serde_json::Value::String(m))
-                )
-            })
-            .unwrap_or_default();
-        let msg_toks: u64 = active.iter().map(context::estimate_value_tokens).sum();
-        let tool_toks: u64 = if self.plan_mode { 360 } else { 620 }
-            + self.mcp_manager.as_ref().map_or(0, |m| {
-                let n = m.tool_count();
-                if n > entropy::LAZY_MCP_THRESHOLD { 120 } else { (n as u64) * 90 }
-            });
-        let est_total = sys_toks + msg_toks + tool_toks;
-        let used = self.usage_used.max(est_total);
-        let pct = ((used as f64 / budget.context_window as f64) * 100.0).round() as u64;
+        prompt_cfg.goal = self.chat.goal.clone();
+
+        let pb = entropy::prompt::build_breakdown(&prompt_cfg);
+        let mut system_prompt_tokens = context::estimate_value_tokens(
+            &json!({ "role": "system", "content": pb.system_prompt }),
+        )
+        .saturating_add(estimate_str_tokens(&pb.goal));
+        let mut memory_and_rules_tokens =
+            estimate_str_tokens(&pb.project_instructions).saturating_add(estimate_str_tokens(&pb.memory));
+        let project_memory_tokens = load_project_memory(&self.workspace_root)
+            .map_or(0, |m| context::estimate_value_tokens(&serde_json::Value::String(m)));
+        let mut skills_tokens = estimate_str_tokens(&pb.skills);
+
+        // Compute actual exposed tool definitions (built-in + subagent + web + custom + MCP).
+        let shell_runner: Option<Arc<dyn CommandRunner>> = self
+            .capabilities
+            .bash
+            .then(|| Arc::new(LocalShellRunner::new(&self.workspace_root)) as Arc<dyn CommandRunner>);
+        let folders = vec![WorkspaceFolder {
+            path: self.workspace_root.clone(),
+            writable: self.capabilities.edits,
+        }];
+        let mut tool_defs: Vec<serde_json::Value> =
+            Workspace::new(&folders, shell_runner.clone(), self.capabilities.edits)
+                .map(|ws| ws.definitions())
+                .unwrap_or_default();
+        if self.capabilities.subagents {
+            let sub = DefaultSubagentHandler {
+                project_name: self.project_name.clone(),
+                folders,
+                endpoint: self.connection.endpoint(),
+                observer: None,
+                persistence: Some(entropy::SubagentPersistence {
+                    store: self.store.clone(),
+                    project_id: self.project_id.clone(),
+                }),
+                sessions: None,
+                max_steps: self.config.subagent.max_steps,
+                max_tokens: self.config.subagent.max_tokens,
+                max_duration_secs: self.config.subagent.max_duration_secs,
+                lsp: None,
+                capabilities: SubagentCapabilities {
+                    runner: shell_runner.clone(),
+                    sandbox: self.sandbox,
+                    sandbox_writable_paths: Vec::new(),
+                    allow_worktree: self.capabilities.edits,
+                    rules: self.config.permissions.clone(),
+                    secret_env_vars: Vec::new(),
+                },
+            };
+            tool_defs.push(sub.tool_definition());
+        }
+        if self.config.web_fetch == Some(true) && self.sandbox.allows_network() {
+            let cap = entropy::inline_output_cap(budget.context_window)
+                .min(DEFAULT_WEB_FETCH_MAX_CHARS);
+            tool_defs.extend(WebFetchProvider::new(cap).definitions());
+        }
+        if self.config.web_search.is_enabled() && self.sandbox.allows_network() {
+            let cap = entropy::inline_output_cap(budget.context_window)
+                .min(DEFAULT_WEB_SEARCH_MAX_CHARS);
+            tool_defs.extend(WebSearchProvider::from_config(&self.config.web_search, cap).definitions());
+        }
+        if !self.config.tools.is_empty()
+            && let Some(runner) = shell_runner
+        {
+            tool_defs.extend(CustomToolRegistry::new(self.config.tools.clone(), runner).definitions());
+        }
+        let mut mcp_tool_count = 0usize;
+        let allow_mcp = (self.capabilities.edits || self.capabilities.bash)
+            && self.sandbox.allows_network();
+        if allow_mcp
+            && let Some(mcp) = &self.mcp_manager
+            && mcp.tool_count() > 0
+        {
+            mcp_tool_count = mcp.tool_count();
+            tool_defs.extend(mcp.definitions());
+        }
+        let tool_count = tool_defs.len();
+        let mut tool_definitions_tokens: u64 = tool_defs
+            .iter()
+            .map(context::estimate_value_tokens)
+            .sum();
+
+        // Split active conversation into user/assistant messages vs `role: "tool"` outputs.
+        let active = context::active_messages(&self.chat);
+        let mut conversation_tokens = 0u64;
+        let mut conversation_messages = 0usize;
+        let mut tool_outputs_tokens = 0u64;
+        let mut tool_output_messages = 0usize;
+        for msg in &active {
+            let toks = context::estimate_value_tokens(msg);
+            if msg.get("role").and_then(serde_json::Value::as_str) == Some("tool") {
+                tool_outputs_tokens = tool_outputs_tokens.saturating_add(toks);
+                tool_output_messages += 1;
+            } else {
+                conversation_tokens = conversation_tokens.saturating_add(toks);
+                conversation_messages += 1;
+            }
+        }
+
+        let estimated_total_tokens = system_prompt_tokens
+            .saturating_add(memory_and_rules_tokens)
+            .saturating_add(tool_definitions_tokens)
+            .saturating_add(skills_tokens)
+            .saturating_add(conversation_tokens)
+            .saturating_add(tool_outputs_tokens);
+        let used_is_reported = self.usage_used > estimated_total_tokens;
+        let used_tokens = self.usage_used.max(estimated_total_tokens);
+
+        // When the server reported more prompt tokens than our local heuristic (e.g. non-ASCII
+        // tokenization or image patches), scale non-zero categories proportionally so every row
+        // and the bar sum coherently to `used_tokens`.
+        if used_is_reported && estimated_total_tokens > 0 {
+            let scale = used_tokens as f64 / estimated_total_tokens as f64;
+            let mut vals = [
+                system_prompt_tokens,
+                memory_and_rules_tokens,
+                tool_definitions_tokens,
+                skills_tokens,
+                conversation_tokens,
+                tool_outputs_tokens,
+            ];
+            let mut scaled_sum = 0u64;
+            let mut largest_idx = 0usize;
+            let mut largest_val = 0u64;
+            for (i, v) in vals.iter_mut().enumerate() {
+                if *v > 0 {
+                    *v = ((*v as f64) * scale).round().max(1.0) as u64;
+                    scaled_sum = scaled_sum.saturating_add(*v);
+                    if *v > largest_val {
+                        largest_val = *v;
+                        largest_idx = i;
+                    }
+                }
+            }
+            if scaled_sum < used_tokens {
+                vals[largest_idx] = vals[largest_idx].saturating_add(used_tokens - scaled_sum);
+            } else if scaled_sum > used_tokens {
+                vals[largest_idx] = vals[largest_idx].saturating_sub(scaled_sum - used_tokens);
+            }
+            system_prompt_tokens = vals[0];
+            memory_and_rules_tokens = vals[1];
+            tool_definitions_tokens = vals[2];
+            skills_tokens = vals[3];
+            conversation_tokens = vals[4];
+            tool_outputs_tokens = vals[5];
+        }
+
+        let compact_threshold = budget.compact_threshold();
+        let free_space_tokens = compact_threshold.saturating_sub(used_tokens);
+        let compaction_buffer_tokens = budget
+            .context_window
+            .saturating_sub(used_tokens.max(compact_threshold));
+
+        ContextBreakdown {
+            context_window: budget.context_window,
+            compact_threshold,
+            compact_ratio: budget.compact_ratio,
+            prune_threshold: budget.prune_threshold(),
+            prune_ratio: budget.prune_ratio,
+            prune_target_ratio: budget.prune_target_ratio,
+            bg_compact_threshold: self
+                .config
+                .compaction
+                .background_enabled()
+                .then_some(budget.background_compact_threshold()),
+            system_prompt_tokens,
+            memory_and_rules_tokens,
+            project_memory_tokens,
+            tool_definitions_tokens,
+            tool_count,
+            mcp_tool_count,
+            skills_tokens,
+            skills_count: self.skills.len(),
+            conversation_tokens,
+            conversation_messages,
+            tool_outputs_tokens,
+            tool_output_messages,
+            used_tokens,
+            used_is_reported,
+            free_space_tokens,
+            compaction_buffer_tokens,
+        }
+    }
+
+    /// Computes a local, zero-LLM-call text context token breakdown (for `/context text` and tests).
+    pub fn context_breakdown(&self) -> String {
+        let bd = self.compute_context_breakdown();
+        let sys_toks = bd.system_prompt_tokens + bd.memory_and_rules_tokens + bd.skills_tokens;
+        let mem_note = if bd.project_memory_tokens > 0 {
+            format!(" (incl. memory ~{})", bd.project_memory_tokens)
+        } else {
+            String::new()
+        };
+        let msg_toks = bd.conversation_tokens + bd.tool_outputs_tokens;
+        let active_msgs = bd.conversation_messages + bd.tool_output_messages;
+        let tool_toks = bd.tool_definitions_tokens;
+        let used = bd.used_tokens;
+        let pct = ((used as f64 / bd.context_window as f64) * 100.0).round() as u64;
         let mode = if self.plan_mode { "Plan (read-only)" } else { "Build" };
         let compacted = self
             .chat
@@ -645,29 +917,34 @@ impl AppState {
         } else {
             String::new()
         };
-        let bg_compact_note = if self.config.compaction.background_enabled() {
-            format!(" · bg @ {}", budget.background_compact_threshold())
-        } else {
-            String::new()
-        };
+        let bg_compact_note = bd
+            .bg_compact_threshold
+            .map(|t| format!(" · bg @ {t}"))
+            .unwrap_or_default();
         format!(
             "Context: ~{used}/{} tok ({pct}%) · mode: {mode} · think: {} · sandbox: {}{profile_note}\n\
              Endpoint: {} ({} · {}) · model: {}{profile_line}{subagent_line}\n\
-             Breakdown: system ~{sys_toks}{mem_note} · tools ~{tool_toks} · active msgs ({}) ~{msg_toks}{cache_line}{telemetry_line}\n\
+             Breakdown: system ~{sys_toks}{mem_note} · tools ({}) ~{tool_toks} · skills ({}) ~{} · msgs ({active_msgs}) ~{msg_toks} (conv ~{} · tool out ~{}) · free ~{} · compact buf ~{}{cache_line}{telemetry_line}\n\
              Thresholds: prune @ {} ({:.0}% → {:.0}%) · auto-compact @ {} ({:.0}%){bg_compact_note} · history: {compacted}{prune_note}",
-            budget.context_window,
+            bd.context_window,
             self.connection.reasoning_effort.config_value(),
             self.sandbox.config_value(),
             self.connection.source_label,
             self.connection.base_url,
             self.connection.wire.label(),
             if self.connection.model.is_empty() { "(none)" } else { &self.connection.model },
-            active.len(),
-            budget.prune_threshold(),
-            budget.prune_ratio * 100.0,
-            budget.prune_target_ratio * 100.0,
-            budget.compact_threshold(),
-            budget.compact_ratio * 100.0,
+            bd.tool_count,
+            bd.skills_count,
+            bd.skills_tokens,
+            bd.conversation_tokens,
+            bd.tool_outputs_tokens,
+            bd.free_space_tokens,
+            bd.compaction_buffer_tokens,
+            bd.prune_threshold,
+            bd.prune_ratio * 100.0,
+            bd.prune_target_ratio * 100.0,
+            bd.compact_threshold,
+            bd.compact_ratio * 100.0,
         )
     }
 
@@ -971,9 +1248,73 @@ impl AppState {
                 }
             }
             "context" | "ctx" => {
-                let report = self.context_breakdown();
-                self.push_notice(report, false);
+                if rest.eq_ignore_ascii_case("text") || rest.eq_ignore_ascii_case("--text") {
+                    let report = self.context_breakdown();
+                    self.push_notice(report, false);
+                } else {
+                    self.overlay = Some(Overlay::Context {
+                        breakdown: Box::new(self.compute_context_breakdown()),
+                        scroll: 0,
+                    });
+                }
                 CommandAction::None
+            }
+            "goal" => {
+                let arg = rest.trim();
+                if arg.is_empty() || arg.eq_ignore_ascii_case("status") {
+                    if let Some(goal) = self.chat.goal.as_deref() {
+                        let done = self
+                            .chat
+                            .tasks
+                            .iter()
+                            .filter(|t| t.status == entropy::TaskStatus::Done)
+                            .count();
+                        let task_note = if self.chat.tasks.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · tasks {done}/{} done", self.chat.tasks.len())
+                        };
+                        self.push_notice(
+                            format!(
+                                "Active goal: {goal}{task_note}\nStep budget: up to {} steps · run `/goal clear` to exit Goal mode.",
+                                self.max_steps.max(entropy::GOAL_MAX_STEPS),
+                            ),
+                            false,
+                        );
+                    } else {
+                        self.push_notice(
+                            "No active goal. Start autonomous Goal mode with `/goal <objective>` (keeps working & verifying until complete).",
+                            false,
+                        );
+                    }
+                    CommandAction::None
+                } else if matches!(
+                    arg.to_ascii_lowercase().as_str(),
+                    "clear" | "stop" | "off" | "cancel" | "done"
+                ) {
+                    if self.chat.goal.take().is_some() {
+                        if !self.chat.messages.is_empty() {
+                            let _ = self.store.save(&mut self.chat);
+                        }
+                        self.push_notice("Cleared active goal (returned to normal mode).", false);
+                    } else {
+                        self.push_notice("No active goal to clear.", false);
+                    }
+                    CommandAction::None
+                } else {
+                    self.chat.goal = Some(arg.to_string());
+                    if !self.chat.messages.is_empty() {
+                        let _ = self.store.save(&mut self.chat);
+                    }
+                    self.push_notice(
+                        format!(
+                            "Goal mode active (up to {} steps; verifies completion before stopping): {arg}",
+                            self.max_steps.max(entropy::GOAL_MAX_STEPS),
+                        ),
+                        false,
+                    );
+                    CommandAction::SendPrompt(arg.to_string())
+                }
             }
             "provider" | "providers" | "profile" | "profiles" => {
                 if rest.is_empty() {
@@ -986,6 +1327,7 @@ impl AppState {
                     let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key);
                     self.connection.connecting = true;
                     self.pin_after_connect = false;
+                    self.persist_after_connect = true;
                     let label = spec
                         .label
                         .clone()
@@ -1524,6 +1866,7 @@ impl AppState {
                 let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key);
                 self.connection.connecting = true;
                 self.pin_after_connect = false;
+                self.persist_after_connect = true;
                 if let Some(t) = target {
                     self.push_notice(format!("Connecting to {t}…"), false);
                 } else {
@@ -1689,12 +2032,14 @@ impl AppState {
                         "clear" | "unset" | "reset"
                     ) {
                         self.connection.first_step_effort = None;
+                        self.persist_reasoning_settings();
                         self.push_notice(
                             "Cleared first-step reasoning override (all steps use the main reasoning budget).",
                             false,
                         );
                     } else if let Some(effort) = ReasoningEffort::parse(first_arg) {
                         self.connection.first_step_effort = Some(effort);
+                        self.persist_reasoning_settings();
                         self.push_notice(
                             format!(
                                 "First-step reasoning budget set to `{}` (follow-up tool steps use `{}`).",
@@ -1724,6 +2069,7 @@ impl AppState {
                         );
                     } else if let Some(summary) = ReasoningSummary::parse(sum_arg) {
                         self.connection.reasoning_summary = summary;
+                        self.persist_reasoning_settings();
                         self.push_notice(
                             format!("Responses reasoning summary set to `{}`.", summary.config_value()),
                             false,
@@ -1736,6 +2082,7 @@ impl AppState {
                     }
                 } else if let Some(effort) = ReasoningEffort::parse(rest) {
                     self.connection.reasoning_effort = effort;
+                    self.persist_reasoning_settings();
                     self.push_notice(
                         format!("Reasoning budget set to `{}`.", effort.config_value()),
                         false,

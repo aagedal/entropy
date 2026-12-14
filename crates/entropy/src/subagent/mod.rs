@@ -618,8 +618,44 @@ pub async fn run_subagent_loop_with_budget(
 
 /// Full-featured sub-agent runner supporting [`SubagentMode::ReadOnly`], [`SubagentMode::Verify`]
 /// (shell verification), and [`SubagentMode::Worktree`] (isolated ephemeral git worktree edits).
+///
+/// Heap-pins the inner sub-agent state machine so callers do not embed a ~20 KiB future inline.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_subagent_loop_with_capabilities(
+    project_name: &str,
+    parent_chat_id: &str,
+    folders: &[WorkspaceFolder],
+    endpoint: &ModelEndpoint,
+    model_label: &str,
+    req: &SubagentRequest,
+    parent_cancel: watch::Receiver<bool>,
+    subagent_cancel: watch::Receiver<bool>,
+    observer: Option<&dyn SubagentObserver>,
+    persistence: Option<&SubagentPersistence>,
+    sub_budget: SubagentBudget,
+    lsp: Option<Arc<LspManager>>,
+    caps: SubagentCapabilities,
+) -> String {
+    Box::pin(run_subagent_loop_with_capabilities_inner(
+        project_name,
+        parent_chat_id,
+        folders,
+        endpoint,
+        model_label,
+        req,
+        parent_cancel,
+        subagent_cancel,
+        observer,
+        persistence,
+        sub_budget,
+        lsp,
+        caps,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_subagent_loop_with_capabilities_inner(
     project_name: &str,
     parent_chat_id: &str,
     folders: &[WorkspaceFolder],
@@ -826,9 +862,32 @@ pub async fn run_subagent_loop_with_capabilities(
         }
     };
 
+    let direct_keys: Vec<(&str, &str)> = if endpoint.api_key.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![("ENDPOINT_API_KEY", endpoint.api_key.as_str())]
+    };
+    let secret_masker = crate::secrets::SecretMasker::from_provider_env(
+        &caps.secret_env_vars,
+        &direct_keys,
+    );
+    let masked_prompt = secret_masker.mask(&req.prompt).into_owned();
+    let mut prior_elapsed_ms: u64 = 0;
+    let mut prior_usage = TokenUsage::default();
+    let mut has_prior_usage = false;
     let mut child_chat = if let Some(mut loaded) = loaded_resume_chat.take() {
         let p = persistence.expect("resume requires persistence");
         if let Some(meta) = loaded.subagent.as_mut() {
+            prior_elapsed_ms = meta.elapsed_ms.unwrap_or(0);
+            if meta.prompt_tokens.is_some()
+                || meta.completion_tokens.is_some()
+                || meta.total_tokens.is_some()
+            {
+                prior_usage.prompt_tokens = meta.prompt_tokens.unwrap_or(0);
+                prior_usage.completion_tokens = meta.completion_tokens.unwrap_or(0);
+                prior_usage.total_tokens = meta.total_tokens.unwrap_or(0);
+                has_prior_usage = true;
+            }
             meta.status = Some("running".into());
             // Promote to `worktree` when resumed in worktree mode, but never demote an
             // existing `worktree` sub-agent (or one with a saved patch) so its patch stays
@@ -847,7 +906,7 @@ pub async fn run_subagent_loop_with_capabilities(
         }
         loaded
             .messages
-            .push(json!({ "role": "user", "content": req.prompt }));
+            .push(json!({ "role": "user", "content": masked_prompt }));
         let _ = p.store.save_async(&mut loaded).await;
         prior_messages = loaded.messages.clone();
         Some(loaded)
@@ -864,7 +923,7 @@ pub async fn run_subagent_loop_with_capabilities(
             meta.mode = Some(req.mode.label().to_string());
         }
         chat.messages
-            .push(json!({ "role": "user", "content": req.prompt }));
+            .push(json!({ "role": "user", "content": masked_prompt }));
         let _ = p.store.save_async(&mut chat).await;
         Some(chat)
     } else {
@@ -889,8 +948,11 @@ pub async fn run_subagent_loop_with_capabilities(
         });
     }
 
-    let mut cumulative_usage = TokenUsage::default();
-    let mut has_usage = false;
+    let started_at = started_at
+        .checked_sub(Duration::from_millis(prior_elapsed_ms))
+        .unwrap_or(started_at);
+    let mut cumulative_usage = prior_usage;
+    let mut has_usage = has_prior_usage;
     let mut est_cumulative_tokens: u64 = 0;
     let inline_cap = subagent_inline_output_cap(endpoint.context_window);
     let mut saved_patch_path: Option<std::path::PathBuf> = None;
@@ -921,17 +983,8 @@ pub async fn run_subagent_loop_with_capabilities(
         }
     }));
 
-    let direct_keys: Vec<(&str, &str)> = if endpoint.api_key.trim().is_empty() {
-        Vec::new()
-    } else {
-        vec![("ENDPOINT_API_KEY", endpoint.api_key.as_str())]
-    };
-    let secret_masker = crate::secrets::SecretMasker::from_provider_env(
-        &caps.secret_env_vars,
-        &direct_keys,
-    );
     let _local_subagent_guard = LocalSubagentGuard::acquire(is_local_url(&endpoint.completions_url));
-    let outcome: anyhow::Result<SubagentOutcome> = async {
+    let outcome: anyhow::Result<SubagentOutcome> = Box::pin(async {
         if let Some(lsp_mgr) = lsp
             && req.mode != SubagentMode::Worktree
         {
@@ -1804,7 +1857,7 @@ pub async fn run_subagent_loop_with_capabilities(
         saved_patch_path = patch;
         worktree_diff_clean = clean_diff;
         Ok(SubagentOutcome::Completed(final_text))
-    }
+    })
     .await;
 
     drop(_cancel_fwd_guard);
@@ -2068,6 +2121,16 @@ fn mask_assistant_message(msg: &mut Value, secret_masker: &crate::secrets::Secre
         && let std::borrow::Cow::Owned(masked) = secret_masker.mask(reasoning)
     {
         msg["reasoning"] = Value::String(masked);
+    }
+    if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+        for call in calls {
+            if let Some(func) = call.get_mut("function").and_then(Value::as_object_mut)
+                && let Some(raw_args) = func.get("arguments").and_then(Value::as_str)
+                && let std::borrow::Cow::Owned(masked) = secret_masker.mask(raw_args)
+            {
+                func.insert("arguments".into(), Value::String(masked));
+            }
+        }
     }
 }
 

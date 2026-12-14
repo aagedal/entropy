@@ -219,7 +219,7 @@ pub struct RpcConfig {
 pub async fn run_rpc_stdio(cfg: RpcConfig) -> anyhow::Result<()> {
     let reader = BufReader::new(tokio::io::stdin());
     let writer: Box<dyn Write + Send> = Box::new(std::io::stdout());
-    run_rpc_io(cfg, reader, writer).await
+    Box::pin(run_rpc_io(cfg, reader, writer)).await
 }
 
 /// Runs bidirectional JSONL RPC over arbitrary async reader + writer (used by both CLI and tests).
@@ -1746,6 +1746,7 @@ fn spawn_rpc_turn(
         host_fs: None,
         runner: host_runner,
         workspace_trusted: cfg.workspace_trusted,
+        goal: None,
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(
         project_name,

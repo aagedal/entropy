@@ -87,13 +87,13 @@ impl AppState {
                 HarnessEvent::Approval { chat, call, name, arguments } if chat == self.chat.id => {
                     let diff_preview =
                         compute_approval_diff_preview(&self.workspace_root, &name, &arguments);
-                    self.pending_approval = Some(PendingApproval {
+                    self.pending_approval = Some(PendingApproval::new(
                         chat,
                         call,
                         name,
                         arguments,
                         diff_preview,
-                    });
+                    ));
                 }
                 HarnessEvent::Usage { chat, used, size, cached, cache_write, estimated, .. }
                     if chat == self.chat.id =>
@@ -215,7 +215,17 @@ impl AppState {
                 }
                 SubagentEvent::LiveText { id, text } => {
                     if let Some(sub) = self.active_subagents.get_mut(&id) {
-                        sub.live_text = Some(text);
+                        const MAX_SUBAGENT_LIVE_TEXT_BYTES: usize = 64 * 1024;
+                        let capped = if text.len() > MAX_SUBAGENT_LIVE_TEXT_BYTES {
+                            let mut start = text.len() - MAX_SUBAGENT_LIVE_TEXT_BYTES;
+                            while start < text.len() && !text.is_char_boundary(start) {
+                                start += 1;
+                            }
+                            text[start..].to_string()
+                        } else {
+                            text
+                        };
+                        sub.live_text = Some(capped);
                     }
                 }
                 SubagentEvent::Completed {
@@ -533,6 +543,16 @@ impl AppState {
                         self.save_project_config();
                     }
                 }
+                if self.persist_after_connect {
+                    self.persist_after_connect = false;
+                    if self.connection.auto_detected
+                        || self.connection.reachable
+                        || self.connection.profile.is_some()
+                        || self.connection.provider.is_some()
+                    {
+                        self.persist_provider_settings();
+                    }
+                }
             }
             TuiEvent::ModelsLoaded { seq, result: res } => {
                 if seq != self.models_seq {
@@ -699,13 +719,13 @@ impl AppState {
                 arguments,
             } => {
                 if (turn_id == 0 || turn_id == self.active_turn_id) && chat == self.chat.id {
-                    self.pending_approval = Some(PendingApproval {
+                    self.pending_approval = Some(PendingApproval::new(
                         chat,
                         call,
                         name,
                         arguments,
-                        diff_preview: Vec::new(),
-                    });
+                        Vec::new(),
+                    ));
                 }
             }
             TuiEvent::ApprovalDiffReady {
@@ -727,6 +747,7 @@ impl AppState {
                 turn_id,
                 error,
                 checkpoint,
+                chat: finished_chat,
             } => {
                 if chat_id == self.chat.id && (turn_id == 0 || turn_id == self.active_turn_id) {
                     self.busy = false;
@@ -753,7 +774,10 @@ impl AppState {
                             &self.checkpoints,
                         );
                     }
-                    if let Ok(mut reloaded) = self.store.load(&self.project_id, &chat_id) {
+                    let reloaded_opt = finished_chat
+                        .map(|boxed| *boxed)
+                        .or_else(|| self.store.load(&self.project_id, &chat_id).ok());
+                    if let Some(mut reloaded) = reloaded_opt {
                         let cost = self
                             .total_session_cost_usd()
                             .unwrap_or(reloaded.session_cost_usd);
