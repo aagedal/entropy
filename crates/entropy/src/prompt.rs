@@ -466,18 +466,20 @@ pub fn append_project_memory_bullets_capped(
 
     for raw in bullets {
         let cleaned = normalize_memory_bullet(raw);
+        if cleaned.is_empty() {
+            continue;
+        }
         let cleaned_lower = cleaned.to_ascii_lowercase();
-        if !cleaned_lower.is_empty() && seen.contains(&cleaned_lower) {
+        if seen.contains(&cleaned_lower) {
             skipped_duplicates += 1;
             continue;
         }
         // Estimate the length after appending `- <note>\n` (plus `# Project Memory\n\n` if new).
         let overhead = if existing_len == 0 { 22 } else { 4 };
-        if existing_len + overhead + raw.trim().chars().count() > MAX_MEMORY_CHARS {
+        if existing_len + overhead + cleaned.chars().count() > MAX_MEMORY_CHARS {
             skipped_over_cap += 1;
             continue;
         }
-        anyhow::ensure!(!cleaned.is_empty(), "memory note cannot be empty");
         let bullet = format!("- {cleaned}");
         if updated.trim().is_empty() {
             updated = format!("# Project Memory\n\n{bullet}\n");

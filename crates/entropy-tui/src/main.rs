@@ -976,14 +976,24 @@ async fn run_tui(
 ) -> anyhow::Result<()> {
     use std::sync::atomic::Ordering;
 
+    let term_restored = Arc::new(std::sync::atomic::AtomicBool::new(false));
     struct TerminalGuard {
         inline_mode: bool,
         entered_alt: bool,
         enabled_paste: bool,
+        restored: Arc<std::sync::atomic::AtomicBool>,
         active: bool,
     }
     impl TerminalGuard {
-        fn restore_raw(inline_mode: bool, entered_alt: bool, enabled_paste: bool) {
+        fn restore_raw(
+            inline_mode: bool,
+            entered_alt: bool,
+            enabled_paste: bool,
+            restored: &std::sync::atomic::AtomicBool,
+        ) {
+            if restored.swap(true, Ordering::SeqCst) {
+                return;
+            }
             let mut out = io::stdout();
             let pop_kbd = KBD_ENHANCED.swap(false, Ordering::SeqCst);
             let _ = restore_terminal_with(
@@ -999,7 +1009,12 @@ async fn run_tui(
     impl Drop for TerminalGuard {
         fn drop(&mut self) {
             if self.active {
-                Self::restore_raw(self.inline_mode, self.entered_alt, self.enabled_paste);
+                Self::restore_raw(
+                    self.inline_mode,
+                    self.entered_alt,
+                    self.enabled_paste,
+                    &self.restored,
+                );
                 self.active = false;
             }
         }
@@ -1008,10 +1023,11 @@ async fn run_tui(
     // Install a panic hook so terminal raw mode / alternate screen is restored only when the
     // TUI thread itself panics (background Tokio worker panics must not corrupt the active screen).
     let tui_thread = std::thread::current().id();
+    let hook_restored = Arc::clone(&term_restored);
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if std::thread::current().id() == tui_thread {
-            TerminalGuard::restore_raw(inline_mode, !inline_mode, true);
+            TerminalGuard::restore_raw(inline_mode, !inline_mode, true, &hook_restored);
         }
         prev_hook(info);
     }));
@@ -1021,6 +1037,7 @@ async fn run_tui(
         inline_mode,
         entered_alt: false,
         enabled_paste: false,
+        restored: Arc::clone(&term_restored),
         active: true,
     };
 
@@ -1120,6 +1137,7 @@ async fn run_tui(
         )
     };
     let cursor_res = terminal.show_cursor();
+    term_restored.store(true, Ordering::SeqCst);
     term_guard.active = false;
     raw_res?;
     exec_res?;
@@ -1148,6 +1166,60 @@ fn is_repeatable_key(key: &crossterm::event::KeyEvent) -> bool {
     )
 }
 
+#[cfg(unix)]
+struct TermSignals {
+    sigterm: Option<tokio::signal::unix::Signal>,
+    sighup: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(not(unix))]
+struct TermSignals;
+
+impl TermSignals {
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                sigterm: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .ok(),
+                sighup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self
+        }
+    }
+
+    async fn wait(&mut self) {
+        #[cfg(unix)]
+        {
+            let term = async {
+                if let Some(s) = self.sigterm.as_mut() {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let hup = async {
+                if let Some(s) = self.sighup.as_mut() {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = term => {}
+                _ = hup => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::future::pending::<()>().await
+        }
+    }
+}
+
 async fn tui_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     mut state: AppState,
@@ -1158,6 +1230,8 @@ async fn tui_event_loop(
     let mut term_events = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut term_signals = TermSignals::install();
+    let mut last_screen_buffer: Option<ratatui::buffer::Buffer> = None;
 
     if state.config.web_search.is_enabled() {
         if !state.sandbox.allows_network() {
@@ -1270,7 +1344,13 @@ async fn tui_event_loop(
                     flush_inline_messages(terminal, &mut state)?;
                 }
                 let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
-                let draw_res = terminal.draw(|f| ui::draw(f, &state)).map(|_| ());
+                let draw_res = terminal.draw(|f| ui::draw(f, &state)).map(|completed| {
+                    if state.overlay.is_some() || state.screen_selection.is_some() {
+                        last_screen_buffer = Some(completed.buffer.clone());
+                    } else {
+                        last_screen_buffer = None;
+                    }
+                });
                 let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
                 draw_res?;
                 dirty = false;
@@ -1307,6 +1387,9 @@ async fn tui_event_loop(
 
         tokio::select! {
             biased;
+            _ = term_signals.wait() => {
+                state.should_quit = true;
+            }
             maybe_ev = term_events.next() => {
                 let Some(Ok(first_ev)) = maybe_ev else {
                     break;
@@ -1406,10 +1489,8 @@ async fn tui_event_loop(
                                 }
                                 MouseEffect::CopyScreenSelection => {
                                     if let Some(sel) = state.screen_selection
-                                        && let Some(text) = ui::extract_screen_selection(
-                                            terminal.current_buffer_mut(),
-                                            sel,
-                                        )
+                                        && let Some(buf) = last_screen_buffer.as_ref()
+                                        && let Some(text) = ui::extract_screen_selection(buf, sel)
                                     {
                                         copy_text_to_clipboard(&mut state, "selection", &text);
                                     }

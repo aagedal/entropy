@@ -2376,33 +2376,55 @@ pub async fn run_process(
     run_process_streaming(std_command, timeout, cancel, None).await
 }
 
+/// Stream selector for [`HeadTailBuffer`] so interleaved stdout/stderr chunks maintain
+/// independent incomplete multi-byte UTF-8 carry buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
 /// Bounded head+tail byte accumulator shared by foreground and auto-backgrounding process runners.
 #[derive(Default)]
 pub(super) struct HeadTailBuffer {
     head: Vec<u8>,
     tail: VecDeque<u8>,
     total: usize,
-    /// Trailing 0..=3 bytes of an incomplete multi-byte UTF-8 sequence split across pipe reads,
-    /// held back until the next chunk arrives so live `on_output` callbacks never emit spurious
-    /// U+FFFD replacement characters.
-    utf8_carry: Vec<u8>,
+    /// Trailing 0..=3 bytes of an incomplete multi-byte UTF-8 sequence split across stdout reads.
+    stdout_utf8_carry: Vec<u8>,
+    /// Trailing 0..=3 bytes of an incomplete multi-byte UTF-8 sequence split across stderr reads.
+    stderr_utf8_carry: Vec<u8>,
 }
 
 impl HeadTailBuffer {
+    #[cfg(test)]
     pub(super) fn push(&mut self, bytes: &[u8], on_output: &Option<OutputCallback>) {
+        self.push_stream(OutputStream::Stdout, bytes, on_output);
+    }
+
+    pub(super) fn push_stream(
+        &mut self,
+        stream: OutputStream,
+        bytes: &[u8],
+        on_output: &Option<OutputCallback>,
+    ) {
         self.total += bytes.len();
         if let Some(cb) = on_output {
-            if self.utf8_carry.is_empty() {
+            let carry = match stream {
+                OutputStream::Stdout => &mut self.stdout_utf8_carry,
+                OutputStream::Stderr => &mut self.stderr_utf8_carry,
+            };
+            if carry.is_empty() {
                 let rem = trim_incomplete_utf8_suffix(bytes);
                 let complete_len = bytes.len() - rem;
                 if complete_len > 0 {
                     cb(&String::from_utf8_lossy(&bytes[..complete_len]));
                 }
                 if rem > 0 {
-                    self.utf8_carry.extend_from_slice(&bytes[complete_len..]);
+                    carry.extend_from_slice(&bytes[complete_len..]);
                 }
             } else {
-                let mut combined = std::mem::take(&mut self.utf8_carry);
+                let mut combined = std::mem::take(carry);
                 combined.extend_from_slice(bytes);
                 let rem = trim_incomplete_utf8_suffix(&combined);
                 let complete_len = combined.len() - rem;
@@ -2410,7 +2432,7 @@ impl HeadTailBuffer {
                     cb(&String::from_utf8_lossy(&combined[..complete_len]));
                 }
                 if rem > 0 {
-                    self.utf8_carry.extend_from_slice(&combined[complete_len..]);
+                    carry.extend_from_slice(&combined[complete_len..]);
                 }
             }
         }
@@ -2427,10 +2449,12 @@ impl HeadTailBuffer {
     }
 
     pub(super) fn flush_stream(&mut self, on_output: &Option<OutputCallback>) {
-        if !self.utf8_carry.is_empty() {
-            let trailing = std::mem::take(&mut self.utf8_carry);
-            if let Some(cb) = on_output {
-                cb(&String::from_utf8_lossy(&trailing));
+        for carry in [&mut self.stdout_utf8_carry, &mut self.stderr_utf8_carry] {
+            if !carry.is_empty() {
+                let trailing = std::mem::take(carry);
+                if let Some(cb) = on_output {
+                    cb(&String::from_utf8_lossy(&trailing));
+                }
             }
         }
     }
@@ -2530,11 +2554,11 @@ pub async fn run_process_streaming(
         tokio::select! {
             res = stdout.read(&mut out_buf), if !out_done => match res {
                 Ok(0) | Err(_) => out_done = true,
-                Ok(n) => capture.push(&out_buf[..n], &on_output),
+                Ok(n) => capture.push_stream(OutputStream::Stdout, &out_buf[..n], &on_output),
             },
             res = stderr.read(&mut err_buf), if !err_done => match res {
                 Ok(0) | Err(_) => err_done = true,
-                Ok(n) => capture.push(&err_buf[..n], &on_output),
+                Ok(n) => capture.push_stream(OutputStream::Stderr, &err_buf[..n], &on_output),
             },
             _ = &mut deadline => {
                 capture.flush_stream(&on_output);
@@ -2653,7 +2677,7 @@ async fn run_process_or_background(
                     if idle_armed {
                         idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                     }
-                    capture.push(&out_buf[..n], &on_output);
+                    capture.push_stream(OutputStream::Stdout, &out_buf[..n], &on_output);
                 }
             },
             res = stderr.read(&mut err_buf), if !err_done => match res {
@@ -2662,7 +2686,7 @@ async fn run_process_or_background(
                     if idle_armed {
                         idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                     }
-                    capture.push(&err_buf[..n], &on_output);
+                    capture.push_stream(OutputStream::Stderr, &err_buf[..n], &on_output);
                 }
             },
             _ = &mut idle_deadline, if idle_armed => {
@@ -2686,11 +2710,11 @@ async fn run_process_or_background(
                         tokio::select! {
                             res = stdout.read(&mut out_buf), if !out_done => match res {
                                 Ok(0) | Err(_) => out_done = true,
-                                Ok(n) => capture.push(&out_buf[..n], &on_output),
+                                Ok(n) => capture.push_stream(OutputStream::Stdout, &out_buf[..n], &on_output),
                             },
                             res = stderr.read(&mut err_buf), if !err_done => match res {
                                 Ok(0) | Err(_) => err_done = true,
-                                Ok(n) => capture.push(&err_buf[..n], &on_output),
+                                Ok(n) => capture.push_stream(OutputStream::Stderr, &err_buf[..n], &on_output),
                             },
                             _ = &mut drain_deadline => break,
                         }

@@ -3450,6 +3450,11 @@ where
                 .trim()
                 .parse::<usize>()
                 .context("invalid Content-Length header in LSP frame")?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                bail!("conflicting duplicate Content-Length headers in LSP frame ({prev} vs {parsed})");
+            }
             content_length = Some(parsed);
         }
     }
@@ -3803,24 +3808,40 @@ async fn normalize_workspace_edit_to_utf16(
         return edit;
     }
     let mut text_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
+    // Track how many sequential `documentChanges` batches target each path so we only incur the
+    // intermediate `apply_lsp_text_edits_with_encoding` when another batch for the same file follows.
+    let mut remaining_per_path: HashMap<PathBuf, usize> = HashMap::new();
+    for (path, _) in &edit.files {
+        *remaining_per_path.entry(path.clone()).or_insert(0) += 1;
+    }
     for (path, edits) in &mut edit.files {
-        let text_opt = if let Some(cached) = text_cache.get(path) {
-            cached.as_deref()
-        } else {
+        let remaining = remaining_per_path.get_mut(path).map_or(0, |c| {
+            *c = c.saturating_sub(1);
+            *c
+        });
+        if !text_cache.contains_key(path) {
             let loaded = read_file_utf8_for_encoding(path).await;
             text_cache.insert(path.clone(), loaded);
-            text_cache.get(path).and_then(Option::as_deref)
-        };
-        let Some(text) = text_opt else {
+        }
+        let Some(text) = text_cache.get(path).and_then(Option::as_deref) else {
             continue;
         };
-        for te in edits {
-            if let Some(start_line) = line_str_at(text, te.start_line) {
+        let lines: Vec<&str> = text
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .collect();
+        for te in edits.iter_mut() {
+            if let Some(&start_line) = lines.get(te.start_line as usize) {
                 te.start_char = encoding_col_to_utf16(start_line, te.start_char, encoding);
             }
-            if let Some(end_line) = line_str_at(text, te.end_line) {
+            if let Some(&end_line) = lines.get(te.end_line as usize) {
                 te.end_char = encoding_col_to_utf16(end_line, te.end_char, encoding);
             }
+        }
+        if remaining > 0
+            && let Ok(updated) = apply_lsp_text_edits_with_encoding(text, edits, PositionEncoding::Utf16)
+        {
+            text_cache.insert(path.clone(), Some(updated));
         }
     }
     edit
