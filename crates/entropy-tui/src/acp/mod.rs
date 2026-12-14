@@ -1304,6 +1304,7 @@ pub(super) async fn spawn_acp_turn(
             None
         },
         workspace_trusted: sess.workspace_trusted,
+        goal: sess.chat.goal.clone(),
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(
         &sess.project_name,

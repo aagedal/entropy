@@ -8,6 +8,7 @@ mod tree;
 #[cfg(test)]
 mod tests;
 
+pub use commands::ContextBreakdown;
 pub use composer::Composer;
 pub use copy::{
     CopyFilterTab, CopyItem, CopyItemKind, default_copy_tab, filtered_copy_items,
@@ -1474,6 +1475,10 @@ pub enum Overlay {
     },
     Status {
         tab: usize,
+        scroll: usize,
+    },
+    Context {
+        breakdown: Box<ContextBreakdown>,
         scroll: usize,
     },
     Rewind {

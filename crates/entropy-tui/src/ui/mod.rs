@@ -839,6 +839,17 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
         ));
     }
 
+    if state.chat.goal.is_some() {
+        left.push(Span::raw(" "));
+        left.push(Span::styled(
+            " GOAL ",
+            Style::default()
+                .fg(c_badge_fg())
+                .bg(c_accent_alt())
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     if state.sandbox.is_enabled() {
         left.push(Span::raw(" "));
         left.push(Span::styled(

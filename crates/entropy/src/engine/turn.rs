@@ -354,6 +354,25 @@ fn mark_subagent_reconciled(project: &str, chat_id: &str) {
     guard.insert((project.to_string(), chat_id.to_string()));
 }
 
+/// Completion marker emitted by the model when running in autonomous `/goal` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoalMarker {
+    None,
+    Complete,
+    Blocked,
+}
+
+fn detect_goal_marker(text: &str) -> GoalMarker {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("<goal_blocked>") || lower.contains("[goal_blocked]") {
+        GoalMarker::Blocked
+    } else if lower.contains("<goal_complete>") || lower.contains("[goal_complete]") {
+        GoalMarker::Complete
+    } else {
+        GoalMarker::None
+    }
+}
+
 /// Recovery counters and per-prompt state reset whenever new user input (steering / follow-up)
 /// arrives mid-turn.
 struct TurnRecoveryState {
@@ -363,6 +382,7 @@ struct TurnRecoveryState {
     intent_nudges: usize,
     malformed_tool_nudges: usize,
     stop_hook_retries: usize,
+    goal_continuations: usize,
     is_first_request_of_prompt: bool,
 }
 
@@ -375,6 +395,7 @@ impl TurnRecoveryState {
             intent_nudges: 0,
             malformed_tool_nudges: 0,
             stop_hook_retries: 0,
+            goal_continuations: 0,
             is_first_request_of_prompt: true,
         }
     }
@@ -394,6 +415,7 @@ impl TurnRecoveryState {
         self.intent_nudges = 0;
         self.malformed_tool_nudges = 0;
         self.stop_hook_retries = 0;
+        self.goal_continuations = 0;
         self.is_first_request_of_prompt = true;
         doom_guard.reset_nudges();
     }
@@ -436,6 +458,7 @@ pub(super) fn build_bg_compaction_chat(
         forked_at: None,
         subagent: None,
         tasks: Vec::new(),
+        goal: chat.goal.clone(),
         session_cost_usd: 0.0,
         session_prompt_tokens: 0,
         session_completion_tokens: 0,
@@ -562,6 +585,7 @@ async fn run_turn_inner(
     const MAX_INTENT_NUDGES: usize = 1;
     const MAX_MALFORMED_TOOL_NUDGES: usize = 2;
     const MAX_STOP_HOOK_RETRIES: usize = 2;
+    const MAX_GOAL_CONTINUATIONS: usize = 6;
     let mut soft_step_nudged = false;
     let mut final_step_nudged = false;
     let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
@@ -800,7 +824,11 @@ async fn run_turn_inner(
 
     const MAX_FOLLOW_UP_STEP_EXTENSIONS: usize = 8;
     let mut next_step = 0usize;
-    let mut effective_max_steps = cfg.max_steps;
+    let mut effective_max_steps = if chat.goal.is_some() {
+        cfg.max_steps.max(super::GOAL_MAX_STEPS)
+    } else {
+        cfg.max_steps
+    };
     let mut follow_up_extensions = 0usize;
 
     while next_step < effective_max_steps {
@@ -1843,6 +1871,89 @@ async fn run_turn_inner(
                         if recovery.stop_hook_retries == 1 { "y" } else { "ies" }
                     ),
                 });
+            }
+            if let Some(active_goal) = chat.goal.clone()
+                && !*stopped.borrow()
+                && !reply.is_repetition_aborted()
+                && !reply.is_refusal()
+            {
+                let goal_status = detect_goal_marker(&reply.content);
+                let open_tasks: Vec<String> = chat
+                    .tasks
+                    .iter()
+                    .filter(|t| !matches!(t.status, crate::chat::TaskStatus::Done))
+                    .map(|t| format!("{} {}", t.status.symbol(), t.title))
+                    .collect();
+                match goal_status {
+                    GoalMarker::Blocked => {
+                        sink.emit(HarnessEvent::Notice {
+                            chat: chat.id.clone(),
+                            text: "Goal paused: agent reported a blocker (reply to unblock, or run `/goal clear` to exit).".into(),
+                        });
+                    }
+                    GoalMarker::Complete if open_tasks.is_empty() => {
+                        chat.goal = None;
+                        let _ = cfg.store.save_async(chat).await;
+                        sink.emit(HarnessEvent::Notice {
+                            chat: chat.id.clone(),
+                            text: "Goal verified complete.".into(),
+                        });
+                    }
+                    GoalMarker::Complete | GoalMarker::None => {
+                        if recovery.goal_continuations < MAX_GOAL_CONTINUATIONS
+                            && step + 2 < effective_max_steps
+                        {
+                            recovery.goal_continuations += 1;
+                            let nudge = if goal_status == GoalMarker::Complete {
+                                format!(
+                                    "You marked the goal complete, but {} task(s) are still incomplete:\n{}\n\n\
+                                     Finish or update the remaining tasks, re-verify the active goal (\"{active_goal}\"), \
+                                     and end with `<goal_complete>` once verified (or `<goal_blocked>` if genuinely blocked on user input).",
+                                    open_tasks.len(),
+                                    open_tasks.join("\n"),
+                                )
+                            } else {
+                                let task_hint = if open_tasks.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("\nRemaining tasks:\n{}\n", open_tasks.join("\n"))
+                                };
+                                format!(
+                                    "Goal mode is active — do not stop early. Re-check the full goal:\n\"{active_goal}\"{task_hint}\n\
+                                     Verify your work (run builds, tests, or checks where applicable), complete any remaining gaps, \
+                                     and end your final response with `<goal_complete>` once everything is genuinely complete \
+                                     (or `<goal_blocked>` if genuinely blocked on user input)."
+                                )
+                            };
+                            sink.emit(HarnessEvent::Notice {
+                                chat: chat.id.clone(),
+                                text: format!(
+                                    "Goal mode: verifying completion ({}/{MAX_GOAL_CONTINUATIONS})…",
+                                    recovery.goal_continuations
+                                ),
+                            });
+                            append_and_save(
+                                sessions,
+                                sink.as_ref(),
+                                &cfg.store,
+                                chat,
+                                json!({ "role": "user", "content": nudge }),
+                            )
+                            .await?;
+                            if wire == crate::WireProtocol::OpenAiCompletions {
+                                recovery.last_reported_prompt_tokens = None;
+                            }
+                            continue;
+                        }
+                        sink.emit(HarnessEvent::Notice {
+                            chat: chat.id.clone(),
+                            text: format!(
+                                "Goal mode paused after {} verification check(s) (run `/continue` to keep going, or `/goal clear` to exit).",
+                                recovery.goal_continuations
+                            ),
+                        });
+                    }
+                }
             }
             if let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PostTurn)
@@ -3325,6 +3436,7 @@ mod tests {
             intent_nudges: 1,
             malformed_tool_nudges: 2,
             stop_hook_retries: 2,
+            goal_continuations: 0,
             is_first_request_of_prompt: false,
         };
         recovery.reset_on_user_input(WireProtocol::AnthropicMessages, &mut guard);
@@ -3339,6 +3451,27 @@ mod tests {
 
         recovery.reset_on_user_input(WireProtocol::OpenAiCompletions, &mut guard);
         assert_eq!(recovery.last_reported_prompt_tokens, None);
+    }
+
+    #[test]
+    fn detect_goal_marker_recognizes_complete_and_blocked_tags() {
+        assert_eq!(detect_goal_marker("Working on step 2..."), GoalMarker::None);
+        assert_eq!(
+            detect_goal_marker("All tests pass.\n<goal_complete>"),
+            GoalMarker::Complete
+        );
+        assert_eq!(
+            detect_goal_marker("Done [GOAL_COMPLETE]"),
+            GoalMarker::Complete
+        );
+        assert_eq!(
+            detect_goal_marker("Need API token <goal_blocked>"),
+            GoalMarker::Blocked
+        );
+        assert_eq!(
+            detect_goal_marker("Blocked even if mentioning <goal_complete>: [GOAL_BLOCKED]"),
+            GoalMarker::Blocked
+        );
     }
 }
 

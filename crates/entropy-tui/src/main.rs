@@ -632,6 +632,7 @@ pub(crate) struct TurnHostOverrides {
     pub host_fs: Option<Arc<dyn HostFileSystem>>,
     pub runner: Option<Arc<dyn CommandRunner>>,
     pub workspace_trusted: bool,
+    pub goal: Option<String>,
 }
 
 /// Constructs a session-scoped [`entropy::PersistentShellRunner`] that applies OS sandboxing (if
@@ -753,6 +754,7 @@ pub(crate) fn build_turn_config_with_host(
     prompt_cfg.subagents = capabilities.subagents;
     prompt_cfg.trust_project_prompts = host.workspace_trusted;
     prompt_cfg.skills = discovered_skills.to_vec();
+    prompt_cfg.goal = host.goal;
 
     let endpoint = connection.endpoint();
     let runtime_profile = entropy::RuntimeProfile::detect(&endpoint);
@@ -1654,6 +1656,7 @@ async fn tui_event_loop(
                             .persistent_shell
                             .then(|| state.persistent_shell_runner()),
                         workspace_trusted,
+                        goal: state.chat.goal.clone(),
                     };
                     if let Ok(turn_cfg) = build_turn_config_with_host(
                         &state.project_name,
@@ -2918,6 +2921,7 @@ fn launch_turn_task(
             .persistent_shell
             .then(|| state.persistent_shell_runner()),
         workspace_trusted,
+        goal: state.chat.goal.clone(),
     };
     let mut cfg = match build_turn_config_with_host(
         &state.project_name,

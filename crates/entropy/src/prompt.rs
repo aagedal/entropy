@@ -617,6 +617,9 @@ pub struct PromptConfig {
     /// `.entropy/APPEND_SYSTEM.md`, `.pi/APPEND_SYSTEM.md`). Defaults to `false` so untrusted
     /// repositories cannot silently hijack the system prompt.
     pub trust_project_prompts: bool,
+    /// Optional active autonomous `/goal` objective injected into the system prompt so the agent
+    /// stays focused across compactions and verifies completion before stopping.
+    pub goal: Option<String>,
 }
 
 impl PromptConfig {
@@ -637,6 +640,7 @@ impl PromptConfig {
             shell_label: "zsh on macOS".into(),
             skills: Vec::new(),
             trust_project_prompts: false,
+            goal: None,
         }
     }
 
@@ -658,8 +662,51 @@ impl PromptConfig {
     }
 }
 
-/// Builds the lean system prompt for a project.
-pub fn build(cfg: &PromptConfig) -> String {
+/// Component-level breakdown of [`build`] for accurate `/context` token accounting.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptBreakdown {
+    /// Core system instructions, workspace layout, environment note, and any trusted `SYSTEM.md`/`APPEND_SYSTEM.md`.
+    pub system_prompt: String,
+    /// Discovered repository/package instruction files (`AGENTS.md`, `CLAUDE.md`, etc.).
+    pub project_instructions: String,
+    /// Global (`~/.config/entropy/MEMORY.md`) and project (`.entropy/MEMORY.md`) memory sections.
+    pub memory: String,
+    /// Progressive-disclosure `<available_skills>` index.
+    pub skills: String,
+    /// Active `/goal` autonomous-mode directive, when set.
+    pub goal: String,
+}
+
+impl PromptBreakdown {
+    /// Reassembles the exact system prompt string sent to the model.
+    pub fn combined(&self) -> String {
+        let cap = self.system_prompt.len()
+            + self.project_instructions.len()
+            + self.memory.len()
+            + self.skills.len()
+            + self.goal.len();
+        let mut out = String::with_capacity(cap);
+        out.push_str(&self.system_prompt);
+        out.push_str(&self.project_instructions);
+        out.push_str(&self.memory);
+        out.push_str(&self.skills);
+        out.push_str(&self.goal);
+        out
+    }
+}
+
+/// Builds the lean system prompt for a project, returning its constituent sections so `/context`
+/// can report exact per-category token counts with zero double-counting.
+pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
+    let mut out = PromptBreakdown::default();
+    let goal_section = cfg
+        .goal
+        .as_deref()
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(format_goal_section)
+        .unwrap_or_default();
+
     // Pi-style full system prompt override if explicitly trusted and defined by the project.
     // Always preserve read-only/Plan-mode and sandbox/environment guard instructions so a custom
     // `SYSTEM.md` can never silently disable safety constraints.
@@ -673,7 +720,9 @@ pub fn build(cfg: &PromptConfig) -> String {
                         prompt.push('\n');
                     }
                     append_override_guards(cfg, &mut prompt);
-                    return prompt;
+                    out.system_prompt = prompt;
+                    out.goal = goal_section;
+                    return out;
                 }
             }
         }
@@ -736,16 +785,6 @@ pub fn build(cfg: &PromptConfig) -> String {
         ));
     }
 
-    append_project_instructions(&cfg.main_folder, &mut prompt);
-    append_project_memory_section(&cfg.main_folder, &mut prompt);
-
-    if !cfg.skills.is_empty() {
-        let index = format_skill_index(&cfg.skills, &cfg.main_folder);
-        if !index.is_empty() {
-            prompt.push_str(&format!("\n{index}\n"));
-        }
-    }
-
     if cfg.trust_project_prompts {
         for rel in SYSTEM_APPEND_FILES {
             if let Some(extra) = read_contained_project_file(&cfg.main_folder, rel) {
@@ -758,7 +797,38 @@ pub fn build(cfg: &PromptConfig) -> String {
         }
     }
 
-    prompt
+    out.system_prompt = prompt;
+    append_project_instructions(&cfg.main_folder, &mut out.project_instructions);
+    append_project_memory_section(&cfg.main_folder, &mut out.memory);
+
+    if !cfg.skills.is_empty() {
+        let index = format_skill_index(&cfg.skills, &cfg.main_folder);
+        if !index.is_empty() {
+            out.skills = format!("\n{index}\n");
+        }
+    }
+
+    out.goal = goal_section;
+    out
+}
+
+/// Builds the lean system prompt for a project.
+pub fn build(cfg: &PromptConfig) -> String {
+    build_breakdown(cfg).combined()
+}
+
+fn format_goal_section(goal: &str) -> String {
+    format!(
+        "\n<active_goal>\n\
+         {goal}\n\
+         </active_goal>\n\
+         Autonomous Goal mode is active. Work thoroughly until every requirement of the active goal is genuinely complete:\n\
+         - Break complex work into concrete checklist items with the `tasks` tool and keep statuses accurate.\n\
+         - Verify your changes with real builds, tests, or checks before claiming completion, and fix any failures yourself.\n\
+         - Do not stop early with partial work or hand back \"next steps\" for the user.\n\
+         - When every requirement is verified complete and all tasks are done, include `<goal_complete>` at the end of your final response.\n\
+         - Only if you are genuinely blocked on something only the user can provide (credentials, external access, or a critical product decision), explain the blocker and include `<goal_blocked>`.\n"
+    )
 }
 
 fn append_override_guards(cfg: &PromptConfig, prompt: &mut String) {
@@ -1254,6 +1324,33 @@ mod tests {
             use std::os::unix::fs::MetadataExt as _;
             assert_eq!(std::fs::metadata(&mem_path).unwrap().ino(), inode_before);
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prompt_breakdown_splits_sections_and_includes_active_goal() {
+        let root = std::env::temp_dir().join(format!(
+            "entropy-prompt-bd-{}-{}",
+            std::process::id(),
+            crate::chat::now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "Always run cargo test.").unwrap();
+        append_project_memory(&root, "Use offline cargo flags").unwrap();
+
+        let mut cfg = PromptConfig::local("demo", root.clone(), "bash");
+        cfg.goal = Some("Refactor parser and verify all unit tests pass".into());
+        let bd = build_breakdown(&cfg);
+
+        assert!(!bd.system_prompt.is_empty());
+        assert!(bd.project_instructions.contains("Always run cargo test."));
+        assert!(bd.memory.contains("Use offline cargo flags"));
+        assert!(bd.skills.is_empty());
+        assert!(bd.goal.contains("<active_goal>"));
+        assert!(bd.goal.contains("Refactor parser"));
+        assert!(bd.goal.contains("<goal_complete>"));
+        assert_eq!(bd.combined(), build(&cfg));
 
         let _ = std::fs::remove_dir_all(&root);
     }

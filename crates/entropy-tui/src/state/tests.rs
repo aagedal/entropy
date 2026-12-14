@@ -123,9 +123,12 @@ fn slash_commands_update_state_cleanly() {
     assert!(matches!(state.handle_slash_command("/build"), CommandAction::None));
     assert!(!state.plan_mode && state.capabilities.edits && state.capabilities.bash);
 
-    // `/context` emits a local breakdown without error.
-    let before = state.notices.len();
+    // `/context` opens the visual Context overlay, while `/context text` emits an inline breakdown notice.
     assert!(matches!(state.handle_slash_command("/context"), CommandAction::None));
+    assert!(matches!(state.overlay, Some(Overlay::Context { .. })));
+    state.overlay = None;
+    let before = state.notices.len();
+    assert!(matches!(state.handle_slash_command("/context text"), CommandAction::None));
     assert_eq!(state.notices.len(), before + 1);
     assert!(state.notices.last().unwrap().text.contains("Thresholds:"));
 
@@ -1132,10 +1135,13 @@ fn subagent_usage_rolls_into_session_totals_and_new_slash_commands_work() {
     let _ = state.handle_slash_command("/think summary concise");
     assert_eq!(state.connection.reasoning_summary, entropy::ReasoningSummary::Concise);
 
-    // `/context` mentions subagent token rollup.
-    let _ = state.handle_slash_command("/context");
+    // `/context text` mentions subagent token rollup and `/context` opens the visual breakdown overlay.
+    let _ = state.handle_slash_command("/context text");
     let ctx_report = &state.notices.last().expect("context notice").text;
     assert!(ctx_report.contains("6800 tok") || ctx_report.contains("subagents"), "{ctx_report}");
+    let _ = state.handle_slash_command("/context");
+    assert!(matches!(state.overlay, Some(Overlay::Context { .. })));
+    state.overlay = None;
 
     // `/think summaryconcise` must not match `/think summary`.
     state.connection.reasoning_summary = entropy::ReasoningSummary::Auto;
@@ -2514,6 +2520,62 @@ fn provider_model_and_reasoning_changes_persist_across_sessions() {
         after_think.reasoning_summary,
         Some(entropy::ReasoningSummary::Detailed)
     );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn goal_slash_command_lifecycle_and_accurate_context_breakdown() {
+    let mut state = test_state();
+
+    // 1. `/goal` with no active goal shows guidance.
+    assert!(matches!(state.handle_slash_command("/goal"), CommandAction::None));
+    assert!(state.chat.goal.is_none());
+
+    // 2. `/goal <objective>` activates Goal mode and dispatches the objective as a prompt.
+    let act = state.handle_slash_command("/goal Ship v2 API with full test coverage");
+    assert!(matches!(
+        act,
+        CommandAction::SendPrompt(ref p) if p == "Ship v2 API with full test coverage"
+    ));
+    assert_eq!(
+        state.chat.goal.as_deref(),
+        Some("Ship v2 API with full test coverage")
+    );
+
+    // 3. `/goal status` reports active goal & elevated step budget.
+    assert!(matches!(state.handle_slash_command("/goal status"), CommandAction::None));
+    let status_notice = &state.notices.last().unwrap().text;
+    assert!(status_notice.contains("Ship v2 API"), "{status_notice}");
+    assert!(status_notice.contains("250"), "{status_notice}");
+
+    // 4. `compute_context_breakdown` accurately accounts for tools, conversation, tool outputs,
+    //    free space, and compaction buffer without double counting.
+    state.chat.messages.push(json!({"role": "user", "content": "Inspect main.rs"}));
+    state.chat.messages.push(json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "c1",
+            "type": "function",
+            "function": { "name": "read", "arguments": "{\"path\":\"main.rs\"}" }
+        }]
+    }));
+    state.chat.messages.push(json!({"role": "tool", "tool_call_id": "c1", "content": "fn main() { println!(\"hello\"); }"}));
+    let bd = state.compute_context_breakdown();
+    assert!(bd.system_prompt_tokens > 0);
+    assert!(bd.tool_definitions_tokens > 0 && bd.tool_count >= 5);
+    assert!(bd.conversation_tokens > 0 && bd.conversation_messages == 2);
+    assert!(bd.tool_outputs_tokens > 0 && bd.tool_output_messages == 1);
+    assert_eq!(
+        bd.used_tokens + bd.free_space_tokens + bd.compaction_buffer_tokens,
+        bd.context_window,
+        "used + free + compaction buffer must partition the context window"
+    );
+
+    // 5. `/goal clear` exits Goal mode cleanly.
+    assert!(matches!(state.handle_slash_command("/goal clear"), CommandAction::None));
+    assert!(state.chat.goal.is_none());
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

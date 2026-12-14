@@ -201,6 +201,9 @@ pub struct Chat {
     /// Shared task checklist tracked via the `tasks` tool (persisted & preserved across compaction).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<TaskItem>,
+    /// Active autonomous `/goal` objective persisted with the session until verified complete or cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
     /// Cumulative estimated cloud USD cost across turns in this session (persisted across resumes).
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub session_cost_usd: f64,
@@ -792,6 +795,7 @@ impl Chat {
             forked_at: None,
             subagent: None,
             tasks: Vec::new(),
+            goal: None,
             session_cost_usd: 0.0,
             session_prompt_tokens: 0,
             session_completion_tokens: 0,
@@ -845,6 +849,7 @@ impl Chat {
         forked.prune_state = self.prune_state.clone();
         forked.prune_state.retain_existing_calls(&forked.messages);
         forked.tasks = self.tasks.clone();
+        forked.goal = self.goal.clone();
         if self.title != "New chat" {
             forked.title = format!("{} (branch)", self.title.trim_end_matches(" (branch)"));
         }

@@ -13,19 +13,21 @@ use ratatui::widgets::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::state::{
-    AgentDetailView, AppState, CachedSessionRow, CopyFilterTab, CopyItem, CopyItemKind, Overlay,
-    build_session_tree, filtered_copy_items, filtered_models, filtered_providers, truncate_inline,
+    AgentDetailView, AppState, CachedSessionRow, ContextBreakdown, CopyFilterTab, CopyItem,
+    CopyItemKind, Overlay, build_session_tree, filtered_copy_items, filtered_models,
+    filtered_providers, truncate_inline,
 };
 use super::{
     ALT_ARROWS_COMPACT, ALT_ARROWS_LABEL, ALT_C_LABEL, ALT_ENTER_LABEL, ALT_M_LABEL, ALT_P_LABEL,
-    ALT_R_LABEL, SPINNER, c_accent, c_accent_alt, c_badge_fg, c_border_focus, c_border_subtle,
-    c_branch, c_code_bg, c_diff_add_bg, c_diff_del_bg, c_err, c_key_bg, c_muted, c_ok, c_sel_bg,
-    c_surface_bg, c_surface_fg, c_think_border, c_think_fg, c_tool_accent, c_tool_bg,
-    c_tool_border, c_user_bg, c_user_fg, c_warn, context_meter_bar,
+    ALT_R_LABEL, SPINNER, blend_color, c_accent, c_accent_alt, c_badge_fg, c_border_focus,
+    c_border_subtle, c_branch, c_code_bg, c_diff_add_bg, c_diff_del_bg, c_err, c_key_bg, c_muted,
+    c_ok, c_sel_bg, c_surface_bg, c_surface_fg, c_think_border, c_think_fg, c_tool_accent,
+    c_tool_bg, c_tool_border, c_user_bg, c_user_fg, c_warn, context_meter_bar,
 };
 use super::format::{
-    fmt_relative_age, fmt_tokens, sanitize_terminal_multiline, sanitize_terminal_text,
-    sanitize_terminal_text_cow, truncate_display, wrap_plain,
+    fmt_pct_compact, fmt_relative_age, fmt_tokens, fmt_tokens_detailed,
+    sanitize_terminal_multiline, sanitize_terminal_text, sanitize_terminal_text_cow,
+    truncate_display, wrap_plain,
 };
 use super::transcript::{render_markdown_rows, wrap_with_continuation_prefix};
 
@@ -63,9 +65,10 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 height: body_h,
             }
         }
-        Overlay::Agents { .. } | Overlay::Diff { .. } | Overlay::Status { .. } => {
-            centered_rect(88, 82, area)
-        }
+        Overlay::Agents { .. }
+        | Overlay::Diff { .. }
+        | Overlay::Status { .. }
+        | Overlay::Context { .. } => centered_rect(88, 82, area),
         Overlay::Providers { .. }
         | Overlay::Shortcuts { .. }
         | Overlay::Search { .. }
@@ -104,6 +107,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         }
         Overlay::Status { tab, scroll } => {
             draw_status_overlay(frame, popup, state, *tab, *scroll);
+        }
+        Overlay::Context { breakdown, scroll } => {
+            draw_context_overlay(frame, popup, state, breakdown, *scroll);
         }
         Overlay::Rewind { turns, selected } => {
             let title_pos = if turns.is_empty() {
@@ -1050,6 +1056,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/model [id]", "Pick or filter active model"),
                 help_row("/connect [tgt] [key]", "Auto-detect local servers or connect to preset/URL"),
                 help_row("/plan · /build", "Toggle read-only Plan mode vs Build mode"),
+                help_row("/goal <objective|clear>", "Autonomous Goal mode: work & verify until complete"),
                 help_row("/status", "Open tabbed status & settings panel (with quick-edit hotkeys)"),
                 help_row("/sandbox [mode]", "OS shell sandbox: workspace | workspace-net | off"),
                 help_row("/approvals <mode>", "Approval policy: commands | everything | never"),
@@ -2231,6 +2238,14 @@ fn draw_status_overlay(
                 if state.plan_mode { c_warn() } else { c_ok() },
                 "Shift+Tab · /plan · /build",
             ));
+            if let Some(goal) = state.chat.goal.as_deref() {
+                lines.push(kv_hint(
+                    "Active goal",
+                    truncate_display(&sanitize_terminal_text(goal), 44),
+                    c_warn(),
+                    "/goal status · /goal clear",
+                ));
+            }
             lines.push(kv_hint(
                 "Theme",
                 super::active_theme_name().to_string(),
@@ -2286,35 +2301,28 @@ fn draw_status_overlay(
             ));
         }
         1 => {
-            let budget = entropy::ContextBudget::for_window_and_wire(
-                state.connection.context_window,
-                state.connection.wire,
-            )
-            .with_compaction_buffer(state.config.compaction.buffer.as_deref());
-            let used = state.usage_used;
-            let size = budget.context_window.max(1);
-            let pct = ((used as f64 / size as f64) * 100.0).min(100.0);
-            let bar = format!("[{}] {:.0}%", context_meter_bar(pct.round() as u64, 20), pct);
+            let bd = state.compute_context_breakdown();
+            let bar_w = (chunks[1].width as usize).saturating_sub(4).max(20);
             lines.push(section_hdr("Context Window & Compaction"));
-            lines.push(kv_hint(
-                "Usage meter",
-                format!("{bar} ({} / {})", fmt_tokens(used), fmt_tokens(size)),
-                if pct >= 80.0 { c_warn() } else { c_ok() },
-                "/compact [focus] · /context",
-            ));
+            lines.extend(build_context_visual_lines(&bd, state, bar_w, false));
+            lines.push(Line::default());
             lines.push(kv_hint(
                 "Context window",
-                format!("{} tokens", fmt_tokens(budget.context_window)),
+                format!(
+                    "{} / {} tokens",
+                    fmt_tokens_detailed(bd.used_tokens),
+                    fmt_tokens_detailed(bd.context_window),
+                ),
                 c_surface_fg(),
-                "--context <n> · config.toml: context_window",
+                "--context <n> · /compact [focus] · /context",
             ));
             lines.push(kv_hint(
                 "Stage 1 prune",
                 format!(
                     "{} ({:.0}% → {:.0}%) · pruned {} (epoch {})",
-                    fmt_tokens(budget.prune_threshold()),
-                    budget.prune_ratio * 100.0,
-                    budget.prune_target_ratio * 100.0,
+                    fmt_tokens(bd.prune_threshold),
+                    bd.prune_ratio * 100.0,
+                    bd.prune_target_ratio * 100.0,
                     state.chat.prune_state.pruned_count(),
                     state.chat.prune_state.epoch,
                 ),
@@ -2325,10 +2333,12 @@ fn draw_status_overlay(
                 "Stage 2 compact",
                 format!(
                     "{} ({:.0}%) · bg={} ({}) · buffer={}",
-                    fmt_tokens(budget.compact_threshold()),
-                    budget.compact_ratio * 100.0,
-                    if state.config.compaction.background_enabled() { "on" } else { "off" },
-                    fmt_tokens(budget.background_compact_threshold()),
+                    fmt_tokens(bd.compact_threshold),
+                    bd.compact_ratio * 100.0,
+                    if bd.bg_compact_threshold.is_some() { "on" } else { "off" },
+                    bd.bg_compact_threshold
+                        .map(fmt_tokens)
+                        .unwrap_or_else(|| "off".into()),
                     state.config.compaction.buffer.as_deref().unwrap_or("default"),
                 ),
                 c_surface_fg(),
@@ -2644,6 +2654,411 @@ fn draw_status_overlay(
     ]));
 
     render_wrapped_scrollable_lines(frame, chunks[1], state, scroll, lines);
+}
+
+/// Builds the Mistral Vibe-style stacked proportional context bar + color-swatched legend rows
+/// shared by both `/context` (`Overlay::Context`) and `/status` Tab 1.
+fn build_context_visual_lines(
+    bd: &ContextBreakdown,
+    state: &AppState,
+    bar_w: usize,
+    include_header: bool,
+) -> Vec<Line<'static>> {
+    struct Segment {
+        label: &'static str,
+        tokens: u64,
+        detail: Option<String>,
+        color: Color,
+        mono_glyph: &'static str,
+    }
+
+    let mono_mode = c_border_subtle() == Color::Reset;
+    let c_sys = c_accent_alt();
+    let c_mem = c_accent();
+    let c_tools = c_warn();
+    let c_skills = c_branch();
+    let c_conv = c_ok();
+    let c_tool_out = blend_color(c_ok(), c_accent_alt(), 0.50);
+    let c_free = if mono_mode {
+        c_muted()
+    } else {
+        blend_color(c_surface_bg(), c_muted(), 0.35)
+    };
+    let c_buf = if mono_mode {
+        c_surface_fg()
+    } else {
+        blend_color(c_surface_bg(), c_muted(), 0.62)
+    };
+
+    let tool_detail = if bd.mcp_tool_count > 0 {
+        format!(
+            "{} tools · {} MCP",
+            bd.tool_count, bd.mcp_tool_count
+        )
+    } else if bd.tool_count > 0 {
+        format!(
+            "{} tool{}",
+            bd.tool_count,
+            if bd.tool_count == 1 { "" } else { "s" }
+        )
+    } else {
+        String::new()
+    };
+    let skills_detail = if bd.skills_count > 0 {
+        format!(
+            "{} skill{}",
+            bd.skills_count,
+            if bd.skills_count == 1 { "" } else { "s" }
+        )
+    } else {
+        String::new()
+    };
+    let conv_detail = if bd.conversation_messages > 0 {
+        format!(
+            "{} msg{}",
+            bd.conversation_messages,
+            if bd.conversation_messages == 1 { "" } else { "s" }
+        )
+    } else {
+        String::new()
+    };
+    let pruned_n = state.chat.prune_state.pruned_count();
+    let tool_out_detail = match (bd.tool_output_messages, pruned_n) {
+        (0, 0) => String::new(),
+        (n, 0) => format!("{} result{}", n, if n == 1 { "" } else { "s" }),
+        (n, p) => format!("{} result{} · {} pruned", n, if n == 1 { "" } else { "s" }, p),
+    };
+
+    let mut segments: Vec<Segment> = Vec::with_capacity(8);
+    segments.push(Segment {
+        label: "System prompt",
+        tokens: bd.system_prompt_tokens,
+        detail: None,
+        color: c_sys,
+        mono_glyph: "█",
+    });
+    if bd.memory_and_rules_tokens > 0 {
+        segments.push(Segment {
+            label: "Memory & rules",
+            tokens: bd.memory_and_rules_tokens,
+            detail: None,
+            color: c_mem,
+            mono_glyph: "▓",
+        });
+    }
+    segments.push(Segment {
+        label: "Tool definitions",
+        tokens: bd.tool_definitions_tokens,
+        detail: (!tool_detail.is_empty()).then_some(tool_detail),
+        color: c_tools,
+        mono_glyph: "▓",
+    });
+    segments.push(Segment {
+        label: "Skills",
+        tokens: bd.skills_tokens,
+        detail: (!skills_detail.is_empty()).then_some(skills_detail),
+        color: c_skills,
+        mono_glyph: "▒",
+    });
+    segments.push(Segment {
+        label: "Conversation",
+        tokens: bd.conversation_tokens,
+        detail: (!conv_detail.is_empty()).then_some(conv_detail),
+        color: c_conv,
+        mono_glyph: "█",
+    });
+    if bd.tool_outputs_tokens > 0 || bd.tool_output_messages > 0 || pruned_n > 0 {
+        segments.push(Segment {
+            label: "Tool outputs",
+            tokens: bd.tool_outputs_tokens,
+            detail: (!tool_out_detail.is_empty()).then_some(tool_out_detail),
+            color: c_tool_out,
+            mono_glyph: "▓",
+        });
+    }
+    segments.push(Segment {
+        label: "Free space",
+        tokens: bd.free_space_tokens,
+        detail: None,
+        color: c_free,
+        mono_glyph: "░",
+    });
+    segments.push(Segment {
+        label: "Compaction buffer",
+        tokens: bd.compaction_buffer_tokens,
+        detail: None,
+        color: c_buf,
+        mono_glyph: "▒",
+    });
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let window = bd.context_window.max(1);
+    if include_header {
+        let used_pct = fmt_pct_compact(bd.used_tokens, window);
+        let used_str = fmt_tokens_detailed(bd.used_tokens);
+        let win_str = fmt_tokens_detailed(bd.context_window);
+        let mut hdr_spans = vec![
+            Span::styled("  Context   ", Style::default().fg(c_accent_alt()).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("{used_pct} "),
+                Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "({used_str} of {win_str} tokens{})",
+                    if bd.used_is_reported { "" } else { ", est." }
+                ),
+                Style::default().fg(c_muted()),
+            ),
+        ];
+        if !state.connection.model.is_empty() {
+            hdr_spans.push(Span::styled(
+                format!("  ·  {}", sanitize_terminal_text(&state.connection.model)),
+                Style::default().fg(c_muted()),
+            ));
+        }
+        lines.push(Line::from(hdr_spans));
+        lines.push(Line::default());
+    }
+
+    // Proportional cell allocation across `bar_w` columns so every non-zero segment is visible.
+    let bar_w = bar_w.max(20);
+    let compact_col = ((bd.compact_ratio as f64 * bar_w as f64).round() as usize)
+        .clamp(1, bar_w.saturating_sub(1));
+    let total_bar_toks: u64 = segments.iter().map(|s| s.tokens).sum::<u64>().max(1);
+    let mut cells: Vec<usize> = segments
+        .iter()
+        .map(|s| {
+            if s.tokens == 0 {
+                0
+            } else {
+                (((s.tokens as f64 / total_bar_toks as f64) * bar_w as f64).round() as usize).max(1)
+            }
+        })
+        .collect();
+    let mut allocated: usize = cells.iter().sum();
+    while allocated > bar_w {
+        if let Some((idx, _)) = cells
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c > 1)
+            .max_by_key(|(_, c)| **c)
+        {
+            cells[idx] -= 1;
+            allocated -= 1;
+        } else {
+            break;
+        }
+    }
+    while allocated < bar_w {
+        if let Some((idx, _)) = segments
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, s)| s.tokens)
+        {
+            cells[idx] += 1;
+            allocated += 1;
+        } else {
+            break;
+        }
+    }
+
+    // Caret marker line above the bar (`▼ auto-compact at 80%`).
+    let compact_pct = (bd.compact_ratio * 100.0).round() as u64;
+    let label_right = format!("▼ auto-compact at {compact_pct}%");
+    let label_left = format!("auto-compact at {compact_pct}% ▼");
+    let marker_line = if compact_col + label_right.width() <= bar_w {
+        Line::from(vec![
+            Span::raw(format!("  {}", " ".repeat(compact_col))),
+            Span::styled(label_right, Style::default().fg(c_muted())),
+        ])
+    } else {
+        let start = (compact_col + 1).saturating_sub(label_left.width());
+        Line::from(vec![
+            Span::raw(format!("  {}", " ".repeat(start))),
+            Span::styled(label_left, Style::default().fg(c_muted())),
+        ])
+    };
+    lines.push(marker_line);
+
+    // Full-width color-coded stacked proportional bar.
+    let mut bar_spans: Vec<Span<'static>> = Vec::with_capacity(segments.len() + 1);
+    bar_spans.push(Span::raw("  "));
+    for (seg, width) in segments.iter().zip(cells.iter()) {
+        if *width == 0 {
+            continue;
+        }
+        let glyph = if mono_mode { seg.mono_glyph } else { "█" };
+        bar_spans.push(Span::styled(
+            glyph.repeat(*width),
+            Style::default().fg(seg.color),
+        ));
+    }
+    lines.push(Line::from(bar_spans));
+    lines.push(Line::default());
+
+    // Aligned color-swatched breakdown legend.
+    for seg in &segments {
+        let pct_str = fmt_pct_compact(seg.tokens, window);
+        let tok_str = fmt_tokens_detailed(seg.tokens);
+        let detail_suffix = seg
+            .detail
+            .as_deref()
+            .map(|d| format!(" · {d}"))
+            .unwrap_or_default();
+        let swatch = if mono_mode { seg.mono_glyph } else { "█" };
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(format!("{swatch}{swatch}"), Style::default().fg(seg.color)),
+            Span::raw(" "),
+            Span::styled(
+                format!("{:<18}", seg.label),
+                Style::default().fg(c_surface_fg()),
+            ),
+            Span::styled(
+                format!("{pct_str:>4} "),
+                Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("({tok_str} tokens{detail_suffix})"),
+                Style::default().fg(c_muted()),
+            ),
+        ]));
+    }
+
+    lines
+}
+
+/// Renders the dedicated visual `/context` breakdown modal (inspired by Mistral Vibe).
+fn draw_context_overlay(
+    frame: &mut Frame,
+    popup: Rect,
+    state: &AppState,
+    bd: &ContextBreakdown,
+    scroll: usize,
+) {
+    let block = Block::default()
+        .title(Span::styled(
+            " Context ",
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            " Esc close · c compact · r refresh · s status ",
+            Style::default().fg(c_muted()),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_border_focus()))
+        .style(surface_style());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let bar_w = (inner.width as usize).saturating_sub(4).max(20);
+    let mut lines = build_context_visual_lines(bd, state, bar_w, true);
+
+    lines.push(Line::default());
+    let rule_w = (inner.width as usize).saturating_sub(4).max(12);
+    lines.push(Line::from(Span::styled(
+        format!("  {}", "─".repeat(rule_w)),
+        Style::default().fg(c_border_subtle()),
+    )));
+    lines.push(Line::default());
+
+    let mode = if state.plan_mode { "Plan (read-only)" } else { "Build" };
+    let mut meta_parts = vec![
+        format!("Mode: {mode}"),
+        format!("Think: {}", state.connection.reasoning_effort.config_value()),
+        format!("Sandbox: {}", state.sandbox.config_value()),
+        format!(
+            "Prune @ {:.0}% → {:.0}%",
+            bd.prune_ratio * 100.0,
+            bd.prune_target_ratio * 100.0
+        ),
+    ];
+    if let Some(bg) = bd.bg_compact_threshold {
+        meta_parts.push(format!("BG compact @ {}", fmt_tokens_detailed(bg)));
+    }
+    lines.push(Line::from(Span::styled(
+        format!("  {}", meta_parts.join("  ·  ")),
+        Style::default().fg(c_muted()),
+    )));
+
+    if state.usage_cached > 0 || state.usage_cache_write > 0 || state.chat.compaction.is_some() {
+        let mut cache_parts = Vec::new();
+        if state.usage_cached > 0 {
+            if state.usage_used > 0 {
+                let pct_hit = ((state.usage_cached.min(state.usage_used) as f64
+                    / state.usage_used as f64)
+                    * 100.0)
+                    .round() as u64;
+                cache_parts.push(format!(
+                    "Cache: {pct_hit}% hit ({} cached)",
+                    fmt_tokens_detailed(state.usage_cached)
+                ));
+            } else {
+                cache_parts.push(format!(
+                    "Cache: {} cached",
+                    fmt_tokens_detailed(state.usage_cached)
+                ));
+            }
+        }
+        if state.usage_cache_write > 0 {
+            cache_parts.push(format!("{} written", fmt_tokens_detailed(state.usage_cache_write)));
+        }
+        if let Some(c) = &state.chat.compaction {
+            cache_parts.push(format!("Compacted first {} msgs", c.before_index));
+        }
+        lines.push(Line::from(Span::styled(
+            format!("  {}", cache_parts.join("  ·  ")),
+            Style::default().fg(c_ok()),
+        )));
+    }
+
+    let runtime_profile = entropy::RuntimeProfile::detect(&state.connection.endpoint());
+    lines.push(Line::from(Span::styled(
+        format!("  Profile: {}", runtime_profile.summary()),
+        Style::default().fg(c_muted()),
+    )));
+
+    if let Some(last) = &state.last_turn_metrics {
+        let mut parts = vec![
+            format!("LLM {}", crate::state::fmt_duration_ms(last.llm_ms)),
+            format!("tools {}", crate::state::fmt_duration_ms(last.tool_ms)),
+            format!("{} step{}", last.steps, if last.steps == 1 { "" } else { "s" }),
+        ];
+        if let Some(tps) = last.tokens_per_sec() {
+            parts.push(format!("{tps:.0} tok/s"));
+        }
+        if let Some(usd) = last.estimated_cost_usd {
+            parts.push(format!("~{}", entropy::format_usd(usd)));
+        }
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  Last turn: {} ({})",
+                crate::state::fmt_duration_ms(last.elapsed_ms),
+                parts.join(" · ")
+            ),
+            Style::default().fg(c_muted()),
+        )));
+    }
+    if state.subagent_usage.total_tokens > 0 {
+        let sub_cost = state
+            .subagent_cost_usd
+            .map(|u| format!(" · ~{}", entropy::format_usd(u)))
+            .unwrap_or_default();
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  Subagents: {} tokens{sub_cost}",
+                fmt_tokens_detailed(state.subagent_usage.total_tokens)
+            ),
+            Style::default().fg(c_branch()),
+        )));
+    }
+
+    render_wrapped_scrollable_lines(frame, inner, state, scroll, lines);
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {

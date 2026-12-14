@@ -2759,3 +2759,98 @@ fn subagent_sidebar_on_wide_screen_narrow_pill_distinct_color_and_main_agent_act
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn context_overlay_renders_stacked_bar_breakdown_and_goal_header_badge() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "entropy-ctx-overlay-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let store = entropy::ChatStore::at(tmp.join("chats"));
+    let conn = crate::connect::Connection {
+        base_url: "http://127.0.0.1:8787/v1".into(),
+        api_key: String::new(),
+        model: "gemma-4-12b-it".into(),
+        context_window: 131_072,
+        available_models: vec![ModelInfo::new("gemma-4-12b-it", Some(131_072))],
+        source_label: "Agent Superviser".into(),
+        profile: None,
+        provider: Some("superviser".into()),
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        first_step_effort: None,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        auto_detected: false,
+        startup_warning: None,
+    };
+    let mut state = AppState::new(
+        tmp.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        entropy::Chat::new("ctx-demo"),
+    );
+    state.chat.goal = Some("Complete full migration and verify tests".into());
+    state.chat.messages.push(json!({"role": "user", "content": "Check context usage"}));
+    state.chat.messages.push(json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "t1",
+            "type": "function",
+            "function": { "name": "read", "arguments": "{\"path\":\"src/main.rs\"}" }
+        }]
+    }));
+    state.chat.messages.push(json!({
+        "role": "tool",
+        "tool_call_id": "t1",
+        "content": "src/main.rs: 120 lines"
+    }));
+    let _ = state.handle_slash_command("/context");
+    assert!(matches!(state.overlay, Some(Overlay::Context { .. })));
+
+    let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let screen = render_buf_text(term.backend().buffer());
+    for needle in [
+        "GOAL",
+        "Context",
+        "auto-compact at",
+        "System prompt",
+        "Tool definitions",
+        "Skills",
+        "Conversation",
+        "Tool outputs",
+        "Free space",
+        "Compaction buffer",
+        "Esc close",
+    ] {
+        assert!(
+            screen.contains(needle),
+            "expected `{needle}` in rendered /context overlay:\n{screen}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

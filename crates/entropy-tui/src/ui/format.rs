@@ -117,10 +117,45 @@ pub(super) fn extract_image_names(content: &Value) -> Vec<String> {
 }
 
 pub(super) fn fmt_tokens(n: u64) -> String {
-    if n >= 1_000 {
+    if n >= 1_000_000 {
+        format!("{:.2}M", (n as f64) / 1_000_000.0)
+    } else if n >= 1_000 {
         format!("{:.1}k", (n as f64) / 1_000.0)
     } else {
         n.to_string()
+    }
+}
+
+/// Formats token counts with Mistral Vibe-style adaptive precision (`29`, `4.59k`, `10.6k`, `389k`, `1.05M`).
+pub(super) fn fmt_tokens_detailed(n: u64) -> String {
+    if n >= 1_000_000 {
+        let m = (n as f64) / 1_000_000.0;
+        if m >= 10.0 {
+            format!("{m:.1}M")
+        } else {
+            format!("{m:.2}M")
+        }
+    } else if n >= 100_000 {
+        format!("{}k", ((n as f64) / 1_000.0).round() as u64)
+    } else if n >= 10_000 {
+        format!("{:.1}k", (n as f64) / 1_000.0)
+    } else if n >= 1_000 {
+        format!("{:.2}k", (n as f64) / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Formats a percentage compactly (`0%`, `<1%`, `1%`, `37%`).
+pub(super) fn fmt_pct_compact(tokens: u64, window: u64) -> String {
+    if tokens == 0 || window == 0 {
+        return "0%".into();
+    }
+    let pct = (tokens as f64 / window as f64) * 100.0;
+    if pct < 0.5 {
+        "<1%".into()
+    } else {
+        format!("{}%", pct.round() as u64)
     }
 }
 

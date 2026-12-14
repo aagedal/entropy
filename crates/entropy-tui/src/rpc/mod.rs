@@ -1746,6 +1746,7 @@ fn spawn_rpc_turn(
         host_fs: None,
         runner: host_runner,
         workspace_trusted: cfg.workspace_trusted,
+        goal: None,
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(
         project_name,

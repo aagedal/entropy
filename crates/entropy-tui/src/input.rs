@@ -1378,6 +1378,58 @@ fn handle_overlay_key(
                 _ => {}
             }
         }
+        Overlay::Context { breakdown, scroll } => {
+            let max_scroll = state.overlay_max_scroll.get();
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    state.overlay = None;
+                    return LoopEffect::None;
+                }
+                KeyCode::Char('q') if no_ctrl_alt => {
+                    state.overlay = None;
+                    return LoopEffect::None;
+                }
+                KeyCode::Up => {
+                    *scroll = (*scroll).min(max_scroll).saturating_sub(1);
+                }
+                KeyCode::Char('k') if no_ctrl_alt => {
+                    *scroll = (*scroll).min(max_scroll).saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    *scroll = scroll.saturating_add(1).min(max_scroll);
+                }
+                KeyCode::Char('j') if no_ctrl_alt => {
+                    *scroll = scroll.saturating_add(1).min(max_scroll);
+                }
+                KeyCode::PageUp => {
+                    *scroll = (*scroll).min(max_scroll).saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    *scroll = scroll.saturating_add(10).min(max_scroll);
+                }
+                KeyCode::Char('g') if no_ctrl_alt => {
+                    *scroll = 0;
+                }
+                KeyCode::Char('G') if no_ctrl_alt => {
+                    *scroll = max_scroll;
+                }
+                KeyCode::Char('r') if no_ctrl_alt => {
+                    **breakdown = state.compute_context_breakdown();
+                    *scroll = 0;
+                }
+                KeyCode::Char('s') if no_ctrl_alt => {
+                    state.overlay = Some(Overlay::Status { tab: 1, scroll: 0 });
+                    return LoopEffect::None;
+                }
+                KeyCode::Char('c') if no_ctrl_alt => {
+                    state.overlay = None;
+                    let action = state.handle_slash_command("/compact");
+                    return dispatch_action(state, action, tx);
+                }
+                _ => {}
+            }
+            return LoopEffect::None;
+        }
         Overlay::Status { tab, scroll } => {
             const STATUS_TABS: usize = 4;
             let max_scroll = state.overlay_max_scroll.get();
@@ -2081,7 +2133,8 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
         }
         Overlay::Shortcuts { scroll }
         | Overlay::Diff { scroll, .. }
-        | Overlay::Status { scroll, .. } => {
+        | Overlay::Status { scroll, .. }
+        | Overlay::Context { scroll, .. } => {
             if up {
                 *scroll = (*scroll).min(max_scroll).saturating_sub(step);
             } else {
