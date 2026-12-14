@@ -104,8 +104,7 @@ fn effective_cached_compaction_max_tokens(
             }
         }
         WireProtocol::GoogleGenAi => {
-            let lower = endpoint.model.to_ascii_lowercase();
-            if lower.contains("2.5") || lower.contains("gemini-3") {
+            if crate::wire::is_gemini_thinking_model(&endpoint.model) {
                 bumped
             } else {
                 max_tokens

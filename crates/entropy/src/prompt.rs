@@ -29,20 +29,14 @@ const SYSTEM_APPEND_FILES: &[&str] = &[".entropy/APPEND_SYSTEM.md", ".pi/APPEND_
 /// Maximum bytes read from project instruction / prompt override / memory files.
 const MAX_PROJECT_PROMPT_FILE_BYTES: usize = 256 * 1024;
 
-/// Safely reads a regular file only if its canonical path stays strictly inside `allowed_root`
-/// (blocking symlink exfiltration & FIFO/OOM reads).
-fn read_contained_file(allowed_root: &Path, target: &Path) -> Option<String> {
+/// Reads an already-canonicalized regular file known to be contained inside its allowed root,
+/// avoiding redundant `canonicalize` syscalls when callers have already verified containment.
+fn read_canonical_regular_file(canon_target: &Path) -> Option<String> {
     use std::io::Read as _;
-    let canon_root = std::fs::canonicalize(allowed_root).ok()?;
-    let canon_target = std::fs::canonicalize(target).ok()?;
-    if !canon_target.starts_with(&canon_root) {
+    let file = std::fs::File::open(canon_target).ok()?;
+    if !file.metadata().ok()?.is_file() {
         return None;
     }
-    let meta = std::fs::metadata(&canon_target).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let file = std::fs::File::open(&canon_target).ok()?;
     let mut buf = Vec::new();
     file.take(MAX_PROJECT_PROMPT_FILE_BYTES as u64)
         .read_to_end(&mut buf)
@@ -59,6 +53,17 @@ fn read_contained_file(allowed_root: &Path, target: &Path) -> Option<String> {
         }
         Err(_) => None,
     }
+}
+
+/// Safely reads a regular file only if its canonical path stays strictly inside `allowed_root`
+/// (blocking symlink exfiltration & FIFO/OOM reads).
+fn read_contained_file(allowed_root: &Path, target: &Path) -> Option<String> {
+    let canon_root = std::fs::canonicalize(allowed_root).ok()?;
+    let canon_target = std::fs::canonicalize(target).ok()?;
+    if !canon_target.starts_with(&canon_root) {
+        return None;
+    }
+    read_canonical_regular_file(&canon_target)
 }
 
 /// Safely reads a relative project file only if it is a regular file whose canonical path stays
@@ -148,7 +153,7 @@ pub(crate) fn read_subdirectory_instructions_in_dirs(
             if !seen_files.insert(canon_cand.clone()) {
                 break;
             }
-            if let Some(raw) = read_contained_file(dir, &canon_cand) {
+            if let Some(raw) = read_canonical_regular_file(&canon_cand) {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
                     let rel = canon_cand
@@ -821,7 +826,7 @@ fn append_project_instructions(main: &Path, prompt: &mut String) {
             if !canon_cand.starts_with(&dir) || !seen_files.insert(canon_cand.clone()) {
                 continue;
             }
-            if let Some(text) = read_contained_file(&dir, &canon_cand) {
+            if let Some(text) = read_canonical_regular_file(&canon_cand) {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
                     let clipped = clip(trimmed, remaining);
