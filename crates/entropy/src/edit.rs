@@ -548,6 +548,9 @@ fn find_trimmed_matches(
     out
 }
 
+const MAX_FUZZY_SCAN_LINES: usize = 25_000;
+const MAX_DIFF_RECURSION_DEPTH: usize = 64;
+
 fn find_unique_block_anchor(
     text: &str,
     spans: &[LineSpan],
@@ -556,7 +559,7 @@ fn find_unique_block_anchor(
     preserve_relative_indent: bool,
 ) -> Option<MatchedSpan> {
     let n = old_lines.len();
-    if n < 3 || spans.len() < n {
+    if n < 3 || spans.len() < n || spans.len() > MAX_FUZZY_SCAN_LINES {
         return None;
     }
     let first_target = old_lines.first()?.trim();
@@ -570,7 +573,12 @@ fn find_unique_block_anchor(
         ""
     };
 
-    let mut candidates: Vec<(usize, f32, MatchedSpan)> = Vec::new();
+    let mut a_toks: Vec<&str> = Vec::with_capacity(64);
+    let mut b_toks: Vec<&str> = Vec::with_capacity(64);
+    let mut lcs_prev: Vec<usize> = Vec::with_capacity(65);
+    let mut lcs_curr: Vec<usize> = Vec::with_capacity(65);
+
+    let mut candidate: Option<MatchedSpan> = None;
     for i in 0..=spans.len() - n {
         let first_raw = &text[spans[i].start..spans[i].content_end];
         let last_raw = &text[spans[i + n - 1].start..spans[i + n - 1].content_end];
@@ -611,7 +619,16 @@ fn find_unique_block_anchor(
                     continue;
                 }
             }
-            if a == b || token_similarity(a, b) >= 0.75 {
+            if a == b
+                || token_similarity_with_scratch(
+                    a,
+                    b,
+                    &mut a_toks,
+                    &mut b_toks,
+                    &mut lcs_prev,
+                    &mut lcs_curr,
+                ) >= 0.75
+            {
                 matching_interior += 1;
             }
         }
@@ -621,23 +638,19 @@ fn find_unique_block_anchor(
             matching_interior as f32 / non_blank_interior as f32
         };
         if non_blank_interior > 0 && ratio >= threshold {
-            candidates.push((
-                i,
-                ratio,
-                MatchedSpan {
-                    byte_start: spans[i].start,
-                    byte_end: spans[i + n - 1].content_end,
-                    file_indent: file_indent.to_string(),
-                },
-            ));
+            if candidate.is_some() {
+                // More than one qualifying block anchor — ambiguous, abort immediately.
+                return None;
+            }
+            candidate = Some(MatchedSpan {
+                byte_start: spans[i].start,
+                byte_end: spans[i + n - 1].content_end,
+                file_indent: file_indent.to_string(),
+            });
         }
     }
 
-    if candidates.len() == 1 {
-        Some(candidates.into_iter().next().unwrap().2)
-    } else {
-        None
-    }
+    candidate
 }
 
 fn apply_indented_spans(
@@ -751,11 +764,11 @@ fn looks_like_line_numbered_snippet(old_lines: &[&str]) -> bool {
     numbered == non_empty.len() || (non_empty.len() >= 2 && numbered * 2 >= non_empty.len())
 }
 
-/// Splits a code line into identifier/number tokens and individual punctuation tokens so
-/// punctuation-dense lines (`self.client.request("foo",params)`) score accurately instead of
+/// Splits a code line into identifier/number tokens and individual punctuation tokens into `toks`
+/// so punctuation-dense lines (`self.client.request("foo",params)`) score accurately instead of
 /// collapsing to a single whitespace-delimited token.
-fn tokenize_code_line(s: &str, cap: usize) -> Vec<&str> {
-    let mut toks = Vec::new();
+fn tokenize_code_line_into<'a>(s: &'a str, cap: usize, toks: &mut Vec<&'a str>) {
+    toks.clear();
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() && toks.len() < cap {
@@ -775,24 +788,43 @@ fn tokenize_code_line(s: &str, cap: usize) -> Vec<&str> {
             i += ch_len;
         }
     }
+}
+
+fn tokenize_code_line_sorted(s: &str, cap: usize) -> Vec<&str> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let mut toks = Vec::new();
+    tokenize_code_line_into(s, cap, &mut toks);
+    toks.sort_unstable();
     toks
 }
 
-/// Order-sensitive LCS token similarity (`2 * lcs / (|a| + |b|)`) so transposed expressions
-/// such as `return a - b;` vs `return b - a;` cannot score 1.0 and trigger a silent mis-edit.
-fn token_similarity(a: &str, b: &str) -> f32 {
+/// Order-sensitive LCS token similarity (`2 * lcs / (|a| + |b|)`) reusing caller-provided scratch
+/// buffers so transposed expressions such as `return a - b;` vs `return b - a;` cannot score 1.0
+/// and trigger a silent mis-edit.
+fn token_similarity_with_scratch<'a, 'b>(
+    a: &'a str,
+    b: &'b str,
+    a_toks: &mut Vec<&'a str>,
+    b_toks: &mut Vec<&'b str>,
+    prev: &mut Vec<usize>,
+    curr: &mut Vec<usize>,
+) -> f32 {
     if a == b {
         return 1.0;
     }
-    let a_toks = tokenize_code_line(a, 64);
-    let b_toks = tokenize_code_line(b, 64);
+    tokenize_code_line_into(a, 64, a_toks);
+    tokenize_code_line_into(b, 64, b_toks);
     if a_toks.is_empty() || b_toks.is_empty() {
         return 0.0;
     }
     let m = a_toks.len();
     let n = b_toks.len();
-    let mut prev = vec![0usize; n + 1];
-    let mut curr = vec![0usize; n + 1];
+    prev.clear();
+    prev.resize(n + 1, 0);
+    curr.clear();
+    curr.resize(n + 1, 0);
     for i in 1..=m {
         for j in 1..=n {
             curr[j] = if a_toks[i - 1] == b_toks[j - 1] {
@@ -801,28 +833,30 @@ fn token_similarity(a: &str, b: &str) -> f32 {
                 prev[j].max(curr[j - 1])
             };
         }
-        std::mem::swap(&mut prev, &mut curr);
+        std::mem::swap(prev, curr);
         curr.fill(0);
     }
     let lcs = prev[n];
     (2.0 * lcs as f32) / (m + n) as f32
 }
 
-fn token_similarity_slices(a_toks: &[&str], b_toks: &[&str], used: &mut Vec<bool>) -> f32 {
+/// O(|a| + |b|) multiset token overlap over pre-sorted token slices (zero heap allocations).
+fn token_similarity_sorted_slices(a_toks: &[&str], b_toks: &[&str]) -> f32 {
     if a_toks.is_empty() || b_toks.is_empty() {
         return 0.0;
     }
     let total = a_toks.len() + b_toks.len();
-    used.clear();
-    used.resize(b_toks.len(), false);
     let mut common = 0usize;
-    for tok in a_toks {
-        for (idx, b_tok) in b_toks.iter().enumerate() {
-            if !used[idx] && b_tok == tok {
-                used[idx] = true;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a_toks.len() && j < b_toks.len() {
+        match a_toks[i].cmp(b_toks[j]) {
+            std::cmp::Ordering::Equal => {
                 common += 1;
-                break;
+                i += 1;
+                j += 1;
             }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
         }
     }
     (2.0 * common as f32) / total as f32
@@ -831,7 +865,7 @@ fn token_similarity_slices(a_toks: &[&str], b_toks: &[&str], used: &mut Vec<bool
 /// Finds the closest line window in `text` to `old_lines` to give the model a concise hint.
 fn closest_snippet_hint(text: &str, spans: &[LineSpan], old_lines: &[&str]) -> Option<String> {
     // Skip expensive fuzzy scan on huge files.
-    if spans.is_empty() || spans.len() > 25_000 {
+    if spans.is_empty() || spans.len() > MAX_FUZZY_SCAN_LINES {
         return None;
     }
     let non_empty_old: Vec<&str> = old_lines
@@ -847,20 +881,19 @@ fn closest_snippet_hint(text: &str, spans: &[LineSpan], old_lines: &[&str]) -> O
     let target_lines = &non_empty_old[..target_count];
     let target_tokens: Vec<Vec<&str>> = target_lines
         .iter()
-        .map(|l| tokenize_code_line(l, 64))
+        .map(|l| tokenize_code_line_sorted(l, 64))
         .collect();
 
-    // Pre-tokenize each file line once instead of up to `window` times inside the inner loop.
+    // Pre-tokenize and sort each file line once so every window comparison is O(T) two-pointer merge.
     let file_trimmed: Vec<&str> = spans
         .iter()
         .map(|s| text[s.start..s.content_end].trim())
         .collect();
     let file_tokens: Vec<Vec<&str>> = file_trimmed
         .iter()
-        .map(|l| tokenize_code_line(l, 64))
+        .map(|l| tokenize_code_line_sorted(l, 64))
         .collect();
 
-    let mut used_scratch: Vec<bool> = Vec::with_capacity(64);
     let mut best_score = 0.0f32;
     let mut best_idx = 0usize;
 
@@ -882,11 +915,7 @@ fn closest_snippet_hint(text: &str, spans: &[LineSpan], old_lines: &[&str]) -> O
             if line == target_lines[off] {
                 score += 1.0;
             } else {
-                score += token_similarity_slices(
-                    &file_tokens[f_idx],
-                    &target_tokens[off],
-                    &mut used_scratch,
-                );
+                score += token_similarity_sorted_slices(&file_tokens[f_idx], &target_tokens[off]);
             }
             f_idx += 1;
         }
@@ -1036,7 +1065,14 @@ pub fn unified_diff(path: &str, before: &str, after: &str, context: usize, max_l
         anchors
     }
 
-    fn diff_mid_slices(a: &[&str], b: &[&str], a_off: usize, b_off: usize, ops: &mut Vec<Op>) {
+    fn diff_mid_slices(
+        a: &[&str],
+        b: &[&str],
+        a_off: usize,
+        b_off: usize,
+        depth: usize,
+        ops: &mut Vec<Op>,
+    ) {
         let mut p = 0;
         while p < a.len() && p < b.len() && a[p] == b[p] {
             ops.push(Op::Equal(a_off + p, b_off + p));
@@ -1064,6 +1100,13 @@ pub fn unified_diff(path: &str, before: &str, after: &str, context: usize, max_l
             }
         } else if a_mid.len().saturating_mul(b_mid.len()) <= 200_000 {
             diff_lcs(a_mid, b_mid, a_off, b_off, ops);
+        } else if depth >= MAX_DIFF_RECURSION_DEPTH {
+            for i in 0..a_mid.len() {
+                ops.push(Op::Delete(a_off + i));
+            }
+            for j in 0..b_mid.len() {
+                ops.push(Op::Insert(b_off + j));
+            }
         } else {
             let anchors = patience_anchors(a_mid, b_mid);
             if anchors.is_empty() {
@@ -1082,6 +1125,7 @@ pub fn unified_diff(path: &str, before: &str, after: &str, context: usize, max_l
                         &b_mid[prev_b..bi],
                         a_off + prev_a,
                         b_off + prev_b,
+                        depth + 1,
                         ops,
                     );
                     ops.push(Op::Equal(a_off + ai, b_off + bi));
@@ -1093,6 +1137,7 @@ pub fn unified_diff(path: &str, before: &str, after: &str, context: usize, max_l
                     &b_mid[prev_b..],
                     a_off + prev_a,
                     b_off + prev_b,
+                    depth + 1,
                     ops,
                 );
             }
@@ -1115,7 +1160,7 @@ pub fn unified_diff(path: &str, before: &str, after: &str, context: usize, max_l
     // Use LCS directly for modest regions; for widely separated multi-hunk edits in large files,
     // split recursively on unique matching anchor lines (Patience diff) so unchanged middle lines
     // never degrade into giant fake delete/insert blocks.
-    diff_mid_slices(a_mid, b_mid, prefix, prefix, &mut ops);
+    diff_mid_slices(a_mid, b_mid, prefix, prefix, 0, &mut ops);
 
     for k in 0..suffix_ctx_len {
         ops.push(Op::Equal(a.len() - suffix + k, b.len() - suffix + k));
@@ -1497,5 +1542,53 @@ mod tests {
             deep_out.updated,
             "def outer():\n    def inner():\n        x = 10\n        y = 20\n"
         );
+    }
+
+    #[test]
+    fn unified_diff_caps_deep_patience_recursion_without_stack_overflow() {
+        // Construct an input with 75 nested unique anchors that only become unique one level at a
+        // time, with a 500x500 mismatching tail so every level exceeds the 200_000 LCS threshold.
+        let levels = MAX_DIFF_RECURSION_DEPTH + 12;
+        let mut a: Vec<String> = Vec::new();
+        let mut b: Vec<String> = Vec::new();
+        for k in 0..levels {
+            a.push(format!("LEFT_A_{k}"));
+            b.push(format!("LEFT_B_{k}"));
+            if k + 1 < levels {
+                let next_anchor = format!("ANCHOR_{}", k + 1);
+                a.push(next_anchor.clone());
+                b.push(next_anchor);
+            }
+            let anchor = format!("ANCHOR_{k}");
+            a.push(anchor.clone());
+            b.push(anchor);
+        }
+        for i in 0..500 {
+            a.push(format!("TAIL_A_{i}"));
+            b.push(format!("TAIL_B_{i}"));
+        }
+        let before = a.join("\n");
+        let after = b.join("\n");
+
+        let diff = unified_diff("deep.txt", &before, &after, 0, 10_000);
+        // Depth 0..63 anchors are matched as Equal (not emitted as deletions).
+        assert!(!diff.contains("-ANCHOR_0\n"), "depth 0 anchor should match");
+        // Beyond MAX_DIFF_RECURSION_DEPTH, recursion stops and falls back to flat delete+insert.
+        let deep_anchor = format!("-ANCHOR_{}", MAX_DIFF_RECURSION_DEPTH + 2);
+        assert!(
+            diff.contains(&deep_anchor),
+            "anchor past recursion depth cap should fall back to flat delete+insert"
+        );
+    }
+
+    #[test]
+    fn token_similarity_sorted_slices_counts_multiset_overlap_accurately() {
+        let a = tokenize_code_line_sorted("foo(x, x, y)", 64);
+        let b = tokenize_code_line_sorted("foo(x, y, z)", 64);
+        // 8 tokens each: foo, (, x, ,, x, ,, y, ) vs foo, (, x, ,, y, ,, z, )
+        // Common multiset tokens: foo, (, x, ,, ,, y, ) -> 7 -> 2*7 / (8 + 8) = 14/16 = 0.875
+        let sim = token_similarity_sorted_slices(&a, &b);
+        assert!((sim - (14.0 / 16.0)).abs() < 1e-5, "got {sim}");
+        assert_eq!(token_similarity_sorted_slices(&[], &b), 0.0);
     }
 }

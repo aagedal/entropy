@@ -63,35 +63,17 @@ pub struct ImageAttachment {
 impl ImageAttachment {
     /// Loads and validates an image file from disk (PNG, JPEG, WebP, or GIF, up to 10 MiB).
     pub fn from_path(path: &Path) -> anyhow::Result<Self> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.custom_flags(libc::O_NONBLOCK);
-        }
-        let file = opts
-            .open(path)
-            .with_context(|| format!("couldn't read image {}", path.display()))?;
+        let file = crate::fs_util::open_regular_file_nonblocking(path, false).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidInput {
+                anyhow::anyhow!("{} is {e}", path.display())
+            } else {
+                anyhow::Error::new(e)
+                    .context(format!("couldn't read image {}", path.display()))
+            }
+        })?;
         let meta = file
             .metadata()
             .with_context(|| format!("couldn't read image {}", path.display()))?;
-        if !meta.is_file() {
-            bail!("{} is not a regular file", path.display());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd as _;
-            let fd = file.as_raw_fd();
-            // SAFETY: `fd` is an open descriptor owned by `file`.
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
-                // SAFETY: clearing `O_NONBLOCK` after confirming `file` is a regular file.
-                unsafe {
-                    let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
-                }
-            }
-        }
         if meta.len() > MAX_IMAGE_BYTES as u64 {
             bail!(
                 "{} is too large ({:.1} MiB; max {} MiB)",

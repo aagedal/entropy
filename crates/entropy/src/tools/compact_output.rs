@@ -6,6 +6,54 @@
 //!
 //! Zero prompt/schema overhead: runs transparently inside `Workspace::bash`.
 
+use std::borrow::Cow;
+
+#[inline]
+fn starts_with_ignore_ascii_case_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .get(..needle.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle))
+}
+
+/// Zero-allocation ASCII case-insensitive substring check.
+/// Safe on arbitrary UTF-8 strings because ASCII bytes (`0x00..=0x7F`) never occur inside
+/// multi-byte UTF-8 codepoints.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first_lo = n[0].to_ascii_lowercase();
+    let first_hi = n[0].to_ascii_uppercase();
+    let limit = h.len() - n.len();
+    for i in 0..=limit {
+        let b = h[i];
+        if (b == first_lo || b == first_hi) && starts_with_ignore_ascii_case_bytes(&h[i..], n) {
+            return true;
+        }
+    }
+    false
+}
+
+fn join_lines(lines: &[Cow<'_, str>]) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let total_len: usize = lines.iter().map(|l| l.len()).sum::<usize>() + lines.len() - 1;
+    let mut out = String::with_capacity(total_len);
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 /// Compacts noisy shell output (ANSI escapes, `\r` progress spinners, and repetitive build/test
 /// boilerplate) while keeping all failures, errors, warnings, panics, and summary lines intact.
 ///
@@ -16,11 +64,12 @@ pub fn compact_command_output(raw: &str) -> String {
         return String::new();
     }
     let mut cur = clean_ansi_and_cr(raw);
-    if cur.len() < 300 && cur.lines().count() < 8 {
+    if cur.len() < 300 && cur.lines().take(8).count() < 8 {
         return cur;
     }
 
-    let compactors: &[fn(&str) -> Option<String>] = &[
+    type LineCompactor = fn(&[&str]) -> Option<String>;
+    let compactors: &[LineCompactor] = &[
         compact_cargo_output,
         compact_cargo_nextest_output,
         compact_build_progress_output,
@@ -33,8 +82,19 @@ pub fn compact_command_output(raw: &str) -> String {
         compact_js_test_output,
         compact_node_tap_output,
     ];
-    for compact in compactors {
-        if let Some(next) = compact(&cur) {
+    let mut idx = 0;
+    while idx < compactors.len() {
+        let lines: Vec<&str> = cur.lines().collect();
+        let mut updated = None;
+        while idx < compactors.len() {
+            let compact = compactors[idx];
+            idx += 1;
+            if let Some(next) = compact(&lines) {
+                updated = Some(next);
+                break;
+            }
+        }
+        if let Some(next) = updated {
             cur = next;
         }
     }
@@ -167,14 +227,13 @@ fn is_cargo_progress_line(line: &str) -> bool {
     let Some(prefix) = PREFIXES.iter().find(|p| trimmed.starts_with(**p)) else {
         return false;
     };
-    let lower = trimmed.to_ascii_lowercase();
     // Avoid rejecting benign crate names such as `thiserror`, `quick-error`, or `fail`;
     // only exclude lines carrying actual diagnostic markers.
-    if lower.contains("error:")
-        || lower.contains("error[")
-        || lower.contains("warning:")
-        || lower.contains("panicked")
-        || lower.contains("failed")
+    if contains_ignore_ascii_case(trimmed, "error:")
+        || contains_ignore_ascii_case(trimmed, "error[")
+        || contains_ignore_ascii_case(trimmed, "warning:")
+        || contains_ignore_ascii_case(trimmed, "panicked")
+        || contains_ignore_ascii_case(trimmed, "failed")
     {
         return false;
     }
@@ -208,16 +267,25 @@ fn is_cargo_passing_test_line(line: &str) -> bool {
 
 /// Compacts verbose Cargo build/test output while preserving every error, warning, panic,
 /// failure output block, `Finished`, `Running`, and `test result:` summary line.
-fn compact_cargo_output(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let progress_count = lines.iter().filter(|l| is_cargo_progress_line(l)).count();
-    let passing_count = lines.iter().filter(|l| is_cargo_passing_test_line(l)).count();
+fn compact_cargo_output(lines: &[&str]) -> Option<String> {
+    let mut progress_count = 0usize;
+    let mut passing_count = 0usize;
+    for l in lines {
+        if progress_count < 4 && is_cargo_progress_line(l) {
+            progress_count += 1;
+        } else if passing_count < 6 && is_cargo_passing_test_line(l) {
+            passing_count += 1;
+        }
+        if progress_count >= 4 || passing_count >= 6 {
+            break;
+        }
+    }
 
     if progress_count < 4 && passing_count < 6 {
         return None;
     }
 
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut out: Vec<Cow<'_, str>> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
     let mut in_failure_stdout = false;
     let mut compacted_any = false;
@@ -229,7 +297,7 @@ fn compact_cargo_output(text: &str) -> Option<String> {
         // Track Rust `---- test::name stdout ----` failure detail blocks so nothing inside them is touched.
         if trimmed.starts_with("---- ") && trimmed.ends_with(" stdout ----") {
             in_failure_stdout = true;
-            out.push(line.to_string());
+            out.push(Cow::Borrowed(line));
             i += 1;
             continue;
         }
@@ -244,11 +312,13 @@ fn compact_cargo_output(text: &str) -> Option<String> {
             }
             let count = i - start;
             if count >= 4 {
-                out.push(format!("[cargo: {count} build/check progress lines omitted]"));
+                out.push(Cow::Owned(format!(
+                    "[cargo: {count} build/check progress lines omitted]"
+                )));
                 compacted_any = true;
             } else {
                 for l in &lines[start..i] {
-                    out.push((*l).to_string());
+                    out.push(Cow::Borrowed(*l));
                 }
             }
             continue;
@@ -261,36 +331,37 @@ fn compact_cargo_output(text: &str) -> Option<String> {
             }
             let count = i - start;
             if count >= 6 {
-                out.push(format!("[cargo test: {count} passing tests omitted]"));
+                out.push(Cow::Owned(format!(
+                    "[cargo test: {count} passing tests omitted]"
+                )));
                 compacted_any = true;
             } else {
                 for l in &lines[start..i] {
-                    out.push((*l).to_string());
+                    out.push(Cow::Borrowed(*l));
                 }
             }
             continue;
         }
 
-        out.push(line.to_string());
+        out.push(Cow::Borrowed(line));
         i += 1;
     }
 
-    compacted_any.then(|| out.join("\n"))
+    compacted_any.then(|| join_lines(&out))
 }
 
 /// Generic line-run compactor that collapses contiguous runs of lines matching `pred` (of length
 /// `>= min_run`) using `emit_run`, while protecting Rust `---- <test> stdout ----` failure blocks.
 fn compact_line_runs(
-    text: &str,
+    lines: &[&str],
     pred: fn(&str) -> bool,
     min_run: usize,
     emit_run: impl Fn(&[&str]) -> String,
 ) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.iter().filter(|l| pred(l)).count() < min_run {
+    if lines.iter().filter(|l| pred(l)).take(min_run).count() < min_run {
         return None;
     }
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut out: Vec<Cow<'_, str>> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
     let mut in_failure_stdout = false;
     let mut compacted_any = false;
@@ -299,7 +370,7 @@ fn compact_line_runs(
         let trimmed = line.trim();
         if trimmed.starts_with("---- ") && trimmed.ends_with(" stdout ----") {
             in_failure_stdout = true;
-            out.push(line.to_string());
+            out.push(Cow::Borrowed(line));
             i += 1;
             continue;
         }
@@ -313,19 +384,19 @@ fn compact_line_runs(
             }
             let run = &lines[start..i];
             if run.len() >= min_run {
-                out.push(emit_run(run));
+                out.push(Cow::Owned(emit_run(run)));
                 compacted_any = true;
             } else {
                 for l in run {
-                    out.push((*l).to_string());
+                    out.push(Cow::Borrowed(*l));
                 }
             }
             continue;
         }
-        out.push(line.to_string());
+        out.push(Cow::Borrowed(line));
         i += 1;
     }
-    compacted_any.then(|| out.join("\n"))
+    compacted_any.then(|| join_lines(&out))
 }
 
 fn is_pytest_passing_line(line: &str) -> bool {
@@ -333,8 +404,8 @@ fn is_pytest_passing_line(line: &str) -> bool {
     trimmed.contains("::") && (trimmed.ends_with(" PASSED") || trimmed.contains(" PASSED ["))
 }
 
-fn compact_pytest_output(text: &str) -> Option<String> {
-    compact_line_runs(text, is_pytest_passing_line, 6, |run| {
+fn compact_pytest_output(lines: &[&str]) -> Option<String> {
+    compact_line_runs(lines, is_pytest_passing_line, 6, |run| {
         format!("[pytest: {} passing tests omitted]", run.len())
     })
 }
@@ -350,21 +421,24 @@ fn is_go_pkg_ok_or_notest_line(line: &str) -> bool {
         || (trimmed.starts_with("?   \t") && trimmed.ends_with("[no test files]"))
 }
 
-fn compact_go_test_output(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let pass_lines = lines
-        .iter()
-        .filter(|l| l.trim().starts_with("--- PASS: "))
-        .count();
-    let pkg_lines = lines
-        .iter()
-        .filter(|l| is_go_pkg_ok_or_notest_line(l))
-        .count();
+fn compact_go_test_output(lines: &[&str]) -> Option<String> {
+    let mut pass_lines = 0usize;
+    let mut pkg_lines = 0usize;
+    for l in lines {
+        if pass_lines < 6 && l.trim().starts_with("--- PASS: ") {
+            pass_lines += 1;
+        } else if pkg_lines < 6 && is_go_pkg_ok_or_notest_line(l) {
+            pkg_lines += 1;
+        }
+        if pass_lines >= 6 || pkg_lines >= 6 {
+            break;
+        }
+    }
     if pass_lines < 6 && pkg_lines < 6 {
         return None;
     }
 
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut out: Vec<Cow<'_, str>> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
     let mut compacted_any = false;
     while i < lines.len() {
@@ -380,16 +454,18 @@ fn compact_go_test_output(text: &str) -> Option<String> {
                 i += 1;
             }
             if passes >= 6 {
-                out.push(format!("[go test: {passes} passing tests omitted]"));
+                out.push(Cow::Owned(format!(
+                    "[go test: {passes} passing tests omitted]"
+                )));
                 compacted_any = true;
                 // Never swallow trailing `=== RUN <Test>` lines after the last `--- PASS:`
                 // (e.g. a subsequent failing, panicking, or timed-out test).
                 for l in &lines[last_pass_end..i] {
-                    out.push((*l).to_string());
+                    out.push(Cow::Borrowed(*l));
                 }
             } else {
                 for l in &lines[start..i] {
-                    out.push((*l).to_string());
+                    out.push(Cow::Borrowed(*l));
                 }
             }
             continue;
@@ -401,19 +477,21 @@ fn compact_go_test_output(text: &str) -> Option<String> {
             }
             let count = i - start;
             if count >= 6 {
-                out.push(format!("[go test: {count} passing/empty packages omitted]"));
+                out.push(Cow::Owned(format!(
+                    "[go test: {count} passing/empty packages omitted]"
+                )));
                 compacted_any = true;
             } else {
                 for l in &lines[start..i] {
-                    out.push((*l).to_string());
+                    out.push(Cow::Borrowed(*l));
                 }
             }
             continue;
         }
-        out.push(lines[i].to_string());
+        out.push(Cow::Borrowed(lines[i]));
         i += 1;
     }
-    compacted_any.then(|| out.join("\n"))
+    compacted_any.then(|| join_lines(&out))
 }
 
 fn is_js_passing_line(line: &str) -> bool {
@@ -424,8 +502,8 @@ fn is_js_passing_line(line: &str) -> bool {
         || trimmed.starts_with("(pass) ")
 }
 
-fn compact_js_test_output(text: &str) -> Option<String> {
-    compact_line_runs(text, is_js_passing_line, 8, |run| {
+fn compact_js_test_output(lines: &[&str]) -> Option<String> {
+    compact_line_runs(lines, is_js_passing_line, 8, |run| {
         format!("[test runner: {} passing tests omitted]", run.len())
     })
 }
@@ -435,8 +513,8 @@ fn is_unittest_passing_line(line: &str) -> bool {
     trimmed.ends_with(" ... ok") && trimmed.contains(" (") && !trimmed.starts_with("test ")
 }
 
-fn compact_unittest_output(text: &str) -> Option<String> {
-    compact_line_runs(text, is_unittest_passing_line, 6, |run| {
+fn compact_unittest_output(lines: &[&str]) -> Option<String> {
+    compact_line_runs(lines, is_unittest_passing_line, 6, |run| {
         format!("[unittest: {} passing tests omitted]", run.len())
     })
 }
@@ -446,33 +524,31 @@ fn is_cargo_nextest_pass_line(line: &str) -> bool {
     trimmed.starts_with("PASS [") && trimmed.contains(']')
 }
 
-fn compact_cargo_nextest_output(text: &str) -> Option<String> {
-    compact_line_runs(text, is_cargo_nextest_pass_line, 6, |run| {
+fn compact_cargo_nextest_output(lines: &[&str]) -> Option<String> {
+    compact_line_runs(lines, is_cargo_nextest_pass_line, 6, |run| {
         format!("[nextest: {} passing tests omitted]", run.len())
     })
 }
 
 fn is_build_progress_line(line: &str) -> bool {
     let trimmed = line.trim_start();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("error") || lower.contains("warning") || lower.contains("failed") || lower.contains("fatal") {
-        return false;
-    }
-    // CMake / Ninja / SwiftPM bracketed progress: `[ 12%] Building ...`, `[14/50] Compiling ...`
-    if let Some(after_open) = trimmed.strip_prefix('[')
+    // Check cheap ASCII structural prefixes first so ordinary lines return in O(1) without scanning.
+    let matched = if let Some(after_open) = trimmed.strip_prefix('[')
         && let Some(close) = after_open.find(']')
     {
+        // CMake / Ninja / SwiftPM bracketed progress: `[ 12%] Building ...`, `[14/50] Compiling ...`
         let inside = after_open[..close].trim();
         let rest = after_open[close + 1..].trim_start();
         let pct_digits = inside.strip_suffix('%').map(str::trim);
-        let is_pct = pct_digits.is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+        let is_pct =
+            pct_digits.is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
         let is_frac = inside.split_once('/').is_some_and(|(a, b)| {
             !a.is_empty()
                 && !b.is_empty()
                 && a.bytes().all(|c| c.is_ascii_digit())
                 && b.bytes().all(|c| c.is_ascii_digit())
         });
-        if (is_pct || is_frac)
+        (is_pct || is_frac)
             && (rest.starts_with("Building ")
                 || rest.starts_with("Compiling ")
                 || rest.starts_with("Linking ")
@@ -480,37 +556,45 @@ fn is_build_progress_line(line: &str) -> bool {
                 || rest.starts_with("Built target ")
                 || rest.starts_with("Generating ")
                 || rest.starts_with("Consolidate "))
-        {
-            return true;
-        }
+    } else {
+        // GNU Make directory churn.
+        trimmed.starts_with("make[")
+            && (trimmed.contains("Entering directory ")
+                || trimmed.contains("Leaving directory "))
+    };
+    if !matched {
+        return false;
     }
-    // GNU Make directory churn.
-    trimmed.starts_with("make[")
-        && (trimmed.contains("Entering directory ") || trimmed.contains("Leaving directory "))
+    !contains_ignore_ascii_case(trimmed, "error")
+        && !contains_ignore_ascii_case(trimmed, "warning")
+        && !contains_ignore_ascii_case(trimmed, "failed")
+        && !contains_ignore_ascii_case(trimmed, "fatal")
 }
 
-fn compact_build_progress_output(text: &str) -> Option<String> {
-    compact_line_runs(text, is_build_progress_line, 6, |run| {
+fn compact_build_progress_output(lines: &[&str]) -> Option<String> {
+    compact_line_runs(lines, is_build_progress_line, 6, |run| {
         format!("[build: {} progress lines omitted]", run.len())
     })
 }
 
 fn is_pkg_manager_noise_line(line: &str) -> bool {
     let trimmed = line.trim_start();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("error") || lower.contains("warn") || lower.contains("fail") {
-        return false;
-    }
-    trimmed.starts_with("Collecting ")
+    let matched = trimmed.starts_with("Collecting ")
         || trimmed.starts_with("Using cached ")
         || trimmed.starts_with("Requirement already satisfied:")
         || trimmed.starts_with("Downloading ")
         || trimmed.starts_with("Progress: resolved ")
-        || trimmed.starts_with("Packages: +")
+        || trimmed.starts_with("Packages: +");
+    if !matched {
+        return false;
+    }
+    !contains_ignore_ascii_case(trimmed, "error")
+        && !contains_ignore_ascii_case(trimmed, "warn")
+        && !contains_ignore_ascii_case(trimmed, "fail")
 }
 
-fn compact_pkg_manager_output(text: &str) -> Option<String> {
-    compact_line_runs(text, is_pkg_manager_noise_line, 6, |run| {
+fn compact_pkg_manager_output(lines: &[&str]) -> Option<String> {
+    compact_line_runs(lines, is_pkg_manager_noise_line, 6, |run| {
         format!("[package manager: {} install/fetch lines omitted]", run.len())
     })
 }
@@ -524,8 +608,8 @@ fn is_git_transfer_progress_line(line: &str) -> bool {
         && trimmed.contains('%')
 }
 
-fn compact_git_transfer_output(text: &str) -> Option<String> {
-    compact_line_runs(text, is_git_transfer_progress_line, 6, |run| {
+fn compact_git_transfer_output(lines: &[&str]) -> Option<String> {
+    compact_line_runs(lines, is_git_transfer_progress_line, 6, |run| {
         run.last().copied().unwrap_or_default().to_string()
     })
 }
@@ -535,8 +619,8 @@ fn is_swift_passing_line(line: &str) -> bool {
     trimmed.starts_with("Test Case '") && trimmed.contains("' passed (")
 }
 
-fn compact_swift_test_output(text: &str) -> Option<String> {
-    compact_line_runs(text, is_swift_passing_line, 6, |run| {
+fn compact_swift_test_output(lines: &[&str]) -> Option<String> {
+    compact_line_runs(lines, is_swift_passing_line, 6, |run| {
         format!("[swift test: {} passing test cases omitted]", run.len())
     })
 }
@@ -572,14 +656,12 @@ fn is_tap_metadata_only_yaml_block(lines: &[&str], start: usize) -> Option<usize
     None
 }
 
-fn compact_node_tap_output(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let ok_count = lines.iter().filter(|l| is_tap_ok_line(l)).count();
-    if ok_count < 6 {
+fn compact_node_tap_output(lines: &[&str]) -> Option<String> {
+    if lines.iter().filter(|l| is_tap_ok_line(l)).take(6).count() < 6 {
         return None;
     }
 
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut out: Vec<Cow<'_, str>> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
     let mut compacted_any = false;
     while i < lines.len() {
@@ -596,7 +678,7 @@ fn compact_node_tap_output(text: &str) -> Option<String> {
             if is_tap_ok_line(lines[cursor]) {
                 run_ok += 1;
                 cursor += 1;
-                if let Some(after_yaml) = is_tap_metadata_only_yaml_block(&lines, cursor) {
+                if let Some(after_yaml) = is_tap_metadata_only_yaml_block(lines, cursor) {
                     cursor = after_yaml;
                 }
                 last_ok_end = cursor;
@@ -605,19 +687,21 @@ fn compact_node_tap_output(text: &str) -> Option<String> {
             break;
         }
         if run_ok >= 6 {
-            out.push(format!("[node test: {run_ok} passing tests omitted]"));
+            out.push(Cow::Owned(format!(
+                "[node test: {run_ok} passing tests omitted]"
+            )));
             compacted_any = true;
             // Preserve any trailing `# Subtest:` headers that precede a non-passing entry.
             for l in &lines[last_ok_end..cursor] {
-                out.push((*l).to_string());
+                out.push(Cow::Borrowed(*l));
             }
             i = cursor;
             continue;
         }
-        out.push(lines[i].to_string());
+        out.push(Cow::Borrowed(lines[i]));
         i += 1;
     }
-    compacted_any.then(|| out.join("\n"))
+    compacted_any.then(|| join_lines(&out))
 }
 
 #[cfg(test)]
@@ -818,5 +902,28 @@ mod tests {
             preserved.contains("PASS [0.01s] fake::nextest_1"),
             "failure stdout block must not be compacted:\n{preserved}"
         );
+    }
+
+    #[test]
+    fn zero_alloc_prefix_and_case_insensitive_helpers_match_build_and_pkg_lines() {
+        assert!(contains_ignore_ascii_case("🦀 ErRoR: boom", "error:"));
+        assert!(contains_ignore_ascii_case("WARNING in foo", "warning"));
+        assert!(!contains_ignore_ascii_case("all good 🦀", "error"));
+        assert!(!contains_ignore_ascii_case("short", "longer_needle"));
+
+        assert!(is_build_progress_line("[ 12%] Building CXX object foo.cpp.o"));
+        assert!(is_build_progress_line("[14/50] Compiling Swift module Core"));
+        assert!(is_build_progress_line("make[2]: Entering directory '/tmp/build'"));
+        assert!(!is_build_progress_line("[ 12%] Building foo: FATAL issue"));
+        assert!(!is_build_progress_line("[14/50] Linking target: WaRnInG unused"));
+        assert!(!is_build_progress_line("plain log line without bracket prefix"));
+
+        assert!(is_pkg_manager_noise_line("Collecting requests==2.32.0"));
+        assert!(is_pkg_manager_noise_line("  Using cached wheel.whl"));
+        assert!(is_pkg_manager_noise_line("Packages: +42"));
+        assert!(!is_pkg_manager_noise_line("Downloading foo: ERROR 404"));
+        assert!(!is_pkg_manager_noise_line("Collecting bar: WaRn deprecated"));
+        assert!(!is_pkg_manager_noise_line("Downloading baz: FAILED checksum"));
+        assert!(!is_pkg_manager_noise_line("ordinary output line"));
     }
 }

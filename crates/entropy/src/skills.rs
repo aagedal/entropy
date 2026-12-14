@@ -7,7 +7,6 @@
 //! [`discover_in_with_trust`].
 
 use std::collections::HashSet;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -16,7 +15,7 @@ use serde_json::Value;
 use crate::engine::ModelEndpoint;
 
 /// Maximum `SKILL.md` file size read during skill discovery (256 KiB).
-const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
+const MAX_SKILL_FILE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillScope {
@@ -155,7 +154,9 @@ pub fn discover_in_with_trust(
             if !canon_skill.starts_with(&canon_base) {
                 continue;
             }
-            let Some(raw) = read_bounded_utf8(&canon_skill, MAX_SKILL_FILE_BYTES) else {
+            let Ok(raw) =
+                crate::fs_util::read_bounded_utf8(&canon_skill, MAX_SKILL_FILE_BYTES, true)
+            else {
                 continue;
             };
             let fallback_name = dir_path
@@ -173,40 +174,6 @@ pub fn discover_in_with_trust(
 
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     skills
-}
-
-fn read_bounded_utf8(path: &Path, limit: u64) -> Option<String> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = opts.open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > limit {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd as _;
-        let fd = file.as_raw_fd();
-        // SAFETY: `fd` is owned by `file`.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
-            // SAFETY: clearing `O_NONBLOCK` after confirming `file` is a regular file.
-            unsafe {
-                let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
-            }
-        }
-    }
-    let mut buf = Vec::new();
-    file.take(limit + 1).read_to_end(&mut buf).ok()?;
-    if (buf.len() as u64) > limit {
-        return None;
-    }
-    String::from_utf8(buf).ok()
 }
 
 /// Returns `true` when `slug` collides with a reserved built-in slash command name.
@@ -612,14 +579,19 @@ pub(crate) fn render_skill_md(name: &str, description: &str, instructions: &str)
     format!("---\nname: {name}\ndescription: \"{safe_desc}\"\n---\n\n{instructions}\n")
 }
 
-pub fn parse_skill_md(
-    raw: &str,
-    fallback_name: &str,
-    scope: SkillScope,
-    path: PathBuf,
-) -> Option<Skill> {
-    let mut name = slugify(fallback_name);
-    let mut description = String::new();
+pub(crate) struct ParsedFrontmatter {
+    pub(crate) raw_frontmatter: String,
+    pub(crate) name: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) globs: Option<String>,
+    pub(crate) body: String,
+}
+
+pub(crate) fn parse_yaml_frontmatter(raw: &str) -> ParsedFrontmatter {
+    let mut name = None;
+    let mut description = None;
+    let mut globs = None;
+    let mut raw_frontmatter = String::new();
     let body;
 
     let normalized = raw.strip_prefix('\u{feff}').unwrap_or(raw).replace("\r\n", "\n");
@@ -637,7 +609,8 @@ pub fn parse_skill_md(
             offset += line.len();
         }
         if let Some(end) = fm_end {
-            let fm_lines: Vec<&str> = after_open[..end].lines().collect();
+            raw_frontmatter = after_open[..end].to_string();
+            let fm_lines: Vec<&str> = raw_frontmatter.lines().collect();
             let mut i = 0usize;
             while i < fm_lines.len() {
                 let line = fm_lines[i];
@@ -670,13 +643,9 @@ pub fn parse_skill_md(
                         unquote_yaml(raw_val)
                     };
                     match key {
-                        "name" if !val.is_empty() => {
-                            let s = slugify(&val);
-                            if !s.is_empty() {
-                                name = s;
-                            }
-                        }
-                        "description" => description = val,
+                        "name" if !val.is_empty() => name = Some(val),
+                        "description" if !val.is_empty() => description = Some(val),
+                        "globs" if !val.is_empty() => globs = Some(val),
                         _ => {}
                     }
                 }
@@ -690,11 +659,36 @@ pub fn parse_skill_md(
         body = normalized.trim().to_string();
     }
 
+    ParsedFrontmatter {
+        raw_frontmatter,
+        name,
+        description,
+        globs,
+        body,
+    }
+}
+
+pub fn parse_skill_md(
+    raw: &str,
+    fallback_name: &str,
+    scope: SkillScope,
+    path: PathBuf,
+) -> Option<Skill> {
+    let parsed = parse_yaml_frontmatter(raw);
+    let mut name = slugify(fallback_name);
+    if let Some(raw_name) = parsed.name {
+        let s = slugify(&raw_name);
+        if !s.is_empty() {
+            name = s;
+        }
+    }
+    let body = parsed.body;
     if name.is_empty() || body.is_empty() {
         return None;
     }
-    if description.is_empty() {
-        description = body
+    let description = match parsed.description {
+        Some(desc) if !desc.is_empty() => desc,
+        _ => body
             .lines()
             .find(|l| !l.trim().is_empty())
             .unwrap_or("")
@@ -703,8 +697,8 @@ pub fn parse_skill_md(
             .trim()
             .chars()
             .take(120)
-            .collect();
-    }
+            .collect(),
+    };
 
     Some(Skill {
         name,
@@ -715,7 +709,7 @@ pub fn parse_skill_md(
     })
 }
 
-fn unquote_yaml(v: &str) -> String {
+pub(crate) fn unquote_yaml(v: &str) -> String {
     if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
         let inner = &v[1..v.len() - 1];
         let mut out = String::with_capacity(inner.len());
@@ -727,6 +721,7 @@ fn unquote_yaml(v: &str) -> String {
                 match next {
                     '"' => out.push('"'),
                     '\\' => out.push('\\'),
+                    'n' => out.push(' '),
                     other => {
                         out.push('\\');
                         out.push(other);
@@ -924,5 +919,20 @@ mod tests {
         assert!(!outside.join("skills").exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_skill_md_unquotes_escaped_newlines_in_double_quoted_yaml() {
+        let raw = "---\nname: quote-test\ndescription: \"Line one\\nLine two with \\\"quotes\\\"\"\n---\nBody.\n";
+        let skill = parse_skill_md(
+            raw,
+            "fallback",
+            SkillScope::Project,
+            PathBuf::from("/tmp/quote-test/SKILL.md"),
+        )
+        .expect("should parse skill with escaped newline");
+        assert_eq!(skill.name, "quote-test");
+        assert_eq!(skill.description, "Line one Line two with \"quotes\"");
+        assert_eq!(unquote_yaml("\"a\\nb\\\\c\""), "a b\\c");
     }
 }

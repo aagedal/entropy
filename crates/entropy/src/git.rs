@@ -206,7 +206,7 @@ pub async fn repo_root_for(dir: &Path) -> Option<PathBuf> {
         return None;
     }
     let path = PathBuf::from(raw);
-    Some(std::fs::canonicalize(&path).unwrap_or(path))
+    Some(tokio::fs::canonicalize(&path).await.unwrap_or(path))
 }
 
 impl EphemeralWorktree {
@@ -236,13 +236,17 @@ impl EphemeralWorktree {
             bail!("`worktree` sub-agent requires a Git repository with at least one commit.");
         }
         let base_commit = String::from_utf8_lossy(&head.stdout).trim().to_string();
-        let rel_subdir = std::fs::canonicalize(repo_dir)
-            .ok()
-            .and_then(|canon_dir| {
-                let canon_root = std::fs::canonicalize(&repo_root).ok()?;
-                canon_dir.strip_prefix(&canon_root).ok().map(Path::to_path_buf)
-            })
-            .unwrap_or_default();
+        let rel_subdir = match (
+            tokio::fs::canonicalize(repo_dir).await,
+            tokio::fs::canonicalize(&repo_root).await,
+        ) {
+            (Ok(canon_dir), Ok(canon_root)) => canon_dir
+                .strip_prefix(&canon_root)
+                .ok()
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
+            _ => PathBuf::new(),
+        };
 
         let safe_id: String = id
             .chars()
@@ -251,7 +255,11 @@ impl EphemeralWorktree {
             .collect();
         let safe_id = if safe_id.is_empty() { "wt".to_string() } else { safe_id };
         let seq = WORKTREE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let parent_temp_dir = create_private_worktree_parent(&safe_id, seq)?;
+        let parent_temp_dir = tokio::task::spawn_blocking(move || {
+            create_private_worktree_parent(&safe_id, seq)
+        })
+        .await
+        .context("worktree temp dir creation task panicked")??;
         let path = parent_temp_dir.join("wt");
         let path_str = path.to_string_lossy().into_owned();
 
@@ -299,12 +307,17 @@ impl EphemeralWorktree {
         };
         let _ = out;
         create_guard.armed = false;
-        let canonical = strip_windows_verbatim_prefix(std::fs::canonicalize(&path).unwrap_or(path));
+        let canonical =
+            strip_windows_verbatim_prefix(tokio::fs::canonicalize(&path).await.unwrap_or(path));
         let workspace_path = if rel_subdir.as_os_str().is_empty() {
             canonical.clone()
         } else {
             let sub = canonical.join(&rel_subdir);
-            if sub.is_dir() { sub } else { canonical.clone() }
+            if tokio::fs::metadata(&sub).await.is_ok_and(|m| m.is_dir()) {
+                sub
+            } else {
+                canonical.clone()
+            }
         };
         Ok(Self {
             repo_root,
@@ -445,31 +458,75 @@ fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     }
 }
 
-fn cleanup_worktree_sync(repo_root: &Path, path: &Path, parent_temp_dir: Option<&Path>) {
-    let clean_path = strip_windows_verbatim_prefix(path.to_path_buf());
-    let path_str = clean_path.to_string_lossy().into_owned();
-    let removed = std::process::Command::new("git")
-        .args(["worktree", "remove", "--force", "--", &path_str])
-        .current_dir(repo_root)
+const WORKTREE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn run_sync_cmd_with_timeout(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+) -> bool {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    crate::tools::kill_process_group(Some(child.id()));
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(
+                    Duration::from_millis(25).min(deadline.saturating_duration_since(now)),
+                );
+            }
+            Err(_) => {
+                crate::tools::kill_process_group(Some(child.id()));
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn cleanup_worktree_sync(repo_root: &Path, path: &Path, parent_temp_dir: Option<&Path>) {
+    let clean_path = strip_windows_verbatim_prefix(path.to_path_buf());
+    let path_str = clean_path.to_string_lossy().into_owned();
+    let removed = run_sync_cmd_with_timeout(
+        "git",
+        &["worktree", "remove", "--force", "--", &path_str],
+        repo_root,
+        WORKTREE_CLEANUP_TIMEOUT,
+    );
     let _ = std::fs::remove_dir_all(path);
     if let Some(parent) = parent_temp_dir {
         let _ = std::fs::remove_dir_all(parent);
     }
     if !removed {
-        let _ = std::process::Command::new("git")
-            .args(["worktree", "prune"])
-            .current_dir(repo_root)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        let _ = run_sync_cmd_with_timeout(
+            "git",
+            &["worktree", "prune"],
+            repo_root,
+            WORKTREE_CLEANUP_TIMEOUT,
+        );
     }
 }
 
@@ -545,17 +602,24 @@ pub(crate) async fn create_or_attach_session_worktree_under(
 
     // Resolve the repository's shared common `.git` directory so invoking `-w` from inside an
     // existing linked worktree uses the same namespace as the primary checkout.
-    let common_git_dir = resolve_git_common_dir(&repo_root)
-        .await
-        .unwrap_or_else(|| std::fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone()));
+    let common_git_dir = match resolve_git_common_dir(&repo_root).await {
+        Some(dir) => dir,
+        None => tokio::fs::canonicalize(&repo_root)
+            .await
+            .unwrap_or_else(|_| repo_root.clone()),
+    };
 
-    let rel_subdir = std::fs::canonicalize(repo_dir)
-        .ok()
-        .and_then(|canon_dir| {
-            let canon_root = std::fs::canonicalize(&repo_root).ok()?;
-            canon_dir.strip_prefix(&canon_root).ok().map(Path::to_path_buf)
-        })
-        .unwrap_or_default();
+    let rel_subdir = match (
+        tokio::fs::canonicalize(repo_dir).await,
+        tokio::fs::canonicalize(&repo_root).await,
+    ) {
+        (Ok(canon_dir), Ok(canon_root)) => canon_dir
+            .strip_prefix(&canon_root)
+            .ok()
+            .map(Path::to_path_buf)
+            .unwrap_or_default(),
+        _ => PathBuf::new(),
+    };
 
     let repo_slug = common_git_dir
         .parent()
@@ -595,7 +659,7 @@ pub(crate) async fn create_or_attach_session_worktree_under(
                 }
                 let candidate = format!("wt-{ts:x}-{}", hex::encode(rand_bytes));
                 let dir = repo_wt_root.join(&candidate);
-                if !dir.exists() {
+                if !tokio::fs::try_exists(&dir).await.unwrap_or(false) {
                     chosen = Some((candidate, dir));
                     break;
                 }
@@ -606,7 +670,7 @@ pub(crate) async fn create_or_attach_session_worktree_under(
 
     let branch = format!("entropy/{slug}");
 
-    if raw_slug.is_some() && wt_dir.join(".git").exists() {
+    if raw_slug.is_some() && tokio::fs::try_exists(wt_dir.join(".git")).await.unwrap_or(false) {
         let valid_wt = run_cmd(
             "git",
             &["rev-parse", "--is-inside-work-tree"],
@@ -631,7 +695,11 @@ pub(crate) async fn create_or_attach_session_worktree_under(
             wt_dir.clone()
         } else {
             let sub = wt_dir.join(&rel_subdir);
-            if sub.is_dir() { sub } else { wt_dir.clone() }
+            if tokio::fs::metadata(&sub).await.is_ok_and(|m| m.is_dir()) {
+                sub
+            } else {
+                wt_dir.clone()
+            }
         };
         let active_branch = run_cmd(
             "git",
@@ -655,10 +723,11 @@ pub(crate) async fn create_or_attach_session_worktree_under(
     }
 
     if let Some(parent) = wt_dir.parent() {
-        std::fs::create_dir_all(parent)
+        tokio::fs::create_dir_all(parent)
+            .await
             .with_context(|| format!("creating worktree directory {}", parent.display()))?;
     }
-    let existed_before = wt_dir.exists();
+    let existed_before = tokio::fs::try_exists(&wt_dir).await.unwrap_or(false);
     let path_str = wt_dir.to_string_lossy().into_owned();
 
     // Check if the branch already exists locally; if so attach it, else create `-b <branch>`.
@@ -696,8 +765,8 @@ pub(crate) async fn create_or_attach_session_worktree_under(
 
     if !out.status.success() {
         // Never remove a pre-existing directory (e.g. a concurrent launch that won the race).
-        if !existed_before && !wt_dir.join(".git").exists() {
-            let _ = std::fs::remove_dir_all(&wt_dir);
+        if !existed_before && !tokio::fs::try_exists(wt_dir.join(".git")).await.unwrap_or(false) {
+            let _ = tokio::fs::remove_dir_all(&wt_dir).await;
         }
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         bail!(
@@ -710,7 +779,11 @@ pub(crate) async fn create_or_attach_session_worktree_under(
         wt_dir.clone()
     } else {
         let sub = wt_dir.join(&rel_subdir);
-        if sub.is_dir() { sub } else { wt_dir.clone() }
+        if tokio::fs::metadata(&sub).await.is_ok_and(|m| m.is_dir()) {
+            sub
+        } else {
+            wt_dir.clone()
+        }
     };
 
     Ok(SessionWorktreeInfo {
@@ -742,7 +815,7 @@ async fn resolve_git_common_dir(dir: &Path) -> Option<PathBuf> {
     }
     let p = PathBuf::from(raw);
     let abs = if p.is_absolute() { p } else { dir.join(p) };
-    Some(std::fs::canonicalize(&abs).unwrap_or(abs))
+    Some(tokio::fs::canonicalize(&abs).await.unwrap_or(abs))
 }
 
 fn sanitize_worktree_slug(raw: &str) -> String {
@@ -822,9 +895,28 @@ async fn run_cmd(
     cwd: &Path,
     timeout: Duration,
 ) -> anyhow::Result<std::process::Output> {
-    run_cmd_with_limit(program, args, cwd, timeout, MAX_GIT_OUTPUT_BYTES)
+    run_cmd_with_limit_and_stdin(program, args, cwd, timeout, MAX_GIT_OUTPUT_BYTES, None)
         .await
         .map(|res| res.output)
+}
+
+async fn run_cmd_with_stdin(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    stdin_bytes: &[u8],
+) -> anyhow::Result<std::process::Output> {
+    run_cmd_with_limit_and_stdin(
+        program,
+        args,
+        cwd,
+        timeout,
+        MAX_GIT_OUTPUT_BYTES,
+        Some(stdin_bytes),
+    )
+    .await
+    .map(|res| res.output)
 }
 
 async fn run_cmd_with_limit(
@@ -834,13 +926,28 @@ async fn run_cmd_with_limit(
     timeout: Duration,
     max_stdout_bytes: usize,
 ) -> anyhow::Result<GitCmdOutput> {
-    use tokio::io::AsyncReadExt as _;
+    run_cmd_with_limit_and_stdin(program, args, cwd, timeout, max_stdout_bytes, None).await
+}
+
+async fn run_cmd_with_limit_and_stdin(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    stdin_bytes: Option<&[u8]>,
+) -> anyhow::Result<GitCmdOutput> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
+        .stdin(if stdin_bytes.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -850,30 +957,28 @@ async fn run_cmd_with_limit(
     let mut child = crate::tools::spawn_tokio_command(&mut cmd)
         .with_context(|| format!("starting `{program}`"))?;
 
-    #[cfg(unix)]
     struct ProcessGroupKillGuard(Option<u32>);
-    #[cfg(unix)]
     impl Drop for ProcessGroupKillGuard {
         fn drop(&mut self) {
-            if let Some(pid) = self.0.take()
-                && pid > 0
-                && let Ok(pgid) = libc::pid_t::try_from(pid)
-            {
-                // SAFETY: `pgid` is the process-group leader created via `process_group(0)`
-                // and has not yet been reaped.
-                unsafe {
-                    libc::killpg(pgid, libc::SIGKILL);
-                }
+            if let Some(pid) = self.0.take() {
+                crate::tools::kill_process_group(Some(pid));
             }
         }
     }
-    #[cfg(unix)]
     let mut pg_guard = ProcessGroupKillGuard(child.id());
 
+    let stdin_pipe = child.stdin.take();
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
 
     let run = async {
+        let write_in = async move {
+            if let (Some(mut pipe), Some(data)) = (stdin_pipe, stdin_bytes) {
+                let _ = pipe.write_all(data).await;
+                let _ = pipe.shutdown().await;
+                drop(pipe);
+            }
+        };
         let read_bounded = |mut pipe: tokio::process::ChildStdout| async move {
             let mut buf = Vec::new();
             let mut chunk = [0u8; 8192];
@@ -911,17 +1016,14 @@ async fn run_cmd_with_limit(
             }
             Ok::<Vec<u8>, std::io::Error>(buf)
         };
-        // Drain stdout/stderr pipes to EOF *before* calling `child.wait()` so the child PID is
-        // never reaped (and eligible for OS PID recycling) while `pg_guard` is still armed.
-        let (out_res, err_res) = tokio::join!(read_bounded(stdout), read_err(stderr));
+        // Feed stdin and drain stdout/stderr pipes to EOF *before* calling `child.wait()` so the
+        // child PID is never reaped (and eligible for OS PID recycling) while `pg_guard` is armed.
+        let ((), out_res, err_res) = tokio::join!(write_in, read_bounded(stdout), read_err(stderr));
         let status = child
             .wait()
             .await
             .with_context(|| format!("waiting for `{program}`"))?;
-        #[cfg(unix)]
-        {
-            pg_guard.0 = None;
-        }
+        pg_guard.0 = None;
         let (stdout_bytes, stdout_truncated) = out_res.unwrap_or_default();
         let stderr_bytes = err_res.unwrap_or_default();
         Ok::<GitCmdOutput, anyhow::Error>(GitCmdOutput {
@@ -1027,8 +1129,8 @@ const MAX_UNTRACKED_FILE_BYTES: usize = 64 * 1024;
 const MAX_UNTRACKED_TOTAL_BYTES: usize = 256 * 1024;
 
 /// Formats a single untracked regular file (or symlink) as a git-style unified diff hunk without
-/// touching the git index. Enforces containment under `repo_root` and detects binary files safely.
-fn format_untracked_file_diff(repo_root: &Path, rel_path: &str) -> Option<String> {
+/// touching the git index. Enforces containment under `canon_root` and detects binary files safely.
+fn format_untracked_file_diff(repo_root: &Path, canon_root: &Path, rel_path: &str) -> Option<String> {
     use std::io::Read as _;
 
     let rel_norm = rel_path.replace('\\', "/");
@@ -1044,19 +1146,19 @@ fn format_untracked_file_diff(repo_root: &Path, rel_path: &str) -> Option<String
     if !sym_meta.is_file() {
         return None;
     }
-    let canon_root = std::fs::canonicalize(repo_root).ok()?;
     let canon_file = std::fs::canonicalize(&full).ok()?;
-    if !canon_file.starts_with(&canon_root) {
+    if !canon_file.starts_with(canon_root) {
         return None;
     }
-    if sym_meta.len() > MAX_UNTRACKED_FILE_BYTES as u64 {
+    let file = crate::fs_util::open_regular_file_nonblocking(&full, true).ok()?;
+    let file_meta = file.metadata().ok()?;
+    if file_meta.len() > MAX_UNTRACKED_FILE_BYTES as u64 {
         return Some(format!(
             "diff --git a/{rel_norm} b/{rel_norm}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_norm}\n@@ -0,0 +0,0 @@\n (untracked file is {} KiB; diff omitted)\n",
-            sym_meta.len().div_ceil(1024)
+            file_meta.len().div_ceil(1024)
         ));
     }
-    let file = std::fs::File::open(&canon_file).ok()?;
-    let mut bytes = Vec::with_capacity(sym_meta.len() as usize);
+    let mut bytes = Vec::with_capacity(file_meta.len() as usize);
     file.take(MAX_UNTRACKED_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .ok()?;
@@ -1177,6 +1279,9 @@ pub async fn working_diff(dir: &Path, extra_args: &[String]) -> anyhow::Result<S
         let repo_root = repo_root_for(dir).await.unwrap_or_else(|| dir.to_path_buf());
         let untracked_owned = untracked;
         let (untracked_chunks, omitted) = tokio::task::spawn_blocking(move || {
+            let Ok(canon_root) = std::fs::canonicalize(&repo_root) else {
+                return (Vec::new(), Vec::new());
+            };
             let mut appended_bytes = 0usize;
             let mut chunks: Vec<String> = Vec::new();
             let mut omitted: Vec<String> = Vec::new();
@@ -1185,7 +1290,7 @@ pub async fn working_diff(dir: &Path, extra_args: &[String]) -> anyhow::Result<S
                     omitted.push(rel);
                     continue;
                 }
-                if let Some(chunk) = format_untracked_file_diff(&repo_root, &rel) {
+                if let Some(chunk) = format_untracked_file_diff(&repo_root, &canon_root, &rel) {
                     if appended_bytes > 0 && appended_bytes + chunk.len() > MAX_UNTRACKED_TOTAL_BYTES {
                         omitted.push(rel);
                         continue;
@@ -1939,6 +2044,9 @@ pub fn patch_contains_symlink_entries(patch_text: &str) -> bool {
     false
 }
 
+/// Hard size limit for patch files accepted by [`apply_patch_file_with_options`].
+const MAX_PATCH_BYTES: usize = MAX_GIT_OUTPUT_BYTES;
+
 /// Validates and applies a unified diff patch file to the repository at `root`.
 ///
 /// Always tries strict `git apply --check` + `git apply` first. When `allow_three_way` is `true`
@@ -1949,10 +2057,29 @@ pub async fn apply_patch_file_with_options(
     patch_path: &Path,
     allow_three_way: bool,
 ) -> anyhow::Result<String> {
-    if !patch_path.is_file() {
-        bail!("Patch file not found: {}", patch_path.display());
-    }
-    let patch_bytes = tokio::fs::read(patch_path).await?;
+    apply_patch_file_with_limit(root, patch_path, allow_three_way, MAX_PATCH_BYTES).await
+}
+
+async fn apply_patch_file_with_limit(
+    root: &Path,
+    patch_path: &Path,
+    allow_three_way: bool,
+    max_patch_bytes: usize,
+) -> anyhow::Result<String> {
+    let owned_patch = patch_path.to_path_buf();
+    let patch_bytes = tokio::task::spawn_blocking(move || {
+        crate::fs_util::read_bounded_bytes(&owned_patch, max_patch_bytes, true)
+    })
+    .await
+    .context("patch file read task panicked")?
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!("Patch file not found: {}", patch_path.display())
+        } else {
+            anyhow::anyhow!("failed to read patch file `{}`: {e}", patch_path.display())
+        }
+    })?;
+
     let patch_text = String::from_utf8_lossy(&patch_bytes);
     if patch_contains_symlink_entries(&patch_text) {
         bail!(
@@ -1960,35 +2087,38 @@ pub async fn apply_patch_file_with_options(
             patch_path.display()
         );
     }
-    // Git for Windows (MSYS2) cannot open Rust's `\\?\` verbatim UNC paths returned by `canonicalize()`.
-    let abs_patch = strip_windows_verbatim_prefix(
-        std::fs::canonicalize(patch_path).unwrap_or_else(|_| patch_path.to_path_buf()),
-    );
-    let patch_arg = abs_patch.to_string_lossy().into_owned();
-    let check = run_cmd(
+
+    // Pipe the exact validated in-memory bytes via stdin (`-`) to every `git apply` invocation
+    // so the file on disk cannot be swapped between validation and application (closing TOCTOU).
+    let check = run_cmd_with_stdin(
         "git",
-        &["apply", "--check", "--", &patch_arg],
+        &["apply", "--check", "-"],
         root,
         Duration::from_secs(15),
+        &patch_bytes,
     )
     .await?;
 
-    let stat = run_cmd(
-        "git",
-        &["apply", "--stat", "--", &patch_arg],
-        root,
-        Duration::from_secs(15),
-    )
-    .await?;
-    let stat_stdout = String::from_utf8_lossy(&stat.stdout);
-    let stat_text = stat_stdout.trim();
+    if !check.status.success() && !allow_three_way {
+        let stderr = String::from_utf8_lossy(&check.stderr);
+        let msg = stderr.trim();
+        bail!(
+            "Patch does not apply cleanly: {}",
+            if msg.is_empty() {
+                "git apply --check failed"
+            } else {
+                msg
+            }
+        );
+    }
 
     if check.status.success() {
-        let apply = run_cmd(
+        let apply = run_cmd_with_stdin(
             "git",
-            &["apply", "--", &patch_arg],
+            &["apply", "-"],
             root,
             Duration::from_secs(15),
+            &patch_bytes,
         )
         .await?;
         if !apply.status.success() {
@@ -1999,46 +2129,58 @@ pub async fn apply_patch_file_with_options(
                 if msg.is_empty() { "unknown error" } else { msg }
             );
         }
-        return if stat_text.is_empty() {
+        let stat = run_cmd_with_stdin(
+            "git",
+            &["apply", "--stat", "-"],
+            root,
+            Duration::from_secs(15),
+            &patch_bytes,
+        )
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+        return if stat.is_empty() {
             Ok(format!("Applied patch {}", patch_path.display()))
         } else {
-            Ok(format!("Applied patch:\n{stat_text}"))
+            Ok(format!("Applied patch:\n{stat}"))
         };
     }
 
-    if allow_three_way {
-        let three_way = run_cmd(
+    let three_way = run_cmd_with_stdin(
+        "git",
+        &["apply", "--3way", "-"],
+        root,
+        Duration::from_secs(15),
+        &patch_bytes,
+    )
+    .await?;
+    if three_way.status.success() {
+        let stat = run_cmd_with_stdin(
             "git",
-            &["apply", "--3way", "--", &patch_arg],
+            &["apply", "--stat", "-"],
             root,
             Duration::from_secs(15),
+            &patch_bytes,
         )
-        .await?;
-        if three_way.status.success() {
-            return if stat_text.is_empty() {
-                Ok(format!("Applied patch (3-way merge) {}", patch_path.display()))
-            } else {
-                Ok(format!("Applied patch (3-way merge):\n{stat_text}"))
-            };
-        }
-        let stderr = String::from_utf8_lossy(&three_way.stderr);
-        let msg = stderr.trim();
-        bail!(
-            "3-way patch apply failed: {}",
-            if msg.is_empty() {
-                "git apply --3way failed (check working tree for conflict markers)"
-            } else {
-                msg
-            }
-        );
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+        return if stat.is_empty() {
+            Ok(format!("Applied patch (3-way merge) {}", patch_path.display()))
+        } else {
+            Ok(format!("Applied patch (3-way merge):\n{stat}"))
+        };
     }
-
-    let stderr = String::from_utf8_lossy(&check.stderr);
+    let stderr = String::from_utf8_lossy(&three_way.stderr);
     let msg = stderr.trim();
     bail!(
-        "Patch does not apply cleanly: {}",
+        "3-way patch apply failed: {}",
         if msg.is_empty() {
-            "git apply --check failed"
+            "git apply --3way failed (check working tree for conflict markers)"
         } else {
             msg
         }
@@ -2550,6 +2692,77 @@ index 1111111..2222222 100644
             .expect_err("mode 120000 symlink patch must be rejected");
         assert!(err.to_string().contains("mode 120000"), "{err}");
         assert!(std::fs::symlink_metadata(repo.join("leaked")).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn apply_patch_pipes_via_stdin_enforces_size_cap_and_rejects_symlink_patch_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-git-patch-bounded-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_cmd("git", &["init"], &repo, Duration::from_secs(5)).await.unwrap();
+        run_cmd("git", &["config", "user.name", "Test"], &repo, Duration::from_secs(5))
+            .await
+            .unwrap();
+        run_cmd("git", &["config", "user.email", "test@example.com"], &repo, Duration::from_secs(5))
+            .await
+            .unwrap();
+        std::fs::write(repo.join("note.txt"), "before\n").unwrap();
+        commit(&repo, "Initial", true).await.unwrap();
+
+        let valid_patch = "\
+diff --git a/note.txt b/note.txt
+--- a/note.txt
++++ b/note.txt
+@@ -1 +1 @@
+-before
++after
+";
+        let patch_file = dir.join("valid.patch");
+        std::fs::write(&patch_file, valid_patch).unwrap();
+
+        // 1. Oversized patch must be rejected before running `git apply`.
+        let size_err = apply_patch_file_with_limit(&repo, &patch_file, false, 32)
+            .await
+            .expect_err("oversized patch must be rejected");
+        assert!(size_err.to_string().contains("exceeds 32 byte limit"), "{size_err}");
+        assert_eq!(std::fs::read_to_string(repo.join("note.txt")).unwrap(), "before\n");
+
+        // 2. Symlink pointing to a patch file must be rejected (`O_NOFOLLOW`).
+        #[cfg(unix)]
+        {
+            let link_patch = dir.join("link.patch");
+            std::os::unix::fs::symlink(&patch_file, &link_patch).unwrap();
+            let link_err = apply_patch_file_with_options(&repo, &link_patch, false)
+                .await
+                .expect_err("symlink patch file must be rejected");
+            assert!(
+                link_err.to_string().contains("failed to read patch file"),
+                "{link_err}"
+            );
+            assert_eq!(std::fs::read_to_string(repo.join("note.txt")).unwrap(), "before\n");
+        }
+
+        // 3. Within limit, regular patch applies cleanly via stdin piping.
+        let ok = apply_patch_file_with_limit(&repo, &patch_file, false, 4096)
+            .await
+            .unwrap();
+        assert!(ok.contains("Applied patch"), "{ok}");
+        assert!(ok.contains("note.txt"), "{ok}");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("note.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "after\n"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

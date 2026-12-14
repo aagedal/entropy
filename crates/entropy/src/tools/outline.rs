@@ -4,6 +4,7 @@
 //! Extracts concise top-level and indented declarations with 1-based line numbers so models can
 //! locate functions, types, and methods in large files without burning context on full-file reads.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Returns `true` when `path` has a file extension supported by [`heuristic_outline`].
@@ -326,16 +327,20 @@ fn extract_ident(s: &str) -> &str {
     &s[..end]
 }
 
-fn push_unique(vec: &mut Vec<String>, item: String) {
-    if !item.is_empty() && !vec.contains(&item) {
+fn push_unique(vec: &mut Vec<String>, seen: &mut HashSet<String>, item: String) {
+    if !item.is_empty() && !seen.contains(&item) {
+        seen.insert(item.clone());
         vec.push(item);
     }
 }
 
 fn compact_rust_symbols(text: &str) -> (Vec<String>, Vec<String>) {
     let mut pub_types = Vec::new();
+    let mut pub_types_seen = HashSet::new();
     let mut pub_other = Vec::new();
+    let mut pub_other_seen = HashSet::new();
     let mut internal_items = Vec::new();
+    let mut internal_seen = HashSet::new();
     for line in text.lines() {
         if leading_spaces(line) > 0 {
             continue;
@@ -384,12 +389,12 @@ fn compact_rust_symbols(text: &str) -> (Vec<String>, Vec<String>) {
         }
         if is_crate_pub {
             if is_type {
-                push_unique(&mut pub_types, label);
+                push_unique(&mut pub_types, &mut pub_types_seen, label);
             } else {
-                push_unique(&mut pub_other, label);
+                push_unique(&mut pub_other, &mut pub_other_seen, label);
             }
         } else {
-            push_unique(&mut internal_items, label);
+            push_unique(&mut internal_items, &mut internal_seen, label);
         }
     }
     pub_types.extend(pub_other);
@@ -398,7 +403,9 @@ fn compact_rust_symbols(text: &str) -> (Vec<String>, Vec<String>) {
 
 fn compact_js_ts_symbols(text: &str) -> (Vec<String>, Vec<String>) {
     let mut exported = Vec::new();
+    let mut exported_seen = HashSet::new();
     let mut internal = Vec::new();
+    let mut internal_seen = HashSet::new();
     for line in text.lines() {
         if leading_spaces(line) > 0 {
             continue;
@@ -431,9 +438,9 @@ fn compact_js_ts_symbols(text: &str) -> (Vec<String>, Vec<String>) {
             continue;
         }
         if is_export {
-            push_unique(&mut exported, label);
+            push_unique(&mut exported, &mut exported_seen, label);
         } else {
-            push_unique(&mut internal, label);
+            push_unique(&mut internal, &mut internal_seen, label);
         }
     }
     (exported, internal)
@@ -441,7 +448,9 @@ fn compact_js_ts_symbols(text: &str) -> (Vec<String>, Vec<String>) {
 
 fn compact_python_symbols(text: &str) -> (Vec<String>, Vec<String>) {
     let mut pub_syms = Vec::new();
+    let mut pub_seen = HashSet::new();
     let mut priv_syms = Vec::new();
+    let mut priv_seen = HashSet::new();
     for line in text.lines() {
         if leading_spaces(line) > 0 {
             continue;
@@ -463,9 +472,9 @@ fn compact_python_symbols(text: &str) -> (Vec<String>, Vec<String>) {
             continue;
         }
         if name.starts_with('_') {
-            push_unique(&mut priv_syms, label);
+            push_unique(&mut priv_syms, &mut priv_seen, label);
         } else {
-            push_unique(&mut pub_syms, label);
+            push_unique(&mut pub_syms, &mut pub_seen, label);
         }
     }
     (pub_syms, priv_syms)
@@ -473,7 +482,9 @@ fn compact_python_symbols(text: &str) -> (Vec<String>, Vec<String>) {
 
 fn compact_go_symbols(text: &str) -> (Vec<String>, Vec<String>) {
     let mut pub_syms = Vec::new();
+    let mut pub_seen = HashSet::new();
     let mut priv_syms = Vec::new();
+    let mut priv_seen = HashSet::new();
     for line in text.lines() {
         if leading_spaces(line) > 0 {
             continue;
@@ -495,9 +506,9 @@ fn compact_go_symbols(text: &str) -> (Vec<String>, Vec<String>) {
             continue;
         }
         if name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-            push_unique(&mut pub_syms, label);
+            push_unique(&mut pub_syms, &mut pub_seen, label);
         } else {
-            push_unique(&mut priv_syms, label);
+            push_unique(&mut priv_syms, &mut priv_seen, label);
         }
     }
     (pub_syms, priv_syms)
@@ -505,8 +516,9 @@ fn compact_go_symbols(text: &str) -> (Vec<String>, Vec<String>) {
 
 fn compact_c_cpp_symbols(text: &str) -> (Vec<String>, Vec<String>) {
     let mut syms = Vec::new();
+    let mut seen = HashSet::new();
     for (_, _, sig) in outline_c_cpp(text) {
-        push_unique(&mut syms, truncate_chars(&sig, 48));
+        push_unique(&mut syms, &mut seen, truncate_chars(&sig, 48));
     }
     (syms, Vec::new())
 }
@@ -713,4 +725,54 @@ fn outline_markdown(text: &str) -> Vec<(usize, usize, String)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_unique_preserves_insertion_order_and_deduplicates_linearly() {
+        let mut vec = Vec::new();
+        let mut seen = HashSet::new();
+        for item in ["alpha", "", "beta", "alpha", "gamma", "beta", "delta"] {
+            push_unique(&mut vec, &mut seen, item.to_string());
+        }
+        assert_eq!(vec, vec!["alpha", "beta", "gamma", "delta"]);
+
+        // Verify compact symbol extraction preserves first-seen order and drops duplicates across
+        // public types, public functions, and internal items.
+        let rust_src = "\
+pub struct Beta {}
+pub fn zeta() {}
+pub struct Alpha {}
+pub struct Beta {}
+pub fn alpha_fn() {}
+pub fn zeta() {}
+fn helper_one() {}
+fn helper_two() {}
+fn helper_one() {}
+";
+        let (pub_syms, internal) = compact_rust_symbols(rust_src);
+        assert_eq!(
+            pub_syms,
+            vec!["struct Beta", "struct Alpha", "fn zeta", "fn alpha_fn"]
+        );
+        assert_eq!(internal, vec!["fn helper_one", "fn helper_two"]);
+    }
+
+    #[test]
+    fn compact_file_summary_deduplicates_large_symbol_lists_in_order() {
+        let mut src = String::new();
+        for i in 0..500 {
+            src.push_str(&format!("export function fn_{i}() {{}}\n"));
+            src.push_str(&format!("export function fn_{}() {{}}\n", i / 2));
+        }
+        let (exported, internal) = compact_js_ts_symbols(&src);
+        assert!(internal.is_empty());
+        assert_eq!(exported.len(), 500);
+        assert_eq!(exported[0], "fn fn_0");
+        assert_eq!(exported[1], "fn fn_1");
+        assert_eq!(exported[499], "fn fn_499");
+    }
 }
