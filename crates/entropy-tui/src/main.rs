@@ -1555,22 +1555,30 @@ async fn tui_event_loop(
     {
         let root = state.workspace_root.clone();
         let trusted = state.is_workspace_trusted();
+        let ws_seq = state.workspace_seq;
         let tx = tx.clone();
         tokio::task::spawn_blocking(move || {
             let global_dirs = skills::default_global_dirs();
             let discovered = skills::discover_in_with_trust(Some(&root), &global_dirs, trusted);
-            let _ = tx.send(TuiEvent::SkillsLoaded(discovered));
+            let _ = tx.send(TuiEvent::SkillsLoaded {
+                seq: ws_seq,
+                skills: discovered,
+            });
         });
     }
     {
         let root = state.workspace_root.clone();
+        let ws_seq = state.workspace_seq;
         let tx = tx.clone();
         tokio::task::spawn_blocking(move || {
             let indexed = files::index_workspace_files(&root);
-            let _ = tx.send(TuiEvent::FilesIndexed(indexed));
+            let _ = tx.send(TuiEvent::FilesIndexed {
+                seq: ws_seq,
+                files: indexed,
+            });
         });
     }
-    spawn_git_probe(&state.workspace_root, &tx);
+    spawn_git_probe(&state.workspace_root, state.workspace_seq, &tx);
     if state.config.auto_update_check_enabled() {
         let tx_upd = tx.clone();
         tokio::spawn(async move {
@@ -1879,7 +1887,7 @@ async fn tui_event_loop(
                         | TuiEvent::ShellFinished { .. }
                         | TuiEvent::PatchApplied { .. }
                 );
-                if matches!(ev, TuiEvent::FilesIndexed(_)) {
+                if matches!(ev, TuiEvent::FilesIndexed { .. }) {
                     ws_refresh_in_flight = false;
                     if ws_refresh_dirty {
                         ws_refresh_dirty = false;
@@ -1909,7 +1917,7 @@ async fn tui_event_loop(
                     ) {
                         refresh_git = true;
                     }
-                    if matches!(next, TuiEvent::FilesIndexed(_)) {
+                    if matches!(next, TuiEvent::FilesIndexed { .. }) {
                         ws_refresh_in_flight = false;
                         if ws_refresh_dirty {
                             ws_refresh_dirty = false;
@@ -1929,12 +1937,16 @@ async fn tui_event_loop(
                         ws_refresh_dirty = true;
                     } else {
                         ws_refresh_in_flight = true;
-                        spawn_git_probe(&state.workspace_root, &tx);
+                        let ws_seq = state.workspace_seq;
+                        spawn_git_probe(&state.workspace_root, ws_seq, &tx);
                         let root = state.workspace_root.clone();
                         let tx_idx = tx.clone();
                         tokio::task::spawn_blocking(move || {
                             let indexed = files::index_workspace_files(&root);
-                            let _ = tx_idx.send(TuiEvent::FilesIndexed(indexed));
+                            let _ = tx_idx.send(TuiEvent::FilesIndexed {
+                                seq: ws_seq,
+                                files: indexed,
+                            });
                         });
                     }
                 }
@@ -3025,12 +3037,16 @@ pub(crate) fn spawn_quick_shell(
     });
 }
 
-pub(crate) fn spawn_git_probe(workspace_root: &std::path::Path, tx: &mpsc::UnboundedSender<TuiEvent>) {
+pub(crate) fn spawn_git_probe(
+    workspace_root: &std::path::Path,
+    seq: u64,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) {
     let root = workspace_root.to_path_buf();
     let tx = tx.clone();
     tokio::task::spawn_blocking(move || {
         let summary = git::probe_summary(&root);
-        let _ = tx.send(TuiEvent::GitUpdated(summary));
+        let _ = tx.send(TuiEvent::GitUpdated { seq, summary });
     });
 }
 

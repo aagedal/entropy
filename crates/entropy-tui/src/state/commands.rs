@@ -2692,6 +2692,7 @@ impl AppState {
                 self.open_skills_overlay();
                 CommandAction::None
             }
+            "cd" => self.change_workspace(rest),
             "update" => {
                 if self.update_in_progress {
                     self.push_notice("An update check/install is already in progress.", false);

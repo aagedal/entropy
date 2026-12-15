@@ -302,11 +302,15 @@ impl AppState {
                     }
                 }
             },
-            TuiEvent::SkillsLoaded(skills) => {
-                self.skills = skills;
+            TuiEvent::SkillsLoaded { seq, skills } => {
+                if seq == self.workspace_seq {
+                    self.skills = skills;
+                }
             }
-            TuiEvent::GitUpdated(git) => {
-                self.git = git;
+            TuiEvent::GitUpdated { seq, summary } => {
+                if seq == self.workspace_seq {
+                    self.git = summary;
+                }
             }
             TuiEvent::CommitDraftReady { message, stage_all } => {
                 let scope_flag = if stage_all { "--all" } else { "--staged" };
@@ -366,8 +370,10 @@ impl AppState {
                 let text = format!("$ {command}\n{output}");
                 self.push_notice(text, is_error);
             }
-            TuiEvent::FilesIndexed(files) => {
-                self.set_workspace_files(files);
+            TuiEvent::FilesIndexed { seq, files } => {
+                if seq == self.workspace_seq {
+                    self.set_workspace_files(files);
+                }
             }
             TuiEvent::SearchResults { seq, query, hits } => {
                 if seq == self.search_seq

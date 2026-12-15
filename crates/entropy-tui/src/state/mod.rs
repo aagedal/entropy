@@ -787,8 +787,14 @@ pub enum TuiEvent {
         seq: u64,
         connection: Connection,
     },
-    SkillsLoaded(Vec<Skill>),
-    GitUpdated(Option<GitSummary>),
+    SkillsLoaded {
+        seq: u64,
+        skills: Vec<Skill>,
+    },
+    GitUpdated {
+        seq: u64,
+        summary: Option<GitSummary>,
+    },
     CommitDraftReady {
         message: String,
         stage_all: bool,
@@ -810,7 +816,10 @@ pub enum TuiEvent {
         output: String,
         is_error: bool,
     },
-    FilesIndexed(Vec<String>),
+    FilesIndexed {
+        seq: u64,
+        files: Vec<String>,
+    },
     SearchResults {
         seq: u64,
         query: String,
@@ -1748,6 +1757,10 @@ pub enum CommandAction {
         reconnect_mcp: bool,
         connect: Option<ConnectionSpec>,
     },
+    WorkspaceChanged {
+        reconnect_mcp: bool,
+        connect: Option<ConnectionSpec>,
+    },
     SearchSessions {
         query: String,
     },
@@ -1767,6 +1780,11 @@ pub enum CommandAction {
 /// Complete state of the Entropy TUI.
 pub struct AppState {
     pub workspace_root: PathBuf,
+    /// Previous workspace directory before the most recent `/cd`, enabling `/cd -`.
+    pub previous_workspace_root: Option<PathBuf>,
+    /// Monotonic generation bumped on every `/cd` workspace switch so stale async git/file/skill
+    /// probes from the previous directory are discarded.
+    pub workspace_seq: u64,
     pub project_name: String,
     pub project_id: String,
     pub store: ChatStore,
@@ -1994,6 +2012,8 @@ impl AppState {
 
         let mut state = Self {
             workspace_root,
+            previous_workspace_root: None,
+            workspace_seq: 0,
             project_name,
             project_id,
             store,
@@ -2931,6 +2951,308 @@ impl AppState {
         self.busy = false;
         self.scroll_to_bottom();
         self.set_info_toast("Started a fresh session.");
+    }
+
+    /// Switches the active TUI workspace to `raw_arg` (supports `~`, relative paths, and `-` for
+    /// the previous workspace), performing a full security-boundary reset (trust, session
+    /// approvals, background/persistent shells, LSP/MCP servers, checkpoints, and session state).
+    pub fn change_workspace(&mut self, raw_arg: &str) -> CommandAction {
+        let store_path = WorkspaceTrustStore::default_path();
+        self.change_workspace_with_store(raw_arg, store_path.as_deref())
+    }
+
+    /// Lower-level variant of [`Self::change_workspace`] accepting an explicit trust store path (for tests).
+    pub fn change_workspace_with_store(
+        &mut self,
+        raw_arg: &str,
+        trust_store_path: Option<&Path>,
+    ) -> CommandAction {
+        let trimmed = raw_arg.trim();
+        let unquoted = trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(trimmed)
+            .trim();
+
+        if unquoted.is_empty() {
+            let prev = self
+                .previous_workspace_root
+                .as_ref()
+                .map(|p| format!(" (previous: {} — use `/cd -` to switch back)", p.display()))
+                .unwrap_or_default();
+            self.push_notice(
+                format!("Current workspace: {}{prev}", self.workspace_root.display()),
+                false,
+            );
+            return CommandAction::None;
+        }
+
+        if self.busy
+            || self.pending_approval.is_some()
+            || self.active_subagents.values().any(|s| s.is_running())
+        {
+            self.push_notice(
+                "Cannot switch workspace while a turn, approval prompt, or sub-agent is active. Press Esc to stop first.",
+                true,
+            );
+            return CommandAction::None;
+        }
+
+        let target_candidate = if unquoted == "-" {
+            match &self.previous_workspace_root {
+                Some(prev) => prev.clone(),
+                None => {
+                    self.push_notice("No previous workspace to switch back to.", true);
+                    return CommandAction::None;
+                }
+            }
+        } else if unquoted == "~"
+            || unquoted.starts_with("~/")
+            || unquoted.starts_with("~\\")
+        {
+            let Some(home) = directories::BaseDirs::new()
+                .map(|b| b.home_dir().to_path_buf())
+                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+            else {
+                self.push_notice("Could not determine home directory for `~`.", true);
+                return CommandAction::None;
+            };
+            let rest = unquoted
+                .strip_prefix("~/")
+                .or_else(|| unquoted.strip_prefix("~\\"))
+                .unwrap_or("");
+            if rest.is_empty() {
+                home
+            } else {
+                home.join(rest)
+            }
+        } else {
+            let p = Path::new(unquoted);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                self.workspace_root.join(p)
+            }
+        };
+
+        let new_root = match std::fs::canonicalize(&target_candidate) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push_notice(
+                    format!("Workspace directory not found: {} ({e})", target_candidate.display()),
+                    true,
+                );
+                return CommandAction::None;
+            }
+        };
+        if !new_root.is_dir() {
+            self.push_notice(
+                format!("Not a directory: {}", new_root.display()),
+                true,
+            );
+            return CommandAction::None;
+        }
+        if new_root == self.workspace_root {
+            self.push_notice(
+                format!("Already in workspace {}.", new_root.display()),
+                false,
+            );
+            return CommandAction::None;
+        }
+
+        // Stop any background bash processes and discard persistent shell state bound to the old directory.
+        self.sessions.background_processes().stop_all();
+        self.persistent_runner = None;
+        self.worktree_info = None;
+
+        // Capture old endpoint spec before switching so we know whether the new repo's trusted
+        // `.entropy/config.toml` (or leaving an old project-pinned endpoint) changes the endpoint.
+        let prev_spec = ConnectionSpec::from_cli_and_config(
+            &self.config,
+            self.cli_overrides.profile.clone(),
+            self.cli_overrides.provider.clone(),
+            self.cli_overrides.url.clone(),
+            self.cli_overrides.api_key.clone(),
+            self.cli_overrides.model.clone(),
+            self.cli_overrides.context,
+            self.cli_overrides.think,
+        );
+
+        let old_root = std::mem::replace(&mut self.workspace_root, new_root.clone());
+        self.previous_workspace_root = Some(old_root);
+        self.project_name = self
+            .workspace_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace")
+            .to_string();
+        self.project_id = entropy::project_id_for_path(&self.workspace_root);
+
+        // Security boundary: NEVER carry `--trust-workspace` or old workspace trust into a new directory.
+        self.cli_trust_workspace = false;
+        let loaded = EntropyConfig::load_with_trust(
+            Some(&self.workspace_root),
+            trust_store_path,
+            false,
+        );
+        let config_warnings = loaded.warnings;
+        let mut new_config = loaded.config;
+        if let Some(check) = &self.cli_overrides.check {
+            new_config.post_edit_check = Some(check.clone());
+        }
+        if self.cli_overrides.web_fetch {
+            new_config.web_fetch = Some(true);
+        }
+        if self.cli_overrides.web_search {
+            new_config.web_search.enabled = Some(true);
+        }
+        if self.cli_overrides.persistent_shell {
+            new_config.persistent_shell = Some(true);
+        }
+        if self.cli_overrides.minimal_context {
+            new_config.minimal_context = Some(true);
+        }
+
+        let next_minimal = new_config.minimal_context == Some(true)
+            && self.build_capabilities.bash
+            && self.build_capabilities.edits
+            && !self.plan_mode;
+        let base_approvals = self
+            .cli_overrides
+            .approvals
+            .or_else(|| new_config.approval_policy())
+            .unwrap_or(ApprovalPolicy::Commands);
+        let next_approvals = if next_minimal && self.cli_overrides.approvals.is_none() {
+            ApprovalPolicy::Never
+        } else {
+            base_approvals
+        };
+        let next_sandbox = self
+            .cli_overrides
+            .sandbox
+            .or_else(|| new_config.sandbox_mode())
+            .unwrap_or(SandboxMode::Off);
+        if self.cli_overrides.sandbox.is_some() || next_sandbox.is_enabled() {
+            new_config.sandbox = Some(next_sandbox.config_value().to_string());
+        }
+
+        let new_pending_trust = match (&loaded.trust, loaded.project) {
+            (
+                WorkspaceTrustStatus::Untrusted {
+                    config_path,
+                    config_sha256,
+                    sensitive_items,
+                    changed_since_trusted,
+                },
+                Some(project_config),
+            ) => Some(Box::new(PendingWorkspaceTrust {
+                config_path: config_path.clone(),
+                config_sha256: config_sha256.clone(),
+                sensitive_items: sensitive_items.clone(),
+                changed_since_trusted: *changed_since_trusted,
+                global_config: loaded.global,
+                project_config,
+                cli_overrides: self.cli_overrides.clone(),
+            })),
+            _ => None,
+        };
+
+        let post_edit_check = new_config
+            .post_edit_check
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
+        let lsp_manager = if lsp_auto || !new_config.lsp.is_empty() {
+            let mgr = LspManager::new(&self.workspace_root, new_config.lsp.clone(), lsp_auto);
+            mgr.is_active().then(|| Arc::new(mgr))
+        } else {
+            None
+        };
+
+        let next_spec = ConnectionSpec::from_cli_and_config(
+            &new_config,
+            self.cli_overrides.profile.clone(),
+            self.cli_overrides.provider.clone(),
+            self.cli_overrides.url.clone(),
+            self.cli_overrides.api_key.clone(),
+            self.cli_overrides.model.clone(),
+            self.cli_overrides.context,
+            self.cli_overrides.think,
+        );
+        let cli_locked_endpoint = self.cli_overrides.url.is_some()
+            || self.cli_overrides.provider.is_some();
+        let connect = if !cli_locked_endpoint && next_spec != prev_spec {
+            Some(next_spec)
+        } else {
+            None
+        };
+
+        let reconnect_mcp = !new_config.mcp.is_empty();
+        self.config = new_config;
+        self.workspace_trust = loaded.trust;
+        self.pending_trust = new_pending_trust;
+        self.approvals = next_approvals;
+        self.sandbox = next_sandbox;
+        self.persistent_shell = self.config.persistent_shell.unwrap_or(false);
+        self.minimal_context = next_minimal;
+        self.saved_approvals_before_minimal = next_minimal.then_some(base_approvals);
+        self.post_edit_check = post_edit_check;
+        self.lsp_manager = lsp_manager;
+        self.mcp_manager = None;
+        self.mcp_pending = None;
+        self.mcp_statuses.clear();
+        self.sessions.set_auto_allow_session(false);
+
+        // Start a fresh session for the new project and discard all state from the old workspace.
+        self.chat = Chat::new(&self.project_id);
+        self.reset_transient_session_state(true, true);
+        self.emitted_message_count = 0;
+        self.pending_images.clear();
+        self.git = None;
+        self.skills.clear();
+        self.set_workspace_files(Vec::new());
+        self.status_breakdown_cache.borrow_mut().take();
+        self.slash_suggest_cache.borrow_mut().valid = false;
+        self.overlay = None;
+        self.overlay_scroll = 0;
+        self.scroll_to_bottom();
+
+        // Bump all async sequence numbers so stale probes/MCP/search/compaction from the old
+        // workspace are ignored cleanly.
+        self.workspace_seq = self.workspace_seq.wrapping_add(1);
+        self.mcp_seq = self.mcp_seq.wrapping_add(1);
+        self.compact_seq = self.compact_seq.wrapping_add(1);
+        self.warm_seq = self.warm_seq.wrapping_add(1);
+        self.search_seq = self.search_seq.wrapping_add(1);
+        self.search_cancel_gen
+            .store(self.search_seq, Ordering::Release);
+
+        self.push_notice(
+            format!(
+                "Switched workspace to {} (fresh session; approvals & trust reset).",
+                self.workspace_root.display()
+            ),
+            false,
+        );
+        for warning in config_warnings {
+            self.push_notice(warning, true);
+        }
+        if let Some(pending) = &self.pending_trust {
+            self.push_notice(
+                format!(
+                    "Untrusted sensitive settings ({}) in `.entropy/config.toml` were withheld — run `/trust` to review.",
+                    pending.sensitive_items.len()
+                ),
+                true,
+            );
+        }
+
+        CommandAction::WorkspaceChanged {
+            reconnect_mcp,
+            connect,
+        }
     }
 
     /// Loads persisted child sub-agent transcripts for the active chat without overwriting

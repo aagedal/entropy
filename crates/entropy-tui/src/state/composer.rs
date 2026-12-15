@@ -950,6 +950,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("thinking", "", "Toggle reasoning visibility (Ctrl+T)", false),
     ("theme", "[preset]", "Open live theme picker or switch palette (dark, tokyo, catppuccin, gruvbox, synthwave, nord, rose-pine, light, ansi, mono)", false),
     ("width", "[cols|off]", "Cap max conversation column width on wide terminals (e.g. /width 100 or /width off)", false),
+    ("cd", "[path|-|~]", "Switch active workspace directory (resets trust, approvals, & session)", false),
     ("update", "[check|<version>|--force]", "Check for or install a new verified Entropy release", false),
     ("keys", "", "Open keyboard shortcuts viewer (? or F1)", false),
     ("help", "", "Show slash commands", false),
@@ -1345,6 +1346,9 @@ impl AppState {
                         })
                         .collect();
                 }
+                "cd" => {
+                    return self.cd_directory_suggestions(rest_raw.trim_start());
+                }
                 "import" => {
                     if let Some(skill_sub) = arg_q
                         .strip_prefix("skills ")
@@ -1622,6 +1626,125 @@ impl AppState {
     }
 
     /// Moves selection up or down in the active slash autosuggest list (wrapping cleanly).
+    fn cd_directory_suggestions(&self, raw_arg: &str) -> Vec<SlashSuggestion> {
+        let mut out = Vec::new();
+        let trimmed = raw_arg.trim_start();
+
+        // Quick shortcuts when the user hasn't typed a path separator yet.
+        if (trimmed.is_empty() || trimmed == "-")
+            && let Some(prev) = &self.previous_workspace_root
+        {
+            out.push(SlashSuggestion {
+                insert: "/cd -".into(),
+                label: "/cd -".into(),
+                arg_hint: String::new(),
+                description: format!("Switch back to {}", prev.display()),
+                badge: Some("Prev".into()),
+                needs_more_input: false,
+            });
+        }
+        if trimmed.is_empty() {
+            out.push(SlashSuggestion {
+                insert: "/cd ..".into(),
+                label: "/cd ..".into(),
+                arg_hint: String::new(),
+                description: "Parent directory".into(),
+                badge: Some("Dir".into()),
+                needs_more_input: false,
+            });
+            out.push(SlashSuggestion {
+                insert: "/cd ~".into(),
+                label: "/cd ~".into(),
+                arg_hint: String::new(),
+                description: "Home directory".into(),
+                badge: Some("Dir".into()),
+                needs_more_input: false,
+            });
+        }
+
+        // Split typed path into `(dir_prefix, name_prefix)` for fast single-level directory completion.
+        let unquoted = trimmed
+            .strip_prefix('"')
+            .or_else(|| trimmed.strip_prefix('\''))
+            .unwrap_or(trimmed);
+        let sep_pos = unquoted.rfind(['/', '\\']);
+        let (typed_dir, name_prefix) = match sep_pos {
+            Some(pos) => (&unquoted[..=pos], &unquoted[pos + 1..]),
+            None => ("", unquoted),
+        };
+        let search_dir = if typed_dir.is_empty() {
+            self.workspace_root.clone()
+        } else if typed_dir == "~/" || typed_dir == "~\\" || typed_dir.starts_with("~/") || typed_dir.starts_with("~\\") {
+            let Some(home) = directories::BaseDirs::new()
+                .map(|b| b.home_dir().to_path_buf())
+                .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+                .or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from))
+            else {
+                return out;
+            };
+            let rest = typed_dir
+                .strip_prefix("~/")
+                .or_else(|| typed_dir.strip_prefix("~\\"))
+                .unwrap_or("");
+            if rest.is_empty() { home } else { home.join(rest) }
+        } else {
+            let p = std::path::Path::new(typed_dir);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                self.workspace_root.join(p)
+            }
+        };
+
+        let prefix_lower = name_prefix.to_ascii_lowercase();
+        let show_hidden = name_prefix.starts_with('.');
+        let Ok(entries) = std::fs::read_dir(&search_dir) else {
+            return out;
+        };
+        let mut dirs: Vec<String> = Vec::new();
+        for entry in entries.take(256).flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let is_dir = ft.is_dir()
+                || (ft.is_symlink() && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
+            if !is_dir {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !show_hidden
+                && (name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules"))
+            {
+                continue;
+            }
+            if !prefix_lower.is_empty() && !name.to_ascii_lowercase().starts_with(&prefix_lower) {
+                continue;
+            }
+            dirs.push(name);
+        }
+        dirs.sort_by_key(|a| a.to_ascii_lowercase());
+        let cap = 14usize.saturating_sub(out.len());
+        for name in dirs.into_iter().take(cap) {
+            let display = format!("{typed_dir}{name}/");
+            let insert = if display.contains(char::is_whitespace) {
+                format!("/cd \"{display}\"")
+            } else {
+                format!("/cd {display}")
+            };
+            out.push(SlashSuggestion {
+                insert,
+                label: format!("/cd {display}"),
+                arg_hint: String::new(),
+                description: format!("Switch workspace to {display}"),
+                badge: Some("Dir".into()),
+                needs_more_input: false,
+            });
+        }
+        out
+    }
+
     pub fn move_slash_selection(&mut self, delta: isize) -> bool {
         let len = self.slash_suggestions().len();
         if len == 0 {

@@ -1602,7 +1602,7 @@ fn handle_overlay_key(
                 KeyCode::Char('r') if no_ctrl_alt => {
                     if let Some(turn) = turns.get(*selected).cloned() {
                         state.rewind_to_turn(turn.message_index, true, true);
-                        spawn_git_probe(&state.workspace_root, tx);
+                        spawn_git_probe(&state.workspace_root, state.workspace_seq, tx);
                     }
                     return LoopEffect::None;
                 }
@@ -2697,7 +2697,9 @@ pub(crate) fn dispatch_action(
         CommandAction::CopyText { label, text } => return LoopEffect::CopyText { label, text },
         CommandAction::EditMemory => return LoopEffect::EditMemory,
         CommandAction::EditConfig => return LoopEffect::EditConfig,
-        CommandAction::RefreshGit => spawn_git_probe(&state.workspace_root, tx),
+        CommandAction::RefreshGit => {
+            spawn_git_probe(&state.workspace_root, state.workspace_seq, tx);
+        }
         CommandAction::SendPrompt(prompt) => submit_user_message(state, prompt, tx),
         CommandAction::ContinueTurn => resume_interrupted_turn(state, tx),
         CommandAction::RefreshModels => spawn_model_refresh(state, tx),
@@ -3106,10 +3108,14 @@ pub(crate) fn dispatch_action(
         }
         CommandAction::GitStatus => {
             let root = state.workspace_root.clone();
+            let ws_seq = state.workspace_seq;
             let tx = tx.clone();
             tokio::spawn(async move {
                 let summary = git::status_summary(&root).await;
-                let _ = tx.send(TuiEvent::GitUpdated(summary.clone()));
+                let _ = tx.send(TuiEvent::GitUpdated {
+                    seq: ws_seq,
+                    summary: summary.clone(),
+                });
                 let Some(st) = summary else {
                     let _ = tx.send(TuiEvent::GitActionFinished {
                         message: "This workspace is not a Git repository.".into(),
@@ -3142,6 +3148,7 @@ pub(crate) fn dispatch_action(
         }
         CommandAction::GitCommit { message, stage_all } => {
             let root = state.workspace_root.clone();
+            let ws_seq = state.workspace_seq;
             let endpoint = state.connection.is_ready().then(|| state.connection.endpoint());
             let tx = tx.clone();
             tokio::spawn(async move {
@@ -3181,7 +3188,10 @@ pub(crate) fn dispatch_action(
                     }
                     Some(msg) => match git::commit(&root, &msg, effective_stage_all).await {
                         Ok(res) => {
-                            let _ = tx.send(TuiEvent::GitUpdated(git::status_summary(&root).await));
+                            let _ = tx.send(TuiEvent::GitUpdated {
+                                seq: ws_seq,
+                                summary: git::status_summary(&root).await,
+                            });
                             let _ = tx.send(TuiEvent::GitActionFinished {
                                 message: format!("Committed {}: {}", res.hash, res.summary),
                                 is_error: false,
@@ -3199,11 +3209,15 @@ pub(crate) fn dispatch_action(
         }
         CommandAction::GitPush => {
             let root = state.workspace_root.clone();
+            let ws_seq = state.workspace_seq;
             let tx = tx.clone();
             tokio::spawn(async move {
                 match git::push(&root).await {
                     Ok(res) => {
-                        let _ = tx.send(TuiEvent::GitUpdated(git::status_summary(&root).await));
+                        let _ = tx.send(TuiEvent::GitUpdated {
+                            seq: ws_seq,
+                            summary: git::status_summary(&root).await,
+                        });
                         let upstream_note = if res.set_upstream {
                             format!(" (set upstream to {}/{})", res.remote, res.branch)
                         } else {
@@ -3225,6 +3239,7 @@ pub(crate) fn dispatch_action(
         }
         CommandAction::GitPr { title, draft } => {
             let root = state.workspace_root.clone();
+            let ws_seq = state.workspace_seq;
             let endpoint = state.connection.is_ready().then(|| state.connection.endpoint());
             let tx = tx.clone();
             tokio::spawn(async move {
@@ -3242,7 +3257,10 @@ pub(crate) fn dispatch_action(
                 let final_title = title.unwrap_or(pr_draft.title);
                 match git::create_pr(&root, &final_title, &pr_draft.body, draft).await {
                     Ok(pr) => {
-                        let _ = tx.send(TuiEvent::GitUpdated(git::status_summary(&root).await));
+                        let _ = tx.send(TuiEvent::GitUpdated {
+                            seq: ws_seq,
+                            summary: git::status_summary(&root).await,
+                        });
                         let _ = tx.send(TuiEvent::GitActionFinished {
                             message: format!(
                                 "Opened PR #{} ({}): {} — {}",
@@ -3494,6 +3512,82 @@ pub(crate) fn dispatch_action(
                         manager: std::sync::Arc::new(mgr),
                     });
                 });
+            }
+            if let Some(spec) = connect {
+                state.connection.connecting = true;
+                state.pin_after_connect = false;
+                state.persist_after_connect = false;
+                state.connect_seq = state.connect_seq.wrapping_add(1);
+                state.models_seq = state.models_seq.wrapping_add(1);
+                let connect_seq = state.connect_seq;
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let conn = resolve_connection_spec(spec).await;
+                    let _ = tx.send(TuiEvent::Connected {
+                        seq: connect_seq,
+                        connection: conn,
+                    });
+                });
+            }
+        }
+        CommandAction::WorkspaceChanged {
+            reconnect_mcp,
+            connect,
+        } => {
+            let ws_seq = state.workspace_seq;
+            let root = state.workspace_root.clone();
+            let trusted = state.is_workspace_trusted();
+            {
+                let root_sk = root.clone();
+                let tx_sk = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let global_dirs = entropy::skills::default_global_dirs();
+                    let discovered =
+                        entropy::skills::discover_in_with_trust(Some(&root_sk), &global_dirs, trusted);
+                    let _ = tx_sk.send(TuiEvent::SkillsLoaded {
+                        seq: ws_seq,
+                        skills: discovered,
+                    });
+                });
+            }
+            {
+                let root_idx = root.clone();
+                let tx_idx = tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let indexed = entropy::files::index_workspace_files(&root_idx);
+                    let _ = tx_idx.send(TuiEvent::FilesIndexed {
+                        seq: ws_seq,
+                        files: indexed,
+                    });
+                });
+            }
+            spawn_git_probe(&root, ws_seq, tx);
+            if reconnect_mcp {
+                let all_mcp = crate::filter_allowed_mcp_servers(
+                    &state.config.mcp,
+                    state.capabilities,
+                    state.sandbox,
+                );
+                if !all_mcp.is_empty() {
+                    state.mcp_seq = state.mcp_seq.wrapping_add(1);
+                    let mcp_seq = state.mcp_seq;
+                    let server_names: Vec<String> = all_mcp.keys().cloned().collect();
+                    let (mcp_watch_tx, mcp_watch_rx) = tokio::sync::watch::channel(None);
+                    state.mcp_pending = Some(std::sync::Arc::new(
+                        entropy::PendingMcpProvider::new(server_names, mcp_watch_rx),
+                    ));
+                    let root_mcp = root.clone();
+                    let tx_mcp = tx.clone();
+                    tokio::spawn(async move {
+                        let mgr =
+                            std::sync::Arc::new(entropy::McpManager::connect_all(&all_mcp, &root_mcp).await);
+                        let _ = mcp_watch_tx.send(Some(mgr.clone()));
+                        let _ = tx_mcp.send(TuiEvent::McpReady {
+                            seq: mcp_seq,
+                            manager: mgr,
+                        });
+                    });
+                }
             }
             if let Some(spec) = connect {
                 state.connection.connecting = true;
