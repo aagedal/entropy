@@ -559,8 +559,8 @@ pub(crate) fn handle_key_event(
         }
     }
 
-    let has_slash_suggestions = !state.slash_suggestions().is_empty();
-    let has_at_suggestions = !has_slash_suggestions && !state.at_suggestions().is_empty();
+    let has_slash_suggestions = state.has_slash_suggestions();
+    let has_at_suggestions = !has_slash_suggestions && state.has_at_suggestions();
 
     match key.code {
         KeyCode::Esc => {
@@ -675,8 +675,12 @@ pub(crate) fn handle_key_event(
                 let has_explicit_args = current_trimmed.contains(char::is_whitespace);
                 let is_exact_cmd =
                     !has_whitespace_after_cmd && state.is_exact_slash_command(current_trimmed);
-                let items = state.slash_suggestions();
-                let chosen = items[state.slash_selected.min(items.len() - 1)].clone();
+                let (items_len, chosen) = state.with_slash_suggestions(|items| {
+                    (
+                        items.len(),
+                        items[state.slash_selected.min(items.len() - 1)].clone(),
+                    )
+                });
                 let chosen_trimmed = chosen.insert.trim();
                 let current_lower = current_trimmed.to_ascii_lowercase();
                 let chosen_lower = chosen_trimmed.to_ascii_lowercase();
@@ -684,22 +688,22 @@ pub(crate) fn handle_key_event(
                 let adds_extra_arg = prefix_matches
                     && chosen_lower.len() > current_lower.len()
                     && chosen_lower.as_bytes()[current_lower.len()].is_ascii_whitespace();
-                let is_freeform_review_arg = current_lower.starts_with("/review ");
+                let is_freeform_arg_cmd = current_lower.starts_with("/review ")
+                    || current_lower == "/cd"
+                    || current_lower.starts_with("/cd ");
                 let navigated = state.slash_navigated || state.slash_selected > 0;
                 // Apply the highlighted suggestion when the user explicitly navigated with arrows,
                 // is completing a bare command or trailing-space sub-argument, or typed an
                 // unambiguous single-token prefix (e.g. `/model qwen` -> `/model qwen3-coder`).
-                // Never silently append an extra sub-argument (`/think summary` -> `... auto`) or
-                // rewrite free-form `/review <ref>` arguments (`/review HEAD` -> `/review HEAD~1`).
+                // Never silently append an extra sub-argument (`/think summary` -> `... auto`),
+                // rewrite free-form `/review <ref>` arguments, or hijack `/cd` / `/cd <dir>/`
+                // into a child directory or `..` on Enter.
                 let should_apply = if navigated {
                     true
-                } else if is_exact_cmd {
+                } else if is_exact_cmd || is_freeform_arg_cmd {
                     false
                 } else if has_explicit_args {
-                    prefix_matches
-                        && !adds_extra_arg
-                        && !is_freeform_review_arg
-                        && items.len() == 1
+                    prefix_matches && !adds_extra_arg && items_len == 1
                 } else {
                     true
                 };
@@ -737,6 +741,7 @@ pub(crate) fn handle_key_event(
                 } else {
                     spawn_quick_shell(
                         &state.workspace_root,
+                        state.workspace_seq,
                         state.sandbox,
                         state.config.sandbox_writable_paths.clone(),
                         entropy::collect_config_secret_env_vars(&state.config),
@@ -2718,6 +2723,7 @@ pub(crate) fn dispatch_action(
         }
         CommandAction::GitDiff { args } => {
             let root = state.workspace_root.clone();
+            let ws_seq = state.workspace_seq;
             let title = if args.is_empty() {
                 "git diff HEAD".to_string()
             } else {
@@ -2728,7 +2734,11 @@ pub(crate) fn dispatch_action(
                 let res = git::working_diff(&root, &args)
                     .await
                     .map_err(|e| format!("{e:#}"));
-                let _ = tx.send(TuiEvent::DiffLoaded { title, result: res });
+                let _ = tx.send(TuiEvent::DiffLoaded {
+                    seq: ws_seq,
+                    title,
+                    result: res,
+                });
             });
         }
         CommandAction::Review { args } => {
@@ -3012,12 +3022,15 @@ pub(crate) fn dispatch_action(
                 .collect();
             let secret_env_vars = entropy::collect_config_secret_env_vars(&state.config);
             let direct_secrets = entropy::collect_config_direct_secrets(&state.config);
+            let mut sub_rules = state.config.permissions.clone();
+            sub_rules.allow_trusted_verify =
+                state.is_workspace_trusted() || state.sandbox.is_enabled();
             let sub_caps = entropy::SubagentCapabilities {
                 runner,
                 sandbox: state.sandbox,
                 sandbox_writable_paths: extra_sandbox_paths,
                 allow_worktree: state.capabilities.edits && agent.mode == entropy::SubagentMode::Worktree,
-                rules: state.config.permissions.clone(),
+                rules: sub_rules,
                 secret_env_vars,
                 direct_secrets,
             };
@@ -3118,6 +3131,7 @@ pub(crate) fn dispatch_action(
                 });
                 let Some(st) = summary else {
                     let _ = tx.send(TuiEvent::GitActionFinished {
+                        seq: ws_seq,
                         message: "This workspace is not a Git repository.".into(),
                         is_error: true,
                     });
@@ -3141,6 +3155,7 @@ pub(crate) fn dispatch_action(
                     }
                 }
                 let _ = tx.send(TuiEvent::GitActionFinished {
+                    seq: ws_seq,
                     message: lines.join("\n"),
                     is_error: false,
                 });
@@ -3160,6 +3175,7 @@ pub(crate) fn dispatch_action(
                     None => {
                         let Some(ep) = endpoint else {
                             let _ = tx.send(TuiEvent::GitActionFinished {
+                                seq: ws_seq,
                                 message: "No model connected to draft a commit message. Pass one explicitly: `/commit <message>`.".into(),
                                 is_error: true,
                             });
@@ -3174,12 +3190,14 @@ pub(crate) fn dispatch_action(
                         {
                             Ok(drafted) => {
                                 let _ = tx.send(TuiEvent::CommitDraftReady {
+                                    seq: ws_seq,
                                     message: drafted,
                                     stage_all: effective_stage_all,
                                 });
                             }
                             Err(e) => {
                                 let _ = tx.send(TuiEvent::GitActionFinished {
+                                    seq: ws_seq,
                                     message: format!("{e:#}"),
                                     is_error: true,
                                 });
@@ -3193,12 +3211,14 @@ pub(crate) fn dispatch_action(
                                 summary: git::status_summary(&root).await,
                             });
                             let _ = tx.send(TuiEvent::GitActionFinished {
+                                seq: ws_seq,
                                 message: format!("Committed {}: {}", res.hash, res.summary),
                                 is_error: false,
                             });
                         }
                         Err(e) => {
                             let _ = tx.send(TuiEvent::GitActionFinished {
+                                seq: ws_seq,
                                 message: format!("{e:#}"),
                                 is_error: true,
                             });
@@ -3224,12 +3244,14 @@ pub(crate) fn dispatch_action(
                             String::new()
                         };
                         let _ = tx.send(TuiEvent::GitActionFinished {
+                            seq: ws_seq,
                             message: format!("Pushed `{}` to `{}`{upstream_note}.", res.branch, res.remote),
                             is_error: false,
                         });
                     }
                     Err(e) => {
                         let _ = tx.send(TuiEvent::GitActionFinished {
+                            seq: ws_seq,
                             message: format!("{e:#}"),
                             is_error: true,
                         });
@@ -3245,6 +3267,7 @@ pub(crate) fn dispatch_action(
             tokio::spawn(async move {
                 if let Some(existing) = git::current_pr(&root).await {
                     let _ = tx.send(TuiEvent::GitActionFinished {
+                        seq: ws_seq,
                         message: format!(
                             "PR #{} already open ({}): {} — {}",
                             existing.number, existing.state, existing.title, existing.url
@@ -3262,6 +3285,7 @@ pub(crate) fn dispatch_action(
                             summary: git::status_summary(&root).await,
                         });
                         let _ = tx.send(TuiEvent::GitActionFinished {
+                            seq: ws_seq,
                             message: format!(
                                 "Opened PR #{} ({}): {} — {}",
                                 pr.number, pr.state, pr.title, pr.url
@@ -3271,6 +3295,7 @@ pub(crate) fn dispatch_action(
                     }
                     Err(e) => {
                         let _ = tx.send(TuiEvent::GitActionFinished {
+                            seq: ws_seq,
                             message: format!("{e:#}"),
                             is_error: true,
                         });
@@ -3402,16 +3427,21 @@ pub(crate) fn dispatch_action(
             let endpoint = state.connection.endpoint();
             let chat = state.chat.clone();
             let root = state.workspace_root.clone();
+            let ws_seq = state.workspace_seq;
             let tx = tx.clone();
             tokio::spawn(async move {
                 let res = entropy::distill_project_memory(&endpoint, &chat, &root, focus.as_deref())
                     .await
                     .map_err(|e| format!("{e:#}"));
-                let _ = tx.send(TuiEvent::LearnMemoryFinished { result: res });
+                let _ = tx.send(TuiEvent::LearnMemoryFinished {
+                    seq: ws_seq,
+                    result: res,
+                });
             });
         }
         CommandAction::ImportSkills { options } => {
             let root = state.workspace_root.clone();
+            let ws_seq = state.workspace_seq;
             let home_dir = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
             let endpoint = state
                 .connection
@@ -3420,7 +3450,10 @@ pub(crate) fn dispatch_action(
             let tx = tx.clone();
             tokio::spawn(async move {
                 let res = entropy::execute_skill_import(options, root, home_dir, None, endpoint).await;
-                let _ = tx.send(TuiEvent::SkillImportFinished { result: res });
+                let _ = tx.send(TuiEvent::SkillImportFinished {
+                    seq: ws_seq,
+                    result: res,
+                });
             });
         }
         CommandAction::McpAuth { server } => {
@@ -3474,44 +3507,14 @@ pub(crate) fn dispatch_action(
             });
         }
         CommandAction::McpReconnect => {
-            state.mcp_seq = state.mcp_seq.wrapping_add(1);
-            let mcp_seq = state.mcp_seq;
-            let all_mcp = crate::filter_allowed_mcp_servers(
-                &state.config.mcp,
-                state.capabilities,
-                state.sandbox,
-            );
-            let root = state.workspace_root.clone();
-            let tx = tx.clone();
-            tokio::spawn(async move {
-                let mgr = entropy::McpManager::connect_all(&all_mcp, &root).await;
-                let _ = tx.send(TuiEvent::McpReady {
-                    seq: mcp_seq,
-                    manager: std::sync::Arc::new(mgr),
-                });
-            });
+            crate::spawn_mcp_connect_with_pending(state, tx);
         }
         CommandAction::ApplyWorkspaceTrust {
             reconnect_mcp,
             connect,
         } => {
             if reconnect_mcp {
-                state.mcp_seq = state.mcp_seq.wrapping_add(1);
-                let mcp_seq = state.mcp_seq;
-                let all_mcp = crate::filter_allowed_mcp_servers(
-                    &state.config.mcp,
-                    state.capabilities,
-                    state.sandbox,
-                );
-                let root = state.workspace_root.clone();
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    let mgr = entropy::McpManager::connect_all(&all_mcp, &root).await;
-                    let _ = tx.send(TuiEvent::McpReady {
-                        seq: mcp_seq,
-                        manager: std::sync::Arc::new(mgr),
-                    });
-                });
+                crate::spawn_mcp_connect_with_pending(state, tx);
             }
             if let Some(spec) = connect {
                 state.connection.connecting = true;
@@ -3563,31 +3566,7 @@ pub(crate) fn dispatch_action(
             }
             spawn_git_probe(&root, ws_seq, tx);
             if reconnect_mcp {
-                let all_mcp = crate::filter_allowed_mcp_servers(
-                    &state.config.mcp,
-                    state.capabilities,
-                    state.sandbox,
-                );
-                if !all_mcp.is_empty() {
-                    state.mcp_seq = state.mcp_seq.wrapping_add(1);
-                    let mcp_seq = state.mcp_seq;
-                    let server_names: Vec<String> = all_mcp.keys().cloned().collect();
-                    let (mcp_watch_tx, mcp_watch_rx) = tokio::sync::watch::channel(None);
-                    state.mcp_pending = Some(std::sync::Arc::new(
-                        entropy::PendingMcpProvider::new(server_names, mcp_watch_rx),
-                    ));
-                    let root_mcp = root.clone();
-                    let tx_mcp = tx.clone();
-                    tokio::spawn(async move {
-                        let mgr =
-                            std::sync::Arc::new(entropy::McpManager::connect_all(&all_mcp, &root_mcp).await);
-                        let _ = mcp_watch_tx.send(Some(mgr.clone()));
-                        let _ = tx_mcp.send(TuiEvent::McpReady {
-                            seq: mcp_seq,
-                            manager: mgr,
-                        });
-                    });
-                }
+                crate::spawn_mcp_connect_with_pending(state, tx);
             }
             if let Some(spec) = connect {
                 state.connection.connecting = true;

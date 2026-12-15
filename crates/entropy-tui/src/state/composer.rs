@@ -1082,50 +1082,64 @@ impl AppState {
         Some((token_start, query))
     }
 
-    /// Returns matching special context mentions (`@diff`, `@staged`, `@problems`, `@git:HEAD`)
-    /// plus workspace file paths for the active `@` mention at the cursor (cached).
-    pub fn at_suggestions(&self) -> Vec<String> {
+    /// Refreshes `at_suggest_cache` when needed and invokes `f` with a zero-clone slice reference.
+    pub fn with_at_suggestions<R>(&self, f: impl FnOnce(&[String]) -> R) -> R {
         let Some((_, query)) = self.active_at_mention() else {
-            return Vec::new();
+            return f(&[]);
         };
         let files_gen = self.workspace_files_gen;
-        let mut cache = self.at_suggest_cache.borrow_mut();
-        if cache.files_gen == Some(files_gen) && cache.query == query {
-            return cache.items.clone();
-        }
-        let q_lower = query.to_ascii_lowercase();
-        let mut items: Vec<String> = Vec::new();
-        if !q_lower.is_empty() {
-            for &special in SPECIAL_AT_MENTIONS {
-                if special.to_ascii_lowercase().starts_with(&q_lower)
-                    || special.to_ascii_lowercase().contains(&q_lower)
-                {
+        let cache_hit = {
+            let cache = self.at_suggest_cache.borrow();
+            cache.files_gen == Some(files_gen) && cache.query == query
+        };
+        if !cache_hit {
+            let q_lower = query.to_ascii_lowercase();
+            let mut items: Vec<String> = Vec::new();
+            if !q_lower.is_empty() {
+                for &special in SPECIAL_AT_MENTIONS {
+                    if special.to_ascii_lowercase().starts_with(&q_lower)
+                        || special.to_ascii_lowercase().contains(&q_lower)
+                    {
+                        items.push(special.to_string());
+                    }
+                }
+            }
+            let file_limit = 10usize.saturating_sub(items.len());
+            if file_limit > 0 && !self.workspace_files.is_empty() {
+                for f in files::match_files(&self.workspace_files, query, file_limit) {
+                    if !items.contains(&f) {
+                        items.push(f);
+                    }
+                }
+            }
+            if q_lower.is_empty() && self.workspace_files.is_empty() {
+                for &special in SPECIAL_AT_MENTIONS {
                     items.push(special.to_string());
                 }
             }
+            let mut cache = self.at_suggest_cache.borrow_mut();
+            cache.query.clear();
+            cache.query.push_str(query);
+            cache.files_gen = Some(files_gen);
+            cache.items = items;
         }
-        let file_limit = 10usize.saturating_sub(items.len());
-        if file_limit > 0 && !self.workspace_files.is_empty() {
-            for f in files::match_files(&self.workspace_files, query, file_limit) {
-                if !items.contains(&f) {
-                    items.push(f);
-                }
-            }
-        }
-        if q_lower.is_empty() && self.workspace_files.is_empty() {
-            for &special in SPECIAL_AT_MENTIONS {
-                items.push(special.to_string());
-            }
-        }
-        cache.query.clear();
-        cache.query.push_str(query);
-        cache.files_gen = Some(files_gen);
-        cache.items = items.clone();
-        items
+        let cache = self.at_suggest_cache.borrow();
+        f(&cache.items)
+    }
+
+    pub fn has_at_suggestions(&self) -> bool {
+        self.with_at_suggestions(|items| !items.is_empty())
+    }
+
+    /// Returns matching special context mentions (`@diff`, `@staged`, `@problems`, `@git:HEAD`)
+    /// plus workspace file paths for the active `@` mention at the cursor (cached).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn at_suggestions(&self) -> Vec<String> {
+        self.with_at_suggestions(|items| items.to_vec())
     }
 
     pub fn move_at_selection(&mut self, delta: isize) -> bool {
-        let len = self.at_suggestions().len();
+        let len = self.with_at_suggestions(|items| items.len());
         if len == 0 {
             return false;
         }
@@ -1139,11 +1153,12 @@ impl AppState {
         let Some((start, _)) = self.active_at_mention() else {
             return false;
         };
-        let items = self.at_suggestions();
-        if items.is_empty() {
+        let selected_idx = self.at_selected;
+        let Some(chosen) = self.with_at_suggestions(|items| {
+            (!items.is_empty()).then(|| items[selected_idx.min(items.len() - 1)].clone())
+        }) else {
             return false;
-        }
-        let chosen = &items[self.at_selected.min(items.len() - 1)];
+        };
         let replacement = format!("@{chosen} ");
         let end = self.composer.cursor;
         self.composer.push_undo_snapshot();
@@ -1199,16 +1214,15 @@ impl AppState {
         match_indices
     }
 
-    /// Returns matching slash-command / argument / skill suggestions for the current composer text
-    /// (cached across frames so 80ms ticks don't re-scan commands or query env vars).
-    pub fn slash_suggestions(&self) -> Vec<SlashSuggestion> {
+    /// Refreshes `slash_suggest_cache` when needed and invokes `f` with a zero-clone slice reference.
+    pub fn with_slash_suggestions<R>(&self, f: impl FnOnce(&[SlashSuggestion]) -> R) -> R {
         if self.slash_dismissed
             || self.overlay.is_some()
             || self.pending_approval.is_some()
             || self.composer.is_multiline()
             || !self.composer.text.starts_with('/')
         {
-            return Vec::new();
+            return f(&[]);
         }
         let skills_len = self.skills.len();
         let skills_first = self.skills.first().map(|s| s.name.as_str()).unwrap_or("");
@@ -1221,9 +1235,10 @@ impl AppState {
             .unwrap_or("");
         let theme_gen = crate::ui::theme_generation();
         let profiles_len = self.config.profiles.len();
-        {
+        let cache_hit = {
             let cache = self.slash_suggest_cache.borrow();
-            if cache.valid
+            cache.valid
+                && cache.workspace_seq == self.workspace_seq
                 && cache.composer_text == self.composer.text
                 && cache.skills_len == skills_len
                 && cache.skills_first_name == skills_first
@@ -1234,31 +1249,42 @@ impl AppState {
                 && cache.reasoning_effort == Some(self.connection.reasoning_effort)
                 && cache.theme_gen == theme_gen
                 && cache.profiles_len == profiles_len
-            {
-                return cache.items.clone();
-            }
+        };
+        if !cache_hit {
+            let items = self.compute_slash_suggestions();
+            let mut cache = self.slash_suggest_cache.borrow_mut();
+            cache.valid = true;
+            cache.workspace_seq = self.workspace_seq;
+            cache.composer_text.clear();
+            cache.composer_text.push_str(&self.composer.text);
+            cache.skills_len = skills_len;
+            cache.skills_first_name.clear();
+            cache.skills_first_name.push_str(skills_first);
+            cache.models_len = models_len;
+            cache.models_first_id.clear();
+            cache.models_first_id.push_str(models_first);
+            cache.active_model.clear();
+            cache.active_model.push_str(&self.connection.model);
+            cache.active_source.clear();
+            cache.active_source.push_str(&self.connection.source_label);
+            cache.reasoning_effort = Some(self.connection.reasoning_effort);
+            cache.theme_gen = theme_gen;
+            cache.profiles_len = profiles_len;
+            cache.items = items;
         }
+        let cache = self.slash_suggest_cache.borrow();
+        f(&cache.items)
+    }
 
-        let items = self.compute_slash_suggestions();
-        let mut cache = self.slash_suggest_cache.borrow_mut();
-        cache.valid = true;
-        cache.composer_text.clear();
-        cache.composer_text.push_str(&self.composer.text);
-        cache.skills_len = skills_len;
-        cache.skills_first_name.clear();
-        cache.skills_first_name.push_str(skills_first);
-        cache.models_len = models_len;
-        cache.models_first_id.clear();
-        cache.models_first_id.push_str(models_first);
-        cache.active_model.clear();
-        cache.active_model.push_str(&self.connection.model);
-        cache.active_source.clear();
-        cache.active_source.push_str(&self.connection.source_label);
-        cache.reasoning_effort = Some(self.connection.reasoning_effort);
-        cache.theme_gen = theme_gen;
-        cache.profiles_len = profiles_len;
-        cache.items = items.clone();
-        items
+    pub fn has_slash_suggestions(&self) -> bool {
+        self.with_slash_suggestions(|items| !items.is_empty())
+    }
+
+    /// Returns matching slash-command / argument / skill suggestions for the current composer text
+    /// (cached across frames so 80ms ticks don't re-scan commands or query env vars).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn slash_suggestions(&self) -> Vec<SlashSuggestion> {
+        self.with_slash_suggestions(|items| items.to_vec())
     }
 
     fn compute_slash_suggestions(&self) -> Vec<SlashSuggestion> {
@@ -1663,10 +1689,14 @@ impl AppState {
         }
 
         // Split typed path into `(dir_prefix, name_prefix)` for fast single-level directory completion.
-        let unquoted = trimmed
-            .strip_prefix('"')
-            .or_else(|| trimmed.strip_prefix('\''))
-            .unwrap_or(trimmed);
+        // Strip matching surrounding quotes so Tab-completing `/cd "my dir/"` continues completing inside it.
+        let unquoted = if let Some(rest) = trimmed.strip_prefix('"') {
+            rest.strip_suffix('"').unwrap_or(rest)
+        } else if let Some(rest) = trimmed.strip_prefix('\'') {
+            rest.strip_suffix('\'').unwrap_or(rest)
+        } else {
+            trimmed
+        };
         let sep_pos = unquoted.rfind(['/', '\\']);
         let (typed_dir, name_prefix) = match sep_pos {
             Some(pos) => (&unquoted[..=pos], &unquoted[pos + 1..]),
@@ -1698,22 +1728,50 @@ impl AppState {
 
         let prefix_lower = name_prefix.to_ascii_lowercase();
         let show_hidden = name_prefix.starts_with('.');
-        let Ok(entries) = std::fs::read_dir(&search_dir) else {
-            return out;
+        let dir_mtime = std::fs::metadata(&search_dir)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        let cached_dirs = {
+            let cache = self.slash_suggest_cache.borrow();
+            cache
+                .cd_dir_cache
+                .as_ref()
+                .filter(|(dir, mtime, _)| *dir == search_dir && *mtime == dir_mtime)
+                .map(|(_, _, names)| names.clone())
         };
-        let mut dirs: Vec<String> = Vec::new();
-        for entry in entries.take(256).flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            let is_dir = ft.is_dir()
-                || (ft.is_symlink() && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
-            if !is_dir {
-                continue;
+        let all_dirs: Vec<String> = match cached_dirs {
+            Some(cached) => cached,
+            None => {
+                let Ok(entries) = std::fs::read_dir(&search_dir) else {
+                    return out;
+                };
+                let mut found: Vec<String> = Vec::new();
+                for entry in entries.take(256).flatten() {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    let is_dir = ft.is_dir()
+                        || (ft.is_symlink()
+                            && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
+                    if !is_dir {
+                        continue;
+                    }
+                    if let Some(name) = entry.file_name().to_str().map(str::to_string) {
+                        found.push(name);
+                    }
+                }
+                found.sort_by_key(|a| a.to_ascii_lowercase());
+                self.slash_suggest_cache.borrow_mut().cd_dir_cache =
+                    Some((search_dir, dir_mtime, found.clone()));
+                found
             }
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
+        };
+        let cap = 14usize.saturating_sub(out.len());
+        let mut added = 0usize;
+        for name in &all_dirs {
+            if added >= cap {
+                break;
+            }
             if !show_hidden
                 && (name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules"))
             {
@@ -1722,11 +1780,6 @@ impl AppState {
             if !prefix_lower.is_empty() && !name.to_ascii_lowercase().starts_with(&prefix_lower) {
                 continue;
             }
-            dirs.push(name);
-        }
-        dirs.sort_by_key(|a| a.to_ascii_lowercase());
-        let cap = 14usize.saturating_sub(out.len());
-        for name in dirs.into_iter().take(cap) {
             let display = format!("{typed_dir}{name}/");
             let insert = if display.contains(char::is_whitespace) {
                 format!("/cd \"{display}\"")
@@ -1741,12 +1794,13 @@ impl AppState {
                 badge: Some("Dir".into()),
                 needs_more_input: false,
             });
+            added += 1;
         }
         out
     }
 
     pub fn move_slash_selection(&mut self, delta: isize) -> bool {
-        let len = self.slash_suggestions().len();
+        let len = self.with_slash_suggestions(|items| items.len());
         if len == 0 {
             return false;
         }
@@ -1758,12 +1812,10 @@ impl AppState {
 
     /// Applies the currently highlighted slash suggestion into the composer (used by `Tab`).
     pub fn apply_slash_suggestion(&mut self) -> Option<SlashSuggestion> {
-        let items = self.slash_suggestions();
-        if items.is_empty() {
-            return None;
-        }
-        let idx = self.slash_selected.min(items.len() - 1);
-        let chosen = items[idx].clone();
+        let selected_idx = self.slash_selected;
+        let chosen = self.with_slash_suggestions(|items| {
+            (!items.is_empty()).then(|| items[selected_idx.min(items.len() - 1)].clone())
+        })?;
         self.composer.push_undo_snapshot();
         self.composer.text = chosen.insert.clone();
         self.composer.cursor = self.composer.text.len();

@@ -312,7 +312,14 @@ impl AppState {
                     self.git = summary;
                 }
             }
-            TuiEvent::CommitDraftReady { message, stage_all } => {
+            TuiEvent::CommitDraftReady {
+                seq,
+                message,
+                stage_all,
+            } => {
+                if seq != self.workspace_seq {
+                    return;
+                }
                 let scope_flag = if stage_all { "--all" } else { "--staged" };
                 let scope_label = if stage_all {
                     "all changes (`git add -A`)"
@@ -331,7 +338,14 @@ impl AppState {
                     false,
                 );
             }
-            TuiEvent::GitActionFinished { message, is_error } => {
+            TuiEvent::GitActionFinished {
+                seq,
+                message,
+                is_error,
+            } => {
+                if seq != self.workspace_seq {
+                    return;
+                }
                 self.push_notice(message, is_error);
             }
             TuiEvent::PatchApplied { subagent_id, result } => match result {
@@ -351,22 +365,31 @@ impl AppState {
                     self.push_notice(format!("Apply patch failed: {err}"), true);
                 }
             },
-            TuiEvent::DiffLoaded { title, result } => match result {
-                Ok(diff) => {
-                    if diff.trim().is_empty() {
-                        self.push_notice("Working tree has no diff.", false);
-                    } else {
-                        let lines = diff.lines().map(str::to_string).collect();
-                        self.open_diff_overlay(title, lines, true, None);
-                    }
+            TuiEvent::DiffLoaded { seq, title, result } => {
+                if seq != self.workspace_seq {
+                    return;
                 }
-                Err(e) => self.push_notice(format!("Diff failed: {e}"), true),
-            },
+                match result {
+                    Ok(diff) => {
+                        if diff.trim().is_empty() {
+                            self.push_notice("Working tree has no diff.", false);
+                        } else {
+                            let lines = diff.lines().map(str::to_string).collect();
+                            self.open_diff_overlay(title, lines, true, None);
+                        }
+                    }
+                    Err(e) => self.push_notice(format!("Diff failed: {e}"), true),
+                }
+            }
             TuiEvent::ShellFinished {
+                seq,
                 command,
                 output,
                 is_error,
             } => {
+                if seq != self.workspace_seq {
+                    return;
+                }
                 let text = format!("$ {command}\n{output}");
                 self.push_notice(text, is_error);
             }
@@ -425,14 +448,19 @@ impl AppState {
                     self.session_metrics.accumulate(&metrics);
                 }
             }
-            TuiEvent::SkillImportFinished { result } => {
+            TuiEvent::SkillImportFinished { seq, result } => {
+                if seq != self.workspace_seq {
+                    return;
+                }
                 if result.changed {
                     self.refresh_skills();
                 }
                 self.push_notice(result.message, result.is_error);
             }
             TuiEvent::UpdateCheckFinished { result, silent } => {
-                self.update_in_progress = false;
+                if !silent {
+                    self.update_in_progress = false;
+                }
                 match result {
                     Ok(info) => {
                         if info.update_available {
@@ -524,50 +552,55 @@ impl AppState {
                     }
                 }
             }
-            TuiEvent::LearnMemoryFinished { result } => match result {
-                Ok(res) => {
-                    if res.added.is_empty() {
-                        let note = if res.skipped_over_cap > 0 {
-                            format!(
-                                "No new notes added — {} is at its {}-char cap (run `/memory edit` to trim).",
-                                entropy::PROJECT_MEMORY_FILE,
-                                entropy::MAX_MEMORY_CHARS
-                            )
-                        } else if res.skipped_duplicates > 0 {
-                            format!(
-                                "Everything learned is already captured in {}.",
-                                entropy::PROJECT_MEMORY_FILE
-                            )
+            TuiEvent::LearnMemoryFinished { seq, result } => {
+                if seq != self.workspace_seq {
+                    return;
+                }
+                match result {
+                    Ok(res) => {
+                        if res.added.is_empty() {
+                            let note = if res.skipped_over_cap > 0 {
+                                format!(
+                                    "No new notes added — {} is at its {}-char cap (run `/memory edit` to trim).",
+                                    entropy::PROJECT_MEMORY_FILE,
+                                    entropy::MAX_MEMORY_CHARS
+                                )
+                            } else if res.skipped_duplicates > 0 {
+                                format!(
+                                    "Everything learned is already captured in {}.",
+                                    entropy::PROJECT_MEMORY_FILE
+                                )
+                            } else {
+                                "No new durable project lessons found in this session.".to_string()
+                            };
+                            self.push_notice(note, false);
                         } else {
-                            "No new durable project lessons found in this session.".to_string()
-                        };
-                        self.push_notice(note, false);
-                    } else {
-                        let bullets = res
-                            .added
-                            .iter()
-                            .map(|b| format!("  - {b}"))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let cap_note = if res.skipped_over_cap > 0 {
-                            format!(" ({} skipped due to {}-char cap)", res.skipped_over_cap, entropy::MAX_MEMORY_CHARS)
-                        } else {
-                            String::new()
-                        };
-                        self.push_notice(
-                            format!(
-                                "Learned {} note(s) into {}{cap_note}:\n{bullets}",
-                                res.added.len(),
-                                res.path.display()
-                            ),
-                            false,
-                        );
+                            let bullets = res
+                                .added
+                                .iter()
+                                .map(|b| format!("  - {b}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let cap_note = if res.skipped_over_cap > 0 {
+                                format!(" ({} skipped due to {}-char cap)", res.skipped_over_cap, entropy::MAX_MEMORY_CHARS)
+                            } else {
+                                String::new()
+                            };
+                            self.push_notice(
+                                format!(
+                                    "Learned {} note(s) into {}{cap_note}:\n{bullets}",
+                                    res.added.len(),
+                                    res.path.display()
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        self.push_notice(format!("`/learn` failed: {e}"), true);
                     }
                 }
-                Err(e) => {
-                    self.push_notice(format!("`/learn` failed: {e}"), true);
-                }
-            },
+            }
             TuiEvent::McpReady { seq, manager: mgr } => {
                 if seq != self.mcp_seq {
                     return;
@@ -957,13 +990,17 @@ impl AppState {
                 }
             }
             TuiEvent::TurnFinished {
+                project_id: turn_project_id,
                 chat_id,
                 turn_id,
                 error,
                 checkpoint,
                 chat: finished_chat,
             } => {
-                if chat_id == self.chat.id && (turn_id == 0 || turn_id == self.active_turn_id) {
+                if turn_project_id == self.project_id
+                    && chat_id == self.chat.id
+                    && (turn_id == 0 || turn_id == self.active_turn_id)
+                {
                     self.busy = false;
                     self.busy_label = None;
                     self.turn_started_at = None;
@@ -1020,28 +1057,37 @@ impl AppState {
                     if let Some(ckpt) = checkpoint
                         && !deleted
                     {
-                        // User switched away from `chat_id` while its turn was finishing; persist
-                        // its checkpoint against the originating chat so `/undo` isn't lost.
-                        let mut existing = self.store.load_checkpoints(&self.project_id, &chat_id);
+                        // User switched away from `chat_id` (or switched workspaces via `/cd`)
+                        // while its turn was finishing; persist its checkpoint against the
+                        // originating project + chat so `/undo` isn't lost or cross-wired.
+                        let mut existing =
+                            self.store.load_checkpoints(&turn_project_id, &chat_id);
                         existing.push(ckpt);
                         if existing.len() > MAX_PERSISTED_CHECKPOINTS {
                             let excess = existing.len() - MAX_PERSISTED_CHECKPOINTS;
                             existing.drain(..excess);
                         }
-                        let _ = self
-                            .store
-                            .save_checkpoints(&self.project_id, &chat_id, &existing);
+                        let _ = self.store.save_checkpoints(
+                            &turn_project_id,
+                            &chat_id,
+                            &existing,
+                        );
                     }
                     // If the user switched away and immediately back to this same chat before the
                     // stopping turn finished, reload persisted chat + checkpoints once idle so the
                     // next turn doesn't overwrite disk with a stale in-memory snapshot.
-                    if chat_id == self.chat.id && !self.busy && !deleted {
-                        if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
+                    if turn_project_id == self.project_id
+                        && chat_id == self.chat.id
+                        && !self.busy
+                        && !deleted
+                    {
+                        if let Ok(reloaded) = self.store.load(&turn_project_id, &chat_id) {
                             self.chat = reloaded;
                             self.transcript_selection = None;
                             self.invalidate_transcript_cache();
                         }
-                        self.checkpoints = self.store.load_checkpoints(&self.project_id, &chat_id);
+                        self.checkpoints =
+                            self.store.load_checkpoints(&turn_project_id, &chat_id);
                         self.load_persisted_subagents();
                     }
                 }

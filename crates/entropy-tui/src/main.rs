@@ -392,9 +392,13 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let raw_workspace_root = match cli.dir {
-        Some(d) => std::fs::canonicalize(&d)
+        Some(d) => state::canonicalize_workspace_path(&d)
             .with_context(|| format!("workspace folder not found: {}", d.display()))?,
-        None => std::env::current_dir().context("couldn't determine current working directory")?,
+        None => {
+            let cwd =
+                std::env::current_dir().context("couldn't determine current working directory")?;
+            state::canonicalize_workspace_path(&cwd).unwrap_or(cwd)
+        }
     };
     anyhow::ensure!(
         raw_workspace_root.is_dir(),
@@ -552,6 +556,7 @@ async fn main() -> anyhow::Result<()> {
         web_search: cli.web_search,
         persistent_shell: cli.persistent_shell,
         minimal_context: cli.minimal,
+        edit_mode: cli.edit_mode.map(Into::into),
     };
     if let Some(check_cmd) = cli.check {
         config.post_edit_check = Some(check_cmd);
@@ -1591,28 +1596,7 @@ async fn tui_event_loop(
             });
         });
     }
-    let allowed_mcp =
-        filter_allowed_mcp_servers(&state.config.mcp, state.capabilities, state.sandbox);
-    if !allowed_mcp.is_empty() {
-        state.mcp_seq = state.mcp_seq.wrapping_add(1);
-        let mcp_seq = state.mcp_seq;
-        let server_names: Vec<String> = allowed_mcp.keys().cloned().collect();
-        let (mcp_watch_tx, mcp_watch_rx) = tokio::sync::watch::channel(None);
-        state.mcp_pending = Some(Arc::new(entropy::PendingMcpProvider::new(
-            server_names,
-            mcp_watch_rx,
-        )));
-        let root = state.workspace_root.clone();
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let mgr = Arc::new(McpManager::connect_all(&allowed_mcp, &root).await);
-            let _ = mcp_watch_tx.send(Some(mgr.clone()));
-            let _ = tx.send(TuiEvent::McpReady {
-                seq: mcp_seq,
-                manager: mgr,
-            });
-        });
-    }
+    spawn_mcp_connect_with_pending(&mut state, &tx);
 
     let mut dirty = true;
     let mut urgent_draw = true;
@@ -1887,7 +1871,7 @@ async fn tui_event_loop(
                         | TuiEvent::ShellFinished { .. }
                         | TuiEvent::PatchApplied { .. }
                 );
-                if matches!(ev, TuiEvent::FilesIndexed { .. }) {
+                if matches!(&ev, TuiEvent::FilesIndexed { seq, .. } if *seq == state.workspace_seq) {
                     ws_refresh_in_flight = false;
                     if ws_refresh_dirty {
                         ws_refresh_dirty = false;
@@ -1917,7 +1901,10 @@ async fn tui_event_loop(
                     ) {
                         refresh_git = true;
                     }
-                    if matches!(next, TuiEvent::FilesIndexed { .. }) {
+                    if matches!(
+                        &next,
+                        TuiEvent::FilesIndexed { seq, .. } if *seq == state.workspace_seq
+                    ) {
                         ws_refresh_in_flight = false;
                         if ws_refresh_dirty {
                             ws_refresh_dirty = false;
@@ -2981,15 +2968,70 @@ fn copy_text_to_clipboard(state: &mut AppState, label: &str, text: &str) {
             });
     }
 
+    #[cfg(windows)]
+    {
+        let payload = text.to_string();
+        let _ = std::thread::Builder::new()
+            .name("entropy-clipboard".into())
+            .spawn(move || {
+                if let Ok(mut child) = std::process::Command::new("clip.exe")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(payload.as_bytes());
+                    }
+                    let _ = child.wait();
+                }
+            });
+    }
+
     state.set_toast(format!(
         "Copied {label} ({} chars) to clipboard.",
         text.chars().count()
     ));
 }
 
+/// Spawns a non-blocking MCP server connection task and registers a [`entropy::PendingMcpProvider`]
+/// on `state.mcp_pending` so any turn submitted immediately awaits MCP discovery without dropping
+/// MCP tools on the first turn.
+pub(crate) fn spawn_mcp_connect_with_pending(
+    state: &mut AppState,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) {
+    let allowed_mcp =
+        filter_allowed_mcp_servers(&state.config.mcp, state.capabilities, state.sandbox);
+    state.mcp_seq = state.mcp_seq.wrapping_add(1);
+    state.mcp_manager = None;
+    state.mcp_pending = None;
+    if allowed_mcp.is_empty() {
+        return;
+    }
+    let mcp_seq = state.mcp_seq;
+    let server_names: Vec<String> = allowed_mcp.keys().cloned().collect();
+    let (mcp_watch_tx, mcp_watch_rx) = tokio::sync::watch::channel(None);
+    state.mcp_pending = Some(Arc::new(entropy::PendingMcpProvider::new(
+        server_names,
+        mcp_watch_rx,
+    )));
+    let root = state.workspace_root.clone();
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let mgr = Arc::new(McpManager::connect_all(&allowed_mcp, &root).await);
+        let _ = mcp_watch_tx.send(Some(mgr.clone()));
+        let _ = tx.send(TuiEvent::McpReady {
+            seq: mcp_seq,
+            manager: mgr,
+        });
+    });
+}
+
 
 pub(crate) fn spawn_quick_shell(
     workspace_root: &std::path::Path,
+    ws_seq: u64,
     sandbox: SandboxMode,
     sandbox_writable_paths: Vec<String>,
     stripped_env: Vec<String>,
@@ -3021,6 +3063,7 @@ pub(crate) fn spawn_quick_shell(
                 let is_error = out.exit_summary != "exit code 0";
                 let formatted = entropy::clip(&out.format(), 8_000);
                 let _ = tx.send(TuiEvent::ShellFinished {
+                    seq: ws_seq,
                     command,
                     output: formatted,
                     is_error,
@@ -3028,6 +3071,7 @@ pub(crate) fn spawn_quick_shell(
             }
             Err(err) => {
                 let _ = tx.send(TuiEvent::ShellFinished {
+                    seq: ws_seq,
                     command,
                     output: err,
                     is_error: true,
@@ -3320,12 +3364,14 @@ fn launch_turn_task(
     let workspace_root = state.workspace_root.clone();
     let lsp_for_at_expand = state.lsp_manager.clone();
     let mut chat_clone = state.chat.clone();
+    let project_id = state.project_id.clone();
     let chat_id = chat_clone.id.clone();
     let tx = tx.clone();
 
     tokio::spawn(async move {
         struct TuiTurnGuard {
             sessions: Arc<SessionManager>,
+            project_id: String,
             chat_id: String,
             turn_id: u64,
             tx: Option<mpsc::UnboundedSender<TuiEvent>>,
@@ -3335,6 +3381,7 @@ fn launch_turn_task(
                 if let Some(tx) = self.tx.take() {
                     self.sessions.end_turn(&self.chat_id);
                     let _ = tx.send(TuiEvent::TurnFinished {
+                        project_id: self.project_id.clone(),
                         chat_id: self.chat_id.clone(),
                         turn_id: self.turn_id,
                         error: Some("internal error: turn task panicked".into()),
@@ -3346,6 +3393,7 @@ fn launch_turn_task(
         }
         let mut guard = TuiTurnGuard {
             sessions: sessions.clone(),
+            project_id: project_id.clone(),
             chat_id: chat_id.clone(),
             turn_id,
             tx: Some(tx.clone()),
@@ -3401,6 +3449,7 @@ fn launch_turn_task(
             sessions.end_turn(&chat_id);
             guard.tx = None;
             let _ = tx.send(TuiEvent::TurnFinished {
+                project_id,
                 chat_id,
                 turn_id,
                 error: Some(format!("Couldn't save chat: {e:#}")),
@@ -3427,6 +3476,7 @@ fn launch_turn_task(
         sessions.end_turn(&chat_id);
         guard.tx = None;
         let _ = tx.send(TuiEvent::TurnFinished {
+            project_id,
             chat_id,
             turn_id,
             error: res.err().map(|e| format!("{e:#}")),
