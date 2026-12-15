@@ -500,6 +500,7 @@ pub(super) fn build_bg_compaction_chat(
     (bg_chat, bg_plan)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_bg_compaction(
     client: &reqwest::Client,
     endpoint: &super::ModelEndpoint,
@@ -508,6 +509,8 @@ fn spawn_bg_compaction(
     system_prompt: &str,
     tools: &[Value],
     budget: ContextBudget,
+    hooks: Option<crate::hooks::HookRunner>,
+    stopped: watch::Receiver<bool>,
 ) -> PendingBackgroundCompaction {
     let wire = endpoint.wire_protocol();
     let bg_client = client.clone();
@@ -525,6 +528,13 @@ fn spawn_bg_compaction(
     let bg_tools = tools.to_vec();
     let bg_chat_id = chat.id.clone();
     let handle = tokio::spawn(async move {
+        let pre_compact_focus = if let Some(hooks) = hooks.as_ref()
+            && hooks.has_event(HookEvent::PreCompact)
+        {
+            hooks.run_pre_compact(None, stopped).await
+        } else {
+            None
+        };
         let cache_ctx = CompactionCacheContext {
             system_prompt: &bg_system,
             tools: &bg_tools,
@@ -537,7 +547,7 @@ fn spawn_bg_compaction(
             &bg_endpoint,
             &bg_chat,
             &bg_plan,
-            None,
+            pre_compact_focus.as_deref(),
             Some(&cache_ctx),
         )
         .await
@@ -1276,6 +1286,8 @@ async fn run_turn_inner(
                 &cfg.system_prompt,
                 &tools,
                 budget,
+                cfg.hooks.clone(),
+                stopped.clone(),
             ));
         }
 
@@ -1414,13 +1426,20 @@ async fn run_turn_inner(
                                 .min(budget.keep_recent_tokens / 2)
                                 .max(1_024);
                             if let Some(plan) = context::plan_compaction(chat, emergency_keep, 2) {
+                                let pre_compact_focus = if let Some(hooks) = cfg.hooks.as_ref()
+                                    && hooks.has_event(HookEvent::PreCompact)
+                                {
+                                    hooks.run_pre_compact(None, stopped.clone()).await
+                                } else {
+                                    None
+                                };
                                 let summary = tokio::select! {
                                     r = run_compaction_summary_with_plan(
                                         &client,
                                         &cfg.endpoint,
                                         chat,
                                         &plan,
-                                        None,
+                                        pre_compact_focus.as_deref(),
                                         None,
                                     ) => match r {
                                         Ok(s) => s,
@@ -1467,17 +1486,17 @@ async fn run_turn_inner(
                                 active = context::active_messages_for_wire(chat, wire);
                                 // Re-apply any retained prune stubs (and allow one emergency prune pass
                                 // on the compacted tail if it still overflows).
-                                let (_, _) = context::apply_pruning_epoch_with_calibrator(
-                                    &system,
-                                    &mut active,
-                                    &tools,
-                                    &budget,
-                                    &mut chat.prune_state,
-                                    Some(&calibrator),
-                                );
+                                let (_, post_compact_raw) =
+                                    context::apply_pruning_epoch_with_calibrator(
+                                        &system,
+                                        &mut active,
+                                        &tools,
+                                        &budget,
+                                        &mut chat.prune_state,
+                                        Some(&calibrator),
+                                    );
                                 overflow_pruned = false;
-                                raw_sent_est =
-                                    context::estimate_request_tokens(&system, &active, &tools);
+                                raw_sent_est = post_compact_raw;
                                 let est_recovered = calibrator.adjust(raw_sent_est);
                                 sink.emit(HarnessEvent::Usage {
                                     chat: chat.id.clone(),
@@ -1783,13 +1802,20 @@ async fn run_turn_inner(
                                 .min(budget.keep_recent_tokens / 2)
                                 .max(1_024);
                             if let Some(plan) = context::plan_compaction(chat, emergency_keep, 2) {
+                                let pre_compact_focus = if let Some(hooks) = cfg.hooks.as_ref()
+                                    && hooks.has_event(HookEvent::PreCompact)
+                                {
+                                    hooks.run_pre_compact(None, stopped.clone()).await
+                                } else {
+                                    None
+                                };
                                 let summary = tokio::select! {
                                     r = run_compaction_summary_with_plan(
                                         &client,
                                         &cfg.endpoint,
                                         chat,
                                         &plan,
-                                        None,
+                                        pre_compact_focus.as_deref(),
                                         None,
                                     ) => match r {
                                         Ok(s) => s,
@@ -2171,6 +2197,8 @@ async fn run_turn_inner(
                 &cfg.system_prompt,
                 &tools,
                 budget,
+                cfg.hooks.clone(),
+                stopped.clone(),
             ));
         }
 
@@ -2501,7 +2529,7 @@ async fn run_turn_inner(
                 }
             {
                 hook_short_circuit
-            } else if call.name == "tasks" && !cfg.minimal_context {
+            } else if call.name == "tasks" && !cfg.minimal_context && !cfg.non_interactive {
                 executed = true;
                 super::run_tasks_tool(chat, &call.arguments, sink.as_ref())
             } else if call.name == "subagent"

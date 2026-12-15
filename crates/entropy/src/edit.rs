@@ -255,20 +255,46 @@ pub fn apply_hashline_edits(
     if specs.is_empty() {
         return Err(format!("{display_path}: `edits` must contain at least one hunk"));
     }
-    let crlf_lines = text.matches("\r\n").count();
-    let total_lf = text.bytes().filter(|&b| b == b'\n').count();
-    let lf_only_lines = total_lf.saturating_sub(crlf_lines);
+    let mut crlf_lines = 0usize;
+    let mut lf_only_lines = 0usize;
+    let mut lines: Vec<String> = Vec::new();
+    let mut line_eols: Vec<&'static str> = Vec::new();
+    {
+        let bytes = text.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            if pos < bytes.len() {
+                if pos > start && bytes[pos - 1] == b'\r' {
+                    crlf_lines += 1;
+                    lines.push(text[start..pos - 1].to_string());
+                    line_eols.push("\r\n");
+                } else {
+                    lf_only_lines += 1;
+                    lines.push(text[start..pos].to_string());
+                    line_eols.push("\n");
+                }
+                pos += 1;
+            } else {
+                let end = if pos > start && bytes[pos - 1] == b'\r' {
+                    pos - 1
+                } else {
+                    pos
+                };
+                lines.push(text[start..end].to_string());
+                line_eols.push("");
+            }
+        }
+    }
     let line_ending = if crlf_lines > lf_only_lines {
         "\r\n"
     } else {
         "\n"
     };
     let had_trailing_newline = text.ends_with('\n');
-    let mut lines: Vec<String> = if text.is_empty() {
-        Vec::new()
-    } else {
-        text.lines().map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect()
-    };
     let orig_total_lines = lines.len();
 
     let format_nearby = |center_1based: usize| -> String {
@@ -364,6 +390,12 @@ pub fn apply_hashline_edits(
             }
             let (raw_eln, ehash) = parse_hashline_ref(raw_end)
                 .map_err(|e| format!("{display_path} hunk #{}: {e}", idx + 1))?;
+            if raw_eln < raw_start_ln {
+                return Err(format!(
+                    "{display_path} hunk #{}: end line {raw_eln} is before start line {raw_start_ln}",
+                    idx + 1
+                ));
+            }
             let shifted_i128 = raw_eln as i128 + shift;
             let shifted_eln = if shifted_i128 < 1 {
                 0
@@ -536,24 +568,43 @@ pub fn apply_hashline_edits(
         }
     }
 
-    // Apply bottom-up so earlier line indices remain stable during mutation.
+    // Apply bottom-up so earlier line indices remain stable during mutation while preserving
+    // per-line EOLs on untouched lines (so mixed-EOL files aren't silently rewritten).
     resolved.reverse();
     for hunk in resolved {
         if hunk.after {
             let insert_at = hunk.start_idx + 1;
-            if !hunk.replacement_lines.is_empty() {
+            let added = hunk.replacement_lines.len();
+            if added > 0 {
+                let mut new_eols = vec![line_ending; added];
+                if line_eols[hunk.start_idx].is_empty() {
+                    line_eols[hunk.start_idx] = line_ending;
+                    if !had_trailing_newline {
+                        new_eols[added - 1] = "";
+                    }
+                }
                 lines.splice(insert_at..insert_at, hunk.replacement_lines);
+                line_eols.splice(insert_at..insert_at, new_eols);
             }
         } else if hunk.is_empty_delete {
             lines.drain(hunk.start_idx..hunk.end_excl);
-        } else {
+            line_eols.drain(hunk.start_idx..hunk.end_excl);
+        } else if hunk.replacement_lines.as_slice() != &lines[hunk.start_idx..hunk.end_excl] {
+            let new_len = hunk.replacement_lines.len();
+            let trailing_eol = line_eols[hunk.end_excl - 1];
+            let mut new_eols = vec![line_ending; new_len];
+            if new_len > 0 {
+                new_eols[new_len - 1] = trailing_eol;
+            }
             lines.splice(hunk.start_idx..hunk.end_excl, hunk.replacement_lines);
+            line_eols.splice(hunk.start_idx..hunk.end_excl, new_eols);
         }
     }
 
-    let mut updated = lines.join(line_ending);
-    if !lines.is_empty() && (had_trailing_newline || text.is_empty()) {
-        updated.push_str(line_ending);
+    let mut updated = String::with_capacity(text.len());
+    for (line, eol) in lines.iter().zip(line_eols.iter()) {
+        updated.push_str(line);
+        updated.push_str(eol);
     }
     if updated == text {
         return Err(format!(
@@ -570,6 +621,7 @@ pub fn apply_hashline_edits(
             if let Some(last) = merged.last_mut()
                 && lo <= last.1 + 2
             {
+                last.0 = last.0.min(lo);
                 last.1 = last.1.max(hi);
             } else {
                 merged.push((lo, hi));
@@ -855,10 +907,10 @@ fn replace_one(
         Some(Ok((updated, count, MatchStrategy::Exact)))
     };
 
-    let crlf_lines = text.matches("\r\n").count();
-    let total_lf = text.bytes().filter(|&b| b == b'\n').count();
-    let lf_only_lines = total_lf.saturating_sub(crlf_lines);
-    let file_uses_crlf = crlf_lines > lf_only_lines;
+    let mut file_uses_crlf_cache: Option<bool> = None;
+    let mut detect_file_uses_crlf = || -> bool {
+        *file_uses_crlf_cache.get_or_insert_with(|| detect_majority_crlf(text))
+    };
 
     // 1a. Try verbatim exact match before EOL normalization so mixed-EOL files and intentional
     // CRLF<->LF conversions succeed without corrupting line endings. When inserting multi-line
@@ -866,9 +918,9 @@ fn replace_one(
     // newlines to CRLF so the edit doesn't silently turn a CRLF file into mixed-EOL.
     let pure_crlf_single_to_multiline = !old.contains('\n')
         && !old.contains('\r')
-        && file_uses_crlf
         && new.contains('\n')
-        && !new.contains("\r\n");
+        && !new.contains("\r\n")
+        && detect_file_uses_crlf();
     let exact_new: std::borrow::Cow<'_, str> = if pure_crlf_single_to_multiline {
         std::borrow::Cow::Owned(normalize_eol(new, true))
     } else {
@@ -879,6 +931,7 @@ fn replace_one(
     }
 
     // 1b. Normalize CRLF/LF using the file's majority line ending, then retry exact match.
+    let file_uses_crlf = detect_file_uses_crlf();
     let old_norm = normalize_eol(old, file_uses_crlf);
     let new_norm = normalize_eol(new, file_uses_crlf);
     if old_norm == new_norm {
@@ -974,6 +1027,22 @@ fn replace_one(
             "old_string isn't in {display_path}; read it again and copy the text exactly{line_num_note}"
         ))
     }
+}
+
+fn detect_majority_crlf(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut crlf = 0usize;
+    let mut lf_only = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            if i > 0 && bytes[i - 1] == b'\r' {
+                crlf += 1;
+            } else {
+                lf_only += 1;
+            }
+        }
+    }
+    crlf > lf_only
 }
 
 fn normalize_eol(s: &str, crlf: bool) -> String {
@@ -1348,11 +1417,11 @@ fn looks_like_line_numbered_snippet(old_lines: &[&str]) -> bool {
 /// Splits a code line into identifier/number tokens and individual punctuation tokens into `toks`
 /// so punctuation-dense lines (`self.client.request("foo",params)`) score accurately instead of
 /// collapsing to a single whitespace-delimited token.
-fn tokenize_code_line_into<'a>(s: &'a str, cap: usize, toks: &mut Vec<&'a str>) {
-    toks.clear();
+fn tokenize_code_line_append<'a>(s: &'a str, cap: usize, toks: &mut Vec<&'a str>) {
+    let start_len = toks.len();
     let bytes = s.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() && toks.len() < cap {
+    while i < bytes.len() && (toks.len() - start_len) < cap {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
@@ -1369,6 +1438,11 @@ fn tokenize_code_line_into<'a>(s: &'a str, cap: usize, toks: &mut Vec<&'a str>) 
             i += ch_len;
         }
     }
+}
+
+fn tokenize_code_line_into<'a>(s: &'a str, cap: usize, toks: &mut Vec<&'a str>) {
+    toks.clear();
+    tokenize_code_line_append(s, cap, toks);
 }
 
 fn tokenize_code_line_sorted(s: &str, cap: usize) -> Vec<&str> {
@@ -1465,15 +1539,25 @@ fn closest_snippet_hint(text: &str, spans: &[LineSpan], old_lines: &[&str]) -> O
         .map(|l| tokenize_code_line_sorted(l, 64))
         .collect();
 
-    // Pre-tokenize and sort each file line once so every window comparison is O(T) two-pointer merge.
+    // Pre-tokenize and sort each file line once into a single flat buffer (2 allocations instead of
+    // up to 25,000 per-line Vecs) so every window comparison is O(T) two-pointer merge.
     let file_trimmed: Vec<&str> = spans
         .iter()
         .map(|s| text[s.start..s.content_end].trim())
         .collect();
-    let file_tokens: Vec<Vec<&str>> = file_trimmed
-        .iter()
-        .map(|l| tokenize_code_line_sorted(l, 64))
-        .collect();
+    let mut flat_file_tokens: Vec<&str> = Vec::with_capacity(file_trimmed.len().saturating_mul(8));
+    let mut file_token_ranges: Vec<(usize, usize)> = Vec::with_capacity(file_trimmed.len());
+    for &l in &file_trimmed {
+        if l.is_empty() {
+            file_token_ranges.push((0, 0));
+            continue;
+        }
+        let start = flat_file_tokens.len();
+        tokenize_code_line_append(l, 64, &mut flat_file_tokens);
+        let end = flat_file_tokens.len();
+        flat_file_tokens[start..end].sort_unstable();
+        file_token_ranges.push((start, end));
+    }
 
     let mut best_score = 0.0f32;
     let mut best_idx = 0usize;
@@ -1496,7 +1580,11 @@ fn closest_snippet_hint(text: &str, spans: &[LineSpan], old_lines: &[&str]) -> O
             if line == target_lines[off] {
                 score += 1.0;
             } else {
-                score += token_similarity_sorted_slices(&file_tokens[f_idx], &target_tokens[off]);
+                let (ts, te) = file_token_ranges[f_idx];
+                score += token_similarity_sorted_slices(
+                    &flat_file_tokens[ts..te],
+                    &target_tokens[off],
+                );
             }
             f_idx += 1;
         }
@@ -2333,7 +2421,8 @@ mod tests {
         .unwrap_err();
         assert!(inner_after_err.contains("inside replaced range"), "{inner_after_err}");
 
-        // 3. Majority-LF file with one stray CRLF line stays LF (not converted to CRLF).
+        // 3. Majority-LF file with one stray CRLF line keeps LF on edited lines, preserves
+        // untouched line endings verbatim, and still rejects no-op edits.
         let mixed = "a\nb\nc\r\nd\ne\n";
         let mixed_out = apply_hashline_edits(
             "mixed.txt",
@@ -2346,7 +2435,36 @@ mod tests {
             }],
         )
         .unwrap();
-        assert!(!mixed_out.updated.contains("\r\n"), "should preserve majority LF");
+        assert_eq!(
+            mixed_out.updated, "a\nB\nc\r\nd\ne\n",
+            "should preserve majority LF on edited lines and untouched EOLs"
+        );
+        let mixed_noop = apply_hashline_edits(
+            "mixed.txt",
+            mixed,
+            &[HashlineEditSpec {
+                start_ref: format!("2:{}", line_content_hash("b")),
+                end_ref: None,
+                new_string: "b".into(),
+                after: false,
+            }],
+        )
+        .unwrap_err();
+        assert!(mixed_noop.contains("made no changes"), "{mixed_noop}");
+
+        // Inverted range (`end_ref < start_ref`) must be rejected immediately without relocation.
+        let inverted = apply_hashline_edits(
+            "mixed.txt",
+            mixed,
+            &[HashlineEditSpec {
+                start_ref: format!("4:{}", line_content_hash("d")),
+                end_ref: Some(format!("2:{}", line_content_hash("b"))),
+                new_string: "X".into(),
+                after: false,
+            }],
+        )
+        .unwrap_err();
+        assert!(inverted.contains("is before start line"), "{inverted}");
 
         // 4. Omitted-`end_ref` guard does not falsely reject expanding a statement before two `}` lines.
         let braces = "fn f() {\n    if ok {\n        do_work();\n    }\n}\n";

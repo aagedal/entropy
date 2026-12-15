@@ -832,7 +832,7 @@ pub fn html_to_markdown(html: &str) -> String {
                 }
                 break;
             }
-            let Some(rel_end) = html[i..].find('>') else {
+            let Some(rel_end) = find_tag_end(html, i) else {
                 break;
             };
             let raw_tag = &html[i + 1..i + rel_end];
@@ -1123,32 +1123,99 @@ fn find_closing_tag_end(html: &str, from: usize, tag: &str) -> Option<usize> {
     None
 }
 
-pub(super) fn extract_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
-    let lower = tag_inner.to_ascii_lowercase();
-    let needle = format!("{attr_name}=");
-    let mut search_from = 0usize;
-    let pos = loop {
-        let off = lower[search_from..].find(&needle)?;
-        let candidate = search_from + off;
-        let boundary_ok = candidate == 0
-            || lower.as_bytes()[candidate - 1].is_ascii_whitespace();
-        if boundary_ok {
-            break candidate;
+/// Finds the closing `>` of an HTML tag starting at `open_pos` (`'<'`), skipping `>` inside
+/// quoted attribute values. Bounds quote scanning to avoid O(N²) behavior on unclosed quotes.
+fn find_tag_end(html: &str, open_pos: usize) -> Option<usize> {
+    const MAX_TAG_SCAN_BYTES: usize = 16 * 1024;
+    let slice = &html[open_pos..];
+    let bytes = slice.as_bytes();
+    let limit = bytes.len().min(MAX_TAG_SCAN_BYTES);
+    let mut quote: Option<u8> = None;
+    let mut j = 1usize;
+    while j < limit {
+        let b = bytes[j];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'>' => return Some(j),
+                b'"' | b'\'' => quote = Some(b),
+                _ => {}
+            },
         }
-        search_from = candidate + 1;
-    };
-    let rest = tag_inner[pos + needle.len()..].trim_start();
-    if let Some(quoted) = rest.strip_prefix('"') {
-        let end = quoted.find('"')?;
-        Some(decode_html_entities(&quoted[..end]))
-    } else if let Some(quoted) = rest.strip_prefix('\'') {
-        let end = quoted.find('\'')?;
-        Some(decode_html_entities(&quoted[..end]))
-    } else {
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let val = &rest[..end];
-        (!val.is_empty()).then(|| decode_html_entities(val))
+        j += 1;
     }
+    slice.find('>')
+}
+
+pub(super) fn extract_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag_inner.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    // Skip leading whitespace and the tag name itself.
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+        i += 1;
+    }
+
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let name_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &tag_inner[name_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            // Boolean attribute without `=value`.
+            continue;
+        }
+        i += 1; // consume '='
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let (val_slice, is_quoted) = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            let val_start = i;
+            let Some(rel_end) = tag_inner[val_start..].find(q as char) else {
+                break;
+            };
+            let val_end = val_start + rel_end;
+            i = val_end + 1;
+            (&tag_inner[val_start..val_end], true)
+        } else {
+            let val_start = i;
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            (&tag_inner[val_start..i], false)
+        };
+
+        if name.eq_ignore_ascii_case(attr_name) {
+            return (is_quoted || !val_slice.is_empty()).then(|| decode_html_entities(val_slice));
+        }
+    }
+    None
 }
 
 pub(super) fn decode_html_entities(input: &str) -> String {
@@ -1429,5 +1496,22 @@ mod tests {
 
         let local_url = reqwest::Url::parse("http://127.0.0.1:8080/health").unwrap();
         assert!(validate_url_target(&local_url, true).is_ok());
+    }
+
+    #[test]
+    fn html_attr_and_quoted_gt_tag_boundaries_parse_accurately() {
+        let tag = r#"a title="see href=bad" href = "https://good.example/path""#;
+        assert_eq!(
+            extract_attr(tag, "href").as_deref(),
+            Some("https://good.example/path")
+        );
+        let md = html_to_markdown(
+            r#"<p><a title="a > b" href="https://good.example/docs">Read</a></p>"#,
+        );
+        assert!(
+            md.contains("[Read](https://good.example/docs)"),
+            "expected clean link in markdown: {md:?}"
+        );
+        assert!(!md.contains("href="), "raw html attribute leaked: {md:?}");
     }
 }

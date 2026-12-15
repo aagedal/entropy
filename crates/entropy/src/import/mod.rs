@@ -333,6 +333,9 @@ fn parse_claude_json(
         let canon_ws = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
         for (proj_path, proj_val) in projects {
             let p = PathBuf::from(proj_path);
+            if crate::lsp::is_foreign_unc_path(&p, &canon_ws) {
+                continue;
+            }
             let canon_p = std::fs::canonicalize(&p).unwrap_or(p);
             if canon_p == canon_ws
                 && let Some(map) = proj_val.get("mcpServers").and_then(Value::as_object)

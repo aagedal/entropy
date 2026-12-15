@@ -439,8 +439,24 @@ fn compact_go_test_output(lines: &[&str]) -> Option<String> {
 
     let mut out: Vec<Cow<'_, str>> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
+    let mut in_failure_stdout = false;
     let mut compacted_any = false;
     while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.starts_with("---- ") && trimmed.ends_with(" stdout ----") {
+            in_failure_stdout = true;
+            out.push(Cow::Borrowed(lines[i]));
+            i += 1;
+            continue;
+        }
+        if in_failure_stdout && (trimmed == "failures:" || trimmed.starts_with("test result:")) {
+            in_failure_stdout = false;
+        }
+        if in_failure_stdout {
+            out.push(Cow::Borrowed(lines[i]));
+            i += 1;
+            continue;
+        }
         if is_go_passing_line(lines[i]) {
             let start = i;
             let mut passes = 0usize;
@@ -662,8 +678,26 @@ fn compact_node_tap_output(lines: &[&str]) -> Option<String> {
 
     let mut out: Vec<Cow<'_, str>> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
+    let mut in_failure_stdout = false;
     let mut compacted_any = false;
     while i < lines.len() {
+        let cur_trimmed = lines[i].trim();
+        if cur_trimmed.starts_with("---- ") && cur_trimmed.ends_with(" stdout ----") {
+            in_failure_stdout = true;
+            out.push(Cow::Borrowed(lines[i]));
+            i += 1;
+            continue;
+        }
+        if in_failure_stdout
+            && (cur_trimmed == "failures:" || cur_trimmed.starts_with("test result:"))
+        {
+            in_failure_stdout = false;
+        }
+        if in_failure_stdout {
+            out.push(Cow::Borrowed(lines[i]));
+            i += 1;
+            continue;
+        }
         let start = i;
         let mut run_ok = 0usize;
         let mut last_ok_end = start;

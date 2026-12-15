@@ -1920,6 +1920,9 @@ impl EntropyConfig {
             if let Some(p) = sub.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 details.push(format!("provider={p}"));
             }
+            if let Some(w) = sub.wire {
+                details.push(format!("wire={}", w.label()));
+            }
             if let Some(u) = sub.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 details.push(format!("base_url={u}"));
             }
@@ -2411,13 +2414,14 @@ impl EntropyConfig {
     /// not override any endpoint parameters.
     pub fn resolve_subagent_endpoint(&self, parent: &ModelEndpoint) -> Option<ModelEndpoint> {
         let sub = &self.subagent;
-        let has_endpoint_override = sub.profile.is_some()
-            || sub.provider.is_some()
+        let has_non_empty = |o: &Option<String>| o.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_endpoint_override = has_non_empty(&sub.profile)
+            || has_non_empty(&sub.provider)
             || sub.wire.is_some()
-            || sub.base_url.is_some()
-            || sub.api_key.is_some()
-            || sub.api_key_env.is_some()
-            || sub.model.is_some()
+            || has_non_empty(&sub.base_url)
+            || has_non_empty(&sub.api_key)
+            || has_non_empty(&sub.api_key_env)
+            || has_non_empty(&sub.model)
             || sub.context_window.is_some()
             || sub.reasoning_effort.is_some();
         if !has_endpoint_override {
@@ -2440,10 +2444,16 @@ impl EntropyConfig {
                 return None;
             }
         }
-        if let Some(prov_name) = sub.provider.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            && let Some(preset) = find_provider_preset(prov_name)
-        {
-            apply_preset(&mut resolved, preset);
+        if let Some(prov_name) = sub.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(preset) = find_provider_preset(prov_name) {
+                apply_preset(&mut resolved, preset);
+            } else {
+                tracing::warn!(
+                    provider = prov_name,
+                    "ignoring unknown [subagent].provider; not a built-in provider preset"
+                );
+                return None;
+            }
         }
         if let Some(wire) = sub.wire {
             resolved.wire = Some(wire);

@@ -145,11 +145,22 @@ pub(crate) fn read_bounded_utf8(
 /// Ensures `dir` exists with owner-only (`0o700`) permissions on Unix.
 #[allow(dead_code)]
 pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        if let Ok(meta) = std::fs::symlink_metadata(dir)
+            && !meta.file_type().is_symlink()
+        {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
     Ok(())
 }
@@ -207,6 +218,11 @@ pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::io::Result
 
     let write_res: std::io::Result<()> = (|| {
         file.write_all(bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
         file.sync_all()?;
         Ok(())
     })();
@@ -214,12 +230,6 @@ pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::io::Result
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
 
     if let Err(err) = std::fs::rename(&tmp, path) {

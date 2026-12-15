@@ -122,6 +122,7 @@ fn is_generic_rank_ident(ident: &str) -> bool {
 
 /// Tokenizes unique ASCII identifier tokens (`[A-Za-z_][A-Za-z0-9_]*`, length >= 4) in `text`
 /// up to `MAX_RANK_BYTES_PER_FILE`.
+#[cfg(test)]
 fn collect_unique_identifiers(text: &str) -> HashSet<&str> {
     let limit = text.len().min(MAX_RANK_BYTES_PER_FILE);
     let mut end = limit;
@@ -148,6 +149,36 @@ fn collect_unique_identifiers(text: &str) -> HashSet<&str> {
         }
     }
     idents
+}
+
+/// Tokenizes unique ASCII identifier tokens (`[A-Za-z_][A-Za-z0-9_]*`, length >= 4) in `text`
+/// directly into FNV-1a 64-bit hashes in a single pass (avoiding an intermediate `HashSet<&str>`).
+fn collect_unique_identifier_hashes(text: &str) -> HashSet<u64> {
+    let limit = text.len().min(MAX_RANK_BYTES_PER_FILE);
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &text[..end];
+    let bytes = slice.as_bytes();
+    let mut hashes = HashSet::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i - start >= 4 {
+                hashes.insert(fnv1a_ident_hash(&slice[start..i]));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    hashes
 }
 
 /// Ranks directory source files by cross-file symbol reference centrality (a lightweight,
@@ -388,10 +419,7 @@ pub(super) fn preextract_for_directory_outline(
             }
         }
     }
-    let ref_token_hashes: HashSet<u64> = collect_unique_identifiers(text)
-        .into_iter()
-        .map(fnv1a_ident_hash)
-        .collect();
+    let ref_token_hashes = collect_unique_identifier_hashes(text);
 
     PreextractedOutlineFile {
         line_count,

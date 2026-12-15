@@ -13,8 +13,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::fs_util::{atomic_write_private, create_private_dir_all, read_bounded_utf8};
-use crate::mcp::oauth::sha256;
+use crate::fs_util::{
+    atomic_write_private, create_private_dir_all, open_regular_file_nonblocking_with_meta,
+    read_bounded_utf8,
+};
+use crate::mcp::oauth::Sha256Hasher;
 
 /// Compile-time version of the running `entropy` crate/binary.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -30,6 +33,7 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_API_RESPONSE_BYTES: usize = 1024 * 1024; // 1 MiB
 const MAX_CHECKSUMS_BYTES: usize = 256 * 1024; // 256 KiB
 const MAX_ARCHIVE_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
+const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB decompressed executable cap
 const MAX_CACHE_BYTES: usize = 64 * 1024; // 64 KiB
 const MAX_RELEASE_NOTES_CHARS: usize = 600;
 
@@ -119,7 +123,21 @@ pub fn parse_semver(raw: &str) -> anyhow::Result<SemVer> {
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
-    let without_build = stripped.split('+').next().unwrap_or(stripped);
+    let (without_build, build_meta) = match stripped.split_once('+') {
+        Some((before, build)) => (before, Some(build)),
+        None => (stripped, None),
+    };
+    if let Some(build) = build_meta
+        && (build.is_empty()
+            || build.split('.').any(|part| {
+                part.is_empty()
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }))
+    {
+        bail!("invalid build metadata in version `{raw}`");
+    }
     let (core, pre) = match without_build.split_once('-') {
         Some((c, p)) => {
             if p.is_empty()
@@ -204,15 +222,43 @@ impl InstallMethod {
     }
 }
 
+/// Strips Windows verbatim path prefixes (`\\?\` / `\\?\UNC\`) for clean matching & display.
+fn strip_windows_verbatim_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+fn normalize_path_for_install_match(path: &Path) -> String {
+    let mut normalized = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    if let Some(rest) = normalized.strip_prefix("//?/unc/") {
+        normalized = format!("//{rest}");
+    } else if let Some(rest) = normalized.strip_prefix("//?/") {
+        normalized = rest.to_string();
+    }
+    normalized
+}
+
 /// Detects the installation method from an executable path (preferring its canonical path).
 pub fn detect_install_method(exe_path: &Path) -> InstallMethod {
-    let canonical = std::fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
+    let canonical = std::fs::canonicalize(exe_path)
+        .map(strip_windows_verbatim_path)
+        .unwrap_or_else(|_| exe_path.to_path_buf());
     detect_install_method_from_path(&canonical)
 }
 
 /// Pure path-based install method detection (testable without touching the filesystem).
 pub fn detect_install_method_from_path(path: &Path) -> InstallMethod {
-    let normalized = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let normalized = normalize_path_for_install_match(path);
     if normalized.contains("/cellar/entropy/")
         || normalized.contains("/caskroom/entropy/")
         || normalized.contains("/homebrew/opt/entropy/")
@@ -233,14 +279,16 @@ pub fn detect_install_method_from_path(path: &Path) -> InstallMethod {
     if let Ok(cargo_home) = std::env::var("CARGO_HOME") {
         let trimmed = cargo_home.trim();
         if !trimmed.is_empty() {
-            let cargo_bin = Path::new(trimmed)
-                .join("bin")
-                .to_string_lossy()
-                .replace('\\', "/")
-                .to_ascii_lowercase();
-            let prefix = format!("{}/", cargo_bin.trim_end_matches('/'));
-            if normalized.starts_with(&prefix) {
-                return InstallMethod::Cargo;
+            let cargo_bin_raw = Path::new(trimmed).join("bin");
+            let cargo_bin_canon = std::fs::canonicalize(&cargo_bin_raw)
+                .map(strip_windows_verbatim_path)
+                .ok();
+            for candidate in [Some(cargo_bin_raw), cargo_bin_canon].into_iter().flatten() {
+                let cargo_bin = normalize_path_for_install_match(&candidate);
+                let prefix = format!("{}/", cargo_bin.trim_end_matches('/'));
+                if normalized.starts_with(&prefix) {
+                    return InstallMethod::Cargo;
+                }
             }
         }
     }
@@ -544,11 +592,15 @@ async fn fetch_release_metadata(
         .get(&url)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28");
-    if let Ok(token) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
-        let trimmed = token.trim();
-        if !trimmed.is_empty() && endpoints.api_base == "https://api.github.com" {
-            req = req.bearer_auth(trimmed);
-        }
+    if api_base == "https://api.github.com"
+        && let Some(token) = ["GITHUB_TOKEN", "GH_TOKEN"].into_iter().find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+    {
+        req = req.bearer_auth(token);
     }
 
     let resp = req
@@ -621,7 +673,9 @@ pub async fn check_for_update_with_endpoints(
     if !force_refresh
         && let Some(path) = cache_path
         && let Some(cached) = load_update_cache(path)
-        && now.saturating_sub(cached.checked_at_epoch_secs) < ttl_secs
+        && now
+            .checked_sub(cached.checked_at_epoch_secs)
+            .is_some_and(|age| age < ttl_secs)
         && let Ok(cached_ver) = parse_semver(&cached.latest_version)
     {
         return Ok(UpdateCheckResult {
@@ -758,7 +812,9 @@ pub async fn perform_update_with_endpoints(
         fetch_release_metadata(&client, endpoints, requested_tag.as_deref()).await?;
 
     if !options.force && latest_ver <= current_ver {
-        if let Some(path) = cache_path {
+        if requested_tag.is_none()
+            && let Some(path) = cache_path
+        {
             save_update_cache(
                 path,
                 &CachedUpdateCheck {
@@ -777,7 +833,9 @@ pub async fn perform_update_with_endpoints(
         });
     }
 
-    let resolved_exe = std::fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
+    let resolved_exe = std::fs::canonicalize(exe_path)
+        .map(strip_windows_verbatim_path)
+        .unwrap_or_else(|_| exe_path.to_path_buf());
     let install_method = detect_install_method_from_path(&resolved_exe);
     if !options.force
         && matches!(install_method, InstallMethod::Homebrew | InstallMethod::DevBuild)
@@ -826,8 +884,9 @@ pub async fn perform_update_with_endpoints(
         )
     })?;
 
-    // 2. Download the release archive (size-capped) and verify SHA-256 before extracting anything.
-    let archive_resp = client
+    // 2. Stream the release archive directly to a private staging file while computing SHA-256
+    // incrementally (bounded to MAX_ARCHIVE_BYTES, avoiding 256+ MiB RAM spikes).
+    let mut archive_resp = client
         .get(&archive_url)
         .send()
         .await
@@ -838,23 +897,66 @@ pub async fn perform_update_with_endpoints(
             archive_resp.status()
         );
     }
-    let archive_bytes = read_bounded_response(archive_resp, MAX_ARCHIVE_BYTES).await?;
-    let actual_sha = hex::encode(sha256(&archive_bytes));
+    if let Some(cl) = archive_resp.content_length()
+        && cl > MAX_ARCHIVE_BYTES as u64
+    {
+        bail!("response exceeds maximum allowed size of {MAX_ARCHIVE_BYTES} bytes");
+    }
+
+    let stage_dir = tokio::task::spawn_blocking(|| create_unique_staging_dir("entropy-update"))
+        .await
+        .context("updater staging task panicked")??;
+    let stage_guard = StagingDirGuard(stage_dir.clone());
+    let archive_file = stage_dir.join(match target.format {
+        ArchiveFormat::TarGz => "release.tar.gz",
+        ArchiveFormat::Zip => "release.zip",
+    });
+
+    let actual_sha = {
+        use tokio::io::AsyncWriteExt as _;
+        let mut out_file = tokio::fs::File::create(&archive_file)
+            .await
+            .context("failed to create staged archive file")?;
+        let mut hasher = Sha256Hasher::new();
+        let mut total_bytes = 0usize;
+        while let Some(chunk) = archive_resp
+            .chunk()
+            .await
+            .context("failed reading HTTP response body")?
+        {
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > MAX_ARCHIVE_BYTES {
+                bail!("response exceeds maximum allowed size of {MAX_ARCHIVE_BYTES} bytes");
+            }
+            hasher.update(&chunk);
+            out_file
+                .write_all(&chunk)
+                .await
+                .context("failed writing downloaded archive to staging directory")?;
+        }
+        out_file
+            .flush()
+            .await
+            .context("failed flushing staged release archive")?;
+        hex::encode(hasher.finalize())
+    };
     if actual_sha != expected_sha {
         bail!(
             "SHA-256 verification failed for `{archive_name}`: expected {expected_sha}, got {actual_sha}"
         );
     }
 
-    // 3. Extract the single binary member in a private staging dir, validate, and install atomically.
+    // 3. Extract the single binary member in the private staging dir, validate, and install atomically.
     let member_path = target.archive_member_path(&latest_tag);
     let target_os_owned = target_os.to_string();
     let exe_to_replace = resolved_exe.clone();
     let format = target.format;
+    let stage_dir_for_extract = stage_dir.clone();
 
-    tokio::task::spawn_blocking(move || {
+    let extract_res = tokio::task::spawn_blocking(move || {
         extract_and_replace_binary(
-            &archive_bytes,
+            &stage_dir_for_extract,
+            &archive_file,
             format,
             &member_path,
             &target_os_owned,
@@ -862,9 +964,13 @@ pub async fn perform_update_with_endpoints(
         )
     })
     .await
-    .context("updater extraction task panicked")??;
+    .context("updater extraction task panicked")?;
+    drop(stage_guard);
+    extract_res?;
 
-    if let Some(path) = cache_path {
+    if requested_tag.is_none()
+        && let Some(path) = cache_path
+    {
         save_update_cache(
             path,
             &CachedUpdateCheck {
@@ -890,24 +996,25 @@ pub async fn perform_update_with_endpoints(
 fn create_unique_staging_dir(prefix: &str) -> anyhow::Result<PathBuf> {
     let base = std::env::temp_dir();
     let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
     for attempt in 0..32u32 {
-        let candidate = base.join(format!("{prefix}-{pid}-{nanos}-{attempt}"));
-        match std::fs::create_dir(&candidate) {
-            Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    let _ = std::fs::set_permissions(
-                        &candidate,
-                        std::fs::Permissions::from_mode(0o700),
-                    );
-                }
-                return Ok(candidate);
-            }
+        let mut rnd = [0u8; 8];
+        if getrandom::fill(&mut rnd).is_err() {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            rnd = (nanos as u64).to_le_bytes();
+        }
+        let suffix = hex::encode(rnd);
+        let candidate = base.join(format!("{prefix}-{pid}-{suffix}-{attempt}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
@@ -924,12 +1031,15 @@ impl Drop for StagingDirGuard {
 }
 
 fn extract_and_replace_binary(
-    archive_bytes: &[u8],
+    stage_dir: &Path,
+    archive_file: &Path,
     format: ArchiveFormat,
     member_path: &str,
     target_os: &str,
     target_exe: &Path,
 ) -> anyhow::Result<()> {
+    use std::io::Read as _;
+
     // Reject suspicious member paths defensively.
     if member_path.is_empty()
         || member_path.starts_with('/')
@@ -939,39 +1049,53 @@ fn extract_and_replace_binary(
         bail!("refusing unsafe archive member path `{member_path}`");
     }
 
-    let stage_dir = create_unique_staging_dir("entropy-update")?;
-    let _guard = StagingDirGuard(stage_dir.clone());
-
-    let archive_file = stage_dir.join(match format {
-        ArchiveFormat::TarGz => "release.tar.gz",
-        ArchiveFormat::Zip => "release.zip",
-    });
-    std::fs::write(&archive_file, archive_bytes)
-        .context("failed to write downloaded archive to staging directory")?;
-
     let extract_dir = stage_dir.join("extracted");
     create_private_dir_all(&extract_dir)?;
 
-    extract_archive_member(&archive_file, &extract_dir, format, member_path)?;
+    extract_archive_member(archive_file, &extract_dir, format, member_path)?;
 
     let extracted_bin = extract_dir.join(member_path);
-    let meta = std::fs::symlink_metadata(&extracted_bin).with_context(|| {
+    let canon_extract_dir = std::fs::canonicalize(&extract_dir)
+        .context("failed canonicalizing update extraction directory")?;
+    let canon_bin = std::fs::canonicalize(&extracted_bin).with_context(|| {
         format!(
             "expected binary `{member_path}` not found after extracting release archive"
         )
     })?;
-    if !meta.file_type().is_file() {
-        bail!("extracted release entry `{member_path}` is not a regular file");
+    if !canon_bin.starts_with(&canon_extract_dir) {
+        bail!("extracted release entry `{member_path}` escaped staging directory");
     }
-    let bin_bytes = std::fs::read(&extracted_bin)
-        .context("failed reading extracted release binary")?;
-    if !verify_executable_magic(&bin_bytes, target_os) {
+    let (mut src_file, meta) =
+        open_regular_file_nonblocking_with_meta(&extracted_bin, true).with_context(|| {
+            format!(
+                "extracted release entry `{member_path}` is not a regular file"
+            )
+        })?;
+    if meta.len() > MAX_BINARY_BYTES {
+        bail!(
+            "extracted binary `{member_path}` ({} bytes) exceeds maximum allowed size of {MAX_BINARY_BYTES} bytes",
+            meta.len()
+        );
+    }
+
+    let mut header = [0u8; 8];
+    let mut header_len = 0usize;
+    while header_len < header.len() {
+        let n = src_file
+            .read(&mut header[header_len..])
+            .context("failed reading extracted release binary header")?;
+        if n == 0 {
+            break;
+        }
+        header_len += n;
+    }
+    if !verify_executable_magic(&header[..header_len], target_os) {
         bail!(
             "extracted binary `{member_path}` does not match expected {target_os} executable format"
         );
     }
 
-    replace_executable_atomically(target_exe, &bin_bytes)
+    replace_executable_atomically_from_reader(target_exe, &header[..header_len], &mut src_file)
 }
 
 fn extract_archive_member(
@@ -1004,12 +1128,15 @@ fn extract_archive_member(
             Ok(())
         }
         ArchiveFormat::Zip => {
-            // Try built-in bsdtar first (on Windows prefer System32\tar.exe over Git's GNU tar).
+            // Try built-in bsdtar first (on Windows prefer %SystemRoot%\System32\tar.exe over Git's GNU tar).
             #[cfg(windows)]
-            let tar_bin = Path::new(r"C:\Windows\System32\tar.exe");
+            let tar_bin = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+                .join(r"System32\tar.exe");
             #[cfg(not(windows))]
-            let tar_bin = Path::new("tar");
-            let tar_res = std::process::Command::new(tar_bin)
+            let tar_bin = PathBuf::from("tar");
+            let tar_res = std::process::Command::new(&tar_bin)
                 .arg("-xf")
                 .arg(archive_file)
                 .arg("-C")
@@ -1072,9 +1199,13 @@ fn extract_archive_member(
     }
 }
 
-/// Atomically installs `new_binary` over `target_exe` on the same filesystem.
-fn replace_executable_atomically(target_exe: &Path, new_binary: &[u8]) -> anyhow::Result<()> {
-    use std::io::Write as _;
+/// Atomically installs a streamed binary (`header` + `rest`) over `target_exe` on the same filesystem.
+fn replace_executable_atomically_from_reader(
+    target_exe: &Path,
+    header: &[u8],
+    rest: &mut impl std::io::Read,
+) -> anyhow::Result<()> {
+    use std::io::{Read as _, Write as _};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1118,27 +1249,34 @@ fn replace_executable_atomically(target_exe: &Path, new_binary: &[u8]) -> anyhow
     let (staged_path, mut file) = staged
         .ok_or_else(|| anyhow::anyhow!("failed to allocate unique temporary binary path"))?;
 
-    let write_res: std::io::Result<()> = (|| {
-        file.write_all(new_binary)?;
-        file.sync_all()?;
+    let max_rest = MAX_BINARY_BYTES.saturating_sub(header.len() as u64);
+    let write_res: anyhow::Result<()> = (|| {
+        file.write_all(header)
+            .context("failed writing new entropy binary header")?;
+        let mut limited = rest.take(max_rest.saturating_add(1));
+        let copied = std::io::copy(&mut limited, &mut file)
+            .context("failed streaming new entropy binary")?;
+        if copied > max_rest {
+            bail!("extracted binary exceeds maximum allowed size of {MAX_BINARY_BYTES} bytes");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o755))
+                .context("failed setting executable permissions on updated binary")?;
+        }
+        file.sync_all()
+            .context("failed syncing new entropy binary to disk")?;
         Ok(())
     })();
     drop(file);
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&staged_path);
-        return Err(err).context("failed writing new entropy binary");
+        return Err(err);
     }
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        if let Err(err) = std::fs::set_permissions(
-            &staged_path,
-            std::fs::Permissions::from_mode(0o755),
-        ) {
-            let _ = std::fs::remove_file(&staged_path);
-            return Err(err).context("failed setting executable permissions on updated binary");
-        }
         if let Err(err) = std::fs::rename(&staged_path, target_exe) {
             let _ = std::fs::remove_file(&staged_path);
             return Err(err).with_context(|| {
@@ -1150,10 +1288,25 @@ fn replace_executable_atomically(target_exe: &Path, new_binary: &[u8]) -> anyhow
 
     #[cfg(windows)]
     {
-        let backup_path = old_binary_backup_path(target_exe);
+        let mut backup_path = old_binary_backup_path(target_exe);
         let _ = std::fs::remove_file(&backup_path);
         let moved_existing = if target_exe.exists() {
-            std::fs::rename(target_exe, &backup_path).with_context(|| {
+            let mut move_res = std::fs::rename(target_exe, &backup_path);
+            if move_res.is_err() && backup_path.exists() {
+                for attempt in 0..16u32 {
+                    let mut os = target_exe.as_os_str().to_os_string();
+                    os.push(format!(".{pid}.{attempt}.old"));
+                    let alt = PathBuf::from(os);
+                    if !alt.exists() {
+                        move_res = std::fs::rename(target_exe, &alt);
+                        if move_res.is_ok() {
+                            backup_path = alt;
+                            break;
+                        }
+                    }
+                }
+            }
+            move_res.with_context(|| {
                 let _ = std::fs::remove_file(&staged_path);
                 format!(
                     "failed moving running executable {} aside to {}",
@@ -1185,15 +1338,32 @@ fn old_binary_backup_path(exe: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Best-effort cleanup of a leftover `.old` executable left after a Windows self-update.
+/// Best-effort cleanup of leftover `.old` executables left after Windows self-updates.
 pub fn cleanup_old_binary() {
     #[cfg(windows)]
     {
         if let Ok(exe) = std::env::current_exe() {
-            let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
+            let resolved = std::fs::canonicalize(&exe)
+                .map(strip_windows_verbatim_path)
+                .unwrap_or(exe);
             let backup = old_binary_backup_path(&resolved);
             if backup.exists() {
                 let _ = std::fs::remove_file(backup);
+            }
+            if let (Some(parent), Some(exe_name)) =
+                (resolved.parent(), resolved.file_name().and_then(|n| n.to_str()))
+                && let Ok(entries) = std::fs::read_dir(parent)
+            {
+                let prefix = format!("{exe_name}.");
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if let Some(s) = name.to_str()
+                        && s.starts_with(&prefix)
+                        && s.ends_with(".old")
+                    {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
             }
         }
     }
@@ -1202,6 +1372,7 @@ pub fn cleanup_old_binary() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::oauth::sha256;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1621,5 +1792,38 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("refusing non-HTTPS"));
+    }
+
+    #[test]
+    fn semver_rejects_malicious_build_metadata() {
+        assert!(parse_semver("0.13.0+build.123-abc").is_ok());
+        assert!(parse_semver("0.13.0+").is_err());
+        assert!(parse_semver("0.13.0+a..b").is_err());
+        assert!(parse_semver("0.13.0+?foo=bar#baz").is_err());
+        assert!(parse_semver("0.13.0+%2f..%2fevil").is_err());
+        assert!(parse_semver("0.13.0+*[]").is_err());
+        assert!(parse_semver("0.13.0+a+b").is_err());
+    }
+
+    #[test]
+    fn incremental_sha256_matches_oneshot() {
+        let payload: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        let mut hasher = Sha256Hasher::new();
+        for chunk in payload.chunks(137) {
+            hasher.update(chunk);
+        }
+        assert_eq!(hasher.finalize(), sha256(&payload));
+    }
+
+    #[test]
+    fn windows_verbatim_path_normalization_matches_cargo_and_homebrew() {
+        assert_eq!(
+            detect_install_method_from_path(Path::new(r"\\?\C:\Users\dev\.cargo\bin\entropy.exe")),
+            InstallMethod::Cargo
+        );
+        assert_eq!(
+            detect_install_method_from_path(Path::new(r"\\?\C:\repo\target\release\entropy.exe")),
+            InstallMethod::DevBuild
+        );
     }
 }

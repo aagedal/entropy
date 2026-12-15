@@ -633,10 +633,20 @@ impl CommandRunner for SandboxedShellRunner {
 
 /// Escapes a filesystem path for inclusion inside a Seatbelt SBPL string literal.
 fn sbpl_escape(path: &Path) -> String {
-    path.display()
-        .to_string()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
+    let raw = path.display().to_string();
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Expands a configured `sandbox_writable_paths` entry (`~/...`, absolute, or workspace-relative).
@@ -765,55 +775,66 @@ const SANDBOX_IPC_ENV_VARS: &[&str] = &[
 ];
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn is_sensitive_sandbox_env_var(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "SSH_AUTH_SOCK"
-            | "DOCKER_HOST"
-            | "GPG_AGENT_INFO"
-            | "DBUS_SESSION_BUS_ADDRESS"
-            | "TMUX"
-            | "OSC7577_TOKEN"
-            | "DISPLAY"
-            | "WAYLAND_DISPLAY"
-            | "XAUTHORITY"
-            | "XDG_RUNTIME_DIR"
-            | "STY"
-            | "KITTY_LISTEN_ON"
-            | "WEZTERM_UNIX_SOCKET"
-            | "NVIM"
-            | "NVIM_LISTEN_ADDRESS"
-            | "SWAYSOCK"
-            | "I3SOCK"
-            | "HYPRLAND_INSTANCE_SIGNATURE"
-            | "PGPASSWORD"
-            | "MYSQL_PWD"
-            | "DATABASE_URL"
-            | "REDIS_URL"
-            | "POSTGRES_URL"
-            | "MYSQL_URL"
-            | "AMQP_URL"
-            | "BROKER_URL"
-            | "MONGODB_URL"
-            | "AWS_ACCESS_KEY_ID"
-            | "AWS_SECRET_ACCESS_KEY"
-            | "AZURE_CLIENT_SECRET"
-            | "AZURE_STORAGE_KEY"
-            | "GOOGLE_APPLICATION_CREDENTIALS"
-            | "KUBECONFIG"
-            | "NPM_CONFIG__AUTHTOKEN"
-    ) || upper.ends_with("_API_KEY")
-        || upper.ends_with("_ACCESS_KEY")
-        || upper.ends_with("_SECRET_KEY")
-        || upper.ends_with("_PRIVATE_KEY")
-        || upper.ends_with("_CLIENT_SECRET")
-        || upper.ends_with("_SECRET")
-        || upper.ends_with("_PASSWORD")
-        || upper.ends_with("_PASSWD")
-        || upper.ends_with("_TOKEN")
-        || upper.ends_with("_URI")
-        || upper.ends_with("_DSN")
+    const EXACT: &[&str] = &[
+        "SSH_AUTH_SOCK",
+        "DOCKER_HOST",
+        "GPG_AGENT_INFO",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "TMUX",
+        "OSC7577_TOKEN",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "XDG_RUNTIME_DIR",
+        "STY",
+        "KITTY_LISTEN_ON",
+        "WEZTERM_UNIX_SOCKET",
+        "NVIM",
+        "NVIM_LISTEN_ADDRESS",
+        "SWAYSOCK",
+        "I3SOCK",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "PGPASSWORD",
+        "MYSQL_PWD",
+        "DATABASE_URL",
+        "REDIS_URL",
+        "POSTGRES_URL",
+        "MYSQL_URL",
+        "AMQP_URL",
+        "BROKER_URL",
+        "MONGODB_URL",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AZURE_CLIENT_SECRET",
+        "AZURE_STORAGE_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "KUBECONFIG",
+        "NPM_CONFIG__AUTHTOKEN",
+    ];
+    const SUFFIXES: &[&str] = &[
+        "_API_KEY",
+        "_ACCESS_KEY",
+        "_SECRET_KEY",
+        "_PRIVATE_KEY",
+        "_CLIENT_SECRET",
+        "_SECRET",
+        "_PASSWORD",
+        "_PASSWD",
+        "_TOKEN",
+        "_URI",
+        "_DSN",
+    ];
+    EXACT.iter().any(|&v| key.eq_ignore_ascii_case(v))
+        || SUFFIXES
+            .iter()
+            .any(|&sfx| ends_with_ignore_ascii_case(key, sfx))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1519,7 +1540,7 @@ fn build_linux_bwrap_args_inner(
         }
         let canon = resolve_best_effort(path);
         let sensitive_hit = match home_ctx {
-            Some(ctx) => ctx.is_sensitive(path, &canon),
+            Some(ctx) => ctx.is_sensitive(path, &canon) || ctx.is_cache_credential(path, &canon),
             None => is_sensitive_path(path, home_dir),
         };
         if !sensitive_hit {
@@ -1687,7 +1708,7 @@ pub fn build_linux_landlock_policy(
         };
         let is_sensitive = home_ctx.as_ref().map_or_else(
             || is_system_denylisted_path(path, &resolved),
-            |ctx| ctx.is_sensitive(path, &resolved),
+            |ctx| ctx.is_sensitive(path, &resolved) || ctx.is_cache_credential(path, &resolved),
         );
         if !is_sensitive {
             if let Some(ctx) = home_ctx.as_ref()
@@ -2299,18 +2320,22 @@ mod landlock {
                         0 as libc::c_ulong,
                     )
                 };
+                let add_err = if rc < 0 && rule.required {
+                    Some(std::io::Error::last_os_error())
+                } else {
+                    None
+                };
                 // SAFETY: closing the temporary `O_PATH` descriptor.
                 unsafe {
                     libc::close(fd);
                 }
-                if rc < 0 {
-                    if rule.required {
-                        let err = std::io::Error::last_os_error();
-                        unsafe {
-                            libc::close(ruleset_fd);
-                        }
-                        return Err(err);
+                if let Some(err) = add_err {
+                    unsafe {
+                        libc::close(ruleset_fd);
                     }
+                    return Err(err);
+                }
+                if rc < 0 {
                     continue;
                 }
             }

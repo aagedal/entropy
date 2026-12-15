@@ -129,11 +129,13 @@ pub fn discover_in_with_trust(
         let Ok(canon_base) = std::fs::canonicalize(&base) else {
             continue;
         };
-        if scope == SkillScope::Project
-            && let Some(canon_root) = &canon_project_root
-            && !canon_base.starts_with(canon_root)
-        {
-            continue;
+        if scope == SkillScope::Project {
+            let Some(canon_root) = &canon_project_root else {
+                continue;
+            };
+            if !canon_base.starts_with(canon_root) {
+                continue;
+            }
         }
         let Ok(read_dir) = std::fs::read_dir(&canon_base) else {
             continue;

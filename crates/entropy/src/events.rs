@@ -89,35 +89,68 @@ impl EventLog {
 
     /// Emits an event into the log and returns the stamped [`SequencedEvent`].
     pub fn record(&self, event: HarnessEvent) -> SequencedEvent {
+        self.record_inner(event, true)
+            .expect("record_inner always returns Some when need_return is true")
+    }
+
+    fn record_inner(&self, event: HarnessEvent, need_return: bool) -> Option<SequencedEvent> {
         let has_downstream = self.downstream.is_some();
-        let downstream_ev = if has_downstream {
-            Some(event.clone())
-        } else {
-            None
-        };
-        let sequenced = {
+        let is_delta = matches!(event, HarnessEvent::Delta { .. });
+        let will_buffer = !is_delta || self.buffer_deltas;
+
+        let (sequenced, downstream_ev) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let seq = guard.next_seq;
             guard.next_seq = guard.next_seq.saturating_add(1);
-            let is_delta = matches!(event, HarnessEvent::Delta { .. });
-            let stamped = SequencedEvent {
-                seq,
-                timestamp_ms: now_ms(),
-                event,
-            };
-            if !is_delta || self.buffer_deltas {
-                if guard.buffer.len() >= self.capacity {
-                    guard.buffer.pop_front();
-                }
-                guard.buffer.push_back(stamped.clone());
+            let has_receivers = self.tx.receiver_count() > 0;
+
+            // Fast path: fire-and-forget emit with neither replay buffering nor live broadcast
+            // subscribers (e.g., streaming 50 ms deltas when `buffer_deltas == false`).
+            if !need_return && !will_buffer && !has_receivers {
+                (None, if has_downstream { Some(event) } else { None })
+            } else {
+                let downstream_ev = if has_downstream {
+                    Some(event.clone())
+                } else {
+                    None
+                };
+                let stamped = SequencedEvent {
+                    seq,
+                    timestamp_ms: now_ms(),
+                    event,
+                };
+                let ret = if need_return {
+                    if will_buffer {
+                        if guard.buffer.len() >= self.capacity {
+                            guard.buffer.pop_front();
+                        }
+                        guard.buffer.push_back(stamped.clone());
+                    }
+                    if has_receivers {
+                        let _ = self.tx.send(stamped.clone());
+                    }
+                    Some(stamped)
+                } else if will_buffer && has_receivers {
+                    if guard.buffer.len() >= self.capacity {
+                        guard.buffer.pop_front();
+                    }
+                    guard.buffer.push_back(stamped.clone());
+                    let _ = self.tx.send(stamped);
+                    None
+                } else if will_buffer {
+                    if guard.buffer.len() >= self.capacity {
+                        guard.buffer.pop_front();
+                    }
+                    guard.buffer.push_back(stamped);
+                    None
+                } else {
+                    if has_receivers {
+                        let _ = self.tx.send(stamped);
+                    }
+                    None
+                };
+                (ret, downstream_ev)
             }
-            // Send while holding the lock so `subscribe_since` never observes a gap between
-            // the buffered snapshot and the live broadcast receiver. Skip cloning when no
-            // broadcast receivers are subscribed.
-            if self.tx.receiver_count() > 0 {
-                let _ = self.tx.send(stamped.clone());
-            }
-            stamped
         };
         if let (Some(sink), Some(ev)) = (&self.downstream, downstream_ev) {
             sink.emit(ev);
@@ -174,7 +207,7 @@ impl EventLog {
 
 impl EventSink for EventLog {
     fn emit(&self, event: HarnessEvent) {
-        let _ = self.record(event);
+        let _ = self.record_inner(event, false);
     }
 }
 

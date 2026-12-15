@@ -52,12 +52,13 @@ pub fn parse_tool_args_object(raw: &str) -> Option<Value> {
     serde_json::from_str::<Value>(trimmed)
         .ok()
         .filter(Value::is_object)
-        .or_else(|| {
-            let repaired = repair_tool_arguments(trimmed);
-            serde_json::from_str::<Value>(&repaired)
-                .ok()
-                .filter(Value::is_object)
-        })
+        .or_else(|| repair_json_object_value(trimmed, None))
+}
+
+/// Coerces an already-parsed JSON object in place according to a tool's JSON Schema,
+/// avoiding a redundant JSON serialize/deserialize round-trip when callers already hold a `Value`.
+pub fn coerce_value_with_schema(val: &mut Value, schema: &Value) -> bool {
+    coerce_value_to_schema(val, schema)
 }
 
 /// Schema-aware variant of [`repair_tool_arguments`].

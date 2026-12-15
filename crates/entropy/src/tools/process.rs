@@ -2696,6 +2696,9 @@ async fn run_process_or_background(
                 #[cfg(not(unix))]
                 let child_exited = if let Ok(Some(status)) = child.try_wait() {
                     reaped_status = Some(status);
+                    // On non-Unix targets `try_wait` reaps the process immediately, so Windows
+                    // may recycle the PID; disarm `group_guard` so we never `taskkill` a reused PID.
+                    group_guard.0 = None;
                     true
                 } else {
                     false

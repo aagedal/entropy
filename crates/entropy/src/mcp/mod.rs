@@ -2419,10 +2419,16 @@ impl McpToolCache {
             }
         }
         while merged.servers.len() > MAX_CACHED_MCP_SERVERS {
-            let Some(first_key) = merged.servers.keys().next().cloned() else {
+            let evict_key = merged
+                .servers
+                .keys()
+                .find(|k| !self.updated_keys.contains(*k))
+                .or_else(|| merged.servers.keys().next())
+                .cloned();
+            let Some(key) = evict_key else {
                 break;
             };
-            merged.servers.remove(&first_key);
+            merged.servers.remove(&key);
         }
         self.servers = merged.servers;
         self.updated_keys.clear();
@@ -3394,17 +3400,12 @@ impl ToolProvider for McpManager {
                     "Error: unknown MCP tool `{target_name}`. Use `mcp_discover` to inspect available tools."
                 );
             };
-            // Apply schema-aware argument coercion (e.g. `"10"` -> `10`, `"true"` -> `true`)
-            // so local models don't hit avoidable MCP JSON-Schema validation errors.
-            let call_args = {
-                let raw = call_args.to_string();
-                let coerced =
-                    crate::wire::repair_tool_arguments_with_schema(&raw, Some(&info.input_schema));
-                serde_json::from_str::<Value>(&coerced)
-                    .ok()
-                    .filter(Value::is_object)
-                    .unwrap_or(call_args)
-            };
+            // Apply schema-aware argument coercion in place (e.g. `"10"` -> `10`, `"true"` -> `true`)
+            // so local models don't hit avoidable MCP JSON-Schema validation errors without a JSON round-trip.
+            let mut call_args = call_args;
+            if call_args.is_object() {
+                crate::wire::coerce_value_with_schema(&mut call_args, &info.input_schema);
+            }
             if *cancel.borrow() {
                 return "Not run: the user stopped the agent.".into();
             }
@@ -3693,6 +3694,12 @@ fn format_mcp_result(result: &Value) -> String {
                     text_parts.push(format!(
                         "[image omitted ({normalized_mime}, ~{approx_bytes} bytes exceeds {} byte limit)]",
                         crate::attachments::MAX_IMAGE_BYTES
+                    ));
+                } else if is_error || first_image.is_some() {
+                    // Only the first non-error image is attached to the tool result; avoid
+                    // base64-decoding multi-MiB subsequent/error images only to discard them.
+                    text_parts.push(format!(
+                        "[image ({normalized_mime}, ~{approx_bytes} bytes)]"
                     ));
                 } else {
                     match base64::engine::general_purpose::STANDARD.decode(clean_b64.as_bytes()) {

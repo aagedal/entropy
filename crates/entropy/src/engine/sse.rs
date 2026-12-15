@@ -426,7 +426,7 @@ fn read_delta_with_state(
                     !trimmed.is_empty()
                         && trimmed.starts_with('{')
                         && trimmed.ends_with('}')
-                        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+                        && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
                 };
                 if let Some(id) = new_id {
                     if let Some(existing) = calls.iter().position(|c| c.id == id) {

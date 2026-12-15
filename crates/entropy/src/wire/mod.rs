@@ -34,8 +34,8 @@ pub use gemini::{
 #[allow(unused_imports)]
 pub(crate) use repair::find_inline_code_span_ranges;
 pub use repair::{
-    extract_text_tool_calls, find_tool_parameters_schema, parse_tool_args_object,
-    repair_tool_arguments, repair_tool_arguments_with_schema,
+    coerce_value_with_schema, extract_text_tool_calls, find_tool_parameters_schema,
+    parse_tool_args_object, repair_tool_arguments, repair_tool_arguments_with_schema,
 };
 pub use repetition::{
     RepetitionAbort, RepetitionChannel, RepetitionDetector, RepetitionKind, StreamRepetitionGuard,
@@ -550,18 +550,17 @@ pub fn clear_endpoint_capability_caches(url: &str) {
 }
 
 fn is_openai_api_url(url: &str) -> bool {
-    let trimmed = url.trim().to_ascii_lowercase();
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(&trimmed);
-    let host_port = without_scheme.split('/').next().unwrap_or("");
-    let host = if let Some(rest) = host_port.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
     };
-    host == "api.openai.com" || host.ends_with(".openai.com")
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    lower == "api.openai.com" || lower.ends_with(".openai.com")
 }
 
 /// Applies provider-appropriate KV-cache / prompt-cache hints onto an outgoing streaming request body.
@@ -748,6 +747,35 @@ async fn write_wire_diagnostic_dump_async(
     .flatten()
 }
 
+const RESERVED_EXTRA_BODY_KEYS: &[&str] = &[
+    "model",
+    "messages",
+    "input",
+    "contents",
+    "system",
+    "systemInstruction",
+    "instructions",
+    "tools",
+    "stream",
+    "stream_options",
+];
+
+/// Merges `endpoint.request_overrides.extra_body` onto `body` while guarding core structural keys.
+pub(crate) fn apply_extra_body_overrides(body: &mut Value, endpoint: &ModelEndpoint) {
+    let extra = &endpoint.request_overrides.extra_body;
+    if extra.is_empty() {
+        return;
+    }
+    if let Some(obj) = body.as_object_mut() {
+        for (k, v) in extra {
+            if RESERVED_EXTRA_BODY_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+}
+
 /// Applies optional per-profile/endpoint sampling overrides (`temperature`, `top_p`) and
 /// `extra_body` JSON parameters onto an outgoing wire request body without overwriting core
 /// structural fields (`model`, `messages`, `input`, `contents`, `system`, `tools`, `stream`).
@@ -760,18 +788,6 @@ pub(crate) fn apply_endpoint_request_overrides(
     if ov.is_empty() {
         return;
     }
-    const RESERVED_KEYS: &[&str] = &[
-        "model",
-        "messages",
-        "input",
-        "contents",
-        "system",
-        "systemInstruction",
-        "instructions",
-        "tools",
-        "stream",
-        "stream_options",
-    ];
     // Anthropic rejects `temperature != 1.0` and `top_p` when extended thinking is active;
     // OpenAI reasoning models (o1/o3/o4/gpt-5+) reject `temperature`/`top_p` while reasoning is active.
     let anthropic_thinking =
@@ -820,16 +836,7 @@ pub(crate) fn apply_endpoint_request_overrides(
             }
         }
     }
-    if !ov.extra_body.is_empty()
-        && let Some(obj) = body.as_object_mut()
-    {
-        for (k, v) in &ov.extra_body {
-            if RESERVED_KEYS.contains(&k.as_str()) {
-                continue;
-            }
-            obj.insert(k.clone(), v.clone());
-        }
-    }
+    apply_extra_body_overrides(body, endpoint);
 }
 
 pub fn apply_cache_hints(
@@ -1507,6 +1514,7 @@ pub async fn complete_text(
         body["reasoning_effort"] = json!("none");
         body["chat_template_kwargs"] = json!({ "enable_thinking": false });
     }
+    apply_extra_body_overrides(&mut body, endpoint);
     let opts = StreamOptions::for_endpoint(endpoint);
     let response =
         send_request_with_retry(client, endpoint, wire, &body, false, opts, None)
@@ -1576,7 +1584,7 @@ pub fn build_cached_prefix_text_request(
     cache_hint: Option<&CacheHint>,
 ) -> Value {
     let is_openai_reasoning = is_openai_reasoning_model(&endpoint.model);
-    match wire {
+    let mut body = match wire {
         WireProtocol::OpenAiCompletions => {
             let local_endpoint = is_local_url(&endpoint.completions_url);
             let mut body = build_stream_request_for_window_with_summary(
@@ -1698,7 +1706,9 @@ pub fn build_cached_prefix_text_request(
             }
             body
         }
-    }
+    };
+    apply_extra_body_overrides(&mut body, endpoint);
+    body
 }
 
 /// Executes a non-streaming text completion reusing an existing conversation's warm KV/prompt cache
@@ -2614,8 +2624,11 @@ fn strip_inline_think_blocks(raw: &str) -> String {
             break;
         };
         let after_open = &rest[open.len()..];
-        let lower_after = after_open.to_ascii_lowercase();
-        if let Some(rel_end) = lower_after.find(close) {
+        if let Some(rel_end) = after_open
+            .as_bytes()
+            .windows(close.len())
+            .position(|w| w.eq_ignore_ascii_case(close.as_bytes()))
+        {
             rest = after_open[rel_end + close.len()..].trim_start();
         } else {
             // Unclosed leading thinking block (truncated mid-thought): drop the unclosed thought.

@@ -2403,7 +2403,7 @@ fn unc_server_share(path: &Path) -> Option<(String, String)> {
 
 /// Returns `true` when `path` targets a Windows UNC share that differs from `workspace_root`'s own
 /// UNC share, so we never issue blocking `canonicalize` (which triggers outbound SMB / NTLM).
-fn is_foreign_unc_path(path: &Path, workspace_root: &Path) -> bool {
+pub(crate) fn is_foreign_unc_path(path: &Path, workspace_root: &Path) -> bool {
     let Some(path_unc) = unc_server_share(path) else {
         return false;
     };
@@ -2490,15 +2490,17 @@ pub fn format_lsp_workspace_symbols(
     symbols: &[LspWorkspaceSymbol],
     max_bytes: usize,
 ) -> String {
-    let ws_canon = std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut ws_canon: Option<PathBuf> = None;
     let mut out = String::new();
     for (idx, sym) in symbols.iter().enumerate() {
-        let rel = normalize_display_path(
-            sym.path
-                .strip_prefix(&ws_canon)
-                .or_else(|_| sym.path.strip_prefix(workspace_root))
-                .unwrap_or(&sym.path),
-        );
+        let stripped = sym.path.strip_prefix(workspace_root).ok().or_else(|| {
+            let canon = ws_canon.get_or_insert_with(|| {
+                std::fs::canonicalize(workspace_root)
+                    .unwrap_or_else(|_| workspace_root.to_path_buf())
+            });
+            sym.path.strip_prefix(canon).ok()
+        });
+        let rel = normalize_display_path(stripped.unwrap_or(&sym.path));
         let label = match &sym.container {
             Some(c) if !c.is_empty() => format!("{c}::{}", sym.name),
             _ => sym.name.clone(),
@@ -2573,8 +2575,18 @@ pub fn format_lsp_locations(
     locations: &[LspLocation],
     byte_budget: usize,
 ) -> String {
-    let mut file_cache: HashMap<String, Vec<String>> = HashMap::new();
-    let canon_root = std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let capped = &locations[..locations.len().min(MAX_LSP_LOCATIONS)];
+    let mut needed_lines: HashMap<&str, HashSet<usize>> = HashMap::new();
+    for loc in capped {
+        needed_lines
+            .entry(loc.path.as_str())
+            .or_default()
+            .insert(loc.line.saturating_sub(1) as usize);
+    }
+
+    let mut file_cache: HashMap<String, HashMap<usize, String>> = HashMap::new();
+    let canon_root =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let body_budget = byte_budget.saturating_sub(96).max(256);
     let mut out = String::new();
     let mut omitted = 0usize;
@@ -2584,9 +2596,14 @@ pub fn format_lsp_locations(
             omitted = locations.len() - idx;
             break;
         }
+        let line_idx = loc.line.saturating_sub(1) as usize;
         let preview = file_cache
             .entry(loc.path.clone())
             .or_insert_with(|| {
+                let Some(wanted) = needed_lines.get(loc.path.as_str()) else {
+                    return HashMap::new();
+                };
+                let max_line = wanted.iter().copied().max().unwrap_or(0);
                 let candidate = {
                     let p = Path::new(&loc.path);
                     if p.is_absolute() {
@@ -2604,12 +2621,24 @@ pub fn format_lsp_locations(
                         false,
                     )
                 {
-                    text.lines().map(str::to_string).collect()
+                    let mut picked = HashMap::with_capacity(wanted.len());
+                    for (i, line) in text.lines().enumerate() {
+                        if wanted.contains(&i) {
+                            picked.insert(i, line.to_string());
+                            if picked.len() == wanted.len() {
+                                break;
+                            }
+                        }
+                        if i >= max_line {
+                            break;
+                        }
+                    }
+                    picked
                 } else {
-                    Vec::new()
+                    HashMap::new()
                 }
             })
-            .get(loc.line.saturating_sub(1) as usize)
+            .get(&line_idx)
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(|s| {

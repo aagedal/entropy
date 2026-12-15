@@ -140,13 +140,7 @@ pub(crate) fn sync_worktree_includes_sync(repo_root: &Path, worktree_root: &Path
     }
 
     let spec_path = canon_repo.join(WORKTREE_INCLUDE_FILE);
-    let Ok(spec_meta) = std::fs::symlink_metadata(&spec_path) else {
-        return 0;
-    };
-    if !spec_meta.is_file() || spec_meta.file_type().is_symlink() {
-        return 0;
-    }
-    let Ok(spec_file) = std::fs::File::open(&spec_path) else {
+    let Ok(spec_file) = crate::fs_util::open_regular_file_nonblocking(&spec_path, true) else {
         return 0;
     };
     let mut raw = Vec::new();
@@ -1375,19 +1369,63 @@ async fn run_cmd_with_limit_and_stdin(
         .with_context(|| format!("`{program} {}` timed out", args.join(" ")))?
 }
 
-/// Fast synchronous Git summary probe (handy from blocking background threads).
+/// Fast synchronous Git summary probe (handy from blocking background threads),
+/// bounded to 5s wall-clock and 8 MiB stdout so a stalled repo cannot hang callers.
 pub fn probe_summary(dir: &Path) -> Option<GitSummary> {
-    let output = std::process::Command::new("git")
-        .args(["status", "--porcelain=v2", "--branch"])
+    use std::io::Read as _;
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+    const MAX_PROBE_STDOUT_BYTES: u64 = 8 * 1024 * 1024;
+
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["status", "--porcelain=v2", "--branch"])
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout {
+            let _ = s.take(MAX_PROBE_STDOUT_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    crate::tools::kill_process_group(Some(child.id()));
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(
+                    Duration::from_millis(10).min(deadline.saturating_duration_since(now)),
+                );
+            }
+            Err(_) => {
+                crate::tools::kill_process_group(Some(child.id()));
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let stdout_bytes = reader.join().ok()?;
+    if !status.is_some_and(|st| st.success()) {
         return None;
     }
-    parse_porcelain_v2(&String::from_utf8_lossy(&output.stdout))
+    parse_porcelain_v2(&String::from_utf8_lossy(&stdout_bytes))
 }
 
 /// Async Git status summary.
@@ -2509,13 +2547,17 @@ async fn patch_touches_existing_symlink(root: &Path, patch_bytes: &[u8]) -> anyh
         for rel in &check_paths {
             let mut cur = root_owned.clone();
             for comp in Path::new(rel).components() {
-                if let std::path::Component::Normal(seg) = comp {
-                    cur.push(seg);
-                    if std::fs::symlink_metadata(&cur)
-                        .is_ok_and(|m| m.file_type().is_symlink())
-                    {
-                        return true;
+                match comp {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::Normal(seg) => {
+                        cur.push(seg);
+                        if std::fs::symlink_metadata(&cur)
+                            .is_ok_and(|m| m.file_type().is_symlink())
+                        {
+                            return true;
+                        }
                     }
+                    _ => return true,
                 }
             }
         }

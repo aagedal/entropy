@@ -325,7 +325,13 @@ impl ChatStore {
     /// pool so async worker threads are never stalled by `fsync`.
     pub async fn save_async(&self, chat: &mut Chat) -> anyhow::Result<()> {
         let path = self.prepare_chat_for_save(chat)?;
-        let bytes = serde_json::to_vec(chat)?;
+        let bytes = if tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(|| serde_json::to_vec(chat))?
+        } else {
+            serde_json::to_vec(chat)?
+        };
         tokio::task::spawn_blocking(move || {
             crate::fs_util::atomic_write_private(&path, &bytes).map_err(anyhow::Error::from)
         })
@@ -1487,25 +1493,27 @@ fn title(message: &str) -> String {
 
 /// Extracts plain searchable text from a chat message `content` field, skipping
 /// base64 image URLs and binary payloads.
-fn extract_searchable_message_text(content: &Value) -> String {
+fn extract_searchable_message_text(content: &Value) -> std::borrow::Cow<'_, str> {
     match content {
-        Value::String(s) => s.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|part| {
-                let kind = part.get("type").and_then(Value::as_str);
-                if matches!(kind, Some("image_url" | "input_image" | "image")) {
-                    return None;
-                }
-                part.get("text")
-                    .and_then(Value::as_str)
-                    .or_else(|| part.get("content").and_then(Value::as_str))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-        _ => String::new(),
+        Value::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
+        Value::Array(parts) => std::borrow::Cow::Owned(
+            parts
+                .iter()
+                .filter_map(|part| {
+                    let kind = part.get("type").and_then(Value::as_str);
+                    if matches!(kind, Some("image_url" | "input_image" | "image")) {
+                        return None;
+                    }
+                    part.get("text")
+                        .and_then(Value::as_str)
+                        .or_else(|| part.get("content").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => std::borrow::Cow::Borrowed(""),
     }
 }
 

@@ -673,7 +673,7 @@ pub fn detect_post_edit_check(workspace_root: &Path) -> Option<String> {
         return Some("ruff check".to_string());
     }
     if read_bounded_marker_text(&workspace_root.join("pyproject.toml"))
-        .is_some_and(|s| s.contains("[tool.ruff]"))
+        .is_some_and(|s| s.contains("[tool.ruff]") || s.contains("[tool.ruff."))
     {
         return Some("ruff check".to_string());
     }

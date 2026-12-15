@@ -511,6 +511,36 @@ fn build_needles(val: &str) -> Vec<String> {
         }
     };
 
+    const MAX_FULL_BLOB_ENCODED_SECRET_BYTES: usize = 512;
+
+    // For very large multi-line secrets (e.g. >512-byte PEM private keys), extract per-line
+    // needles (and their JSON-escaped variants) first and skip whole-blob raw/JSON/URL/base64
+    // needles so `max_needle_len` stays bounded and live streaming output doesn't stall waiting
+    // for multi-KB tails.
+    if val.len() > MAX_FULL_BLOB_ENCODED_SECRET_BYTES && val.contains('\n') {
+        let mut added_line = false;
+        for line in val.lines() {
+            let trimmed = line.trim();
+            if trimmed.len() >= 12
+                && !trimmed.starts_with("-----BEGIN ")
+                && !trimmed.starts_with("-----END ")
+            {
+                push_unique(trimmed.to_string());
+                added_line = true;
+                if let Ok(mut serialized) = serde_json::to_string(trimmed) {
+                    let inner = &serialized[1..serialized.len().saturating_sub(1)];
+                    if inner != trimmed {
+                        push_unique(inner.to_string());
+                    }
+                    serialized.zeroize();
+                }
+            }
+        }
+        if added_line {
+            return out;
+        }
+    }
+
     push_unique(val.to_string());
 
     // Multiline secrets (e.g. PEM keys read via `cat -n` / `grep` / `diff`).
@@ -535,10 +565,6 @@ fn build_needles(val: &str) -> Vec<String> {
         serialized.zeroize();
     }
 
-    // For very large multi-line secrets (e.g. >512-byte PEM private keys), per-line needles
-    // extracted above already mask every sensitive line; skip 2x-3x whole-blob encodings so
-    // `max_needle_len` stays bounded and live streaming output doesn't stall waiting for KB tails.
-    const MAX_FULL_BLOB_ENCODED_SECRET_BYTES: usize = 512;
     if val.len() > MAX_FULL_BLOB_ENCODED_SECRET_BYTES {
         return out;
     }
