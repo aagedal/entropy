@@ -210,7 +210,6 @@ struct StdioShared {
     killed: AtomicBool,
     dead_notify: Notify,
     child: std::sync::Mutex<Option<Child>>,
-    #[cfg(unix)]
     pid: Option<u32>,
     stderr_tail: std::sync::Mutex<String>,
 }
@@ -220,17 +219,6 @@ impl StdioShared {
         let guard = self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
         let trimmed = guard.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
-    }
-}
-
-#[cfg(unix)]
-fn kill_process_group(pid: u32) {
-    if pid > 0 {
-        // SAFETY: `pid` is the process-group leader created via `process_group(0)` on spawn,
-        // and the `Child` handle has not yet been dropped/reaped so the PID cannot be recycled.
-        unsafe {
-            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-        }
     }
 }
 
@@ -247,13 +235,37 @@ fn mark_stdio_dead(shared: &StdioShared, reason: StdioDeadReason) {
     if !shared.killed.swap(true, Ordering::AcqRel) {
         let mut child_opt = shared.child.lock().unwrap_or_else(|e| e.into_inner()).take();
         #[cfg(unix)]
-        if let Some(pid) = shared.pid {
-            kill_process_group(pid);
+        {
+            crate::tools::kill_process_group(shared.pid);
+            if let Some(ref mut child) = child_opt {
+                let _ = child.start_kill();
+            }
+            drop(child_opt);
         }
-        if let Some(ref mut child) = child_opt {
-            let _ = child.start_kill();
+        #[cfg(windows)]
+        {
+            let pid = shared.pid;
+            if let Some(ref mut child) = child_opt {
+                let _ = child.start_kill();
+            }
+            if pid.is_some_and(|p| p > 0) {
+                let _ = std::thread::Builder::new()
+                    .name("entropy-mcp-kill".into())
+                    .spawn(move || {
+                        crate::tools::kill_process_group(pid);
+                        drop(child_opt);
+                    });
+            } else {
+                drop(child_opt);
+            }
         }
-        drop(child_opt);
+        #[cfg(not(any(unix, windows)))]
+        {
+            if let Some(ref mut child) = child_opt {
+                let _ = child.start_kill();
+            }
+            drop(child_opt);
+        }
     }
     shared.dead_notify.notify_waiters();
 }
@@ -649,7 +661,6 @@ impl StdioMcpClient {
         }
         let mut child = crate::tools::spawn_tokio_command(&mut cmd)
             .with_context(|| format!("spawning MCP server `{}` ({})", self.name, self.cfg.command))?;
-        #[cfg(unix)]
         let pid = child.id();
         let mut stdin = child.stdin.take().context("MCP stdin not piped")?;
         let stdout = child.stdout.take().context("MCP stdout not piped")?;
@@ -662,7 +673,6 @@ impl StdioMcpClient {
             killed: AtomicBool::new(false),
             dead_notify: Notify::new(),
             child: std::sync::Mutex::new(Some(child)),
-            #[cfg(unix)]
             pid,
             stderr_tail: std::sync::Mutex::new(String::new()),
         });
@@ -2575,24 +2585,32 @@ impl McpManager {
             match McpTransportClient::connect(&name, &cfg, cwd).await {
                 Ok(client) => {
                     let caps = client.capabilities().await;
-                    let tools_res = if caps.tools {
-                        client.list_tools(&name).await
-                    } else {
-                        Ok(Vec::new())
+                    let tools_fut = async {
+                        if caps.tools {
+                            client.list_tools(&name).await
+                        } else {
+                            Ok(Vec::new())
+                        }
                     };
+                    let resources_fut = async {
+                        if caps.resources {
+                            client.list_resources(&name).await.unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    let prompts_fut = async {
+                        if caps.prompts {
+                            client.list_prompts(&name).await.unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    let (tools_res, server_resources, server_prompts) =
+                        tokio::join!(tools_fut, resources_fut, prompts_fut);
                     match tools_res {
                         Ok(server_tools) => {
                             let proto = client.protocol_version().await;
-                            let server_resources = if caps.resources {
-                                client.list_resources(&name).await.unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            };
-                            let server_prompts = if caps.prompts {
-                                client.list_prompts(&name).await.unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            };
                             let names = server_tools
                                 .iter()
                                 .map(|t| t.qualified_name.clone())

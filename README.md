@@ -33,6 +33,10 @@ cargo install --git https://github.com/aagedal/entropy entropy-tui
 curl -fsSLO https://github.com/aagedal/entropy/releases/latest/download/entropy.rb
 brew install --formula ./entropy.rb
 
+# Check for or install verified GitHub Releases (SHA-256 verified, atomic binary swap)
+entropy --check-update
+entropy --update                 # or `/update` inside the TUI (set `auto_update_check = false` or `ENTROPY_NO_UPDATE_CHECK=1` to disable startup checks)
+
 # Or run from a local checkout (auto-discovers local servers in the background)
 cargo run -p entropy-tui
 cargo run -p entropy-tui -- --url http://127.0.0.1:8080/v1 --model qwen3-coder

@@ -994,10 +994,39 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                                 (None, Some(l)) => format!(":1-{l}"),
                                 (None, None) => String::new(),
                             };
-                            let target = path.as_deref().unwrap_or("?");
+                            let batch_paths: Vec<String> = parsed
+                                .as_ref()
+                                .and_then(|v| v.get("paths").and_then(Value::as_array))
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(normalize_meta_path)
+                                        .filter(|s| !s.is_empty())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let (summary, file_path) = if let Some(p) = path {
+                                (format!("read {p}{range_suffix}"), Some(p))
+                            } else if !batch_paths.is_empty() {
+                                let joined = if batch_paths.len() <= 3 {
+                                    batch_paths.join(", ")
+                                } else {
+                                    format!(
+                                        "{}, {} (+{} more)",
+                                        batch_paths[0],
+                                        batch_paths[1],
+                                        batch_paths.len() - 2
+                                    )
+                                };
+                                let single = (batch_paths.len() == 1)
+                                    .then(|| batch_paths[0].clone());
+                                (format!("read {joined}{range_suffix}"), single)
+                            } else {
+                                (format!("read ?{range_suffix}"), None)
+                            };
                             ToolCallMeta {
-                                summary: format!("read {target}{range_suffix}"),
-                                file_path: path,
+                                summary,
+                                file_path,
                                 is_read: true,
                                 read_range: Some((offset, limit)),
                                 is_write: false,
@@ -1262,8 +1291,37 @@ pub fn extract_key_fact_lines(content: &str, max_chars: usize) -> Vec<String> {
     out
 }
 
+/// Zero-allocation ASCII case-insensitive substring check (`needle` must be lowercase ASCII).
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    let first = n[0];
+    let limit = h.len() - n.len();
+    for i in 0..=limit {
+        if h[i].to_ascii_lowercase() == first
+            && h[i..i + n.len()].eq_ignore_ascii_case(n)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn starts_with_ascii_ci(haystack: &str, prefix_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let p = prefix_lower.as_bytes();
+    h.len() >= p.len() && h[..p.len()].eq_ignore_ascii_case(p)
+}
+
 fn is_diagnostic_line(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
     const SPECIFIC_MARKERS: &[&str] = &[
         "error:",
         "error[",
@@ -1281,17 +1339,20 @@ fn is_diagnostic_line(line: &str) -> bool {
         "timed out",
         "command was stopped",
     ];
-    if SPECIFIC_MARKERS.iter().any(|m| lower.contains(m)) {
-        return true;
-    }
-    if lower.contains("failed")
-        && !lower.contains("0 failed")
-        && !lower.trim_start().starts_with("test result: ok.")
+    if SPECIFIC_MARKERS
+        .iter()
+        .any(|m| contains_ascii_ci(line, m))
     {
         return true;
     }
-    if let Some(rest) = lower.strip_prefix("(exit code ") {
-        return !rest.starts_with("0)");
+    if contains_ascii_ci(line, "failed")
+        && !contains_ascii_ci(line, "0 failed")
+        && !starts_with_ascii_ci(line.trim_start(), "test result: ok.")
+    {
+        return true;
+    }
+    if starts_with_ascii_ci(line, "(exit code ") {
+        return !starts_with_ascii_ci(&line["(exit code ".len()..], "0)");
     }
     false
 }
@@ -1299,7 +1360,14 @@ fn is_diagnostic_line(line: &str) -> bool {
 /// Extracts high-signal error/failure lines and trailing summary lines from a `bash` or error
 /// tool output so Stage 1 pruning preserves what failed (compiler errors, failing test names,
 /// exit status) instead of only keeping the uninformative first line.
-fn extract_bash_or_error_tail(content: &str, max_chars: usize) -> Option<String> {
+///
+/// When `require_diagnostic` is `true`, returns `None` if no diagnostic lines are present so
+/// callers avoid scanning `content` twice.
+fn extract_bash_or_error_tail_inner(
+    content: &str,
+    max_chars: usize,
+    require_diagnostic: bool,
+) -> Option<String> {
     let lines: Vec<&str> = content
         .lines()
         .map(str::trim)
@@ -1307,6 +1375,25 @@ fn extract_bash_or_error_tail(content: &str, max_chars: usize) -> Option<String>
         .collect();
     if lines.is_empty() {
         return None;
+    }
+
+    // Prioritize up to 3 diagnostic/error lines (first + last two) in a single scan.
+    let mut diag_indices: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| is_diagnostic_line(l).then_some(i))
+        .collect();
+    let had_diag = !diag_indices.is_empty();
+    if require_diagnostic && !had_diag {
+        return None;
+    }
+    if diag_indices.len() > 3 {
+        let first = diag_indices[0];
+        let last_two = [
+            diag_indices[diag_indices.len() - 2],
+            diag_indices[diag_indices.len() - 1],
+        ];
+        diag_indices = vec![first, last_two[0], last_two[1]];
     }
 
     let mut picked: Vec<String> = Vec::new();
@@ -1319,22 +1406,6 @@ fn extract_bash_or_error_tail(content: &str, max_chars: usize) -> Option<String>
         }
     };
 
-    // Prioritize up to 3 diagnostic/error lines (scanning from the end first catches final failure
-    // summaries, then earlier compiler errors if room remains).
-    let mut diag_indices: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(i, l)| is_diagnostic_line(l).then_some(i))
-        .collect();
-    if diag_indices.len() > 3 {
-        let first = diag_indices[0];
-        let last_two = [
-            diag_indices[diag_indices.len() - 2],
-            diag_indices[diag_indices.len() - 1],
-        ];
-        diag_indices = vec![first, last_two[0], last_two[1]];
-    }
-    let had_diag = !diag_indices.is_empty();
     for idx in diag_indices {
         push_line(lines[idx]);
     }
@@ -1356,6 +1427,10 @@ fn extract_bash_or_error_tail(content: &str, max_chars: usize) -> Option<String>
         out.push_str(&item);
     }
     (!out.is_empty()).then_some(out)
+}
+
+fn extract_bash_or_error_tail(content: &str, max_chars: usize) -> Option<String> {
+    extract_bash_or_error_tail_inner(content, max_chars, false)
 }
 
 fn format_pruned_stub(meta: Option<&ToolCallMeta>, content: &str) -> String {
@@ -1394,12 +1469,8 @@ fn format_pruned_stub(meta: Option<&ToolCallMeta>, content: &str) -> String {
                 );
             }
         }
-        let include_tail = m.bash_command.is_some()
-            || content.starts_with("Error:")
-            || content.lines().any(is_diagnostic_line);
-        if include_tail
-            && let Some(tail) = extract_bash_or_error_tail(content, 340)
-        {
+        let require_diag = m.bash_command.is_none() && !content.starts_with("Error:");
+        if let Some(tail) = extract_bash_or_error_tail_inner(content, 340, require_diag) {
             return format!(
                 "[Earlier tool output pruned: {} ({} chars). Tail/errors: {tail}. Re-run if needed.]",
                 m.summary,
@@ -1480,9 +1551,9 @@ fn find_superseded_tool_indices(
 ///    (e.g. 65% on local windows, 82% on >=100k windows), batch-pruning eligible older tool
 ///    outputs (superseded file reads first, then oldest-first) down to `budget.prune_target()`
 ///    in one shot so subsequent steps enjoy uninterrupted KV-cache prefix hits.
-fn tool_content_for_pruning(content: &Value) -> Option<(String, bool)> {
+fn tool_content_for_pruning(content: &Value) -> Option<(std::borrow::Cow<'_, str>, bool)> {
     match content {
-        Value::String(s) if !is_pruned_stub(s) => Some((s.clone(), false)),
+        Value::String(s) if !is_pruned_stub(s) => Some((std::borrow::Cow::Borrowed(s.as_str()), false)),
         Value::Array(parts) => {
             let mut summary = String::new();
             let mut has_image = false;
@@ -1503,9 +1574,9 @@ fn tool_content_for_pruning(content: &Value) -> Option<(String, bool)> {
                 if summary.is_empty() {
                     summary = "[Image tool output]".into();
                 }
-                Some((summary, true))
+                Some((std::borrow::Cow::Owned(summary), true))
             } else if !summary.is_empty() && !is_pruned_stub(&summary) {
-                Some((summary, false))
+                Some((std::borrow::Cow::Owned(summary), false))
             } else {
                 None
             }
@@ -1623,20 +1694,23 @@ fn reapply_existing_pruning_stubs_detailed(
     if !state.pruned_call_ids.is_empty() && !tool_indices.is_empty() {
         let cutoff = tool_indices.len().saturating_sub(budget.keep_recent_tools);
         let protected_start_idx = tool_indices.get(cutoff).copied().unwrap_or(usize::MAX);
-        let mut id_counts: HashMap<String, usize> = HashMap::new();
+        // Only count IDs present in `state.pruned_call_ids`, borrowing keys from `state` (zero alloc).
+        let mut id_counts: HashMap<&str, usize> =
+            HashMap::with_capacity(state.pruned_call_ids.len());
         for &idx in tool_indices {
-            if let Some(call_id) = messages[idx]["tool_call_id"].as_str() {
-                *id_counts.entry(call_id.to_string()).or_insert(0) += 1;
+            if let Some(call_id) = messages[idx]["tool_call_id"].as_str()
+                && let Some(key) = state.pruned_call_ids.get(call_id)
+            {
+                *id_counts.entry(key.as_str()).or_insert(0) += 1;
             }
         }
         for &idx in tool_indices {
             let Some(call_id) = messages[idx]["tool_call_id"].as_str() else {
                 continue;
             };
-            if !state.pruned_call_ids.contains(call_id) {
+            let Some(&count) = id_counts.get(call_id) else {
                 continue;
-            }
-            let count = id_counts.get(call_id).copied().unwrap_or(0);
+            };
             if idx >= protected_start_idx && count > 1 {
                 continue;
             }
@@ -1651,9 +1725,11 @@ fn reapply_existing_pruning_stubs_detailed(
                 }
                 continue;
             }
-            if let Some((content, _)) = tool_content_for_pruning(&messages[idx]["content"]) {
+            if let Some(stub) = {
                 let meta = meta_by_idx.get_or_insert_with(|| build_tool_call_meta_by_index(messages));
-                let stub = format_pruned_stub(meta[idx].as_ref(), &content);
+                tool_content_for_pruning(&messages[idx]["content"])
+                    .map(|(content, _)| format_pruned_stub(meta[idx].as_ref(), &content))
+            } {
                 if count == 1
                     && let Some(updates) = new_stub_cache_entries.as_deref_mut()
                 {
@@ -1671,20 +1747,23 @@ fn reapply_existing_pruning_stubs_detailed(
             .len()
             .saturating_sub(budget.keep_recent_reasoning);
         let protected_asst_start = asst_indices.get(asst_cutoff).copied().unwrap_or(usize::MAX);
-        let mut asst_id_counts: HashMap<String, usize> = HashMap::new();
+        let mut asst_id_counts: HashMap<&str, usize> =
+            HashMap::with_capacity(state.pruned_reasoning_call_ids.len());
         for &idx in asst_indices {
-            if let Some(key) = assistant_reasoning_key(&messages[idx]) {
-                *asst_id_counts.entry(key.to_string()).or_insert(0) += 1;
+            if let Some(key) = assistant_reasoning_key(&messages[idx])
+                && let Some(stored) = state.pruned_reasoning_call_ids.get(key)
+            {
+                *asst_id_counts.entry(stored.as_str()).or_insert(0) += 1;
             }
         }
         for &idx in asst_indices {
             let Some(key) = assistant_reasoning_key(&messages[idx]) else {
                 continue;
             };
-            if !state.pruned_reasoning_call_ids.contains(key) {
+            let Some(&count) = asst_id_counts.get(key) else {
                 continue;
-            }
-            if idx >= protected_asst_start && asst_id_counts.get(key).copied().unwrap_or(0) > 1 {
+            };
+            if idx >= protected_asst_start && count > 1 {
                 continue;
             }
             if messages[idx]
@@ -2134,7 +2213,28 @@ pub fn collect_compacted_files(chat: &Chat, split_index: usize) -> (Vec<String>,
                 continue;
             };
             match name {
-                "read" | "edit" | "write" => {
+                "read" => {
+                    if let Some(path) = parsed
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        read_set.insert(path.to_string());
+                    }
+                    if let Some(paths) = parsed.get("paths").and_then(Value::as_array) {
+                        for item in paths {
+                            if let Some(path) = item
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                read_set.insert(path.to_string());
+                            }
+                        }
+                    }
+                }
+                "edit" | "write" => {
                     let Some(path) = parsed
                         .get("path")
                         .and_then(Value::as_str)
@@ -2143,11 +2243,7 @@ pub fn collect_compacted_files(chat: &Chat, split_index: usize) -> (Vec<String>,
                     else {
                         continue;
                     };
-                    if name == "read" {
-                        read_set.insert(path.to_string());
-                    } else {
-                        modified_set.insert(path.to_string());
-                    }
+                    modified_set.insert(path.to_string());
                 }
                 "lsp" if crate::lsp::is_lsp_mutating_args(raw_args) => {
                     if let Some(path) = parsed
@@ -4425,5 +4521,39 @@ pub const ETA_VALUE: usize = 7007;
             cached[1].get("reasoning_content").is_none(),
             "historical turn-1 reasoning must stay stripped to preserve KV cache prefix"
         );
+    }
+
+    #[test]
+    fn batched_read_paths_tracked_in_compaction_and_pruning_stubs() {
+        let messages = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_batch",
+                    "type": "function",
+                    "function": {
+                        "name": "read",
+                        "arguments": r#"{"paths":["src/a.rs","src/b.rs"]}"#
+                    }
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call_batch",
+                "content": "fn alpha() {}\n".repeat(80)
+            }),
+        ];
+        let mut chat = Chat::new("proj");
+        chat.messages = messages.clone();
+        let (read_files, modified_files) = collect_compacted_files(&chat, chat.messages.len());
+        assert!(read_files.contains(&"src/a.rs".to_string()), "{read_files:?}");
+        assert!(read_files.contains(&"src/b.rs".to_string()), "{read_files:?}");
+        assert!(modified_files.is_empty());
+
+        let meta = build_tool_call_meta_by_index(&messages);
+        let stub = format_pruned_stub(meta[1].as_ref(), messages[1]["content"].as_str().unwrap());
+        assert!(stub.contains("read src/a.rs, src/b.rs"), "{stub}");
+        assert!(!stub.contains("read ?"), "{stub}");
     }
 }

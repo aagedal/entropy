@@ -427,7 +427,25 @@ pub fn consume_responses_sse(
     state: &mut ResponsesStreamState,
 ) -> anyhow::Result<()> {
     for value in super::extract_sse_json_values(raw) {
-        match value["type"].as_str().unwrap_or("") {
+        let ev_type = value["type"].as_str().unwrap_or("");
+        if !matches!(ev_type, "error" | "response.failed")
+            && let Some(err) = value.get("error").filter(|v| !v.is_null())
+        {
+            let code = err["code"]
+                .as_str()
+                .or_else(|| err["type"].as_str())
+                .unwrap_or("");
+            let msg = err["message"]
+                .as_str()
+                .or_else(|| err.as_str())
+                .unwrap_or("Responses stream error");
+            if code.is_empty() {
+                bail!("the model server said: {msg}");
+            } else {
+                bail!("the model server said ({code}): {msg}");
+            }
+        }
+        match ev_type {
             "error" => {
                 let code = value["error"]["code"]
                     .as_str()

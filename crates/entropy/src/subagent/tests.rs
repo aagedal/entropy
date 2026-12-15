@@ -506,6 +506,7 @@ async fn verify_subagent_runs_bash_and_blocks_dangerous_commands() {
         allow_worktree: false,
         rules: ApprovalRules::default(),
         secret_env_vars: Vec::new(),
+        direct_secrets: Vec::new(),
     };
 
     let out = run_subagent_loop_with_capabilities(
@@ -589,6 +590,7 @@ async fn worktree_subagent_edits_isolated_git_worktree_captures_patch_and_cleans
         allow_worktree: true,
         rules: ApprovalRules::default(),
         secret_env_vars: Vec::new(),
+        direct_secrets: Vec::new(),
     };
 
     let out = run_subagent_loop_with_capabilities(
@@ -810,6 +812,7 @@ async fn subagent_cancellation_during_tool_exec_emits_step_finished_and_records_
         allow_worktree: false,
         rules: ApprovalRules::default(),
         secret_env_vars: Vec::new(),
+        direct_secrets: Vec::new(),
     };
     let req = SubagentRequest {
         id: "sub_cancel_1".into(),
@@ -1425,6 +1428,7 @@ async fn subagent_resume_disallowed_mode_leaves_persisted_child_chat_untouched()
         sandbox: crate::SandboxMode::Off,
         sandbox_writable_paths: Vec::new(),
         secret_env_vars: Vec::new(),
+        direct_secrets: Vec::new(),
     };
 
     let res = run_subagent_loop_with_capabilities(
@@ -1532,6 +1536,7 @@ async fn resumed_worktree_subagent_clears_stale_patch_path_when_changes_are_reve
         sandbox: crate::SandboxMode::Off,
         sandbox_writable_paths: Vec::new(),
         secret_env_vars: Vec::new(),
+        direct_secrets: Vec::new(),
     };
 
     let out = run_subagent_loop_with_capabilities(

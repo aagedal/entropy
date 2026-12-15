@@ -129,6 +129,8 @@ pub struct SandboxedShellRunner {
     session_temp_dir: PathBuf,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     cached_sensitive_targets: std::sync::OnceLock<Vec<PathBuf>>,
+    #[cfg(target_os = "linux")]
+    cached_home_sensitive_ctx: std::sync::OnceLock<Option<HomeSensitiveContext>>,
     #[cfg(target_os = "macos")]
     cached_sbpl_profile: std::sync::OnceLock<(PathBuf, String)>,
     #[cfg(target_os = "linux")]
@@ -223,6 +225,8 @@ impl SandboxedShellRunner {
             session_temp_dir,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             cached_sensitive_targets: std::sync::OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            cached_home_sensitive_ctx: std::sync::OnceLock::new(),
             #[cfg(target_os = "macos")]
             cached_sbpl_profile: std::sync::OnceLock::new(),
             #[cfg(target_os = "linux")]
@@ -236,6 +240,17 @@ impl SandboxedShellRunner {
     fn sensitive_targets_cached(&self) -> &[PathBuf] {
         self.cached_sensitive_targets
             .get_or_init(|| sensitive_targets(self.home_dir.as_deref(), Some(&self.cwd)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn home_sensitive_ctx_cached(&self) -> Option<&HomeSensitiveContext> {
+        self.cached_home_sensitive_ctx
+            .get_or_init(|| {
+                self.home_dir
+                    .as_deref()
+                    .map(|home| HomeSensitiveContext::new(home, Some(&self.cwd)))
+            })
+            .as_ref()
     }
 
     #[cfg(target_os = "linux")]
@@ -564,6 +579,7 @@ impl CommandRunner for SandboxedShellRunner {
                         self.mode.allows_network(),
                         &self.extra_writable_paths,
                         self.sensitive_targets_cached(),
+                        self.home_sensitive_ctx_cached(),
                     );
                     let bwrap_bin = cached_bwrap_path();
                     let mut c = std::process::Command::new(bwrap_bin);
@@ -1429,6 +1445,7 @@ fn build_linux_bwrap_args_with_temp(
         allow_network,
         extra_writable,
         &targets,
+        None,
     )
 }
 
@@ -1442,6 +1459,7 @@ fn build_linux_bwrap_args_inner(
     allow_network: bool,
     extra_writable: &[PathBuf],
     sensitive: &[PathBuf],
+    home_ctx: Option<&HomeSensitiveContext>,
 ) -> Vec<String> {
     let ws = resolve_best_effort(workspace_root).display().to_string();
     let mut args: Vec<String> = vec![
@@ -1496,8 +1514,16 @@ fn build_linux_bwrap_args_inner(
 
     // Bind-mount any configured extra writable cache dirs (when existing and non-sensitive).
     for path in extra_writable {
-        if path.exists() && !is_sensitive_path(path, home_dir) {
-            let s = resolve_best_effort(path).display().to_string();
+        if !path.exists() {
+            continue;
+        }
+        let canon = resolve_best_effort(path);
+        let sensitive_hit = match home_ctx {
+            Some(ctx) => ctx.is_sensitive(path, &canon),
+            None => is_sensitive_path(path, home_dir),
+        };
+        if !sensitive_hit {
+            let s = canon.display().to_string();
             args.push("--bind".into());
             args.push(s.clone());
             args.push(s);

@@ -1113,6 +1113,45 @@ pub fn suggest_command_prefix(command: &str) -> Option<String> {
             && !second.contains(['\'', '"', '\\'])
             && !second.chars().any(char::is_control)
         {
+            let second_lower = second.to_ascii_lowercase();
+            // Generic exec subcommands can run arbitrary commands/interpreters if allowed as a
+            // 2-token prefix. For `uv run <tool>`, narrow to a 3-token prefix when `<tool>` is
+            // itself a safe non-interpreter binary (e.g. `uv run pytest`); refuse the rest.
+            if first_base == "uv" && second_lower == "run" {
+                let third = tokens.get(2)?;
+                if third.starts_with('-')
+                    || third.contains('/')
+                    || third.contains('\\')
+                    || third.contains(['\'', '"'])
+                    || third.chars().any(char::is_control)
+                {
+                    return None;
+                }
+                let third_lower = third.to_ascii_lowercase();
+                let third_is_versioned_interp = ["python", "ruby", "perl", "php", "lua"]
+                    .iter()
+                    .any(|base| {
+                        third_lower.strip_prefix(base).is_some_and(|rest| {
+                            !rest.is_empty()
+                                && rest.starts_with(|c: char| c.is_ascii_digit())
+                                && rest
+                                    .chars()
+                                    .all(|c| c.is_ascii_digit() || c == '.' || c == '-')
+                        })
+                    });
+                if UNSAFE_PREFIX_BINS.contains(&third_lower.as_str()) || third_is_versioned_interp {
+                    return None;
+                }
+                return Some(format!("{first} {second} {third}"));
+            }
+            if matches!(
+                (first_base.as_str(), second_lower.as_str()),
+                ("docker", "run" | "exec")
+                    | ("kubectl", "exec" | "run")
+                    | ("cargo", "run")
+            ) {
+                return None;
+            }
             return Some(format!("{first} {second}"));
         }
         return None;
@@ -2018,7 +2057,51 @@ fn has_dangerous_builtin_exec_flags(command: &str) -> bool {
     let Some((first, args)) = unwrap_builtin_verify_wrapper(&tokens) else {
         return false;
     };
+    let unwrapped_wrapper = tokens
+        .first()
+        .is_some_and(|orig| !std::ptr::eq(orig.as_str(), first));
     let first_base = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    if unwrapped_wrapper {
+        let lower = first_base.to_ascii_lowercase();
+        let is_versioned_interp = ["python", "ruby", "perl", "php", "lua"].iter().any(|base| {
+            lower.strip_prefix(base).is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest.starts_with(|c: char| c.is_ascii_digit())
+                    && rest
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == '.' || c == '-')
+            })
+        });
+        if is_versioned_interp
+            || matches!(
+                lower.as_str(),
+                "sh" | "bash"
+                    | "zsh"
+                    | "dash"
+                    | "fish"
+                    | "ksh"
+                    | "csh"
+                    | "tcsh"
+                    | "cmd"
+                    | "cmd.exe"
+                    | "powershell"
+                    | "powershell.exe"
+                    | "pwsh"
+                    | "python"
+                    | "python3"
+                    | "ruby"
+                    | "perl"
+                    | "php"
+                    | "lua"
+                    | "env"
+                    | "xargs"
+                    | "eval"
+                    | "exec"
+            )
+        {
+            return true;
+        }
+    }
     match first_base {
         "fd" => args.iter().any(|t| {
             matches!(t.as_str(), "-x" | "-X" | "--exec" | "--exec-batch")
@@ -2029,19 +2112,39 @@ fn has_dangerous_builtin_exec_flags(command: &str) -> bool {
                     && (t.contains('x') || t.contains('X')))
         }),
         "rg" => args.iter().any(|t| t == "--pre" || t.starts_with("--pre=")),
-        "git" => args.iter().any(|t| {
-            let flag = t.split('=').next().unwrap_or(t.as_str());
-            t == "-c"
-                || (t.starts_with("-c") && t.len() > 2)
-                || flag == "--config-env"
-                || flag == "--exec-path"
-                || (flag.starts_with("--") && flag.len() >= 5 && "--ext-diff".starts_with(flag))
-                || (flag.starts_with("--") && flag.len() >= 7 && "--textconv".starts_with(flag))
-                || (flag.starts_with("--")
-                    && flag.len() >= 4
-                    && "--open-files-in-pager".starts_with(flag))
-                || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('O'))
-        }),
+        "git" => {
+            let subcmd = args
+                .iter()
+                .find(|t| !t.starts_with('-'))
+                .map(String::as_str)
+                .unwrap_or("");
+            args.iter().any(|t| {
+                let flag = t.split('=').next().unwrap_or(t.as_str());
+                t == "-c"
+                    || (t.starts_with("-c") && t.len() > 2)
+                    || flag == "--config-env"
+                    || flag == "--exec-path"
+                    || (flag.starts_with("--") && flag.len() >= 5 && "--ext-diff".starts_with(flag))
+                    || (flag.starts_with("--") && flag.len() >= 7 && "--textconv".starts_with(flag))
+                    || (flag.starts_with("--")
+                        && flag.len() >= 4
+                        && "--open-files-in-pager".starts_with(flag))
+                    || (flag.starts_with("--")
+                        && flag.len() >= 4
+                        && "--upload-pack".starts_with(flag))
+                    || (flag.starts_with("--")
+                        && flag.len() >= 5
+                        && "--receive-pack".starts_with(flag))
+                    || (flag.starts_with("--") && flag.len() >= 4 && "--exec".starts_with(flag))
+                    || (flag.starts_with("--") && flag.len() >= 5 && "--output".starts_with(flag))
+                    || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('O'))
+                    || (subcmd == "clone"
+                        && (t == "-u"
+                            || (t.starts_with('-')
+                                && !t.starts_with("--")
+                                && t[1..].contains('u'))))
+            })
+        }
         "cargo" => args.iter().any(|t| {
             let flag = t.split('=').next().unwrap_or(t.as_str());
             matches!(flag, "--config" | "--config-file" | "--archive-file")
@@ -2712,6 +2815,20 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
             })
         }
         "unittest" => !has_external_or_traversal_arg(command, args),
+        "date" => {
+            // GNU/BusyBox `date -f <file>` prints every line of an arbitrary file to stderr,
+            // `-r <file>` probes arbitrary file mtimes, and `-s` attempts clock mutation.
+            !has_external_or_traversal_arg(command, args)
+                && !args.iter().any(|t| {
+                    let flag = t.split('=').next().unwrap_or(t.as_str());
+                    matches!(
+                        flag,
+                        "-f" | "--file" | "-r" | "--reference" | "-s" | "--set"
+                    ) || (t.starts_with('-')
+                        && !t.starts_with("--")
+                        && t[1..].bytes().any(|b| matches!(b, b'f' | b'r' | b's')))
+                })
+        }
         _ => true,
     }
 }
@@ -2814,10 +2931,18 @@ fn is_external_or_traversal_path(t: &str) -> bool {
 /// Returns `true` if a single-dash short option token attaches an external or traversal path
 /// without `=` (e.g. `-f/etc/passwd`, `-X../secrets`, `-If~/keys`).
 fn has_attached_short_flag_external_path(tok: &str) -> bool {
-    if !tok.starts_with('-') || tok.starts_with("--") || tok.len() <= 2 {
+    let Some(after_dash) = tok.strip_prefix('-') else {
+        return false;
+    };
+    if after_dash.starts_with('-') {
         return false;
     }
-    if is_external_or_traversal_path(&tok[2..]) {
+    let mut chars = after_dash.chars();
+    if chars.next().is_none() {
+        return false;
+    }
+    let after_first = chars.as_str();
+    if !after_first.is_empty() && is_external_or_traversal_path(after_first) {
         return true;
     }
     // Also check after any leading ASCII-alpha short-flag bundle (e.g. `-If/etc/passwd`).
@@ -7067,5 +7192,97 @@ mod tests {
             ),
             ApprovalDecision::Allow
         );
+    }
+
+    #[test]
+    fn utf8_short_flag_date_exfil_and_exec_prefix_hardening() {
+        let rules = ApprovalRules::default();
+
+        // 1. Multi-byte UTF-8 right after `-` must never panic on byte-index slicing.
+        for cmd in ["rg -é foo", "rg -–files src/", "ls -😀"] {
+            let _ = rules.evaluate(
+                "bash",
+                &bash_args(cmd),
+                ApprovalPolicy::Commands,
+                None,
+                &[],
+                &[],
+                false,
+            );
+        }
+
+        // 2. `date -f/--file/-r/-s` must require approval, while plain `date -u` remains safe.
+        for ask_cmd in [
+            "date -f ~/.ssh/id_rsa",
+            "date --file=/etc/passwd",
+            "date -r /etc/shadow",
+            "date -s 2026-01-01",
+            "date -uf /etc/hostname",
+        ] {
+            assert_eq!(
+                rules.evaluate(
+                    "bash",
+                    &bash_args(ask_cmd),
+                    ApprovalPolicy::Commands,
+                    None,
+                    &[],
+                    &[],
+                    false
+                ),
+                ApprovalDecision::Ask,
+                "expected Ask for `{ask_cmd}`"
+            );
+        }
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args("date -u +%Y-%m-%d"),
+                ApprovalPolicy::Commands,
+                None,
+                &[],
+                &[],
+                false
+            ),
+            ApprovalDecision::Allow
+        );
+
+        // 3. Generic exec subcommands must not yield overly broad 2-token session prefixes.
+        assert_eq!(suggest_command_prefix("uv run python3 -c 'print(1)'"), None);
+        assert_eq!(suggest_command_prefix("docker exec -it app sh"), None);
+        assert_eq!(suggest_command_prefix("kubectl exec pod -- sh"), None);
+        assert_eq!(suggest_command_prefix("cargo run --bin foo"), None);
+        assert_eq!(
+            suggest_command_prefix("uv run pytest -q tests/").as_deref(),
+            Some("uv run pytest")
+        );
+
+        // 4. Dangerous git exec flags and wrapped interpreters are blocked from session prefixes.
+        let session = vec![
+            "git ls-remote".to_string(),
+            "git clone".to_string(),
+            "git push".to_string(),
+            "uv run".to_string(),
+        ];
+        for dangerous in [
+            "git ls-remote --upload-pack='sh -c id' .",
+            "git clone -u 'sh -c id' repo",
+            "git push --receive-pack='sh -c id' origin main",
+            "uv run python3 -c 'import os'",
+            "uv run bash -c id",
+        ] {
+            assert_eq!(
+                rules.evaluate(
+                    "bash",
+                    &bash_args(dangerous),
+                    ApprovalPolicy::Commands,
+                    None,
+                    &session,
+                    &[],
+                    false
+                ),
+                ApprovalDecision::Ask,
+                "expected Ask for `{dangerous}` even with coarse session prefix"
+            );
+        }
     }
 }

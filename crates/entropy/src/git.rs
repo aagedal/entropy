@@ -2450,8 +2450,9 @@ pub fn patch_contains_symlink_entries(patch_text: &str) -> bool {
 
 /// Checks whether a unified diff (even one omitting git's optional `index <mode>` header) modifies
 /// any path that already exists as a symlink in the working tree or git index (`120000`).
-async fn patch_touches_existing_symlink(root: &Path, patch_bytes: &[u8]) -> bool {
-    let Ok(numstat) = run_cmd_with_stdin(
+/// Fails closed if `git apply --numstat` cannot parse the patch.
+async fn patch_touches_existing_symlink(root: &Path, patch_bytes: &[u8]) -> anyhow::Result<bool> {
+    let numstat = run_cmd_with_stdin(
         "git",
         &["apply", "--numstat", "-z", "-"],
         root,
@@ -2459,11 +2460,14 @@ async fn patch_touches_existing_symlink(root: &Path, patch_bytes: &[u8]) -> bool
         patch_bytes,
     )
     .await
-    else {
-        return false;
-    };
+    .context("failed to inspect patch paths for symlink validation")?;
     if !numstat.status.success() {
-        return false;
+        let stderr = String::from_utf8_lossy(&numstat.stderr);
+        bail!(
+            "failed to validate patch paths (`git apply --numstat` exited {}): {}",
+            numstat.status,
+            stderr.trim()
+        );
     }
 
     // `git apply --numstat -z` emits `<add>\t<del>\t<path>\0` (or for renames,
@@ -2496,7 +2500,7 @@ async fn patch_touches_existing_symlink(root: &Path, patch_bytes: &[u8]) -> bool
         }
     }
     if paths.is_empty() {
-        return false;
+        return Ok(false);
     }
 
     let root_owned = root.to_path_buf();
@@ -2518,20 +2522,30 @@ async fn patch_touches_existing_symlink(root: &Path, patch_bytes: &[u8]) -> bool
         false
     })
     .await
-    .unwrap_or(false);
+    .context("worktree symlink check task panicked")?;
     if has_worktree_symlink {
-        return true;
+        return Ok(true);
     }
 
     // Also inspect git index entries in case a tracked symlink (`120000`) was removed from disk.
-    let mut ls_args: Vec<&str> = Vec::with_capacity(paths.len() + 4);
-    ls_args.extend(["ls-files", "-s", "-z", "--"]);
-    for p in &paths {
-        ls_args.push(p.as_str());
-    }
-    if let Ok(ls) = run_cmd("git", &ls_args, root, Duration::from_secs(10)).await
-        && ls.status.success()
-    {
+    // Use `--literal-pathspecs` and chunk arguments to avoid glob interpretation and `E2BIG`.
+    for chunk in paths.chunks(128) {
+        let mut ls_args: Vec<&str> = Vec::with_capacity(chunk.len() + 5);
+        ls_args.extend(["--literal-pathspecs", "ls-files", "-s", "-z", "--"]);
+        for p in chunk {
+            ls_args.push(p.as_str());
+        }
+        let ls = run_cmd("git", &ls_args, root, Duration::from_secs(10))
+            .await
+            .context("failed to inspect git index for symlink validation")?;
+        if !ls.status.success() {
+            let stderr = String::from_utf8_lossy(&ls.stderr);
+            bail!(
+                "failed to inspect git index for symlink validation (`git ls-files` exited {}): {}",
+                ls.status,
+                stderr.trim()
+            );
+        }
         for rec in ls.stdout.split(|&b| b == 0) {
             if rec.is_empty() {
                 continue;
@@ -2540,11 +2554,11 @@ async fn patch_touches_existing_symlink(root: &Path, patch_bytes: &[u8]) -> bool
             if let Some(mode_tok) = text.split_whitespace().next()
                 && is_git_symlink_mode_token(mode_tok)
             {
-                return true;
+                return Ok(true);
             }
         }
     }
-    false
+    Ok(false)
 }
 
 /// Hard size limit for patch files accepted by [`apply_patch_file_with_options`].
@@ -2585,7 +2599,7 @@ async fn apply_patch_file_with_limit(
 
     let patch_text = String::from_utf8_lossy(&patch_bytes);
     if patch_contains_symlink_entries(&patch_text)
-        || patch_touches_existing_symlink(root, &patch_bytes).await
+        || patch_touches_existing_symlink(root, &patch_bytes).await?
     {
         bail!(
             "refusing to apply patch `{}` because it creates or modifies symlink entries (mode 120000); use `bash` if a symlink change is intended",

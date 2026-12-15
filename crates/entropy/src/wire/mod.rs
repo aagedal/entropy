@@ -2048,6 +2048,7 @@ async fn send_request_with_retry_budget<'a, 'b>(
     let mut max_tokens_clamp_attempts = 0u8;
     let mut reasoning_content_filled = false;
     if is_endpoint_text_only(&endpoint.completions_url, &endpoint.model)
+        && body_has_images(wire, outgoing.as_ref())
         && strip_images_from_body(wire, outgoing.to_mut())
     {
         images_stripped = true;
@@ -2092,16 +2093,18 @@ async fn send_request_with_retry_budget<'a, 'b>(
                 let retry_after = parse_retry_after(response.headers());
                 let rate_limit_reset =
                     (status.as_u16() == 429).then(|| format_rate_limit_reset(response.headers())).flatten();
-                let text = tokio::time::timeout(options.idle_timeout, response.text())
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default();
+                const MAX_ERROR_BODY_BYTES: usize = 256 * 1024;
+                let text = tokio::time::timeout(
+                    options.idle_timeout,
+                    read_bounded_error_text(response, MAX_ERROR_BODY_BYTES),
+                )
+                .await
+                .unwrap_or_default();
                 let message = serde_json::from_str::<Value>(&text)
                     .ok()
                     .and_then(|v| {
-                        v["error"]["message"]
-                            .as_str()
+                        extract_json_error(&v)
+                            .and_then(|e| e["message"].as_str().or_else(|| e.as_str()))
                             .or_else(|| v["message"].as_str())
                             .map(str::to_string)
                     })
@@ -2112,6 +2115,7 @@ async fn send_request_with_retry_budget<'a, 'b>(
                 // lacks vision support—not on a single corrupt/invalid image payload.
                 if !images_stripped
                     && is_image_unsupported_error(status, &message)
+                    && body_has_images(wire, outgoing.as_ref())
                     && strip_images_from_body(wire, outgoing.to_mut())
                 {
                     images_stripped = true;
@@ -2161,27 +2165,26 @@ async fn send_request_with_retry_budget<'a, 'b>(
                         reasoning_content_filled = true;
                         continue;
                     }
+                    let is_local = is_local_url(&endpoint.completions_url);
+                    let strip_chat_template = is_local
+                        && outgoing.get("chat_template_kwargs").is_some()
+                        && (lower_msg.contains("chat_template_kwargs") || !streaming);
+                    let strip_reasoning_effort = outgoing.get("reasoning_effort").is_some()
+                        && (lower_msg.contains("reasoning_effort")
+                            || (is_local
+                                && !streaming
+                                && outgoing
+                                    .get("reasoning_effort")
+                                    .and_then(Value::as_str)
+                                    == Some("none")));
                     if wire == WireProtocol::OpenAiCompletions
-                        && is_local_url(&endpoint.completions_url)
-                        && ((outgoing.get("chat_template_kwargs").is_some()
-                            && (lower_msg.contains("chat_template_kwargs") || !streaming))
-                            || (outgoing.get("reasoning_effort").is_some()
-                                && (lower_msg.contains("reasoning_effort")
-                                    || (!streaming
-                                        && outgoing
-                                            .get("reasoning_effort")
-                                            .and_then(Value::as_str)
-                                            == Some("none")))))
+                        && (strip_chat_template || strip_reasoning_effort)
                     {
                         if let Some(map) = outgoing.to_mut().as_object_mut() {
-                            if lower_msg.contains("chat_template_kwargs") || !streaming {
+                            if strip_chat_template {
                                 map.remove("chat_template_kwargs");
                             }
-                            if lower_msg.contains("reasoning_effort")
-                                || (!streaming
-                                    && map.get("reasoning_effort").and_then(Value::as_str)
-                                        == Some("none"))
-                            {
+                            if strip_reasoning_effort {
                                 map.remove("reasoning_effort");
                             }
                         }
@@ -2985,6 +2988,106 @@ fn is_model_lacks_vision_error(msg: &str) -> bool {
     ]
     .iter()
     .any(|k| lower.contains(k))
+}
+
+async fn read_bounded_error_text(mut response: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::with_capacity(
+        response
+            .content_length()
+            .map(|n| (n as usize).min(max_bytes))
+            .unwrap_or(0),
+    );
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Read-only check matching [`strip_images_from_body`] so callers avoid cloning an entire
+/// outgoing request payload via `Cow::to_mut()` when no image parts are present.
+fn body_has_images(wire: WireProtocol, body: &Value) -> bool {
+    match wire {
+        WireProtocol::OpenAiCompletions => body
+            .get("messages")
+            .and_then(Value::as_array)
+            .is_some_and(|messages| {
+                messages.iter().any(|msg| {
+                    msg.get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| {
+                            parts.iter().any(|p| {
+                                matches!(
+                                    p.get("type").and_then(Value::as_str),
+                                    Some("image_url" | "input_image" | "image")
+                                )
+                            })
+                        })
+                })
+            }),
+        WireProtocol::OpenAiResponses => body
+            .get("input")
+            .and_then(Value::as_array)
+            .is_some_and(|input| {
+                input.iter().any(|item| {
+                    ["content", "output"].into_iter().any(|field| {
+                        item.get(field)
+                            .and_then(Value::as_array)
+                            .is_some_and(|parts| {
+                                parts.iter().any(|p| {
+                                    matches!(
+                                        p.get("type").and_then(Value::as_str),
+                                        Some("input_image" | "image_url" | "image")
+                                    )
+                                })
+                            })
+                    })
+                })
+            }),
+        WireProtocol::AnthropicMessages => body
+            .get("messages")
+            .and_then(Value::as_array)
+            .is_some_and(|messages| {
+                messages.iter().any(|msg| {
+                    msg.get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| {
+                            parts.iter().any(|p| match p.get("type").and_then(Value::as_str) {
+                                Some("image") => true,
+                                Some("tool_result") => p
+                                    .get("content")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|inner| {
+                                        inner.iter().any(|sub| {
+                                            sub.get("type").and_then(Value::as_str) == Some("image")
+                                        })
+                                    }),
+                                _ => false,
+                            })
+                        })
+                })
+            }),
+        WireProtocol::GoogleGenAi => body
+            .get("contents")
+            .and_then(Value::as_array)
+            .is_some_and(|contents| {
+                contents.iter().any(|c| {
+                    c.get("parts")
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| {
+                            parts.iter().any(|p| {
+                                p.get("inlineData").is_some() || p.get("inline_data").is_some()
+                            })
+                        })
+                })
+            }),
+    }
 }
 
 /// Replaces multimodal image parts in an outgoing request payload with a plain-text omission note

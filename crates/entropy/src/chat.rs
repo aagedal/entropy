@@ -319,21 +319,25 @@ impl ChatStore {
     }
 
     /// Async variant of [`Self::save`] that updates `chat.updated` (and derives a title when
-    /// still `"New chat"`) on the caller's `&mut Chat`, then offloads JSON serialization, atomic
-    /// temp-file write, `sync_all`, and rename onto Tokio's blocking pool so async worker threads
-    /// are never stalled by `fsync`.
+    /// still `"New chat"`) on the caller's `&mut Chat`, serializes directly into a single
+    /// contiguous JSON buffer (avoiding an expensive deep clone of every `serde_json::Value`
+    /// node), and offloads atomic temp-file write, `sync_all`, and rename onto Tokio's blocking
+    /// pool so async worker threads are never stalled by `fsync`.
     pub async fn save_async(&self, chat: &mut Chat) -> anyhow::Result<()> {
         let path = self.prepare_chat_for_save(chat)?;
-        let snapshot = chat.clone();
-        tokio::task::spawn_blocking(move || write_private_json(&path, &snapshot))
-            .await
-            .map_err(|e| anyhow::anyhow!("chat save task failed: {e}"))?
+        let bytes = serde_json::to_vec(chat)?;
+        tokio::task::spawn_blocking(move || {
+            crate::fs_util::atomic_write_private(&path, &bytes).map_err(anyhow::Error::from)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("chat save task failed: {e}"))?
     }
 
     /// A project's top-level chats (excluding sub-agent child transcripts), most recently updated first.
     ///
-    /// Uses a lightweight header deserializer that counts `messages` without allocating full
-    /// `serde_json::Value` trees for every transcript in the project directory.
+    /// Uses a lightweight header deserializer that aborts immediately on sub-agent files (before
+    /// lexing their `messages` array) and counts top-level `messages` without allocating full
+    /// `serde_json::Value` trees.
     pub fn list(&self, project: &str) -> Vec<ChatSummary> {
         let Ok(dir) = self.folder(project) else {
             return Vec::new();
@@ -347,7 +351,6 @@ impl ChatStore {
                 let file = std::fs::File::open(e.path()).ok()?;
                 serde_json::from_reader::<_, ChatListHeader>(std::io::BufReader::new(file)).ok()
             })
-            .filter(|c| c.subagent.is_none())
             .map(|c| ChatSummary {
                 id: c.id,
                 title: c.title,
@@ -1261,10 +1264,23 @@ struct ChatListHeader {
     parent_id: Option<String>,
     #[serde(default)]
     forked_at: Option<usize>,
-    #[serde(default)]
-    subagent: Option<serde::de::IgnoredAny>,
+    /// Rejects non-null `subagent` fields immediately during header parsing (before `messages` is
+    /// lexed), avoiding reading sub-agent transcripts to EOF only to discard them.
+    #[serde(default, rename = "subagent", deserialize_with = "reject_non_null_subagent")]
+    _subagent: (),
     #[serde(default, deserialize_with = "deserialize_array_len")]
     messages: usize,
+}
+
+fn reject_non_null_subagent<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<serde::de::IgnoredAny>::deserialize(deserializer)?;
+    if opt.is_some() {
+        return Err(serde::de::Error::custom("subagent transcript skipped"));
+    }
+    Ok(())
 }
 
 fn deserialize_array_len<'de, D>(deserializer: D) -> Result<usize, D::Error>

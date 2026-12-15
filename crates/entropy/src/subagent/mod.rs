@@ -305,6 +305,8 @@ pub struct SubagentCapabilities {
     pub rules: ApprovalRules,
     /// Config-defined secret env var names to strip from child shells and mask in sub-agent output.
     pub secret_env_vars: Vec<String>,
+    /// Literal secret values from `config.toml` to mask in sub-agent prompts, outputs, and errors.
+    pub direct_secrets: Vec<String>,
 }
 
 /// Parsed fields from a `subagent` tool call.
@@ -776,7 +778,8 @@ async fn run_subagent_loop_with_capabilities_inner(
         match req.mode {
             SubagentMode::ReadOnly => {
                 let ws = Workspace::new(folders, None, false)?
-                    .with_secret_env_vars(caps.secret_env_vars.clone());
+                    .with_secret_env_vars(caps.secret_env_vars.clone())
+                    .with_direct_secrets(caps.direct_secrets.clone());
                 // Keep `req.role` out of the system prompt prefix so sibling sub-agents share an
                 // identical system + tools + AGENTS.md + MEMORY.md KV/prompt cache prefix.
                 let prompt = format!(
@@ -796,7 +799,8 @@ async fn run_subagent_loop_with_capabilities_inner(
                 let verify_runner = runner.stateless_inner().unwrap_or(runner);
                 let ws = Workspace::new(folders, Some(verify_runner), false)?
                     .with_idle_background_timeout(None)
-                    .with_secret_env_vars(caps.secret_env_vars.clone());
+                    .with_secret_env_vars(caps.secret_env_vars.clone())
+                    .with_direct_secrets(caps.direct_secrets.clone());
                 let prompt = format!(
                     "You are a focused verification sub-agent helping a parent coding agent on project \"{project_name}\". \
                      You may inspect files (`read`, `glob`, `grep`) and run verification commands (`bash`, e.g. tests, builds, linters) without editing files. Return a concise, structured summary of pass/fail results, exact failing locations, and root causes."
@@ -871,7 +875,8 @@ async fn run_subagent_loop_with_capabilities_inner(
                 let ws = ws_res?
                     .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
                     .with_read_dedup_window(runtime_profile.read_dedup_window)
-                    .with_secret_env_vars(caps.secret_env_vars.clone());
+                    .with_secret_env_vars(caps.secret_env_vars.clone())
+                    .with_direct_secrets(caps.direct_secrets.clone());
                 let prompt = format!(
                     "You are an isolated implementation sub-agent working in a dedicated git worktree of \"{project_name}\". \
                      Inspect relevant files, apply focused edits (`edit`/`write`), verify with `bash` when available, and return a concise summary of what changed and what was verified. Your worktree diff will be captured automatically for the parent agent."
@@ -898,11 +903,13 @@ async fn run_subagent_loop_with_capabilities_inner(
         }
     };
 
-    let direct_keys: Vec<(&str, &str)> = if endpoint.api_key.trim().is_empty() {
-        Vec::new()
-    } else {
-        vec![("ENDPOINT_API_KEY", endpoint.api_key.as_str())]
-    };
+    let mut direct_keys: Vec<(&str, &str)> = Vec::with_capacity(caps.direct_secrets.len() + 1);
+    if !endpoint.api_key.trim().is_empty() {
+        direct_keys.push(("ENDPOINT_API_KEY", endpoint.api_key.as_str()));
+    }
+    for s in &caps.direct_secrets {
+        direct_keys.push(("CONFIG_SECRET", s.as_str()));
+    }
     let secret_masker = crate::secrets::SecretMasker::from_provider_env(
         &caps.secret_env_vars,
         &direct_keys,
@@ -979,7 +986,7 @@ async fn run_subagent_loop_with_capabilities_inner(
             child_chat: child_chat_id.clone(),
             role: req.role.clone(),
             title: req.title.clone(),
-            prompt: req.prompt.clone(),
+            prompt: masked_prompt.clone(),
             model_label: model_label.to_string(),
         });
     }
@@ -1024,6 +1031,7 @@ async fn run_subagent_loop_with_capabilities_inner(
     let outcome: anyhow::Result<SubagentOutcome> = Box::pin(async {
         if let Some(lsp_mgr) = lsp
             && req.mode != SubagentMode::Worktree
+            && lsp_mgr.is_active_async().await
         {
             workspace = workspace.with_lsp(lsp_mgr);
         }
@@ -1079,9 +1087,9 @@ async fn run_subagent_loop_with_capabilities_inner(
         let mut doom_guard = DoomLoopGuard::default();
         let system = json!({ "role": "system", "content": system_text });
         let initial_user_prompt = if req.role.trim().is_empty() {
-            req.prompt.clone()
+            masked_prompt.clone()
         } else {
-            format!("[Role: {}]\n{}", req.role.trim(), req.prompt)
+            format!("[Role: {}]\n{}", req.role.trim(), masked_prompt)
         };
         let mut messages = if prior_messages.is_empty() {
             vec![json!({ "role": "user", "content": initial_user_prompt })]
@@ -1976,11 +1984,12 @@ async fn run_subagent_loop_with_capabilities_inner(
             msg
         }
         Err(e) => {
-            let err = format!("Sub-agent error: {e:#}");
+            let masked_detail = secret_masker.mask(&format!("{e:#}")).into_owned();
+            let err = format!("Sub-agent error: {masked_detail}");
             finalize_child_meta(
                 persistence,
                 &mut child_chat,
-                &format!("failed: {e:#}"),
+                &format!("failed: {masked_detail}"),
                 final_usage,
                 started_at,
             )

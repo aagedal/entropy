@@ -920,12 +920,20 @@ async fn discover_oauth_metadata_pinned(
     }
     prm_candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
 
+    let discovery_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut auth_server_base = origin.clone();
     let mut prm_scopes: Vec<String> = Vec::new();
     let mut prm_resource: Option<String> = None;
     for candidate in prm_candidates {
-        if let Some(doc) =
-            fetch_json_best_effort(&candidate, "resource_metadata", allow_loopback).await
+        let Some(remaining) = discovery_deadline.checked_duration_since(tokio::time::Instant::now())
+        else {
+            break;
+        };
+        if let Ok(Some(doc)) = tokio::time::timeout(
+            remaining,
+            fetch_json_best_effort(&candidate, "resource_metadata", allow_loopback),
+        )
+        .await
         {
             if !prm_resource_matches_server(&doc, server_url) {
                 tracing::debug!(
@@ -973,8 +981,15 @@ async fn discover_oauth_metadata_pinned(
     let as_candidates = auth_server_metadata_urls(&auth_server_base);
     let mut discovered: Option<Value> = None;
     for url in as_candidates {
-        if let Some(doc) =
-            fetch_json_best_effort(&url, "authorization_server_metadata", allow_loopback).await
+        let Some(remaining) = discovery_deadline.checked_duration_since(tokio::time::Instant::now())
+        else {
+            break;
+        };
+        if let Ok(Some(doc)) = tokio::time::timeout(
+            remaining,
+            fetch_json_best_effort(&url, "authorization_server_metadata", allow_loopback),
+        )
+        .await
             && (doc["authorization_endpoint"].as_str().is_some()
                 || doc["token_endpoint"].as_str().is_some())
             && issuer_matches_base(&doc, &auth_server_base)

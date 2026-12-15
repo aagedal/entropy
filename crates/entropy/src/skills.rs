@@ -318,12 +318,13 @@ pub fn save_skill_in(
         return Err(err).with_context(|| format!("writing {}", path.display()));
     }
 
+    let canonical_path = std::fs::canonicalize(&path).unwrap_or(path);
     Ok(Skill {
         name: slug,
         description: desc,
         instructions: body.to_string(),
         scope,
-        path,
+        path: canonical_path,
     })
 }
 
@@ -481,11 +482,18 @@ pub fn format_skill_index(skills: &[Skill], workspace_root: &Path) -> String {
     let total = skills.len();
 
     for skill in skills.iter().take(MAX_INDEXED_SKILLS) {
-        let canon_path = std::fs::canonicalize(&skill.path).unwrap_or_else(|_| skill.path.clone());
-        let raw_display_path = canon_path
+        let raw_display_path = skill
+            .path
             .strip_prefix(&canon_root)
+            .or_else(|_| skill.path.strip_prefix(workspace_root))
             .map(|p| p.display().to_string().replace('\\', "/"))
-            .unwrap_or_else(|_| skill.path.display().to_string());
+            .unwrap_or_else(|_| {
+                std::fs::canonicalize(&skill.path)
+                    .ok()
+                    .and_then(|c| c.strip_prefix(&canon_root).ok().map(Path::to_path_buf))
+                    .map(|p| p.display().to_string().replace('\\', "/"))
+                    .unwrap_or_else(|| skill.path.display().to_string())
+            });
         let display_path = sanitize_index_inline(&raw_display_path);
         let name = sanitize_index_inline(&skill.name);
         let desc = truncate_skill_desc(&skill.description, 100);

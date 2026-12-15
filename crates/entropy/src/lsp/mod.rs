@@ -250,7 +250,6 @@ struct LspShared {
     active_progress: std::sync::Mutex<HashMap<String, std::time::Instant>>,
     position_encoding: AtomicU8,
     child: std::sync::Mutex<Option<Child>>,
-    #[cfg(unix)]
     child_pid: Option<u32>,
     canon_workspace_root: PathBuf,
     raw_workspace_root: Option<PathBuf>,
@@ -326,11 +325,14 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
+type DocLock = Arc<Mutex<Option<SyncedDocState>>>;
+
 struct LspClient {
     writer_tx: mpsc::Sender<Vec<u8>>,
     next_id: AtomicU64,
     shared: Arc<LspShared>,
-    doc_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<Option<SyncedDocState>>>>>,
+    doc_access_seq: AtomicU64,
+    doc_locks: std::sync::Mutex<HashMap<String, (u64, DocLock)>>,
     reader_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
@@ -372,19 +374,40 @@ fn mark_client_dead(shared: &LspShared, reason: &str) {
     if !shared.killed.swap(true, Ordering::AcqRel) {
         let mut child_opt = shared.child.lock().unwrap_or_else(|e| e.into_inner()).take();
         #[cfg(unix)]
-        if let Some(pid) = shared.child_pid
-            && pid > 0
         {
-            // SAFETY: `pid` is the process-group leader created via `process_group(0)` on spawn,
-            // and `child_opt` has not yet been dropped/reaped so the PID cannot have been recycled.
-            unsafe {
-                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            crate::tools::kill_process_group(shared.child_pid);
+            if let Some(ref mut child) = child_opt {
+                let _ = child.start_kill();
+            }
+            drop(child_opt);
+        }
+        #[cfg(windows)]
+        {
+            let pid = shared.child_pid;
+            if let Some(ref mut child) = child_opt {
+                let _ = child.start_kill();
+            }
+            if pid.is_some_and(|p| p > 0) {
+                // Keep `child_opt` alive until `taskkill /T /F /PID` completes so the PID
+                // cannot be recycled while terminating grandchild server processes, without
+                // blocking Tokio async workers.
+                let _ = std::thread::Builder::new()
+                    .name("entropy-lsp-kill".into())
+                    .spawn(move || {
+                        crate::tools::kill_process_group(pid);
+                        drop(child_opt);
+                    });
+            } else {
+                drop(child_opt);
             }
         }
-        if let Some(ref mut child) = child_opt {
-            let _ = child.start_kill();
+        #[cfg(not(any(unix, windows)))]
+        {
+            if let Some(ref mut child) = child_opt {
+                let _ = child.start_kill();
+            }
+            drop(child_opt);
         }
-        drop(child_opt);
     }
     shared.dead_notify.notify_waiters();
     shared.diag_notify.notify_waiters();
@@ -423,7 +446,6 @@ impl LspClient {
         }
         let mut child = crate::tools::spawn_tokio_command(&mut cmd)
             .with_context(|| format!("failed to spawn LSP server `{}`", cfg.command))?;
-        #[cfg(unix)]
         let child_pid = child.id();
         let mut stdin = child.stdin.take().context("LSP server missing stdin")?;
         let stdout = child.stdout.take().context("LSP server missing stdout")?;
@@ -441,7 +463,6 @@ impl LspClient {
             active_progress: std::sync::Mutex::new(HashMap::new()),
             position_encoding: AtomicU8::new(PositionEncoding::Utf16.to_u8()),
             child: std::sync::Mutex::new(Some(child)),
-            #[cfg(unix)]
             child_pid,
             canon_workspace_root: lexical_normalize_path(workspace_root),
             raw_workspace_root: raw_workspace_root.map(lexical_normalize_path),
@@ -718,6 +739,7 @@ impl LspClient {
             writer_tx,
             next_id: AtomicU64::new(1),
             shared,
+            doc_access_seq: AtomicU64::new(1),
             doc_locks: std::sync::Mutex::new(HashMap::new()),
             reader_task,
             writer_task,
@@ -976,18 +998,45 @@ impl LspClient {
 
         // Acquire only a per-URI lock across metadata/open/read/notify so concurrent callers on
         // the same file never race V1/V2 snapshots, while unrelated files never serialize on each
-        // other's disk reads or LSP writes.
-        let doc_lock = {
+        // other's disk reads or LSP writes. When evicting oldest idle entries, emit
+        // `textDocument/didClose` so language servers don't leak open buffers or reject a later
+        // `textDocument/didOpen`.
+        let access_seq = self.doc_access_seq.fetch_add(1, Ordering::Relaxed);
+        let (doc_lock, evicted_docs) = {
             let mut locks = self.doc_locks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut evicted: Vec<(String, DocLock)> = Vec::new();
             if !locks.contains_key(&uri) && locks.len() >= MAX_TRACKED_DIAGNOSTIC_URIS {
-                locks.retain(|_, v| Arc::strong_count(v) > 1);
+                let mut idle: Vec<(u64, String)> = locks
+                    .iter()
+                    .filter(|(_, (_, lock))| Arc::strong_count(lock) == 1)
+                    .map(|(k, (seq, _))| (*seq, k.clone()))
+                    .collect();
+                idle.sort_unstable_by_key(|(seq, _)| *seq);
+                let evict_count = (locks.len() / 4).max(1).min(idle.len());
+                for (_, old_uri) in idle.into_iter().take(evict_count) {
+                    if let Some((_, old_lock)) = locks.remove(&old_uri) {
+                        evicted.push((old_uri, old_lock));
+                    }
+                }
             }
-            Arc::clone(
-                locks
-                    .entry(uri.clone())
-                    .or_insert_with(|| Arc::new(Mutex::new(None))),
-            )
+            let entry = locks
+                .entry(uri.clone())
+                .or_insert_with(|| (access_seq, Arc::new(Mutex::new(None))));
+            entry.0 = access_seq;
+            (Arc::clone(&entry.1), evicted)
         };
+        for (old_uri, old_lock) in evicted_docs {
+            if let Ok(guard) = old_lock.try_lock()
+                && guard.is_some()
+            {
+                let _ = self
+                    .notify(
+                        "textDocument/didClose",
+                        json!({ "textDocument": { "uri": old_uri } }),
+                    )
+                    .await;
+            }
+        }
         let mut doc_state = doc_lock.lock().await;
         let prev_rev = self.revision_of(&uri);
 
@@ -1302,7 +1351,7 @@ impl LspManager {
         })
     }
 
-    async fn is_active_async(&self) -> bool {
+    pub(crate) async fn is_active_async(&self) -> bool {
         if self.configured.values().any(|s| !s.disabled) {
             return true;
         }
@@ -1721,16 +1770,13 @@ impl LspManager {
             let Ok(diag_guard) = client.shared.diagnostics.lock() else {
                 continue;
             };
-            for (uri, entry) in diag_guard.iter() {
-                let rel = file_uri_to_path(uri)
-                    .map(|p| {
-                        display_rel_path_cached(
-                            &self.canonical_workspace_root,
-                            self.raw_workspace_root.as_deref(),
-                            &p,
-                        )
-                    })
-                    .unwrap_or_else(|| uri.to_string());
+            for (key, entry) in diag_guard.iter() {
+                let path = file_uri_to_path(key).unwrap_or_else(|| PathBuf::from(key));
+                let rel = display_rel_path_cached(
+                    &self.canonical_workspace_root,
+                    self.raw_workspace_root.as_deref(),
+                    &path,
+                );
                 for diag in &entry.items {
                     if diag.severity <= 2 {
                         collected.push((rel.clone(), diag.clone()));

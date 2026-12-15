@@ -511,6 +511,8 @@ pub struct Workspace {
     edit_mode: EditMode,
     /// Additional custom secret environment variable names to mask in tool outputs.
     secret_env_vars: Vec<String>,
+    /// Literal secret values configured directly in `config.toml` to mask in tool outputs.
+    direct_secrets: Vec<String>,
     /// Lazily cached fallback [`SecretMasker`] used when callers omit an explicit masker.
     fallback_secret_masker: OnceLock<crate::secrets::SecretMasker>,
     edits: bool,
@@ -565,6 +567,7 @@ impl Workspace {
             block_anchor_threshold: edit::DEFAULT_BLOCK_ANCHOR_THRESHOLD,
             edit_mode: EditMode::Replace,
             secret_env_vars: Vec::new(),
+            direct_secrets: Vec::new(),
             fallback_secret_masker: OnceLock::new(),
             edits,
             bash_only: false,
@@ -620,6 +623,25 @@ impl Workspace {
 
     pub fn secret_env_vars(&self) -> &[String] {
         &self.secret_env_vars
+    }
+
+    /// Registers literal secret values (e.g. from [`crate::secrets::collect_config_direct_secrets`])
+    /// to mask in tool outputs and transcripts.
+    pub fn with_direct_secrets(mut self, secrets: impl IntoIterator<Item = String>) -> Self {
+        for s in secrets {
+            let trimmed = s.trim();
+            if trimmed.len() >= crate::secrets::MIN_MASKABLE_SECRET_LEN
+                && !self.direct_secrets.iter().any(|v| v == trimmed)
+            {
+                self.direct_secrets.push(trimmed.to_string());
+            }
+        }
+        self.fallback_secret_masker = OnceLock::new();
+        self
+    }
+
+    pub fn direct_secrets(&self) -> &[String] {
+        &self.direct_secrets
     }
 
     /// Configures the session read-deduplication window on this workspace's [`FileReadTracker`].
@@ -1118,9 +1140,14 @@ impl Workspace {
                                 }
                             } else {
                                 let fallback = self.fallback_secret_masker.get_or_init(|| {
+                                    let extra: Vec<(&str, &str)> = self
+                                        .direct_secrets
+                                        .iter()
+                                        .map(|s| ("CONFIG_SECRET", s.as_str()))
+                                        .collect();
                                     crate::secrets::SecretMasker::from_provider_env(
                                         &self.secret_env_vars,
-                                        &[],
+                                        &extra,
                                     )
                                 });
                                 if let std::borrow::Cow::Owned(masked) = fallback.mask(&text) {
@@ -3269,19 +3296,30 @@ impl Workspace {
         snap: GitBashSnapshot,
         ckpt: Arc<CheckpointRecorder>,
     ) {
+        const MAX_BG_SNAPSHOT_ENTRIES: usize = 16;
+        const MAX_BG_SNAPSHOT_TOTAL_BYTES: usize = 64 * 1024 * 1024;
         let seq = self.bg_git_snapshot_seq.fetch_add(1, Ordering::Relaxed);
         let mut map = self
             .bg_git_snapshots
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !map.contains_key(&bg_id)
-            && map.len() >= 16
-            && let Some(oldest) = map
+        map.remove(&bg_id);
+        let incoming_bytes = snap.total_bytes();
+        let mut current_bytes: usize = map.values().map(|e| e.snap.total_bytes()).sum();
+        while !map.is_empty()
+            && (map.len() >= MAX_BG_SNAPSHOT_ENTRIES
+                || current_bytes.saturating_add(incoming_bytes) > MAX_BG_SNAPSHOT_TOTAL_BYTES)
+        {
+            let Some(oldest) = map
                 .iter()
                 .min_by_key(|(_, entry)| entry.seq)
                 .map(|(id, _)| id.clone())
-        {
-            map.remove(&oldest);
+            else {
+                break;
+            };
+            if let Some(removed) = map.remove(&oldest) {
+                current_bytes = current_bytes.saturating_sub(removed.snap.total_bytes());
+            }
         }
         map.insert(bg_id, BgGitSnapshotEntry { seq, snap, ckpt });
     }
@@ -3328,17 +3366,32 @@ struct BgGitSnapshotEntry {
 /// Maximum number of pre-dirty, pre-untracked, or post-changed paths captured per `bash` call.
 const MAX_BASH_CHECKPOINT_FILES: usize = 256;
 
+struct PreFileSnapshot {
+    bytes: Vec<u8>,
+    mtime: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+}
+
 /// Pre-bash Git working-tree snapshot used to capture file edits, deletions, and creations made
 /// by shell commands into [`CheckpointRecorder`] so `/undo` and `/rewind` revert `bash` changes too.
 struct GitBashSnapshot {
     git_root: PathBuf,
     canon_workspace: PathBuf,
+    snapshot_started_at: std::time::SystemTime,
     pre_dirty: HashSet<String>,
     pre_untracked: HashSet<String>,
-    /// Pre-bash file bytes for already-dirty and pre-existing untracked files.
+    /// Pre-bash file bytes and stat metadata for already-dirty and pre-existing untracked files.
     /// Kept in memory until `bash` finishes and only committed to [`CheckpointRecorder`]
     /// if the file's on-disk contents actually changed or disappeared.
-    pre_file_bytes: HashMap<String, Vec<u8>>,
+    pre_file_bytes: HashMap<String, PreFileSnapshot>,
+    total_pre_bytes: usize,
+}
+
+impl GitBashSnapshot {
+    fn total_bytes(&self) -> usize {
+        self.total_pre_bytes
+    }
 }
 
 fn find_enclosing_git_root(start: &Path) -> Option<PathBuf> {
@@ -3596,12 +3649,11 @@ async fn read_git_head_blobs_bounded_batch(
     results
 }
 
-fn read_regular_checkpoint_bytes(path: &Path) -> Option<Vec<u8>> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES {
+fn read_regular_checkpoint_with_meta(path: &Path) -> Option<(Vec<u8>, std::fs::Metadata)> {
+    let (file, meta) = crate::fs_util::open_regular_file_nonblocking_with_meta(path, true).ok()?;
+    if meta.len() > crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES {
         return None;
     }
-    let file = open_regular_file_nonblocking(path, true).ok()?;
     let max = crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES as usize;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max));
     let mut limited = std::io::Read::take(file, crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES + 1);
@@ -3609,7 +3661,11 @@ fn read_regular_checkpoint_bytes(path: &Path) -> Option<Vec<u8>> {
     if buf.len() as u64 > crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES {
         return None;
     }
-    Some(buf)
+    Some((buf, meta))
+}
+
+fn read_regular_checkpoint_bytes(path: &Path) -> Option<Vec<u8>> {
+    read_regular_checkpoint_with_meta(path).map(|(b, _)| b)
 }
 
 /// Aggregate byte cap on pre-existing dirty/untracked files snapshotted in memory per `bash`
@@ -3639,8 +3695,9 @@ async fn capture_git_bash_snapshot(
     );
     candidates.extend(pre_dirty.iter().take(MAX_BASH_CHECKPOINT_FILES).cloned());
     candidates.extend(pre_untracked.iter().take(MAX_BASH_CHECKPOINT_FILES).cloned());
+    let snapshot_started_at = std::time::SystemTime::now();
     let git_root_for_read = git_root.clone();
-    let pre_file_bytes = tokio::task::spawn_blocking(move || {
+    let (pre_file_bytes, total_pre_bytes) = tokio::task::spawn_blocking(move || {
         let mut map = HashMap::with_capacity(candidates.len());
         let mut total_bytes = 0usize;
         for rel in candidates {
@@ -3651,24 +3708,39 @@ async fn capture_git_bash_snapshot(
             if total_bytes >= MAX_BASH_CHECKPOINT_TOTAL_BYTES {
                 break;
             }
-            if let Some(bytes) = read_regular_checkpoint_bytes(&full_path) {
+            if let Some((bytes, meta)) = read_regular_checkpoint_with_meta(&full_path) {
                 if total_bytes.saturating_add(bytes.len()) > MAX_BASH_CHECKPOINT_TOTAL_BYTES {
                     continue;
                 }
                 total_bytes += bytes.len();
-                map.insert(rel, bytes);
+                #[cfg(unix)]
+                let dev_ino = {
+                    use std::os::unix::fs::MetadataExt as _;
+                    (meta.dev(), meta.ino())
+                };
+                map.insert(
+                    rel,
+                    PreFileSnapshot {
+                        bytes,
+                        mtime: meta.modified().ok(),
+                        #[cfg(unix)]
+                        dev_ino,
+                    },
+                );
             }
         }
-        map
+        (map, total_bytes)
     })
     .await
     .ok()?;
     Some(GitBashSnapshot {
         git_root,
         canon_workspace,
+        snapshot_started_at,
         pre_dirty,
         pre_untracked,
         pre_file_bytes,
+        total_pre_bytes,
     })
 }
 
@@ -3685,9 +3757,11 @@ async fn record_git_bash_changes(
     let GitBashSnapshot {
         git_root,
         canon_workspace: _,
+        snapshot_started_at,
         pre_dirty,
         pre_untracked,
         pre_file_bytes,
+        total_pre_bytes: _,
     } = snap;
 
     let untracked_candidates: Vec<String> = post_untracked
@@ -3709,6 +3783,9 @@ async fn record_git_bash_changes(
     // Tokio worker threads never block on up to 512+ `symlink_metadata` / read calls, and
     // move `pre_file_bytes` directly without deep-cloning every dirty file's contents.
     let git_root_for_fs = git_root.clone();
+    let racy_cutoff = snapshot_started_at
+        .checked_sub(std::time::Duration::from_secs(2))
+        .unwrap_or(std::time::UNIX_EPOCH);
     let (changed_pre, new_untracked_files, dirty_regular_or_missing) =
         tokio::task::spawn_blocking(move || {
             let mut changed_pre = Vec::new();
@@ -3718,12 +3795,31 @@ async fn record_git_bash_changes(
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
                     Err(_) => false,
                     Ok(meta) if !meta.is_file() => true,
-                    Ok(meta) if meta.len() != before.len() as u64 => true,
-                    Ok(_) => read_regular_checkpoint_bytes(&path)
-                        .is_none_or(|after| after != before),
+                    Ok(meta) if meta.len() != before.bytes.len() as u64 => true,
+                    Ok(meta) => {
+                        let stat_unchanged = before.mtime.is_some_and(|pre_mt| {
+                            meta.modified().ok() == Some(pre_mt) && pre_mt < racy_cutoff
+                        }) && {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::MetadataExt as _;
+                                (meta.dev(), meta.ino()) == before.dev_ino
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                true
+                            }
+                        };
+                        if stat_unchanged {
+                            false
+                        } else {
+                            read_regular_checkpoint_bytes(&path)
+                                .is_none_or(|after| after != before.bytes)
+                        }
+                    }
                 };
                 if modified {
-                    changed_pre.push((path, before));
+                    changed_pre.push((path, before.bytes));
                 }
             }
 
@@ -4197,20 +4293,25 @@ fn read_bounded_contained_file_into(
     use std::io::Read as _;
 
     scratch.clear();
+    if scratch.capacity() > 256 * 1024 {
+        scratch.shrink_to(64 * 1024);
+    }
     let Ok(canon) = std::fs::canonicalize(path) else {
         return false;
     };
     if !allowed_roots.iter().any(|r| canon.starts_with(r)) {
         return false;
     }
-    let Ok(file) = open_regular_file_nonblocking(&canon, true) else {
-        return false;
-    };
-    let Ok(meta) = file.metadata() else {
+    let Ok((file, meta)) = crate::fs_util::open_regular_file_nonblocking_with_meta(&canon, true)
+    else {
         return false;
     };
     if meta.len() > max_bytes {
         return false;
+    }
+    let hint = (meta.len() as usize).min(max_bytes as usize);
+    if scratch.capacity() < hint {
+        scratch.reserve(hint - scratch.len());
     }
     if file.take(max_bytes + 1).read_to_end(scratch).is_err() {
         scratch.clear();
@@ -4221,15 +4322,6 @@ fn read_bounded_contained_file_into(
         return false;
     }
     true
-}
-
-fn read_bounded_contained_file(
-    path: &Path,
-    allowed_roots: &[PathBuf],
-    max_bytes: u64,
-) -> Option<Vec<u8>> {
-    let mut buf = Vec::new();
-    read_bounded_contained_file_into(path, allowed_roots, max_bytes, &mut buf).then_some(buf)
 }
 
 fn list_dir(resolver: &PathResolver, dir: &Path, byte_budget: usize) -> Result<String, String> {
@@ -4387,19 +4479,20 @@ fn outline_dir(
             shown_files += 1;
         }
     } else {
+        let mut scratch: Vec<u8> = Vec::new();
         for (idx, file) in files.iter().enumerate().skip(start_idx) {
             if *cancel.borrow() {
                 return Err("outline cancelled".into());
             }
             let shown = resolver.show(file);
-            let Some(bytes) = read_bounded_contained_file(file, &allowed_roots, MAX_READ_FILE)
-            else {
-                continue;
-            };
-            if bytes[..bytes.len().min(8000)].contains(&0) {
+            if !read_bounded_contained_file_into(file, &allowed_roots, MAX_READ_FILE, &mut scratch)
+            {
                 continue;
             }
-            let text = String::from_utf8_lossy(&bytes);
+            if scratch[..scratch.len().min(8000)].contains(&0) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&scratch);
             let line_count = text.lines().count();
             let mut entry = format!("{shown} ({line_count}L)\n");
             if let Some(summary) = super::outline::compact_file_summary(file, &text, 10) {
@@ -4893,9 +4986,11 @@ mod workspace_unit_tests {
         let mk_snap = || GitBashSnapshot {
             git_root: dir.clone(),
             canon_workspace: dir.clone(),
+            snapshot_started_at: std::time::SystemTime::now(),
             pre_dirty: HashSet::new(),
             pre_untracked: HashSet::new(),
             pre_file_bytes: HashMap::new(),
+            total_pre_bytes: 0,
         };
 
         for i in 0..18 {

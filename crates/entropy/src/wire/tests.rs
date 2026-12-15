@@ -4605,3 +4605,22 @@ fn standalone_xml_function_extractor_skips_unmatched_opener_before_valid_call() 
     assert_eq!(calls[0].name, "read");
     assert!(cleaned.contains("Discussing <function=unknown> earlier."), "{cleaned}");
 }
+
+#[test]
+fn anthropic_and_responses_sse_surface_untyped_error_frames() {
+    let raw = br#"data: {"error":{"type":"overloaded_error","message":"upstream overloaded"}}"#;
+
+    let mut a_reply = StreamReply::default();
+    let mut a_calls = Vec::new();
+    let mut a_state = anthropic::AnthropicStreamState::default();
+    let a_err = anthropic::consume_anthropic_sse(raw, &mut a_reply, &mut a_calls, &mut a_state)
+        .unwrap_err();
+    assert!(a_err.to_string().contains("upstream overloaded"), "{a_err:#}");
+
+    let mut r_reply = StreamReply::default();
+    let mut r_calls = Vec::new();
+    let mut r_state = responses::ResponsesStreamState::default();
+    let r_err = responses::consume_responses_sse(raw, &mut r_reply, &mut r_calls, &mut r_state)
+        .unwrap_err();
+    assert!(r_err.to_string().contains("upstream overloaded"), "{r_err:#}");
+}
