@@ -1595,6 +1595,9 @@ fn build_acp_session(
         if let Some(edit_mode) = cfg.cli_overrides.edit_mode {
             eff_cfg.edit_mode = Some(edit_mode);
         }
+        if let Some(timeout) = cfg.cli_overrides.stream_idle_timeout_secs {
+            eff_cfg.stream_idle_timeout_secs = Some(timeout);
+        }
         let eff_approvals = stricter_approval_policy(
             eff_cfg.approval_policy().unwrap_or(ApprovalPolicy::Commands),
             cfg.approvals,

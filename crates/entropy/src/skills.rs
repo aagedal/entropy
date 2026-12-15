@@ -569,7 +569,7 @@ pub async fn draft_skill(
         goal.trim()
     );
 
-    let client = crate::wire::short_http_client();
+    let client = crate::wire::short_http_client_for_endpoint(endpoint);
     let raw_str = crate::wire::complete_text(
         &client,
         endpoint,

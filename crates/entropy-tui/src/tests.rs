@@ -334,6 +334,34 @@ fn connect_spec_uses_same_host_config_key_and_restricts_openai_host_fallback() {
         None,
     );
     assert!(other_spec.api_key.is_none());
+
+    // CLI `--stream-idle-timeout` parses both positive values and `0` (disabled), and overrides profiles.
+    let cli_custom = Cli::try_parse_from(["entropy", "--stream-idle-timeout", "1200"]).unwrap();
+    assert_eq!(cli_custom.stream_idle_timeout, Some(1200));
+    let cli_disabled = Cli::try_parse_from(["entropy", "--stream-idle-timeout", "0"]).unwrap();
+    assert_eq!(cli_disabled.stream_idle_timeout, Some(0));
+
+    let mut prof_cfg = EntropyConfig::default();
+    prof_cfg.profiles.insert(
+        "ollama".into(),
+        entropy::ProfileConfig {
+            provider: Some("ollama".into()),
+            stream_idle_timeout_secs: Some(300),
+            ..Default::default()
+        },
+    );
+    let overridden = ConnectionSpec::from_cli_and_config(
+        &prof_cfg,
+        Some("ollama".into()),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .with_stream_idle_timeout_override(Some(1800));
+    assert_eq!(overridden.stream_idle_timeout_secs, Some(1800));
 }
 
 #[tokio::test]

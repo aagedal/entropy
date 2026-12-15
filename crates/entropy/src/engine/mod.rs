@@ -488,7 +488,8 @@ pub struct ModelEndpoint {
     /// Optional explicit wire protocol override (prevents proxied/custom URLs from falling back
     /// to URL-heuristic misclassification, e.g. proxied `GoogleGenAi` endpoints).
     pub wire: Option<crate::models::WireProtocol>,
-    /// Optional SSE idle timeout override in seconds (defaults to provider-aware 180s or 600s for DeepSeek/Gemini).
+    /// Optional SSE idle timeout override in seconds (`0` disables the idle timeout; defaults to
+    /// 300s, 600s for DeepSeek/Gemini or local `>=250k` windows, and 900s for local `>=500k`).
     pub stream_idle_timeout_secs: Option<u64>,
     /// Optional sampling parameters (`temperature`, `top_p`) and provider-specific `extra_body` fields.
     pub request_overrides: crate::models::RequestOverrides,
@@ -546,9 +547,10 @@ impl ModelEndpoint {
         self
     }
 
-    /// Sets an explicit SSE idle timeout override in seconds.
+    /// Sets an explicit SSE idle timeout override in seconds (`0` disables the idle timeout;
+    /// non-zero values are clamped to at least 10 seconds).
     pub fn with_stream_idle_timeout_secs(mut self, secs: u64) -> Self {
-        self.stream_idle_timeout_secs = Some(secs.max(10));
+        self.stream_idle_timeout_secs = Some(if secs == 0 { 0 } else { secs.max(10) });
         self
     }
 
@@ -558,13 +560,17 @@ impl ModelEndpoint {
         self
     }
 
-    /// Returns the effective SSE idle timeout for this endpoint.
+    /// Returns the effective SSE idle timeout for this endpoint (`Duration::ZERO` means disabled).
     ///
     /// Scales automatically for large-context local endpoints (`>= 250k` -> 600s, `>= 500k` -> 900s)
     /// where long RAM-offloaded prefills can take several minutes before emitting the first token.
     pub fn effective_idle_timeout(&self) -> Duration {
         if let Some(secs) = self.stream_idle_timeout_secs {
-            return Duration::from_secs(secs.max(10));
+            return if secs == 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(secs.max(10))
+            };
         }
         let base = crate::models::default_stream_idle_timeout(&self.completions_url, &self.model);
         if crate::models::is_local_url(&self.completions_url) {

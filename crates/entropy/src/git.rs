@@ -2309,7 +2309,7 @@ async fn complete_short(
     user: &str,
     max_tokens: u32,
 ) -> anyhow::Result<String> {
-    let client = crate::wire::short_http_client();
+    let client = crate::wire::short_http_client_for_endpoint(endpoint);
     crate::wire::complete_text(&client, endpoint, system, user, max_tokens, Some(0.2)).await
 }
 

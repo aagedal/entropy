@@ -1,0 +1,71 @@
+# Terminal UI, Keybindings & Workflows
+
+`entropy` (`crates/entropy-tui`) is a fast `ratatui` terminal frontend that launches in milliseconds without blocking on network probes, file scans, or MCP connections—start typing immediately and prompts dispatch automatically once connected.
+
+---
+
+## Modes & Controls
+
+- **Build vs. Plan mode** (`Shift+Tab`, `/plan`, `/build`): Plan mode disables file edits and shell execution for safe exploration and architecture design. Optionally pin separate profiles per mode via `[modes]` in `config.toml`.
+- **Minimal Context mode** (`/minimal`, `--minimal`): Opt-in single-tool (`bash`-only) mode with catastrophic and recursive `rm` safety guards intact.
+- **Autonomous Goal mode** (`/goal <objective>`): Persisted 250-step autonomous loop with completion/blocked verification nudges (`/goal status`, `/goal clear`).
+- **Reasoning effort** (`/think auto|off|low|medium|high|xhigh`, `/think first <level>`, `/think summary <mode>`): Control thinking budgets on cloud and local reasoning models.
+- **Live themes** (`/theme`): Interactive live-preview picker with `dark`, `tokyo`, `catppuccin`, `gruvbox`, `synthwave`, `nord`, `rose-pine`, `light`, `ansi`, and `mono`.
+
+---
+
+## Sessions, Navigation & Checkpoints
+
+- **Tree-view session navigator (`/sessions`)** & **cross-session full-text search (`/search`)**: Search across titles, messages, tool outputs, and compaction summaries.
+- **Resume, fork & handoff**:
+  - `/continue` (or `-c`): Resume the latest workspace session with crash-safe tool reconciliation.
+  - `/fork`: Branch the current conversation into a new session.
+  - `/handoff`: Create a linked-child session handoff with carried context.
+- **Per-turn file checkpoints**: Persisted across restarts (including async Git snapshots around `bash` commands):
+  - `/undo`, `/redo`, and `Esc×2` (`/rewind`).
+- **Workspace switching (`/cd <dir>`)**: Switch project directories mid-session with directory autocomplete and full security-boundary isolation (resets workspace trust, approvals, and workspace-scoped MCP/LSP servers).
+- **Inspect & copy**:
+  - `/status`: Tabbed status overview with quick hotkeys (`[p]` provider, `[m]` model, `[t]` theme, `[e]` edit config with live hot-reload).
+  - `/context`: Stacked-bar token breakdown modal.
+  - `/copy` (`Alt+C` / `F5`) & mouse drag/double/triple-click selection for copying messages, code blocks, or tool outputs.
+  - `--inline` (or `Opt+R` / `Alt+R`): Inline viewport preserving native terminal scrollback.
+
+---
+
+## Git & GitHub Workflow
+
+- Header badge shows current branch and dirty state.
+- `/diff`: Side-by-side split-pane diff viewer.
+- `/review [staged|base] [focus]`: Isolated read-only sub-agent code review (zero base prompt cost).
+- `/commit [msg]`: Commit changes (drafts a commit message with the active model when omitted).
+- `/push`, `/pr [--draft] [title]`, and `/git`: Push branches, draft/open GitHub PRs, and run quick git helpers.
+
+---
+
+## Memory, Instructions, Skills & Custom Agents
+
+- **Hierarchical instructions**: Automatically loads `AGENTS.md` / `CLAUDE.md` top-down from repo root to `cwd` (plus `.entropy/SYSTEM.md`) and lazily injects subdirectory instruction files on first file access.
+- **Project memory (`/memory`, `/learn [focus]`)**: Curates concise durable project notes in `.entropy/MEMORY.md` (capped at 3k chars; 0 tokens when absent).
+- **Skills (`SKILL.md`)**: Progressive-disclosure skill index with on-demand loading and `/` autocomplete. Migrate skills/MCP configs from Claude Code, Codex CLI, Pi, or OpenCode via `/import`.
+- **Custom Markdown agents (`/agent`)**: Define project (`.entropy/agents/*.md`) or global custom agent personas.
+- **Multimodal input**: Attach images via `--image <PATH>`, `/attach`, or `Ctrl+V` clipboard paste across all 4 wire adapters.
+- **Context mentions**: Type `@` in the composer for fuzzy workspace file autocomplete plus `@diff`, `@staged`, `@problems`, and `@git:<ref>`.
+
+---
+
+## Common Shortcuts
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Shift+Tab` | Toggle Plan / Build mode |
+| `Opt+P` / `Alt+P` *(or `F2`)* | Switch provider / profile (`/provider`) |
+| `Opt+M` / `Alt+M` *(or `F3`)* | Switch model (`/model`) |
+| `Opt+Enter` / `Alt+Enter` | Queue mid-turn steer / follow-up |
+| `Ctrl+T` | Toggle reasoning / thinking blocks |
+| `Ctrl+E` | Expand / collapse tool cards |
+| `Ctrl+A` | Open sub-agent monitor & patch review |
+| `Ctrl+F` | Search in transcript |
+| `Ctrl+R` | Reverse prompt history search |
+| `Ctrl+V` | Paste clipboard image |
+| `Alt+C` / `F5` | Open `/copy` picker |
+| `Esc×2` | Rewind to an earlier turn checkpoint (`/rewind`) |

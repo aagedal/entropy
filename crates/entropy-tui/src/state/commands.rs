@@ -241,6 +241,9 @@ impl AppState {
         if let Some(edit_mode) = self.cli_overrides.edit_mode {
             merged.edit_mode = Some(edit_mode);
         }
+        if let Some(timeout) = self.cli_overrides.stream_idle_timeout_secs {
+            merged.stream_idle_timeout_secs = Some(timeout);
+        }
 
         let prev_sandbox_paths = self.config.sandbox_writable_paths.clone();
         let had_config_approvals = self.config.approval_policy().is_some();
@@ -323,7 +326,10 @@ impl AppState {
             .filter(|p| merged.profile.as_deref() != Some(*p));
         let resolved = merged.resolve_endpoint(cli_profile, None);
         self.connection.cache_warming = resolved.cache_warming.unwrap_or_default();
-        self.connection.stream_idle_timeout_secs = resolved.stream_idle_timeout_secs;
+        self.connection.stream_idle_timeout_secs = self
+            .cli_overrides
+            .stream_idle_timeout_secs
+            .or(resolved.stream_idle_timeout_secs);
         self.connection.first_step_effort = resolved.first_step_effort;
         if let Some(rs) = resolved.reasoning_summary {
             self.connection.reasoning_summary = rs;

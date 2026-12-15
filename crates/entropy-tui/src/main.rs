@@ -172,6 +172,14 @@ struct Cli {
     #[arg(long, env = "ENTROPY_CONTEXT_WINDOW")]
     context: Option<u64>,
 
+    /// Idle timeout in seconds waiting for model response headers or SSE chunks (0 disables; default 300s).
+    #[arg(
+        long = "stream-idle-timeout",
+        env = "ENTROPY_STREAM_IDLE_TIMEOUT_SECS",
+        value_name = "SECS"
+    )]
+    stream_idle_timeout: Option<u64>,
+
     /// Reasoning / thinking budget: auto (server default), off, low, medium, or high.
     #[arg(long, value_enum, env = "ENTROPY_THINK")]
     think: Option<ThinkArg>,
@@ -549,6 +557,7 @@ async fn main() -> anyhow::Result<()> {
         model: cli.model.clone(),
         context: cli.context,
         think: cli.think.map(Into::into),
+        stream_idle_timeout_secs: cli.stream_idle_timeout,
         approvals: cli.approvals.map(Into::into),
         sandbox: cli.sandbox.map(Into::into),
         check: cli.check.clone(),
@@ -576,6 +585,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(mode) = cli.edit_mode {
         config.edit_mode = Some(mode.into());
     }
+    if let Some(timeout) = cli.stream_idle_timeout {
+        config.stream_idle_timeout_secs = Some(timeout);
+    }
 
     let spec = ConnectionSpec::from_cli_and_config(
         &config,
@@ -586,7 +598,8 @@ async fn main() -> anyhow::Result<()> {
         cli.model,
         cli.context,
         cli.think.map(Into::into),
-    );
+    )
+    .with_stream_idle_timeout_override(cli.stream_idle_timeout);
     let minimal_active =
         config.minimal_context == Some(true) && !cli.plan && !cli.no_bash && !cli.no_edits;
     let base_approvals: ApprovalPolicy = cli

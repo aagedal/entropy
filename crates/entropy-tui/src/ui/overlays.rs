@@ -2485,9 +2485,16 @@ fn draw_status_overlay(
             ));
             lines.push(kv_hint(
                 "Idle timeout",
-                format!("{}s", ep.effective_idle_timeout().as_secs()),
+                {
+                    let d = ep.effective_idle_timeout();
+                    if d.is_zero() {
+                        "disabled".into()
+                    } else {
+                        format!("{}s", d.as_secs())
+                    }
+                },
                 c_surface_fg(),
-                "config.toml: stream_idle_timeout_secs ([e])",
+                "--stream-idle-timeout · config.toml: stream_idle_timeout_secs ([e])",
             ));
             lines.push(kv_hint(
                 "Cache warming",

@@ -3,126 +3,126 @@
 A lean, local-model-first coding agent harness and terminal UI written in Rust.
 
 Entropy keeps base prompt + tool schema overhead under **~850 tokens** so local models retain nearly their entire context window, while providing both:
-- **`entropy`** (`crates/entropy`) — a standalone, UI-agnostic Rust library crate embeddable in host applications (such as [Agent Superviser](https://github.com/aagedal/Aagedal_Agent_Superviser)) with pluggable sandboxes (`CommandRunner`), path mappers, event sinks, sub-agent observers, and MCP/custom tool providers.
-- **`entropy-tui`** (`crates/entropy-tui`, binary `entropy`) — a fast `ratatui` terminal chat frontend and scriptable CLI built strictly on top of `crates/entropy`.
+- **`entropy`** (`crates/entropy`) — a standalone, UI-agnostic Rust library crate embeddable in host applications (such as [Agent Superviser](https://github.com/aagedal/Aagedal_Agent_Superviser)).
+- **`entropy-tui`** (`crates/entropy-tui`, binary `entropy`) — a fast `ratatui` terminal frontend, scriptable CLI, and RPC/ACP server built on top of `crates/entropy`.
 
-## Features
+See [COMPARISON.md](COMPARISON.md) for a detailed comparison with **Pi**, **OpenCode**, **Codex CLI**, **Mistral Vibe**, and **Claude Code**.
 
-- **Instant launch & prompt queueing** — Opens the TUI in milliseconds without blocking on network probes, skill/file scans, or MCP startup; you can type and submit immediately and Entropy auto-dispatches once the backend connects.
-- **Lean prompt & 7 focused tools** — `read` (line-budgeted paging, redundant unchanged re-read deduplication, remaining-file symbol outlines on budget-truncated reads, plus `outline: true` backed by warm LSP `documentSymbol` with zero-dep structural fallback), `glob`, `grep` (with `context` hunks & `files_only` counts), `write`, `edit` (forgiving multi-strategy matching, atomic multi-hunk edits, stale-file modification guard, closest-snippet hints, unified diffs, batched `post_edit_check` / `/check`, plus optional zero-schema **lightweight stdio LSP diagnostics & symbol navigation** via `/check lsp` or `[lsp.<name>]`), streaming `bash` (including managed `background: true` jobs + `bg="list|output:<id>|stop:<id>"` with automatic process-group cleanup), and isolated `subagent` delegation (`read_only`, `verify`, and ephemeral `git worktree` implementation modes).
-- **Zero-config local discovery + 4 native cloud API wire adapters** — Probes **Agent Superviser** (`:8787`, reading its local API key automatically), **llama-server** (`:8080`), **LM Studio** (`:1234`), **Ollama** (`:11434`), and **oMLX** (`:8000`) in parallel with priority short-circuiting, OR switches in one step (`Opt+P` on macOS / `Alt+P` on Linux & Windows, `/provider`, `--profile`, `--provider`) to built-in cloud presets (**OpenAI** via native Responses API, **Anthropic** via native Messages API with automatic ephemeral prompt caching & signed thinking blocks, **Google Gemini** via native `streamGenerateContent` API with signed thought blocks & cache telemetry, **OpenRouter**, **DeepSeek**, **Groq**, **xAI**, **Mistral**, **Together**, **Fireworks**) or named `[profiles.<name>]` — pin local vs. API per repo in `.entropy/config.toml` (`/config project`).
-- **Context management, KV-cache affinity, crash recovery & turn telemetry** — Live visual token meter, rolling tokenizer calibration (`TokenCalibrator`), explicit **KV/prompt cache hints** (`cache_prompt` + separate `id_slot` affinity for main vs. sub-agents on local `llama-server` with automatic single-slot downgrade, plus `prompt_cache_key` on OpenAI endpoints), prompt/KV-cache hit telemetry (`cache_read`, `cached_tokens`, `cachedContentTokenCount`, `llama-server` `timings.cache_n`), per-turn & cumulative session latency (`llm_ms` vs `tool_ms`, `tok/s`) and cloud USD cost estimates in `/context`, footer, JSONL, and RPC, window-aware `ContextBudget` (`65% → 45%` hysteresis pruning on `<=64k` local windows; deferred pruning on `>=100k` windows), tool-aware pruning stubs prioritizing superseded reads, dynamic output offloading, lazy MCP tool discovery (>5 tools), reactive context-overflow recovery, typed `StopReason` truncation recovery (mid-tool-call synthetic retry + single-shot mid-text continuation across all 4 wire adapters), Pi-Durable-style **crash-safe transcript reconciliation & `ReplayPolicy`** (automatically replays `Safe` read-only dangling calls on `/continue` while marking `Unsafe` calls interrupted without duplicating side effects, plus orphaned sub-agent recovery), exponential-backoff retries with SSE idle timeout, deterministic JSON tool-argument repair, reasoning effort control (`--think` / `/think auto|off|low|medium|high`), and token-budgeted split-turn auto/manual (`/compact [focus]`) compaction with cumulative `<read_files>`/`<modified_files>` tracking.
-- **Granular approvals & built-in OS sandbox** — Fine-grained `[permissions]` allow/deny/ask rules, interactive `p` allow-prefix approval, hardcoded catastrophic-command denylist, plus `--sandbox` (`/sandbox workspace|workspace-net|off`) with configurable `sandbox_writable_paths` (e.g. `["~/.cargo", "~/.npm"]`) to confine shell writes to the workspace + temp + approved caches while withholding sensitive credentials (`~/.ssh`, `~/.aws`, `~/.gnupg`, etc.) via macOS Seatbelt or Linux Bubblewrap with automatic kernel **Landlock LSM** fallback (Linux >= 5.13; ABI v4+ / 6.7+ also blocks TCP networking).
-- **Sub-agent parity & dedicated routing** — Isolated `subagent` modes (`read_only` parallel exploration, `verify` shell test/build verification, and `worktree` parallel ephemeral git-worktree implementation returning unified diffs & saved patches with optional 3-way merge apply) with parallel tool batches, doom-loop nudges, overflow recovery, and adaptive step/token/duration budgets (`SubagentBudget`: soft wrap-up nudges at 75% + forced synthesis before local timeouts); optionally route sub-agents to a dedicated fast/local model via `[subagent]` in `config.toml` and inspect/cycle/cancel live runs or review, apply (`y`), and discard (`D`) saved worktree patches directly from `Ctrl+A`, `--acp` (`/patches`, `/apply-patch`, `/discard-patch`), or `--rpc`.
-- **Chat-window TUI** — Full-width left-accent transcript layout (open-canvas assistant blocks for clean copying), live-preview `/theme` picker (`dark`, `tokyo`, `catppuccin`, `gruvbox`, `synthwave`, `light`, `ansi`, `mono`), syntax-highlighted code blocks, colored `+`/`-` unified diffs (including **pre-approval diff previews** before approving `edit`/`write`), live streaming `bash` output, read-only **Plan mode** (`Shift+Tab` / `/plan`), filterable provider/model modals (`Opt+P`/`Opt+M` on macOS, `Alt+P`/`Alt+M` elsewhere), **Pi-style tree-view `/sessions` navigator**, **cross-session full-text `/search`** (titles, messages, tool outputs & compaction summaries), **compact project memory (`/memory` + `/learn [focus]` → `.entropy/MEMORY.md`, capped at 3k chars / 0 tokens when absent)**, collapsible reasoning (`Ctrl+T`), expandable tool cards (`Ctrl+E`), Pi-style mid-turn steering & follow-ups (`Opt+Enter` / `Alt+Enter`), bracketed paste, persisted per-turn file checkpoints (`/undo`, `/redo`, `Esc×2` `/rewind` surviving restarts), crash-resume (`/continue`), chat branching (`/fork`), and `--inline` / `Opt+R` (`Alt+R`) native scrollback.
-- **Live autocomplete & Git/GitHub workflow** — `/` slash-command & argument autosuggest (including discovered `SKILL.md` skills and provider presets), `@file` fuzzy workspace path autocomplete, header branch/dirty badge, and `/diff`, `/review [staged|base] [focus]` (isolated read-only sub-agent code review with zero base prompt cost), `/commit [msg]` (with AI commit-message drafting), `/push`, `/pr [--draft] [title]`, and `/git`.
-- **Headless scripting, bidirectional RPC, ACP & benchmarks** — Scriptable `-p` mode with `--output text|jsonl` and `--max-steps`, bidirectional **`--rpc` JSON-lines mode** backed by cursor-resumable `EventLog` (sequenced events, mid-turn `steer`/`follow_up`, interactive `approve`, `replay`, `continue`, `fork`, `rewind`, `delete_session`, `undo`, `redo`, `compact`, `set_mode`, `set_model`, `set_approvals`, `set_sandbox`, `context`, `messages`, `skills`, `patches`/`apply_patch`/`discard_patch`, and `mcp_*` status/resources/prompts), native **Agent Client Protocol (`--acp`)** JSON-RPC 2.0 stdio server (`initialize` w/ host-delegated `fs/read_text_file`, `fs/write_text_file`, and `terminal/*` execution + `sessionCapabilities`, `session/new`, `session/list`, `session/load` with full tool-call history replay, `session/resume`, `session/fork`, `session/set_mode`, `session/set_model`, `session/set_config_option` for `mode`/`model`/`thought_level`/`approvals`/`sandbox`, `session/prompt` incl. `_meta.steer`, `session/cancel`, streaming `session/update` with `locations`, structured `diff` blocks, `usage_update`, `config_option_update`, `session_info_update`, reverse `session/request_permission` with inline `diff` previews, and `/review`, `/compact`, `/context`, `/undo`, `/redo`, `/continue`, `/patches`, `/apply-patch`, `/discard-patch`, `/plan`, `/build`, plus discovered `SKILL.md` commands) for Zed / T3 Code / Neovim / JetBrains, full MCP **tools + `resources` + `prompts` + Streamable HTTP OAuth 2.0 (client credentials AND interactive PKCE + RFC 7591 Dynamic Client Registration via `--mcp-auth <server>` / `/mcp auth <server>` with `0o600` token persistence & auto-refresh)** (zero schema overhead when unused), opt-in SSRF-hardened `web_fetch` (`--web-fetch` / `web_fetch = true`, 0 tokens when off or offline), plus a zero-dependency multi-harness context-use benchmark suite under [`benchmarks/context-bench/`](benchmarks/context-bench/README.md).
-- **Extensible** — Persistent `~/.config/entropy/config.toml` + `.entropy/config.toml`, parallel stdio & **Streamable HTTP** MCP servers (`[mcp.<name>]`), persistent lazy-started stdio **LSP servers** (`[lsp.<name>]`) exposing post-edit diagnostics, `read(outline: true)`, and an automatic zero-overhead-when-inactive `lsp` navigation tool (`definition`, `references`, `hover`, `symbols` with automatic `symbol` column resolution), user-defined **custom tools** (`[[tools]]`), lifecycle **hooks** (`[[hooks]]`: `pre-tool`, `post-edit`, `post-tool`, `stop`, `post-turn`), `AGENTS.md` / `CLAUDE.md` / `.entropy/SYSTEM.md`, progressive-disclosure `SKILL.md` skills (model-visible compact index + on-demand read-only access), and multimodal image support (`/attach`, `--image`, and `read` on workspace PNG/JPEG/WebP/GIF files across all 4 wire adapters).
-
-See [COMPARISON.md](COMPARISON.md) for a detailed comparison with **Pi**, **OpenCode**, **Codex CLI**, and **Claude Code** (including measured Step-0 wire overhead).
+---
 
 ## Quick Start
 
-Prebuilt release binaries (macOS Apple Silicon / Intel, Linux x86_64 / arm64, and Windows x86_64) and a generated Homebrew formula (`entropy.rb`) are published on [GitHub Releases](https://github.com/aagedal/entropy/releases), or build from source (needs Rust 1.90+):
+Prebuilt binaries (macOS Apple Silicon / Intel, Linux x86_64 / arm64, Windows x86_64) and a Homebrew formula (`entropy.rb`) are published on [GitHub Releases](https://github.com/aagedal/entropy/releases), or install from source (Rust 1.90+):
 
 ```sh
-# Install via Cargo directly from GitHub
+# Install via Cargo
 cargo install --git https://github.com/aagedal/entropy entropy-tui
 
-# Or install a tagged release via Homebrew formula
+# Or install via Homebrew formula
 curl -fsSLO https://github.com/aagedal/entropy/releases/latest/download/entropy.rb
 brew install --formula ./entropy.rb
 
-# Check for or install verified GitHub Releases (SHA-256 verified, atomic binary swap)
+# Check for or install SHA-256 verified updates
 entropy --check-update
-entropy --update                 # or `/update` inside the TUI (set `auto_update_check = false` or `ENTROPY_NO_UPDATE_CHECK=1` to disable startup checks)
-
-# Or run from a local checkout (auto-discovers local servers in the background)
-cargo run -p entropy-tui
-cargo run -p entropy-tui -- --url http://127.0.0.1:8080/v1 --model qwen3-coder
-cargo run -p entropy-tui -- --provider openrouter --model anthropic/claude-sonnet-4.5
-cargo run -p entropy-tui -- --profile claude --plan --think medium
-cargo run -p entropy-tui -- --sandbox workspace
-cargo run -p entropy-tui -- -p "Summarize Cargo.toml" --output jsonl
-cargo run -p entropy-tui -- --rpc --profile local
-cargo run -p entropy-tui -- --acp --profile local
+entropy --update
 ```
 
-## Configuration (`~/.config/entropy/config.toml` & `.entropy/config.toml`)
+Run `entropy` in any repository—it opens immediately and discovers local servers in the background:
 
-Define reusable local and cloud API profiles once in `~/.config/entropy/config.toml`:
+```sh
+entropy                                                # Auto-detect local server
+entropy --url http://127.0.0.1:8080/v1 --model qwen3   # Explicit endpoint
+entropy --provider ollama --stream-idle-timeout 1800   # Slow / CPU local model
+entropy --profile claude --plan --think medium         # Cloud profile in Plan mode
+entropy --sandbox workspace                            # OS-sandboxed shell
+entropy -p "Summarize Cargo.toml" --output jsonl       # Headless scripting
+```
+
+---
+
+## Features
+
+### Local-First & Cloud Providers
+- **Zero-config local discovery**: Probes Agent Superviser, `llama-server`, LM Studio, Ollama, oMLX, and Unsloth Studio in parallel at startup.
+- **4 native wire adapters + cloud presets**: Built-in support for OpenAI (Responses API), Anthropic (Messages API + prompt caching), Google Gemini (`streamGenerateContent`), OpenRouter, DeepSeek, Groq, xAI, Mistral, Together, and Fireworks.
+- **Reusable profiles & per-repo pinning**: Switch providers with `Opt+P` / `Alt+P` (`/provider`) or pin a profile per project in `.entropy/config.toml`.
+- **Configurable timeouts for CPU / slow local models**: Adjust `stream_idle_timeout_secs` in `config.toml` or pass `--stream-idle-timeout <SECS>` (`0` disables).
+
+> Details: [Configuration, Providers & Timeouts →](docs/configuration.md)
+
+### Lean Tools & Context Management
+- **7 focused core tools**: `read`, `glob`, `grep`, `write`, `edit` (with opt-in `hashline` mode), streaming `bash` (with background jobs & test-output compaction), and isolated `subagent`.
+- **Zero-idle-cost optional tools**: `lsp`, `web_fetch`, `web_search`, `tasks`, custom tools, and lazy-discovered MCP tools add **0 tokens** when unused.
+- **KV-cache stability & two-stage compaction**: Local `llama-server` slot affinity (`cache_prompt` + `id_slot`), epoch-scoped pruning, split-turn compaction (`/compact`), and live `/context` telemetry.
+- **Local-model resilience**: Deterministic tool-argument repair, streaming repetition & doom-loop guards, truncation/overflow recovery, and crash-safe `/continue` reconciliation.
+
+> Details: [Tools, Context Management & Sub-Agents →](docs/tools-and-context.md)
+
+### Fast Terminal UI & Workflows
+- **Instant launch & prompt queueing**: Start typing immediately while backends and MCP servers connect in the background.
+- **Rich terminal UX**: Live-preview `/theme` picker (10 palettes), syntax highlighting, pre-approval unified diffs, mouse selection + `/copy`, inline scrollback (`--inline`), and mid-turn steering (`Opt+Enter` / `Alt+Enter`).
+- **Sessions & checkpoints**: Tree-view `/sessions`, full-text `/search`, `/fork`, `/handoff`, `/cd` workspace switching, and persistent per-turn `/undo`, `/redo`, and `/rewind` (`Esc×2`).
+- **Built-in Git & project knowledge**: `/diff`, `/review`, `/commit`, `/push`, `/pr`, plus `AGENTS.md` / `CLAUDE.md`, project memory (`/memory`, `/learn`), `SKILL.md` skills (`/import`), and custom Markdown agents (`/agent`).
+
+> Details: [Terminal UI, Keybindings & Workflows →](docs/tui-and-workflows.md)
+
+### Safety, Approvals & OS Sandbox
+- **Granular approvals**: Configure `[permissions]` allow/deny rules, interactive prefix approvals, and hardcoded catastrophic-command guards.
+- **Built-in OS sandbox**: `--sandbox workspace` / `workspace-net` confines shell writes via macOS Seatbelt or Linux Bubblewrap (with automatic kernel Landlock fallback) while withholding `~/.ssh`, `~/.aws`, `~/.gnupg`, and provider secrets.
+- **Workspace trust gating**: Security-sensitive settings in repository `.entropy/config.toml` files require explicit `/trust` approval before taking effect.
+
+> Details: [Permissions & OS Sandbox →](docs/configuration.md#permissions--os-sandbox)
+
+### Sub-Agents, Extensibility & Editor Protocols
+- **Isolated sub-agents**: Parallel `read_only`, `verify`, and ephemeral git `worktree` sub-agents (with patch review & 3-way apply via `Ctrl+A`) plus optional dedicated `[subagent]` model routing.
+- **MCP, LSP, custom tools & hooks**: Parallel stdio & Streamable HTTP MCP (including OAuth 2.0 PKCE + DCR), stdio LSP diagnostics & navigation, user-defined `[[tools]]`, and lifecycle `[[hooks]]`.
+- **Headless, RPC & ACP**: Scriptable `-p` mode (`text`/`jsonl`), cursor-resumable `--rpc`, and native **ACP v1** (`--acp`) for Zed, T3 Code, Neovim, and JetBrains.
+
+> Details: [Headless, RPC, ACP & Embedding →](docs/automation-and-protocols.md)
+
+---
+
+## Configuration
+
+Create `~/.config/entropy/config.toml` to save default profiles and preferences (or press `[e]` in `/status` to edit and hot-reload):
 
 ```toml
 profile = "local"
-approvals = "commands" # commands | everything | never
-reasoning_effort = "auto" # auto | off | low | medium | high
-post_edit_check = "lsp" # or "auto" or "cargo check --message-format=short"
+approvals = "commands"    # commands | everything | never
+reasoning_effort = "auto" # auto | off | low | medium | high | xhigh
+post_edit_check = "lsp"   # "lsp" | "auto" | shell command
 
 [profiles.local]
-provider = "superviser" # or llama-server | lmstudio | ollama | omlx
+provider = "superviser"   # superviser | llama-server | lmstudio | ollama | omlx | unsloth
 model = "gemma-4-12b-it"
 
+[profiles.ollama-cpu]
+provider = "ollama"
+model = "qwen3-coder"
+stream_idle_timeout_secs = 1800 # 0 disables idle timeout (default: 300s)
+
 [profiles.claude]
-provider = "anthropic"  # reads ANTHROPIC_API_KEY automatically
+provider = "anthropic"    # reads ANTHROPIC_API_KEY automatically
 model = "claude-sonnet-4-5"
-
-[profiles.gemini]
-provider = "gemini"     # native Google GenAI API; reads GEMINI_API_KEY automatically
-model = "gemini-2.5-pro"
-
-[profiles.openrouter]
-provider = "openrouter" # reads OPENROUTER_API_KEY automatically
-model = "anthropic/claude-sonnet-4.5"
-
-# Optional: route read-only sub-agents to a fast local model while main turns use a cloud profile
-[subagent]
-profile = "local"
-max_steps = 12
-max_tokens = 196608      # optional cumulative token budget before forcing synthesis (0 disables)
-max_duration_secs = 180  # optional wall-clock seconds before forcing synthesis (0 disables)
-
-# Granular bash approval rules
-[permissions]
-allow_commands = ["cargo test", "git status"]
-deny_commands = ["rm -rf"]
-
-# Stdio or Streamable HTTP MCP servers (started in parallel; lazy >5 tools)
-[mcp.filesystem]
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
-
-[mcp.remote_docs]
-url = "https://mcp.example.com/mcp"
-bearer_token_env = "DOCS_MCP_TOKEN"
-
-[[tools]]
-name = "check"
-description = "Run cargo check on the workspace"
-command = "cargo check --workspace"
-
-[[hooks]]
-event = "post-edit" # pre-tool | post-edit | post-tool | stop | post-turn
-command = "cargo fmt --check"
-
-# Optional custom stdio LSP servers (or set `post_edit_check = "lsp"` to auto-detect)
-[lsp.rust]
-command = "rust-analyzer"
-extensions = ["rs"]
 ```
 
-Then pin any individual project to a specific local or API profile in `.entropy/config.toml` (safe to commit — no raw secrets; or run `/config project` / `Opt+P` (`Alt+P`) → `Ctrl+S`):
+Pin a repository to a specific profile in `.entropy/config.toml`:
 
 ```toml
 profile = "claude"
 ```
 
+> Full reference (all providers, timeouts, `[subagent]`, `[modes]`, `[permissions]`, `[mcp]`, `[lsp]`, `[[tools]]`, `[[hooks]]`, and CLI flags): **[docs/configuration.md](docs/configuration.md)**
+
+---
+
 ## Context-Use Benchmark
 
-Entropy ships a reproducible recording-proxy benchmark in [`benchmarks/context-bench/`](benchmarks/context-bench/README.md) (`S1`–`S6`, Capability `C1`–`C11`, Long-Context `L1`–`L2`) that measures real server-reported `prompt_tokens`, tool-schema overhead, cumulative context growth, KV/prompt cache hit rates, slot affinity, verified multi-turn fix correctness, and tight-window compaction retention across **Entropy**, **Pi**, **Mistral Vibe**, **OMP**, **Codex CLI**, **OpenCode**, and **Claude Code**.
+Entropy ships a reproducible recording-proxy benchmark in [`benchmarks/context-bench/`](benchmarks/context-bench/README.md) (`S1`–`S6`, Capability `C1`–`C11`, Long-Context `L1`–`L2`) measuring real server-reported tokens, KV-cache hit rates, verified correctness, and tight-window retention.
 
 ### Full-Suite 3-Trial Head-to-Head on Local Qwen 4 35B-A3B (`18 scenarios × 3 trials = 162 runs`)
 
-Measured live via `benchmarks/context-bench/run_bench.py --suite all --trials 3` on **`Qwen4-35B-A3B-UD-IQ4_XS`** (`IQ4_XS` 4.25 bpw, `llama-server` `1.1.1-dev` CUDA on RTX 4090 24 GiB + Ryzen 7 9800X3D, `--fit on -c 262144 -np 2 -kvu -fa on -ctk q8_0 -ctv q8_0 --jinja`):
+Measured live via `benchmarks/context-bench/run_bench.py --suite all --trials 3` on **`Qwen4-35B-A3B-UD-IQ4_XS`** (`llama-server`, RTX 4090 24 GiB + Ryzen 7 9800X3D, `256k` ctx):
 
 | Harness | Overall (18 scens) | Tight Window (`16k`/`24k`) | Standard/Large (15 scens) | Avg Step-0 Tok | Avg Cum. Prompt Tok | Avg Elapsed | Collapses | Blended Score |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -130,9 +130,10 @@ Measured live via `benchmarks/context-bench/run_bench.py --suite all --trials 3`
 | **Pi** `v1.8.0` | 50/54 (92.6%) | 7/9 (77.8%) | **43/45 (95.6%)** | 1,699 | **176,000** | **64.9s** | 1 | 0.9250 |
 | **Mistral Vibe** `v3.2.3` | 43/54 (79.6%) | 0/9 (0.0%) | **43/45 (95.6%)** | 10,299 | 469,417 | 140.0s | 9 | 0.7939 |
 
-- All three harnesses tied at **43/45 (95.6%)** on the 15 ample-context scenarios (including 6/6 on `L1` and `L2`), where Vibe's ~10.3k Step-0 overhead (`11` tools / `15.9 KB` + `24.7 KB` system prompt) still cost **2.4× more cumulative prompt tokens** and **1.5× longer runtime**. Under tight windows (`S5` `16k`, `C4`/`C11` `24k`), Entropy scored **9/9** while Vibe failed `S5` on startup and compaction-thrashed to timeout on `C4`/`C11`. See [COMPARISON.md](COMPARISON.md) for the full 18-scenario table and runtime breakdown.
+See [COMPARISON.md](COMPARISON.md) for the full 18-scenario table, cold-start payload sizes, and protocol notes.
 
-### Live 5-Harness Head-to-Head on Local 12B & 27B Models (`64k` ctx, Agent Superviser / `llama.cpp`)
+<details>
+<summary>5-harness comparison on local 12B &amp; 27B models (64k ctx) &amp; how to reproduce</summary>
 
 Measured live on this repository via `benchmarks/context-bench/proxy.py` on **Gemma 4 12B** (`gemma-4-12b-it`, `Q4_K_M`, `64k` ctx) and **Qwen 3.8 27B** (`qwen3.8-27b`, `Q4_K_M`, `64k` ctx):
 
@@ -169,8 +170,6 @@ Measured live on this repository via `benchmarks/context-bench/proxy.py` on **Ge
 | | **Claude Code** `v2.1.326` | 12 | 11,498 | 26,527 | 246,366 | 90.6% | 330.7s | **PASS** |
 | | **OpenCode** `v2.4.1` | 2 | 10,427 | 29,925 | 40,352 | 26.3% | 360.1s | **FAIL** (timeout) |
 
-See [COMPARISON.md](COMPARISON.md) for the complete 40-run 12B/27B breakdown and the 162-run Qwen 4 35B-A3B full-suite comparison (including Mistral Vibe, cold-start exact payload sizes, and protocol notes).
-
 Reproduce locally against Agent Superviser (`:8787`), `llama-server` (`:8080`), or any cloud API:
 
 ```sh
@@ -182,16 +181,18 @@ python3 benchmarks/context-bench/run_bench.py \
   --entropy-bin target/release/entropy
 ```
 
-## Embedding `entropy` in another Rust app
+</details>
 
-Add `entropy` as a git dependency in your `Cargo.toml`:
+---
+
+## Embedding `entropy`
+
+Add `entropy` as a git dependency in your `Cargo.toml` (see [docs/automation-and-protocols.md](docs/automation-and-protocols.md#embedding-entropy-in-a-rust-application)):
 
 ```toml
 [dependencies]
 entropy = { git = "https://github.com/aagedal/entropy", tag = "v0.13.0" }
 ```
-
-Implement `CommandRunner` (for custom OS sandboxes or VMs), `EventSink`, and optionally `SubagentHandler` / `ToolProvider`, then call `entropy::run_turn(...)`.
 
 ## License
 
