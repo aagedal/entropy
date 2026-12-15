@@ -269,8 +269,6 @@ impl SecretMasker {
                 .then_with(|| a.marker.cmp(&b.marker))
         });
         needles.dedup_by(|a, b| a.needle == b.needle);
-        let min_needle_len = needles.iter().map(|n| n.needle.len()).min().unwrap_or(0);
-        let max_needle_len = needles.first().map_or(0, |n| n.needle.len());
         let automaton = if needles.is_empty() {
             None
         } else {
@@ -293,6 +291,8 @@ impl SecretMasker {
                 }
             }
         };
+        let min_needle_len = needles.iter().map(|n| n.needle.len()).min().unwrap_or(0);
+        let max_needle_len = needles.first().map_or(0, |n| n.needle.len());
         Self {
             needles,
             automaton,

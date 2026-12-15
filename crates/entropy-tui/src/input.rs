@@ -455,11 +455,13 @@ pub(crate) fn handle_key_event(
             }
             KeyCode::Char('t') => {
                 state.show_thinking = !state.show_thinking;
+                state.transcript_selection = None;
                 return LoopEffect::None;
             }
             KeyCode::Char('e') => {
                 if state.composer.text.is_empty() {
                     state.expand_tools = !state.expand_tools;
+                    state.transcript_selection = None;
                 } else {
                     state.composer.move_end();
                 }
@@ -816,6 +818,7 @@ fn handle_overlay_key(
     let Some(mut overlay) = state.overlay.take() else {
         return LoopEffect::None;
     };
+    state.screen_selection = None;
 
     // Handle `Esc` carefully: inside Diff opened from Agents return to Agents; inside AgentDetailView
     // return to list; inside filterable modals clear filter first.
@@ -1463,7 +1466,6 @@ fn handle_overlay_key(
                 }
                 _ => {}
             }
-            return LoopEffect::None;
         }
         Overlay::Status { tab, scroll } => {
             const STATUS_TABS: usize = 4;
@@ -2157,6 +2159,7 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
     let Some(overlay) = state.overlay.as_mut() else {
         return;
     };
+    state.screen_selection = None;
     let step = 3usize;
     match overlay {
         Overlay::Help | Overlay::Mcp | Overlay::TrustWorkspace | Overlay::MinimalConfirm => {

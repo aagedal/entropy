@@ -712,7 +712,7 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
         .as_deref()
         .map(str::trim)
         .filter(|g| !g.is_empty())
-        .map(format_goal_section)
+        .map(|g| format_goal_section(g, !cfg.minimal_context))
         .unwrap_or_default();
 
     // Pi-style full system prompt override if explicitly trusted and defined by the project.
@@ -791,12 +791,12 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
                 "Batch independent tool calls in parallel and multi-file reads via `read(paths: [...])`.\n",
             ),
         }
+    }
 
-        if !cfg.edits && !cfg.commands {
-            prompt.push_str("This session is read-only (Plan mode): file edits and shell commands are disabled; suggest changes instead.\n");
-        } else if !cfg.edits {
-            prompt.push_str("This project is read-only: suggest changes instead of editing files.\n");
-        }
+    if !cfg.edits && !cfg.commands {
+        prompt.push_str("This session is read-only (Plan mode): file edits and shell commands are disabled; suggest changes instead.\n");
+    } else if !cfg.edits {
+        prompt.push_str("This project is read-only: suggest changes instead of editing files.\n");
     }
 
     if let Some(note) = &cfg.environment_note {
@@ -847,16 +847,26 @@ pub fn build(cfg: &PromptConfig) -> String {
     build_breakdown(cfg).combined()
 }
 
-fn format_goal_section(goal: &str) -> String {
+fn format_goal_section(goal: &str, include_tasks_tool: bool) -> String {
+    let tasks_line = if include_tasks_tool {
+        "- Break complex work into concrete checklist items with the `tasks` tool and keep statuses accurate.\n"
+    } else {
+        ""
+    };
+    let tasks_done_clause = if include_tasks_tool {
+        " and all tasks are done"
+    } else {
+        ""
+    };
     format!(
         "\n<active_goal>\n\
          {goal}\n\
          </active_goal>\n\
          Autonomous Goal mode is active. Work thoroughly until every requirement of the active goal is genuinely complete:\n\
-         - Break complex work into concrete checklist items with the `tasks` tool and keep statuses accurate.\n\
+         {tasks_line}\
          - Verify your changes with real builds, tests, or checks before claiming completion, and fix any failures yourself.\n\
          - Do not stop early with partial work or hand back \"next steps\" for the user.\n\
-         - When every requirement is verified complete and all tasks are done, include `<goal_complete>` at the end of your final response.\n\
+         - When every requirement is verified complete{tasks_done_clause}, include `<goal_complete>` at the end of your final response.\n\
          - Only if you are genuinely blocked on something only the user can provide (credentials, external access, or a critical product decision), explain the blocker and include `<goal_blocked>`.\n"
     )
 }

@@ -1017,8 +1017,15 @@ impl Workspace {
             );
         }
         let read_budget = max_inline_chars.unwrap_or(MAX_RESULT);
+        let mut read_processed_paths: Option<Vec<String>> = None;
         let result = match name {
-            "read" => self.read(&args, read_budget, cancel.clone()).await,
+            "read" => match self.read(&args, read_budget, cancel.clone()).await {
+                Ok((text, processed)) => {
+                    read_processed_paths = Some(processed);
+                    Ok(text)
+                }
+                Err(err) => Err(err),
+            },
             "glob" => self.glob(&args, cancel.clone()).await,
             "grep" => self.grep(&args, cancel.clone()).await,
             "lsp" if self.lsp.is_some() => {
@@ -1032,10 +1039,15 @@ impl Workspace {
         };
         match result {
             Ok(mut text) => {
-                if matches!(name, "read" | "write" | "edit")
-                    && let Some(instr_note) = self.collect_lazy_subdir_instructions(&args).await
-                {
-                    crate::attachments::append_tool_result_note(&mut text, &instr_note);
+                if matches!(name, "read" | "write" | "edit") {
+                    let instr_note = if let Some(paths) = read_processed_paths {
+                        self.collect_lazy_subdir_instructions_for_paths(paths).await
+                    } else {
+                        self.collect_lazy_subdir_instructions(&args).await
+                    };
+                    if let Some(instr_note) = instr_note {
+                        crate::attachments::append_tool_result_note(&mut text, &instr_note);
+                    }
                 }
                 // `read` and `lsp` enforce their own structured byte budget — never middle-chop
                 // them with `clip()` or offload them to temp files.
@@ -1176,15 +1188,14 @@ impl Workspace {
         {
             raw_paths.push(p.to_string());
         }
-        if let Some(arr) = args.get("paths").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(p) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
-                    && !raw_paths.iter().any(|existing| existing == p)
-                {
-                    raw_paths.push(p.to_string());
-                }
-            }
-        }
+        self.collect_lazy_subdir_instructions_for_paths(raw_paths)
+            .await
+    }
+
+    async fn collect_lazy_subdir_instructions_for_paths(
+        &self,
+        raw_paths: Vec<String>,
+    ) -> Option<String> {
         if raw_paths.is_empty() {
             return None;
         }
@@ -1259,7 +1270,7 @@ impl Workspace {
         args: &Value,
         byte_budget: usize,
         cancel: watch::Receiver<bool>,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Vec<String>), String> {
         const MAX_BATCH_READ_PATHS: usize = 24;
         let mut batch_paths: Vec<String> = Vec::new();
         if let Some(p) = args
@@ -1284,15 +1295,18 @@ impl Workspace {
             return Err("read requires `path` or a non-empty `paths` array".into());
         }
         if batch_paths.len() == 1 {
-            return self
+            let text = self
                 .read_single(&batch_paths[0], args, byte_budget, cancel, true)
-                .await;
+                .await?;
+            return Ok((text, batch_paths));
         }
         let truncated_count = batch_paths.len().saturating_sub(MAX_BATCH_READ_PATHS);
         batch_paths.truncate(MAX_BATCH_READ_PATHS);
 
         let total_files = batch_paths.len();
         let mut out = String::new();
+        let mut processed_paths = Vec::with_capacity(total_files);
+        let mut unread_paths: Vec<&str> = Vec::new();
         for (idx, raw_path) in batch_paths.iter().enumerate() {
             if *cancel.borrow() {
                 out.push_str("\n[batch read cancelled]\n");
@@ -1300,10 +1314,15 @@ impl Workspace {
             }
             let remaining_files = total_files - idx;
             let remaining_budget = byte_budget.saturating_sub(out.len());
+            if idx > 0 && remaining_budget < 512 {
+                unread_paths.extend(batch_paths[idx..].iter().map(String::as_str));
+                break;
+            }
             let per_file_budget = (remaining_budget / remaining_files).max(512);
             if idx > 0 && !out.ends_with('\n') {
                 out.push('\n');
             }
+            processed_paths.push(raw_path.clone());
             match self
                 .read_single(raw_path, args, per_file_budget, cancel.clone(), false)
                 .await
@@ -1312,12 +1331,19 @@ impl Workspace {
                 Err(err) => out.push_str(&format!("[{raw_path} — error: {err}]\n")),
             }
         }
+        if !unread_paths.is_empty() {
+            out.push_str(&format!(
+                "\n[batch read byte budget reached; {} remaining path(s) unread: {} — call read(paths=...) for the rest]\n",
+                unread_paths.len(),
+                unread_paths.join(", ")
+            ));
+        }
         if truncated_count > 0 {
             out.push_str(&format!(
                 "\n[batch read capped at {MAX_BATCH_READ_PATHS} files; {truncated_count} additional path(s) omitted — call read(paths=...) again for the rest]\n"
             ));
         }
-        Ok(out)
+        Ok((out, processed_paths))
     }
 
     async fn read_single(

@@ -923,7 +923,7 @@ async fn handle_client_message(
                                 writer,
                                 Some(req_id),
                                 JSONRPC_INVALID_PARAMS,
-                                &format!("unsupported thought_level `{value}` (expected auto|off|low|medium|high)"),
+                                &format!("unsupported thought_level `{value}` (expected auto|off|low|medium|high|xhigh)"),
                             )
                             .await;
                             return;
@@ -1576,6 +1576,9 @@ fn build_acp_session(
         if cfg.cli_overrides.persistent_shell {
             eff_cfg.persistent_shell = Some(true);
         }
+        if cfg.cli_overrides.minimal_context {
+            eff_cfg.minimal_context = Some(true);
+        }
         let eff_approvals = stricter_approval_policy(
             eff_cfg.approval_policy().unwrap_or(ApprovalPolicy::Commands),
             cfg.approvals,
@@ -1893,7 +1896,8 @@ pub(super) fn session_config_options(sess: &AcpSession) -> Value {
                 { "value": "off", "name": "Off" },
                 { "value": "low", "name": "Low" },
                 { "value": "medium", "name": "Medium" },
-                { "value": "high", "name": "High" }
+                { "value": "high", "name": "High" },
+                { "value": "xhigh", "name": "Extra High" }
             ]
         },
         {

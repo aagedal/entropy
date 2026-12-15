@@ -711,6 +711,8 @@ fn format_acp_context_breakdown(sess: &AcpSession) -> String {
     )
     .with_compaction_buffer(sess.config.compaction.buffer.as_deref());
     let active = context::active_messages(&sess.chat);
+    let minimal_context =
+        sess.config.minimal_context == Some(true) && sess.capabilities.bash && sess.capabilities.edits;
     let mut prompt_cfg = entropy::PromptConfig::local(
         &sess.project_name,
         sess.cwd.clone(),
@@ -718,8 +720,18 @@ fn format_acp_context_breakdown(sess: &AcpSession) -> String {
     );
     prompt_cfg.edits = sess.capabilities.edits;
     prompt_cfg.commands = sess.capabilities.bash;
-    prompt_cfg.subagents = sess.capabilities.subagents;
-    prompt_cfg.skills = sess.skills.clone();
+    prompt_cfg.subagents = if minimal_context {
+        false
+    } else {
+        sess.capabilities.subagents
+    };
+    prompt_cfg.skills = if minimal_context {
+        Vec::new()
+    } else {
+        sess.skills.clone()
+    };
+    prompt_cfg.minimal_context = minimal_context;
+    prompt_cfg.goal = sess.chat.goal.clone();
     prompt_cfg.trust_project_prompts = sess.workspace_trusted;
     prompt_cfg.model = (!sess.connection.model.is_empty()).then(|| sess.connection.model.clone());
     let system_val = json!({
@@ -728,15 +740,24 @@ fn format_acp_context_breakdown(sess: &AcpSession) -> String {
     });
     let system_tokens = context::estimate_value_tokens(&system_val);
     let message_tokens: u64 = active.iter().map(context::estimate_value_tokens).sum();
-    let tool_tokens: u64 = if sess.mode == "plan" { 360 } else { 620 }
-        + sess.mcp_manager.as_ref().map_or(0, |m| {
-            let n = m.tool_count();
-            if n > entropy::LAZY_MCP_THRESHOLD {
-                120
-            } else {
-                (n as u64) * 90
-            }
-        });
+    let tool_tokens: u64 = if minimal_context {
+        90
+    } else {
+        (if sess.mode == "plan" { 360 } else { 620 })
+            + sess.mcp_manager.as_ref().map_or(0, |m| {
+                let n = m.tool_count();
+                if n > entropy::LAZY_MCP_THRESHOLD {
+                    120
+                } else {
+                    (n as u64) * 90
+                }
+            })
+    };
+    let mode_label = if minimal_context {
+        "minimal"
+    } else {
+        sess.mode.as_str()
+    };
     let total = system_tokens + message_tokens + tool_tokens;
     let pct = total
         .saturating_mul(100)
@@ -749,7 +770,7 @@ fn format_acp_context_breakdown(sess: &AcpSession) -> String {
          - Thinking: `{}` · Approvals: `{}` · Sandbox: `{}`",
         sess.connection.model,
         sess.connection.wire.label(),
-        sess.mode,
+        mode_label,
         budget.context_window,
         pct,
         total,

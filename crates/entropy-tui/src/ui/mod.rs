@@ -832,7 +832,15 @@ fn draw_subagent_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
             Style::default().fg(c_branch()),
         ));
         if lines.len() >= max_rows {
-            lines.truncate(max_rows.saturating_sub(1));
+            let reserved_rows = max_rows.saturating_sub(1);
+            lines.truncate(reserved_rows);
+            let max_hit_y = inner.y + reserved_rows as u16;
+            hit_rows.retain_mut(|(y_start, y_end, _)| {
+                if *y_end > max_hit_y {
+                    *y_end = max_hit_y;
+                }
+                *y_start < *y_end
+            });
         }
         lines.push(more_line);
     }

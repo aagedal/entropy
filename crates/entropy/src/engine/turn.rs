@@ -1889,16 +1889,22 @@ async fn run_turn_inner(
             }
             if let Some(active_goal) = chat.goal.clone()
                 && !*stopped.borrow()
+                && !reply.is_truncated()
+                && !cut_thought
                 && !reply.is_repetition_aborted()
                 && !reply.is_refusal()
             {
                 let goal_status = detect_goal_marker(&reply.content);
-                let open_tasks: Vec<String> = chat
-                    .tasks
-                    .iter()
-                    .filter(|t| !matches!(t.status, crate::chat::TaskStatus::Done))
-                    .map(|t| format!("{} {}", t.status.symbol(), t.title))
-                    .collect();
+                let tasks_available = !cfg.minimal_context && !cfg.non_interactive;
+                let open_tasks: Vec<String> = if tasks_available {
+                    chat.tasks
+                        .iter()
+                        .filter(|t| !matches!(t.status, crate::chat::TaskStatus::Done))
+                        .map(|t| format!("{} {}", t.status.symbol(), t.title))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 match goal_status {
                     GoalMarker::Blocked => {
                         sink.emit(HarnessEvent::Notice {
@@ -1908,7 +1914,9 @@ async fn run_turn_inner(
                     }
                     GoalMarker::Complete if open_tasks.is_empty() => {
                         chat.goal = None;
-                        let _ = cfg.store.save_async(chat).await;
+                        if !sessions.is_deleted(&chat.id) {
+                            let _ = cfg.store.save_async(chat).await;
+                        }
                         sink.emit(HarnessEvent::Notice {
                             chat: chat.id.clone(),
                             text: "Goal verified complete.".into(),

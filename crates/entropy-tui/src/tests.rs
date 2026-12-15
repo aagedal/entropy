@@ -1490,3 +1490,66 @@ fn backward_word_and_line_mouse_drag_preserves_anchor_unit_and_pop_grapheme_is_a
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn context_overlay_stays_open_on_navigation_clears_screen_selection_and_cli_flags_parse() {
+    let root = std::env::temp_dir().join(format!("entropy-tui-ctx-key-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let project_id = project_id_for_path(&root);
+    let conn = Connection::pending(&ConnectionSpec {
+        model: Some("qwen3-coder".into()),
+        context_window: Some(32_768),
+        ..Default::default()
+    });
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new(&project_id),
+    );
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. `/context` stays open on Down/Up/j/k/r and clears any active screen_selection.
+    let _ = state.handle_slash_command("/context");
+    assert!(matches!(state.overlay, Some(Overlay::Context { .. })));
+    state.overlay_max_scroll.set(10);
+    state.screen_selection = Some(crate::state::ScreenSelection {
+        anchor: (1, 1),
+        head: (5, 1),
+        dragging: false,
+    });
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    assert!(
+        matches!(state.overlay, Some(Overlay::Context { scroll: 1, .. })),
+        "Down must scroll Overlay::Context without closing it"
+    );
+    assert!(state.screen_selection.is_none());
+
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &tx);
+    assert!(
+        matches!(state.overlay, Some(Overlay::Context { scroll: 0, .. })),
+        "`r` must refresh Overlay::Context without closing it"
+    );
+
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), &tx);
+    assert!(state.overlay.is_none());
+
+    // 2. CLI accepts `--think xhigh` and rejects `--minimal --no-edits`.
+    let parsed = Cli::try_parse_from(["entropy", "--think", "xhigh"]).expect("--think xhigh must parse");
+    assert!(matches!(parsed.think, Some(ThinkArg::XHigh)));
+    assert!(
+        Cli::try_parse_from(["entropy", "--minimal", "--no-edits"]).is_err(),
+        "--minimal must conflict with --no-edits"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

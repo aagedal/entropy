@@ -137,10 +137,19 @@ pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::io::Result
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent dir")
-    })?;
-    create_private_dir_all(parent)?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            create_private_dir_all(p)?;
+            p
+        }
+        Some(_) => Path::new("."),
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path has no parent dir",
+            ));
+        }
+    };
 
     let pid = std::process::id();
     let mut opened = None;

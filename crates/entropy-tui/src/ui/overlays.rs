@@ -1482,7 +1482,7 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
                 (model_keys.as_str(), "Filter & switch active model"),
                 ("Ctrl+S", "Open hierarchical sessions tree"),
                 ("? / F1", "Open this keyboard shortcuts viewer (when input empty / anytime)"),
-                ("Remote Mac Opt", "Set `macos_option_shortcuts = true` in config.toml (or use F2–F4)"),
+                ("Remote Mac Opt", "Set `macos_option_shortcuts = true` in config.toml (or use F2–F5)"),
                 ("Ctrl+Q", "Quit Entropy (or double-tap Ctrl+C)"),
             ],
         ),
@@ -2413,7 +2413,7 @@ fn draw_status_overlay(
             ));
         }
         1 => {
-            let bd = state.compute_context_breakdown();
+            let bd = state.cached_context_breakdown();
             let bar_w = (chunks[1].width as usize).saturating_sub(4).max(20);
             lines.push(section_hdr("Context Window & Compaction"));
             lines.extend(build_context_visual_lines(&bd, state, bar_w, false));

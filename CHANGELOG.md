@@ -2,6 +2,23 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [0.12.0] - 2026-12-15
+
+### New Modes, Overlays & TUI Experience
+- **Minimal Context (bash-only) mode (`/minimal`, `--minimal`)**: Added an opt-in single-tool (`bash`) mode with a security-warning confirmation modal, optional OS sandbox toggle (`[s]`, availability-checked before enabling), temporary `approvals = "never"` override (safely isolated from `/config save`), and preserved catastrophic + non-`/tmp` recursive `rm` safety guards.
+- **Autonomous `/goal` mode & visual `/context` breakdown overlay**: Added persisted `/goal <objective>` mode (250-step budget, `<goal_complete>` / `<goal_blocked>` verification nudges with truncation and task-availability guards, busy-turn protection, and RPC/ACP/headless parity) and an interactive `/context` stacked-bar token breakdown modal (with scrollable detail, `r` refresh, cached `/status` Tab 1 breakdown, and ACP/RPC parity).
+- **Mouse text selection & interactive `/copy` picker (`Alt+C` / `F5`)**: Added drag, double-click word, and triple-click line selection in the transcript (with soft-wrap unwrapping, gutter stripping, trailing combining-mark preservation, and layout-reflow invalidation) and overlays (with clean `screen_selection` lifecycle clearing), plus a tabbed `/copy` picker modal for messages, code blocks, and tool outputs.
+- **Docked Sub-agents sidebar, 3D Braille startup animation & session persistence**: Added a wide-screen docked Sub-agents sidebar (with compact narrow-screen pill and main-agent activity indicator), a rotating 3D Unicode Braille `"E"` entropy-cycle launch animation (reusing thread-local raster buffers), and automatic persistence of provider/profile, model, and reasoning (`auto`–`xhigh`) selections across sessions without wiping saved global API keys or leaking CLI/project overrides.
+
+### Core Engine, Tooling & Performance
+- **Batched multi-file reads (`read(paths: [...])`) & non-blocking MCP startup**: Added multi-file `read(paths: [...])` with strict byte-budget cutoffs and deferred lazy `AGENTS.md` loading for unread paths, plus non-blocking `PendingMcpProvider` startup so TUI turns can start immediately while MCP servers connect in the background.
+- **Extended reasoning (`xhigh`) & llama.cpp `/props` thinking detection**: Added `ReasoningEffort::XHigh` (`--think xhigh`, `/think xhigh`, ACP `thought_level`, serde `"xhigh"` with `"x-high"` alias), llama.cpp `/props` chat-template effort detection, unified Gemini thinking/inline-thinking detection, and improved local model ranking/badges.
+- **Broad performance optimizations**: Optimized `grep`, bash Git snapshots, Landlock/MCP caching, secret/UTF-8 scanners, heap-pinned large async futures, bounded MCP deadlines, singleflight MCP connects, cached tool summaries/approvals, `Arc` paste blocks, linear-time Markdown link parsing, Unicode grapheme handling, and ACP/RPC framing.
+
+### Security, Sandbox & Reliability Hardening
+- **Approval, OS sandbox, hooks & secret-masking hardening**: Closed minimal-mode `rm -rf` and bash brace-expansion segmentation bypasses (`$TMPDIR`, `/tmp/./*`, `/tmp/a/{,../../etc}`, `.git/*`, `././.`), split `$CARGO_HOME/credentials{,.toml}` into one-directional cache-credential targets so `sandbox_writable_paths = ["~/.cargo"]` works when `CARGO_HOME` is set, hardened Landlock/Seatbelt/Bubblewrap rules, hooks cancellation/NUL stripping, `fs_util::atomic_write_private` bare relative paths, and `SecretMasker` fallback bounds.
+- **Protocol, TUI, cross-platform & benchmark fixes**: Fixed `PendingMcpProvider::handles` mid-turn dispatch after non-lazy MCP connections complete, `Overlay::Context` keyboard navigation, docked Sub-agents sidebar `+N more` hit-row clamping, `/config edit` `minimal_context` hot-reload, secondary-workspace ACP `--minimal` propagation, headless `--minimal` fast startup, Windows directory/clippy/hook test compatibility, and `context-bench` Mistral Vibe harness, `a0lite` symlinked trust paths, and Qwen 4 35B-A3B benchmark results.
+
 ## [0.11.1] - 2026-12-13
 
 ### Security, Approvals & Sandbox Hardening

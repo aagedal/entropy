@@ -98,6 +98,7 @@ enum ThinkArg {
     Low,
     Medium,
     High,
+    #[value(name = "xhigh", alias = "x-high", alias = "extra-high")]
     XHigh,
 }
 
@@ -200,7 +201,7 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     output: OutputFormat,
 
-    /// Maximum model turns per prompt before stopping (default 60).
+    /// Maximum model turns per prompt before stopping (default 100).
     #[arg(long)]
     max_steps: Option<usize>,
 
@@ -262,7 +263,7 @@ struct Cli {
 
     /// Minimal context (bash-only) mode: exposes only `bash` and turns off interactive approvals
     /// (catastrophic commands and non-/tmp recursive `rm` remain guarded). Off by default.
-    #[arg(long, alias = "minimal-context", conflicts_with = "no_bash")]
+    #[arg(long, alias = "minimal-context", conflicts_with_all = ["no_bash", "no_edits"])]
     minimal: bool,
 }
 
@@ -411,7 +412,8 @@ async fn main() -> anyhow::Result<()> {
         cli.context,
         cli.think.map(Into::into),
     );
-    let minimal_active = config.minimal_context == Some(true) && !cli.plan && !cli.no_bash;
+    let minimal_active =
+        config.minimal_context == Some(true) && !cli.plan && !cli.no_bash && !cli.no_edits;
     let base_approvals: ApprovalPolicy = cli
         .approvals
         .map(Into::into)
@@ -1427,7 +1429,7 @@ async fn tui_event_loop(
                 }
                 let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
                 let draw_res = terminal.draw(|f| ui::draw(f, &state)).map(|completed| {
-                    if state.overlay.is_some() || state.screen_selection.is_some() {
+                    if state.overlay.is_some() {
                         last_screen_buffer = Some(completed.buffer.clone());
                     } else {
                         last_screen_buffer = None;
@@ -1448,7 +1450,15 @@ async fn tui_event_loop(
             && state.streaming_reasoning.is_empty()
             && state.overlay.is_none()
             && state.pending_approval.is_none();
-        let welcome_animating = welcome_visible && !state.busy && !state.inline_mode;
+        let welcome_stage_fits = state
+            .transcript_render_width
+            .get()
+            .saturating_sub(6)
+            .clamp(24, 78)
+            .saturating_sub(4)
+            >= 50;
+        let welcome_animating =
+            welcome_visible && welcome_stage_fits && !state.busy && !state.inline_mode;
         let needs_animation = state.busy
             || state.connection.connecting
             || welcome_animating
@@ -1860,6 +1870,7 @@ fn flush_inline_messages(
     if flush_limit <= state.emitted_message_count {
         return Ok(());
     }
+    state.transcript_selection = None;
     for idx in state.emitted_message_count..flush_limit {
         let leading_notices: Vec<&crate::state::NoticeEntry> = state
             .notices

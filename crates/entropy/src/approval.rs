@@ -3827,7 +3827,47 @@ fn split_shell_segments_into(
                 }
                 seg_start = i;
             }
-            b';' | b'|' | b'&' | b'`' | b'(' | b')' | b'{' | b'}' => {
+            b'{' => {
+                // Only treat `{` as a shell command-group delimiter when it stands as a reserved
+                // word (separated before and after by whitespace/control ops), so mid-word bash
+                // brace expansions like `rm -rf /tmp/a/{,../../etc}` or `rm -rf {/,/tmp/x}` stay
+                // intact as a single argument token for deny/tmp-target inspection.
+                let prev_delim = i == seg_start
+                    || bytes[i - 1].is_ascii_whitespace()
+                    || matches!(
+                        bytes[i - 1],
+                        b';' | b'|' | b'&' | b'\n' | b'\r' | b'(' | b'{'
+                    );
+                let next_delim = i + 1 >= len
+                    || bytes[i + 1].is_ascii_whitespace()
+                    || matches!(bytes[i + 1], b';' | b'\n' | b'\r' | b'(' | b'{');
+                if prev_delim && next_delim {
+                    push_slice(&input[seg_start..i], out);
+                    i += 1;
+                    seg_start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            b'}' => {
+                let prev_delim = i == seg_start
+                    || bytes[i - 1].is_ascii_whitespace()
+                    || matches!(bytes[i - 1], b';' | b'&' | b'\n' | b'\r' | b')' | b'}');
+                let next_delim = i + 1 >= len
+                    || bytes[i + 1].is_ascii_whitespace()
+                    || matches!(
+                        bytes[i + 1],
+                        b';' | b'|' | b'&' | b'\n' | b'\r' | b')' | b'}'
+                    );
+                if prev_delim && next_delim {
+                    push_slice(&input[seg_start..i], out);
+                    i += 1;
+                    seg_start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            b';' | b'|' | b'&' | b'`' | b'(' | b')' => {
                 push_slice(&input[seg_start..i], out);
                 let is_single_pipe = b == b'|'
                     && bytes.get(i + 1) != Some(&b'|')
@@ -3901,33 +3941,60 @@ fn is_dangerous_rm_segment(tokens: &[String]) -> bool {
 }
 
 /// Targets that wipe the entire current working directory or its git repository (`rm -rf .`,
-/// `rm -rf *`, `rm -rf ./*`, `rm -rf .git`).
+/// `rm -rf *`, `rm -rf ./*`, `rm -rf .git`, `rm -rf .git/*`, `rm -rf ././.`).
 fn is_workspace_wiping_rm_target(raw: &str) -> bool {
-    let trimmed = raw.trim_end_matches('/');
-    let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
-    matches!(trimmed, "." | "*" | "./*" | ".git" | "./.git")
-        || matches!(stripped, "" | "." | "*" | ".git")
-        || stripped.ends_with("/.git")
+    let mut collapsed = String::with_capacity(raw.len());
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    let mut s = collapsed.trim_end_matches('/');
+    loop {
+        if let Some(rest) = s.strip_prefix("./") {
+            s = rest.trim_start_matches('/');
+        } else if let Some(rest) = s.strip_suffix("/.") {
+            s = rest.trim_end_matches('/');
+        } else {
+            break;
+        }
+    }
+    matches!(s, "" | "." | "*") || s.split('/').any(|part| part == ".git")
 }
 
-/// Returns `true` when `raw` is a clean temporary-directory target (under `/tmp/...` or
-/// `$TMPDIR/...`) without parent-directory traversal (`..`) or top-level wildcards.
+/// Returns `true` when `raw` is a clean literal temporary-directory target under `/tmp/...` or
+/// `/private/tmp/...` without parent-directory traversal (`..`), `.`, or shell/glob expansion.
 fn is_safe_tmp_rm_target(raw: &str) -> bool {
-    if raw.contains("/../") || raw.ends_with("/..") || raw.starts_with("../") || raw == ".." {
-        return false;
-    }
     let after_prefix = raw
         .strip_prefix("/tmp/")
-        .or_else(|| raw.strip_prefix("/private/tmp/"))
-        .or_else(|| raw.strip_prefix("$tmpdir/"))
-        .or_else(|| raw.strip_prefix("${tmpdir}/"));
-    match after_prefix {
-        Some(rest) => {
-            let trimmed = rest.trim_matches('/');
-            !trimmed.is_empty() && !trimmed.starts_with(['*', '?', '[']) && trimmed != "."
-        }
-        None => false,
+        .or_else(|| raw.strip_prefix("/private/tmp/"));
+    let Some(rest) = after_prefix else {
+        return false;
+    };
+    if rest
+        .bytes()
+        .any(|b| matches!(b, b'$' | b'`' | b'{' | b'}' | b'*' | b'?' | b'[' | b']' | b'~' | b'\\'))
+    {
+        return false;
     }
+    let mut saw_component = false;
+    for part in rest.split('/') {
+        if part.is_empty() {
+            continue;
+        }
+        if part == "." || part == ".." {
+            return false;
+        }
+        saw_component = true;
+    }
+    saw_component
 }
 
 /// Returns `true` when a `rm` segment invokes recursive deletion (`-r` / `-R` / `--recursive`)
@@ -6560,12 +6627,18 @@ mod tests {
             "rm -rf ~",
             "rm -rf .",
             "rm -rf ./",
+            "rm -rf ././.",
+            "rm -rf ././*",
+            "rm -rf .//*",
             "rm -rf *",
             "rm -rf ./*",
             "rm -rf .git",
+            "rm -rf .git/*",
+            "rm -rf .git/objects",
             "rm -rf ./sub/.git",
             "rm -rf ..",
             "rm -rf /tmp/../etc",
+            "rm -rf /tmp/a/{,../../etc}",
             "sudo rm -rf target",
             "git push --force origin main",
         ] {
@@ -6578,7 +6651,7 @@ mod tests {
             );
         }
 
-        // 2. Non-`/tmp` recursive `rm` (or wildcard `/tmp/*`) asks for confirmation in minimal mode even under Never.
+        // 2. Non-`/tmp` recursive `rm`, `$TMPDIR`/expansion targets, or wildcard `/tmp/*` ask for confirmation.
         for asked in [
             "rm -rf src",
             "rm -r build/",
@@ -6586,6 +6659,13 @@ mod tests {
             "echo ok && rm -rf old_module",
             "bash -c 'rm -rf foo'",
             "rm -rf /tmp/*",
+            "rm -rf /tmp/./*",
+            "rm -rf /tmp/./.",
+            "rm -rf /tmp/$UNSET",
+            "rm -rf /tmp/a/{foo,bar}",
+            "rm -rf $TMPDIR/etc",
+            "TMPDIR=/ rm -rf $TMPDIR/etc",
+            "rm -rf ${TMPDIR}/foo",
         ] {
             assert_eq!(
                 rules.evaluate("bash", &bash_args(asked), ApprovalPolicy::Never, None, &[], &[], false),

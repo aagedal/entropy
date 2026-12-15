@@ -1001,11 +1001,19 @@ pub(crate) fn is_sensitive_path(path: &Path, home_dir: Option<&Path>) -> bool {
             return true;
         }
     }
-    // Reject exact/subpath matches on cache credential files (e.g. `~/.cargo/credentials.toml`)
-    // without rejecting their parent cache dir (`~/.cargo`), which callers may allow as writable
-    // while withholding credential children.
+    // Reject exact/subpath matches on cache credential files (e.g. `~/.cargo/credentials.toml`
+    // and `$CARGO_HOME/credentials.toml`) without rejecting their parent cache dir (`~/.cargo` /
+    // `$CARGO_HOME`), which callers may allow as writable while withholding credential children.
     for rel in SENSITIVE_CACHE_CREDENTIAL_RELPATHS {
         let target = home.join(rel);
+        let canon_target = resolve_best_effort(&target);
+        if path_starts_with_fs(path, &target) || path_starts_with_fs(&canon_path, &canon_target) {
+            return true;
+        }
+    }
+    for target in
+        custom_cache_credential_targets_with_env(Some(home), None, |k| std::env::var(k).ok())
+    {
         let canon_target = resolve_best_effort(&target);
         if path_starts_with_fs(path, &target) || path_starts_with_fs(&canon_path, &canon_target) {
             return true;
@@ -1025,8 +1033,85 @@ pub(crate) fn is_sensitive_path(path: &Path, home_dir: Option<&Path>) -> bool {
     false
 }
 
+/// Validates that a custom environment-redirected target path is safe to deny/mask (not a system
+/// root, not `$HOME` or its ancestor, and not overlapping the workspace).
+fn is_safe_custom_sensitive_target(
+    raw: &Path,
+    canon: &Path,
+    home: Option<&Path>,
+    canon_home: Option<&Path>,
+    ws_pair: Option<(&Path, &Path)>,
+) -> bool {
+    for p in [raw, canon] {
+        if p.parent().is_none() {
+            return false;
+        }
+        if SYSTEM_DENYLIST_EXACT
+            .iter()
+            .chain(SYSTEM_DENYLIST_PREFIXES.iter())
+            .any(|root| path_eq_fs(p, Path::new(root)))
+        {
+            return false;
+        }
+    }
+    if let Some(h) = home
+        && (path_eq_fs(raw, h)
+            || canon_home
+                .is_some_and(|ch| path_eq_fs(canon, ch) || path_starts_with_fs(ch, canon)))
+    {
+        return false;
+    }
+    if let Some((ws, canon_ws)) = ws_pair
+        && (path_starts_with_fs(raw, ws)
+            || path_starts_with_fs(canon, canon_ws)
+            || path_starts_with_fs(ws, raw)
+            || path_starts_with_fs(canon_ws, canon))
+    {
+        return false;
+    }
+    true
+}
+
+/// Collects validated custom cache credential files redirected via `CARGO_HOME`
+/// (`$CARGO_HOME/credentials{,.toml}`), kept one-directional so `$CARGO_HOME` itself can still be
+/// explicitly configured in `sandbox_writable_paths` while credentials remain withheld.
+fn custom_cache_credential_targets_with_env(
+    home: Option<&Path>,
+    workspace_root: Option<&Path>,
+    env_get: impl Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let canon_home = home.map(resolve_best_effort);
+    let canon_ws = workspace_root.map(resolve_best_effort);
+    let ws_pair = workspace_root.zip(canon_ws.as_deref());
+    if let Some(cargo_home) =
+        env_get("CARGO_HOME").and_then(|v| expand_env_override_path(&v, home))
+    {
+        for sub in ["credentials", "credentials.toml"] {
+            let raw = cargo_home.join(sub);
+            let canon = resolve_best_effort(&raw);
+            if !is_safe_custom_sensitive_target(
+                &raw,
+                &canon,
+                home,
+                canon_home.as_deref(),
+                ws_pair,
+            ) {
+                continue;
+            }
+            if !out.contains(&raw) {
+                out.push(raw);
+            }
+            if !out.contains(&canon) {
+                out.push(canon);
+            }
+        }
+    }
+    out
+}
+
 /// Collects validated custom credential paths redirected via environment variables
-/// (`XDG_CONFIG_HOME`, `CARGO_HOME`, `GNUPGHOME`, `DOCKER_CONFIG`, `AWS_*`, `KUBECONFIG`).
+/// (`XDG_CONFIG_HOME`, `GNUPGHOME`, `DOCKER_CONFIG`, `AWS_*`, `KUBECONFIG`).
 fn custom_env_sensitive_targets_with_env(
     home: Option<&Path>,
     workspace_root: Option<&Path>,
@@ -1039,46 +1124,12 @@ fn custom_env_sensitive_targets_with_env(
         }
     };
     let canon_home = home.map(resolve_best_effort);
-    let ws_pair = workspace_root.map(|ws| (ws, resolve_best_effort(ws)));
-    let is_safe_custom_target = |raw: &Path, canon: &Path| -> bool {
-        // Never mask filesystem root or top-level system root directories themselves.
-        for p in [raw, canon] {
-            if p.parent().is_none() {
-                return false;
-            }
-            if SYSTEM_DENYLIST_EXACT
-                .iter()
-                .chain(SYSTEM_DENYLIST_PREFIXES.iter())
-                .any(|root| path_eq_fs(p, Path::new(root)))
-            {
-                return false;
-            }
-        }
-        // Never mask `$HOME` itself or an ancestor of `$HOME`.
-        if let Some(h) = home
-            && (path_eq_fs(raw, h)
-                || canon_home
-                    .as_ref()
-                    .is_some_and(|ch| path_eq_fs(canon, ch) || path_starts_with_fs(ch, canon)))
-        {
-            return false;
-        }
-        // Only mask custom env overrides when they point outside the workspace (and are not
-        // ancestors of the workspace, which would hide the workspace itself).
-        if let Some((ws, canon_ws)) = &ws_pair
-            && (path_starts_with_fs(raw, ws)
-                || path_starts_with_fs(canon, canon_ws)
-                || path_starts_with_fs(ws, raw)
-                || path_starts_with_fs(canon_ws, canon))
-        {
-            return false;
-        }
-        true
-    };
+    let canon_ws = workspace_root.map(resolve_best_effort);
+    let ws_pair = workspace_root.zip(canon_ws.as_deref());
 
     let mut push_custom = |raw: PathBuf| {
         let canon = resolve_best_effort(&raw);
-        if !is_safe_custom_target(&raw, &canon) {
+        if !is_safe_custom_sensitive_target(&raw, &canon, home, canon_home.as_deref(), ws_pair) {
             return;
         }
         push_unique(&mut out, raw);
@@ -1088,13 +1139,6 @@ fn custom_env_sensitive_targets_with_env(
     if let Some(xdg) = env_get("XDG_CONFIG_HOME").and_then(|v| expand_env_override_path(&v, home)) {
         for sub in ["entropy", "gh", "gcloud"] {
             push_custom(xdg.join(sub));
-        }
-    }
-    if let Some(cargo_home) =
-        env_get("CARGO_HOME").and_then(|v| expand_env_override_path(&v, home))
-    {
-        for sub in ["credentials", "credentials.toml"] {
-            push_custom(cargo_home.join(sub));
         }
     }
     for var in [
@@ -1165,7 +1209,10 @@ fn sensitive_targets_with_env(
         }
     }
 
-    for custom in custom_env_sensitive_targets_with_env(home, workspace_root, env_get) {
+    for custom in custom_env_sensitive_targets_with_env(home, workspace_root, &env_get) {
+        push_unique(&mut out, custom);
+    }
+    for custom in custom_cache_credential_targets_with_env(home, workspace_root, &env_get) {
         push_unique(&mut out, custom);
     }
 
@@ -1663,17 +1710,28 @@ impl HomeSensitiveContext {
             let canon = resolve_best_effort(&custom);
             sensitive_home_targets.push((custom.clone(), canon.clone(), canon));
         }
-        let cache_cred_targets = SENSITIVE_CACHE_CREDENTIAL_RELPATHS
-            .iter()
-            .map(|rel| {
-                let raw = home.join(rel);
-                let via_canon = canon_home.join(rel);
-                let exists = std::fs::symlink_metadata(&raw).is_ok()
-                    || std::fs::symlink_metadata(&via_canon).is_ok();
-                let canon = resolve_best_effort(&raw);
-                (raw, canon, via_canon, exists)
+        let mut cache_cred_targets: Vec<(PathBuf, PathBuf, PathBuf, bool)> =
+            SENSITIVE_CACHE_CREDENTIAL_RELPATHS
+                .iter()
+                .map(|rel| {
+                    let raw = home.join(rel);
+                    let via_canon = canon_home.join(rel);
+                    let exists = std::fs::symlink_metadata(&raw).is_ok()
+                        || std::fs::symlink_metadata(&via_canon).is_ok();
+                    let canon = resolve_best_effort(&raw);
+                    (raw, canon, via_canon, exists)
+                })
+                .collect();
+        for custom in
+            custom_cache_credential_targets_with_env(Some(home), workspace_root, |k| {
+                std::env::var(k).ok()
             })
-            .collect();
+        {
+            let canon = resolve_best_effort(&custom);
+            let exists = std::fs::symlink_metadata(&custom).is_ok()
+                || std::fs::symlink_metadata(&canon).is_ok();
+            cache_cred_targets.push((custom, canon.clone(), canon, exists));
+        }
         Self {
             home: home.to_path_buf(),
             canon_home,
@@ -3100,6 +3158,19 @@ mod tests {
             !targets.contains(&PathBuf::from("/Users/dev/project/in-ws-kube.yaml")),
             "workspace-local KUBECONFIG entry should not be masked: {targets:?}"
         );
+
+        // `$CARGO_HOME/credentials*` must be split into cache-credential targets (not general
+        // bidirectional sensitive targets) so `$CARGO_HOME` itself can be granted as writable.
+        let general = custom_env_sensitive_targets_with_env(Some(home), Some(ws), |k| {
+            env_map.get(k).map(|v| (*v).to_string())
+        });
+        assert!(!general.contains(&PathBuf::from("/opt/custom-cargo/credentials")));
+        assert!(!general.contains(&PathBuf::from("/opt/custom-cargo/credentials.toml")));
+        let cache_creds = custom_cache_credential_targets_with_env(Some(home), Some(ws), |k| {
+            env_map.get(k).map(|v| (*v).to_string())
+        });
+        assert!(cache_creds.contains(&PathBuf::from("/opt/custom-cargo/credentials")));
+        assert!(cache_creds.contains(&PathBuf::from("/opt/custom-cargo/credentials.toml")));
 
         // Misconfigured env vars pointing at system roots or `$HOME` must not brick the sandbox.
         let bad_env = std::collections::HashMap::from([

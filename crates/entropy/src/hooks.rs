@@ -781,6 +781,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn stop_hook_blocks_until_passing_and_respects_cancel() {
         let dir = std::env::temp_dir().join(format!("entropy-stop-hook-{}", std::process::id()));
@@ -905,6 +906,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn pre_tool_respects_cancel_before_and_during_execution() {
         let dir = std::env::temp_dir().join(format!(
@@ -1009,6 +1011,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn post_edit_enforces_aggregate_batch_timeout_and_cancellation() {
         let dir = std::env::temp_dir().join(format!(
