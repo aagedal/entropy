@@ -1227,7 +1227,7 @@ mod tests {
         let allow_hr = HookRunner::new(
             vec![HookConfig {
                 event: HookEvent::UserPrompt,
-                command: "echo \"branch=main\"".into(),
+                command: "echo branch=main".into(),
                 tools: Vec::new(),
                 timeout_secs: Some(5),
                 enabled: true,
@@ -1245,7 +1245,7 @@ mod tests {
         let block_hr = HookRunner::new(
             vec![HookConfig {
                 event: HookEvent::UserPrompt,
-                command: "echo \"secret detected\" >&2; exit 2".into(),
+                command: "echo secret detected && exit 2".into(),
                 tools: Vec::new(),
                 timeout_secs: Some(5),
                 enabled: true,
@@ -1263,7 +1263,7 @@ mod tests {
         let compact_hr = HookRunner::new(
             vec![HookConfig {
                 event: HookEvent::PreCompact,
-                command: "echo \"Preserve migration table IDs\"".into(),
+                command: "echo Preserve migration table IDs".into(),
                 tools: Vec::new(),
                 timeout_secs: Some(5),
                 enabled: true,
