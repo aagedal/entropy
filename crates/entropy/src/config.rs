@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::approval::ApprovalRules;
+use crate::edit::EditMode;
 use crate::engine::{ApprovalPolicy, ModelEndpoint};
 use crate::hooks::HookConfig;
 use crate::lsp::LspServerConfig;
@@ -107,6 +108,88 @@ pub struct ResolvedEndpointConfig {
     pub cache_warming: Option<CacheWarmingMode>,
     pub stream_idle_timeout_secs: Option<u64>,
     pub request_overrides: RequestOverrides,
+}
+
+/// Optional per-mode model/profile pinning (`[modes]` in `config.toml`), enabling Aider/Roo-style
+/// Architect/Editor workflows (e.g., cloud reasoning model in Plan mode, fast local model in Build).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModesConfig {
+    /// Named profile from `[profiles.<name>]` to activate when entering Plan mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_profile: Option<String>,
+    /// Named profile from `[profiles.<name>]` to activate when entering Build mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_profile: Option<String>,
+}
+
+impl ModesConfig {
+    pub fn is_empty(&self) -> bool {
+        self.plan_profile.is_none() && self.build_profile.is_none()
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        if let Some(p) = other.plan_profile.filter(|s| !s.trim().is_empty()) {
+            self.plan_profile = Some(p);
+        }
+        if let Some(b) = other.build_profile.filter(|s| !s.trim().is_empty()) {
+            self.build_profile = Some(b);
+        }
+    }
+}
+
+/// Optional frontier-advisor consultation settings (`[oracle]` in `config.toml`), inspired by
+/// Amp's Oracle and Goose's Lead/Worker escalation: keep everyday turns fast & local, and consult
+/// a stronger reasoning model on demand via `/oracle <question>` (0 base prompt tokens).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OracleConfig {
+    /// Named profile from `[profiles.<name>]` to use for `/oracle` consultations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Optional model ID override on top of `profile`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional reasoning effort override for oracle consultations (defaults to `high`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Maximum read-only investigation steps for an oracle consultation (default 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<usize>,
+    /// Opt-in: expose `"oracle"` mode inside the `subagent` tool schema so the main model can
+    /// escalate autonomously. Defaults to `false` (0 extra schema tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_enabled: Option<bool>,
+}
+
+impl OracleConfig {
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_none()
+            && self.model.is_none()
+            && self.reasoning_effort.is_none()
+            && self.max_steps.is_none()
+            && self.tool_enabled.is_none()
+    }
+
+    pub fn is_tool_enabled(&self) -> bool {
+        self.tool_enabled.unwrap_or(false)
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        if let Some(p) = other.profile.filter(|s| !s.trim().is_empty()) {
+            self.profile = Some(p);
+        }
+        if let Some(m) = other.model.filter(|s| !s.trim().is_empty()) {
+            self.model = Some(m);
+        }
+        if other.reasoning_effort.is_some() {
+            self.reasoning_effort = other.reasoning_effort;
+        }
+        if other.max_steps.is_some() {
+            self.max_steps = other.max_steps;
+        }
+        if other.tool_enabled.is_some() {
+            self.tool_enabled = other.tool_enabled;
+        }
+    }
 }
 
 /// Context compaction settings (`[compaction]` in `config.toml`).
@@ -764,6 +847,16 @@ pub struct EntropyConfig {
     /// Security-sensitive in project `.entropy/config.toml` (requires workspace trust).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimal_context: Option<bool>,
+    /// Opt-in file editing protocol (`"replace"` default = 0 extra tokens; `"hashline"` tags `read`
+    /// lines with compact content hashes for hash-anchored `edit` calls).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_mode: Option<EditMode>,
+    /// Optional per-mode profile pinning (`[modes]`: `plan_profile`, `build_profile`).
+    #[serde(default, skip_serializing_if = "ModesConfig::is_empty")]
+    pub modes: ModesConfig,
+    /// Optional frontier advisor settings (`[oracle]` for `/oracle` consultations).
+    #[serde(default, skip_serializing_if = "OracleConfig::is_empty")]
+    pub oracle: OracleConfig,
     /// Context compaction settings (`[compaction]`: `buffer` and `background`).
     #[serde(default, skip_serializing_if = "CompactionConfig::is_empty")]
     pub compaction: CompactionConfig,
@@ -908,6 +1001,9 @@ impl std::fmt::Debug for EntropyConfig {
             top_p,
             persistent_shell,
             minimal_context,
+            edit_mode,
+            modes,
+            oracle,
             compaction,
             approvals,
             permissions,
@@ -948,6 +1044,9 @@ impl std::fmt::Debug for EntropyConfig {
             .field("top_p", top_p)
             .field("persistent_shell", persistent_shell)
             .field("minimal_context", minimal_context)
+            .field("edit_mode", edit_mode)
+            .field("modes", modes)
+            .field("oracle", oracle)
             .field("compaction", compaction)
             .field("approvals", approvals)
             .field("permissions", permissions)
@@ -1471,6 +1570,14 @@ impl EntropyConfig {
             }
             Some(false) => safe.minimal_context = Some(false),
             None => {}
+        }
+        // `edit_mode` only affects local file read/edit formatting (no endpoint/exec escalation).
+        safe.edit_mode = self.edit_mode;
+        if !self.modes.is_empty() {
+            sensitive.push("[modes] (pins Plan/Build model profiles)".into());
+        }
+        if !self.oracle.is_empty() {
+            sensitive.push("[oracle] (routes `/oracle` consultations to a configured model profile)".into());
         }
 
         // Disabling `web_fetch` is safe; enabling it grants outbound HTTP access.
@@ -2080,6 +2187,11 @@ impl EntropyConfig {
         if other.minimal_context.is_some() {
             self.minimal_context = other.minimal_context;
         }
+        if other.edit_mode.is_some() {
+            self.edit_mode = other.edit_mode;
+        }
+        self.modes.merge(other.modes);
+        self.oracle.merge(other.oracle);
         self.compaction.merge(other.compaction);
         if other_approvals.is_some() {
             self.approvals = other_approvals;
@@ -2389,6 +2501,121 @@ impl EntropyConfig {
                 RequestOverrides::default()
             },
         })
+    }
+
+    /// Resolves a named `[profiles.<name>]` (or built-in provider preset) into a concrete
+    /// [`ModelEndpoint`], optionally overriding `model` and `reasoning_effort`, falling back to
+    /// `parent` for omitted fields. Used by `/oracle`, custom agent roles, and `[modes]` routing.
+    pub fn resolve_profile_endpoint(
+        &self,
+        profile_name: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<ReasoningEffort>,
+        parent: &ModelEndpoint,
+    ) -> Option<ModelEndpoint> {
+        let trimmed_prof = profile_name.map(str::trim).filter(|s| !s.is_empty());
+        let trimmed_model = model_override.map(str::trim).filter(|s| !s.is_empty());
+        if trimmed_prof.is_none() && trimmed_model.is_none() && effort_override.is_none() {
+            return None;
+        }
+        let mut resolved = ResolvedEndpointConfig::default();
+        if let Some(name) = trimmed_prof {
+            if let Some(prof) = self.profiles.get(name) {
+                resolved.profile = Some(name.to_string());
+                apply_profile(&mut resolved, prof, name);
+            } else {
+                let preset = find_provider_preset(name)?;
+                apply_preset(&mut resolved, preset);
+            }
+        }
+        if let Some(m) = trimmed_model {
+            resolved.model = Some(m.to_string());
+        }
+        if let Some(effort) = effort_override {
+            resolved.reasoning_effort = Some(effort);
+        }
+
+        let switched_base = resolved.base_url.is_some();
+        let (completions_url, resolved_wire) = if let Some(base) = resolved.base_url {
+            let target_url = resolved.raw_endpoint_url.as_deref().unwrap_or(&base);
+            let wire = resolved.wire.unwrap_or_else(|| {
+                WireProtocol::explicit_from_endpoint_url(target_url)
+                    .or_else(|| find_provider_by_url(target_url).map(|p| p.wire))
+                    .unwrap_or(WireProtocol::OpenAiCompletions)
+            });
+            (endpoint_url(target_url, wire), Some(wire))
+        } else if let Some(wire) = resolved.wire {
+            (
+                endpoint_url(&normalize_base_url(&parent.completions_url), wire),
+                Some(wire),
+            )
+        } else {
+            (parent.completions_url.clone(), None)
+        };
+
+        let api_key = if (switched_base && completions_url != parent.completions_url)
+            || resolved.api_key_env.is_some()
+        {
+            resolved.api_key.unwrap_or_default()
+        } else {
+            resolved.api_key.unwrap_or_else(|| parent.api_key.clone())
+        };
+
+        let model_changed = resolved
+            .model
+            .as_deref()
+            .is_some_and(|m| m != parent.model);
+        let model = resolved.model.unwrap_or_else(|| parent.model.clone());
+        let context_window = resolved
+            .context_window
+            .or_else(|| {
+                (model_changed || switched_base)
+                    .then(|| infer_context_window(&model))
+                    .flatten()
+            })
+            .unwrap_or(parent.context_window);
+        let reasoning_effort = resolved
+            .reasoning_effort
+            .unwrap_or(parent.reasoning_effort);
+
+        Some(ModelEndpoint {
+            completions_url,
+            api_key,
+            model,
+            context_window,
+            reasoning_effort,
+            first_step_effort: resolved.first_step_effort,
+            reasoning_summary: resolved.reasoning_summary.unwrap_or(parent.reasoning_summary),
+            wire: resolved_wire.or_else(|| (!switched_base).then(|| parent.wire_protocol())),
+            stream_idle_timeout_secs: resolved
+                .stream_idle_timeout_secs
+                .or(parent.stream_idle_timeout_secs),
+            request_overrides: if !resolved.request_overrides.is_empty() {
+                resolved.request_overrides
+            } else if !switched_base {
+                parent.request_overrides.clone()
+            } else {
+                RequestOverrides::default()
+            },
+        })
+    }
+
+    /// Resolves the `[oracle]` advisor endpoint if configured, defaulting reasoning effort to
+    /// `High` when an oracle profile/model is specified without an explicit effort.
+    pub fn resolve_oracle_endpoint(&self, parent: &ModelEndpoint) -> Option<ModelEndpoint> {
+        if self.oracle.profile.is_none()
+            && self.oracle.model.is_none()
+            && self.oracle.reasoning_effort.is_none()
+        {
+            return None;
+        }
+        let effort = self.oracle.reasoning_effort.or(Some(ReasoningEffort::High));
+        self.resolve_profile_endpoint(
+            self.oracle.profile.as_deref(),
+            self.oracle.model.as_deref(),
+            effort,
+            parent,
+        )
     }
 
     fn apply_top_level_refinements(&self, out: &mut ResolvedEndpointConfig) {

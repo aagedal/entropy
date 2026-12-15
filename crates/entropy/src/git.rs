@@ -107,6 +107,224 @@ impl WorktreeChanges {
 
 static WORKTREE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Optional repository-root file listing gitignored files/patterns (one per line, `.gitignore`
+/// syntax) to copy into newly created ephemeral and `--worktree` session worktrees so local
+/// environment files (`.env`, test fixtures, etc.) remain available without polluting `git diff`.
+pub const WORKTREE_INCLUDE_FILE: &str = ".worktreeinclude";
+const MAX_WORKTREE_INCLUDE_SPEC_BYTES: usize = 64 * 1024;
+const MAX_WORKTREE_INCLUDE_FILES: usize = 256;
+const MAX_WORKTREE_INCLUDE_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_WORKTREE_INCLUDE_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Copies gitignored regular files matched by `<repo_root>/.worktreeinclude` into `worktree_root`.
+///
+/// Security & safety invariants:
+/// - Never follows symlinks (neither `.worktreeinclude` itself nor candidate files/directories).
+/// - Never copies `.git` or files outside canonical `repo_root`.
+/// - Never overwrites files already present in `worktree_root` (tracked files stay untouched).
+/// - Verifies candidates with `git check-ignore --stdin -z` so only truly gitignored files are
+///   synced (preventing untracked non-ignored files from leaking into worktree patches).
+/// - Caps file count, single-file size, and total copied bytes to avoid hangs or disk bloat.
+pub(crate) fn sync_worktree_includes_sync(repo_root: &Path, worktree_root: &Path) -> usize {
+    use std::collections::HashSet;
+    use std::io::{Read as _, Write as _};
+
+    let Ok(canon_repo) = std::fs::canonicalize(repo_root) else {
+        return 0;
+    };
+    let Ok(canon_wt) = std::fs::canonicalize(worktree_root) else {
+        return 0;
+    };
+    if canon_repo == canon_wt {
+        return 0;
+    }
+
+    let spec_path = canon_repo.join(WORKTREE_INCLUDE_FILE);
+    let Ok(spec_meta) = std::fs::symlink_metadata(&spec_path) else {
+        return 0;
+    };
+    if !spec_meta.is_file() || spec_meta.file_type().is_symlink() {
+        return 0;
+    }
+    let Ok(spec_file) = std::fs::File::open(&spec_path) else {
+        return 0;
+    };
+    let mut raw = Vec::new();
+    if spec_file
+        .take(MAX_WORKTREE_INCLUDE_SPEC_BYTES as u64)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return 0;
+    }
+    let spec_text = String::from_utf8_lossy(&raw);
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(&canon_repo);
+    let mut explicit_heavy_dirs: HashSet<&str> = HashSet::new();
+    let mut pattern_count = 0usize;
+    for line in spec_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cleaned = trimmed.trim_start_matches(['!', '/']);
+        for heavy in ["target", "node_modules", ".venv", "__pycache__", ".cargo"] {
+            if cleaned == heavy
+                || cleaned.starts_with(&format!("{heavy}/"))
+                || cleaned.contains(&format!("/{heavy}/"))
+            {
+                explicit_heavy_dirs.insert(heavy);
+            }
+        }
+        if builder.add_line(None, trimmed).is_ok() {
+            pattern_count += 1;
+        }
+    }
+    if pattern_count == 0 {
+        return 0;
+    }
+    let Ok(matcher) = builder.build() else {
+        return 0;
+    };
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut walker = ignore::WalkBuilder::new(&canon_repo);
+    walker
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .ignore(false)
+        .parents(false)
+        .hidden(false)
+        .follow_links(false)
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if entry.file_type().is_some_and(|ft| ft.is_symlink()) {
+                return false;
+            }
+            let name = entry.file_name().to_string_lossy();
+            if name == ".git" {
+                return false;
+            }
+            if entry.file_type().is_some_and(|ft| ft.is_dir())
+                && matches!(
+                    name.as_ref(),
+                    "target" | "node_modules" | ".venv" | "__pycache__" | ".cargo"
+                )
+                && !explicit_heavy_dirs.contains(name.as_ref())
+            {
+                return false;
+            }
+            true
+        });
+
+    for entry in walker.build().flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(&canon_repo) else {
+            continue;
+        };
+        if rel == Path::new(WORKTREE_INCLUDE_FILE) {
+            continue;
+        }
+        if !matcher.matched_path_or_any_parents(rel, false).is_ignore() {
+            continue;
+        }
+        if canon_wt.join(rel).exists() {
+            continue;
+        }
+        candidates.push(rel.to_path_buf());
+        if candidates.len() >= MAX_WORKTREE_INCLUDE_FILES {
+            break;
+        }
+    }
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    // Confirm candidates are actually gitignored so synced files never pollute `git diff`.
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["check-ignore", "--stdin", "-z"])
+        .current_dir(&canon_repo)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return 0;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        for rel in &candidates {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if stdin.write_all(rel_str.as_bytes()).is_err() || stdin.write_all(&[0]).is_err() {
+                break;
+            }
+        }
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return 0;
+    };
+    if !output.status.success() {
+        return 0;
+    }
+    let ignored_set: HashSet<String> = output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8_lossy(slice).replace('\\', "/"))
+        .collect();
+    if ignored_set.is_empty() {
+        return 0;
+    }
+
+    let mut copied = 0usize;
+    let mut total_bytes = 0u64;
+    for rel in candidates {
+        let rel_key = rel.to_string_lossy().replace('\\', "/");
+        if !ignored_set.contains(&rel_key) {
+            continue;
+        }
+        let src = canon_repo.join(&rel);
+        let Ok(meta) = std::fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let len = meta.len();
+        if len > MAX_WORKTREE_INCLUDE_FILE_BYTES
+            || total_bytes.saturating_add(len) > MAX_WORKTREE_INCLUDE_TOTAL_BYTES
+        {
+            continue;
+        }
+        let Ok(canon_src) = std::fs::canonicalize(&src) else {
+            continue;
+        };
+        if !canon_src.starts_with(&canon_repo) {
+            continue;
+        }
+        let dst = canon_wt.join(&rel);
+        if dst.exists() {
+            continue;
+        }
+        if let Some(parent) = dst.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            continue;
+        }
+        if std::fs::copy(&canon_src, &dst).is_ok() {
+            copied += 1;
+            total_bytes = total_bytes.saturating_add(len);
+        }
+    }
+    copied
+}
+
 /// Ephemeral detached `git worktree` isolated in a private temp directory for writable sub-agents.
 /// Automatically removes the worktree and private parent directory on [`Drop`].
 pub struct EphemeralWorktree {
@@ -309,6 +527,12 @@ impl EphemeralWorktree {
         create_guard.armed = false;
         let canonical =
             strip_windows_verbatim_prefix(tokio::fs::canonicalize(&path).await.unwrap_or(path));
+        {
+            let rr = repo_root.clone();
+            let wt = canonical.clone();
+            let _ = tokio::task::spawn_blocking(move || sync_worktree_includes_sync(&rr, &wt))
+                .await;
+        }
         let workspace_path = if rel_subdir.as_os_str().is_empty() {
             canonical.clone()
         } else {
@@ -773,6 +997,12 @@ pub(crate) async fn create_or_attach_session_worktree_under(
             "git worktree add failed: {}",
             if stderr.is_empty() { "unknown error".into() } else { stderr }
         );
+    }
+
+    {
+        let rr = repo_root.clone();
+        let wt = wt_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || sync_worktree_includes_sync(&rr, &wt)).await;
     }
 
     let workspace_path = if rel_subdir.as_os_str().is_empty() {
@@ -2764,6 +2994,60 @@ diff --git a/note.txt b/note.txt
             "after\n"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn worktreeinclude_syncs_gitignored_files_without_polluting_diffs() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-wt-include-{}",
+            WORKTREE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("fixtures")).unwrap();
+
+        run_cmd("git", &["init"], &repo, Duration::from_secs(5)).await.unwrap();
+        run_cmd("git", &["config", "user.name", "Test"], &repo, Duration::from_secs(5))
+            .await
+            .unwrap();
+        run_cmd("git", &["config", "user.email", "test@example.com"], &repo, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        std::fs::write(repo.join(".gitignore"), ".env\nfixtures/local.json\nsecret.ignored\n")
+            .unwrap();
+        std::fs::write(
+            repo.join(".worktreeinclude"),
+            "# sync env and fixtures\n.env\nfixtures/*.json\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("tracked.txt"), "hello\n").unwrap();
+        commit(&repo, "Initial", true).await.unwrap();
+
+        std::fs::write(repo.join(".env"), "API_MODE=test\n").unwrap();
+        std::fs::write(repo.join("fixtures/local.json"), "{\"ok\":true}\n").unwrap();
+        std::fs::write(repo.join("secret.ignored"), "do-not-copy\n").unwrap();
+
+        let wt = EphemeralWorktree::create(&repo, "inc").await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join(".env")).unwrap(),
+            "API_MODE=test\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("fixtures/local.json")).unwrap(),
+            "{\"ok\":true}\n"
+        );
+        assert!(!wt.path.join("secret.ignored").exists());
+
+        let changes = wt.collect_changes().await.unwrap();
+        assert!(
+            changes.is_empty(),
+            "synced ignored files leaked into worktree diff: {:?}",
+            changes
+        );
+
+        drop(wt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

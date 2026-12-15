@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::checkpoint::CheckpointRecorder;
-use crate::edit::{self, EditSpec};
+use crate::edit::{self, EditMode, EditSpec, HashlineEditSpec};
 use crate::fs_util::open_regular_file_nonblocking;
 use super::process::{
     BackgroundProcessManager, CommandRunner, DEFAULT_IDLE_BACKGROUND_SECS, DEFAULT_TIMEOUT,
@@ -507,6 +507,8 @@ pub struct Workspace {
     idle_background_timeout: Option<Duration>,
     /// Minimum interior similarity required for `edit`'s `BlockAnchor` fuzzy fallback.
     block_anchor_threshold: f32,
+    /// Opt-in file editing protocol (`EditMode::Replace` by default = 0 extra tokens).
+    edit_mode: EditMode,
     /// Additional custom secret environment variable names to mask in tool outputs.
     secret_env_vars: Vec<String>,
     edits: bool,
@@ -559,6 +561,7 @@ impl Workspace {
             bg_git_snapshot_seq: AtomicU64::new(0),
             idle_background_timeout: Some(Duration::from_secs(DEFAULT_IDLE_BACKGROUND_SECS)),
             block_anchor_threshold: edit::DEFAULT_BLOCK_ANCHOR_THRESHOLD,
+            edit_mode: EditMode::Replace,
             secret_env_vars: Vec::new(),
             edits,
             bash_only: false,
@@ -584,6 +587,18 @@ impl Workspace {
     pub fn with_block_anchor_threshold(mut self, threshold: f32) -> Self {
         self.block_anchor_threshold = threshold.clamp(0.5, 0.99);
         self
+    }
+
+    /// Selects the file editing mode (`EditMode::Replace` default = 0 extra tokens;
+    /// `EditMode::Hashline` opt-in tags `read` lines with `line:hash|` anchors).
+    pub fn with_edit_mode(mut self, mode: EditMode) -> Self {
+        self.edit_mode = mode;
+        self.cached_defs = OnceLock::new();
+        self
+    }
+
+    pub fn edit_mode(&self) -> EditMode {
+        self.edit_mode
     }
 
     /// Registers additional secret environment variable names (beyond
@@ -876,29 +891,57 @@ impl Workspace {
                 }),
                 &["path", "content"],
             ));
-            tools.push(tool(
-                "edit",
-                "Replace text in a file (`old_string`/`new_string`, or atomic `edits` list). Read first.",
-                json!({
-                    "path": { "type": "string" },
-                    "old_string": { "type": "string" },
-                    "new_string": { "type": "string" },
-                    "replace_all": { "type": "boolean" },
-                    "edits": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "old_string": { "type": "string" },
-                                "new_string": { "type": "string" },
-                                "replace_all": { "type": "boolean" }
-                            },
-                            "required": ["old_string", "new_string"]
+            if self.edit_mode == EditMode::Hashline {
+                tools.push(tool(
+                    "edit",
+                    "Edit lines by `line:hash` anchors from `read` (`start_ref` e.g. `12:km`; ALWAYS set `end_ref` when replacing >1 line; `after: true` inserts after `start_ref`; raw code in `new_string` without prefixes; or atomic `edits` list). Read first.",
+                    json!({
+                        "path": { "type": "string" },
+                        "start_ref": { "type": "string", "description": "Line anchor e.g. 12:km" },
+                        "end_ref": { "type": "string", "description": "Inclusive end anchor (required for multi-line replace)" },
+                        "new_string": { "type": "string", "description": "Raw replacement text (no line:hash| prefix)" },
+                        "after": { "type": "boolean", "description": "Insert after start_ref" },
+                        "edits": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "start_ref": { "type": "string" },
+                                    "end_ref": { "type": "string" },
+                                    "new_string": { "type": "string" },
+                                    "after": { "type": "boolean" }
+                                },
+                                "required": ["start_ref", "new_string"]
+                            }
                         }
-                    }
-                }),
-                &["path"],
-            ));
+                    }),
+                    &["path"],
+                ));
+            } else {
+                tools.push(tool(
+                    "edit",
+                    "Replace text in a file (`old_string`/`new_string`, or atomic `edits` list). Read first.",
+                    json!({
+                        "path": { "type": "string" },
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" },
+                        "replace_all": { "type": "boolean" },
+                        "edits": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "old_string": { "type": "string" },
+                                    "new_string": { "type": "string" },
+                                    "replace_all": { "type": "boolean" }
+                                },
+                                "required": ["old_string", "new_string"]
+                            }
+                        }
+                    }),
+                    &["path"],
+                ));
+            }
         }
         if let Some(runner) = &self.runner {
             let desc = if runner.is_sandboxed() {
@@ -1518,11 +1561,12 @@ impl Workspace {
         // Reserve headroom for the compact header line (and an optional remaining-file symbol
         // outline when the requested slice will actually hit the byte budget).
         let header_reserve = shown.len() + 96;
+        let use_hashlines = self.edit_mode == EditMode::Hashline;
         let est_formatted_bytes: usize = slice_lines
             .iter()
             .map(|l| {
                 let len = if full_lines { l.len() } else { l.len().min(MAX_LINE + 48) };
-                len + if line_numbers { 8 } else { 1 }
+                len + if use_hashlines { 10 } else if line_numbers { 8 } else { 1 }
             })
             .sum();
         let outline_reserve = if byte_budget >= MIN_BUDGET_FOR_TRUNCATED_OUTLINE
@@ -1554,7 +1598,10 @@ impl Workspace {
                 }
                 std::borrow::Cow::Owned(clipped)
             };
-            let prefix_len = if line_numbers {
+            let line_hash = use_hashlines.then(|| edit::line_content_hash(line));
+            let prefix_len = if use_hashlines {
+                line_no.checked_ilog10().map_or(1, |d| d as usize + 1) + 4
+            } else if line_numbers {
                 line_no.checked_ilog10().map_or(1, |d| d as usize + 1) + 2
             } else {
                 0
@@ -1566,7 +1613,9 @@ impl Workspace {
                     " … [line {line_no} truncated at byte budget ({orig_bytes} bytes total)]\n"
                 );
                 let mut formatted = String::with_capacity(formatted_len);
-                if line_numbers {
+                if let Some(ref hash) = line_hash {
+                    let _ = writeln!(formatted, "{line_no}:{hash}|{content}");
+                } else if line_numbers {
                     let _ = writeln!(formatted, "{line_no}: {content}");
                 } else {
                     formatted.push_str(&content);
@@ -1586,7 +1635,9 @@ impl Workspace {
                 truncated_by_budget = true;
                 break;
             }
-            if line_numbers {
+            if let Some(ref hash) = line_hash {
+                let _ = writeln!(body, "{line_no}:{hash}|{content}");
+            } else if line_numbers {
                 let _ = writeln!(body, "{line_no}: {content}");
             } else {
                 body.push_str(&content);
@@ -2748,6 +2799,7 @@ impl Workspace {
 
     async fn edit(&self, args: &Value) -> Result<String, String> {
         enum EditOp {
+            Hashline(Vec<HashlineEditSpec>),
             Multi(Vec<EditSpec>),
             Single {
                 old: String,
@@ -2761,12 +2813,50 @@ impl Workspace {
             .get("old_string")
             .and_then(Value::as_str)
             .is_some();
+        let has_single_start_ref = args
+            .get("start_ref")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
         let edit_op = if let Some(raw_edits) = args.get("edits").filter(|v| {
-            !v.is_null() && !(has_single_old && v.as_array().is_some_and(Vec::is_empty))
+            !v.is_null()
+                && !((has_single_old || has_single_start_ref)
+                    && v.as_array().is_some_and(Vec::is_empty))
         }) {
-            let specs: Vec<EditSpec> = serde_json::from_value(raw_edits.clone())
-                .map_err(|e| format!("invalid `edits` array: {e}"))?;
-            EditOp::Multi(specs)
+            let is_hashline_batch = raw_edits
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_object)
+                .is_some_and(|obj| obj.contains_key("start_ref"));
+            if is_hashline_batch {
+                let specs: Vec<HashlineEditSpec> = serde_json::from_value(raw_edits.clone())
+                    .map_err(|e| format!("invalid hashline `edits` array: {e}"))?;
+                EditOp::Hashline(specs)
+            } else {
+                let specs: Vec<EditSpec> = serde_json::from_value(raw_edits.clone())
+                    .map_err(|e| format!("invalid `edits` array: {e}"))?;
+                EditOp::Multi(specs)
+            }
+        } else if has_single_start_ref {
+            let start_ref = str_arg(args, "start_ref")?.to_string();
+            let end_ref = args
+                .get("end_ref")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let new_string = args
+                .get("new_string")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let after = args
+                .get("after")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            EditOp::Hashline(vec![HashlineEditSpec {
+                start_ref,
+                end_ref,
+                new_string,
+                after,
+            }])
         } else {
             EditOp::Single {
                 old: str_arg(args, "old_string")?.to_string(),
@@ -2781,6 +2871,7 @@ impl Workspace {
         let threshold = self.block_anchor_threshold;
         let apply_op = move |shown: &str, text: &str, op: &EditOp| -> Result<edit::EditOutcome, String> {
             match op {
+                EditOp::Hashline(specs) => edit::apply_hashline_edits(shown, text, specs),
                 EditOp::Multi(specs) => {
                     edit::apply_multi_edit_with_threshold(shown, text, specs, threshold)
                 }
@@ -2932,6 +3023,15 @@ impl Workspace {
                         arr.iter()
                             .any(|e| e.get("replace_all").and_then(Value::as_bool).unwrap_or(false))
                     });
+            if outcome.strategy == edit::MatchStrategy::Hashline {
+                let wire_msg = if let Some(anchors) = outcome.updated_anchors.as_deref() {
+                    format!("{summary}\n{anchors}")
+                } else {
+                    summary.clone()
+                };
+                let display = format!("{summary}\n\n{}", outcome.diff);
+                return Ok(crate::attachments::encode_tool_with_display(&wire_msg, &display));
+            }
             if outcome.strategy == edit::MatchStrategy::Exact && !is_replace_all {
                 let display = format!("{summary}\n\n{}", outcome.diff);
                 return Ok(crate::attachments::encode_tool_with_display(&summary, &display));
@@ -4168,6 +4268,41 @@ fn outline_dir(
         return Err(format!("{dir_shown}/ has only {total} outlineable source files"));
     }
 
+    let mut loaded: Vec<(PathBuf, String, String)> = Vec::new();
+    let rank_eligible = files.len() <= super::outline::MAX_RANK_FILES;
+    if rank_eligible {
+        // Preload readable non-binary source files to compute cross-file symbol reference ranking
+        // (surfacing core types/modules ahead of leaf files within the directory outline budget).
+        for file in &files {
+            if *cancel.borrow() {
+                return Err("outline cancelled".into());
+            }
+            let Some(bytes) = read_bounded_contained_file(file, &allowed_roots, MAX_READ_FILE) else {
+                continue;
+            };
+            if bytes[..bytes.len().min(8000)].contains(&0) {
+                continue;
+            }
+            let shown = resolver.show(file);
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            loaded.push((file.clone(), shown, text));
+        }
+        let rank_inputs: Vec<(&Path, &str)> = loaded
+            .iter()
+            .map(|(p, _, t)| (p.as_path(), t.as_str()))
+            .collect();
+        let (order, _refs) = super::outline::rank_directory_files(&rank_inputs);
+        let mut reordered = Vec::with_capacity(loaded.len());
+        let mut slots: Vec<Option<(PathBuf, String, String)>> =
+            loaded.into_iter().map(Some).collect();
+        for idx in order {
+            if let Some(item) = slots[idx].take() {
+                reordered.push(item);
+            }
+        }
+        loaded = reordered;
+    }
+
     let cap = byte_budget.max(1024);
     let mut out = if start_idx > 0 {
         format!(
@@ -4178,33 +4313,57 @@ fn outline_dir(
         format!("[{dir_shown}/ — {total} source files (directory outline)]\n")
     };
     let mut shown_files = 0usize;
-    for (idx, file) in files.iter().enumerate().skip(start_idx) {
-        if *cancel.borrow() {
-            return Err("outline cancelled".into());
+    if rank_eligible {
+        for (idx, (file, shown, text)) in loaded.iter().enumerate().skip(start_idx) {
+            if *cancel.borrow() {
+                return Err("outline cancelled".into());
+            }
+            let line_count = text.lines().count();
+            let mut entry = format!("{shown} ({line_count}L)\n");
+            if let Some(summary) = super::outline::compact_file_summary(file, text, 10) {
+                entry.push_str(&summary);
+            }
+            if shown_files > 0 && out.len() + entry.len() + 96 > cap {
+                let next = idx + 1;
+                let remaining = loaded.len().saturating_sub(idx);
+                out.push_str(&format!(
+                    "… ({remaining} more file(s) omitted — call read(path={dir_shown:?}, outline=true, offset={next}) or narrow to a subdirectory)\n"
+                ));
+                return Ok(out);
+            }
+            out.push_str(&entry);
+            shown_files += 1;
         }
-        let shown = resolver.show(file);
-        let Some(bytes) = read_bounded_contained_file(file, &allowed_roots, MAX_READ_FILE) else {
-            continue;
-        };
-        if bytes[..bytes.len().min(8000)].contains(&0) {
-            continue;
+    } else {
+        for (idx, file) in files.iter().enumerate().skip(start_idx) {
+            if *cancel.borrow() {
+                return Err("outline cancelled".into());
+            }
+            let shown = resolver.show(file);
+            let Some(bytes) = read_bounded_contained_file(file, &allowed_roots, MAX_READ_FILE)
+            else {
+                continue;
+            };
+            if bytes[..bytes.len().min(8000)].contains(&0) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let line_count = text.lines().count();
+            let mut entry = format!("{shown} ({line_count}L)\n");
+            if let Some(summary) = super::outline::compact_file_summary(file, &text, 10) {
+                entry.push_str(&summary);
+            }
+            if shown_files > 0 && out.len() + entry.len() + 96 > cap {
+                let next = idx + 1;
+                let remaining = total.saturating_sub(idx);
+                out.push_str(&format!(
+                    "… ({remaining} more file(s) omitted — call read(path={dir_shown:?}, outline=true, offset={next}) or narrow to a subdirectory)\n"
+                ));
+                return Ok(out);
+            }
+            out.push_str(&entry);
+            shown_files += 1;
         }
-        let text = String::from_utf8_lossy(&bytes);
-        let line_count = text.lines().count();
-        let mut entry = format!("{shown} ({line_count}L)\n");
-        if let Some(summary) = super::outline::compact_file_summary(file, &text, 10) {
-            entry.push_str(&summary);
-        }
-        if shown_files > 0 && out.len() + entry.len() + 96 > cap {
-            let next = idx + 1;
-            let remaining = total.saturating_sub(idx);
-            out.push_str(&format!(
-                "… ({remaining} more file(s) omitted — call read(path={dir_shown:?}, outline=true, offset={next}) or narrow to a subdirectory)\n"
-            ));
-            return Ok(out);
-        }
-        out.push_str(&entry);
-        shown_files += 1;
     }
     Ok(out)
 }

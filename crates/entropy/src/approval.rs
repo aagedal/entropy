@@ -27,6 +27,22 @@ pub enum ApprovalDecision {
     Deny { reason: String },
 }
 
+/// Structured dry-run explanation returned by [`ApprovalRules::explain_bash_command`] (used by
+/// `entropy --policy-check` so users and CI pipelines can audit permission/sandbox rules without
+/// executing commands).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PolicyCheckReport {
+    pub command: String,
+    pub decision: String,
+    pub reason: String,
+    pub approval_policy: String,
+    pub sandbox: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_prefix: Option<String>,
+    pub has_shell_metacharacters: bool,
+    pub trusted_verify_enabled: bool,
+}
+
 /// Configurable command/tool permission rules stored under `[permissions]` in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRules {
@@ -223,6 +239,69 @@ impl ApprovalRules {
             ApprovalDecision::Ask
         } else {
             ApprovalDecision::Allow
+        }
+    }
+
+    /// Evaluates a shell command without executing it and explains which rule produced the
+    /// decision (`allow`, `ask`, or `deny`), mirroring [`Self::evaluate`] exactly.
+    pub fn explain_bash_command(
+        &self,
+        command: &str,
+        policy: ApprovalPolicy,
+        sandbox: crate::sandbox::SandboxMode,
+    ) -> PolicyCheckReport {
+        let raw_args = serde_json::json!({ "command": command }).to_string();
+        let decision = self.evaluate("bash", &raw_args, policy, None, &[], &[], false);
+        let trimmed = command.trim();
+        let has_meta = has_shell_metacharacters(trimmed);
+        let policy_label = match policy {
+            ApprovalPolicy::Commands => "commands",
+            ApprovalPolicy::Everything => "everything",
+            ApprovalPolicy::Never => "never",
+        };
+        let (decision_label, reason) = match decision {
+            ApprovalDecision::Deny { reason } => ("deny".to_string(), reason),
+            ApprovalDecision::Allow => {
+                let reason = if policy == ApprovalPolicy::Never {
+                    "allowed because approval policy is `never` (not blocked by deny rules)".into()
+                } else if !has_meta {
+                    if self.allow_commands.iter().any(|p| {
+                        let norm = normalize_whitespace(p);
+                        !norm.is_empty() && matches_command_prefix(trimmed, &norm)
+                    }) {
+                        "allowed by custom `[permissions].allow_commands` rule".into()
+                    } else {
+                        "allowed by built-in safe read-only/verification command allowlist".into()
+                    }
+                } else {
+                    "allowed as a safe pipeline/chain of allowlisted commands".into()
+                };
+                ("allow".to_string(), reason)
+            }
+            ApprovalDecision::Ask => {
+                let reason = if self.ask_on_recursive_rm && contains_non_tmp_recursive_rm(trimmed) {
+                    "requires confirmation: recursive `rm` outside `/tmp` in minimal mode".into()
+                } else if policy == ApprovalPolicy::Everything {
+                    "requires confirmation: approval policy is `everything`".into()
+                } else if trimmed.is_empty() {
+                    "requires confirmation: empty command".into()
+                } else if has_meta {
+                    "requires confirmation: command contains shell metacharacters outside safe pipelines".into()
+                } else {
+                    "requires confirmation: command is not in the allowlist".into()
+                };
+                ("ask".to_string(), reason)
+            }
+        };
+        PolicyCheckReport {
+            command: command.to_string(),
+            decision: decision_label,
+            reason,
+            approval_policy: policy_label.to_string(),
+            sandbox: sandbox.config_value().to_string(),
+            suggested_prefix: suggest_command_prefix(trimmed),
+            has_shell_metacharacters: has_meta,
+            trusted_verify_enabled: self.allow_trusted_verify,
         }
     }
 
@@ -6689,5 +6768,37 @@ mod tests {
                 "expected Allow for `{allowed}` in minimal mode"
             );
         }
+    }
+
+    #[test]
+    fn explain_bash_command_reports_allow_ask_and_deny_reasons() {
+        let mut rules = ApprovalRules::default();
+        rules.allow_commands.push("just test".into());
+        rules.deny_commands.push("kubectl delete".into());
+
+        let allowed = rules.explain_bash_command(
+            "just test all",
+            ApprovalPolicy::Commands,
+            crate::sandbox::SandboxMode::Workspace,
+        );
+        assert_eq!(allowed.decision, "allow");
+        assert!(allowed.reason.contains("allow_commands"), "{allowed:?}");
+        assert_eq!(allowed.sandbox, "workspace");
+
+        let asked = rules.explain_bash_command(
+            "make build",
+            ApprovalPolicy::Commands,
+            crate::sandbox::SandboxMode::Off,
+        );
+        assert_eq!(asked.decision, "ask");
+        assert_eq!(asked.suggested_prefix.as_deref(), Some("make build"));
+
+        let denied = rules.explain_bash_command(
+            "kubectl delete pod foo",
+            ApprovalPolicy::Never,
+            crate::sandbox::SandboxMode::Off,
+        );
+        assert_eq!(denied.decision, "deny");
+        assert!(denied.reason.contains("kubectl delete"), "{denied:?}");
     }
 }

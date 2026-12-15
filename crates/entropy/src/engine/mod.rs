@@ -8,7 +8,7 @@ mod turn;
 #[cfg(test)]
 mod tests;
 
-pub use compact::{compact_chat, compact_chat_with_focus};
+pub use compact::{HandoffResult, compact_chat, compact_chat_with_focus, handoff_chat};
 pub use session::SessionManager;
 pub use sse::{
     StopReason, StreamReply, TokenUsage, consume_sse_event, find_sse_event_end,

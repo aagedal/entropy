@@ -15,7 +15,39 @@
 //! snippet in the error so the model can correct its call without re-reading the whole file.
 //! Multi-hunk edits (`apply_multi_edit`) are applied atomically in memory first.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+/// Opt-in file editing protocol for `read` + `edit`.
+///
+/// - [`EditMode::Replace`] (default): standard `old_string`/`new_string` with Entropy's 4-strategy
+///   forgiving match cascade — **zero extra tokens**.
+/// - [`EditMode::Hashline`] (opt-in): `read` tags each line with a compact 2-hex-char content hash
+///   (`42:a3|code`), and `edit` targets `start_ref` / `end_ref` hashes with strict per-line stale
+///   protection and automatic fallback to `old_string` if provided.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EditMode {
+    #[default]
+    Replace,
+    Hashline,
+}
+
+impl EditMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "replace" | "default" | "standard" => Some(Self::Replace),
+            "hashline" | "hash" => Some(Self::Hashline),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Replace => "replace",
+            Self::Hashline => "hashline",
+        }
+    }
+}
 
 /// One replacement hunk for [`apply_multi_edit`].
 #[derive(Debug, Clone, Deserialize)]
@@ -26,6 +58,22 @@ pub struct EditSpec {
     pub replace_all: bool,
 }
 
+/// One content-hash anchored edit hunk for [`apply_hashline_edits`].
+#[derive(Debug, Clone, Deserialize)]
+pub struct HashlineEditSpec {
+    /// Line anchor from `read` output, e.g. `"42:a3"`.
+    pub start_ref: String,
+    /// Optional inclusive end line anchor for multi-line replacement/deletion, e.g. `"48:f1"`.
+    #[serde(default)]
+    pub end_ref: Option<String>,
+    /// Replacement lines (or inserted lines when `after` is `true`; empty string deletes when `after` is `false`).
+    #[serde(default)]
+    pub new_string: String,
+    /// When `true`, inserts `new_string` immediately after `start_ref` without replacing `start_ref`.
+    #[serde(default)]
+    pub after: bool,
+}
+
 /// Which strategy matched an edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchStrategy {
@@ -33,6 +81,7 @@ pub enum MatchStrategy {
     LineTrimmed,
     IndentationNormalized,
     BlockAnchor,
+    Hashline,
 }
 
 impl MatchStrategy {
@@ -42,8 +91,455 @@ impl MatchStrategy {
             Self::LineTrimmed => "whitespace-trimmed",
             Self::IndentationNormalized => "indentation-adjusted",
             Self::BlockAnchor => "block-anchor",
+            Self::Hashline => "hashline",
         }
     }
+}
+
+/// Unambiguous 16-letter consonant alphabet (256 2-char buckets, zero digits) so line hashes
+/// like `36:km|` are cleanly separated from line numbers at both visual and BPE-token levels.
+const HASH_ALPHABET: &[u8; 16] = b"zpmqvrwsnktxjbyh";
+
+/// Computes a deterministic 2-letter content hash for a single line (ignoring trailing `\r`),
+/// used by [`EditMode::Hashline`] to anchor edits without verbatim block regurgitation.
+pub fn line_content_hash(line: &str) -> String {
+    let trimmed_cr = line.strip_suffix('\r').unwrap_or(line);
+    // 32-bit FNV-1a folded into 8 bits (256 buckets, 2 lowercase letters from HASH_ALPHABET).
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in trimmed_cr.as_bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    let byte = ((h >> 16) ^ (h >> 8) ^ h) as u8;
+    let hi = HASH_ALPHABET[(byte >> 4) as usize] as char;
+    let lo = HASH_ALPHABET[(byte & 0x0f) as usize] as char;
+    let mut out = String::with_capacity(2);
+    out.push(hi);
+    out.push(lo);
+    out
+}
+
+/// Formats one line in hashline representation: `{line_no}:{hash}|{line}`.
+pub fn format_hashline(line_no: usize, line: &str) -> String {
+    let clean = line.strip_suffix('\r').unwrap_or(line);
+    format!("{line_no}:{}|{clean}", line_content_hash(clean))
+}
+
+/// Parses a hashline anchor such as `"42:km"`, `"L42:km"`, or `"42:km|fn foo()"`, returning
+/// `(1-based line number, lowercase 2-char hash)`.
+pub fn parse_hashline_ref(raw: &str) -> Result<(usize, String), String> {
+    let trimmed = raw.trim();
+    let head = trimmed.split('|').next().unwrap_or(trimmed).trim();
+    let head = head
+        .strip_prefix('L')
+        .or_else(|| head.strip_prefix('l'))
+        .unwrap_or(head);
+    let Some((line_part, hash_part)) = head.split_once(':') else {
+        return Err(format!(
+            "invalid hashline reference {raw:?}; expected `<line>:<hash>` (e.g. `12:km`)"
+        ));
+    };
+    let line_no: usize = line_part
+        .trim()
+        .parse()
+        .ok()
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| format!("invalid line number in hashline reference {raw:?}"))?;
+    let hash = hash_part.trim().to_ascii_lowercase();
+    if hash.len() != 2 || !hash.bytes().all(|b| HASH_ALPHABET.contains(&b)) {
+        return Err(format!(
+            "invalid 2-letter hash in hashline reference {raw:?}; expected `<line>:<hash>` copied from `read` (e.g. `12:km`)"
+        ));
+    }
+    Ok((line_no, hash))
+}
+
+/// Strips accidental `{line}:{hash}|` gutters if a local model echoes hashline prefixes inside
+/// `new_string` lines. Only strips when every non-empty line in `new_string` carries a hashline
+/// prefix so literal data containing `:` and `|` is never corrupted.
+fn strip_accidental_hashline_prefixes(new_string: &str) -> String {
+    let raw_lines: Vec<&str> = new_string.split('\n').collect();
+    let mut non_empty = 0usize;
+    let mut prefixed = 0usize;
+    let mut stripped: Vec<&str> = Vec::with_capacity(raw_lines.len());
+    for line in &raw_lines {
+        if line.trim().is_empty() {
+            stripped.push(*line);
+            continue;
+        }
+        non_empty += 1;
+        if let Some((head, rest)) = line.split_once('|')
+            && parse_hashline_ref(head).is_ok()
+        {
+            prefixed += 1;
+            stripped.push(rest);
+        } else {
+            stripped.push(*line);
+        }
+    }
+    if non_empty > 0 && prefixed == non_empty {
+        stripped.join("\n")
+    } else {
+        new_string.to_string()
+    }
+}
+
+/// Searches within `±radius` of `target_1based` for a unique line whose content hash equals
+/// `expected_hash`. Returns `Some(1-based line)` only when exactly one line in the window matches.
+fn find_unique_nearby_hash(
+    lines: &[String],
+    target_1based: usize,
+    expected_hash: &str,
+    radius: usize,
+) -> Option<usize> {
+    if lines.is_empty() {
+        return None;
+    }
+    let lo = target_1based.saturating_sub(radius).max(1);
+    let hi = (target_1based.saturating_add(radius)).min(lines.len());
+    let mut found: Option<usize> = None;
+    for ln in lo..=hi {
+        if line_content_hash(&lines[ln - 1]) == expected_hash {
+            if found.is_some() {
+                // Ambiguous hash within window — refuse to guess.
+                return None;
+            }
+            found = Some(ln);
+        }
+    }
+    found
+}
+
+/// Applies one or more content-hash anchored edits atomically to `text`.
+///
+/// Every referenced line's 2-letter hash is verified against `text` before any mutation occurs.
+/// - When a line number shifted after a prior edit (within `±12` lines) and the exact hash is
+///   unique in that window, the anchor safely relocates to the shifted line (unless `new_string`'s
+///   opening line matches the original line number more closely).
+/// - Guards against the common multi-line omitted-`end_ref` mistake where `new_string` duplicates
+///   existing lines immediately following `start_ref`.
+/// - On mismatch, returns a fresh `±4` hashline window so the model recovers immediately.
+/// - On success, records compact updated `line:hash|` anchors around every modified region in
+///   [`EditOutcome::updated_anchors`] so follow-up edits don't require re-reading the file.
+pub fn apply_hashline_edits(
+    display_path: &str,
+    text: &str,
+    specs: &[HashlineEditSpec],
+) -> Result<EditOutcome, String> {
+    const RELOCATE_RADIUS: usize = 12;
+    const MAX_ECHO_ANCHOR_LINES: usize = 20;
+
+    if specs.is_empty() {
+        return Err(format!("{display_path}: `edits` must contain at least one hunk"));
+    }
+    let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_trailing_newline = text.ends_with('\n');
+    let mut lines: Vec<String> = if text.is_empty() {
+        Vec::new()
+    } else {
+        text.lines().map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect()
+    };
+    let orig_total_lines = lines.len();
+
+    let format_nearby = |center_1based: usize| -> String {
+        if orig_total_lines == 0 {
+            return "(file is empty)".into();
+        }
+        let lo = center_1based.saturating_sub(4).max(1);
+        let hi = (center_1based + 4).min(orig_total_lines);
+        (lo..=hi)
+            .map(|ln| format_hashline(ln, &lines[ln - 1]))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    struct ResolvedHunk {
+        /// 0-based inclusive start index (for `after`, index after which to insert).
+        start_idx: usize,
+        /// 0-based exclusive end index (for `after`, equals `start_idx + 1`).
+        end_excl: usize,
+        after: bool,
+        replacement_lines: Vec<String>,
+        is_empty_delete: bool,
+    }
+
+    let mut resolved = Vec::with_capacity(specs.len());
+    for (idx, spec) in specs.iter().enumerate() {
+        let (raw_start_ln, start_hash) = parse_hashline_ref(&spec.start_ref)
+            .map_err(|e| format!("{display_path} hunk #{}: {e}", idx + 1))?;
+        let cleaned = strip_accidental_hashline_prefixes(&spec.new_string);
+        let cleaned = cleaned.replace("\r\n", "\n");
+        let is_empty_delete = !spec.after && cleaned.is_empty();
+        let replacement_lines: Vec<String> = if cleaned.is_empty() {
+            Vec::new()
+        } else {
+            let trimmed_trailing = cleaned.strip_suffix('\n').unwrap_or(&cleaned);
+            trimmed_trailing.split('\n').map(str::to_string).collect()
+        };
+
+        let first_new_trimmed = replacement_lines
+            .first()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+
+        let start_ln = if raw_start_ln >= 1
+            && raw_start_ln <= orig_total_lines
+            && line_content_hash(&lines[raw_start_ln - 1]) == start_hash
+        {
+            raw_start_ln
+        } else if let Some(reloc) =
+            find_unique_nearby_hash(&lines, raw_start_ln, &start_hash, RELOCATE_RADIUS)
+        {
+            // Guard: don't relocate away from `raw_start_ln` if the model's `new_string` opening
+            // line literally matches `lines[raw_start_ln - 1]` (meaning it mis-copied a neighbor's
+            // hash rather than shifting the line number).
+            let orig_matches_new = !spec.after
+                && raw_start_ln >= 1
+                && raw_start_ln <= orig_total_lines
+                && first_new_trimmed.is_some_and(|nt| {
+                    let orig_t = lines[raw_start_ln - 1].trim();
+                    !orig_t.is_empty() && orig_t == nt
+                });
+            if orig_matches_new {
+                let actual_start = line_content_hash(&lines[raw_start_ln - 1]);
+                return Err(format!(
+                    "{display_path} hunk #{}: stale hash for line {raw_start_ln} (expected `{raw_start_ln}:{start_hash}`, actual `{raw_start_ln}:{actual_start}`). Fresh lines:\n{}",
+                    idx + 1,
+                    format_nearby(raw_start_ln)
+                ));
+            }
+            reloc
+        } else if raw_start_ln == 0 || raw_start_ln > orig_total_lines {
+            return Err(format!(
+                "{display_path} hunk #{}: line {raw_start_ln} is out of range (file has {orig_total_lines} lines)",
+                idx + 1
+            ));
+        } else {
+            let actual_start = line_content_hash(&lines[raw_start_ln - 1]);
+            return Err(format!(
+                "{display_path} hunk #{}: stale hash for line {raw_start_ln} (expected `{raw_start_ln}:{start_hash}`, actual `{raw_start_ln}:{actual_start}`). Fresh lines:\n{}",
+                idx + 1,
+                format_nearby(raw_start_ln)
+            ));
+        };
+
+        let shift = start_ln as isize - raw_start_ln as isize;
+        let end_ln = if let Some(raw_end) = spec.end_ref.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            if spec.after {
+                return Err(format!(
+                    "{display_path} hunk #{}: `end_ref` cannot be combined with `after: true`",
+                    idx + 1
+                ));
+            }
+            let (raw_eln, ehash) = parse_hashline_ref(raw_end)
+                .map_err(|e| format!("{display_path} hunk #{}: {e}", idx + 1))?;
+            let shifted_eln = (raw_eln as isize + shift).max(1) as usize;
+            if shifted_eln >= start_ln
+                && shifted_eln <= orig_total_lines
+                && line_content_hash(&lines[shifted_eln - 1]) == ehash
+            {
+                shifted_eln
+            } else if raw_eln >= start_ln
+                && raw_eln <= orig_total_lines
+                && line_content_hash(&lines[raw_eln - 1]) == ehash
+            {
+                raw_eln
+            } else if let Some(reloc_end) =
+                find_unique_nearby_hash(&lines, shifted_eln, &ehash, RELOCATE_RADIUS)
+                    .filter(|&ln| ln >= start_ln)
+            {
+                reloc_end
+            } else if raw_eln < start_ln || raw_eln > orig_total_lines {
+                return Err(format!(
+                    "{display_path} hunk #{}: end line {raw_eln} is out of range ({start_ln}..={orig_total_lines})",
+                    idx + 1
+                ));
+            } else {
+                let actual_end = line_content_hash(&lines[raw_eln - 1]);
+                return Err(format!(
+                    "{display_path} hunk #{}: stale hash for end line {raw_eln} (expected `{raw_eln}:{ehash}`, actual `{raw_eln}:{actual_end}`). Fresh lines:\n{}",
+                    idx + 1,
+                    format_nearby(raw_eln)
+                ));
+            }
+        } else {
+            // Guard against the common omitted-`end_ref` mistake: replacing a single `start_ref`
+            // with a multi-line block that duplicates lines immediately following `start_ref`.
+            if !spec.after && replacement_lines.len() >= 2 && start_ln < orig_total_lines {
+                let next_non_empty: Vec<(usize, &str)> = ((start_ln + 1)..=orig_total_lines)
+                    .map(|ln| (ln, lines[ln - 1].trim()))
+                    .filter(|(_, t)| !t.is_empty())
+                    .take(3)
+                    .collect();
+                if next_non_empty.len() >= 2 {
+                    let rep_tail_trimmed: Vec<&str> = replacement_lines[1..]
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let first_two_dup = next_non_empty[..2]
+                        .iter()
+                        .all(|(_, t)| rep_tail_trimmed.contains(t));
+                    if first_two_dup {
+                        let suggest_ln = next_non_empty.last().map_or(start_ln + 1, |(ln, _)| *ln);
+                        let suggest_ref = format!(
+                            "{suggest_ln}:{}",
+                            line_content_hash(&lines[suggest_ln - 1])
+                        );
+                        return Err(format!(
+                            "{display_path} hunk #{}: `end_ref` was omitted, so only line {start_ln} would be replaced while your `new_string` duplicates lines immediately after it. Pass `end_ref` (e.g. `{suggest_ref}`) to replace the full block. Fresh lines:\n{}",
+                            idx + 1,
+                            format_nearby(start_ln + 2)
+                        ));
+                    }
+                }
+            }
+            start_ln
+        };
+
+        resolved.push(ResolvedHunk {
+            start_idx: start_ln - 1,
+            end_excl: end_ln,
+            after: spec.after,
+            replacement_lines,
+            is_empty_delete,
+        });
+    }
+
+    // Check for overlapping ranges across multi-hunk batches.
+    let mut by_pos: Vec<(usize, usize, bool)> = resolved
+        .iter()
+        .map(|h| (h.start_idx, h.end_excl, h.after))
+        .collect();
+    by_pos.sort_by_key(|&(s, e, after)| (s, after, e));
+    for w in by_pos.windows(2) {
+        let (s1, e1, a1) = w[0];
+        let (s2, _e2, a2) = w[1];
+        if !a1 && !a2 && s2 < e1 {
+            return Err(format!(
+                "{display_path}: overlapping hashline edit ranges (lines {}..={} and starting at line {})",
+                s1 + 1,
+                e1,
+                s2 + 1
+            ));
+        }
+    }
+
+    // Track final post-edit 1-based line ranges to echo fresh anchors back to the model.
+    // Sort top-down first to compute final line offsets cleanly, then apply bottom-up.
+    resolved.sort_by(|a, b| {
+        a.start_idx
+            .cmp(&b.start_idx)
+            .then_with(|| a.after.cmp(&b.after))
+    });
+    let mut final_ranges: Vec<(usize, usize)> = Vec::with_capacity(resolved.len());
+    let mut running_delta: isize = 0;
+    for hunk in &resolved {
+        if hunk.after {
+            let new_start_1 = (hunk.start_idx as isize + 2 + running_delta).max(1) as usize;
+            let added = hunk.replacement_lines.len();
+            let new_end_1 = new_start_1.saturating_add(added.saturating_sub(1));
+            final_ranges.push((new_start_1.saturating_sub(1).max(1), new_end_1));
+            running_delta += added as isize;
+        } else {
+            let old_len = hunk.end_excl.saturating_sub(hunk.start_idx);
+            let new_len = if hunk.is_empty_delete {
+                0
+            } else {
+                hunk.replacement_lines.len()
+            };
+            let new_start_1 = (hunk.start_idx as isize + 1 + running_delta).max(1) as usize;
+            let new_end_1 = new_start_1.saturating_add(new_len.saturating_sub(1));
+            final_ranges.push((new_start_1, new_end_1));
+            running_delta += new_len as isize - old_len as isize;
+        }
+    }
+
+    // Apply bottom-up so earlier line indices remain stable during mutation.
+    resolved.reverse();
+    for hunk in resolved {
+        if hunk.after {
+            let insert_at = hunk.start_idx + 1;
+            if !hunk.replacement_lines.is_empty() {
+                lines.splice(insert_at..insert_at, hunk.replacement_lines);
+            }
+        } else if hunk.is_empty_delete {
+            lines.drain(hunk.start_idx..hunk.end_excl);
+        } else {
+            lines.splice(hunk.start_idx..hunk.end_excl, hunk.replacement_lines);
+        }
+    }
+
+    let mut updated = lines.join(line_ending);
+    if !lines.is_empty() && (had_trailing_newline || text.is_empty()) {
+        updated.push_str(line_ending);
+    }
+    if updated == text {
+        return Err(format!(
+            "{display_path}: hashline edit made no changes (replacement matched existing lines)"
+        ));
+    }
+
+    // Build compact updated anchor echo (`±1` context around each edited region, merged & capped).
+    let updated_anchors = if !lines.is_empty() {
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (s, e) in final_ranges {
+            let lo = s.saturating_sub(1).max(1);
+            let hi = (e + 1).min(lines.len());
+            if let Some(last) = merged.last_mut()
+                && lo <= last.1 + 2
+            {
+                last.1 = last.1.max(hi);
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        let mut echo = String::new();
+        let mut emitted = 0usize;
+        for (idx, (lo, hi)) in merged.iter().enumerate() {
+            if emitted >= MAX_ECHO_ANCHOR_LINES {
+                break;
+            }
+            if idx > 0 {
+                echo.push_str("...\n");
+            }
+            for ln in *lo..=*hi {
+                if emitted >= MAX_ECHO_ANCHOR_LINES {
+                    echo.push_str("...\n");
+                    break;
+                }
+                echo.push_str(&format_hashline(ln, &lines[ln - 1]));
+                echo.push('\n');
+                emitted += 1;
+            }
+        }
+        let delta_lines = lines.len() as isize - orig_total_lines as isize;
+        let delta_str = if delta_lines > 0 {
+            format!("+{delta_lines} lines")
+        } else if delta_lines < 0 {
+            format!("{delta_lines} lines")
+        } else {
+            "0 line shift".to_string()
+        };
+        Some(format!(
+            "[Updated anchors ({delta_str}, {} total lines):]\n{}",
+            lines.len(),
+            echo.trim_end()
+        ))
+    } else {
+        None
+    };
+
+    let diff = unified_diff(display_path, text, &updated, 2, 12_000);
+    Ok(EditOutcome {
+        updated,
+        replacements: specs.len(),
+        strategy: MatchStrategy::Hashline,
+        diff,
+        skipped_unchanged: Vec::new(),
+        updated_anchors,
+    })
 }
 
 /// Result of applying one or more edits to a file's text.
@@ -55,6 +551,8 @@ pub struct EditOutcome {
     pub diff: String,
     /// 1-based hunk indices skipped in a multi-hunk batch because `old_string == new_string`.
     pub skipped_unchanged: Vec<usize>,
+    /// Compact fresh `line:hash|` anchors around modified regions (populated only in `Hashline` mode).
+    pub updated_anchors: Option<String>,
 }
 
 /// Default minimum interior-line similarity required for [`MatchStrategy::BlockAnchor`].
@@ -145,6 +643,7 @@ pub fn apply_edit_with_threshold(
         strategy,
         diff,
         skipped_unchanged: Vec::new(),
+        updated_anchors: None,
     })
 }
 
@@ -174,6 +673,7 @@ pub fn apply_multi_edit_with_threshold(
         MatchStrategy::IndentationNormalized => 1,
         MatchStrategy::LineTrimmed => 2,
         MatchStrategy::BlockAnchor => 3,
+        MatchStrategy::Hashline => 0,
     };
     for (idx, spec) in specs.iter().enumerate() {
         if !spec.old_string.is_empty() && spec.old_string == spec.new_string {
@@ -217,6 +717,7 @@ pub fn apply_multi_edit_with_threshold(
         strategy: worst_strategy,
         diff,
         skipped_unchanged,
+        updated_anchors: None,
     })
 }
 
@@ -1590,5 +2091,106 @@ mod tests {
         let sim = token_similarity_sorted_slices(&a, &b);
         assert!((sim - (14.0 / 16.0)).abs() < 1e-5, "got {sim}");
         assert_eq!(token_similarity_sorted_slices(&[], &b), 0.0);
+    }
+
+    #[test]
+    fn hashline_edits_replace_insert_delete_and_reject_stale_hashes() {
+        let src = "fn alpha() {\n    let x = 1;\n    let y = 2;\n    println!(\"{x} {y}\");\n}\n";
+        let hash2 = line_content_hash("    let x = 1;");
+        assert!(hash2.bytes().all(|b| b.is_ascii_lowercase()), "hash should be 2 letters: {hash2}");
+        let h2 = format!("2:{hash2}");
+        let h3 = format!("3:{}", line_content_hash("    let y = 2;"));
+        let h4 = format!("4:{}", line_content_hash("    println!(\"{x} {y}\");"));
+
+        // 1. Multi-hunk replace + insert_after applied atomically bottom-up with updated anchors.
+        let out = apply_hashline_edits(
+            "src/lib.rs",
+            src,
+            &[
+                HashlineEditSpec {
+                    start_ref: h2.clone(),
+                    end_ref: Some(h3.clone()),
+                    new_string: "    let x = 10;\n    let y = 20;".into(),
+                    after: false,
+                },
+                HashlineEditSpec {
+                    start_ref: h4.clone(),
+                    end_ref: None,
+                    new_string: "    // done".into(),
+                    after: true,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(out.strategy, MatchStrategy::Hashline);
+        assert_eq!(
+            out.updated,
+            "fn alpha() {\n    let x = 10;\n    let y = 20;\n    println!(\"{x} {y}\");\n    // done\n}\n"
+        );
+        let anchors = out.updated_anchors.as_deref().expect("expected updated anchors");
+        assert!(anchors.contains("Updated anchors (+1 lines, 6 total lines)"), "{anchors}");
+        assert!(anchors.contains("// done"), "{anchors}");
+
+        // 2. Shifted line number with unique exact hash safely auto-relocates (e.g. after earlier edit).
+        let shifted = apply_hashline_edits(
+            "src/lib.rs",
+            src,
+            &[HashlineEditSpec {
+                start_ref: format!("4:{hash2}"), // actually on line 2
+                end_ref: None,
+                new_string: "    let x = 77;".into(),
+                after: false,
+            }],
+        )
+        .unwrap();
+        assert!(shifted.updated.contains("    let x = 77;\n"), "{}", shifted.updated);
+
+        // 3. Stale hash not present nearby is rejected with fresh nearby hashlines.
+        let unused_hash = ["zz", "pp", "mm", "qq", "vv", "rr"]
+            .into_iter()
+            .find(|&cand| src.lines().all(|l| line_content_hash(l) != cand))
+            .unwrap();
+        let err = apply_hashline_edits(
+            "src/lib.rs",
+            src,
+            &[HashlineEditSpec {
+                start_ref: format!("2:{unused_hash}"),
+                end_ref: None,
+                new_string: "    let x = 99;".into(),
+                after: false,
+            }],
+        )
+        .unwrap_err();
+        assert!(err.contains("stale hash"), "{err}");
+        assert!(err.contains(&h2), "error should show fresh line anchor: {err}");
+
+        // 4. Omitted `end_ref` guard catches multi-line replacement duplicating following lines.
+        let dup_err = apply_hashline_edits(
+            "src/lib.rs",
+            src,
+            &[HashlineEditSpec {
+                start_ref: h2.clone(),
+                end_ref: None,
+                new_string: "    let x = 10;\n    let y = 2;\n    println!(\"{x} {y}\");".into(),
+                after: false,
+            }],
+        )
+        .unwrap_err();
+        assert!(dup_err.contains("`end_ref` was omitted"), "{dup_err}");
+
+        // 5. Accidental pasted hashline gutters in `new_string` are stripped cleanly.
+        let stripped = apply_hashline_edits(
+            "src/lib.rs",
+            src,
+            &[HashlineEditSpec {
+                start_ref: h2,
+                end_ref: None,
+                new_string: "2:zm|    let x = 42;".into(),
+                after: false,
+            }],
+        )
+        .unwrap();
+        assert!(stripped.updated.contains("    let x = 42;\n"));
+        assert!(!stripped.updated.contains("2:zm|"));
     }
 }

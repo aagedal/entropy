@@ -18,6 +18,119 @@ pub(super) struct CompactionCacheContext<'a> {
     pub last_user_pos_override: Option<Option<usize>>,
 }
 
+/// Result of a goal-directed [`handoff_chat`] session transition.
+#[derive(Debug, Clone)]
+pub struct HandoffResult {
+    /// Newly created, persisted child session linked via `parent_id`.
+    pub chat: Chat,
+    /// Curated handoff brief distilled for `next_goal`.
+    pub brief: String,
+    /// Normalized next-goal text (useful for prefilling the composer or launching the next turn).
+    pub next_goal: String,
+    /// `true` when the LLM synthesis call failed and the deterministic extractive fallback was used.
+    pub used_fallback: bool,
+}
+
+/// Distills an existing session into a clean, goal-directed handoff brief and creates a fresh
+/// linked child session (`parent_id = source.id`) with a clean context window and KV cache.
+///
+/// Unlike in-place compaction (which retains noisy recent turns and dead-end tool outputs),
+/// handoff discards accumulated error traces and seeds the new session with:
+/// - a curated `Compaction` checkpoint (`before_index = 0`) containing the handoff brief plus
+///   cumulative `<read_files>` / `<modified_files>` and active `<tasks>`, and
+/// - a concise opening assistant acknowledgement so all providers observe strict
+///   `user -> assistant -> user` role alternation on the very next prompt.
+pub async fn handoff_chat(
+    store: &ChatStore,
+    endpoint: &ModelEndpoint,
+    source: &Chat,
+    next_goal: &str,
+) -> anyhow::Result<HandoffResult> {
+    if source.messages.is_empty() && source.compaction.is_none() {
+        anyhow::bail!("Nothing to hand off yet — start a conversation first.");
+    }
+    let trimmed_goal = next_goal.trim();
+    let effective_goal = if trimmed_goal.is_empty() {
+        "Continue the current work cleanly from the verified state below."
+    } else {
+        trimmed_goal
+    };
+
+    let split_index = source.messages.len();
+    let (read_files, modified_files) = context::collect_compacted_files(source, split_index);
+    let plan = CompactionPlan {
+        split_index,
+        is_split_turn: false,
+        turn_user_index: None,
+        read_files: read_files.clone(),
+        modified_files: modified_files.clone(),
+    };
+    let focus = format!(
+        "Create a crisp, goal-directed HANDOFF BRIEF for a brand-new coding session whose next goal is:\n\
+         {effective_goal}\n\n\
+         Include ONLY what the new session needs: verified facts, relevant file paths/symbols, \
+         decisions made, current state of changes/tests, known pitfalls to avoid, and concrete first steps. \
+         Omit dead-end attempts, verbose logs, and unrelated chatter."
+    );
+
+    let client = crate::wire::http_client();
+    let (brief, used_fallback) = match run_compaction_summary_with_plan(
+        &client,
+        endpoint,
+        source,
+        &plan,
+        Some(&focus),
+        None,
+    )
+    .await
+    {
+        Ok(summary) if !summary.trim().is_empty() => (summary.trim().to_string(), false),
+        Ok(_) | Err(_) => {
+            let fallback = context::fallback_extractive_summary(source, split_index);
+            let combined = format!(
+                "## Next Goal\n{effective_goal}\n\n## Carry-Over Context\n{fallback}"
+            );
+            (combined, true)
+        }
+    };
+
+    let mut child = Chat::new(&source.project);
+    child.parent_id = Some(source.id.clone());
+    child.forked_at = Some(split_index);
+    child.tasks = source.tasks.clone();
+    child.title = {
+        let base = if !trimmed_goal.is_empty() {
+            trimmed_goal
+        } else if source.title != "New chat" {
+            source.title.as_str()
+        } else {
+            "Session handoff"
+        };
+        let short: String = base.chars().take(48).collect();
+        let suffix = if base.chars().count() > 48 { "…" } else { "" };
+        format!("Handoff: {short}{suffix}")
+    };
+
+    let ack = if trimmed_goal.is_empty() {
+        "Handoff context loaded in a clean session. What should we tackle next?".to_string()
+    } else {
+        format!("Handoff context loaded in a clean session. Ready to work on: {trimmed_goal}")
+    };
+    child.messages.push(json!({
+        "role": "assistant",
+        "content": ack
+    }));
+    child.set_compaction_with_files(0, brief.clone(), read_files, modified_files);
+    store.save_async(&mut child).await?;
+
+    Ok(HandoffResult {
+        chat: child,
+        brief,
+        next_goal: trimmed_goal.to_string(),
+        used_fallback,
+    })
+}
+
 /// Runs an explicit manual compaction (e.g. from `/compact`) on an idle chat.
 pub async fn compact_chat(
     store: &ChatStore,
@@ -313,6 +426,53 @@ mod tests {
             ),
             2_048
         );
+    }
+
+    #[tokio::test]
+    async fn handoff_chat_creates_linked_child_with_strict_role_alternation() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-handoff-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ChatStore::at(&dir);
+        let mut source = Chat::new("proj");
+        source.title = "Debug auth middleware".into();
+        source.messages.push(json!({
+            "role": "user",
+            "content": "Investigate token expiry bug in src/auth.rs"
+        }));
+        source.messages.push(json!({
+            "role": "assistant",
+            "content": "Found clock-skew bug in verify_jwt() in src/auth.rs."
+        }));
+        store.save(&mut source).unwrap();
+
+        // Point to an unreachable local port so `handoff_chat` exercises deterministic fallback cleanly.
+        let endpoint = ModelEndpoint::new("http://127.0.0.1:1/v1/chat/completions", "", "local", 32_768);
+        let res = handoff_chat(&store, &endpoint, &source, "Implement clock-skew leeway & tests")
+            .await
+            .unwrap();
+        assert!(res.used_fallback);
+        assert_eq!(res.chat.parent_id.as_deref(), Some(source.id.as_str()));
+        assert_eq!(res.chat.forked_at, Some(2));
+        assert!(res.chat.title.starts_with("Handoff: Implement clock-skew"));
+        assert!(res.chat.compaction.is_some());
+
+        // Active wire messages must start with [user(brief), assistant(ack)] so the next user prompt
+        // maintains strict user -> assistant -> user alternation.
+        let wire_msgs = context::active_messages_for_wire(
+            &res.chat,
+            crate::WireProtocol::OpenAiCompletions,
+        );
+        assert_eq!(wire_msgs.len(), 2);
+        assert_eq!(wire_msgs[0]["role"].as_str(), Some("user"));
+        assert_eq!(wire_msgs[1]["role"].as_str(), Some("assistant"));
+
+        let loaded = store.load("proj", &res.chat.id).unwrap();
+        assert_eq!(loaded.parent_id.as_deref(), Some(source.id.as_str()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

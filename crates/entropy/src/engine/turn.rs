@@ -688,6 +688,82 @@ async fn run_turn_inner(
         emitted: false,
     };
 
+    // Lifecycle hooks: `session-start` (on opening turn of a fresh chat) and `user-prompt`
+    // (before dispatching the prompt to the model; non-zero exit blocks the turn).
+    if let Some(hooks) = cfg.hooks.as_ref() {
+        let user_msg_count = chat
+            .messages
+            .iter()
+            .filter(|m| m["role"].as_str() == Some("user"))
+            .count();
+        if user_msg_count <= 1 && hooks.has_event(HookEvent::SessionStart) {
+            for note in hooks.run_session_start(stopped.clone()).await {
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: note.trim().to_string(),
+                });
+            }
+        }
+        if hooks.has_event(HookEvent::UserPrompt)
+            && let Some(last_user) = chat
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m["role"].as_str() == Some("user"))
+        {
+            let prompt_text =
+                crate::chat::user_message_title_source(last_user).unwrap_or_default();
+            match hooks.run_user_prompt(&prompt_text, stopped.clone()).await {
+                crate::hooks::UserPromptHookOutcome::Cancelled => {
+                    drain_and_close_pending(
+                        sessions,
+                        sink.as_ref(),
+                        &cfg.store,
+                        chat,
+                        &mut steer_rx,
+                        &mut follow_up_rx,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                crate::hooks::UserPromptHookOutcome::Block { reason } => {
+                    let msg = format!("Blocked by hook: {reason}");
+                    sink.emit(HarnessEvent::Notice {
+                        chat: chat.id.clone(),
+                        text: msg.clone(),
+                    });
+                    let assistant_msg = json!({ "role": "assistant", "content": msg });
+                    chat.messages.push(assistant_msg.clone());
+                    sink.emit(HarnessEvent::Message {
+                        chat: chat.id.clone(),
+                        message: assistant_msg,
+                    });
+                    cfg.store.save_async(chat).await?;
+                    return Ok(());
+                }
+                crate::hooks::UserPromptHookOutcome::Allow { extra_context } => {
+                    if let Some(extra) = extra_context
+                        && let Some(last_user_mut) = chat
+                            .messages
+                            .iter_mut()
+                            .rev()
+                            .find(|m| m["role"].as_str() == Some("user"))
+                    {
+                        if let Some(s) = last_user_mut["content"].as_str() {
+                            last_user_mut["content"] =
+                                json!(format!("{s}\n\n[Hook context]\n{extra}"));
+                        } else if let Some(arr) = last_user_mut["content"].as_array_mut() {
+                            arr.push(json!({
+                                "type": "text",
+                                "text": format!("\n\n[Hook context]\n{extra}")
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Pi-Durable-style crash recovery: reconcile any orphaned sub-agent statuses and unanswered
     // assistant `tool_calls` left behind by an earlier unexpected process termination.
     // - If dangling calls sit strictly at the tail (resuming an interrupted turn directly),
@@ -1056,6 +1132,13 @@ async fn run_turn_inner(
                     2,
                 )
             {
+                let pre_compact_focus = if let Some(hooks) = cfg.hooks.as_ref()
+                    && hooks.has_event(HookEvent::PreCompact)
+                {
+                    hooks.run_pre_compact(None, stopped.clone()).await
+                } else {
+                    None
+                };
                 let cache_ctx = CompactionCacheContext {
                     system_prompt: &cfg.system_prompt,
                     tools: &tools,
@@ -1069,7 +1152,7 @@ async fn run_turn_inner(
                         &cfg.endpoint,
                         chat,
                         &plan,
-                        None,
+                        pre_compact_focus.as_deref(),
                         Some(&cache_ctx),
                     ) => r,
                     _ = wait_stopped(&mut stopped) => {

@@ -35,9 +35,12 @@ const HOOK_DIAG_CHARS: usize = 2_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HookEvent {
+    SessionStart,
+    UserPrompt,
     PreTool,
     PostEdit,
     PostTool,
+    PreCompact,
     Stop,
     PostTurn,
 }
@@ -45,9 +48,12 @@ pub enum HookEvent {
 impl HookEvent {
     pub fn label(self) -> &'static str {
         match self {
+            Self::SessionStart => "session-start",
+            Self::UserPrompt => "user-prompt",
             Self::PreTool => "pre-tool",
             Self::PostEdit => "post-edit",
             Self::PostTool => "post-tool",
+            Self::PreCompact => "pre-compact",
             Self::Stop => "stop",
             Self::PostTurn => "post-turn",
         }
@@ -114,6 +120,17 @@ pub enum PreToolHookOutcome {
 pub enum StopHookOutcome {
     Allow,
     Block { reason: String },
+}
+
+/// Result of running `user-prompt` hooks before a user prompt starts a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserPromptHookOutcome {
+    /// Proceed with the turn, optionally attaching concise hook stdout context.
+    Allow { extra_context: Option<String> },
+    /// Block the turn before calling the model.
+    Block { reason: String },
+    /// Turn was cancelled while the hook ran.
+    Cancelled,
 }
 
 /// Executes configured [`HookConfig`] entries via a [`CommandRunner`].
@@ -400,6 +417,116 @@ impl HookRunner {
         StopHookOutcome::Allow
     }
 
+    /// Runs all matching `session-start` hooks on the opening turn of a fresh session.
+    /// Returns any failure notes (or concise non-empty stdout notes) for surfacing as notices.
+    pub async fn run_session_start(&self, cancel: watch::Receiver<bool>) -> Vec<String> {
+        let mut notes = Vec::new();
+        for hook in &self.hooks {
+            if *cancel.borrow() {
+                break;
+            }
+            if !hook.matches(HookEvent::SessionStart, None) {
+                continue;
+            }
+            if let Some(diag) = self
+                .exec_diagnostic_hook(hook, None, None, None, cancel.clone())
+                .await
+            {
+                notes.push(diag);
+            }
+        }
+        notes
+    }
+
+    /// Runs all matching `user-prompt` hooks before dispatching a turn to the LLM.
+    /// The user prompt text is exposed via `ENTROPY_TOOL_ARGS` / `{{args}}` (and `{{prompt}}`).
+    /// A non-zero exit blocks the turn with a concise reason; exit 0 with stdout appends optional
+    /// context notes to the turn.
+    pub async fn run_user_prompt(
+        &self,
+        prompt: &str,
+        cancel: watch::Receiver<bool>,
+    ) -> UserPromptHookOutcome {
+        let mut extra = Vec::new();
+        for hook in &self.hooks {
+            if *cancel.borrow() {
+                return UserPromptHookOutcome::Cancelled;
+            }
+            if !hook.matches(HookEvent::UserPrompt, None) {
+                continue;
+            }
+            match self
+                .run_hook(hook, None, None, Some(prompt), cancel.clone())
+                .await
+            {
+                Ok(out) if out.exit_summary == "exit code 0" => {
+                    let tail = hook_tail(&out.output);
+                    if !tail.is_empty() {
+                        extra.push(tail);
+                    }
+                }
+                Ok(out) => {
+                    if *cancel.borrow() {
+                        return UserPromptHookOutcome::Cancelled;
+                    }
+                    let tail = hook_tail(&out.output);
+                    let reason = if tail.is_empty() {
+                        format!("user-prompt hook failed ({})", out.exit_summary)
+                    } else {
+                        format!("user-prompt hook failed ({}): {tail}", out.exit_summary)
+                    };
+                    return UserPromptHookOutcome::Block { reason };
+                }
+                Err(err) => {
+                    if *cancel.borrow() {
+                        return UserPromptHookOutcome::Cancelled;
+                    }
+                    return UserPromptHookOutcome::Block {
+                        reason: format!("user-prompt hook error: {err}"),
+                    };
+                }
+            }
+        }
+        let extra_context = if extra.is_empty() {
+            None
+        } else {
+            Some(extra.join("\n"))
+        };
+        UserPromptHookOutcome::Allow { extra_context }
+    }
+
+    /// Runs all matching `pre-compact` hooks right before Stage 2 conversation compaction.
+    /// Stdout from exit-0 hooks is returned as additional preservation/focus guidance for the
+    /// compaction prompt; non-zero exits are ignored gracefully so compaction never fails.
+    pub async fn run_pre_compact(
+        &self,
+        focus: Option<&str>,
+        cancel: watch::Receiver<bool>,
+    ) -> Option<String> {
+        let mut guidance = Vec::new();
+        for hook in &self.hooks {
+            if *cancel.borrow() {
+                break;
+            }
+            if !hook.matches(HookEvent::PreCompact, None) {
+                continue;
+            }
+            if let Ok(out) = self.run_hook(hook, None, None, focus, cancel.clone()).await
+                && out.exit_summary == "exit code 0"
+            {
+                let tail = hook_tail(&out.output);
+                if !tail.is_empty() {
+                    guidance.push(tail);
+                }
+            }
+        }
+        if guidance.is_empty() {
+            None
+        } else {
+            Some(guidance.join("\n"))
+        }
+    }
+
     /// Runs all matching `post-turn` hooks when an agent turn completes.
     /// Returns any failure notes for surfacing as UI notices.
     pub async fn run_post_turn(&self, cancel: watch::Receiver<bool>) -> Vec<String> {
@@ -668,12 +795,12 @@ fn render_hook_command(
     }
 }
 
-/// Single-pass shell-quote-aware `{{tool}}` / `{{path}}` / `{{args}}` substitution.
+/// Single-pass shell-quote-aware `{{tool}}` / `{{path}}` / `{{args}}` / `{{prompt}}` substitution.
 fn interpolate_hook_template(template: &str, tool: &str, path: &str, args: &str) -> String {
     crate::tools::interpolate_shell_template(template, |key| match key {
         "tool" => Some(tool.to_string()),
         "path" => Some(path.to_string()),
-        "args" => Some(args.to_string()),
+        "args" | "prompt" => Some(args.to_string()),
         _ => None,
     })
 }
@@ -1083,6 +1210,84 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("pyproject.toml"), "[tool.ruff]\nline-length = 100\n").unwrap();
         assert_eq!(detect_post_edit_check(&dir).as_deref(), Some("ruff check"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn user_prompt_pre_compact_and_session_start_hooks_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-hooks-lifecycle-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(dir.clone()));
+
+        // 1. `user-prompt` hook can inject context on exit 0 and block on non-zero exit.
+        let allow_hr = HookRunner::new(
+            vec![HookConfig {
+                event: HookEvent::UserPrompt,
+                command: "echo \"branch=main\"".into(),
+                tools: Vec::new(),
+                timeout_secs: Some(5),
+                enabled: true,
+            }],
+            runner.clone(),
+        );
+        let (_, rx) = watch::channel(false);
+        assert_eq!(
+            allow_hr.run_user_prompt("hello", rx.clone()).await,
+            UserPromptHookOutcome::Allow {
+                extra_context: Some("branch=main".into())
+            }
+        );
+
+        let block_hr = HookRunner::new(
+            vec![HookConfig {
+                event: HookEvent::UserPrompt,
+                command: "echo \"secret detected\" >&2; exit 2".into(),
+                tools: Vec::new(),
+                timeout_secs: Some(5),
+                enabled: true,
+            }],
+            runner.clone(),
+        );
+        match block_hr.run_user_prompt("deploy key", rx.clone()).await {
+            UserPromptHookOutcome::Block { reason } => {
+                assert!(reason.contains("secret detected"), "{reason}");
+            }
+            other => panic!("expected Block, got {other:?}"),
+        }
+
+        // 2. `pre-compact` hook returns stdout preservation guidance on exit 0.
+        let compact_hr = HookRunner::new(
+            vec![HookConfig {
+                event: HookEvent::PreCompact,
+                command: "echo \"Preserve migration table IDs\"".into(),
+                tools: Vec::new(),
+                timeout_secs: Some(5),
+                enabled: true,
+            }],
+            runner.clone(),
+        );
+        assert_eq!(
+            compact_hr.run_pre_compact(None, rx.clone()).await.as_deref(),
+            Some("Preserve migration table IDs")
+        );
+
+        // 3. `session-start` hook runs silently on exit 0 and returns diagnostic on failure.
+        let start_hr = HookRunner::new(
+            vec![HookConfig {
+                event: HookEvent::SessionStart,
+                command: "exit 0".into(),
+                tools: Vec::new(),
+                timeout_secs: Some(5),
+                enabled: true,
+            }],
+            runner,
+        );
+        assert!(start_hr.run_session_start(rx).await.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -901,8 +901,10 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("context", "[text]", "Open visual context window breakdown & auto-compact gauge", false),
     ("connect", "[target] [key]", "Connect to local, preset (openai/anthropic/openrouter/...), profile, or URL", false),
     ("agents", "", "Inspect, navigate, or cancel sub-agents (Ctrl+A)", false),
+    ("agent", "[name] [task]", "List or run custom Markdown subagent roles (.entropy/agents/*.md)", true),
     ("diff", "[args]", "Show colored working-tree git diff", false),
     ("review", "[staged|base] [focus]", "Run isolated read-only code review on git diff", false),
+    ("oracle", "<question>", "Consult configured [oracle] advisor (read-only second opinion)", true),
     ("undo", "", "Revert file edits from the last agent turn", false),
     ("redo", "", "Re-apply the last undone turn checkpoint", false),
     ("rewind", "", "Rewind or fork from any prior user turn (Esc Esc)", false),
@@ -917,6 +919,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("new", "", "Start a fresh session", false),
     ("fork", "", "Branch the current chat into a new session", false),
     ("compact", "[focus]", "Compact earlier turns into a summary checkpoint (optional focus)", false),
+    ("handoff", "<next goal>", "Distill session into a fresh linked chat for the next goal", true),
     ("copy", "[bash|outputs|code|last|#]", COPY_CMD_DESC, false),
     ("commit", "[message]", "Stage all & commit (auto-drafts message if omitted)", false),
     ("push", "", "Push current branch to remote (auto-sets upstream)", false),
@@ -1040,13 +1043,14 @@ const GOAL_OPTIONS: &[(&str, &str)] = &[
     ("clear", "Clear active goal and return to normal turn mode"),
 ];
 
+const SPECIAL_AT_MENTIONS: &[&str] = &["diff", "staged", "problems", "git:HEAD"];
+
 impl AppState {
     /// Finds the active `@query` token ending at `self.composer.cursor`, returning `(at_byte_index, query)`.
     pub fn active_at_mention(&self) -> Option<(usize, &str)> {
         if self.at_dismissed
             || self.overlay.is_some()
             || self.pending_approval.is_some()
-            || self.workspace_files.is_empty()
         {
             return None;
         }
@@ -1060,7 +1064,8 @@ impl AppState {
         Some((token_start, query))
     }
 
-    /// Returns matching workspace file paths for the active `@file` mention at the cursor (cached).
+    /// Returns matching special context mentions (`@diff`, `@staged`, `@problems`, `@git:HEAD`)
+    /// plus workspace file paths for the active `@` mention at the cursor (cached).
     pub fn at_suggestions(&self) -> Vec<String> {
         let Some((_, query)) = self.active_at_mention() else {
             return Vec::new();
@@ -1070,7 +1075,30 @@ impl AppState {
         if cache.files_gen == Some(files_gen) && cache.query == query {
             return cache.items.clone();
         }
-        let items = files::match_files(&self.workspace_files, query, 10);
+        let q_lower = query.to_ascii_lowercase();
+        let mut items: Vec<String> = Vec::new();
+        if !q_lower.is_empty() {
+            for &special in SPECIAL_AT_MENTIONS {
+                if special.to_ascii_lowercase().starts_with(&q_lower)
+                    || special.to_ascii_lowercase().contains(&q_lower)
+                {
+                    items.push(special.to_string());
+                }
+            }
+        }
+        let file_limit = 10usize.saturating_sub(items.len());
+        if file_limit > 0 && !self.workspace_files.is_empty() {
+            for f in files::match_files(&self.workspace_files, query, file_limit) {
+                if !items.contains(&f) {
+                    items.push(f);
+                }
+            }
+        }
+        if q_lower.is_empty() && self.workspace_files.is_empty() {
+            for &special in SPECIAL_AT_MENTIONS {
+                items.push(special.to_string());
+            }
+        }
         cache.query.clear();
         cache.query.push_str(query);
         cache.files_gen = Some(files_gen);
@@ -1614,4 +1642,150 @@ fn redact_sensitive_command_for_history(submitted: &str) -> String {
         }
     }
     submitted.to_string()
+}
+
+const MAX_AT_MENTION_BLOCK_CHARS: usize = 10_000;
+const MAX_AT_MENTION_TOTAL_CHARS: usize = 16_000;
+
+/// Validates a user-supplied `@git:<ref>` revision string against git option injection.
+fn is_safe_git_ref(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && !raw.starts_with('-')
+        && !raw.contains("..")
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'~' | b'^' | b'@' | b'-'))
+}
+
+fn run_bounded_git_cmd(workspace_root: &std::path::Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(workspace_root)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Some("(empty)".to_string());
+    }
+    Some(entropy::clip(trimmed, MAX_AT_MENTION_BLOCK_CHARS))
+}
+
+/// Expands special `@` context mentions (`@diff`, `@staged`, `@problems`, `@git:<ref>`) in a
+/// submitted user prompt into bounded context attachments. Returns `text` unchanged with zero
+/// subprocesses when no special mentions are present.
+pub(crate) fn expand_special_at_mentions(
+    text: &str,
+    workspace_root: &std::path::Path,
+    lsp: Option<&entropy::LspManager>,
+) -> String {
+    if !text.contains('@') {
+        return text.to_string();
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    let mut total_chars = 0usize;
+
+    for raw_tok in text.split_whitespace() {
+        // Strip common trailing punctuation when users write e.g. "Review @diff." or "Fix @problems,"
+        let tok = raw_tok.trim_end_matches(['.', ',', ';', ':', ')', ']', '?', '!']);
+        let Some(rest) = tok.strip_prefix('@') else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let lower = rest.to_ascii_lowercase();
+        let entry: Option<(String, String)> = if lower == "diff" {
+            if !seen.insert("diff".into()) {
+                continue;
+            }
+            let body = run_bounded_git_cmd(workspace_root, &["diff"])
+                .unwrap_or_else(|| "(git diff unavailable)".into());
+            Some(("@diff (git diff)".into(), body))
+        } else if lower == "staged" {
+            if !seen.insert("staged".into()) {
+                continue;
+            }
+            let body = run_bounded_git_cmd(workspace_root, &["diff", "--cached"])
+                .unwrap_or_else(|| "(git diff --cached unavailable)".into());
+            Some(("@staged (git diff --cached)".into(), body))
+        } else if lower == "problems" {
+            if !seen.insert("problems".into()) {
+                continue;
+            }
+            let body = lsp
+                .and_then(|mgr| mgr.cached_diagnostics_summary())
+                .unwrap_or_else(|| "(no cached LSP errors/warnings)".into());
+            Some((
+                "@problems (LSP diagnostics)".into(),
+                entropy::clip(&body, MAX_AT_MENTION_BLOCK_CHARS),
+            ))
+        } else if let Some(git_ref) = rest.strip_prefix("git:").or_else(|| rest.strip_prefix("GIT:")) {
+            if !is_safe_git_ref(git_ref) {
+                continue;
+            }
+            let key = format!("git:{git_ref}");
+            if !seen.insert(key) {
+                continue;
+            }
+            let body = run_bounded_git_cmd(workspace_root, &["show", "--stat", "--patch", git_ref])
+                .unwrap_or_else(|| format!("(git show {git_ref} unavailable)"));
+            Some((format!("@git:{git_ref}"), body))
+        } else {
+            None
+        };
+
+        if let Some((label, body)) = entry {
+            let rem = MAX_AT_MENTION_TOTAL_CHARS.saturating_sub(total_chars);
+            if rem < 128 {
+                break;
+            }
+            let clipped = entropy::clip(&body, rem);
+            total_chars = total_chars.saturating_add(clipped.len());
+            blocks.push((label, clipped));
+        }
+    }
+
+    if blocks.is_empty() {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for (label, body) in blocks {
+        out.push_str(&format!("\n\n<context source=\"{label}\">\n{body}\n</context>"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod special_at_tests {
+    use super::*;
+
+    #[test]
+    fn expand_special_at_mentions_leaves_plain_prompts_untouched_and_validates_git_refs() {
+        let dir = std::env::temp_dir();
+        assert_eq!(
+            expand_special_at_mentions("Fix the parser in @src/main.rs", &dir, None),
+            "Fix the parser in @src/main.rs"
+        );
+        // Leading `-` git ref option injection must be ignored.
+        assert_eq!(
+            expand_special_at_mentions("Inspect @git:--exec=id", &dir, None),
+            "Inspect @git:--exec=id"
+        );
+        assert!(is_safe_git_ref("HEAD~2"));
+        assert!(is_safe_git_ref("main"));
+        assert!(!is_safe_git_ref("--upload-pack=evil"));
+        assert!(!is_safe_git_ref("a..b"));
+
+        // `@problems` without an LSP server still expands cleanly.
+        let expanded = expand_special_at_mentions("Fix @problems please", &dir, None);
+        assert!(expanded.contains("<context source=\"@problems (LSP diagnostics)\">"), "{expanded}");
+        assert!(expanded.contains("no cached LSP"), "{expanded}");
+    }
 }
