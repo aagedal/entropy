@@ -155,6 +155,10 @@ impl AppState {
                         return;
                     }
                     if !self.subagent_order.contains(&id) {
+                        if self.subagent_order.is_empty() {
+                            // Wide-terminal Sub-agents sidebar may appear and narrow the transcript.
+                            self.transcript_selection = None;
+                        }
                         self.subagent_order.push(id.clone());
                     }
                     self.active_subagents.insert(
@@ -613,6 +617,7 @@ impl AppState {
                     Ok(Some(_)) => {
                         if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
                             self.chat = reloaded;
+                            self.transcript_selection = None;
                             self.invalidate_transcript_cache();
                         }
                         self.sessions.file_tracker().clear_read_ranges();
@@ -825,6 +830,7 @@ impl AppState {
                     if chat_id == self.chat.id && !self.busy && !deleted {
                         if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
                             self.chat = reloaded;
+                            self.transcript_selection = None;
                             self.invalidate_transcript_cache();
                         }
                         self.checkpoints = self.store.load_checkpoints(&self.project_id, &chat_id);

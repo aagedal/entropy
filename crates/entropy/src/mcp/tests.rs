@@ -2588,7 +2588,7 @@ done
 #[tokio::test]
 async fn pending_mcp_provider_exposes_connecting_namespaces_and_waits_for_manager() {
     let (tx, rx) = tokio::sync::watch::channel(None);
-    let provider = PendingMcpProvider::new(vec!["github".into(), "linear".into()], rx);
+    let provider = Arc::new(PendingMcpProvider::new(vec!["github".into(), "linear".into()], rx));
     let defs = provider.definitions();
     assert_eq!(defs.len(), 2);
     assert!(
@@ -2603,8 +2603,9 @@ async fn pending_mcp_provider_exposes_connecting_namespaces_and_waits_for_manage
 
     // Deliver a ready McpManager asynchronously while `mcp_discover` is awaiting it.
     let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let provider_bg = Arc::clone(&provider);
     let waiter = tokio::spawn(async move {
-        provider
+        provider_bg
             .run("mcp_discover", "{}", cancel_rx, None)
             .await
     });
@@ -2616,4 +2617,8 @@ async fn pending_mcp_provider_exposes_connecting_namespaces_and_waits_for_manage
         !output.contains("Error: timed out") && !output.contains("Cancelled"),
         "expected mcp_discover to resume once manager arrived: {output}"
     );
+    // Even after a non-lazy manager resolves mid-turn, `mcp_discover` and `mcp_call` remain
+    // handled so calls advertised at turn start never fail with "no tool called mcp_discover".
+    assert!(provider.handles("mcp_discover"));
+    assert!(provider.handles("mcp_call"));
 }

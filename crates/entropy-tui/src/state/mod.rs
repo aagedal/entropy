@@ -133,6 +133,23 @@ impl ScreenSelection {
     }
 }
 
+/// Cache key for `/status` Tab 1 context breakdown so redraw ticks stay O(1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusBreakdownKey {
+    pub chat_id: String,
+    pub message_count: usize,
+    pub compaction_before: Option<usize>,
+    pub prune_epoch: usize,
+    pub usage_used: u64,
+    pub context_window: u64,
+    pub model: String,
+    pub minimal_context: bool,
+    pub plan_mode: bool,
+    pub sandbox: SandboxMode,
+    pub goal: Option<String>,
+    pub mcp_tools: usize,
+}
+
 /// Layout parameters that determine how finalized transcript messages render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TranscriptLayoutKey {
@@ -1718,6 +1735,7 @@ pub struct AppState {
     pub slash_suggest_cache: RefCell<SlashSuggestCache>,
     pub session_tree_cache: RefCell<SessionTreeCache>,
     pub history_search_cache: RefCell<HistorySearchCache>,
+    pub status_breakdown_cache: RefCell<Option<(StatusBreakdownKey, ContextBreakdown)>>,
     pub search_seq: u64,
     pub search_cancel_gen: Arc<AtomicU64>,
     pub connect_seq: u64,
@@ -1791,8 +1809,10 @@ impl AppState {
         let sandbox = config.sandbox_mode().unwrap_or(SandboxMode::Off);
         let persistent_shell = config.persistent_shell.unwrap_or(false);
         let plan_mode = !capabilities.edits && !capabilities.bash;
-        let minimal_context =
-            config.minimal_context == Some(true) && capabilities.bash && !plan_mode;
+        let minimal_context = config.minimal_context == Some(true)
+            && capabilities.bash
+            && capabilities.edits
+            && !plan_mode;
 
         let mut notices = Vec::new();
         if let Some(warn) = &connection.startup_warning {
@@ -1908,6 +1928,7 @@ impl AppState {
             slash_suggest_cache: RefCell::new(SlashSuggestCache::default()),
             session_tree_cache: RefCell::new(SessionTreeCache::default()),
             history_search_cache: RefCell::new(HistorySearchCache::default()),
+            status_breakdown_cache: RefCell::new(None),
             search_seq: 0,
             search_cancel_gen: Arc::new(AtomicU64::new(0)),
             connect_seq: 0,
@@ -2190,8 +2211,10 @@ impl AppState {
 
         let reconnect_mcp = !merged.mcp.is_empty();
         let next_persistent_shell = merged.persistent_shell.unwrap_or(false);
-        let next_minimal_context =
-            merged.minimal_context == Some(true) && self.capabilities.bash && !self.plan_mode;
+        let next_minimal_context = merged.minimal_context == Some(true)
+            && self.capabilities.bash
+            && self.capabilities.edits
+            && !self.plan_mode;
         if connect.is_none() {
             let resolved = merged.resolve_endpoint(
                 pending.cli_overrides.profile.as_deref(),
@@ -3479,12 +3502,27 @@ impl AppState {
     /// catastrophic + non-`/tmp` recursive `rm` safety guards active, and optionally enables
     /// workspace OS sandboxing.
     pub fn enable_minimal_context(&mut self, enable_sandbox: bool) {
-        if !self.build_capabilities.bash {
+        if !self.build_capabilities.bash || !self.build_capabilities.edits {
             self.push_notice(
-                "Cannot enable minimal context mode when shell execution is disabled (`--no-bash`).",
+                "Cannot enable minimal context mode when shell execution or file edits are disabled (`--no-bash` / `--no-edits`).",
                 true,
             );
             return;
+        }
+        if enable_sandbox && !self.sandbox.is_enabled() {
+            if let Err(err) =
+                entropy::SandboxedShellRunner::check_available_for_mode(SandboxMode::Workspace)
+            {
+                self.push_notice(
+                    format!(
+                        "Cannot enable OS sandbox (`workspace`): {err}. Minimal context mode was not enabled."
+                    ),
+                    true,
+                );
+                return;
+            }
+            self.sandbox = SandboxMode::Workspace;
+            self.persistent_runner = None;
         }
         if self.plan_mode {
             self.plan_mode = false;
@@ -3495,10 +3533,6 @@ impl AppState {
         }
         self.minimal_context = true;
         self.approvals = ApprovalPolicy::Never;
-        if enable_sandbox && !self.sandbox.is_enabled() {
-            self.sandbox = SandboxMode::Workspace;
-            self.persistent_runner = None;
-        }
         let sb_note = if self.sandbox.is_enabled() {
             format!(" OS sandbox: {}.", self.sandbox.config_value())
         } else {
@@ -3613,10 +3647,28 @@ impl AppState {
     }
 
     /// Persists the active connection's provider/profile/endpoint/model choice to `path`
-    /// without touching unrelated global settings and refusing to clobber malformed TOML.
+    /// without touching unrelated global settings and refusing to clobber malformed TOML or
+    /// write a project-only profile reference into global config.
     pub fn persist_provider_settings_to(&self, path: &Path) -> Result<(), String> {
         mutate_global_config_file(path, |global| {
+            if let Some(profile) = self.connection.profile.as_deref()
+                && !global.profiles.contains_key(profile)
+                && entropy::find_provider_preset(profile).is_none()
+            {
+                return;
+            }
             commands::apply_connection_to_config(&self.connection, global);
+        })
+    }
+
+    /// Persists only `model`/`context_window` to `path` when `path` already targets the same
+    /// endpoint, so one-off CLI (`--provider`/`--url`) or project `.entropy/config.toml` sessions
+    /// never clobber the user's global provider or saved `api_key`.
+    pub fn persist_model_settings_to(&self, path: &Path) -> Result<(), String> {
+        mutate_global_config_file(path, |global| {
+            if commands::connection_matches_global_endpoint(&self.connection, global) {
+                commands::apply_connection_to_config(&self.connection, global);
+            }
         })
     }
 
@@ -3631,6 +3683,24 @@ impl AppState {
             self.push_notice(
                 format!(
                     "Provider switched for this session, but couldn't save to {}: {err}",
+                    path.display()
+                ),
+                true,
+            );
+        }
+    }
+
+    /// Persists model switches to `~/.config/entropy/config.toml` only when the active endpoint
+    /// matches the saved global endpoint (preserving CLI/project overrides and saved keys).
+    pub(crate) fn persist_model_settings(&mut self) {
+        commands::apply_connection_to_config(&self.connection, &mut self.config);
+        if !cfg!(test)
+            && let Some(path) = EntropyConfig::global_path()
+            && let Err(err) = self.persist_model_settings_to(&path)
+        {
+            self.push_notice(
+                format!(
+                    "Model switched for this session, but couldn't save to {}: {err}",
                     path.display()
                 ),
                 true,
@@ -3673,7 +3743,7 @@ impl AppState {
             self.usage_size = ctx;
         }
         if !self.connection.auto_detected {
-            self.persist_provider_settings();
+            self.persist_model_settings();
         }
         self.push_notice(format!("Switched model to `{}`.", model.id), false);
     }

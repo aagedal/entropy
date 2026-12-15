@@ -1113,15 +1113,15 @@ fn slice_by_display_cols(s: &str, start_col: usize, end_col: usize) -> String {
             }
             continue;
         }
+        if col >= end_col {
+            break;
+        }
         let selected = col + cw > start_col && col < end_col;
         if selected {
             out.push(ch);
         }
         last_selected = selected;
         col += cw;
-        if col >= end_col {
-            break;
-        }
     }
     out
 }

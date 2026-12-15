@@ -3444,10 +3444,10 @@ impl ToolProvider for PendingMcpProvider {
     }
 
     fn handles(&self, name: &str) -> bool {
-        if let Some(mgr) = self.ready_manager() {
-            return mgr.handles(name);
+        if !self.server_names.is_empty() && matches!(name, "mcp_discover" | "mcp_call") {
+            return true;
         }
-        !self.server_names.is_empty() && matches!(name, "mcp_discover" | "mcp_call")
+        self.ready_manager().is_some_and(|mgr| mgr.handles(name))
     }
 
     fn needs_approval(&self, name: &str, policy: ApprovalPolicy) -> bool {

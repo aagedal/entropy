@@ -62,6 +62,12 @@ pub enum ReasoningEffort {
     Low,
     Medium,
     High,
+    #[serde(
+        rename = "xhigh",
+        alias = "x-high",
+        alias = "extra-high",
+        alias = "extra_high"
+    )]
     XHigh,
 }
 
@@ -73,7 +79,7 @@ impl ReasoningEffort {
             "low" | "min" | "minimal" => Some(Self::Low),
             "medium" | "med" | "normal" => Some(Self::Medium),
             "high" => Some(Self::High),
-            "xhigh" | "extra-high" | "extra_high" | "max" => Some(Self::XHigh),
+            "xhigh" | "x-high" | "extra-high" | "extra_high" | "max" => Some(Self::XHigh),
             _ => None,
         }
     }
@@ -1337,7 +1343,19 @@ mod tests {
     #[test]
     fn ranks_and_labels_models_and_parses_llama_props_thinking_levels() {
         assert_eq!(ReasoningEffort::parse("xhigh"), Some(ReasoningEffort::XHigh));
+        assert_eq!(ReasoningEffort::parse("x-high"), Some(ReasoningEffort::XHigh));
         assert_eq!(ReasoningEffort::XHigh.config_value(), "xhigh");
+        assert_eq!(
+            serde_json::to_string(&ReasoningEffort::XHigh).unwrap(),
+            "\"xhigh\""
+        );
+        for raw in ["\"xhigh\"", "\"x-high\"", "\"extra-high\"", "\"extra_high\""] {
+            assert_eq!(
+                serde_json::from_str::<ReasoningEffort>(raw).unwrap(),
+                ReasoningEffort::XHigh,
+                "failed to deserialize {raw}"
+            );
+        }
 
         let payload = json!({
             "data": [

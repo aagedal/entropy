@@ -302,11 +302,40 @@ pub fn render_entropy_3d_rows(
     let total_dots = dot_w * dot_h;
     let total_cells = cols * rows;
 
-    let mut dot_mask = vec![0u8; total_cells];
-    let mut cell_best_z = vec![f32::NEG_INFINITY; total_cells];
-    let mut cell_color = vec![Color::Reset; total_cells];
-    let mut cell_bold = vec![false; total_cells];
-    let mut sub_z = vec![f32::NEG_INFINITY; total_dots];
+    #[derive(Default)]
+    struct RasterScratch {
+        dot_mask: Vec<u8>,
+        cell_best_z: Vec<f32>,
+        cell_color: Vec<Color>,
+        cell_bold: Vec<bool>,
+        sub_z: Vec<f32>,
+    }
+
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<RasterScratch> =
+            std::cell::RefCell::new(RasterScratch::default());
+    }
+
+    SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        s.dot_mask.clear();
+        s.dot_mask.resize(total_cells, 0u8);
+        s.cell_best_z.clear();
+        s.cell_best_z.resize(total_cells, f32::NEG_INFINITY);
+        s.cell_color.clear();
+        s.cell_color.resize(total_cells, Color::Reset);
+        s.cell_bold.clear();
+        s.cell_bold.resize(total_cells, false);
+        s.sub_z.clear();
+        s.sub_z.resize(total_dots, f32::NEG_INFINITY);
+
+        let RasterScratch {
+            dot_mask,
+            cell_best_z,
+            cell_color,
+            cell_bold,
+            sub_z,
+        } = &mut *s;
 
     // Projection parameters compensating for 2×4 Braille subpixel aspect vs terminal cell aspect.
     // A single Braille dot has pixel aspect ratio: (cell_w / 2) / (cell_h / 4) = 2 * (cell_w / cell_h).
@@ -522,6 +551,7 @@ pub fn render_entropy_3d_rows(
         out.push(line_spans);
     }
     out
+    })
 }
 
 #[cfg(test)]

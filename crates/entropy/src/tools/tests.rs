@@ -3868,3 +3868,85 @@ async fn workspace_bash_only_mode_exposes_only_bash_and_blocks_other_tools() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn batch_read_enforces_byte_budget_and_defers_unread_subdir_agents_md() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-batch-read-budget-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("sub_a")).unwrap();
+    std::fs::create_dir_all(dir.join("sub_z")).unwrap();
+    let big_body = "x".repeat(900) + "\n";
+    let mut paths = Vec::new();
+    for i in 0..8 {
+        let rel = format!("sub_a/f{i}.txt");
+        std::fs::write(dir.join(&rel), &big_body).unwrap();
+        paths.push(rel);
+    }
+    std::fs::write(dir.join("sub_z/AGENTS.md"), "SECRET_SUB_Z_RULE").unwrap();
+    std::fs::write(dir.join("sub_z/last.txt"), "hello sub_z\n").unwrap();
+    paths.push("sub_z/last.txt".into());
+
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        None,
+        true,
+    )
+    .unwrap();
+    let (_tx, cancel) = tokio::sync::watch::channel(false);
+    let args = json!({ "paths": paths }).to_string();
+    // Tight 2000-byte budget must stop before reaching `sub_z/last.txt` and must NOT consume
+    // `sub_z/AGENTS.md` prematurely.
+    let first = ws
+        .run_streaming_for_call_masked(
+            "call-1",
+            "read",
+            &args,
+            Some(2_000),
+            false,
+            cancel.clone(),
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        first.contains("batch read byte budget reached"),
+        "expected budget cutoff notice, got: {first}"
+    );
+    assert!(
+        first.contains("sub_z/last.txt"),
+        "expected unread path listed in notice: {first}"
+    );
+    assert!(
+        !first.contains("SECRET_SUB_Z_RULE"),
+        "unread subdir AGENTS.md must not be loaded prematurely: {first}"
+    );
+
+    // Follow-up read of `sub_z/last.txt` must still inject `sub_z/AGENTS.md`.
+    let second = ws
+        .run_streaming_for_call_masked(
+            "call-2",
+            "read",
+            r#"{"path":"sub_z/last.txt"}"#,
+            Some(4_000),
+            false,
+            cancel,
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        second.contains("SECRET_SUB_Z_RULE"),
+        "expected deferred subdir AGENTS.md on actual read: {second}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

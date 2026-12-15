@@ -276,11 +276,19 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         bail!("{msg}");
     }
     let sandbox = config.sandbox_mode().unwrap_or(SandboxMode::Off);
-    let allowed_mcp = filter_allowed_mcp_servers(&config.mcp, capabilities, sandbox);
-    let mcp = if !allowed_mcp.is_empty() {
-        Some(Arc::new(McpManager::connect_all(&allowed_mcp, &workspace_root).await))
-    } else {
+    let minimal_context =
+        config.minimal_context == Some(true) && capabilities.bash && capabilities.edits;
+    let mcp = if minimal_context {
         None
+    } else {
+        let allowed_mcp = filter_allowed_mcp_servers(&config.mcp, capabilities, sandbox);
+        if !allowed_mcp.is_empty() {
+            Some(Arc::new(
+                McpManager::connect_all(&allowed_mcp, &workspace_root).await,
+            ))
+        } else {
+            None
+        }
     };
 
     let sessions = Arc::new(SessionManager::new());
@@ -302,18 +310,26 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         .unwrap_or("workspace")
         .to_string();
     let project_id = chat.project.clone();
-    let lsp_auto = entropy::is_lsp_post_edit_mode(config.post_edit_check.as_deref());
-    let lsp = if lsp_auto || !config.lsp.is_empty() {
-        let mgr = LspManager::new(&workspace_root, config.lsp.clone(), lsp_auto);
-        mgr.is_active().then(|| Arc::new(mgr))
-    } else {
+    let lsp = if minimal_context {
         None
+    } else {
+        let lsp_auto = entropy::is_lsp_post_edit_mode(config.post_edit_check.as_deref());
+        if lsp_auto || !config.lsp.is_empty() {
+            let mgr = LspManager::new(&workspace_root, config.lsp.clone(), lsp_auto);
+            mgr.is_active().then(|| Arc::new(mgr))
+        } else {
+            None
+        }
     };
-    let discovered_skills = entropy::skills::discover_in_with_trust(
-        Some(&workspace_root),
-        &entropy::skills::default_global_dirs(),
-        workspace_trusted,
-    );
+    let discovered_skills = if minimal_context {
+        Vec::new()
+    } else {
+        entropy::skills::discover_in_with_trust(
+            Some(&workspace_root),
+            &entropy::skills::default_global_dirs(),
+            workspace_trusted,
+        )
+    };
     let mut cfg = match build_turn_config_with_host(
         &project_name,
         &project_id,
@@ -338,7 +354,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
             workspace_trusted,
             goal: chat.goal.clone(),
             pending_mcp: None,
-            minimal_context: config.minimal_context == Some(true) && capabilities.bash,
+            minimal_context,
         },
     ) {
         Ok(c) => c,

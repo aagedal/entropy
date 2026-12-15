@@ -968,6 +968,7 @@ const THINK_OPTIONS: &[(&str, &str)] = &[
     ("low", "Light reasoning budget (Anthropic 2k / OpenAI low)"),
     ("medium", "Balanced reasoning budget (Anthropic 8k / OpenAI medium)"),
     ("high", "Deep reasoning budget (Anthropic 16k / OpenAI high)"),
+    ("xhigh", "Maximum reasoning budget (Anthropic 32k / OpenAI xhigh)"),
     ("summary auto", "Responses API reasoning summary: server default"),
     ("summary concise", "Responses API reasoning summary: concise"),
     ("summary detailed", "Responses API reasoning summary: detailed"),

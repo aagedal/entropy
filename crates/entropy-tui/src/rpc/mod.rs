@@ -815,11 +815,18 @@ where
                         )
                         .with_compaction_buffer(cfg.config.compaction.buffer.as_deref());
                         let active = context::active_messages(&chat);
-                        let discovered_skills = entropy::skills::discover_in_with_trust(
-                            Some(&cfg.workspace_root),
-                            &entropy::skills::default_global_dirs(),
-                            cfg.workspace_trusted,
-                        );
+                        let minimal_context = cfg.config.minimal_context == Some(true)
+                            && cfg.capabilities.bash
+                            && cfg.capabilities.edits;
+                        let discovered_skills = if minimal_context {
+                            Vec::new()
+                        } else {
+                            entropy::skills::discover_in_with_trust(
+                                Some(&cfg.workspace_root),
+                                &entropy::skills::default_global_dirs(),
+                                cfg.workspace_trusted,
+                            )
+                        };
                         let mut prompt_cfg = entropy::PromptConfig::local(
                             &project_name,
                             cfg.workspace_root.clone(),
@@ -827,8 +834,14 @@ where
                         );
                         prompt_cfg.edits = cfg.capabilities.edits;
                         prompt_cfg.commands = cfg.capabilities.bash;
-                        prompt_cfg.subagents = cfg.capabilities.subagents;
+                        prompt_cfg.subagents = if minimal_context {
+                            false
+                        } else {
+                            cfg.capabilities.subagents
+                        };
                         prompt_cfg.skills = discovered_skills;
+                        prompt_cfg.minimal_context = minimal_context;
+                        prompt_cfg.goal = chat.goal.clone();
                         prompt_cfg.trust_project_prompts = cfg.workspace_trusted;
                         prompt_cfg.model =
                             (!cfg.connection.model.is_empty()).then(|| cfg.connection.model.clone());
@@ -839,11 +852,15 @@ where
                         let system_tokens = context::estimate_value_tokens(&system_val);
                         let message_tokens: u64 =
                             active.iter().map(context::estimate_value_tokens).sum();
-                        let tool_tokens: u64 = if plan_mode { 360 } else { 620 }
-                            + mcp_manager.as_ref().map_or(0, |m| {
-                                let n = m.tool_count();
-                                if n > entropy::LAZY_MCP_THRESHOLD { 120 } else { (n as u64) * 90 }
-                            });
+                        let tool_tokens: u64 = if minimal_context {
+                            90
+                        } else {
+                            (if plan_mode { 360 } else { 620 })
+                                + mcp_manager.as_ref().map_or(0, |m| {
+                                    let n = m.tool_count();
+                                    if n > entropy::LAZY_MCP_THRESHOLD { 120 } else { (n as u64) * 90 }
+                                })
+                        };
                         let estimated_total = system_tokens + message_tokens + tool_tokens;
                         write_ok(
                             &writer,
@@ -861,7 +878,9 @@ where
                                 "pruned_tools": chat.prune_state.pruned_count(),
                                 "prune_epoch": chat.prune_state.epoch,
                                 "compacted_before_index": chat.compaction.as_ref().map(|c| c.before_index),
-                                "mode": if plan_mode { "plan" } else { "build" },
+                                "mode": if minimal_context { "minimal" } else if plan_mode { "plan" } else { "build" },
+                                "minimal_context": minimal_context,
+                                "goal": chat.goal,
                                 "approvals": approval_policy_label(if sessions.is_auto_allow_session() { ApprovalPolicy::Never } else { cfg.approvals }),
                                 "sandbox": cfg.sandbox.config_value(),
                             }),
@@ -1748,9 +1767,11 @@ fn spawn_rpc_turn(
         host_fs: None,
         runner: host_runner,
         workspace_trusted: cfg.workspace_trusted,
-        goal: None,
+        goal: chat.goal.clone(),
         pending_mcp: None,
-        minimal_context: cfg.config.minimal_context == Some(true) && cfg.capabilities.bash,
+        minimal_context: cfg.config.minimal_context == Some(true)
+            && cfg.capabilities.bash
+            && cfg.capabilities.edits,
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(
         project_name,

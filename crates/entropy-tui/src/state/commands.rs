@@ -42,11 +42,15 @@ pub(crate) fn apply_connection_to_config(
         to_save.model = None;
         to_save.context_window = None;
     } else {
-        let endpoint_changed = to_save.profile != conn.profile
-            || to_save.provider != conn.provider
-            || (conn.profile.is_none()
-                && conn.provider.is_none()
-                && to_save.base_url.as_deref() != Some(conn.base_url.as_str()));
+        let endpoint_changed = if conn.profile.is_some() {
+            to_save.profile != conn.profile
+        } else if conn.provider.is_some() {
+            to_save.profile.is_some() || to_save.provider != conn.provider
+        } else {
+            to_save.profile.is_some()
+                || to_save.provider.is_some()
+                || to_save.base_url.as_deref() != Some(conn.base_url.as_str())
+        };
         to_save.profile = None;
         to_save.provider = None;
         to_save.base_url = None;
@@ -99,6 +103,26 @@ pub(crate) fn apply_connection_to_config(
     }
 }
 
+/// Returns `true` when `global` already targets the same endpoint as `conn` (so model switches
+/// can update `model`/`context_window` without clobbering a different global provider or key).
+pub(crate) fn connection_matches_global_endpoint(
+    conn: &crate::connect::Connection,
+    global: &EntropyConfig,
+) -> bool {
+    if conn.auto_detected {
+        return false;
+    }
+    if conn.profile.is_some() {
+        return global.profile == conn.profile;
+    }
+    if conn.provider.is_some() {
+        return global.profile.is_none() && global.provider == conn.provider;
+    }
+    global.profile.is_none()
+        && global.provider.is_none()
+        && global.base_url.as_deref() == Some(conn.base_url.as_str())
+}
+
 /// Applies `conn`'s reasoning preferences onto `to_save`.
 pub(crate) fn apply_reasoning_to_config(
     conn: &crate::connect::Connection,
@@ -134,8 +158,16 @@ impl AppState {
             EntropyConfig::default()
         };
         apply_connection_to_config(&self.connection, &mut to_save);
+        // Never persist minimal mode's temporary `ApprovalPolicy::Never` override as the user's
+        // permanent global approval policy.
+        let base_approvals = if self.minimal_context {
+            self.saved_approvals_before_minimal
+                .unwrap_or(self.approvals)
+        } else {
+            self.approvals
+        };
         to_save.approvals = Some(
-            match self.approvals {
+            match base_approvals {
                 ApprovalPolicy::Commands => "commands",
                 ApprovalPolicy::Everything => "everything",
                 ApprovalPolicy::Never => "never",
@@ -203,10 +235,19 @@ impl AppState {
         if self.cli_overrides.persistent_shell {
             merged.persistent_shell = Some(true);
         }
+        if self.cli_overrides.minimal_context {
+            merged.minimal_context = Some(true);
+        }
 
         let prev_sandbox_paths = self.config.sandbox_writable_paths.clone();
         let had_config_approvals = self.config.approval_policy().is_some();
         let had_config_sandbox = self.config.sandbox_mode().is_some();
+        let prev_base_approvals = if self.minimal_context {
+            self.saved_approvals_before_minimal
+                .unwrap_or(self.approvals)
+        } else {
+            self.approvals
+        };
         let next_approvals = self
             .cli_overrides
             .approvals
@@ -214,7 +255,7 @@ impl AppState {
             .unwrap_or(if had_config_approvals {
                 ApprovalPolicy::Commands
             } else {
-                self.approvals
+                prev_base_approvals
             });
         let next_sandbox = self
             .cli_overrides
@@ -291,9 +332,27 @@ impl AppState {
         }
         self.connection.request_overrides = resolved.request_overrides;
 
-        self.approvals = next_approvals;
-        if next_approvals != ApprovalPolicy::Never {
-            self.sessions.set_auto_allow_session(false);
+        let next_minimal_context = merged.minimal_context == Some(true)
+            && self.capabilities.bash
+            && self.capabilities.edits
+            && !self.plan_mode;
+        let approvals_specified =
+            self.cli_overrides.approvals.is_some() || merged.approval_policy().is_some();
+        if next_minimal_context {
+            self.saved_approvals_before_minimal = Some(next_approvals);
+            self.minimal_context = true;
+            self.approvals = if self.cli_overrides.approvals.is_some() {
+                next_approvals
+            } else {
+                ApprovalPolicy::Never
+            };
+        } else {
+            self.minimal_context = false;
+            self.saved_approvals_before_minimal = None;
+            self.approvals = next_approvals;
+            if next_approvals != ApprovalPolicy::Never || approvals_specified {
+                self.sessions.set_auto_allow_session(false);
+            }
         }
         let sandbox_changed = self.sandbox != sandbox_applied
             || prev_sandbox_paths != merged.sandbox_writable_paths;
@@ -548,6 +607,36 @@ fn estimate_str_tokens(s: &str) -> u64 {
 }
 
 impl AppState {
+    /// Returns a cached [`ContextBreakdown`] for `/status` Tab 1 so 12.5 Hz redraw ticks never
+    /// repeat synchronous disk I/O or full transcript scans when nothing relevant changed.
+    pub fn cached_context_breakdown(&self) -> ContextBreakdown {
+        let key = super::StatusBreakdownKey {
+            chat_id: self.chat.id.clone(),
+            message_count: self.chat.messages.len(),
+            compaction_before: self.chat.compaction.as_ref().map(|c| c.before_index),
+            prune_epoch: self.chat.prune_state.epoch,
+            usage_used: self.usage_used,
+            context_window: self.connection.context_window,
+            model: self.connection.model.clone(),
+            minimal_context: self.minimal_context,
+            plan_mode: self.plan_mode,
+            sandbox: self.sandbox,
+            goal: self.chat.goal.clone(),
+            mcp_tools: self
+                .mcp_manager
+                .as_ref()
+                .map_or(0, |m| m.tool_count()),
+        };
+        if let Some((cached_key, cached_bd)) = self.status_breakdown_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            return cached_bd.clone();
+        }
+        let bd = self.compute_context_breakdown();
+        *self.status_breakdown_cache.borrow_mut() = Some((key, bd.clone()));
+        bd
+    }
+
     /// Computes an accurate, zero-LLM-call component breakdown of the active context window.
     pub fn compute_context_breakdown(&self) -> ContextBreakdown {
         let budget = ContextBudget::for_window_and_wire(
@@ -1019,6 +1108,7 @@ impl AppState {
                     }
                 } else if matches!(arg.as_str(), "off" | "none" | "full" | "reset" | "auto" | "0") {
                     self.config.max_conversation_width = None;
+                    self.transcript_selection = None;
                     if !cfg!(test)
                         && let Some(path) = EntropyConfig::global_path()
                     {
@@ -1030,6 +1120,7 @@ impl AppState {
                 } else if let Ok(cols) = arg.parse::<u16>() {
                     let clamped = cols.max(40);
                     self.config.max_conversation_width = Some(clamped);
+                    self.transcript_selection = None;
                     if !cfg!(test)
                         && let Some(path) = EntropyConfig::global_path()
                     {
@@ -1405,6 +1496,13 @@ impl AppState {
                     arg.to_ascii_lowercase().as_str(),
                     "clear" | "stop" | "off" | "cancel" | "done"
                 ) {
+                    if self.busy {
+                        self.push_notice(
+                            "Stop the running turn (`Esc`) or wait for it to finish before clearing the goal.",
+                            true,
+                        );
+                        return CommandAction::None;
+                    }
                     if self.chat.goal.take().is_some() {
                         if !self.chat.messages.is_empty() {
                             let _ = self.store.save(&mut self.chat);
@@ -1415,6 +1513,13 @@ impl AppState {
                     }
                     CommandAction::None
                 } else {
+                    if self.busy {
+                        self.push_notice(
+                            "Stop the running turn (`Esc`) or wait for it to finish before starting a new `/goal`.",
+                            true,
+                        );
+                        return CommandAction::None;
+                    }
                     self.chat.goal = Some(arg.to_string());
                     if !self.chat.messages.is_empty() {
                         let _ = self.store.save(&mut self.chat);

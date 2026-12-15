@@ -2585,13 +2585,34 @@ fn minimal_context_command_opens_warning_updates_approvals_and_shrinks_context()
     assert!(matches!(state.overlay, Some(Overlay::MinimalConfirm)));
     assert!(!state.minimal_context);
 
-    // 2. Enabling with sandbox (`[s]`) activates bash-only minimal mode, sets approvals=Never,
-    //    enables workspace sandbox, and shrinks exposed tool schemas to just `bash`.
+    // 2. Enabling minimal mode activates bash-only mode, sets approvals=Never, and shrinks
+    //    exposed tool schemas to just `bash`. When the OS sandbox is available, `[s]` also
+    //    enables `SandboxMode::Workspace`; when unavailable, `[s]` fails closed cleanly.
     state.overlay = None;
+    let sandbox_available =
+        entropy::SandboxedShellRunner::check_available_for_mode(SandboxMode::Workspace).is_ok();
     state.enable_minimal_context(true);
-    assert!(state.minimal_context);
-    assert_eq!(state.approvals, ApprovalPolicy::Never);
-    assert_eq!(state.sandbox, SandboxMode::Workspace);
+    if sandbox_available {
+        assert!(state.minimal_context);
+        assert_eq!(state.approvals, ApprovalPolicy::Never);
+        assert_eq!(state.sandbox, SandboxMode::Workspace);
+    } else {
+        assert!(!state.minimal_context);
+        assert_eq!(state.sandbox, SandboxMode::Off);
+        state.enable_minimal_context(false);
+        assert!(state.minimal_context);
+        assert_eq!(state.approvals, ApprovalPolicy::Never);
+    }
+
+    // 2b. `/config save` while in temporary minimal mode must NOT persist `approvals = "never"`.
+    let tmp_cfg = state.workspace_root.join("minimal-save-config.toml");
+    state.save_global_config_to(&tmp_cfg);
+    let saved = EntropyConfig::load_file(&tmp_cfg).unwrap();
+    assert_eq!(
+        saved.approvals.as_deref(),
+        Some("commands"),
+        "temporary minimal mode must not overwrite saved global approval policy with `never`"
+    );
 
     let min_bd = state.compute_context_breakdown();
     assert_eq!(min_bd.tool_count, 1, "minimal mode should expose only `bash`");
@@ -2606,6 +2627,67 @@ fn minimal_context_command_opens_warning_updates_approvals_and_shrinks_context()
     assert!(matches!(state.handle_slash_command("/minimal off"), CommandAction::None));
     assert!(!state.minimal_context);
     assert_eq!(state.approvals, ApprovalPolicy::Commands);
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn provider_and_model_persistence_preserves_keys_and_blocks_project_profile_leak() {
+    let mut state = test_state();
+    let cfg_path = state.workspace_root.join("global-keys.toml");
+    let mut initial = EntropyConfig {
+        profile: Some("claude".into()),
+        api_key: Some("sk-ant-top-level".into()),
+        ..Default::default()
+    };
+    initial.profiles.insert(
+        "claude".into(),
+        entropy::config::ProfileConfig {
+            provider: Some("anthropic".into()),
+            model: Some("claude-sonnet-4-6".into()),
+            ..Default::default()
+        },
+    );
+    initial.save_file(&cfg_path).unwrap();
+
+    // 1. Saving on the SAME named profile whose config sets `provider = "anthropic"` must NOT
+    //    falsely treat the endpoint as changed and wipe `api_key`.
+    state.connection.auto_detected = false;
+    state.connection.profile = Some("claude".into());
+    state.connection.provider = Some("anthropic".into());
+    state.connection.model = "claude-opus-4-6".into();
+    state.persist_provider_settings_to(&cfg_path).unwrap();
+    let after_same = EntropyConfig::load_file(&cfg_path).unwrap();
+    assert_eq!(after_same.profile.as_deref(), Some("claude"));
+    assert_eq!(after_same.model.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(after_same.api_key.as_deref(), Some("sk-ant-top-level"));
+
+    // 2. Switching models under a CLI/project-overridden endpoint (`persist_model_settings_to`)
+    //    must NOT clobber the user's saved global profile or `api_key`.
+    state.connection.profile = None;
+    state.connection.provider = Some("ollama".into());
+    state.connection.base_url = "http://127.0.0.1:11434/v1".into();
+    state.connection.model = "qwen3:32b".into();
+    state.persist_model_settings_to(&cfg_path).unwrap();
+    let after_cli_model = EntropyConfig::load_file(&cfg_path).unwrap();
+    assert_eq!(after_cli_model.profile.as_deref(), Some("claude"));
+    assert_eq!(after_cli_model.provider, None);
+    assert_eq!(after_cli_model.api_key.as_deref(), Some("sk-ant-top-level"));
+
+    // 3. Selecting a project-only profile must NOT write a dangling profile reference globally.
+    state.connection.profile = Some("repo-only-profile".into());
+    state.connection.provider = None;
+    state.persist_provider_settings_to(&cfg_path).unwrap();
+    let after_proj_profile = EntropyConfig::load_file(&cfg_path).unwrap();
+    assert_eq!(after_proj_profile.profile.as_deref(), Some("claude"));
+
+    // 4. `/goal` refuses to mutate goal state while a turn is busy.
+    state.chat.goal = Some("Finish release".into());
+    state.busy = true;
+    assert!(matches!(state.handle_slash_command("/goal clear"), CommandAction::None));
+    assert_eq!(state.chat.goal.as_deref(), Some("Finish release"));
+    assert!(matches!(state.handle_slash_command("/goal new goal"), CommandAction::None));
+    assert_eq!(state.chat.goal.as_deref(), Some("Finish release"));
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

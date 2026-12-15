@@ -1650,8 +1650,13 @@ def build_harness_command(
                 "limit": int(context_window),
             }
         (cfg_dir / "config.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
-        # Mark repo and ancestor paths as untrusted in isolated bench mode so project overrides do not load or warn.
-        trust_map = {str(p): False for p in (repo, *repo.parents)}
+        # Mark repo and ancestor paths (both raw and symlink-resolved, e.g. macOS /var -> /private/var)
+        # as untrusted in isolated bench mode so project overrides do not load or warn.
+        resolved_repo = repo.resolve()
+        trust_map = {
+            str(p): False
+            for p in (repo, *repo.parents, resolved_repo, *resolved_repo.parents)
+        }
         (a0_home / "trust.json").write_text(json.dumps(trust_map, indent=2) + "\n", encoding="utf-8")
         cmd = [a0_bin, "--isolated", "pipe"]
         return cmd, env
