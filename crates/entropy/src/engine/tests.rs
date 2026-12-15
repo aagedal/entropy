@@ -3559,3 +3559,55 @@ fn format_task_list_and_tasks_tool_preserve_real_ids_after_remove_and_for_intege
     assert!(out3.contains("2. [x] Step B"), "{out3}");
     assert!(out3.contains("tests. [ ] Step C"), "{out3}");
 }
+
+#[test]
+fn replay_policy_for_tool_call_treats_mutating_tasks_and_disabled_subagent_as_unsafe() {
+    use crate::tools::ReplayPolicy;
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-replay-tasks-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(&dir);
+    let ws = Workspace::new(
+        &[crate::WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        None,
+        true,
+    )
+    .unwrap();
+    let ep = ModelEndpoint::new("http://127.0.0.1:1/v1/chat/completions", "", "m", 8192);
+    let cfg = TurnConfig::new(store, ep, "sys", ws);
+    let make_call = |name: &str, args: &str| ToolCall {
+        id: "call_1".into(),
+        name: name.into(),
+        arguments: args.into(),
+    };
+
+    assert_eq!(
+        turn::replay_policy_for_tool_call(&make_call("tasks", r#"{}"#), &cfg),
+        ReplayPolicy::Safe
+    );
+    for mutating in [
+        r#"{"clear":true}"#,
+        r#"{"items":[{"title":"Step 1"}]}"#,
+        r#"{"update":[{"id":"1","status":"done"}]}"#,
+        r#"{"remove":["1"]}"#,
+        "not json",
+    ] {
+        assert_eq!(
+            turn::replay_policy_for_tool_call(&make_call("tasks", mutating), &cfg),
+            ReplayPolicy::Unsafe,
+            "mutating/malformed tasks call `{mutating}` must not auto-replay"
+        );
+    }
+    assert_eq!(
+        turn::replay_policy_for_tool_call(&make_call("subagent", r#"{"mode":"read_only"}"#), &cfg),
+        ReplayPolicy::Unsafe,
+        "subagent call must be Unsafe when no subagent handler is configured"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

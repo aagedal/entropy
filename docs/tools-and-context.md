@@ -13,19 +13,20 @@ Entropy is engineered to keep Step-0 base prompt + tool-schema overhead under **
 | **`grep`** | Content search with `context` hunks and `files_only` counts. |
 | **`write`** | File creation/overwrite and `append: true` mode with pre-approval diffs and clobber guards. |
 | **`edit`** | Forgiving multi-strategy matching (exact, indentation-safe, LCS), atomic multi-hunk edits, stale-file guards, closest-snippet hints, unified diffs, batched `post_edit_check`, plus opt-in `--edit-mode hashline` content-hashed line-anchor edits. |
-| **`bash`** | Streaming command execution, lossless-signal test/build output compaction (`cargo`, `pytest`, `go test`, `jest`/`vitest`), idle auto-backgrounding, managed `background: true` jobs (`bg="list\|output:<id>\|stop:<id>"`) with process-group cleanup, and opt-in `--persistent-shell`. |
+| **`bash`** | Streaming command execution, lossless-signal test/build output compaction (`cargo`, `pytest`, `go test`, `jest`/`vitest`), idle auto-backgrounding, managed `background: true` jobs (`bg="list\|output:<id>\|wait:<id>\|stop:<id>"`) with process-group cleanup, and opt-in `--persistent-shell`. |
 | **`subagent`** | Isolated delegation in `read_only`, `verify`, and parallel ephemeral git `worktree` modes. |
 
 ### Zero-Idle-Cost Optional Tools
 
 Optional tools add **0 schema tokens** unless enabled or active:
 
-- **`lsp`**: Auto-exposed when an LSP server is active (`[lsp.<name>]` or `post_edit_check = "lsp"`). Supports `definition`, `references`, `hover`, `symbols`, `diagnostics`, `rename`, and `code_action`.
+- **`lsp`**: Auto-exposed when an LSP server is active (`[lsp.<name>]` or `post_edit_check = "lsp"`). Supports `definition`, `references`, `hover`, `symbols`, `workspace_symbol`, `diagnostics`, `rename`, and `code_action`.
 - **`web_fetch`** (`--web-fetch`): Bounded SSRF-hardened HTTP/HTTPS retrieval with HTML-to-Markdown conversion.
 - **`web_search`** (`--web-search`): Zero-key DuckDuckGo default, or configure SearXNG, Firecrawl, Kagi, Brave, Tavily, or Exa under `[web_search]`.
-- **`tasks`**: Persisted session task list preserved across compaction.
 - **MCP tools (`[mcp.<name>]`)**: Parallel stdio & Streamable HTTP startup with lazy discovery when a server exposes `> 5` tools (plus MCP `resources` and `prompts`).
 - **Custom tools (`[[tools]]`)**: Project or global shell templates defined in `config.toml`.
+
+In interactive TUI, RPC, and ACP sessions (non-minimal mode), Entropy also exposes a lightweight **`tasks`** tool for persisted session checklists that survive compaction.
 
 ---
 
@@ -38,7 +39,7 @@ Optional tools add **0 schema tokens** unless enabled or active:
   - OpenAI: emits `prompt_cache_key` for server-side cache routing.
   - Reports cache hits (`cache_read`, `cached_tokens`, `cachedContentTokenCount`, `timings.cache_n`).
 - **Two-stage context management**:
-  - **Stage 1 (epoch-scoped pruning)**: Window-aware hysteresis (`65% → 45%` on `<= 64k` local windows; deferred on `>= 100k`), freezing pruned tool outputs and old reasoning turns into discrete epochs to protect the active KV-cache prefix while preserving key symbol definitions and errors.
+  - **Stage 1 (epoch-scoped pruning)**: Window-aware hysteresis (`65% → 45%` on `< 100k` windows; `82% → 62%` on `100k–250k`; `80% → 60%` on `>= 250k`), freezing pruned tool outputs and old reasoning turns into discrete epochs to protect the active KV-cache prefix while preserving key symbol definitions and errors.
   - **Stage 2 (split-turn compaction)**: Auto or manual (`/compact [focus]`), optionally pre-warmed asynchronously (`[compaction] background = true`), with cache-reusing prefix compaction and cumulative `<read_files>` / `<modified_files>` tracking.
 - **Dynamic output offloading**: Oversized tool outputs are written to temp files with bounded inline previews and line-range jump hints.
 - **Reliability & recovery**:

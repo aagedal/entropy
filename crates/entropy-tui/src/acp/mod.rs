@@ -1622,13 +1622,25 @@ fn build_acp_session(
         None => {
             let default_plan =
                 cfg.start_in_plan_mode || (!cfg.capabilities.edits && !cfg.capabilities.bash);
+            let mut conn = cfg.connection.clone();
+            if !same_workspace {
+                // Refresh endpoint override fields from the target workspace's reloaded config
+                // so startup-workspace trusted overrides never bleed into another (possibly
+                // untrusted) cwd, and safe/trusted target-cwd overrides take effect.
+                conn.apply_config_overrides(
+                    &session_config,
+                    cfg.cli_overrides.stream_idle_timeout_secs,
+                    false,
+                    false,
+                );
+            }
             (
                 if default_plan {
                     "plan".to_string()
                 } else {
                     "build".to_string()
                 },
-                cfg.connection.clone(),
+                conn,
                 default_approvals,
                 default_sandbox,
             )

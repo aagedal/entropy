@@ -727,8 +727,11 @@ pub fn parse_sha256sums(contents: &str, filename: &str) -> Option<String> {
             continue;
         }
         let mut parts = line.splitn(2, char::is_whitespace);
-        let hash = parts.next()?.trim();
-        let rest = parts.next()?.trim();
+        let (Some(hash), Some(rest)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let hash = hash.trim();
+        let rest = rest.trim();
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
@@ -1825,6 +1828,18 @@ mod tests {
         assert_eq!(
             detect_install_method_from_path(Path::new(r"\\?\C:\repo\target\release\entropy.exe")),
             InstallMethod::DevBuild
+        );
+    }
+
+    #[test]
+    fn parse_sha256sums_skips_single_token_lines() {
+        let digest = "a".repeat(64);
+        let sums = format!(
+            "SHA256:\n---\n{digest}  entropy-v0.13.1-x86_64-unknown-linux-gnu.tar.gz\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "entropy-v0.13.1-x86_64-unknown-linux-gnu.tar.gz"),
+            Some(digest)
         );
     }
 }

@@ -180,7 +180,7 @@ struct Cli {
     )]
     stream_idle_timeout: Option<u64>,
 
-    /// Reasoning / thinking budget: auto (server default), off, low, medium, or high.
+    /// Reasoning / thinking budget: auto (server default), off, low, medium, high, or xhigh.
     #[arg(long, value_enum, env = "ENTROPY_THINK")]
     think: Option<ThinkArg>,
 

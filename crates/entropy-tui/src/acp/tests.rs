@@ -2614,3 +2614,92 @@ fn acp_diff_preview_supports_hashline_edit_args() {
     assert_eq!(diff["newText"], "fn a() {}\nfn b_renamed() {}\n");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn acp_session_for_different_cwd_refreshes_connection_overrides_without_bleed() {
+    let base = std::env::temp_dir().join(format!(
+        "entropy-acp-cwd-overrides-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let root_a = base.join("ws-a");
+    let root_b = base.join("ws-b");
+    let store_dir = base.join("chats");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(root_b.join(".entropy")).unwrap();
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(
+        root_b.join(".entropy/config.toml"),
+        "stream_idle_timeout_secs = 240\n",
+    )
+    .unwrap();
+
+    let (_closed_tx, closed_rx) = watch::channel(false);
+    let (internal_tx, _internal_rx) = mpsc::unbounded_channel();
+    let cfg = AcpConfig {
+        workspace_root: root_a.clone(),
+        store: ChatStore::at(&store_dir),
+        connection: Connection {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key: String::new(),
+            model: "mock-model".into(),
+            context_window: 32_768,
+            available_models: Vec::new(),
+            source_label: "mock".into(),
+            profile: None,
+            provider: Some("mock".into()),
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: entropy::ReasoningEffort::Off,
+            reasoning_summary: entropy::ReasoningSummary::Auto,
+            cache_warming: entropy::CacheWarmingMode::Off,
+            stream_idle_timeout_secs: Some(90),
+            request_overrides: entropy::RequestOverrides {
+                temperature: Some(0.2),
+                ..Default::default()
+            },
+            first_step_effort: None,
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            auto_detected: false,
+            startup_warning: None,
+        },
+        config: entropy::EntropyConfig::default(),
+        approvals: ApprovalPolicy::Commands,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        start_in_plan_mode: false,
+        max_steps: 2,
+        workspace_trusted: true,
+        cli_overrides: crate::state::CliConfigOverrides::default(),
+    };
+
+    let project_b = project_id_for_path(&root_b);
+    let session = build_acp_session(
+        Chat::new(&project_b),
+        root_b.clone(),
+        project_b,
+        "ws-b".into(),
+        &json!({ "mcpServers": [] }),
+        &cfg,
+        AcpClientCapabilities::default(),
+        closed_rx,
+        None,
+        &internal_tx,
+    );
+    assert_eq!(
+        session.connection.request_overrides.temperature, None,
+        "startup workspace request_overrides must not bleed into a different cwd"
+    );
+    assert_eq!(
+        session.connection.stream_idle_timeout_secs,
+        Some(240),
+        "safe stream_idle_timeout_secs from target cwd must apply"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

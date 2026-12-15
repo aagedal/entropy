@@ -319,27 +319,12 @@ impl AppState {
         };
         self.post_edit_check = next_post_edit;
 
-        let cli_profile = self
-            .connection
-            .profile
-            .as_deref()
-            .filter(|p| merged.profile.as_deref() != Some(*p));
-        let resolved = merged.resolve_endpoint(cli_profile, None);
-        self.connection.cache_warming = resolved.cache_warming.unwrap_or_default();
-        self.connection.stream_idle_timeout_secs = self
-            .cli_overrides
-            .stream_idle_timeout_secs
-            .or(resolved.stream_idle_timeout_secs);
-        self.connection.first_step_effort = resolved.first_step_effort;
-        if let Some(rs) = resolved.reasoning_summary {
-            self.connection.reasoning_summary = rs;
-        }
-        if self.cli_overrides.think.is_none()
-            && let Some(re) = resolved.reasoning_effort
-        {
-            self.connection.reasoning_effort = re;
-        }
-        self.connection.request_overrides = resolved.request_overrides;
+        self.connection.apply_config_overrides(
+            &merged,
+            self.cli_overrides.stream_idle_timeout_secs,
+            self.cli_overrides.think.is_none(),
+            false,
+        );
 
         let next_minimal_context = merged.minimal_context == Some(true)
             && self.capabilities.bash
@@ -1567,7 +1552,8 @@ impl AppState {
                     let mut parts = rest.split_whitespace();
                     let target = parts.next();
                     let api_key = parts.next();
-                    let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key);
+                    let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key)
+                        .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
                     self.connection.connecting = true;
                     self.pin_after_connect = false;
                     self.persist_after_connect = true;
@@ -2214,7 +2200,8 @@ impl AppState {
                 let mut parts = rest.split_whitespace();
                 let target = parts.next();
                 let api_key = parts.next();
-                let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key);
+                let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key)
+                    .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
                 self.connection.connecting = true;
                 self.pin_after_connect = false;
                 self.persist_after_connect = true;
