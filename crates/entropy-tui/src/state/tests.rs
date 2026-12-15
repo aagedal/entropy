@@ -2742,3 +2742,54 @@ fn exact_slash_commands_include_agent_and_untrusted_agent_is_downgraded_and_past
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn slash_update_command_parses_modes_and_guards_in_progress() {
+    let mut state = test_state();
+
+    assert!(matches!(
+        state.handle_slash_command("/update check"),
+        CommandAction::CheckUpdate
+    ));
+    assert!(state.update_in_progress);
+
+    // Concurrent `/update` while already in progress is ignored cleanly.
+    assert!(matches!(
+        state.handle_slash_command("/update"),
+        CommandAction::None
+    ));
+    state.update_in_progress = false;
+
+    // Invalid tag is rejected before spawning.
+    assert!(matches!(
+        state.handle_slash_command("/update ../evil"),
+        CommandAction::None
+    ));
+    assert!(!state.update_in_progress);
+
+    match state.handle_slash_command("/update v0.13.0 --force") {
+        CommandAction::PerformUpdate(opts) => {
+            assert_eq!(opts.target_version.as_deref(), Some("v0.13.0"));
+            assert!(opts.force);
+        }
+        other => panic!("expected PerformUpdate, got {other:?}"),
+    }
+    assert!(state.update_in_progress);
+
+    // Composer cursor positioning stays exact after decoupling layout cache from cursor.
+    let mut composer = Composer::default();
+    composer.insert_str("abcdef\ngh");
+    // Width 4 wraps: "abcd" | "ef" | "gh"
+    let (rows, pos_end) = composer.wrapped_layout(4);
+    assert_eq!(rows, vec!["abcd", "ef", "gh"]);
+    assert_eq!(pos_end, (2, 2));
+    assert!(composer.move_visual_up(4));
+    assert_eq!(composer.wrapped_layout(4).1, (1, 2));
+    assert!(composer.move_visual_up(4));
+    assert_eq!(composer.wrapped_layout(4).1, (0, 2));
+    assert!(!composer.move_visual_up(4));
+    assert!(composer.move_visual_down(4));
+    assert_eq!(composer.wrapped_layout(4).1, (1, 2));
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

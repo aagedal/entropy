@@ -12,7 +12,8 @@ pub use commands::ContextBreakdown;
 pub use composer::Composer;
 pub(crate) use composer::{expand_special_at_mentions, has_special_at_mentions};
 pub use copy::{
-    CopyFilterTab, CopyItem, CopyItemKind, default_copy_tab, filtered_copy_items,
+    CopyFilterTab, CopyItem, CopyItemKind, default_copy_tab, filtered_copy_indices,
+    filtered_copy_items,
 };
 #[cfg(test)]
 pub use copy::extract_fenced_code_blocks;
@@ -144,11 +145,21 @@ pub struct StatusBreakdownKey {
     pub usage_used: u64,
     pub context_window: u64,
     pub model: String,
+    pub wire: entropy::WireProtocol,
     pub minimal_context: bool,
+    pub capabilities_bash: bool,
+    pub capabilities_edits: bool,
     pub plan_mode: bool,
     pub sandbox: SandboxMode,
     pub goal: Option<String>,
     pub mcp_tools: usize,
+    pub skills_len: usize,
+    pub web_fetch: Option<bool>,
+    pub web_search_enabled: bool,
+    pub custom_tools_len: usize,
+    pub edit_mode: Option<entropy::EditMode>,
+    pub workspace_trusted: bool,
+    pub compaction_buffer: Option<String>,
 }
 
 /// Layout parameters that determine how finalized transcript messages render.
@@ -391,21 +402,62 @@ pub struct AgentDetailCache {
     pub steps_len: usize,
     pub steps_done_or_failed: usize,
     pub steps_output_bytes: usize,
-    pub live_text_len: usize,
+    pub live_text_gen: u64,
     pub result_len: usize,
     pub focused_step: usize,
     pub expand_all: bool,
     pub expanded_steps: Vec<usize>,
-    pub spinner_frame: Option<usize>,
     pub width: usize,
     pub theme_gen: u64,
+    /// Indices into `body_lines` of currently running step header rows whose spinner span (index 2)
+    /// is patched on the fly during rendering without rebuilding `body_lines` every 80ms.
+    pub running_spinner_rows: Vec<usize>,
     pub body_lines: Vec<Line<'static>>,
 }
 
 impl AgentDetailCache {
     pub fn clear(&mut self) {
         self.valid = false;
+        self.running_spinner_rows.clear();
         self.body_lines.clear();
+    }
+}
+
+/// Cached filtered indices for `Overlay::Copy` so 80ms redraws and ↑/↓ scrolling don't re-scan
+/// every full assistant reply/tool output in the session on every frame.
+#[derive(Debug, Default)]
+pub struct CopyFilterCache {
+    pub valid: bool,
+    pub items_ptr: usize,
+    pub items_len: usize,
+    pub tab: CopyFilterTab,
+    pub filter: String,
+    pub indices: Vec<usize>,
+}
+
+impl CopyFilterCache {
+    pub fn ensure<'a>(
+        &'a mut self,
+        items: &[CopyItem],
+        tab: CopyFilterTab,
+        filter: &str,
+    ) -> &'a [usize] {
+        let ptr = items.as_ptr() as usize;
+        if !(self.valid
+            && self.items_ptr == ptr
+            && self.items_len == items.len()
+            && self.tab == tab
+            && self.filter == filter)
+        {
+            self.indices = filtered_copy_indices(items, tab, filter);
+            self.valid = true;
+            self.items_ptr = ptr;
+            self.items_len = items.len();
+            self.tab = tab;
+            self.filter.clear();
+            self.filter.push_str(filter);
+        }
+        &self.indices
     }
 }
 
@@ -784,6 +836,13 @@ pub enum TuiEvent {
     },
     SkillImportFinished {
         result: entropy::SkillImportRunOutcome,
+    },
+    UpdateCheckFinished {
+        result: Result<entropy::UpdateCheckResult, String>,
+        silent: bool,
+    },
+    UpdateInstallFinished {
+        result: Result<entropy::UpdateOutcome, String>,
     },
     CompactFinished {
         seq: u64,
@@ -1430,6 +1489,9 @@ pub struct ActiveSubagent {
     pub last_usage: TokenUsage,
     pub steps: Vec<SubagentStep>,
     pub live_text: Option<String>,
+    /// Monotonic generation bumped on every `LiveText`/completion/cancel/fail update so
+    /// `AgentDetailCache` never freezes when `live_text` hits its 64 KiB rolling cap.
+    pub live_text_gen: u64,
     pub result: Option<String>,
     pub patch_path: Option<PathBuf>,
     pub patch_exists: bool,
@@ -1697,6 +1759,8 @@ pub enum CommandAction {
     EditMemory,
     EditConfig,
     RefreshGit,
+    CheckUpdate,
+    PerformUpdate(entropy::UpdateOptions),
     Quit,
 }
 
@@ -1826,6 +1890,7 @@ pub struct AppState {
     pub slash_suggest_cache: RefCell<SlashSuggestCache>,
     pub session_tree_cache: RefCell<SessionTreeCache>,
     pub history_search_cache: RefCell<HistorySearchCache>,
+    pub copy_filter_cache: RefCell<CopyFilterCache>,
     pub status_breakdown_cache: RefCell<Option<(StatusBreakdownKey, ContextBreakdown)>>,
     pub search_seq: u64,
     pub search_cancel_gen: Arc<AtomicU64>,
@@ -1871,6 +1936,10 @@ pub struct AppState {
     pub should_quit: bool,
     pub last_ctrl_c_at: Option<Instant>,
     pub last_esc_at: Option<Instant>,
+    /// Latest available release discovered by background or manual `/update check`.
+    pub update_available: Option<entropy::UpdateCheckResult>,
+    /// True while a `/update` check or download/install is already in progress.
+    pub update_in_progress: bool,
 }
 
 impl AppState {
@@ -2020,6 +2089,7 @@ impl AppState {
             slash_suggest_cache: RefCell::new(SlashSuggestCache::default()),
             session_tree_cache: RefCell::new(SessionTreeCache::default()),
             history_search_cache: RefCell::new(HistorySearchCache::default()),
+            copy_filter_cache: RefCell::new(CopyFilterCache::default()),
             status_breakdown_cache: RefCell::new(None),
             search_seq: 0,
             search_cancel_gen: Arc::new(AtomicU64::new(0)),
@@ -2051,6 +2121,8 @@ impl AppState {
             should_quit: false,
             last_ctrl_c_at: None,
             last_esc_at: None,
+            update_available: None,
+            update_in_progress: false,
         };
         if has_existing_messages {
             state.hydrate_loaded_session();
@@ -2918,6 +2990,7 @@ impl AppState {
                     },
                     steps,
                     live_text: None,
+                    live_text_gen: 0,
                     result,
                     patch_path,
                     patch_exists,

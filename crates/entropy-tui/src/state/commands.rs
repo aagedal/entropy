@@ -618,7 +618,10 @@ impl AppState {
             usage_used: self.usage_used,
             context_window: self.connection.context_window,
             model: self.connection.model.clone(),
+            wire: self.connection.wire,
             minimal_context: self.minimal_context,
+            capabilities_bash: self.capabilities.bash,
+            capabilities_edits: self.capabilities.edits,
             plan_mode: self.plan_mode,
             sandbox: self.sandbox,
             goal: self.chat.goal.clone(),
@@ -626,6 +629,13 @@ impl AppState {
                 .mcp_manager
                 .as_ref()
                 .map_or(0, |m| m.tool_count()),
+            skills_len: self.skills.len(),
+            web_fetch: self.config.web_fetch,
+            web_search_enabled: self.config.web_search.is_enabled(),
+            custom_tools_len: self.config.tools.len(),
+            edit_mode: self.config.edit_mode,
+            workspace_trusted: self.is_workspace_trusted(),
+            compaction_buffer: self.config.compaction.buffer.clone(),
         };
         if let Some((cached_key, cached_bd)) = self.status_breakdown_cache.borrow().as_ref()
             && *cached_key == key
@@ -645,7 +655,7 @@ impl AppState {
         )
         .with_compaction_buffer(self.config.compaction.buffer.as_deref());
 
-        let minimal = self.minimal_context && self.capabilities.bash;
+        let minimal = self.minimal_context && self.capabilities.bash && self.capabilities.edits;
         let mut prompt_cfg = entropy::PromptConfig::local(
             &self.project_name,
             self.workspace_root.clone(),
@@ -725,6 +735,7 @@ impl AppState {
                         allow_worktree: self.capabilities.edits,
                         rules: self.config.permissions.clone(),
                         secret_env_vars: Vec::new(),
+                        direct_secrets: Vec::new(),
                     },
                 };
                 tool_defs.push(sub.tool_definition());
@@ -1079,6 +1090,7 @@ impl AppState {
                 CommandAction::None
             }
             "status" => {
+                self.status_breakdown_cache.borrow_mut().take();
                 self.overlay = Some(Overlay::Status { tab: 0, scroll: 0 });
                 CommandAction::None
             }
@@ -1428,9 +1440,9 @@ impl AppState {
                                 "Minimal context mode is already active (use `/minimal off` to disable).",
                                 false,
                             );
-                        } else if !self.build_capabilities.bash {
+                        } else if !self.build_capabilities.bash || !self.build_capabilities.edits {
                             self.push_notice(
-                                "Cannot enable minimal context mode when shell execution is disabled (`--no-bash`).",
+                                "Cannot enable minimal context mode when shell execution or file editing is disabled (`--no-bash` / `--no-edits`).",
                                 true,
                             );
                         } else {
@@ -2679,6 +2691,72 @@ impl AppState {
                 }
                 self.open_skills_overlay();
                 CommandAction::None
+            }
+            "update" => {
+                if self.update_in_progress {
+                    self.push_notice("An update check/install is already in progress.", false);
+                    return CommandAction::None;
+                }
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                if tokens.len() == 1
+                    && (tokens[0].eq_ignore_ascii_case("check")
+                        || tokens[0].eq_ignore_ascii_case("--check"))
+                {
+                    self.update_in_progress = true;
+                    self.push_notice(
+                        format!(
+                            "Checking GitHub Releases for updates (current: v{})…",
+                            entropy::CURRENT_VERSION
+                        ),
+                        false,
+                    );
+                    return CommandAction::CheckUpdate;
+                }
+                let mut opts = entropy::UpdateOptions::default();
+                for tok in &tokens {
+                    if tok.eq_ignore_ascii_case("--force") || tok.eq_ignore_ascii_case("-f") {
+                        opts.force = true;
+                    } else if tok.eq_ignore_ascii_case("check")
+                        || tok.eq_ignore_ascii_case("--check")
+                    {
+                        self.push_notice(
+                            "Usage: `/update [check | <version> | --force]`.",
+                            true,
+                        );
+                        return CommandAction::None;
+                    } else if tok.starts_with('-') {
+                        self.push_notice(
+                            format!("Unknown `/update` flag `{tok}`. Usage: `/update [check | <version> | --force]`."),
+                            true,
+                        );
+                        return CommandAction::None;
+                    } else if opts.target_version.is_none() {
+                        if let Err(err) = entropy::normalize_release_tag(tok) {
+                            self.push_notice(
+                                format!("Invalid version `{tok}`: {err}. Usage: `/update [check | vX.Y.Z | --force]`."),
+                                true,
+                            );
+                            return CommandAction::None;
+                        }
+                        opts.target_version = Some((*tok).to_string());
+                    } else {
+                        self.push_notice(
+                            "Usage: `/update [check | <version> | --force]`.",
+                            true,
+                        );
+                        return CommandAction::None;
+                    }
+                }
+                self.update_in_progress = true;
+                let target_desc = opts
+                    .target_version
+                    .as_deref()
+                    .unwrap_or("latest release");
+                self.push_notice(
+                    format!("Updating Entropy to {target_desc} (verifying SHA-256)…"),
+                    false,
+                );
+                CommandAction::PerformUpdate(opts)
             }
             other => {
                 self.refresh_skills();

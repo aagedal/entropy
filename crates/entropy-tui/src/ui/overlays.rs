@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::state::{
     AgentDetailView, AppState, CachedSessionRow, ContextBreakdown, CopyFilterTab, CopyItem,
-    CopyItemKind, Overlay, build_session_tree, filtered_copy_items, filtered_models,
+    CopyItemKind, Overlay, build_session_tree, filtered_models,
     filtered_providers, truncate_inline,
 };
 use super::{
@@ -897,7 +897,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             filter,
             selected,
         } => {
-            draw_copy_overlay(frame, popup, items, *tab, filter, *selected);
+            draw_copy_overlay(frame, popup, state, items, *tab, filter, *selected);
         }
         Overlay::Mcp => {
             let mut lines: Vec<Line<'static>> = Vec::new();
@@ -1208,12 +1208,16 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
 fn draw_copy_overlay(
     frame: &mut Frame,
     popup: Rect,
+    state: &AppState,
     items: &[CopyItem],
     tab: CopyFilterTab,
     filter: &str,
     selected: usize,
 ) {
-    let matches = filtered_copy_items(items, tab, filter);
+    let mut cache = state.copy_filter_cache.borrow_mut();
+    let match_indices = cache.ensure(items, tab, filter);
+    let matches: Vec<&CopyItem> = match_indices.iter().map(|&idx| &items[idx]).collect();
+    drop(cache);
     let title_pos = if matches.is_empty() {
         format!(" Copy · {} ", tab.label())
     } else {
@@ -1972,14 +1976,13 @@ fn draw_agent_detail_overlay(
         .iter()
         .filter(|s| matches!(s.status.as_str(), "done" | "failed"))
         .count();
-    let has_running_step = steps_done_or_failed < sub.steps.len();
     let steps_output_bytes: usize = sub.steps.iter().map(|s| s.output.len()).sum();
-    let live_text_len = sub.live_text.as_deref().map_or(0, str::len);
+    let live_text_gen = sub.live_text_gen;
     let result_len = sub.result.as_deref().map_or(0, str::len);
     let focused_step = view.focused_step.min(sub.steps.len().saturating_sub(1));
     let mut expanded_steps: Vec<usize> = view.expanded_steps.iter().copied().collect();
     expanded_steps.sort_unstable();
-    let spinner_frame = has_running_step.then_some((state.tick as usize) % SPINNER.len());
+    let spinner_glyph = SPINNER[(state.tick as usize) % SPINNER.len()];
     let theme_gen = theme_generation();
 
     {
@@ -1990,16 +1993,16 @@ fn draw_agent_detail_overlay(
             && cache.steps_len == sub.steps.len()
             && cache.steps_done_or_failed == steps_done_or_failed
             && cache.steps_output_bytes == steps_output_bytes
-            && cache.live_text_len == live_text_len
+            && cache.live_text_gen == live_text_gen
             && cache.result_len == result_len
             && cache.focused_step == focused_step
             && cache.expand_all == view.expand_all
             && cache.expanded_steps == expanded_steps
-            && cache.spinner_frame == spinner_frame
             && cache.width == width
             && cache.theme_gen == theme_gen;
         if !hit {
             let mut body: Vec<Line<'static>> = Vec::new();
+            let mut running_spinner_rows: Vec<usize> = Vec::new();
             // Prompt section.
             if !sub.prompt.is_empty() {
                 body.push(Line::from(Span::styled(
@@ -2024,10 +2027,10 @@ fn draw_agent_detail_overlay(
                 for (s_idx, step) in sub.steps.iter().enumerate() {
                     let focused = s_idx == focused_step;
                     let expanded = view.expand_all || view.expanded_steps.contains(&s_idx);
-                    let (mark, col) = match step.status.as_str() {
-                        "done" => ("✓", c_ok()),
-                        "failed" => ("✗", c_err()),
-                        _ => (SPINNER[spinner_frame.unwrap_or(0)], c_accent()),
+                    let (mark, col, is_running_step) = match step.status.as_str() {
+                        "done" => ("✓", c_ok(), false),
+                        "failed" => ("✗", c_err(), false),
+                        _ => (spinner_glyph, c_accent(), true),
                     };
                     let arrow = if expanded { "▾" } else { "▸" };
                     let row_bg = if focused { c_user_bg() } else { c_surface_bg() };
@@ -2041,6 +2044,9 @@ fn draw_agent_detail_overlay(
                     } else {
                         format!(" ({out_line_count} lines)")
                     };
+                    if is_running_step {
+                        running_spinner_rows.push(body.len());
+                    }
                     body.push(Line::from(vec![
                         Span::styled(format!("{arrow} "), Style::default().fg(c_accent()).bg(row_bg)),
                         Span::styled(
@@ -2142,14 +2148,14 @@ fn draw_agent_detail_overlay(
             cache.steps_len = sub.steps.len();
             cache.steps_done_or_failed = steps_done_or_failed;
             cache.steps_output_bytes = steps_output_bytes;
-            cache.live_text_len = live_text_len;
+            cache.live_text_gen = live_text_gen;
             cache.result_len = result_len;
             cache.focused_step = focused_step;
             cache.expand_all = view.expand_all;
             cache.expanded_steps = expanded_steps;
-            cache.spinner_frame = spinner_frame;
             cache.width = width;
             cache.theme_gen = theme_gen;
+            cache.running_spinner_rows = running_spinner_rows;
             cache.body_lines = body;
         }
     }
@@ -2162,11 +2168,25 @@ fn draw_agent_detail_overlay(
     let visible_end = (scroll_top + inner.height as usize).min(total_lines);
     let mut visible: Vec<Line<'static>> = Vec::with_capacity(visible_end.saturating_sub(scroll_top));
     let header_len = header_lines.len();
-    for row_idx in scroll_top..visible_end {
-        if row_idx < header_len {
-            visible.push(header_lines[row_idx].clone());
-        } else {
-            visible.push(cache.body_lines[row_idx - header_len].clone());
+    if scroll_top < header_len {
+        let header_end = visible_end.min(header_len);
+        visible.extend(header_lines[scroll_top..header_end].iter().cloned());
+    }
+    if visible_end > header_len {
+        let body_start = scroll_top.saturating_sub(header_len);
+        let body_end = visible_end - header_len;
+        for (body_idx, cached_line) in cache.body_lines[body_start..body_end]
+            .iter()
+            .enumerate()
+            .map(|(offset, l)| (body_start + offset, l))
+        {
+            let mut line = cached_line.clone();
+            if cache.running_spinner_rows.binary_search(&body_idx).is_ok()
+                && let Some(sp) = line.spans.get_mut(2)
+            {
+                sp.content = format!("{spinner_glyph} ").into();
+            }
+            visible.push(line);
         }
     }
     drop(cache);

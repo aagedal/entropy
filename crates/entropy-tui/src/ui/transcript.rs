@@ -2780,6 +2780,10 @@ pub(super) fn update_streaming_thinking_cache_versioned(
     let appended = layout_matches
         && cache.synced_bytes > 0
         && reasoning.len() >= cache.synced_bytes
+        && reasoning.is_char_boundary(cache.synced_bytes)
+        && cache.prefix_bytes <= reasoning.len()
+        && reasoning.is_char_boundary(cache.prefix_bytes)
+        && (cache.prefix_bytes == 0 || reasoning.as_bytes()[cache.prefix_bytes - 1] == b'\n')
         && reasoning_epoch == cache.reasoning_epoch
         && streaming_tail_matches(
             reasoning,
@@ -4026,6 +4030,10 @@ pub(super) fn update_streaming_content_cache_versioned(
     let is_append = layout_matches
         && cache.synced_bytes > 0
         && content.len() >= cache.synced_bytes
+        && content.is_char_boundary(cache.synced_bytes)
+        && cache.prefix_bytes <= content.len()
+        && content.is_char_boundary(cache.prefix_bytes)
+        && (cache.prefix_bytes == 0 || content.as_bytes()[cache.prefix_bytes - 1] == b'\n')
         && content_epoch == cache.content_epoch
         && streaming_tail_matches(
             content,
@@ -4418,20 +4426,45 @@ fn render_gfm_table(rows: &mut Vec<Vec<Span<'static>>>, table: &[Vec<String>], w
             col_w[c] = col_w[c].max(w);
         }
     }
-    // Fit columns inside available width (` │ ` takes 3 cols between each pair of columns).
+    // Fit columns inside available width (` │ ` takes 3 cols between each pair of columns)
+    // using O(ncols log ncols) water-filling so huge cells (e.g. minified JSON/URLs) never
+    // execute O(cell_len * ncols) 1-column decrements on the UI thread.
     let sep_overhead = ncols.saturating_sub(1) * 3;
     let avail = width.saturating_sub(sep_overhead).max(ncols * 3);
     let mut sum: usize = col_w.iter().sum();
-    while sum > avail {
-        if let Some((idx, _)) = col_w.iter().enumerate().max_by_key(|(_, w)| *w) {
-            if col_w[idx] <= 4 {
+    if sum > avail {
+        let mut order: Vec<usize> = (0..ncols).collect();
+        order.sort_by(|&a, &b| col_w[b].cmp(&col_w[a]).then_with(|| a.cmp(&b)));
+        let mut excess = sum - avail;
+        for k in 0..ncols {
+            let cur = col_w[order[k]];
+            if cur <= 4 {
                 break;
             }
-            col_w[idx] -= 1;
-            sum -= 1;
-        } else {
-            break;
+            let next = if k + 1 < ncols {
+                col_w[order[k + 1]].max(4)
+            } else {
+                4
+            };
+            let drop_per_col = cur.saturating_sub(next);
+            let width_count = k + 1;
+            let max_drop = drop_per_col.saturating_mul(width_count);
+            if excess <= max_drop {
+                let q = excess / width_count;
+                let rem = excess % width_count;
+                for (j, &idx) in order[..=k].iter().enumerate() {
+                    col_w[idx] = cur - q - usize::from(j < rem);
+                }
+                sum = avail;
+                break;
+            }
+            for &idx in &order[..=k] {
+                col_w[idx] = next;
+            }
+            excess -= max_drop;
+            sum -= max_drop;
         }
+        let _ = sum;
     }
 
     let border_style = Style::default().fg(c_border_subtle());

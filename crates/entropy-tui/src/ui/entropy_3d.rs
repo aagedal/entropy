@@ -215,16 +215,45 @@ fn smootherstep(x: f32) -> f32 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 
-#[inline]
-fn rotate_3d([x, y, z]: [f32; 3], rot_x: f32, rot_y: f32, rot_z: f32) -> [f32; 3] {
-    let (sy, cy) = rot_y.sin_cos();
-    let x1 = x * cy + z * sy;
-    let z1 = -x * sy + z * cy;
-    let (sx, cx) = rot_x.sin_cos();
-    let y2 = y * cx - z1 * sx;
-    let z2 = y * sx + z1 * cx;
-    let (sz, cz) = rot_z.sin_cos();
-    [x1 * cz - y2 * sz, x1 * sz + y2 * cz, z2]
+/// Precomputed 3D Euler rotation matrix (`Ry` -> `Rx` -> `Rz`) computed once per frame so the
+/// particle loop avoids ~5,400 redundant `sin_cos()` calls at 20 FPS.
+#[derive(Clone, Copy)]
+struct Rotation3D {
+    m: [[f32; 3]; 3],
+}
+
+impl Rotation3D {
+    #[inline]
+    fn from_euler(rot_x: f32, rot_y: f32, rot_z: f32) -> Self {
+        let (sy, cy) = rot_y.sin_cos();
+        let (sx, cx) = rot_x.sin_cos();
+        let (sz, cz) = rot_z.sin_cos();
+        // Matches:
+        // x1 = x*cy + z*sy; z1 = -x*sy + z*cy
+        // y2 = y*cx - z1*sx; z2 = y*sx + z1*cx
+        // out = [x1*cz - y2*sz, x1*sz + y2*cz, z2]
+        let r00 = cy * cz - sy * sx * sz;
+        let r01 = -cx * sz;
+        let r02 = sy * cz + cy * sx * sz;
+        let r10 = cy * sz + sy * sx * cz;
+        let r11 = cx * cz;
+        let r12 = sy * sz - cy * sx * cz;
+        let r20 = -sy * cx;
+        let r21 = sx;
+        let r22 = cy * cx;
+        Self {
+            m: [[r00, r01, r02], [r10, r11, r12], [r20, r21, r22]],
+        }
+    }
+
+    #[inline]
+    fn apply(self, [x, y, z]: [f32; 3]) -> [f32; 3] {
+        [
+            self.m[0][0] * x + self.m[0][1] * y + self.m[0][2] * z,
+            self.m[1][0] * x + self.m[1][1] * y + self.m[1][2] * z,
+            self.m[2][0] * x + self.m[2][1] * y + self.m[2][2] * z,
+        ]
+    }
 }
 
 /// Best-effort pixel aspect ratio `(cell_w / cell_h)` queried once from the terminal.
@@ -382,6 +411,7 @@ pub fn render_entropy_3d_rows(
     };
 
     // 1. Project and rasterize all 3D `"E"` particles across the entropy lifecycle.
+    let rot = Rotation3D::from_euler(rot_x, rot_y, rot_z);
     for p in particles() {
         // Compute per-particle dispersion factor `disp` in `0.0..=1.0`.
         let disp = if t < 0.30 {
@@ -428,8 +458,8 @@ pub fn render_entropy_3d_rows(
             p.home[1] * scale + swirled_y,
             p.home[2] * scale + dz,
         ];
-        let pos = rotate_3d(pos_local, rot_x, rot_y, rot_z);
-        let norm = rotate_3d(p.normal, rot_x, rot_y, rot_z);
+        let pos = rot.apply(pos_local);
+        let norm = rot.apply(p.normal);
 
         let depth = cam_dist - pos[2];
         if depth <= 0.35 {
@@ -477,15 +507,17 @@ pub fn render_entropy_3d_rows(
         let wave_alpha = smoothstep(0.61, 0.66, t) * (1.0 - smoothstep(0.84, 0.90, t));
         if wave_alpha > 0.05 {
             let wave_samples = 64usize;
+            let wave_rot = Rotation3D::from_euler(rot_x * 0.6, rot_y * 0.35, 0.0);
             for i in 0..wave_samples {
                 let a = (i as f32 / wave_samples as f32) * TAU + t * 4.0;
                 // Subtle standing-wave ripple around the gravitational ring.
                 let ripple = 1.0 + 0.045 * (a * 6.0 - t * TAU * 4.0).sin();
                 let r = wave_radius * ripple;
-                let wx = r * a.cos();
-                let wy = r * a.sin() * 0.86;
+                let (sa, ca) = a.sin_cos();
+                let wx = r * ca;
+                let wy = r * sa * 0.86;
                 let wz = (a * 2.0).sin() * 0.12;
-                let pos = rotate_3d([wx, wy, wz], rot_x * 0.6, rot_y * 0.35, 0.0);
+                let pos = wave_rot.apply([wx, wy, wz]);
                 let depth = cam_dist - pos[2];
                 if depth <= 0.35 {
                     continue;

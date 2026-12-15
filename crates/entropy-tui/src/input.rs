@@ -14,7 +14,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use crate::connect::{ConnectionSpec, resolve_connection_spec};
 use crate::state::{
     AgentDetailView, AppState, CommandAction, Overlay, ScreenSelection, SelectionMode,
-    SelectionPoint, TranscriptSelection, TuiEvent, filtered_copy_items, filtered_models,
+    SelectionPoint, TranscriptSelection, TuiEvent, filtered_models,
     filtered_providers, filtered_sessions,
 };
 use crate::{
@@ -158,6 +158,15 @@ pub(crate) fn handle_key_event(
                 }
                 Overlay::Diff { .. } => {
                     state.diff_cache.borrow_mut().clear();
+                }
+                Overlay::Search { .. } => {
+                    state.search_seq = state.search_seq.wrapping_add(1);
+                    state
+                        .search_cancel_gen
+                        .store(state.search_seq, Ordering::Release);
+                }
+                Overlay::TrustWorkspace => {
+                    state.decline_workspace_trust();
                 }
                 _ => {}
             }
@@ -2085,7 +2094,11 @@ fn handle_overlay_key(
                 state.screen_selection = None;
                 return LoopEffect::None;
             }
-            let filtered_len = filtered_copy_items(items, *tab, filter).len();
+            let filtered_len = state
+                .copy_filter_cache
+                .borrow_mut()
+                .ensure(items, *tab, filter)
+                .len();
             if is_ctrl_shortcut(key.modifiers) {
                 match key.code {
                     KeyCode::Char('p') => {
@@ -2139,14 +2152,19 @@ fn handle_overlay_key(
                         *selected = 0;
                     }
                     KeyCode::Enter => {
-                        let chosen = filtered_copy_items(items, *tab, filter)
-                            .get((*selected).min(filtered_len.saturating_sub(1)))
-                            .map(|item| {
-                                (
-                                    item.kind.toast_label(&item.badge),
-                                    item.content.clone(),
-                                )
-                            });
+                        let chosen = {
+                            let mut cache = state.copy_filter_cache.borrow_mut();
+                            let indices = cache.ensure(items, *tab, filter);
+                            indices
+                                .get((*selected).min(filtered_len.saturating_sub(1)))
+                                .map(|&idx| {
+                                    let item = &items[idx];
+                                    (
+                                        item.kind.toast_label(&item.badge),
+                                        item.content.clone(),
+                                    )
+                                })
+                        };
                         state.screen_selection = None;
                         if let Some((label, text)) = chosen {
                             return LoopEffect::CopyText { label, text };
@@ -2294,7 +2312,11 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
             filter,
             selected,
         } => {
-            let len = filtered_copy_items(items, *tab, filter).len();
+            let len = state
+                .copy_filter_cache
+                .borrow_mut()
+                .ensure(items, *tab, filter)
+                .len();
             if up {
                 *selected = selected.saturating_sub(1);
             } else if len > 0 {
@@ -2987,6 +3009,7 @@ pub(crate) fn dispatch_action(
                 .filter_map(|raw| entropy::expand_sandbox_path(raw, &root))
                 .collect();
             let secret_env_vars = entropy::collect_config_secret_env_vars(&state.config);
+            let direct_secrets = entropy::collect_config_direct_secrets(&state.config);
             let sub_caps = entropy::SubagentCapabilities {
                 runner,
                 sandbox: state.sandbox,
@@ -2994,6 +3017,7 @@ pub(crate) fn dispatch_action(
                 allow_worktree: state.capabilities.edits && agent.mode == entropy::SubagentMode::Worktree,
                 rules: state.config.permissions.clone(),
                 secret_env_vars,
+                direct_secrets,
             };
             let profile = entropy::RuntimeProfile::detect(&endpoint);
             let sub_budget = entropy::SubagentBudget::for_profile(&profile, agent.mode)
@@ -3490,6 +3514,27 @@ pub(crate) fn dispatch_action(
         }
         CommandAction::SearchSessions { query } => {
             spawn_session_search(state, query, tx, false);
+        }
+        CommandAction::CheckUpdate => {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let result = entropy::check_for_update(true)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(TuiEvent::UpdateCheckFinished {
+                    result,
+                    silent: false,
+                });
+            });
+        }
+        CommandAction::PerformUpdate(options) => {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let result = entropy::perform_update(&options)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(TuiEvent::UpdateInstallFinished { result });
+            });
         }
     }
     LoopEffect::None

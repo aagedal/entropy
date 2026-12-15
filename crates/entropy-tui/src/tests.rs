@@ -587,6 +587,7 @@ fn enter_on_explicit_slash_args_does_not_overwrite_and_agents_patch_apply_is_gua
             last_usage: entropy::TokenUsage::default(),
             steps: Vec::new(),
             live_text: None,
+            live_text_gen: 0,
             result: None,
             patch_path: Some(patch_path.clone()),
             patch_exists: true,
