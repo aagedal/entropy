@@ -1636,6 +1636,37 @@ pub struct ProviderOption {
     pub is_active: bool,
 }
 
+/// Modal prompt state inside `Overlay::Providers` when connecting to a cloud provider/profile
+/// whose API key is not yet set in the environment or config.
+#[derive(Clone)]
+pub struct ProviderApiKeyPrompt {
+    pub option: ProviderOption,
+    pub env_var: Option<String>,
+    pub input: String,
+    /// When `true`, also persist the key to private global `~/.config/entropy/config.toml` (`0600`)
+    /// after a successful connection; when `false`, use for this session only.
+    pub save_to_global: bool,
+    /// When `true`, show the entered key in plain text; otherwise mask with `•`.
+    pub reveal: bool,
+    pub error: Option<String>,
+}
+
+impl std::fmt::Debug for ProviderApiKeyPrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderApiKeyPrompt")
+            .field("option", &self.option.target)
+            .field("env_var", &self.env_var)
+            .field(
+                "input",
+                &if self.input.is_empty() { "" } else { "[REDACTED]" },
+            )
+            .field("save_to_global", &self.save_to_global)
+            .field("reveal", &self.reveal)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
 /// Interactive modal overlays triggered by slash commands or hotkeys.
 #[derive(Debug, Clone)]
 pub enum Overlay {
@@ -1665,6 +1696,8 @@ pub enum Overlay {
         items: Vec<ProviderOption>,
         filter: String,
         selected: usize,
+        /// Inline API key entry dialog opened when selecting a provider/profile that lacks a key.
+        api_key_prompt: Option<ProviderApiKeyPrompt>,
     },
     Agents {
         selected: usize,
@@ -1959,6 +1992,9 @@ pub struct AppState {
     pub pin_after_connect: bool,
     /// When true, the next matching `TuiEvent::Connected` will persist the resolved provider choice to `~/.config/entropy/config.toml`.
     pub persist_after_connect: bool,
+    /// When true (explicit user opt-in in the `/provider` API key dialog), also save the entered
+    /// API key to private global `~/.config/entropy/config.toml` (`0600`) once the connection succeeds.
+    pub persist_api_key_after_connect: bool,
     pub scroll_from_bottom: usize,
     /// Anchored `scroll_top` line index when `!auto_follow` so streaming never shifts the viewport.
     pub scroll_top_anchor: Cell<Option<usize>>,
@@ -2158,6 +2194,7 @@ impl AppState {
             compact_seq: 0,
             pin_after_connect: false,
             persist_after_connect: false,
+            persist_api_key_after_connect: false,
             scroll_from_bottom: 0,
             scroll_top_anchor: Cell::new(None),
             max_scroll: Cell::new(0),
@@ -3244,6 +3281,7 @@ impl AppState {
         // so it can never write Workspace A's model/provider into Workspace B's `.entropy/config.toml`.
         self.pin_after_connect = false;
         self.persist_after_connect = false;
+        self.persist_api_key_after_connect = false;
         self.connect_seq = self.connect_seq.wrapping_add(1);
         self.models_seq = self.models_seq.wrapping_add(1);
         self.active_turn_id = self.active_turn_id.wrapping_add(1);
@@ -3847,6 +3885,7 @@ impl AppState {
             items,
             filter: String::new(),
             selected,
+            api_key_prompt: None,
         });
     }
 
@@ -3924,9 +3963,19 @@ impl AppState {
 
         // 3. Built-in local & cloud presets.
         for preset in BUILTIN_PROVIDERS {
-            let has_key = preset.api_key_env.is_some_and(|env| {
+            let has_env_key = preset.api_key_env.is_some_and(|env| {
                 std::env::var(env).is_ok_and(|v| !v.trim().is_empty())
             });
+            let has_saved_key = self.config.provider.as_deref() == Some(preset.id)
+                && self
+                    .config
+                    .api_key
+                    .as_deref()
+                    .is_some_and(|k| !k.trim().is_empty());
+            let has_active_key = self.connection.profile.is_none()
+                && self.connection.provider.as_deref() == Some(preset.id)
+                && !self.connection.api_key.trim().is_empty();
+            let has_key = has_env_key || has_saved_key || has_active_key;
             let status = if preset.is_local {
                 "local".into()
             } else if has_key {
@@ -4032,6 +4081,7 @@ impl AppState {
             self.connection.connecting = true;
             self.pin_after_connect = false;
             self.persist_after_connect = false;
+            self.persist_api_key_after_connect = false;
             let mode_name = if self.plan_mode { "Plan" } else { "Build" };
             self.push_notice(
                 format!("{mode_name} mode pinned to profile `{prof_name}` — switching…"),
@@ -4256,6 +4306,52 @@ impl AppState {
                 commands::apply_connection_to_config(&self.connection, global);
             }
         })
+    }
+
+    /// Persists the active provider's API key to private global `~/.config/entropy/config.toml`
+    /// (`0600`) when explicitly requested by the user in the `/provider` API key dialog.
+    pub(crate) fn persist_global_api_key(&mut self) {
+        let key = self.connection.api_key.trim().to_string();
+        if key.is_empty() {
+            return;
+        }
+        if let Some(profile_name) = self.connection.profile.clone() {
+            if let Some(prof) = self.config.profiles.get_mut(&profile_name) {
+                prof.api_key = Some(key.clone());
+            }
+            if !cfg!(test)
+                && let Some(path) = EntropyConfig::global_path()
+                && let Err(err) = mutate_global_config_file(&path, |global| {
+                    if let Some(prof) = global.profiles.get_mut(&profile_name) {
+                        prof.api_key = Some(key.clone());
+                    }
+                })
+            {
+                self.push_notice(
+                    format!(
+                        "Connected for this session, but couldn't save API key to {}: {err}",
+                        path.display()
+                    ),
+                    true,
+                );
+            }
+        } else {
+            self.config.api_key = Some(key.clone());
+            if !cfg!(test)
+                && let Some(path) = EntropyConfig::global_path()
+                && let Err(err) = mutate_global_config_file(&path, |global| {
+                    global.api_key = Some(key.clone());
+                })
+            {
+                self.push_notice(
+                    format!(
+                        "Connected for this session, but couldn't save API key to {}: {err}",
+                        path.display()
+                    ),
+                    true,
+                );
+            }
+        }
     }
 
     /// Persists the active provider settings to `~/.config/entropy/config.toml` and keeps

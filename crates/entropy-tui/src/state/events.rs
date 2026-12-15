@@ -685,6 +685,7 @@ impl AppState {
                         self.save_project_config();
                     }
                 }
+                let save_api_key = std::mem::take(&mut self.persist_api_key_after_connect);
                 if self.persist_after_connect {
                     self.persist_after_connect = false;
                     if self.connection.auto_detected
@@ -694,6 +695,9 @@ impl AppState {
                     {
                         self.persist_provider_settings();
                     }
+                }
+                if save_api_key && self.connection.reachable {
+                    self.persist_global_api_key();
                 }
             }
             TuiEvent::ModelsLoaded { seq, result: res } => {

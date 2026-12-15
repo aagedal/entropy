@@ -266,12 +266,19 @@ impl ConnectionSpec {
         key_override: Option<String>,
     ) -> Self {
         let api_key_env = preset.api_key_env.map(str::to_string);
-        let api_key = key_override.or_else(|| {
-            api_key_env
-                .as_deref()
-                .and_then(|env| std::env::var(env).ok())
-                .filter(|s| !s.trim().is_empty())
-        });
+        let api_key = key_override
+            .or_else(|| {
+                api_key_env
+                    .as_deref()
+                    .and_then(|env| std::env::var(env).ok())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                (config.provider.as_deref() == Some(preset.id))
+                    .then(|| config.api_key.clone())
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+            });
         Self {
             profile: None,
             provider: Some(preset.id.to_string()),
@@ -347,12 +354,20 @@ impl ConnectionSpec {
         let base_url = normalize_or_keep_query_endpoint(raw);
         let preset = find_provider_by_url(&base_url);
         let api_key_env = preset.and_then(|p| p.api_key_env.map(str::to_string));
-        let api_key = key_override.or_else(|| {
-            api_key_env
-                .as_deref()
-                .and_then(|env| std::env::var(env).ok())
-                .filter(|s| !s.trim().is_empty())
-        });
+        let api_key = key_override
+            .or_else(|| {
+                api_key_env
+                    .as_deref()
+                    .and_then(|env| std::env::var(env).ok())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                preset
+                    .is_some_and(|p| config.provider.as_deref() == Some(p.id))
+                    .then(|| config.api_key.clone())
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+            });
         let wire = WireProtocol::explicit_from_endpoint_url(raw).or_else(|| preset.map(|p| p.wire));
         Self {
             profile: None,

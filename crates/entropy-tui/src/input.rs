@@ -859,6 +859,11 @@ fn handle_overlay_key(
                 state.overlay = Some(overlay);
                 return LoopEffect::None;
             }
+            Overlay::Providers { api_key_prompt, .. } if api_key_prompt.is_some() => {
+                *api_key_prompt = None;
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
             Overlay::Models { filter, selected, .. }
             | Overlay::Sessions { filter, selected, .. }
             | Overlay::Providers { filter, selected, .. }
@@ -1912,111 +1917,216 @@ fn handle_overlay_key(
                 }
             }
         }
-        Overlay::Providers { items, filter, selected } => {
-            match match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled()) {
-                Some(AltShortcut::Model) => {
-                    let action = state.open_models_overlay();
-                    return dispatch_action(state, action, tx);
-                }
-                Some(AltShortcut::Provider) => {
-                    state.overlay = None;
-                    return LoopEffect::None;
-                }
-                _ => {}
-            }
-            let filtered_len = filtered_providers(items, filter).len();
-            if is_ctrl_shortcut(key.modifiers) {
-                match key.code {
-                    KeyCode::Char('p') => {
-                        *selected = selected.saturating_sub(1);
-                    }
-                    KeyCode::Char('n') if filtered_len > 0 => {
-                        *selected = (*selected + 1).min(filtered_len - 1);
-                    }
-                    KeyCode::Char('u') => {
-                        filter.clear();
-                        *selected = 0;
-                    }
-                    KeyCode::Char('w') => {
-                        pop_filter_word(filter);
-                        *selected = 0;
-                    }
-                    KeyCode::Char('s') => {
-                        let chosen = filtered_providers(items, filter)
-                            .get((*selected).min(filtered_len.saturating_sub(1)))
-                            .map(|p| (*p).clone());
-                        if let Some(opt) = chosen {
-                            if matches!(opt.kind, crate::state::ProviderTarget::AutoLocal) {
-                                state.push_notice(
-                                    "Auto-detect local servers cannot be pinned directly — pick a specific server preset or connect first and run `/config project`.",
-                                    true,
-                                );
-                                return LoopEffect::None;
-                            }
-                            if state.pending_trust.is_some()
-                                || state.workspace_trust.is_untrusted()
-                            {
-                                state.push_notice(
-                                    "Workspace has untrusted settings in `.entropy/config.toml`; run `/trust` to review and approve before pinning project config.",
-                                    true,
-                                );
-                                return LoopEffect::None;
-                            }
-                            let spec =
-                                ConnectionSpec::from_provider_target(&state.config, &opt.kind)
-                                    .with_stream_idle_timeout_override(
-                                        state.cli_overrides.stream_idle_timeout_secs,
-                                    );
-                            state.connection.connecting = true;
-                            state.pin_after_connect = true;
-                            state.persist_after_connect = false;
-                            state.push_notice(
-                                format!("Switching to {} and pinning project config…", opt.label),
-                                false,
-                            );
-                            return dispatch_action(state, CommandAction::Connect(spec), tx);
+        Overlay::Providers {
+            items,
+            filter,
+            selected,
+            api_key_prompt,
+        } => {
+            if let Some(prompt) = api_key_prompt.as_mut() {
+                if is_ctrl_shortcut(key.modifiers) {
+                    match key.code {
+                        KeyCode::Char('u') => {
+                            prompt.input.clear();
+                            prompt.error = None;
                         }
-                        return LoopEffect::None;
+                        KeyCode::Char('w') => {
+                            pop_filter_word(&mut prompt.input);
+                            prompt.error = None;
+                        }
+                        KeyCode::Char('r') => {
+                            prompt.reveal = !prompt.reveal;
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                } else {
+                    match key.code {
+                        KeyCode::Tab | KeyCode::BackTab => {
+                            prompt.save_to_global = !prompt.save_to_global;
+                        }
+                        KeyCode::Backspace => {
+                            pop_grapheme(&mut prompt.input);
+                            prompt.error = None;
+                        }
+                        KeyCode::Enter => {
+                            let key_val = prompt.input.trim().to_string();
+                            if key_val.is_empty() {
+                                prompt.error = Some(
+                                    "Paste or type an API key, or press Esc to go back.".into(),
+                                );
+                            } else {
+                                let opt = prompt.option.clone();
+                                let save_to_global = prompt.save_to_global;
+                                let mut spec =
+                                    ConnectionSpec::from_provider_target(&state.config, &opt.kind)
+                                        .with_stream_idle_timeout_override(
+                                            state.cli_overrides.stream_idle_timeout_secs,
+                                        );
+                                spec.api_key = Some(key_val);
+                                state.connection.connecting = true;
+                                state.pin_after_connect = false;
+                                state.persist_after_connect = true;
+                                state.persist_api_key_after_connect = save_to_global;
+                                state.push_notice(
+                                    format!("Connecting to {}…", opt.label),
+                                    false,
+                                );
+                                return dispatch_action(state, CommandAction::Connect(spec), tx);
+                            }
+                        }
+                        KeyCode::Char(ch)
+                            if is_text_char_modifiers(key.modifiers) && !ch.is_whitespace() =>
+                        {
+                            prompt.input.push(ch);
+                            prompt.error = None;
+                        }
+                        _ => {}
+                    }
                 }
             } else {
-                match key.code {
-                    KeyCode::Up => {
-                        *selected = selected.saturating_sub(1);
+                match match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled()) {
+                    Some(AltShortcut::Model) => {
+                        let action = state.open_models_overlay();
+                        return dispatch_action(state, action, tx);
                     }
-                    KeyCode::Down => {
-                        if filtered_len > 0 {
-                            *selected = (*selected + 1).min(filtered_len - 1);
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        pop_grapheme(filter);
-                        *selected = 0;
-                    }
-                    KeyCode::Enter => {
-                        let chosen = filtered_providers(items, filter)
-                            .get((*selected).min(filtered_len.saturating_sub(1)))
-                            .map(|p| (*p).clone());
-                        if let Some(opt) = chosen {
-                            let spec =
-                                ConnectionSpec::from_provider_target(&state.config, &opt.kind)
-                                    .with_stream_idle_timeout_override(
-                                        state.cli_overrides.stream_idle_timeout_secs,
-                                    );
-                            state.connection.connecting = true;
-                            state.pin_after_connect = false;
-                            state.persist_after_connect = true;
-                            state.push_notice(format!("Switching to {}…", opt.label), false);
-                            return dispatch_action(state, CommandAction::Connect(spec), tx);
-                        }
+                    Some(AltShortcut::Provider) => {
+                        state.overlay = None;
                         return LoopEffect::None;
                     }
-                    KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
-                        filter.push(ch);
-                        *selected = 0;
-                    }
                     _ => {}
+                }
+                let filtered_len = filtered_providers(items, filter).len();
+                if is_ctrl_shortcut(key.modifiers) {
+                    match key.code {
+                        KeyCode::Char('p') => {
+                            *selected = selected.saturating_sub(1);
+                        }
+                        KeyCode::Char('n') if filtered_len > 0 => {
+                            *selected = (*selected + 1).min(filtered_len - 1);
+                        }
+                        KeyCode::Char('u') => {
+                            filter.clear();
+                            *selected = 0;
+                        }
+                        KeyCode::Char('w') => {
+                            pop_filter_word(filter);
+                            *selected = 0;
+                        }
+                        KeyCode::Char('k') => {
+                            let chosen = filtered_providers(items, filter)
+                                .get((*selected).min(filtered_len.saturating_sub(1)))
+                                .map(|p| (*p).clone());
+                            if let Some(opt) = chosen
+                                && !matches!(opt.kind, crate::state::ProviderTarget::AutoLocal)
+                                && opt.category != "Local"
+                            {
+                                let spec = ConnectionSpec::from_provider_target(
+                                    &state.config,
+                                    &opt.kind,
+                                );
+                                *api_key_prompt = Some(crate::state::ProviderApiKeyPrompt {
+                                    env_var: spec.api_key_env,
+                                    option: opt,
+                                    input: String::new(),
+                                    save_to_global: false,
+                                    reveal: false,
+                                    error: None,
+                                });
+                            }
+                        }
+                        KeyCode::Char('s') => {
+                            let chosen = filtered_providers(items, filter)
+                                .get((*selected).min(filtered_len.saturating_sub(1)))
+                                .map(|p| (*p).clone());
+                            if let Some(opt) = chosen {
+                                if matches!(opt.kind, crate::state::ProviderTarget::AutoLocal) {
+                                    state.push_notice(
+                                        "Auto-detect local servers cannot be pinned directly — pick a specific server preset or connect first and run `/config project`.",
+                                        true,
+                                    );
+                                    return LoopEffect::None;
+                                }
+                                if state.pending_trust.is_some()
+                                    || state.workspace_trust.is_untrusted()
+                                {
+                                    state.push_notice(
+                                        "Workspace has untrusted settings in `.entropy/config.toml`; run `/trust` to review and approve before pinning project config.",
+                                        true,
+                                    );
+                                    return LoopEffect::None;
+                                }
+                                let spec =
+                                    ConnectionSpec::from_provider_target(&state.config, &opt.kind)
+                                        .with_stream_idle_timeout_override(
+                                            state.cli_overrides.stream_idle_timeout_secs,
+                                        );
+                                state.connection.connecting = true;
+                                state.pin_after_connect = true;
+                                state.persist_after_connect = false;
+                                state.persist_api_key_after_connect = false;
+                                state.push_notice(
+                                    format!("Switching to {} and pinning project config…", opt.label),
+                                    false,
+                                );
+                                return dispatch_action(state, CommandAction::Connect(spec), tx);
+                            }
+                            return LoopEffect::None;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Up => {
+                            *selected = selected.saturating_sub(1);
+                        }
+                        KeyCode::Down => {
+                            if filtered_len > 0 {
+                                *selected = (*selected + 1).min(filtered_len - 1);
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            pop_grapheme(filter);
+                            *selected = 0;
+                        }
+                        KeyCode::Enter => {
+                            let chosen = filtered_providers(items, filter)
+                                .get((*selected).min(filtered_len.saturating_sub(1)))
+                                .map(|p| (*p).clone());
+                            if let Some(opt) = chosen {
+                                let spec =
+                                    ConnectionSpec::from_provider_target(&state.config, &opt.kind)
+                                        .with_stream_idle_timeout_override(
+                                            state.cli_overrides.stream_idle_timeout_secs,
+                                        );
+                                let missing_key = !opt.key_ready
+                                    && spec.api_key.as_deref().is_none_or(|k| k.trim().is_empty());
+                                if missing_key {
+                                    *api_key_prompt = Some(crate::state::ProviderApiKeyPrompt {
+                                        env_var: spec.api_key_env,
+                                        option: opt,
+                                        input: String::new(),
+                                        save_to_global: false,
+                                        reveal: false,
+                                        error: None,
+                                    });
+                                } else {
+                                    state.connection.connecting = true;
+                                    state.pin_after_connect = false;
+                                    state.persist_after_connect = true;
+                                    state.persist_api_key_after_connect = false;
+                                    state.push_notice(format!("Switching to {}…", opt.label), false);
+                                    return dispatch_action(state, CommandAction::Connect(spec), tx);
+                                }
+                            } else {
+                                return LoopEffect::None;
+                            }
+                        }
+                        KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
+                            filter.push(ch);
+                            *selected = 0;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -2394,12 +2504,19 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 *selected = (*selected + 1).min(len - 1);
             }
         }
-        Overlay::Providers { items, filter, selected } => {
-            let len = filtered_providers(items, filter).len();
-            if up {
-                *selected = selected.saturating_sub(1);
-            } else if len > 0 {
-                *selected = (*selected + 1).min(len - 1);
+        Overlay::Providers {
+            items,
+            filter,
+            selected,
+            api_key_prompt,
+        } => {
+            if api_key_prompt.is_none() {
+                let len = filtered_providers(items, filter).len();
+                if up {
+                    *selected = selected.saturating_sub(1);
+                } else if len > 0 {
+                    *selected = (*selected + 1).min(len - 1);
+                }
             }
         }
         Overlay::Search { hits, selected, .. } => {
@@ -2777,9 +2894,27 @@ pub(crate) fn handle_overlay_paste(
         return false;
     };
     let handled = match &mut overlay {
+        Overlay::Providers {
+            api_key_prompt: Some(prompt),
+            ..
+        } => {
+            let key_chars: String = clean.chars().filter(|c| !c.is_whitespace()).collect();
+            if key_chars.is_empty() {
+                false
+            } else {
+                prompt.input.push_str(&key_chars);
+                prompt.error = None;
+                true
+            }
+        }
         Overlay::Sessions { filter, selected, .. }
         | Overlay::Models { filter, selected, .. }
-        | Overlay::Providers { filter, selected, .. }
+        | Overlay::Providers {
+            filter,
+            selected,
+            api_key_prompt: None,
+            ..
+        }
         | Overlay::Copy { filter, selected, .. } => {
             filter.push_str(&single);
             *selected = 0;
@@ -3652,6 +3787,7 @@ pub(crate) fn dispatch_action(
                 state.connection.connecting = true;
                 state.pin_after_connect = false;
                 state.persist_after_connect = false;
+                state.persist_api_key_after_connect = false;
                 state.connect_seq = state.connect_seq.wrapping_add(1);
                 state.models_seq = state.models_seq.wrapping_add(1);
                 let connect_seq = state.connect_seq;
@@ -3704,6 +3840,7 @@ pub(crate) fn dispatch_action(
                 state.connection.connecting = true;
                 state.pin_after_connect = false;
                 state.persist_after_connect = false;
+                state.persist_api_key_after_connect = false;
                 state.connect_seq = state.connect_seq.wrapping_add(1);
                 state.models_seq = state.models_seq.wrapping_add(1);
                 let connect_seq = state.connect_seq;

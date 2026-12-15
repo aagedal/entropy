@@ -1763,3 +1763,171 @@ fn skills_reader_and_bounded_context_overrides_work_end_to_end() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn provider_picker_prompts_for_missing_api_key_inline_with_masking_and_paste() {
+    let root = std::env::temp_dir().join(format!(
+        "entropy-provider-apikey-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let project_id = project_id_for_path(&root);
+    let store = ChatStore::at(root.join("sessions"));
+    let mut cfg = EntropyConfig::default();
+    cfg.profiles.insert(
+        "cloud-no-key".into(),
+        entropy::ProfileConfig {
+            provider: Some("anthropic".into()),
+            api_key_env: Some("ENTROPY_TEST_UNSET_KEY_VAR_999".into()),
+            model: Some("claude-sonnet-4-5".into()),
+            ..Default::default()
+        },
+    );
+    let conn = Connection {
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        api_key: String::new(),
+        model: "local-test".into(),
+        context_window: 65_536,
+        available_models: Vec::new(),
+        source_label: "llama-server".into(),
+        profile: None,
+        provider: Some("llama-server".into()),
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: ReasoningEffort::Auto,
+        first_step_effort: None,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        auto_detected: false,
+        startup_warning: None,
+    };
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        cfg,
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new(&project_id),
+    );
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // Open `/provider`, select the profile missing its API key, and press Enter.
+    state.open_providers_overlay();
+    if let Some(Overlay::Providers {
+        items, selected, ..
+    }) = &mut state.overlay
+    {
+        *selected = items
+            .iter()
+            .position(|p| p.target == "cloud-no-key")
+            .expect("profile should be listed");
+    }
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(
+        matches!(
+            &state.overlay,
+            Some(Overlay::Providers {
+                api_key_prompt: Some(p),
+                ..
+            }) if p.option.target == "cloud-no-key"
+                && p.env_var.as_deref() == Some("ENTROPY_TEST_UNSET_KEY_VAR_999")
+                && !p.save_to_global
+                && !p.reveal
+        ),
+        "Enter on provider without API key must open inline API key dialog"
+    );
+    assert!(!state.connection.connecting);
+
+    // Pressing Enter while empty shows an inline validation error and stays in the dialog.
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(matches!(
+        &state.overlay,
+        Some(Overlay::Providers {
+            api_key_prompt: Some(p),
+            ..
+        }) if p.error.is_some()
+    ));
+
+    // Bracketed paste inserts the key while stripping whitespace/newlines, and Debug redacts it.
+    assert!(handle_overlay_paste(&mut state, "  sk-ant-test-secret-1234\n", &tx));
+    let dbg_str = format!("{:?}", state.overlay);
+    assert!(
+        !dbg_str.contains("sk-ant-test-secret-1234") && dbg_str.contains("[REDACTED]"),
+        "ProviderApiKeyPrompt Debug must redact key: {dbg_str}"
+    );
+
+    // Rendering masks the API key by default and reveals it only after Ctrl+R.
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(100, 26)).unwrap();
+    term.draw(|f| crate::ui::draw(f, &state)).unwrap();
+    let masked_screen: String = {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        masked_screen.contains("API Key · cloud-no-key")
+            && masked_screen.contains("••••")
+            && !masked_screen.contains("sk-ant-test-secret-1234"),
+        "API key must be masked by default:\n{masked_screen}"
+    );
+
+    let _ = handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    term.draw(|f| crate::ui::draw(f, &state)).unwrap();
+    let revealed_screen: String = {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        revealed_screen.contains("sk-ant-test-secret-1234"),
+        "Ctrl+R must reveal API key preview:\n{revealed_screen}"
+    );
+
+    // Esc returns to the provider list without closing the overlay.
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(matches!(
+        &state.overlay,
+        Some(Overlay::Providers {
+            api_key_prompt: None,
+            ..
+        })
+    ));
+
+    // Re-open with Enter, paste key, toggle save via Tab, and submit with Enter.
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(handle_overlay_paste(&mut state, "sk-ant-live-key", &tx));
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(state.overlay.is_none());
+    assert!(state.connection.connecting);
+    assert!(state.persist_after_connect);
+    assert!(state.persist_api_key_after_connect);
+    assert!(
+        state
+            .notices
+            .iter()
+            .all(|n| !n.text.contains("sk-ant-live-key")),
+        "API key must never appear in transcript notices"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
