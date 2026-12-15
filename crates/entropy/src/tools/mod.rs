@@ -141,6 +141,29 @@ pub fn replay_policy_for_args(name: &str, raw_args: &str) -> ReplayPolicy {
     if name == "lsp" && crate::lsp::is_lsp_mutating_args(raw_args) {
         return ReplayPolicy::Unsafe;
     }
+    if name == "tasks" {
+        let trimmed = raw_args.trim();
+        if trimmed.is_empty() || trimmed == "{}" {
+            return ReplayPolicy::Safe;
+        }
+        let parsed = crate::wire::parse_tool_args_object(trimmed);
+        let Some(obj) = parsed.as_ref().and_then(serde_json::Value::as_object) else {
+            return ReplayPolicy::Unsafe;
+        };
+        let is_mutating = ["items", "update", "remove", "clear"].iter().any(|k| {
+            obj.get(*k).is_some_and(|v| match v {
+                serde_json::Value::Null => false,
+                serde_json::Value::Bool(b) => *b,
+                serde_json::Value::Array(a) => !a.is_empty(),
+                _ => true,
+            })
+        });
+        return if is_mutating {
+            ReplayPolicy::Unsafe
+        } else {
+            ReplayPolicy::Safe
+        };
+    }
     replay_policy(name)
 }
 
@@ -366,18 +389,30 @@ pub(crate) fn offload_if_large_for_workspace_with_head_pct(
     let pct = head_pct.clamp(10, 90);
     let head_len = (max_inline_chars.saturating_mul(pct)) / 100;
     let tail_len = max_inline_chars.saturating_sub(head_len);
-    let head: String = text.chars().take(head_len).collect();
-    let tail: String = text.chars().skip(count.saturating_sub(tail_len)).collect();
-    let omitted = count.saturating_sub(head.chars().count() + tail.chars().count());
+    let head_end_byte = text
+        .char_indices()
+        .nth(head_len)
+        .map_or(text.len(), |(idx, _)| idx);
+    let tail_start_byte = if tail_len == 0 {
+        text.len()
+    } else {
+        text.char_indices()
+            .rev()
+            .nth(tail_len - 1)
+            .map_or(0, |(idx, _)| idx)
+    };
+    let head = &text[..head_end_byte];
+    let tail = &text[tail_start_byte..];
+    let omitted = count.saturating_sub(head_len.saturating_add(tail_len).min(count));
     let total_lines = text.lines().count();
     let omit_span = if total_lines > 1 {
         let head_newlines = head.bytes().filter(|&b| b == b'\n').count();
         let start_line = (head_newlines + 1).min(total_lines);
-        let tail_start_byte = text.len().saturating_sub(tail.len());
-        let tail_newlines = text[..tail_start_byte]
+        let mid_newlines = text[head_end_byte..tail_start_byte.max(head_end_byte)]
             .bytes()
             .filter(|&b| b == b'\n')
             .count();
+        let tail_newlines = head_newlines + mid_newlines;
         let tail_starts_on_newline =
             tail_start_byte > 0 && text.as_bytes()[tail_start_byte - 1] == b'\n';
         let end_line = if tail_starts_on_newline {
@@ -490,10 +525,7 @@ pub(crate) async fn offload_if_large_for_workspace_with_head_pct_async(
     head_pct: usize,
 ) -> String {
     let (llm_text, _) = crate::attachments::split_tool_display(&text);
-    if crate::attachments::is_encoded_tool_image(&text)
-        || llm_text.len() <= max_inline_chars
-        || llm_text.chars().count() <= max_inline_chars
-    {
+    if crate::attachments::is_encoded_tool_image(&text) || llm_text.len() <= max_inline_chars {
         return text;
     }
     tokio::task::spawn_blocking(move || {
@@ -585,9 +617,21 @@ pub fn clip_inline(line: &str, max: usize) -> String {
     }
     let head_len = max * 2 / 3;
     let tail_len = max / 3;
-    let head: String = line.chars().take(head_len).collect();
-    let tail: String = line.chars().skip(count.saturating_sub(tail_len)).collect();
-    let omitted = count.saturating_sub(head.chars().count() + tail.chars().count());
+    let head_end = line
+        .char_indices()
+        .nth(head_len)
+        .map_or(line.len(), |(idx, _)| idx);
+    let tail_start = if tail_len == 0 {
+        line.len()
+    } else {
+        line.char_indices()
+            .rev()
+            .nth(tail_len - 1)
+            .map_or(0, |(idx, _)| idx)
+    };
+    let head = &line[..head_end];
+    let tail = &line[tail_start..];
+    let omitted = count.saturating_sub(head_len.saturating_add(tail_len).min(count));
     format!("{head} … [{omitted} chars omitted] … {tail}")
 }
 
@@ -602,9 +646,21 @@ pub fn clip(text: &str, max: usize) -> String {
     }
     let head_len = max.saturating_mul(2) / 3;
     let tail_len = max / 3;
-    let head: String = text.chars().take(head_len).collect();
-    let tail: String = text.chars().skip(count.saturating_sub(tail_len)).collect();
-    let omitted = count.saturating_sub(head.chars().count() + tail.chars().count());
+    let head_end = text
+        .char_indices()
+        .nth(head_len)
+        .map_or(text.len(), |(idx, _)| idx);
+    let tail_start = if tail_len == 0 {
+        text.len()
+    } else {
+        text.char_indices()
+            .rev()
+            .nth(tail_len - 1)
+            .map_or(0, |(idx, _)| idx)
+    };
+    let head = &text[..head_end];
+    let tail = &text[tail_start..];
+    let omitted = count.saturating_sub(head_len.saturating_add(tail_len).min(count));
     format!("{head}\n… [{omitted} characters cut] …\n{tail}")
 }
 

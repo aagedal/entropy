@@ -808,9 +808,11 @@ fn draw_subagent_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                 && let Some(live) = sub.live_text.as_deref()
                 && let Some(last_line) = live.lines().rev().find(|l| !l.trim().is_empty())
             {
-                let clean = sanitize_terminal_text(last_line.trim());
                 lines.push(Line::from(Span::styled(
-                    format!("  {}", truncate_display(&clean, inner_w.saturating_sub(2))),
+                    format!(
+                        "  {}",
+                        truncate_display(last_line.trim(), inner_w.saturating_sub(2))
+                    ),
                     Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
                 )));
             }

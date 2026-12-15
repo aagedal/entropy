@@ -4585,3 +4585,23 @@ fn gemini_schema_sanitizer_breaks_cyclic_refs_without_exponential_blowup() {
     );
     assert!(req["tools"][0]["functionDeclarations"][0].is_object());
 }
+
+#[test]
+fn standalone_xml_function_extractor_skips_unmatched_opener_before_valid_call() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "parameters": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }
+        }
+    })];
+    let content = "Discussing <function=unknown> earlier.\n<function=read><parameter=path>Cargo.toml</parameter></function>";
+    let (cleaned, calls) = extract_text_tool_calls(content, &tools);
+    assert_eq!(calls.len(), 1, "should extract trailing valid <function=read> call");
+    assert_eq!(calls[0].name, "read");
+    assert!(cleaned.contains("Discussing <function=unknown> earlier."), "{cleaned}");
+}

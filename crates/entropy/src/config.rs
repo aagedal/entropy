@@ -1237,9 +1237,12 @@ impl WorkspaceTrustStore {
         let lock_file = opts
             .open(&lock_path)
             .with_context(|| format!("opening trust store lock {}", lock_path.display()))?;
-        lock_file
-            .lock()
-            .with_context(|| format!("locking trust store {}", lock_path.display()))?;
+        crate::fs_util::lock_file_exclusive_with_timeout(
+            &lock_file,
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_millis(10),
+        )
+        .with_context(|| format!("locking trust store {}", lock_path.display()))?;
         Ok(lock_file)
     }
 

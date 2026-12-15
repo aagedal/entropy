@@ -984,9 +984,10 @@ async fn run_subagent_loop_with_capabilities_inner(
         });
     }
 
-    let started_at = started_at
+    let run_started_at = started_at;
+    let started_at = run_started_at
         .checked_sub(Duration::from_millis(prior_elapsed_ms))
-        .unwrap_or(started_at);
+        .unwrap_or(run_started_at);
     let mut cumulative_usage = prior_usage;
     let mut has_usage = has_prior_usage;
     let mut est_cumulative_tokens: u64 = 0;
@@ -1036,8 +1037,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                         let p = root_buf.join(name);
                         if let Ok(canon_p) = std::fs::canonicalize(&p)
                             && canon_p.starts_with(&canon_root)
-                            && std::fs::metadata(&canon_p).is_ok_and(|m| m.is_file())
-                            && let Ok(raw) = std::fs::read_to_string(&canon_p)
+                            && let Some(raw) = crate::prompt::read_canonical_regular_file(&canon_p)
                         {
                             let trimmed = raw.trim();
                             if !trimmed.is_empty() {
@@ -1146,7 +1146,16 @@ async fn run_subagent_loop_with_capabilities_inner(
                             stop_reason = BudgetStopReason::TimeBudget;
                             break None;
                         }
-                        r = stream_subagent_reply(&req.id, &client, active_endpoint, &system_text, &active, &tools, observer) => r,
+                        r = stream_subagent_reply(
+                            &req.id,
+                            &client,
+                            active_endpoint,
+                            &system_text,
+                            &active,
+                            &tools,
+                            Some(calibrator.adjust(step_est_prompt)),
+                            observer,
+                        ) => r,
                     };
                     match step_res {
                         Ok(r) => break Some(r),
@@ -1274,7 +1283,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                     max_steps,
                     sub_budget,
                     est_cumulative_tokens,
-                    started_at.elapsed(),
+                    run_started_at.elapsed(),
                     *parent_cancel.borrow(),
                     *subagent_cancel.borrow(),
                 );
@@ -1300,13 +1309,12 @@ async fn run_subagent_loop_with_capabilities_inner(
                     if !truncation_retried && can_retry {
                         truncation_retried = true;
                         if reply.is_cut_mid_thought() {
-                            next_step_effort_override = Some(match wire {
-                                crate::WireProtocol::GoogleGenAi
-                                | crate::WireProtocol::OpenAiResponses => {
-                                    crate::models::ReasoningEffort::Low
-                                }
-                                _ => crate::models::ReasoningEffort::Off,
-                            });
+                            next_step_effort_override = crate::engine::recovery_effort_override(
+                                wire,
+                                &endpoint.model,
+                                endpoint.reasoning_effort,
+                                true,
+                            );
                         }
                         let retry_prompt = json!({
                             "role": "user",
@@ -1631,7 +1639,7 @@ async fn run_subagent_loop_with_capabilities_inner(
 
             let total_calls = reply.calls.len();
             let used_tokens = est_cumulative_tokens;
-            let elapsed = started_at.elapsed();
+            let elapsed = run_started_at.elapsed();
             let hit_token_budget = sub_budget
                 .max_tokens
                 .is_some_and(|cap| used_tokens >= cap);
@@ -1771,7 +1779,17 @@ async fn run_subagent_loop_with_capabilities_inner(
                     _ = tokio::time::sleep_until(synth_deadline) => {
                         Err(anyhow::anyhow!("sub-agent synthesis timed out after {}s", synthesis_timeout.as_secs()))
                     }
-                    r = stream_subagent_reply_with_options(&req.id, &client, endpoint, &system_text, &active, synth_tools, disable_tool_calls, observer) => r,
+                    r = stream_subagent_reply_with_options(
+                        &req.id,
+                        &client,
+                        endpoint,
+                        &system_text,
+                        &active,
+                        synth_tools,
+                        disable_tool_calls,
+                        None,
+                        observer,
+                    ) => r,
                 };
                 match synth_res {
                     Ok(r) => {
@@ -3154,6 +3172,7 @@ fn summarize_subagent_call(call: &ToolCall) -> (String, String) {
     (verb, subject)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_subagent_reply(
     sub_id: &str,
     client: &reqwest::Client,
@@ -3161,6 +3180,7 @@ async fn stream_subagent_reply(
     system_prompt: &str,
     messages: &[Value],
     tools: &[Value],
+    precomputed_prompt_tokens: Option<u64>,
     observer: Option<&dyn SubagentObserver>,
 ) -> anyhow::Result<StreamReply> {
     stream_subagent_reply_with_options(
@@ -3171,6 +3191,7 @@ async fn stream_subagent_reply(
         messages,
         tools,
         false,
+        precomputed_prompt_tokens,
         observer,
     )
     .await
@@ -3185,6 +3206,7 @@ async fn stream_subagent_reply_with_options(
     messages: &[Value],
     tools: &[Value],
     disable_tool_calls: bool,
+    precomputed_prompt_tokens: Option<u64>,
     observer: Option<&dyn SubagentObserver>,
 ) -> anyhow::Result<StreamReply> {
     let mut on_delta = |content: &str, _reasoning: &str| {
@@ -3204,6 +3226,10 @@ async fn stream_subagent_reply_with_options(
         ACTIVE_LOCAL_SUBAGENTS.load(Ordering::Relaxed),
     );
     let cache_hint = crate::wire::CacheHint::subagent_with_slot(sub_id, local_slot);
+    let mut stream_opts = crate::wire::StreamOptions::for_endpoint(endpoint);
+    if let Some(tokens) = precomputed_prompt_tokens {
+        stream_opts = stream_opts.with_precomputed_prompt_tokens(tokens);
+    }
     crate::wire::stream_chat_with_cache_and_tool_choice(
         client,
         endpoint,
@@ -3211,7 +3237,7 @@ async fn stream_subagent_reply_with_options(
         messages,
         tools,
         Duration::from_millis(120),
-        crate::wire::StreamOptions::for_endpoint(endpoint),
+        stream_opts,
         Some(&cache_hint),
         disable_tool_calls,
         Some(&mut on_delta),

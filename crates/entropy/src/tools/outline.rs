@@ -16,6 +16,7 @@ const MAX_SYMBOL_FILE_FREQ: usize = 8;
 
 /// Extracts notable defined identifier names (structs, classes, traits, interfaces, functions,
 /// constants) from a source file for lightweight cross-file reference ranking.
+#[cfg(test)]
 fn extract_defined_identifiers(path: &Path, text: &str) -> Vec<String> {
     let ext = path
         .extension()
@@ -30,11 +31,17 @@ fn extract_defined_identifiers(path: &Path, text: &str) -> Vec<String> {
         "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => compact_c_cpp_symbols(text),
         _ => return Vec::new(),
     };
+    let is_c_cpp = matches!(ext.as_str(), "c" | "cc" | "cpp" | "cxx" | "h" | "hpp");
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for sym in pub_syms.into_iter().chain(other_syms) {
-        // Entries look like `"struct Engine"`, `"fn run_turn"`, `"class Worker"`, `"type Foo"`.
-        let name = sym.split_whitespace().last().unwrap_or("").trim();
+        // Entries look like `"struct Engine"`, `"fn run_turn"`, `"class Worker"`, `"type Foo"`,
+        // or full signatures for C/C++ (e.g. `"int compute_score(int a, int b)"`, `"struct Node : Base"`).
+        let name = if is_c_cpp {
+            extract_c_cpp_declared_ident(&sym).unwrap_or("")
+        } else {
+            sym.split_whitespace().last().unwrap_or("").trim()
+        };
         if name.len() < 4 || is_generic_rank_ident(name) {
             continue;
         }
@@ -43,6 +50,29 @@ fn extract_defined_identifiers(path: &Path, text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+fn extract_c_cpp_declared_ident(sig: &str) -> Option<&str> {
+    let trimmed = sig.trim();
+    for kw in ["struct ", "class ", "enum class ", "enum ", "namespace ", "union "] {
+        if let Some(rest) = trimmed.strip_prefix(kw) {
+            let ident = rest
+                .trim_start()
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()
+                .filter(|s| !s.is_empty());
+            if ident.is_some() {
+                return ident;
+            }
+        }
+    }
+    // Function signature: take the identifier immediately preceding `(` (handling `Class::method(`).
+    let before_paren = trimmed.split_once('(').map_or(trimmed, |(b, _)| b).trim_end();
+    let tail = before_paren
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()
+        .filter(|s| !s.is_empty())?;
+    Some(tail)
 }
 
 fn is_generic_rank_ident(ident: &str) -> bool {
@@ -127,6 +157,7 @@ fn collect_unique_identifiers(text: &str) -> HashSet<&str> {
 /// centrality score with deterministic tie-breaking by original (alphabetical) index.
 /// When no cross-file references exist among the files, the original alphabetical order is
 /// preserved verbatim.
+#[cfg(test)]
 pub(super) fn rank_directory_files(files: &[(&Path, &str)]) -> (Vec<usize>, Vec<usize>) {
     let n = files.len();
     if n <= 1 {
@@ -274,31 +305,173 @@ pub(super) fn heuristic_outline(path: &Path, text: &str, byte_budget: usize) -> 
     heuristic_outline_after(path, text, 0, byte_budget)
 }
 
-/// Builds a compact 1–2 line per-file summary (module doc + prioritized public/top-level symbols)
-/// for directory-level `read(path="dir", outline=true)` surveys.
-pub(super) fn compact_file_summary(path: &Path, text: &str, max_symbols: usize) -> Option<String> {
+/// Pre-extracted per-file data for bounded-memory, single-pass directory outlining & ranking.
+pub(super) struct PreextractedOutlineFile {
+    pub(super) line_count: usize,
+    pub(super) summary: Option<String>,
+    pub(super) defined_idents: Vec<String>,
+    pub(super) ref_tokens: HashSet<String>,
+}
+
+/// Extracts summary, line count, defined identifiers, and cross-file reference tokens in a single
+/// pass over `text` so callers can drop/reuse the raw file buffer immediately.
+pub(super) fn preextract_for_directory_outline(
+    path: &Path,
+    text: &str,
+    max_symbols: usize,
+) -> PreextractedOutlineFile {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let line_count = text.lines().count();
     let doc = module_doc_summary(path, text);
-    let (pub_syms, other_syms) = match ext.as_str() {
-        "rs" => compact_rust_symbols(text),
-        "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => compact_js_ts_symbols(text),
-        "py" | "pyi" => compact_python_symbols(text),
-        "go" => compact_go_symbols(text),
-        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => compact_c_cpp_symbols(text),
+    let is_c_cpp = matches!(ext.as_str(), "c" | "cc" | "cpp" | "cxx" | "h" | "hpp");
+    let (pub_syms, other_syms, rank_syms) = match ext.as_str() {
+        "rs" => {
+            let (p, o) = compact_rust_symbols(text);
+            (p, o, true)
+        }
+        "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => {
+            let (p, o) = compact_js_ts_symbols(text);
+            (p, o, true)
+        }
+        "py" | "pyi" => {
+            let (p, o) = compact_python_symbols(text);
+            (p, o, true)
+        }
+        "go" => {
+            let (p, o) = compact_go_symbols(text);
+            (p, o, true)
+        }
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => {
+            let (p, o) = compact_c_cpp_symbols(text);
+            (p, o, true)
+        }
         "md" | "markdown" => {
             let headings: Vec<String> = outline_markdown(text)
                 .into_iter()
                 .map(|(_, _, h)| h)
                 .collect();
-            (headings, Vec::new())
+            (headings, Vec::new(), false)
         }
-        _ => return None,
+        _ => (Vec::new(), Vec::new(), false),
     };
 
+    let summary = format_compact_summary(doc, &pub_syms, &other_syms, max_symbols);
+    let mut defined_idents = Vec::new();
+    if rank_syms {
+        let mut seen = HashSet::new();
+        for sym in pub_syms.iter().chain(other_syms.iter()) {
+            let name = if is_c_cpp {
+                extract_c_cpp_declared_ident(sym).unwrap_or("")
+            } else {
+                sym.split_whitespace().last().unwrap_or("").trim()
+            };
+            if name.len() < 4 || is_generic_rank_ident(name) {
+                continue;
+            }
+            if seen.insert(name.to_string()) {
+                defined_idents.push(name.to_string());
+            }
+        }
+    }
+    let ref_tokens: HashSet<String> = collect_unique_identifiers(text)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+    PreextractedOutlineFile {
+        line_count,
+        summary,
+        defined_idents,
+        ref_tokens,
+    }
+}
+
+/// Ranks pre-extracted directory files using the same centrality propagation as
+/// [`rank_directory_files`], without keeping full raw file buffers in RAM.
+pub(super) fn rank_preextracted_files(
+    files: &[&PreextractedOutlineFile],
+) -> (Vec<usize>, Vec<usize>) {
+    let n = files.len();
+    if n <= 1 {
+        return ((0..n).collect(), vec![0; n]);
+    }
+    let mut sym_defs: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, file) in files.iter().enumerate() {
+        for ident in &file.defined_idents {
+            sym_defs.entry(ident.as_str()).or_default().push(idx);
+        }
+    }
+    sym_defs.retain(|_, defs| !defs.is_empty() && defs.len() <= MAX_SYMBOL_FILE_FREQ);
+    if sym_defs.is_empty() {
+        return ((0..n).collect(), vec![0; n]);
+    }
+
+    let mut edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    let mut in_refs: Vec<usize> = vec![0; n];
+    for (src, file) in files.iter().enumerate() {
+        let mut target_counts: HashMap<usize, usize> = HashMap::new();
+        for tok in &file.ref_tokens {
+            if let Some(defs) = sym_defs.get(tok.as_str()) {
+                for &dst in defs {
+                    if dst != src {
+                        *target_counts.entry(dst).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        for (dst, weight) in target_counts {
+            in_refs[dst] = in_refs[dst].saturating_add(weight);
+            edges[src].push((dst, weight));
+        }
+    }
+    if in_refs.iter().all(|&r| r == 0) {
+        return ((0..n).collect(), in_refs);
+    }
+
+    let mut scores: Vec<f64> = vec![1.0 / (n as f64); n];
+    let damping = 0.85_f64;
+    for _ in 0..3 {
+        let mut next = vec![(1.0 - damping) / (n as f64); n];
+        for (src, out_edges) in edges.iter().enumerate() {
+            let total_w: usize = out_edges.iter().map(|(_, w)| *w).sum();
+            if total_w == 0 {
+                continue;
+            }
+            let share = damping * scores[src] / (total_w as f64);
+            for &(dst, w) in out_edges {
+                next[dst] += share * (w as f64);
+            }
+        }
+        scores = next;
+    }
+
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        let has_ref_a = in_refs[a] > 0;
+        let has_ref_b = in_refs[b] > 0;
+        has_ref_b
+            .cmp(&has_ref_a)
+            .then_with(|| {
+                let sa = (scores[a] * 1_000_000.0).round() as i64;
+                let sb = (scores[b] * 1_000_000.0).round() as i64;
+                sb.cmp(&sa)
+            })
+            .then_with(|| in_refs[b].cmp(&in_refs[a]))
+            .then_with(|| a.cmp(&b))
+    });
+    (order, in_refs)
+}
+
+fn format_compact_summary(
+    doc: Option<String>,
+    pub_syms: &[String],
+    other_syms: &[String],
+    max_symbols: usize,
+) -> Option<String> {
     if doc.is_none() && pub_syms.is_empty() && other_syms.is_empty() {
         return None;
     }
@@ -326,6 +499,34 @@ pub(super) fn compact_file_summary(path: &Path, text: &str, max_symbols: usize) 
         }
     }
     Some(out)
+}
+
+/// Builds a compact 1–2 line per-file summary (module doc + prioritized public/top-level symbols)
+/// for directory-level `read(path="dir", outline=true)` surveys.
+pub(super) fn compact_file_summary(path: &Path, text: &str, max_symbols: usize) -> Option<String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let doc = module_doc_summary(path, text);
+    let (pub_syms, other_syms) = match ext.as_str() {
+        "rs" => compact_rust_symbols(text),
+        "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => compact_js_ts_symbols(text),
+        "py" | "pyi" => compact_python_symbols(text),
+        "go" => compact_go_symbols(text),
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => compact_c_cpp_symbols(text),
+        "md" | "markdown" => {
+            let headings: Vec<String> = outline_markdown(text)
+                .into_iter()
+                .map(|(_, _, h)| h)
+                .collect();
+            (headings, Vec::new())
+        }
+        _ => return None,
+    };
+
+    format_compact_summary(doc, &pub_syms, &other_syms, max_symbols)
 }
 
 /// Builds a compact structural outline restricted to declarations strictly after `after_line`
@@ -1013,5 +1214,15 @@ fn helper_one() {}
         let (order, refs) = rank_directory_files(&files);
         assert_eq!(order, vec![0, 1, 2]);
         assert_eq!(refs, vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn extract_defined_identifiers_parses_c_cpp_declarations_accurately() {
+        let cpp = "struct LedgerNode : public BaseNode {\n    int value;\n};\n\nint compute_score(int a, int b) {\n    return a + b;\n}\n";
+        let idents = extract_defined_identifiers(Path::new("engine.cpp"), cpp);
+        assert!(idents.contains(&"LedgerNode".to_string()), "got {idents:?}");
+        assert!(idents.contains(&"compute_score".to_string()), "got {idents:?}");
+        assert!(!idents.iter().any(|s| s.contains(')')), "got {idents:?}");
+        assert!(!idents.contains(&"BaseNode".to_string()), "got {idents:?}");
     }
 }

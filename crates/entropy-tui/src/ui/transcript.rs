@@ -3696,7 +3696,7 @@ fn render_tool_card(
         return false;
     }
 
-    let max_lines = if expand_tools {
+    let max_lines: usize = if expand_tools {
         250
     } else if tool_name == "bash" || is_error {
         12
@@ -3709,15 +3709,34 @@ fn render_tool_card(
     } else {
         Style::default().fg(c_muted())
     };
+    let max_visual_rows = if expand_tools {
+        usize::MAX
+    } else {
+        max_lines.saturating_mul(4).max(24)
+    };
+    let mut clipped_visual = false;
     for line in trimmed.lines().take(max_lines) {
+        if body.len() >= max_visual_rows {
+            clipped_visual = true;
+            break;
+        }
         let clean = sanitize_terminal_text_cow(line);
         for part in wrap_plain(&clean, inner_max) {
+            if body.len() >= max_visual_rows {
+                clipped_visual = true;
+                break;
+            }
             body.push(vec![Span::styled(part, style)]);
         }
     }
     if total_lines > max_lines {
         body.push(vec![Span::styled(
             format!("… ({} more lines · Ctrl+E to expand)", total_lines - max_lines),
+            Style::default().fg(c_muted()),
+        )]);
+    } else if clipped_visual {
+        body.push(vec![Span::styled(
+            "… (long line clipped · Ctrl+E to expand)".to_string(),
             Style::default().fg(c_muted()),
         )]);
     }

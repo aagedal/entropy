@@ -511,6 +511,8 @@ pub struct Workspace {
     edit_mode: EditMode,
     /// Additional custom secret environment variable names to mask in tool outputs.
     secret_env_vars: Vec<String>,
+    /// Lazily cached fallback [`SecretMasker`] used when callers omit an explicit masker.
+    fallback_secret_masker: OnceLock<crate::secrets::SecretMasker>,
     edits: bool,
     /// When `true`, exposes only the `bash` tool (minimal context mode) and refuses other
     /// built-in workspace tools even if invoked directly.
@@ -563,6 +565,7 @@ impl Workspace {
             block_anchor_threshold: edit::DEFAULT_BLOCK_ANCHOR_THRESHOLD,
             edit_mode: EditMode::Replace,
             secret_env_vars: Vec::new(),
+            fallback_secret_masker: OnceLock::new(),
             edits,
             bash_only: false,
             cached_defs: OnceLock::new(),
@@ -611,6 +614,7 @@ impl Workspace {
                 self.secret_env_vars.push(trimmed.to_string());
             }
         }
+        self.fallback_secret_masker = OnceLock::new();
         self
     }
 
@@ -1113,10 +1117,12 @@ impl Workspace {
                                     text = masked;
                                 }
                             } else {
-                                let fallback = crate::secrets::SecretMasker::from_provider_env(
-                                    &self.secret_env_vars,
-                                    &[],
-                                );
+                                let fallback = self.fallback_secret_masker.get_or_init(|| {
+                                    crate::secrets::SecretMasker::from_provider_env(
+                                        &self.secret_env_vars,
+                                        &[],
+                                    )
+                                });
                                 if let std::borrow::Cow::Owned(masked) = fallback.mask(&text) {
                                     text = masked;
                                 }
@@ -1183,14 +1189,32 @@ impl Workspace {
                 .unwrap_or_else(|| Arc::clone(runner));
             let shell_diag = if checker.command.contains("{{path}}") {
                 let mut diags = Vec::new();
-                for raw_path in paths.iter().filter(|p| !p.trim().is_empty()) {
+                let mut seen = HashSet::new();
+                let batch_deadline = std::time::Instant::now()
+                    + checker
+                        .timeout
+                        .saturating_mul(4)
+                        .min(Duration::from_secs(60));
+                for raw_path in paths {
+                    if *cancel.borrow() {
+                        break;
+                    }
+                    let clean_path = raw_path.trim().replace('\0', "");
+                    if clean_path.is_empty() || !seen.insert(clean_path.clone()) {
+                        continue;
+                    }
+                    let remaining =
+                        batch_deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
                     let cmd = interpolate_shell_template(&checker.command, |key| {
-                        (key == "path").then(|| raw_path.clone())
+                        (key == "path").then(|| clean_path.clone())
                     });
                     if let Some(d) = exec_post_edit_cmd(
                         exec_runner.as_ref(),
                         &cmd,
-                        checker.timeout,
+                        checker.timeout.min(remaining),
                         cancel.clone(),
                     )
                     .await
@@ -1598,7 +1622,7 @@ impl Workspace {
                 }
                 std::borrow::Cow::Owned(clipped)
             };
-            let line_hash = use_hashlines.then(|| edit::line_content_hash(line));
+            let line_hash = use_hashlines.then(|| edit::line_content_hash_raw(line));
             let prefix_len = if use_hashlines {
                 line_no.checked_ilog10().map_or(1, |d| d as usize + 1) + 4
             } else if line_numbers {
@@ -1784,12 +1808,22 @@ impl Workspace {
             })?;
         // Whole-buffer SIMD-prefiltered regex (multiline anchors `^`/`$`, `.` excludes `\n`) so
         // non-matching files skip line-by-line regex invocation entirely.
-        let file_prefilter = regex::RegexBuilder::new(&effective_pattern)
-            .case_insensitive(case_insensitive)
-            .multi_line(true)
-            .crlf(true)
-            .build()
-            .ok();
+        // Disable when a non-literal pattern uses whole-string anchors (`\A`, `\z`) or inline
+        // flag groups (`(?...`, e.g. `(?-m)`) whose semantics differ between whole-file and per-line.
+        let prefilter_safe = fixed_strings
+            || (!pattern.contains("\\A")
+                && !pattern.contains("\\z")
+                && !pattern.contains("(?"));
+        let file_prefilter = if prefilter_safe {
+            regex::RegexBuilder::new(&effective_pattern)
+                .case_insensitive(case_insensitive)
+                .multi_line(true)
+                .crlf(true)
+                .build()
+                .ok()
+        } else {
+            None
+        };
         let raw_path = args
             .get("path")
             .and_then(Value::as_str)
@@ -1870,15 +1904,17 @@ impl Workspace {
                         }
                         continue;
                     }
+                    if seen_files < match_offset {
+                        if text.lines().any(|line| regex.is_match(line)) {
+                            seen_files += 1;
+                        }
+                        continue;
+                    }
                     let count = text
                         .lines()
                         .filter(|line| regex.is_match(line))
                         .count();
                     if count > 0 {
-                        if seen_files < match_offset {
-                            seen_files += 1;
-                            continue;
-                        }
                         seen_files += 1;
                         matched_files.push((resolver.show(&file), count));
                     }
@@ -3522,8 +3558,11 @@ async fn read_git_head_blobs_bounded_batch(
                 let (Some(oid), Some(obj_type)) = (parts.next(), parts.next()) else {
                     break;
                 };
-                if obj_type == "missing" || oid != expected_oid.as_str() {
+                if obj_type == "missing" {
                     continue;
+                }
+                if oid != expected_oid.as_str() {
+                    break;
                 }
                 let Some(size_str) = parts.next() else {
                     break;
@@ -4264,68 +4303,81 @@ fn outline_dir(
         ));
     }
     let start_idx = offset.saturating_sub(1);
-    if start_idx >= total {
-        return Err(format!("{dir_shown}/ has only {total} outlineable source files"));
-    }
-
-    let mut loaded: Vec<(PathBuf, String, String)> = Vec::new();
     let rank_eligible = files.len() <= super::outline::MAX_RANK_FILES;
+    let mut preextracted: Vec<(String, super::outline::PreextractedOutlineFile)> = Vec::new();
     if rank_eligible {
-        // Preload readable non-binary source files to compute cross-file symbol reference ranking
-        // (surfacing core types/modules ahead of leaf files within the directory outline budget).
+        // Stream each readable non-binary source file through a single reusable scratch buffer,
+        // extracting only its compact summary and ranking metadata so raw file bytes are never
+        // retained across all files simultaneously.
+        let mut scratch: Vec<u8> = Vec::with_capacity(64 * 1024);
         for file in &files {
             if *cancel.borrow() {
                 return Err("outline cancelled".into());
             }
-            let Some(bytes) = read_bounded_contained_file(file, &allowed_roots, MAX_READ_FILE) else {
+            if !read_bounded_contained_file_into(file, &allowed_roots, MAX_READ_FILE, &mut scratch) {
                 continue;
-            };
-            if bytes[..bytes.len().min(8000)].contains(&0) {
+            }
+            if scratch[..scratch.len().min(8000)].contains(&0) {
                 continue;
             }
             let shown = resolver.show(file);
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            loaded.push((file.clone(), shown, text));
+            let text = String::from_utf8_lossy(&scratch);
+            let info = super::outline::preextract_for_directory_outline(file, &text, 10);
+            preextracted.push((shown, info));
         }
-        let rank_inputs: Vec<(&Path, &str)> = loaded
-            .iter()
-            .map(|(p, _, t)| (p.as_path(), t.as_str()))
-            .collect();
-        let (order, _refs) = super::outline::rank_directory_files(&rank_inputs);
-        let mut reordered = Vec::with_capacity(loaded.len());
-        let mut slots: Vec<Option<(PathBuf, String, String)>> =
-            loaded.into_iter().map(Some).collect();
+        let rank_refs: Vec<&super::outline::PreextractedOutlineFile> =
+            preextracted.iter().map(|(_, info)| info).collect();
+        let (order, _refs) = super::outline::rank_preextracted_files(&rank_refs);
+        let mut reordered = Vec::with_capacity(preextracted.len());
+        let mut slots: Vec<Option<(String, super::outline::PreextractedOutlineFile)>> =
+            preextracted.into_iter().map(Some).collect();
         for idx in order {
             if let Some(item) = slots[idx].take() {
                 reordered.push(item);
             }
         }
-        loaded = reordered;
+        preextracted = reordered;
+    }
+
+    let effective_total = if rank_eligible {
+        preextracted.len()
+    } else {
+        total
+    };
+    if effective_total == 0 {
+        return Ok(format!(
+            "[{dir_shown}/ — 0 outlineable source files]\n{}",
+            list_dir(resolver, dir, byte_budget)?
+        ));
+    }
+    if start_idx >= effective_total {
+        return Err(format!(
+            "{dir_shown}/ has only {effective_total} outlineable source files"
+        ));
     }
 
     let cap = byte_budget.max(1024);
     let mut out = if start_idx > 0 {
         format!(
-            "[{dir_shown}/ — {total} source files (directory outline, starting at file {})]\n",
+            "[{dir_shown}/ — {effective_total} source files (directory outline, starting at file {})]\n",
             start_idx + 1
         )
     } else {
-        format!("[{dir_shown}/ — {total} source files (directory outline)]\n")
+        format!("[{dir_shown}/ — {effective_total} source files (directory outline)]\n")
     };
     let mut shown_files = 0usize;
     if rank_eligible {
-        for (idx, (file, shown, text)) in loaded.iter().enumerate().skip(start_idx) {
+        for (idx, (shown, info)) in preextracted.iter().enumerate().skip(start_idx) {
             if *cancel.borrow() {
                 return Err("outline cancelled".into());
             }
-            let line_count = text.lines().count();
-            let mut entry = format!("{shown} ({line_count}L)\n");
-            if let Some(summary) = super::outline::compact_file_summary(file, text, 10) {
-                entry.push_str(&summary);
+            let mut entry = format!("{shown} ({}L)\n", info.line_count);
+            if let Some(summary) = &info.summary {
+                entry.push_str(summary);
             }
             if shown_files > 0 && out.len() + entry.len() + 96 > cap {
                 let next = idx + 1;
-                let remaining = loaded.len().saturating_sub(idx);
+                let remaining = preextracted.len().saturating_sub(idx);
                 out.push_str(&format!(
                     "… ({remaining} more file(s) omitted — call read(path={dir_shown:?}, outline=true, offset={next}) or narrow to a subdirectory)\n"
                 ));
@@ -4402,23 +4454,6 @@ fn walk_files_in_workspace(
     allowed_roots: &[PathBuf],
     cancel: Option<watch::Receiver<bool>>,
 ) -> Result<impl Iterator<Item = PathBuf>, String> {
-    let mut builder = ignore::WalkBuilder::new(root);
-    builder
-        .hidden(false)
-        .require_git(false)
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            let Some(name) = e.file_name().to_str() else {
-                return true;
-            };
-            !matches!(
-                name,
-                ".git" | "node_modules" | "target" | ".venv" | "venv" | "__pycache__" | "DerivedData" | ".build" | ".next"
-            )
-        });
     let ws_root = allowed_roots.first().cloned().unwrap_or_else(|| root.to_path_buf());
     // Build the include/exclude glob matchers separately instead of passing them to
     // `builder.overrides(...)`: in the `ignore` crate, positive `OverrideBuilder` rules take
@@ -4452,6 +4487,39 @@ fn walk_files_in_workspace(
         }
         None => None,
     };
+    let root_for_filter = root.to_path_buf();
+    let ws_root_for_filter = ws_root.clone();
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .require_git(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(move |e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if let Some(name) = e.file_name().to_str()
+                && matches!(
+                    name,
+                    ".git" | "node_modules" | "target" | ".venv" | "venv" | "__pycache__" | "DerivedData" | ".build" | ".next"
+                )
+            {
+                return false;
+            }
+            if let Some(m) = &exclude_matcher {
+                let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
+                let path = e.path();
+                let rel = path.strip_prefix(&root_for_filter).unwrap_or(path);
+                let ws_rel = path.strip_prefix(&ws_root_for_filter).ok();
+                if m.matched(rel, is_dir).is_whitelist()
+                    || ws_rel
+                        .is_some_and(|wr| wr != rel && m.matched(wr, is_dir).is_whitelist())
+                {
+                    return false;
+                }
+            }
+            true
+        });
     let root_owned = root.to_path_buf();
     let allowed = allowed_roots.to_vec();
     let mut visited = 0usize;
@@ -4485,23 +4553,13 @@ fn walk_files_in_workspace(
             None
         })
         .filter(move |path| {
-            let rel = path.strip_prefix(&root_owned).unwrap_or(path);
-            let ws_rel = path.strip_prefix(&ws_root).ok();
             if let Some(m) = &include_matcher {
+                let rel = path.strip_prefix(&root_owned).unwrap_or(path);
+                let ws_rel = path.strip_prefix(&ws_root).ok();
                 let matches_rel = m.matched(rel, false).is_whitelist();
-                let matches_ws = ws_rel.is_some_and(|wr| wr != rel && m.matched(wr, false).is_whitelist());
+                let matches_ws =
+                    ws_rel.is_some_and(|wr| wr != rel && m.matched(wr, false).is_whitelist());
                 if !matches_rel && !matches_ws {
-                    return false;
-                }
-            }
-            if let Some(m) = &exclude_matcher {
-                let matches_path = |p: &Path| {
-                    m.matched(p, false).is_whitelist()
-                        || p.ancestors()
-                            .skip(1)
-                            .any(|dir| !dir.as_os_str().is_empty() && m.matched(dir, true).is_whitelist())
-                };
-                if matches_path(rel) || ws_rel.is_some_and(|wr| wr != rel && matches_path(wr)) {
                     return false;
                 }
             }
@@ -4515,7 +4573,11 @@ async fn exec_post_edit_cmd(
     timeout: Duration,
     cancel: watch::Receiver<bool>,
 ) -> Option<String> {
-    match runner.run(cmd, timeout, cancel).await {
+    let result = runner.run(cmd, timeout, cancel.clone()).await;
+    if *cancel.borrow() {
+        return None;
+    }
+    match result {
         Ok(out) => {
             if out.exit_summary == "exit code 0" {
                 None

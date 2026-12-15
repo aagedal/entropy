@@ -200,12 +200,38 @@ impl Composer {
     }
 
     /// Returns the composer text with all collapsed `[Pasted #...]` chips expanded back to full text.
+    ///
+    /// Substitutes chips in a single pass over `self.text` so literal chip-like text inside an
+    /// earlier paste cannot be mis-expanded by a later paste block.
     pub fn expanded_text(&self) -> String {
-        let mut out = self.text.clone();
-        for (chip, full) in &self.pasted_blocks {
-            if out.contains(chip.as_str()) {
-                out = out.replacen(chip.as_str(), full, 1);
+        if self.pasted_blocks.is_empty() {
+            return self.text.clone();
+        }
+        let mut used = vec![false; self.pasted_blocks.len()];
+        let mut out = String::with_capacity(self.expanded_char_estimate());
+        let mut cursor = 0usize;
+        while cursor < self.text.len() {
+            let mut next_match: Option<(usize, usize)> = None;
+            for (idx, (chip, _)) in self.pasted_blocks.iter().enumerate() {
+                if used[idx] || chip.is_empty() {
+                    continue;
+                }
+                if let Some(rel) = self.text[cursor..].find(chip.as_str()) {
+                    let abs = cursor + rel;
+                    if next_match.is_none_or(|(best_pos, _)| abs < best_pos) {
+                        next_match = Some((abs, idx));
+                    }
+                }
             }
+            let Some((pos, idx)) = next_match else {
+                out.push_str(&self.text[cursor..]);
+                break;
+            };
+            out.push_str(&self.text[cursor..pos]);
+            let (chip, full) = &self.pasted_blocks[idx];
+            out.push_str(full);
+            used[idx] = true;
+            cursor = pos + chip.len();
         }
         out
     }
@@ -890,6 +916,10 @@ const MODEL_CMD_DESC: &str = "Pick or switch the active model (Alt+M)";
 const COPY_CMD_DESC: &str = "Pick & copy latest bash commands, outputs, code, or replies (Opt+C)";
 #[cfg(not(target_os = "macos"))]
 const COPY_CMD_DESC: &str = "Pick & copy latest bash commands, outputs, code, or replies (Alt+C)";
+
+pub(super) fn is_builtin_slash_command(lower: &str) -> bool {
+    BUILTIN_SLASH_COMMANDS.iter().any(|&(name, _, _, _)| name == lower)
+}
 
 const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("provider", "[name]", PROVIDER_CMD_DESC, false),
@@ -1658,22 +1688,81 @@ fn is_safe_git_ref(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'~' | b'^' | b'@' | b'-'))
 }
 
+const MAX_AT_MENTION_GIT_STDOUT_BYTES: u64 = 512 * 1024;
+const AT_MENTION_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn run_bounded_git_cmd(workspace_root: &std::path::Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args(args)
+    use std::io::Read as _;
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args)
         .current_dir(workspace_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        let _ = stdout.take(MAX_AT_MENTION_GIT_STDOUT_BYTES).read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + AT_MENTION_GIT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(
+                    std::time::Duration::from_millis(15).min(deadline.saturating_duration_since(now)),
+                );
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let bytes = reader.join().ok()?;
+    if !status.is_some_and(|st| st.success()) {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&bytes);
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Some("(empty)".to_string());
     }
     Some(entropy::clip(trimmed, MAX_AT_MENTION_BLOCK_CHARS))
+}
+
+/// Fast zero-subprocess check for whether `text` contains any special context mention
+/// (`@diff`, `@staged`, `@problems`, `@git:<ref>`).
+pub(crate) fn has_special_at_mentions(text: &str) -> bool {
+    if !text.contains('@') {
+        return false;
+    }
+    for raw_tok in text.split_whitespace() {
+        let tok = raw_tok.trim_end_matches(['.', ',', ';', ':', ')', ']', '?', '!']);
+        let Some(rest) = tok.strip_prefix('@') else {
+            continue;
+        };
+        let lower = rest.to_ascii_lowercase();
+        if matches!(lower.as_str(), "diff" | "staged" | "problems") {
+            return true;
+        }
+        if let Some(git_ref) = rest.strip_prefix("git:").or_else(|| rest.strip_prefix("GIT:"))
+            && is_safe_git_ref(git_ref)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Expands special `@` context mentions (`@diff`, `@staged`, `@problems`, `@git:<ref>`) in a
@@ -1705,15 +1794,21 @@ pub(crate) fn expand_special_at_mentions(
             if !seen.insert("diff".into()) {
                 continue;
             }
-            let body = run_bounded_git_cmd(workspace_root, &["diff"])
-                .unwrap_or_else(|| "(git diff unavailable)".into());
+            let body = run_bounded_git_cmd(
+                workspace_root,
+                &["diff", "--no-ext-diff", "--no-textconv", "--no-color"],
+            )
+            .unwrap_or_else(|| "(git diff unavailable)".into());
             Some(("@diff (git diff)".into(), body))
         } else if lower == "staged" {
             if !seen.insert("staged".into()) {
                 continue;
             }
-            let body = run_bounded_git_cmd(workspace_root, &["diff", "--cached"])
-                .unwrap_or_else(|| "(git diff --cached unavailable)".into());
+            let body = run_bounded_git_cmd(
+                workspace_root,
+                &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"],
+            )
+            .unwrap_or_else(|| "(git diff --cached unavailable)".into());
             Some(("@staged (git diff --cached)".into(), body))
         } else if lower == "problems" {
             if !seen.insert("problems".into()) {
@@ -1734,8 +1829,11 @@ pub(crate) fn expand_special_at_mentions(
             if !seen.insert(key) {
                 continue;
             }
-            let body = run_bounded_git_cmd(workspace_root, &["show", "--stat", "--patch", git_ref])
-                .unwrap_or_else(|| format!("(git show {git_ref} unavailable)"));
+            let body = run_bounded_git_cmd(
+                workspace_root,
+                &["show", "--no-ext-diff", "--no-textconv", "--no-color", "--stat", "--patch", git_ref],
+            )
+            .unwrap_or_else(|| format!("(git show {git_ref} unavailable)"));
             Some((format!("@git:{git_ref}"), body))
         } else {
             None

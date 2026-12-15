@@ -196,7 +196,9 @@ pub struct Chat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_at: Option<usize>,
     /// When set, this chat is a persisted read-only sub-agent transcript linked to a parent chat.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Serialized even when `None` (`"subagent":null`, placed before `"messages"`) so the 8 KiB
+    /// header prefix fast-path identifies top-level chats without scanning multi-MB transcripts.
+    #[serde(default)]
     pub subagent: Option<SubagentMeta>,
     /// Shared task checklist tracked via the `tasks` tool (persisted & preserved across compaction).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -392,16 +394,22 @@ impl ChatStore {
             if !is_chat_json_path(&path) {
                 continue;
             }
-            // Skip sub-agent transcripts via the 8 KiB prefix header before reading multi-MB files.
-            if let Ok(mut file) = std::fs::File::open(&path)
-                && read_child_parent_header(&mut file)
-                    .is_some_and(|header| header.subagent.is_some())
+            // Skip sub-agent transcripts via the 8 KiB prefix header and reuse the opened handle
+            // when reading the full file so we avoid opening every chat file twice.
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            if read_child_parent_header(&mut file)
+                .is_some_and(|header| header.subagent.is_some())
             {
                 continue;
             }
-            let Ok(raw) = std::fs::read_to_string(&path) else {
+            let mut raw = String::new();
+            if std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0)).is_err()
+                || std::io::Read::read_to_string(&mut file, &mut raw).is_err()
+            {
                 continue;
-            };
+            }
             // Fast pre-filter on raw JSON bytes before paying full `Chat` deserialization cost.
             // Skip terms containing characters that JSON escapes (`"`, `\`, or control chars) so
             // queries like `"error"` or `src\main.rs` are never falsely dropped.
@@ -429,13 +437,16 @@ impl ChatStore {
                 if text.trim().is_empty() {
                     return;
                 }
-                let lower = text.to_ascii_lowercase();
                 let mut hit_any = false;
                 let mut all_here = true;
+                let mut first_matched_term: Option<&str> = None;
                 for (i, term) in terms.iter().enumerate() {
-                    if lower.contains(term.as_str()) {
+                    if find_ascii_case_insensitive(text, term.as_str()).is_some() {
                         seen_terms[i] = true;
                         hit_any = true;
+                        if first_matched_term.is_none() {
+                            first_matched_term = Some(term.as_str());
+                        }
                     } else {
                         all_here = false;
                     }
@@ -444,7 +455,7 @@ impl ChatStore {
                     return;
                 }
                 match_count += 1;
-                let exact = lower.contains(&phrase);
+                let exact = find_ascii_case_insensitive(text, &phrase).is_some();
                 let tier = if exact && is_title {
                     4
                 } else if exact {
@@ -460,11 +471,7 @@ impl ChatStore {
                     let anchor = if exact {
                         phrase.as_str()
                     } else {
-                        terms
-                            .iter()
-                            .find(|t| lower.contains(t.as_str()))
-                            .map(String::as_str)
-                            .unwrap_or(terms[0].as_str())
+                        first_matched_term.unwrap_or(terms[0].as_str())
                     };
                     best_snippet = build_search_snippet(text, anchor, 140);
                 }
@@ -1361,6 +1368,8 @@ fn is_synthetic_harness_user_message(text: &str) -> bool {
         || trimmed.starts_with("You stated your next action without invoking a tool")
         || trimmed.starts_with("[Previous reasoning ended here")
         || trimmed.starts_with("A project `stop` verification hook failed")
+        || trimmed.starts_with("You marked the goal complete, but ")
+        || trimmed.starts_with("Goal mode is active — do not stop early.")
 }
 
 /// Extracts the verbatim (bounded) originating user prompt to pin across compactions:
@@ -2183,5 +2192,23 @@ mod tests {
 
         assert_eq!(build_search_snippet("short text", "short", 0), "");
         assert_eq!(build_search_snippet("  hello   \n  world ", "world", 50), "hello world");
+    }
+
+    #[test]
+    fn top_level_chat_hits_prefix_header_fast_path_and_goal_nudges_are_synthetic() {
+        let mut chat = Chat::new("Top-level chat");
+        chat.messages.push(json!({"role": "user", "content": "x".repeat(20_000)}));
+        let serialized = serde_json::to_string(&chat).unwrap();
+        let prefix_len = serialized.len().min(8192);
+        let parsed = scan_child_header_prefix(&serialized.as_bytes()[..prefix_len])
+            .expect("top-level chat must resolve via 8 KiB prefix fast-path");
+        assert!(parsed.subagent.is_none());
+
+        assert!(is_synthetic_harness_user_message(
+            "You marked the goal complete, but tests still fail."
+        ));
+        assert!(is_synthetic_harness_user_message(
+            "Goal mode is active — do not stop early. Keep working."
+        ));
     }
 }

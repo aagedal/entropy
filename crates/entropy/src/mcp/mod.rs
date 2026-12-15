@@ -640,6 +640,10 @@ impl StdioMcpClient {
             .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
+        // Strip terminal Program Resume Protocol token and provider API keys before applying
+        // explicit user-configured `[mcp.<name>.env]` overrides.
+        cmd.env_remove("OSC7577_TOKEN");
+        crate::secrets::strip_provider_env(cmd.as_std_mut(), &[]);
         for (k, v) in &self.cfg.env {
             cmd.env(k, v);
         }
@@ -1825,32 +1829,62 @@ impl McpSseParser {
     }
 
     fn flush(&mut self) -> Option<Result<Value, HttpMcpError>> {
-        if self.data_lines.is_empty() {
+        Self::flush_data_lines(
+            &mut self.data_lines,
+            self.expected_id,
+            self.allow_stateless_fallback,
+        )
+    }
+
+    fn flush_data_lines(
+        data_lines: &mut Vec<String>,
+        expected_id: u64,
+        allow_stateless_fallback: bool,
+    ) -> Option<Result<Value, HttpMcpError>> {
+        if data_lines.is_empty() {
             return None;
         }
-        let payload = self.data_lines.join("\n");
-        self.data_lines.clear();
+        let payload = if data_lines.len() == 1 {
+            data_lines.pop().unwrap_or_default()
+        } else {
+            let joined = data_lines.join("\n");
+            data_lines.clear();
+            joined
+        };
         let trimmed = payload.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return None;
         }
         let val: Value = serde_json::from_str(trimmed).ok()?;
-        if self.allow_stateless_fallback && is_jsonrpc_stateless_init_reject(&val) {
+        if allow_stateless_fallback && is_jsonrpc_stateless_init_reject(&val) {
             return Some(Err(HttpMcpError::StatelessFallback));
         }
-        extract_jsonrpc_response(&val, self.expected_id).map(|r| r.map_err(HttpMcpError::Other))
+        extract_jsonrpc_response(&val, expected_id).map(|r| r.map_err(HttpMcpError::Other))
+    }
+
+    fn process_line_into(
+        data_lines: &mut Vec<String>,
+        expected_id: u64,
+        allow_stateless_fallback: bool,
+        raw_line: &[u8],
+    ) -> Option<Result<Value, HttpMcpError>> {
+        let line = String::from_utf8_lossy(raw_line);
+        if line.is_empty() {
+            return Self::flush_data_lines(data_lines, expected_id, allow_stateless_fallback);
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        }
+        None
     }
 
     fn process_line(&mut self, raw_line: &[u8]) -> Option<Result<Value, HttpMcpError>> {
-        let line = String::from_utf8_lossy(raw_line);
-        if line.is_empty() {
-            return self.flush();
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            self.data_lines
-                .push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
-        }
-        None
+        Self::process_line_into(
+            &mut self.data_lines,
+            self.expected_id,
+            self.allow_stateless_fallback,
+            raw_line,
+        )
     }
 
     fn push_chunk(
@@ -1888,13 +1922,15 @@ impl McpSseParser {
             }
         }
 
+        let expected_id = self.expected_id;
+        let allow_stateless_fallback = self.allow_stateless_fallback;
         while let Some(rel_sep) = self.buf[consumed..]
             .iter()
             .position(|&b| b == b'\n' || b == b'\r')
         {
             let line_end = consumed + rel_sep;
             let sep = self.buf[line_end];
-            let line_bytes = self.buf[consumed..line_end].to_vec();
+            let line_start = consumed;
             if sep == b'\r' {
                 if line_end + 1 < self.buf.len() {
                     consumed = if self.buf[line_end + 1] == b'\n' {
@@ -1909,7 +1945,15 @@ impl McpSseParser {
             } else {
                 consumed = line_end + 1;
             }
-            if let Some(res) = self.process_line(&line_bytes) {
+            if let Some(res) = Self::process_line_into(
+                &mut self.data_lines,
+                expected_id,
+                allow_stateless_fallback,
+                &self.buf[line_start..line_end],
+            ) {
+                if consumed > 0 {
+                    self.buf.drain(..consumed);
+                }
                 return res.map(Some);
             }
         }

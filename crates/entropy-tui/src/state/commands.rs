@@ -1604,7 +1604,7 @@ impl AppState {
                 CommandAction::Oracle { question }
             }
             "agent" => {
-                let trusted = !self.workspace_trust.is_untrusted();
+                let trusted = self.is_workspace_trusted();
                 let agents = entropy::discover_agents(Some(&self.workspace_root), trusted);
                 let trimmed = rest.trim();
                 if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {

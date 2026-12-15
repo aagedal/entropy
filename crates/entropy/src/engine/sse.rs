@@ -424,10 +424,16 @@ fn read_delta_with_state(
                         existing
                     } else {
                         let mapped = state.index_to_slot.get(&wire_idx).copied().unwrap_or(wire_idx);
-                        if mapped < calls.len()
-                            && !calls[mapped].id.is_empty()
-                            && calls[mapped].id != id
-                        {
+                        let incoming_name = part["function"]["name"]
+                            .as_str()
+                            .filter(|s| !s.is_empty());
+                        let slot_already_occupied = mapped < calls.len()
+                            && ((!calls[mapped].id.is_empty() && calls[mapped].id != id)
+                                || (calls[mapped].id.is_empty()
+                                    && !calls[mapped].name.is_empty()
+                                    && incoming_name
+                                        .is_some_and(|n| n != calls[mapped].name.as_str())));
+                        if slot_already_occupied {
                             if calls.len() > 256 {
                                 continue;
                             }

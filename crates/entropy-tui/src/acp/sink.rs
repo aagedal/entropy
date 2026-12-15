@@ -16,7 +16,6 @@ use tokio::sync::{mpsc, oneshot};
 use crate::stdio_writer::AsyncFrameWriter;
 
 const MAX_DIFF_PREVIEW_BYTES: u64 = 256 * 1024;
-const DURABLE_QUEUE_CAPACITY: usize = 1024;
 const TOOL_OUTPUT_SHED_THRESHOLD: usize = 32;
 const CURSOR_HEAD_BYTES: usize = 64;
 const CURSOR_TAIL_CHECK_BYTES: usize = 64;
@@ -175,7 +174,7 @@ pub(super) struct AcpEventSink {
     session_id: String,
     cwd: PathBuf,
     writer: AsyncFrameWriter,
-    durable_tx: mpsc::Sender<DurableItem>,
+    durable_tx: mpsc::UnboundedSender<DurableItem>,
     pending_durable: Arc<AtomicUsize>,
     sessions: Arc<SessionManager>,
     pending_client_reqs: PendingClientRequests,
@@ -199,7 +198,7 @@ impl AcpEventSink {
         next_client_req_id: Arc<AtomicU64>,
         cancelled: Arc<AtomicBool>,
     ) -> (Self, tokio::task::JoinHandle<()>) {
-        let (durable_tx, mut durable_rx) = mpsc::channel::<DurableItem>(DURABLE_QUEUE_CAPACITY);
+        let (durable_tx, mut durable_rx) = mpsc::unbounded_channel::<DurableItem>();
         let pending_durable = Arc::new(AtomicUsize::new(0));
         let pending_for_task = pending_durable.clone();
         let writer_for_task = writer.clone();
@@ -242,13 +241,12 @@ impl AcpEventSink {
 
     fn enqueue_durable(&self, update: Value) {
         self.pending_durable.fetch_add(1, Ordering::AcqRel);
-        if let Err(err) = self.durable_tx.try_send(DurableItem::SessionUpdate(update)) {
+        if self
+            .durable_tx
+            .send(DurableItem::SessionUpdate(update))
+            .is_err()
+        {
             self.pending_durable.fetch_sub(1, Ordering::Release);
-            if matches!(err, mpsc::error::TrySendError::Full(_)) {
-                eprintln!(
-                    "entropy: ACP durable update queue full (capacity {DURABLE_QUEUE_CAPACITY}); dropping session update"
-                );
-            }
         }
     }
 
@@ -527,15 +525,8 @@ impl EventSink for AcpEventSink {
                 // and `tool_call` notifications are written to stdout strictly before
                 // `session/request_permission`.
                 let (barrier_tx, barrier_rx) = oneshot::channel();
-                let pending_barrier = match self.durable_tx.try_send(DurableItem::FlushBarrier(barrier_tx)) {
-                    Ok(()) => None,
-                    Err(mpsc::error::TrySendError::Full(item)) => Some((self.durable_tx.clone(), item)),
-                    Err(mpsc::error::TrySendError::Closed(_)) => None,
-                };
+                let _ = self.durable_tx.send(DurableItem::FlushBarrier(barrier_tx));
                 tokio::spawn(async move {
-                    if let Some((tx, item)) = pending_barrier {
-                        let _ = tx.send(item).await;
-                    }
                     let _ = barrier_rx.await;
                     if cancelled.load(Ordering::SeqCst) {
                         pending_client_reqs
@@ -909,9 +900,40 @@ fn build_acp_diff_content_with_cache(
         "edit" => {
             if let Some(old_file) = existing {
                 let updated = if let Some(raw_edits) = args.get("edits").filter(|v| !v.is_null()) {
-                    serde_json::from_value::<Vec<EditSpec>>(raw_edits.clone())
+                    let is_hashline_batch = raw_edits
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(|first| first.get("start_ref"))
+                        .is_some();
+                    if is_hashline_batch {
+                        serde_json::from_value::<Vec<entropy::HashlineEditSpec>>(raw_edits.clone())
+                            .ok()
+                            .and_then(|specs| {
+                                entropy::apply_hashline_edits(raw_path, &old_file, &specs).ok()
+                            })
+                            .map(|o| o.updated)
+                    } else {
+                        serde_json::from_value::<Vec<EditSpec>>(raw_edits.clone())
+                            .ok()
+                            .and_then(|specs| apply_multi_edit(raw_path, &old_file, &specs).ok())
+                            .map(|o| o.updated)
+                    }
+                } else if let Some(start_ref) = args.get("start_ref").and_then(Value::as_str) {
+                    let spec = entropy::HashlineEditSpec {
+                        start_ref: start_ref.to_string(),
+                        end_ref: args
+                            .get("end_ref")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        new_string: args
+                            .get("new_string")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        after: args.get("after").and_then(Value::as_bool).unwrap_or(false),
+                    };
+                    entropy::apply_hashline_edits(raw_path, &old_file, &[spec])
                         .ok()
-                        .and_then(|specs| apply_multi_edit(raw_path, &old_file, &specs).ok())
                         .map(|o| o.updated)
                 } else if let (Some(old_s), Some(new_s)) = (
                     args.get("old_string").and_then(Value::as_str),

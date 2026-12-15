@@ -420,12 +420,43 @@ pub(crate) fn validate_skill_base_dir(base_dir: &Path, scope: SkillScope) -> any
 }
 
 /// Removes a skill's `SKILL.md` and cleans up its folder if now empty.
+///
+/// Validates via `symlink_metadata` that neither `skill.path` nor its parent directory is a
+/// symlink (and that the filename is `SKILL.md`) so untrusted symlink swaps cannot unlink
+/// arbitrary external files.
 pub fn delete_skill(skill: &Skill) -> anyhow::Result<()> {
-    if skill.path.exists() {
-        std::fs::remove_file(&skill.path)
-            .with_context(|| format!("removing {}", skill.path.display()))?;
+    if skill.path.file_name() != Some(std::ffi::OsStr::new("SKILL.md")) {
+        anyhow::bail!(
+            "refusing to delete non-SKILL.md path {}",
+            skill.path.display()
+        );
     }
-    if let Some(parent) = skill.path.parent() {
+    if let Some(parent) = skill.path.parent()
+        && let Ok(parent_meta) = std::fs::symlink_metadata(parent)
+        && parent_meta.file_type().is_symlink()
+    {
+        anyhow::bail!(
+            "refusing to delete skill inside symlinked directory {}",
+            parent.display()
+        );
+    }
+    match std::fs::symlink_metadata(&skill.path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                anyhow::bail!(
+                    "refusing to delete non-regular skill file {}",
+                    skill.path.display()
+                );
+            }
+            std::fs::remove_file(&skill.path)
+                .with_context(|| format!("removing {}", skill.path.display()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", skill.path.display())),
+    }
+    if let Some(parent) = skill.path.parent()
+        && std::fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    {
         let _ = std::fs::remove_dir(parent);
     }
     Ok(())

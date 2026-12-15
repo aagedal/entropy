@@ -811,33 +811,49 @@ pub fn active_messages_for_wire_slice_with_active_fallback(
 fn repair_dangling_wire_tool_calls(messages: &mut Vec<Value>) {
     let mut needs_repair = false;
     let len = messages.len();
+    let mut expected_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut answered_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut i = 0usize;
     while i < len {
-        if messages[i]["role"].as_str() == Some("tool") {
+        let role = messages[i]["role"].as_str();
+        if role == Some("tool") {
             // Stray/orphaned `role: "tool"` with no preceding assistant `tool_calls` batch.
             needs_repair = true;
             break;
         }
-        let calls = crate::chat::extract_tool_calls_from_message(&messages[i]);
-        if calls.is_empty() {
+        let raw_calls = if role == Some("assistant") {
+            messages[i]["tool_calls"].as_array()
+        } else {
+            None
+        };
+        let Some(raw_calls) = raw_calls else {
+            i += 1;
+            continue;
+        };
+        expected_ids.clear();
+        for c in raw_calls {
+            if let Some(id) = c["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                expected_ids.insert(id);
+            }
+        }
+        if expected_ids.is_empty() {
             i += 1;
             continue;
         }
-        let expected: BTreeSet<&str> = calls.iter().map(|c| c.id.as_str()).collect();
+        answered_ids.clear();
         let mut j = i + 1;
-        let mut answered: BTreeSet<&str> = BTreeSet::new();
         while j < len && messages[j]["role"].as_str() == Some("tool") {
             let Some(id) = messages[j]["tool_call_id"].as_str() else {
                 needs_repair = true;
                 break;
             };
-            if !expected.contains(id) || !answered.insert(id) {
+            if !expected_ids.contains(id) || !answered_ids.insert(id) {
                 needs_repair = true;
                 break;
             }
             j += 1;
         }
-        if needs_repair || calls.iter().any(|c| !answered.contains(c.id.as_str())) {
+        if needs_repair || answered_ids.len() != expected_ids.len() {
             needs_repair = true;
             break;
         }
