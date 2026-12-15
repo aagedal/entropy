@@ -82,6 +82,10 @@ def render_formula(tag: str, repo: str, checksums: dict[str, str]) -> str:
     bin.install "entropy"
   end
 
+  def post_install
+    quiet_system "#{{bin}}/entropy", "--version"
+  end
+
   test do
     assert_match version.to_s, shell_output("#{{bin}}/entropy --version")
   end
@@ -105,6 +109,7 @@ def run_self_test() -> int:
     assert 'entropy-v0.4.0-x86_64-unknown-linux-gnu.tar.gz' in formula
     assert 'sha256 "' + ("1" * 64) + '"' in formula
     assert 'sha256 "' + ("4" * 64) + '"' in formula
+    assert 'quiet_system "#{bin}/entropy", "--version"' in formula
     assert 'assert_match version.to_s, shell_output("#{bin}/entropy --version")' in formula
     print("render_formula self-test passed.")
     return 0

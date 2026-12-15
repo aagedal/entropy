@@ -971,6 +971,13 @@ pub async fn perform_update_with_endpoints(
     drop(stage_guard);
     extract_res?;
 
+    // Best-effort silent `--version` warm-up on the newly installed executable so OS-level
+    // first-launch verification (e.g. macOS `syspolicyd`/XProtect) and disk page caching happen
+    // during the update rather than on the user's next interactive launch.
+    if target_os == std::env::consts::OS && !cfg!(test) {
+        warmup_installed_binary(&resolved_exe).await;
+    }
+
     if requested_tag.is_none()
         && let Some(path) = cache_path
     {
@@ -994,6 +1001,18 @@ pub async fn perform_update_with_endpoints(
         release_url,
         sha256: actual_sha,
     })
+}
+
+const WARMUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn warmup_installed_binary(exe_path: &Path) {
+    let mut cmd = tokio::process::Command::new(exe_path);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let _ = tokio::time::timeout(WARMUP_TIMEOUT, cmd.status()).await;
 }
 
 fn create_unique_staging_dir(prefix: &str) -> anyhow::Result<PathBuf> {
@@ -1841,5 +1860,28 @@ mod tests {
             parse_sha256sums(&sums, "entropy-v0.13.1-x86_64-unknown-linux-gnu.tar.gz"),
             Some(digest)
         );
+    }
+
+    #[tokio::test]
+    async fn warmup_installed_binary_runs_version_and_ignores_errors() {
+        // Missing executable must fail silently without panicking or hanging.
+        let tmp = create_unique_staging_dir("entropy-warmup-test").unwrap();
+        let _guard = StagingDirGuard(tmp.clone());
+        warmup_installed_binary(&tmp.join("does-not-exist")).await;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let marker = tmp.join("warmed.txt");
+            let script = tmp.join("fake-entropy.sh");
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            warmup_installed_binary(&script).await;
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "--version");
+        }
     }
 }
