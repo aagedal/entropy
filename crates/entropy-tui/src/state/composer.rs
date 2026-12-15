@@ -909,7 +909,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("minimal", "[on|off]", "Toggle minimal context (bash-only) mode with auto-approvals (shows security warning)", false),
     ("goal", "<objective|status|clear>", "Autonomous Goal mode: work thoroughly & verify until complete", true),
     ("status", "", "Open tabbed live status panel (overview, context/cost, sandbox, tools)", false),
-    ("context", "[text]", "Open visual context window breakdown & auto-compact gauge", false),
+    ("context", "[text|<size>|auto]", "Open visual context breakdown or override context window (e.g. /context 128k)", false),
     ("connect", "[target] [key]", "Connect to local, preset (openai/anthropic/openrouter/...), profile, or URL", false),
     ("agents", "", "Inspect, navigate, or cancel sub-agents (Ctrl+A)", false),
     ("agent", "[name] [task]", "List or run custom Markdown subagent roles (.entropy/agents/*.md)", true),
@@ -945,11 +945,11 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("import", "[skills] [source] [--apply|--adapt]", "Import MCP servers or skills from other harnesses, local paths, or Git", false),
     ("config", "[save|project|show|edit]", "Save defaults, pin project config, inspect, or edit config.toml", false),
     ("trust", "[status|revoke]", "Review, trust, or revoke sensitive .entropy/config.toml settings", false),
-    ("skills", "[import ...]", "Browse discovered SKILL.md skills or import from other harnesses", false),
+    ("skills", "[show <name>|import ...]", "Browse or read discovered SKILL.md skills, or import from other harnesses", false),
     ("think", "<level>", "Set model reasoning budget: auto | off | low | medium | high | xhigh", true),
     ("thinking", "", "Toggle reasoning visibility (Ctrl+T)", false),
     ("theme", "[preset]", "Open live theme picker or switch palette (dark, tokyo, catppuccin, gruvbox, synthwave, nord, rose-pine, light, ansi, mono)", false),
-    ("width", "[cols|off]", "Cap max conversation column width on wide terminals (e.g. /width 100 or /width off)", false),
+    ("width", "[cols|auto|off]", "Cap max conversation column width on wide terminals (default 120; /width off for full)", false),
     ("cd", "[path|-|~]", "Switch active workspace directory (resets trust, approvals, & session)", false),
     ("update", "[check|<version>|--force]", "Check for or install a new verified Entropy release", false),
     ("keys", "", "Open keyboard shortcuts viewer (? or F1)", false),
@@ -1344,6 +1344,38 @@ impl AppState {
                         })
                         .collect();
                 }
+                "context" | "ctx" => {
+                    let cap = self.connection.max_context_window_capability();
+                    let mut opts: Vec<(&str, String)> = vec![
+                        ("auto", "Reset context window to backend-detected default".into()),
+                        ("text", "Print context token breakdown in transcript".into()),
+                    ];
+                    for (lbl, val) in [
+                        ("16k", 16_384u64),
+                        ("32k", 32_768),
+                        ("64k", 65_536),
+                        ("128k", 131_072),
+                        ("256k", 262_144),
+                        ("512k", 524_288),
+                        ("1m", 1_048_576),
+                    ] {
+                        if cap.is_none_or(|c| val <= c) {
+                            opts.push((lbl, format!("Set context window to {lbl} ({val} tokens)")));
+                        }
+                    }
+                    return opts
+                        .into_iter()
+                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/context {opt}"),
+                            label: format!("/context {opt}"),
+                            arg_hint: String::new(),
+                            description: desc,
+                            badge: Some("Context".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
                 "config" => {
                     return CONFIG_OPTIONS
                         .iter()
@@ -1441,17 +1473,44 @@ impl AppState {
                             })
                             .collect();
                     }
+                    if let Some(sub) = arg_q.strip_prefix("show ") {
+                        let sub_q = sub.trim_start().trim_start_matches('/');
+                        return self
+                            .skills
+                            .iter()
+                            .filter(|s| sub_q.is_empty() || s.name.to_ascii_lowercase().contains(sub_q))
+                            .map(|s| SlashSuggestion {
+                                insert: format!("/skills show {}", s.name),
+                                label: format!("/skills show {}", s.name),
+                                arg_hint: String::new(),
+                                description: s.description.clone(),
+                                badge: Some(s.scope.label().to_string()),
+                                needs_more_input: false,
+                            })
+                            .collect();
+                    }
+                    let mut out = Vec::new();
+                    if arg_q.is_empty() || "show".contains(&arg_q) {
+                        out.push(SlashSuggestion {
+                            insert: "/skills show ".into(),
+                            label: "/skills show".into(),
+                            arg_hint: "<name>".into(),
+                            description: "Open a skill's full SKILL.md instructions in the reader".into(),
+                            badge: Some("Skill".into()),
+                            needs_more_input: true,
+                        });
+                    }
                     if arg_q.is_empty() || "import".contains(&arg_q) {
-                        return vec![SlashSuggestion {
+                        out.push(SlashSuggestion {
                             insert: "/skills import ".into(),
                             label: "/skills import".into(),
                             arg_hint: "[source] [--apply|--adapt]".into(),
                             description: "Import skills from Claude, Codex, Pi, OpenCode, Cursor, Gemini, path, or Git".into(),
                             badge: Some("Import".into()),
                             needs_more_input: true,
-                        }];
+                        });
                     }
-                    return Vec::new();
+                    return out;
                 }
                 "think" | "effort" => {
                     return THINK_OPTIONS

@@ -522,8 +522,12 @@ pub fn infer_context_window(model_id: &str) -> Option<u64> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelInfo {
     pub id: String,
-    /// Optional context window reported by llama.cpp (`meta.n_ctx_train`) or compatible servers.
+    /// Active/configured context window reported by the server (e.g. `meta.n_ctx`, `llama-server`
+    /// `/props` `default_generation_settings.n_ctx`, Ollama `/api/ps`, or model metadata).
     pub context_window: Option<u64>,
+    /// Maximum context window capability supported by the model (e.g. `meta.n_ctx_train` on
+    /// `llama-server`, `<arch>.context_length` on Ollama `/api/show`, or `inputTokenLimit`).
+    pub max_context_window: Option<u64>,
     /// Optional router-mode load status (`loaded`, `loading`, `unloaded`) reported by `llama-server`.
     pub load_status: Option<ModelLoadStatus>,
     /// Optional human-readable origin/role label (e.g. `"preset"`, `"hf cache"`, `"draft for <preset>"`).
@@ -537,10 +541,16 @@ impl ModelInfo {
         Self {
             id: id.into(),
             context_window,
+            max_context_window: None,
             load_status: None,
             label: None,
             rank: None,
         }
+    }
+
+    pub fn with_max_context_window(mut self, max_context_window: Option<u64>) -> Self {
+        self.max_context_window = max_context_window;
+        self
     }
 
     /// Computes effective display rank for sorting `/model` lists:
@@ -738,7 +748,190 @@ pub async fn fetch_models_with_timeout(
     if is_local_url(&url) && crate::wire::cached_local_total_slots(base_url).is_none() {
         let _ = crate::wire::probe_local_total_slots(base_url, key).await;
     }
-    Ok(parse_models_response(&body))
+    let mut parsed = parse_models_response_with_flags(&body);
+    if is_local_url(&url) {
+        if let Some(server_n_ctx) = crate::wire::cached_local_server_n_ctx(base_url) {
+            for (model, has_runtime_ctx) in &mut parsed {
+                if !*has_runtime_ctx {
+                    model.context_window = Some(server_n_ctx);
+                    model.max_context_window = Some(
+                        model
+                            .max_context_window
+                            .map_or(server_n_ctx, |m| m.max(server_n_ctx)),
+                    );
+                }
+            }
+        } else if is_ollama_models_response(&url, &body) {
+            let ps_map = probe_ollama_ps_contexts(base_url, key).await;
+            if !ps_map.is_empty() {
+                for (model, has_runtime_ctx) in &mut parsed {
+                    if let Some(&ctx) = ps_map.get(&model.id) {
+                        model.context_window = Some(ctx);
+                        model.max_context_window = Some(
+                            model.max_context_window.map_or(ctx, |m| m.max(ctx)),
+                        );
+                        *has_runtime_ctx = true;
+                    }
+                }
+            }
+        }
+    }
+    Ok(parsed.into_iter().map(|(m, _)| m).collect())
+}
+
+/// Parses Ollama's `GET /api/ps` payload (`{"models": [{"model": "...", "context_length": N}]}`)
+/// into a map of model ID -> active loaded context length.
+pub fn parse_ollama_ps_contexts(body: &Value) -> std::collections::HashMap<String, u64> {
+    let mut map = std::collections::HashMap::new();
+    let Some(models) = body.get("models").and_then(Value::as_array) else {
+        return map;
+    };
+    for item in models {
+        let Some(ctx) = item
+            .get("context_length")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+        else {
+            continue;
+        };
+        for key in ["model", "name"] {
+            if let Some(id) = item
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                map.insert(id.to_string(), ctx);
+            }
+        }
+    }
+    map
+}
+
+/// Parses Ollama's `POST /api/show` payload into `(configured_num_ctx, max_context_length)`.
+///
+/// - `configured_num_ctx`: explicit `num_ctx <N>` from the model's `parameters` block, if set.
+/// - `max_context_length`: model architecture training context limit from `model_info["*.context_length"]`.
+pub fn parse_ollama_show_context(body: &Value) -> (Option<u64>, Option<u64>) {
+    let mut configured = None;
+    if let Some(params) = body.get("parameters").and_then(Value::as_str) {
+        for line in params.lines() {
+            let mut parts = line.split_whitespace();
+            if parts.next().is_some_and(|k| k.eq_ignore_ascii_case("num_ctx"))
+                && let Some(val) = parts.next().and_then(|v| v.parse::<u64>().ok())
+                && val > 0
+            {
+                configured = Some(val);
+            }
+        }
+    }
+    let mut max_ctx: Option<u64> = None;
+    if let Some(info) = body.get("model_info").and_then(Value::as_object) {
+        for (k, v) in info {
+            if k.ends_with(".context_length")
+                && let Some(n) = v.as_u64().filter(|&n| n > 0)
+            {
+                max_ctx = Some(max_ctx.map_or(n, |cur| cur.max(n)));
+            }
+        }
+    }
+    (configured, max_ctx)
+}
+
+fn is_ollama_models_response(url: &str, body: &Value) -> bool {
+    if let Ok(parsed) = reqwest::Url::parse(url)
+        && parsed.port() == Some(11434)
+    {
+        return true;
+    }
+    body.get("data")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|item| {
+                item.get("owned_by")
+                    .and_then(Value::as_str)
+                    .is_some_and(|o| o.eq_ignore_ascii_case("library") || o.eq_ignore_ascii_case("ollama"))
+            })
+        })
+}
+
+fn ollama_origin(base_url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(base_url.trim())
+        .or_else(|_| reqwest::Url::parse(&format!("http://{}", base_url.trim())))
+        .ok()?;
+    let host = parsed.host_str()?;
+    let scheme = parsed.scheme();
+    Some(match parsed.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+async fn probe_ollama_ps_contexts(
+    base_url: &str,
+    api_key: &str,
+) -> std::collections::HashMap<String, u64> {
+    if !is_local_url(base_url) {
+        return std::collections::HashMap::new();
+    }
+    let Some(origin) = ollama_origin(base_url) else {
+        return std::collections::HashMap::new();
+    };
+    let ps_url = format!("{origin}/api/ps");
+    let mut req = crate::wire::http_client()
+        .get(&ps_url)
+        .timeout(Duration::from_millis(350));
+    let key = api_key.trim();
+    if !key.is_empty() {
+        req = req.bearer_auth(key);
+    }
+    let Ok(resp) = req.send().await else {
+        return std::collections::HashMap::new();
+    };
+    if !resp.status().is_success() {
+        return std::collections::HashMap::new();
+    }
+    let Ok(raw_bytes) = read_bounded_response_bytes(resp, 1024 * 1024).await else {
+        return std::collections::HashMap::new();
+    };
+    let Ok(body) = serde_json::from_slice::<Value>(&raw_bytes) else {
+        return std::collections::HashMap::new();
+    };
+    parse_ollama_ps_contexts(&body)
+}
+
+/// Best-effort probe of Ollama's `POST /api/show` to learn a model's configured Modelfile
+/// `num_ctx` and its maximum supported context length (`<arch>.context_length`).
+pub async fn probe_ollama_model_context(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+) -> Option<(Option<u64>, Option<u64>)> {
+    if !is_local_url(base_url) || model.trim().is_empty() {
+        return None;
+    }
+    let origin = ollama_origin(base_url)?;
+    let show_url = format!("{origin}/api/show");
+    let mut req = crate::wire::http_client()
+        .post(&show_url)
+        .json(&serde_json::json!({ "model": model.trim() }))
+        .timeout(Duration::from_millis(500));
+    let key = api_key.trim();
+    if !key.is_empty() {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let raw_bytes = read_bounded_response_bytes(resp, 1024 * 1024).await.ok()?;
+    let body: Value = serde_json::from_slice(&raw_bytes).ok()?;
+    let parsed = parse_ollama_show_context(&body);
+    if parsed.0.is_none() && parsed.1.is_none() {
+        None
+    } else {
+        Some(parsed)
+    }
 }
 
 /// Returns `true` when `body` matches a supported model-list envelope (`{"data": [...]}`,
@@ -759,6 +952,13 @@ pub(crate) fn is_models_list_payload(body: &Value) -> bool {
 /// Parses OpenAI `/v1/models` (`{"data": [...]}`), llama.cpp (`{"models": [...]}`), and
 /// Google Gemini `/v1beta/models` (`{"models": [{"name": "models/...", "inputTokenLimit": ...}]}`) responses.
 pub fn parse_models_response(body: &Value) -> Vec<ModelInfo> {
+    parse_models_response_with_flags(body)
+        .into_iter()
+        .map(|(m, _)| m)
+        .collect()
+}
+
+fn parse_models_response_with_flags(body: &Value) -> Vec<(ModelInfo, bool)> {
     let items = body["data"]
         .as_array()
         .or_else(|| body["models"].as_array());
@@ -786,13 +986,18 @@ pub fn parse_models_response(body: &Value) -> Vec<ModelInfo> {
         };
         let id = raw_id.strip_prefix("models/").unwrap_or(raw_id);
         let positive = |v: &Value| v.as_u64().filter(|&n| n > 0);
-        let context_window = positive(&item["context_window"])
+        let runtime_ctx = positive(&item["context_window"])
             .or_else(|| positive(&item["context_length"]))
+            .or_else(|| positive(&item["meta"]["n_ctx"]));
+        let train_max = positive(&item["meta"]["n_ctx_train"])
             .or_else(|| positive(&item["max_context_length"]))
-            .or_else(|| positive(&item["inputTokenLimit"]))
-            .or_else(|| positive(&item["meta"]["n_ctx"]))
-            .or_else(|| positive(&item["meta"]["n_ctx_train"]))
-            .or_else(|| infer_context_window(id));
+            .or_else(|| positive(&item["inputTokenLimit"]));
+        let inferred = infer_context_window(id);
+        let context_window = runtime_ctx.or(train_max).or(inferred);
+        let max_context_window = train_max
+            .or(runtime_ctx)
+            .or(inferred)
+            .map(|m| context_window.map_or(m, |c| m.max(c)));
         let load_status = item["status"]["value"]
             .as_str()
             .or_else(|| item["status"].as_str())
@@ -802,21 +1007,25 @@ pub fn parse_models_response(body: &Value) -> Vec<ModelInfo> {
             .as_u64()
             .or_else(|| item["meta"]["rank"].as_u64())
             .and_then(|v| u32::try_from(v).ok());
-        out.push(ModelInfo {
-            id: id.to_string(),
-            context_window,
-            load_status,
-            label,
-            rank,
-        });
+        out.push((
+            ModelInfo {
+                id: id.to_string(),
+                context_window,
+                max_context_window,
+                load_status,
+                label,
+                rank,
+            },
+            runtime_ctx.is_some(),
+        ));
     }
     if out
         .iter()
-        .any(|m| m.load_status.is_some() || m.label.is_some() || m.rank.is_some())
+        .any(|(m, _)| m.load_status.is_some() || m.label.is_some() || m.rank.is_some())
     {
         // Stable sort so loaded models and presets surface above cache copies and drafts while
         // preserving server order within each tier.
-        out.sort_by_key(ModelInfo::effective_rank);
+        out.sort_by_key(|(m, _)| m.effective_rank());
     }
     out
 }
@@ -1221,9 +1430,18 @@ mod tests {
         });
         let models = parse_models_response(&payload);
         assert_eq!(models.len(), 3);
-        assert_eq!(models[0], ModelInfo::new("qwen3-coder", Some(65536)));
-        assert_eq!(models[1], ModelInfo::new("gemma-4", Some(32768)));
-        assert_eq!(models[2], ModelInfo::new("claude-sonnet-4-5", Some(200_000)));
+        assert_eq!(
+            models[0],
+            ModelInfo::new("qwen3-coder", Some(65536)).with_max_context_window(Some(262144))
+        );
+        assert_eq!(
+            models[1],
+            ModelInfo::new("gemma-4", Some(32768)).with_max_context_window(Some(32768))
+        );
+        assert_eq!(
+            models[2],
+            ModelInfo::new("claude-sonnet-4-5", Some(200_000)).with_max_context_window(Some(200_000))
+        );
 
         // llama-server router mode reports `status.value` (`loaded` / `unloaded` / `loading`)
         // and surfaces loaded models ahead of unloaded ones.
@@ -1262,7 +1480,8 @@ mod tests {
         let gemini_models = parse_models_response(&gemini_payload);
         assert_eq!(
             gemini_models,
-            vec![ModelInfo::new("gemini-2.5-pro", Some(1_048_576))]
+            vec![ModelInfo::new("gemini-2.5-pro", Some(1_048_576))
+                .with_max_context_window(Some(1_048_576))]
         );
         assert_eq!(
             WireProtocol::from_endpoint_url("https://generativelanguage.googleapis.com/v1beta"),
@@ -1396,5 +1615,40 @@ mod tests {
                 ReasoningEffort::High,
             ])
         );
+
+        // llama-server `/props` active per-slot `n_ctx` detection.
+        assert_eq!(
+            crate::wire::parse_llama_props_n_ctx(&json!({
+                "total_slots": 2,
+                "default_generation_settings": { "n_ctx": 131_072 }
+            })),
+            Some(131_072)
+        );
+        assert_eq!(
+            crate::wire::parse_llama_props_n_ctx(&json!({
+                "default_generation_settings": { "n_ctx": 0 }
+            })),
+            None
+        );
+
+        // Ollama `/api/ps` running context length + `/api/show` Modelfile `num_ctx` & model max capability.
+        let ps = parse_ollama_ps_contexts(&json!({
+            "models": [
+                { "name": "qwen3:32b", "model": "qwen3:32b", "context_length": 65_536 },
+                { "name": "zero:latest", "context_length": 0 }
+            ]
+        }));
+        assert_eq!(ps.get("qwen3:32b"), Some(&65_536));
+        assert!(!ps.contains_key("zero:latest"));
+
+        let (cfg_ctx, max_ctx) = parse_ollama_show_context(&json!({
+            "parameters": "temperature 0.7\nnum_ctx 65536\n",
+            "model_info": {
+                "general.architecture": "qwen3",
+                "qwen3.context_length": 262_144
+            }
+        }));
+        assert_eq!(cfg_ctx, Some(65_536));
+        assert_eq!(max_ctx, Some(262_144));
     }
 }

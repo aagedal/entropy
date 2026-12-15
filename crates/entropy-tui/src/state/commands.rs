@@ -1105,18 +1105,40 @@ impl AppState {
             }
             "width" => {
                 let arg = rest.trim().to_ascii_lowercase();
+                let default_w = entropy::DEFAULT_MAX_CONVERSATION_WIDTH;
                 if arg.is_empty() {
                     match self.config.max_conversation_width {
+                        Some(0) => self.push_notice(
+                            format!(
+                                "Max conversation width: `full` (unbounded). Use `/width <cols>` (min 40) or `/width auto` (default {default_w})."
+                            ),
+                            false,
+                        ),
                         Some(w) => self.push_notice(
-                            format!("Max conversation width: `{w}` cols. Use `/width <cols>` (min 40) or `/width off`."),
+                            format!(
+                                "Max conversation width: `{w}` cols. Use `/width <cols>` (min 40), `/width auto` ({default_w}), or `/width off` (full)."
+                            ),
                             false,
                         ),
                         None => self.push_notice(
-                            "Max conversation width: `full` (unbounded). Use `/width <cols>` (e.g. `/width 100`) to cap on wide terminals.",
+                            format!(
+                                "Max conversation width: `{default_w}` cols (default). Use `/width <cols>` (min 40) or `/width off` (full width)."
+                            ),
                             false,
                         ),
                     }
-                } else if matches!(arg.as_str(), "off" | "none" | "full" | "reset" | "auto" | "0") {
+                } else if matches!(arg.as_str(), "off" | "none" | "full" | "0") {
+                    self.config.max_conversation_width = Some(0);
+                    self.transcript_selection = None;
+                    if !cfg!(test)
+                        && let Some(path) = EntropyConfig::global_path()
+                    {
+                        let _ = super::mutate_global_config_file(&path, |global| {
+                            global.max_conversation_width = Some(0);
+                        });
+                    }
+                    self.set_toast("Conversation width set to full terminal width.");
+                } else if matches!(arg.as_str(), "auto" | "default" | "reset") {
                     self.config.max_conversation_width = None;
                     self.transcript_selection = None;
                     if !cfg!(test)
@@ -1126,7 +1148,9 @@ impl AppState {
                             global.max_conversation_width = None;
                         });
                     }
-                    self.set_toast("Conversation width set to full terminal width.");
+                    self.set_toast(format!(
+                        "Max conversation width reset to default ({default_w} cols)."
+                    ));
                 } else if let Ok(cols) = arg.parse::<u16>() {
                     let clamped = cols.max(40);
                     self.config.max_conversation_width = Some(clamped);
@@ -1141,7 +1165,9 @@ impl AppState {
                     self.set_toast(format!("Max conversation width set to {clamped} cols."));
                 } else {
                     self.push_notice(
-                        format!("Invalid width `{rest}`. Use a column count (e.g. `/width 100`) or `/width off`."),
+                        format!(
+                            "Invalid width `{rest}`. Use a column count (e.g. `/width 100`), `/width auto`, or `/width off`."
+                        ),
                         true,
                     );
                 }
@@ -1462,14 +1488,35 @@ impl AppState {
                 }
             }
             "context" | "ctx" => {
-                if rest.eq_ignore_ascii_case("text") || rest.eq_ignore_ascii_case("--text") {
-                    let report = self.context_breakdown();
-                    self.push_notice(report, false);
-                } else {
+                let arg = rest.trim();
+                let arg_lower = arg.to_ascii_lowercase();
+                if arg.is_empty() {
                     self.overlay = Some(Overlay::Context {
                         breakdown: Box::new(self.compute_context_breakdown()),
                         scroll: 0,
                     });
+                } else if arg_lower == "text" || arg_lower == "--text" {
+                    let report = self.context_breakdown();
+                    self.push_notice(report, false);
+                } else if matches!(arg_lower.as_str(), "auto" | "reset" | "default") {
+                    let (_, msg) = self.apply_context_window_override(None);
+                    self.push_notice(msg, false);
+                } else {
+                    let size_token = arg_lower
+                        .strip_prefix("set ")
+                        .map(str::trim)
+                        .unwrap_or(arg_lower.as_str());
+                    if let Some(tokens) = super::parse_context_window_arg(size_token) {
+                        let (_, msg) = self.apply_context_window_override(Some(tokens));
+                        self.push_notice(msg, false);
+                    } else {
+                        self.push_notice(
+                            format!(
+                                "Invalid `/context` argument `{arg}`. Usage: `/context`, `/context text`, `/context <size>` (e.g. `32k`, `128k`, `65536`), or `/context auto`."
+                            ),
+                            true,
+                        );
+                    }
                 }
                 CommandAction::None
             }
@@ -2685,7 +2732,13 @@ impl AppState {
                 if sub.eq_ignore_ascii_case("import") {
                     return self.handle_import_skills(sub_rest);
                 }
-                self.open_skills_overlay();
+                if matches!(sub.to_ascii_lowercase().as_str(), "show" | "read" | "view") {
+                    self.open_skill_reader(sub_rest);
+                } else if !sub.is_empty() {
+                    self.open_skill_reader(rest);
+                } else {
+                    self.open_skills_overlay();
+                }
                 CommandAction::None
             }
             "cd" => self.change_workspace(rest),

@@ -854,6 +854,11 @@ fn handle_overlay_key(
                 state.overlay = Some(overlay);
                 return LoopEffect::None;
             }
+            Overlay::Skills { detail_scroll, .. } if detail_scroll.is_some() => {
+                *detail_scroll = None;
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
             Overlay::Models { filter, selected, .. }
             | Overlay::Sessions { filter, selected, .. }
             | Overlay::Providers { filter, selected, .. }
@@ -1483,6 +1488,21 @@ fn handle_overlay_key(
                     **breakdown = state.compute_context_breakdown();
                     *scroll = 0;
                 }
+                KeyCode::Char('[' | '-') if no_ctrl_alt => {
+                    let (_, msg) = state.step_context_window(false);
+                    state.set_toast(msg);
+                    **breakdown = state.compute_context_breakdown();
+                }
+                KeyCode::Char(']' | '+' | '=') if no_ctrl_alt => {
+                    let (_, msg) = state.step_context_window(true);
+                    state.set_toast(msg);
+                    **breakdown = state.compute_context_breakdown();
+                }
+                KeyCode::Char('a') if no_ctrl_alt => {
+                    let (_, msg) = state.apply_context_window_override(None);
+                    state.set_toast(msg);
+                    **breakdown = state.compute_context_breakdown();
+                }
                 KeyCode::Char('s') if no_ctrl_alt => {
                     state.overlay = Some(Overlay::Status { tab: 1, scroll: 0 });
                     return LoopEffect::None;
@@ -2000,36 +2020,118 @@ fn handle_overlay_key(
                 }
             }
         }
-        Overlay::Skills { items, selected } => match key.code {
-            KeyCode::Up => {
-                *selected = selected.saturating_sub(1);
-            }
-            KeyCode::Char('k') if no_ctrl_alt => {
-                *selected = selected.saturating_sub(1);
-            }
-            KeyCode::Down => {
-                if !items.is_empty() {
-                    *selected = (*selected + 1).min(items.len() - 1);
+        Overlay::Skills {
+            items,
+            selected,
+            detail_scroll,
+        } => {
+            if let Some(scroll) = detail_scroll.as_mut() {
+                let max_scroll = state.overlay_max_scroll.get();
+                match key.code {
+                    KeyCode::Up => {
+                        *scroll = (*scroll).min(max_scroll).saturating_sub(1);
+                    }
+                    KeyCode::Char('k') if no_ctrl_alt => {
+                        *scroll = (*scroll).min(max_scroll).saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        *scroll = scroll.saturating_add(1).min(max_scroll);
+                    }
+                    KeyCode::Char('j') if no_ctrl_alt => {
+                        *scroll = scroll.saturating_add(1).min(max_scroll);
+                    }
+                    KeyCode::PageUp => {
+                        *scroll = (*scroll).min(max_scroll).saturating_sub(10);
+                    }
+                    KeyCode::Char('b') if no_ctrl_alt => {
+                        *scroll = (*scroll).min(max_scroll).saturating_sub(10);
+                    }
+                    KeyCode::PageDown => {
+                        *scroll = scroll.saturating_add(10).min(max_scroll);
+                    }
+                    KeyCode::Home => {
+                        *scroll = 0;
+                    }
+                    KeyCode::End => {
+                        *scroll = max_scroll;
+                    }
+                    KeyCode::Char('g') if no_ctrl_alt => {
+                        *scroll = 0;
+                    }
+                    KeyCode::Char('G') if no_ctrl_alt => {
+                        *scroll = max_scroll;
+                    }
+                    KeyCode::Char('[') if no_ctrl_alt && items.len() > 1 => {
+                        *selected = if *selected == 0 {
+                            items.len() - 1
+                        } else {
+                            *selected - 1
+                        };
+                        *scroll = 0;
+                    }
+                    KeyCode::Char(']') if no_ctrl_alt && items.len() > 1 => {
+                        *selected = (*selected + 1) % items.len();
+                        *scroll = 0;
+                    }
+                    KeyCode::Left | KeyCode::Backspace => {
+                        *detail_scroll = None;
+                    }
+                    KeyCode::Char('h' | ' ' | 'q') if no_ctrl_alt => {
+                        *detail_scroll = None;
+                    }
+                    KeyCode::Enter => {
+                        if let Some(skill) = items.get(*selected).cloned() {
+                            state.composer.clear();
+                            state.composer.insert_str(&format!("/{} ", skill.name));
+                            state.on_composer_edited();
+                        }
+                        return LoopEffect::None;
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Up => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('k') if no_ctrl_alt => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        if !items.is_empty() {
+                            *selected = (*selected + 1).min(items.len() - 1);
+                        }
+                    }
+                    KeyCode::Char('j') if no_ctrl_alt => {
+                        if !items.is_empty() {
+                            *selected = (*selected + 1).min(items.len() - 1);
+                        }
+                    }
+                    KeyCode::Right => {
+                        if !items.is_empty() {
+                            *detail_scroll = Some(0);
+                        }
+                    }
+                    KeyCode::Char(' ' | 'l') if no_ctrl_alt => {
+                        if !items.is_empty() {
+                            *detail_scroll = Some(0);
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(skill) = items.get(*selected).cloned() {
+                            state.composer.clear();
+                            state.composer.insert_str(&format!("/{} ", skill.name));
+                            state.on_composer_edited();
+                        }
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('q') if no_ctrl_alt => {
+                        return LoopEffect::None;
+                    }
+                    _ => {}
                 }
             }
-            KeyCode::Char('j') if no_ctrl_alt => {
-                if !items.is_empty() {
-                    *selected = (*selected + 1).min(items.len() - 1);
-                }
-            }
-            KeyCode::Enter => {
-                if let Some(skill) = items.get(*selected).cloned() {
-                    state.composer.clear();
-                    state.composer.insert_str(&format!("/{} ", skill.name));
-                    state.on_composer_edited();
-                }
-                return LoopEffect::None;
-            }
-            KeyCode::Char('q') if no_ctrl_alt => {
-                return LoopEffect::None;
-            }
-            _ => {}
-        },
+        }
         Overlay::Themes {
             selected,
             original_theme,
@@ -2245,8 +2347,18 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 *selected = (*selected + 1).min(turns.len() - 1);
             }
         }
-        Overlay::Skills { items, selected } => {
-            if up {
+        Overlay::Skills {
+            items,
+            selected,
+            detail_scroll,
+        } => {
+            if let Some(scroll) = detail_scroll.as_mut() {
+                if up {
+                    *scroll = (*scroll).min(max_scroll).saturating_sub(step);
+                } else {
+                    *scroll = scroll.saturating_add(step).min(max_scroll);
+                }
+            } else if up {
                 *selected = selected.saturating_sub(1);
             } else if !items.is_empty() {
                 *selected = (*selected + 1).min(items.len() - 1);

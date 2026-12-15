@@ -810,6 +810,7 @@ fn renders_status_overlay_split_diff_and_router_model_badges() {
             ModelInfo {
                 id: "gemma-4-12b".into(),
                 context_window: Some(65_536),
+                max_context_window: None,
                 load_status: Some(entropy::ModelLoadStatus::Loaded),
                 label: None,
                 rank: None,
@@ -817,6 +818,7 @@ fn renders_status_overlay_split_diff_and_router_model_badges() {
             ModelInfo {
                 id: "qwen3-32b".into(),
                 context_window: Some(65_536),
+                max_context_window: None,
                 load_status: Some(entropy::ModelLoadStatus::Unloaded),
                 label: None,
                 rank: None,
@@ -1010,6 +1012,7 @@ fn inline_viewport_popups_shortcuts_scroll_skills_sanitization_and_cjk_approval_
             scope: entropy::SkillScope::Project,
         }],
         selected: 0,
+        detail_scroll: None,
     });
     let skills_frame = render(&state, 90, 24);
     assert!(
@@ -2978,14 +2981,21 @@ fn slash_popup_and_list_overlays_center_selection_with_context_above_and_below()
     assert!(modal_screen.contains("model-13"), "expected models above selection:\n{modal_screen}");
     assert!(modal_screen.contains("model-17"), "expected models below selection:\n{modal_screen}");
 
-    // 4. `/width` caps and centers conversation column width on wide terminals.
+    // 4. `/width` defaults to 120 cols on wide terminals, supports custom caps, `/width off` (full),
+    //    and `/width auto` (reset to default).
     state.overlay = None;
+    let mut wide_term = Terminal::new(TestBackend::new(160, 30)).unwrap();
+    wide_term.draw(|f| draw(f, &state)).unwrap();
+    assert_eq!(state.composer_width.get(), 118); // default 120 - 2 borders
     let _ = state.handle_slash_command("/width 80");
     assert_eq!(state.config.max_conversation_width, Some(80));
-    let mut wide_term = Terminal::new(TestBackend::new(160, 30)).unwrap();
     wide_term.draw(|f| draw(f, &state)).unwrap();
     assert_eq!(state.composer_width.get(), 78); // 80 - 2 borders
     let _ = state.handle_slash_command("/width off");
+    assert_eq!(state.config.max_conversation_width, Some(0));
+    wide_term.draw(|f| draw(f, &state)).unwrap();
+    assert_eq!(state.composer_width.get(), 158); // full 160 - 2 borders
+    let _ = state.handle_slash_command("/width auto");
     assert_eq!(state.config.max_conversation_width, None);
 
     // 5. System prompt includes the active model identifier.

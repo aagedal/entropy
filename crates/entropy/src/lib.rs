@@ -59,7 +59,7 @@ pub use chat::{
 };
 pub use checkpoint::{CheckpointRecorder, RestoreReport, TurnCheckpoint};
 pub use config::{
-    CompactionConfig, CustomToolConfig, EntropyConfig, LoadedConfig, McpOAuthConfig,
+    CompactionConfig, CustomToolConfig, DEFAULT_MAX_CONVERSATION_WIDTH, EntropyConfig, LoadedConfig, McpOAuthConfig,
     McpServerConfig, ModesConfig, OracleConfig, ProfileConfig, ProjectConfigSplit,
     ResolvedEndpointConfig, SubagentConfig, TrustedWorkspaceEntry, WORKSPACE_GENERAL_TRUST_DIGEST,
     WebSearchConfig, WebSearchProviderKind, WorkspaceTrustStatus, WorkspaceTrustStore,

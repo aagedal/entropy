@@ -1693,6 +1693,9 @@ pub enum Overlay {
     Skills {
         items: Vec<Skill>,
         selected: usize,
+        /// When `Some(scroll)`, renders the selected skill's full Markdown instructions in a
+        /// scrollable reader view so users can inspect it before activating.
+        detail_scroll: Option<usize>,
     },
     Themes {
         selected: usize,
@@ -4131,7 +4134,40 @@ impl AppState {
         self.overlay = Some(Overlay::Skills {
             items: self.skills.clone(),
             selected: 0,
+            detail_scroll: None,
         });
+    }
+
+    pub fn open_skill_reader(&mut self, query: &str) {
+        self.refresh_skills();
+        let needle = query.trim().trim_start_matches('/');
+        if needle.is_empty() {
+            self.overlay = Some(Overlay::Skills {
+                items: self.skills.clone(),
+                selected: 0,
+                detail_scroll: (!self.skills.is_empty()).then_some(0),
+            });
+            return;
+        }
+        let slug = entropy::skills::slugify(needle);
+        let idx = self
+            .skills
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(needle) || s.name == slug);
+        if let Some(selected) = idx {
+            self.overlay = Some(Overlay::Skills {
+                items: self.skills.clone(),
+                selected,
+                detail_scroll: Some(0),
+            });
+        } else {
+            self.push_notice(
+                format!(
+                    "No discovered skill named `{needle}`. Run `/skills` to browse available skills."
+                ),
+                true,
+            );
+        }
     }
 
     /// Opens the live-preview interactive `/theme` palette picker, remembering the active theme so
@@ -4298,6 +4334,133 @@ impl AppState {
         self.push_notice(format!("Switched model to `{}`.", model.id), false);
     }
 
+    /// Sets or resets a session context window override (`None` restores the backend-detected
+    /// default). Requested sizes are floored at `4,096` tokens and clamped so they never exceed
+    /// the active model's known capability (`max_context_window`).
+    pub fn apply_context_window_override(&mut self, requested: Option<u64>) -> (u64, String) {
+        const MIN_CTX: u64 = 4_096;
+        let detected = self.connection.detected_context_window();
+        let max_cap = self.connection.max_context_window_capability();
+
+        let Some(raw) = requested else {
+            let restored = detected.unwrap_or(crate::connect::DEFAULT_CONTEXT_WINDOW);
+            self.connection.context_window = restored;
+            self.usage_size = restored;
+            let label = crate::ui::format::fmt_tokens(restored);
+            let msg = if detected.is_some() {
+                format!("Context window reset to backend default ({label} tokens).")
+            } else {
+                format!("Context window reset to default ({label} tokens).")
+            };
+            return (restored, msg);
+        };
+
+        let floor = max_cap.map_or(MIN_CTX, |c| MIN_CTX.min(c).max(1));
+        let mut target = raw.max(floor);
+        let mut notes: Vec<String> = Vec::new();
+        if raw < floor {
+            let floor_lbl = crate::ui::format::fmt_tokens(floor);
+            notes.push(format!("raised to minimum {floor_lbl}"));
+        }
+        if let Some(cap) = max_cap
+            && target > cap
+        {
+            let cap_lbl = crate::ui::format::fmt_tokens(cap);
+            let req_lbl = crate::ui::format::fmt_tokens(target);
+            target = cap;
+            notes.push(format!(
+                "clamped from {req_lbl} to model max capability ({cap_lbl})"
+            ));
+        }
+
+        self.connection.context_window = target;
+        self.usage_size = target;
+
+        if let Some(det) = detected
+            && target > det
+        {
+            let det_lbl = crate::ui::format::fmt_tokens(det);
+            if self.connection.is_llama_server() {
+                notes.push(format!(
+                    "llama-server currently reports a {det_lbl} slot — restart with `llama-server -c {target}` to raise the server limit"
+                ));
+            } else if self.connection.is_ollama() {
+                notes.push(format!(
+                    "Ollama's /v1 endpoint uses its loaded context ({det_lbl}) — set `OLLAMA_CONTEXT_LENGTH={target}` or Modelfile `PARAMETER num_ctx {target}` to raise the server limit"
+                ));
+            }
+        }
+
+        let target_lbl = crate::ui::format::fmt_tokens(target);
+        let msg = if notes.is_empty() {
+            format!("Context window set to {target_lbl} tokens ({target}).")
+        } else {
+            format!(
+                "Context window set to {target_lbl} tokens ({target}) — {}.",
+                notes.join("; ")
+            )
+        };
+        (target, msg)
+    }
+
+    /// Steps the active context window up (`delta > 0`) or down (`delta < 0`) through standard
+    /// token-window presets, bounded by `[4_096, max_context_window_capability]`.
+    pub fn step_context_window(&mut self, up: bool) -> (u64, String) {
+        const PRESETS: &[u64] = &[
+            4_096, 8_192, 16_384, 32_768, 65_536, 131_072, 200_000, 262_144, 524_288, 1_048_576,
+        ];
+        let cur = self.connection.context_window;
+        let max_cap = self.connection.max_context_window_capability();
+        let next = if up {
+            let candidate = PRESETS
+                .iter()
+                .copied()
+                .find(|&p| p > cur)
+                .unwrap_or(cur);
+            match max_cap {
+                Some(cap) if cur >= cap => cap,
+                Some(cap) => candidate.min(cap),
+                None => candidate,
+            }
+        } else {
+            PRESETS
+                .iter()
+                .rev()
+                .copied()
+                .find(|&p| p < cur)
+                .unwrap_or(4_096)
+        };
+        self.apply_context_window_override(Some(next))
+    }
+
+}
+
+/// Parses a human-friendly context window size (`"32k"`, `"128k"`, `"1m"`, `"65536"`, `"131_072"`).
+pub fn parse_context_window_arg(raw: &str) -> Option<u64> {
+    let cleaned: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|&c| c != '_' && c != ',')
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if let Some(m_str) = cleaned.strip_suffix('m') {
+        let m: f64 = m_str.trim().parse().ok()?;
+        if !m.is_finite() || m <= 0.0 || m > 128.0 {
+            return None;
+        }
+        return Some((m * 1_048_576.0).round() as u64);
+    }
+    if let Some(k_str) = cleaned.strip_suffix('k') {
+        let k: f64 = k_str.trim().parse().ok()?;
+        if !k.is_finite() || k <= 0.0 || k > 131_072.0 {
+            return None;
+        }
+        return Some((k * 1_024.0).round() as u64);
+    }
+    cleaned.parse::<u64>().ok().filter(|&n| n > 0)
 }
 
 /// Formats a duration in milliseconds compactly (`320ms`, `4.2s`, `1m 12s`).

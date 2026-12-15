@@ -23,6 +23,11 @@ use crate::models::{
 };
 use crate::sandbox::SandboxMode;
 
+/// Default maximum column width for the main conversation area (transcript, banners, and prompt
+/// composer) on wide terminals when `max_conversation_width` is unset. Set `max_conversation_width = 0`
+/// (or run `/width off`) for unbounded full terminal width.
+pub const DEFAULT_MAX_CONVERSATION_WIDTH: u16 = 120;
+
 const DEFAULT_SUBAGENT_MAX_STEPS: usize = crate::subagent::MAX_SUBAGENT_STEPS;
 const DEFAULT_SUBAGENT_MAX_TOKENS: u64 = 196_608;
 const DEFAULT_SUBAGENT_MAX_DURATION_SECS: u64 =
@@ -879,8 +884,9 @@ pub struct EntropyConfig {
     /// Persisted TUI theme preset (`dark` | `tokyo` | `catppuccin` | `gruvbox` | `synthwave` | `light` | `ansi` | `mono`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
-    /// Optional maximum column width for the conversation transcript and composer on wide
-    /// terminals (clamped to `>= 40` columns; unset uses the full terminal width).
+    /// Optional maximum column width for the conversation transcript, banners, and composer on wide
+    /// terminals (`None` defaults to `120` cols; `Some(0)` uses unbounded full terminal width;
+    /// positive values are clamped to `>= 40` columns).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_conversation_width: Option<u16>,
     /// Map macOS Option-composed characters (`π`, `µ`, `®`, `∫`, `ƒ`, `∂`) to Alt shortcuts.
@@ -2394,6 +2400,18 @@ impl EntropyConfig {
 
     pub fn sandbox_mode(&self) -> Option<SandboxMode> {
         self.sandbox.as_deref().and_then(SandboxMode::parse)
+    }
+
+    /// Effective column cap for the main conversation area (`Some(cols)` when capped, `None` when
+    /// explicitly set to `0` for unbounded full terminal width). Defaults to
+    /// `Some(DEFAULT_MAX_CONVERSATION_WIDTH)` (120 cols) so the transcript, warning banners, and
+    /// prompt composer stay comfortable to read on ultra-wide terminals.
+    pub fn effective_max_conversation_width(&self) -> Option<u16> {
+        match self.max_conversation_width {
+            Some(0) => None,
+            Some(cols) => Some(cols.max(40)),
+            None => Some(DEFAULT_MAX_CONVERSATION_WIDTH),
+        }
     }
 
     /// Returns whether macOS Option-composed characters (`π`, `µ`, `®`, `∫`, `ƒ`, `∂`) should

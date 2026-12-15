@@ -847,7 +847,11 @@ fn inline_approval_feedback_two_step_session_delete_grapheme_composer_and_backsl
     state.overlay = None;
 
     // 4. `q` closes Overlay::Skills.
-    state.overlay = Some(Overlay::Skills { items: Vec::new(), selected: 0 });
+    state.overlay = Some(Overlay::Skills {
+        items: Vec::new(),
+        selected: 0,
+        detail_scroll: None,
+    });
     input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), &tx);
     assert!(state.overlay.is_none());
 
@@ -1579,6 +1583,183 @@ fn context_overlay_stays_open_on_navigation_clears_screen_selection_and_cli_flag
         Cli::try_parse_from(["entropy", "--minimal", "--no-edits"]).is_err(),
         "--minimal must conflict with --no-edits"
     );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn skills_reader_and_bounded_context_overrides_work_end_to_end() {
+    let root = std::env::temp_dir().join(format!(
+        "entropy-skills-ctx-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let skill_dir_a = root.join(".entropy/skills/audit");
+    let skill_dir_b = root.join(".entropy/skills/deploy");
+    std::fs::create_dir_all(&skill_dir_a).unwrap();
+    std::fs::create_dir_all(&skill_dir_b).unwrap();
+    std::fs::write(
+        skill_dir_a.join("SKILL.md"),
+        "---\nname: audit\ndescription: \"Security audit checklist\"\n---\n\n# Audit\n\n1. Check auth\x1b[31mred\x1b[0m\n2. Check inputs\n",
+    )
+    .unwrap();
+    std::fs::write(
+        skill_dir_b.join("SKILL.md"),
+        "---\nname: deploy\ndescription: \"Release checklist\"\n---\n\nRun tests before tagging.\n",
+    )
+    .unwrap();
+
+    let project_id = project_id_for_path(&root);
+    let store = ChatStore::at(root.join("sessions"));
+    let conn = Connection {
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        api_key: String::new(),
+        model: "qwen3-32b".into(),
+        context_window: 65_536,
+        available_models: vec![
+            entropy::ModelInfo::new("qwen3-32b", Some(65_536))
+                .with_max_context_window(Some(262_144)),
+        ],
+        source_label: "llama-server".into(),
+        profile: None,
+        provider: Some("llama-server".into()),
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: ReasoningEffort::Auto,
+        first_step_effort: None,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        auto_detected: false,
+        startup_warning: None,
+    };
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new(&project_id),
+    );
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. `/skills` -> Space opens scrollable reader, Down scrolls, `]` switches skill, Esc returns to list.
+    state.skills = entropy::skills::discover_in(Some(&root), &[]);
+    state.overlay = Some(Overlay::Skills {
+        items: state.skills.clone(),
+        selected: 0,
+        detail_scroll: None,
+    });
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Skills {
+            selected: 0,
+            detail_scroll: Some(0),
+            ..
+        })
+    ));
+
+    // Render reader view and ensure instructions render cleanly without leaking ANSI escapes.
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(100, 28)).unwrap();
+    term.draw(|f| crate::ui::draw(f, &state)).unwrap();
+    let buf = term.backend().buffer().clone();
+    let reader_screen: String = (0..buf.area.height)
+        .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        reader_screen.contains("Skill · /audit") && reader_screen.contains("Check auth"),
+        "expected rendered skill reader:\n{reader_screen}"
+    );
+    assert!(
+        !reader_screen.contains('\x1b'),
+        "ANSI escape leaked into skill reader:\n{reader_screen:?}"
+    );
+
+    state.overlay_max_scroll.set(12);
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Skills {
+            detail_scroll: Some(1),
+            ..
+        })
+    ));
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE), &tx);
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Skills {
+            selected: 1,
+            detail_scroll: Some(0),
+            ..
+        })
+    ));
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(
+        matches!(
+            state.overlay,
+            Some(Overlay::Skills {
+                selected: 1,
+                detail_scroll: None,
+                ..
+            })
+        ),
+        "Esc inside skill reader must return to skills list"
+    );
+    // Right arrow opens reader for selected skill (`deploy`), Enter inserts `/deploy `.
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &tx);
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Skills {
+            selected: 1,
+            detail_scroll: Some(0),
+            ..
+        })
+    ));
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(state.overlay.is_none());
+    assert_eq!(state.composer.text, "/deploy ");
+
+    // 2. Bounded `/context <size|auto>` overrides & `[` / `]` / `a` modal keys.
+    let _ = state.handle_slash_command("/context 32k");
+    assert_eq!(state.connection.context_window, 32_768);
+    assert_eq!(state.usage_size, 32_768);
+
+    // Requesting above model max capability (`262_144`) clamps to `262_144` and includes server hint.
+    let _ = state.handle_slash_command("/context 1m");
+    assert_eq!(state.connection.context_window, 262_144);
+    let last_notice = state.notices.last().map(|n| n.text.as_str()).unwrap_or("");
+    assert!(
+        last_notice.contains("clamped") && last_notice.contains("llama-server -c 262144"),
+        "expected capability clamp + llama-server hint, got: {last_notice}"
+    );
+
+    // `/context auto` restores backend-detected default (`65_536`).
+    let _ = state.handle_slash_command("/context auto");
+    assert_eq!(state.connection.context_window, 65_536);
+
+    // Inside `/context` overlay: `]` steps up bounded by 262_144, `[` steps down, `a` resets.
+    let _ = state.handle_slash_command("/context");
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE), &tx);
+    assert_eq!(state.connection.context_window, 131_072);
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE), &tx);
+    assert_eq!(state.connection.context_window, 200_000);
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE), &tx);
+    assert_eq!(state.connection.context_window, 262_144);
+    // Stepping up again must never exceed model capability.
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE), &tx);
+    assert_eq!(state.connection.context_window, 262_144);
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), &tx);
+    assert_eq!(state.connection.context_window, 65_536);
 
     let _ = std::fs::remove_dir_all(&root);
 }

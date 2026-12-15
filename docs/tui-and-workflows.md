@@ -26,9 +26,9 @@
 - **Workspace switching (`/cd <dir>`)**: Switch project directories mid-session with directory autocomplete and full security-boundary isolation (resets workspace trust, approvals, and workspace-scoped MCP/LSP servers).
 - **Inspect & copy**:
   - `/status`: Tabbed status overview with quick hotkeys (`[p]` provider, `[m]` model, `[t]` theme, `[e]` edit config with live hot-reload).
-  - `/context`: Stacked-bar token breakdown modal.
+  - `/context`: Stacked-bar token breakdown modal (with `[` / `]` / `a` or `/context <size|auto>` for capability-bounded context window overrides).
   - `/copy` (`Alt+C` / `F5`) & mouse drag/double/triple-click selection for copying messages, code blocks, or tool outputs.
-  - `/width <cols|off>`: Constrain or uncap the reading column width; `/update [check|<tag>|--force]`: Check for or install verified releases.
+  - `/width <cols|auto|off>`: Adjust the main conversation column width cap (defaults to `120` cols on wide terminals; `/width off` for full width); `/update [check|<tag>|--force]`: Check for or install verified releases.
   - `--inline`: Launch in inline viewport mode preserving native terminal scrollback (`Opt+R` / `Alt+R` / `F4` opens a plain native-scrollback dump in alt-screen mode or toggles borderless raw mode under `--inline`).
 
 ---

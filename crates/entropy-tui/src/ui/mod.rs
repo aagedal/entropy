@@ -151,12 +151,13 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         && !split_diff_active
         && area.width >= 110
         && area.height >= 10;
-    // Optional `max_conversation_width` centers the conversation column (transcript + composer +
-    // inline strips) on ultra-wide terminals while keeping header/footer full-width.
+    // Center the conversation column (transcript + warning/error banners + composer + inline
+    // strips) on wide terminals (defaults to 120 cols; `/width off` or `max_conversation_width = 0`
+    // uses the full terminal width) while keeping header/footer full-width.
     let conv_col = if !split_diff_active
         && !subagent_sidebar_active
         && !state.inline_mode
-        && let Some(cap) = state.config.max_conversation_width
+        && let Some(cap) = state.config.effective_max_conversation_width()
     {
         let w = cap.max(40).min(area.width);
         let x = area.x + (area.width.saturating_sub(w)) / 2;
