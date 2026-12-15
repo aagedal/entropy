@@ -712,7 +712,7 @@ async fn run_turn_inner(
                 .find(|m| m["role"].as_str() == Some("user"))
         {
             let prompt_text =
-                crate::chat::user_message_title_source(last_user).unwrap_or_default();
+                crate::chat::user_message_title_source(&last_user["content"]).unwrap_or_default();
             match hooks.run_user_prompt(&prompt_text, stopped.clone()).await {
                 crate::hooks::UserPromptHookOutcome::Cancelled => {
                     drain_and_close_pending(
@@ -727,18 +727,24 @@ async fn run_turn_inner(
                     return Ok(());
                 }
                 crate::hooks::UserPromptHookOutcome::Block { reason } => {
-                    let msg = format!("Blocked by hook: {reason}");
+                    let masked_reason = secret_masker.mask(&reason);
+                    let msg = format!("Blocked by hook: {masked_reason}");
                     sink.emit(HarnessEvent::Notice {
                         chat: chat.id.clone(),
                         text: msg.clone(),
                     });
                     let assistant_msg = json!({ "role": "assistant", "content": msg });
-                    chat.messages.push(assistant_msg.clone());
-                    sink.emit(HarnessEvent::Message {
-                        chat: chat.id.clone(),
-                        message: assistant_msg,
-                    });
-                    cfg.store.save_async(chat).await?;
+                    append_and_save(sessions, sink.as_ref(), &cfg.store, chat, assistant_msg)
+                        .await?;
+                    drain_and_close_pending(
+                        sessions,
+                        sink.as_ref(),
+                        &cfg.store,
+                        chat,
+                        &mut steer_rx,
+                        &mut follow_up_rx,
+                    )
+                    .await;
                     return Ok(());
                 }
                 crate::hooks::UserPromptHookOutcome::Allow { extra_context } => {
@@ -820,8 +826,17 @@ async fn run_turn_inner(
                         }
                         PreToolHookOutcome::Allow => {
                             if item.call.name == "tasks" {
-                                replayed += 1;
-                                super::run_tasks_tool(chat, &item.call.arguments, sink.as_ref())
+                                if cfg.minimal_context || cfg.non_interactive {
+                                    interrupted_other += 1;
+                                    interrupted_tool_receipt(&item.call.name, policy)
+                                } else {
+                                    replayed += 1;
+                                    super::run_tasks_tool(
+                                        chat,
+                                        &item.call.arguments,
+                                        sink.as_ref(),
+                                    )
+                                }
                             } else {
                                 replayed += 1;
                                 let t0 = Instant::now();

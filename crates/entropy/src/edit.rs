@@ -100,9 +100,24 @@ impl MatchStrategy {
 /// like `36:km|` are cleanly separated from line numbers at both visual and BPE-token levels.
 const HASH_ALPHABET: &[u8; 16] = b"zpmqvrwsnktxjbyh";
 
-/// Computes a deterministic 2-letter content hash for a single line (ignoring trailing `\r`),
-/// used by [`EditMode::Hashline`] to anchor edits without verbatim block regurgitation.
-pub fn line_content_hash(line: &str) -> String {
+/// Zero-allocation 2-letter ASCII content hash for a single line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LineHash([u8; 2]);
+
+impl LineHash {
+    pub(crate) fn as_str(&self) -> &str {
+        // SAFETY/INVARIANT: both bytes come from ASCII `HASH_ALPHABET`.
+        std::str::from_utf8(&self.0).unwrap_or("zz")
+    }
+}
+
+impl std::fmt::Display for LineHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub(crate) fn line_content_hash_raw(line: &str) -> LineHash {
     let trimmed_cr = line.strip_suffix('\r').unwrap_or(line);
     // 32-bit FNV-1a folded into 8 bits (256 buckets, 2 lowercase letters from HASH_ALPHABET).
     let mut h: u32 = 0x811c_9dc5;
@@ -111,18 +126,26 @@ pub fn line_content_hash(line: &str) -> String {
         h = h.wrapping_mul(0x0100_0193);
     }
     let byte = ((h >> 16) ^ (h >> 8) ^ h) as u8;
-    let hi = HASH_ALPHABET[(byte >> 4) as usize] as char;
-    let lo = HASH_ALPHABET[(byte & 0x0f) as usize] as char;
-    let mut out = String::with_capacity(2);
-    out.push(hi);
-    out.push(lo);
-    out
+    LineHash([
+        HASH_ALPHABET[(byte >> 4) as usize],
+        HASH_ALPHABET[(byte & 0x0f) as usize],
+    ])
+}
+
+/// Computes a deterministic 2-letter content hash for a single line (ignoring trailing `\r`),
+/// used by [`EditMode::Hashline`] to anchor edits without verbatim block regurgitation.
+pub fn line_content_hash(line: &str) -> String {
+    line_content_hash_raw(line).as_str().to_string()
 }
 
 /// Formats one line in hashline representation: `{line_no}:{hash}|{line}`.
 pub fn format_hashline(line_no: usize, line: &str) -> String {
     let clean = line.strip_suffix('\r').unwrap_or(line);
-    format!("{line_no}:{}|{clean}", line_content_hash(clean))
+    let hash = line_content_hash_raw(clean);
+    let mut out = String::with_capacity(clean.len() + 12);
+    use std::fmt::Write as _;
+    let _ = write!(out, "{line_no}:{hash}|{clean}");
+    out
 }
 
 /// Parses a hashline anchor such as `"42:km"`, `"L42:km"`, or `"42:km|fn foo()"`, returning
@@ -199,7 +222,7 @@ fn find_unique_nearby_hash(
     let hi = (target_1based.saturating_add(radius)).min(lines.len());
     let mut found: Option<usize> = None;
     for ln in lo..=hi {
-        if line_content_hash(&lines[ln - 1]) == expected_hash {
+        if line_content_hash_raw(&lines[ln - 1]).as_str() == expected_hash {
             if found.is_some() {
                 // Ambiguous hash within window — refuse to guess.
                 return None;
@@ -232,7 +255,14 @@ pub fn apply_hashline_edits(
     if specs.is_empty() {
         return Err(format!("{display_path}: `edits` must contain at least one hunk"));
     }
-    let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let crlf_lines = text.matches("\r\n").count();
+    let total_lf = text.bytes().filter(|&b| b == b'\n').count();
+    let lf_only_lines = total_lf.saturating_sub(crlf_lines);
+    let line_ending = if crlf_lines > lf_only_lines {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let had_trailing_newline = text.ends_with('\n');
     let mut lines: Vec<String> = if text.is_empty() {
         Vec::new()
@@ -284,7 +314,7 @@ pub fn apply_hashline_edits(
 
         let start_ln = if raw_start_ln >= 1
             && raw_start_ln <= orig_total_lines
-            && line_content_hash(&lines[raw_start_ln - 1]) == start_hash
+            && line_content_hash_raw(&lines[raw_start_ln - 1]).as_str() == start_hash
         {
             raw_start_ln
         } else if let Some(reloc) =
@@ -301,7 +331,7 @@ pub fn apply_hashline_edits(
                     !orig_t.is_empty() && orig_t == nt
                 });
             if orig_matches_new {
-                let actual_start = line_content_hash(&lines[raw_start_ln - 1]);
+                let actual_start = line_content_hash_raw(&lines[raw_start_ln - 1]);
                 return Err(format!(
                     "{display_path} hunk #{}: stale hash for line {raw_start_ln} (expected `{raw_start_ln}:{start_hash}`, actual `{raw_start_ln}:{actual_start}`). Fresh lines:\n{}",
                     idx + 1,
@@ -315,7 +345,7 @@ pub fn apply_hashline_edits(
                 idx + 1
             ));
         } else {
-            let actual_start = line_content_hash(&lines[raw_start_ln - 1]);
+            let actual_start = line_content_hash_raw(&lines[raw_start_ln - 1]);
             return Err(format!(
                 "{display_path} hunk #{}: stale hash for line {raw_start_ln} (expected `{raw_start_ln}:{start_hash}`, actual `{raw_start_ln}:{actual_start}`). Fresh lines:\n{}",
                 idx + 1,
@@ -323,7 +353,7 @@ pub fn apply_hashline_edits(
             ));
         };
 
-        let shift = start_ln as isize - raw_start_ln as isize;
+        let shift = start_ln as i128 - raw_start_ln as i128;
         let end_ln = if let Some(raw_end) = spec.end_ref.as_deref().filter(|s| !s.trim().is_empty())
         {
             if spec.after {
@@ -334,33 +364,53 @@ pub fn apply_hashline_edits(
             }
             let (raw_eln, ehash) = parse_hashline_ref(raw_end)
                 .map_err(|e| format!("{display_path} hunk #{}: {e}", idx + 1))?;
-            let shifted_eln = (raw_eln as isize + shift).max(1) as usize;
+            let shifted_i128 = raw_eln as i128 + shift;
+            let shifted_eln = if shifted_i128 < 1 {
+                0
+            } else {
+                usize::try_from(shifted_i128).unwrap_or(usize::MAX)
+            };
             if shifted_eln >= start_ln
                 && shifted_eln <= orig_total_lines
-                && line_content_hash(&lines[shifted_eln - 1]) == ehash
+                && line_content_hash_raw(&lines[shifted_eln - 1]).as_str() == ehash
             {
                 shifted_eln
             } else if raw_eln >= start_ln
                 && raw_eln <= orig_total_lines
-                && line_content_hash(&lines[raw_eln - 1]) == ehash
+                && line_content_hash_raw(&lines[raw_eln - 1]).as_str() == ehash
             {
                 raw_eln
-            } else if let Some(reloc_end) =
-                find_unique_nearby_hash(&lines, shifted_eln, &ehash, RELOCATE_RADIUS)
-                    .filter(|&ln| ln >= start_ln)
+            } else if shifted_eln >= 1
+                && let Some(reloc_end) =
+                    find_unique_nearby_hash(&lines, shifted_eln, &ehash, RELOCATE_RADIUS)
+                        .filter(|&ln| ln >= start_ln)
             {
                 reloc_end
             } else if raw_eln < start_ln || raw_eln > orig_total_lines {
+                if shift != 0 && shifted_eln >= start_ln && shifted_eln <= orig_total_lines {
+                    let actual_end = line_content_hash_raw(&lines[shifted_eln - 1]);
+                    return Err(format!(
+                        "{display_path} hunk #{}: stale hash for end line {shifted_eln} (expected `{shifted_eln}:{ehash}`, actual `{shifted_eln}:{actual_end}`). Fresh lines:\n{}",
+                        idx + 1,
+                        format_nearby(shifted_eln)
+                    ));
+                }
                 return Err(format!(
                     "{display_path} hunk #{}: end line {raw_eln} is out of range ({start_ln}..={orig_total_lines})",
                     idx + 1
                 ));
             } else {
-                let actual_end = line_content_hash(&lines[raw_eln - 1]);
+                let report_ln =
+                    if shift != 0 && shifted_eln >= start_ln && shifted_eln <= orig_total_lines {
+                        shifted_eln
+                    } else {
+                        raw_eln
+                    };
+                let actual_end = line_content_hash_raw(&lines[report_ln - 1]);
                 return Err(format!(
-                    "{display_path} hunk #{}: stale hash for end line {raw_eln} (expected `{raw_eln}:{ehash}`, actual `{raw_eln}:{actual_end}`). Fresh lines:\n{}",
+                    "{display_path} hunk #{}: stale hash for end line {report_ln} (expected `{report_ln}:{ehash}`, actual `{report_ln}:{actual_end}`). Fresh lines:\n{}",
                     idx + 1,
-                    format_nearby(raw_eln)
+                    format_nearby(report_ln)
                 ));
             }
         } else {
@@ -373,19 +423,30 @@ pub fn apply_hashline_edits(
                     .take(3)
                     .collect();
                 if next_non_empty.len() >= 2 {
+                    let has_substantive_line = next_non_empty[..2].iter().any(|(_, t)| {
+                        t.len() >= 4 && t.chars().any(char::is_alphanumeric)
+                    });
                     let rep_tail_trimmed: Vec<&str> = replacement_lines[1..]
                         .iter()
                         .map(|s| s.trim())
                         .filter(|s| !s.is_empty())
                         .collect();
-                    let first_two_dup = next_non_empty[..2]
-                        .iter()
-                        .all(|(_, t)| rep_tail_trimmed.contains(t));
+                    // Require an ordered, distinct subsequence match of the next two lines so
+                    // repeated closing delimiters (e.g. two `}` lines) do not trigger false hits.
+                    let first_two_dup = has_substantive_line
+                        && rep_tail_trimmed
+                            .iter()
+                            .position(|&t| t == next_non_empty[0].1)
+                            .is_some_and(|first_pos| {
+                                rep_tail_trimmed[first_pos + 1..]
+                                    .iter()
+                                    .any(|&t| t == next_non_empty[1].1)
+                            });
                     if first_two_dup {
                         let suggest_ln = next_non_empty.last().map_or(start_ln + 1, |(ln, _)| *ln);
                         let suggest_ref = format!(
                             "{suggest_ln}:{}",
-                            line_content_hash(&lines[suggest_ln - 1])
+                            line_content_hash_raw(&lines[suggest_ln - 1])
                         );
                         return Err(format!(
                             "{display_path} hunk #{}: `end_ref` was omitted, so only line {start_ln} would be replaced while your `new_string` duplicates lines immediately after it. Pass `end_ref` (e.g. `{suggest_ref}`) to replace the full block. Fresh lines:\n{}",
@@ -408,20 +469,39 @@ pub fn apply_hashline_edits(
     }
 
     // Check for overlapping ranges across multi-hunk batches.
+    // Track the furthest active replacement span independently of `after: true` hunks so an
+    // insertion sorted between two overlapping replacements cannot hide the overlap, and reject
+    // any `after: true` insertion whose target falls strictly inside a multi-line replacement.
     let mut by_pos: Vec<(usize, usize, bool)> = resolved
         .iter()
         .map(|h| (h.start_idx, h.end_excl, h.after))
         .collect();
     by_pos.sort_by_key(|&(s, e, after)| (s, after, e));
-    for w in by_pos.windows(2) {
-        let (s1, e1, a1) = w[0];
-        let (s2, _e2, a2) = w[1];
-        if !a1 && !a2 && s2 < e1 {
+    let mut max_replace: Option<(usize, usize)> = None;
+    for &(s, e, after) in &by_pos {
+        if !after {
+            if let Some((s1, e1)) = max_replace
+                && s < e1
+            {
+                return Err(format!(
+                    "{display_path}: overlapping hashline edit ranges (lines {}..={} and starting at line {})",
+                    s1 + 1,
+                    e1,
+                    s + 1
+                ));
+            }
+            if max_replace.is_none_or(|(_, e1)| e > e1) {
+                max_replace = Some((s, e));
+            }
+        } else if let Some((s1, e1)) = max_replace
+            && s >= s1
+            && s + 1 < e1
+        {
             return Err(format!(
-                "{display_path}: overlapping hashline edit ranges (lines {}..={} and starting at line {})",
+                "{display_path}: hashline `after` insertion at line {} falls inside replaced range (lines {}..={})",
+                s + 1,
                 s1 + 1,
-                e1,
-                s2 + 1
+                e1
             ));
         }
     }
@@ -531,7 +611,7 @@ pub fn apply_hashline_edits(
         None
     };
 
-    let diff = unified_diff(display_path, text, &updated, 2, 12_000);
+    let diff = unified_diff(display_path, text, &updated, 2, 160);
     Ok(EditOutcome {
         updated,
         replacements: specs.len(),
@@ -1201,16 +1281,16 @@ fn apply_indented_spans(
         } else {
             new_indent
         };
-        let mut rendered = Vec::with_capacity(new_lines.len());
-        for line in &new_lines {
-            if line.trim().is_empty() {
-                rendered.push(String::new());
-            } else {
+        for (line_idx, line) in new_lines.iter().enumerate() {
+            if line_idx > 0 {
+                out.push_str(eol);
+            }
+            if !line.trim().is_empty() {
                 let dedented = strip_indent(line, base_indent);
-                rendered.push(format!("{file_indent}{dedented}"));
+                out.push_str(file_indent);
+                out.push_str(dedented);
             }
         }
-        out.push_str(&rendered.join(eol));
         if new_has_trailing_nl && !old_has_trailing_nl {
             out.push_str(eol);
         }
@@ -2192,5 +2272,95 @@ mod tests {
         .unwrap();
         assert!(stripped.updated.contains("    let x = 42;\n"));
         assert!(!stripped.updated.contains("2:zm|"));
+    }
+
+    #[test]
+    fn hashline_edits_reject_interleaved_overlaps_preserve_majority_eol_and_allow_closing_braces() {
+        let src = (1..=10)
+            .map(|i| format!("line_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let href = |ln: usize| format!("{ln}:{}", line_content_hash(&format!("line_{ln}")));
+
+        // 1. Overlapping replace ranges separated by an `after: true` hunk must return Err (never panic).
+        let err = apply_hashline_edits(
+            "a.rs",
+            &src,
+            &[
+                HashlineEditSpec {
+                    start_ref: href(1),
+                    end_ref: Some(href(10)),
+                    new_string: "all".into(),
+                    after: false,
+                },
+                HashlineEditSpec {
+                    start_ref: href(3),
+                    end_ref: None,
+                    new_string: "mid".into(),
+                    after: true,
+                },
+                HashlineEditSpec {
+                    start_ref: href(6),
+                    end_ref: Some(href(10)),
+                    new_string: "tail".into(),
+                    after: false,
+                },
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains("overlapping") || err.contains("inside replaced range"), "{err}");
+
+        // 2. An `after: true` hunk strictly inside a multi-line replacement range must return Err.
+        let inner_after_err = apply_hashline_edits(
+            "a.rs",
+            &src,
+            &[
+                HashlineEditSpec {
+                    start_ref: href(2),
+                    end_ref: Some(href(5)),
+                    new_string: "replaced".into(),
+                    after: false,
+                },
+                HashlineEditSpec {
+                    start_ref: href(3),
+                    end_ref: None,
+                    new_string: "inserted".into(),
+                    after: true,
+                },
+            ],
+        )
+        .unwrap_err();
+        assert!(inner_after_err.contains("inside replaced range"), "{inner_after_err}");
+
+        // 3. Majority-LF file with one stray CRLF line stays LF (not converted to CRLF).
+        let mixed = "a\nb\nc\r\nd\ne\n";
+        let mixed_out = apply_hashline_edits(
+            "mixed.txt",
+            mixed,
+            &[HashlineEditSpec {
+                start_ref: format!("2:{}", line_content_hash("b")),
+                end_ref: None,
+                new_string: "B".into(),
+                after: false,
+            }],
+        )
+        .unwrap();
+        assert!(!mixed_out.updated.contains("\r\n"), "should preserve majority LF");
+
+        // 4. Omitted-`end_ref` guard does not falsely reject expanding a statement before two `}` lines.
+        let braces = "fn f() {\n    if ok {\n        do_work();\n    }\n}\n";
+        let brace_out = apply_hashline_edits(
+            "b.rs",
+            braces,
+            &[HashlineEditSpec {
+                start_ref: format!("3:{}", line_content_hash("        do_work();")),
+                end_ref: None,
+                new_string: "        if ready {\n            do_work();\n        }".into(),
+                after: false,
+            }],
+        )
+        .unwrap();
+        assert!(brace_out.updated.contains("if ready {\n"), "{}", brace_out.updated);
     }
 }

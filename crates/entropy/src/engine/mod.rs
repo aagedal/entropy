@@ -14,7 +14,7 @@ pub use sse::{
     StopReason, StreamReply, TokenUsage, consume_sse_event, find_sse_event_end,
     normalize_inline_thinking, read_delta,
 };
-pub(crate) use turn::ensure_unique_call_ids_in_messages;
+pub(crate) use turn::{ensure_unique_call_ids_in_messages, recovery_effort_override};
 pub use turn::run_turn;
 
 use std::future::Future;
@@ -1471,6 +1471,7 @@ fn strip_inline_backticks(line: &str) -> std::borrow::Cow<'_, str> {
     }
     let len = bytes.len();
     let mut out = String::with_capacity(len);
+    let mut failed_lengths = std::collections::HashSet::new();
     let mut i = 0usize;
     let mut text_start = 0usize;
 
@@ -1484,6 +1485,9 @@ fn strip_inline_backticks(line: &str) -> std::borrow::Cow<'_, str> {
             i += 1;
         }
         let tick_count = i - open_start;
+        if failed_lengths.contains(&tick_count) {
+            continue;
+        }
         let mut scan = i;
         let mut closed = None;
         while scan < len {
@@ -1504,6 +1508,8 @@ fn strip_inline_backticks(line: &str) -> std::borrow::Cow<'_, str> {
             out.push_str(&line[text_start..open_start]);
             i = close_end;
             text_start = close_end;
+        } else {
+            failed_lengths.insert(tick_count);
         }
         // Unmatched backtick run: leave it in `line[text_start..]` as literal text.
     }

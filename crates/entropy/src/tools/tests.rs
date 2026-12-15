@@ -4027,5 +4027,30 @@ async fn directory_outline_ranks_referenced_core_modules_before_leaf_files() {
         "expected most-referenced z_core.rs to rank ahead of a_leaf.rs:\n{out}"
     );
 
+    // Binary file with source extension is skipped cleanly and total/offset stay consistent
+    // (`workspace()` already seeds `src/lib.rs`, giving 4 readable source files).
+    std::fs::write(app.join("src/binary.rs"), b"\0\0\0not utf8").unwrap();
+    let out_with_bin = run(&ws, "read", json!({"path": "src", "outline": true})).await;
+    assert!(out_with_bin.contains("4 source files"), "{out_with_bin}");
+    let out_oob = run(&ws, "read", json!({"path": "src", "outline": true, "offset": 5})).await;
+    assert!(out_oob.contains("Error:") && out_oob.contains("only 4"), "{out_oob}");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn grep_prefilter_does_not_drop_matches_for_start_of_text_or_inline_flag_patterns() {
+    let (root, ws) = workspace("grep-prefilter-anchors");
+    let app = root.join("app");
+    std::fs::write(app.join("a.txt"), "first line\ntarget_line\nlast line\n").unwrap();
+
+    for pat in [r"\Atarget_line", r"(?-m)^target_line", r"target_line\z"] {
+        let out = run(&ws, "grep", json!({"pattern": pat})).await;
+        assert!(
+            out.contains("a.txt:2: target_line"),
+            "expected pattern `{pat}` to match line 2, got:\n{out}"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(root);
 }

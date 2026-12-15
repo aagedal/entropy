@@ -743,6 +743,10 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
                     arguments,
                 });
                 cursor = end;
+            } else if content[start + FN_OPEN.len()..end].contains(FN_OPEN) {
+                let after = start + FN_OPEN.len();
+                cleaned.push_str(&content[cursor..after]);
+                cursor = after;
             } else {
                 cleaned.push_str(&content[cursor..end]);
                 cursor = end;

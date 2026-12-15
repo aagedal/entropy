@@ -122,6 +122,9 @@ pub fn clean_ansi_and_cr(raw: &str) -> String {
     // Normalize `\r\n` -> `\n` first, then for bare `\r` progress overwrites keep only the last
     // non-empty frame on each line.
     let normalized = stripped.replace("\r\n", "\n");
+    if !normalized.contains('\r') {
+        return normalized;
+    }
     let mut out = String::with_capacity(normalized.len());
     for (i, line) in normalized.split('\n').enumerate() {
         if i > 0 {

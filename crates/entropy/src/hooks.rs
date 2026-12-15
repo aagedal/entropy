@@ -624,10 +624,13 @@ impl HookRunner {
         timeout: Duration,
         cancel: watch::Receiver<bool>,
     ) -> Option<String> {
-        match self
-            .run_hook_with_timeout(hook, tool_name, path, raw_args, timeout, cancel)
-            .await
-        {
+        let result = self
+            .run_hook_with_timeout(hook, tool_name, path, raw_args, timeout, cancel.clone())
+            .await;
+        if *cancel.borrow() {
+            return None;
+        }
+        match result {
             Ok(out) if out.exit_summary == "exit code 0" => None,
             Ok(out) => {
                 let tail = hook_tail(&out.output);
@@ -686,7 +689,7 @@ pub fn detect_post_edit_check(workspace_root: &Path) -> Option<String> {
 
 fn read_bounded_marker_text(path: &Path) -> Option<String> {
     const MAX_MARKER_BYTES: usize = 256 * 1024;
-    crate::fs_util::read_bounded_utf8(path, MAX_MARKER_BYTES, false).ok()
+    crate::fs_util::read_bounded_utf8(path, MAX_MARKER_BYTES, true).ok()
 }
 
 /// Returns `true` when `post_edit_check` is explicitly set to `"lsp"` (lightweight LSP diagnostics).
