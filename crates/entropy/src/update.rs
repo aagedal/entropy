@@ -1007,6 +1007,7 @@ fn create_unique_staging_dir(prefix: &str) -> anyhow::Result<PathBuf> {
         }
         let suffix = hex::encode(rnd);
         let candidate = base.join(format!("{prefix}-{pid}-{suffix}-{attempt}"));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
