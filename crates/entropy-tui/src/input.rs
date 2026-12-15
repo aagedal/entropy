@@ -2055,11 +2055,17 @@ fn handle_overlay_key(
                                     );
                                     return LoopEffect::None;
                                 }
-                                let spec =
+                                let mut spec =
                                     ConnectionSpec::from_provider_target(&state.config, &opt.kind)
                                         .with_stream_idle_timeout_override(
                                             state.cli_overrides.stream_idle_timeout_secs,
                                         );
+                                if spec.api_key.as_deref().is_none_or(|k| k.trim().is_empty())
+                                    && opt.is_active
+                                    && !state.connection.api_key.trim().is_empty()
+                                {
+                                    spec.api_key = Some(state.connection.api_key.clone());
+                                }
                                 state.connection.connecting = true;
                                 state.pin_after_connect = true;
                                 state.persist_after_connect = false;
@@ -2093,11 +2099,17 @@ fn handle_overlay_key(
                                 .get((*selected).min(filtered_len.saturating_sub(1)))
                                 .map(|p| (*p).clone());
                             if let Some(opt) = chosen {
-                                let spec =
+                                let mut spec =
                                     ConnectionSpec::from_provider_target(&state.config, &opt.kind)
                                         .with_stream_idle_timeout_override(
                                             state.cli_overrides.stream_idle_timeout_secs,
                                         );
+                                if spec.api_key.as_deref().is_none_or(|k| k.trim().is_empty())
+                                    && opt.is_active
+                                    && !state.connection.api_key.trim().is_empty()
+                                {
+                                    spec.api_key = Some(state.connection.api_key.clone());
+                                }
                                 let missing_key = !opt.key_ready
                                     && spec.api_key.as_deref().is_none_or(|k| k.trim().is_empty());
                                 if missing_key {

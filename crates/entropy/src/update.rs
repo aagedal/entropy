@@ -974,7 +974,10 @@ pub async fn perform_update_with_endpoints(
     // Best-effort silent `--version` warm-up on the newly installed executable so OS-level
     // first-launch verification (e.g. macOS `syspolicyd`/XProtect) and disk page caching happen
     // during the update rather than on the user's next interactive launch.
-    if target_os == std::env::consts::OS && !cfg!(test) {
+    if target_os == std::env::consts::OS
+        && ReleaseTarget::current() == Some(target)
+        && !cfg!(test)
+    {
         warmup_installed_binary(&resolved_exe).await;
     }
 
@@ -1012,7 +1015,9 @@ async fn warmup_installed_binary(exe_path: &Path) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let _ = tokio::time::timeout(WARMUP_TIMEOUT, cmd.status()).await;
+    if let Ok(mut child) = crate::tools::spawn_tokio_command(&mut cmd) {
+        let _ = tokio::time::timeout(WARMUP_TIMEOUT, child.wait()).await;
+    }
 }
 
 fn create_unique_staging_dir(prefix: &str) -> anyhow::Result<PathBuf> {

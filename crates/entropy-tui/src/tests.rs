@@ -1931,3 +1931,192 @@ async fn provider_picker_prompts_for_missing_api_key_inline_with_masking_and_pas
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn review_regressions_session_key_carryover_persistence_sanitization_and_context_bounds() {
+    let root = std::env::temp_dir().join(format!(
+        "entropy-review-regressions-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let project_id = project_id_for_path(&root);
+    let store = ChatStore::at(root.join("sessions"));
+    let mut cfg = EntropyConfig::default();
+    cfg.profiles.insert(
+        "proj-only".into(),
+        entropy::ProfileConfig {
+            base_url: Some("http://127.0.0.1:1/v1".into()),
+            api_key_env: Some("ENTROPY_TEST_UNSET_KEY_VAR_998\x1b[31m".into()),
+            model: Some("claude-sonnet-4-5\x1b[32m".into()),
+            ..Default::default()
+        },
+    );
+    let conn = Connection {
+        base_url: "http://127.0.0.1:114340/v1/:11434".into(),
+        api_key: "sk-session-only-key".into(),
+        model: "mega-2m".into(),
+        context_window: 1_048_576,
+        available_models: vec![
+            entropy::ModelInfo::new("mega-2m", Some(1_048_576))
+                .with_max_context_window(Some(2_000_000)),
+        ],
+        source_label: "proj-only".into(),
+        profile: Some("proj-only".into()),
+        provider: Some("anthropic".into()),
+        wire: entropy::WireProtocol::AnthropicMessages,
+        reasoning_effort: ReasoningEffort::Auto,
+        first_step_effort: None,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        api_key_env: Some("ENTROPY_TEST_UNSET_KEY_VAR_998".into()),
+        reachable: true,
+        connecting: false,
+        auto_detected: false,
+        startup_warning: None,
+    };
+    assert!(
+        !conn.is_ollama(),
+        "port 114340 or path :11434 must not be misidentified as Ollama"
+    );
+    let mut ollama_conn = conn.clone();
+    ollama_conn.base_url = "http://127.0.0.1:11434/v1".into();
+    assert!(ollama_conn.is_ollama());
+
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        cfg,
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new(&project_id),
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. Active profile with session-only API key shows key_ready and persists only when profile exists in global config.
+    let opts = state.provider_options();
+    let proj_opt = opts.iter().find(|p| p.target == "proj-only").unwrap();
+    assert!(proj_opt.is_active);
+    assert!(proj_opt.key_ready);
+    assert_eq!(proj_opt.status, "✓ key set");
+
+    let global_cfg_path = root.join("global-config.toml");
+    assert!(
+        !state.persist_global_api_key_to(&global_cfg_path).unwrap(),
+        "project-only profile absent from global config must report false"
+    );
+
+    // When profile exists in global config, persist_global_api_key_to writes its key.
+    std::fs::write(
+        &global_cfg_path,
+        "[profiles.proj-only]\nprovider = \"anthropic\"\n",
+    )
+    .unwrap();
+    assert!(state.persist_global_api_key_to(&global_cfg_path).unwrap());
+    let reloaded = EntropyConfig::load_file(&global_cfg_path).unwrap();
+    assert_eq!(
+        reloaded
+            .profiles
+            .get("proj-only")
+            .and_then(|p| p.api_key.as_deref()),
+        Some("sk-session-only-key")
+    );
+
+    // 2. `/connect` and `/provider <target>` must clear stale `persist_api_key_after_connect`.
+    state.persist_api_key_after_connect = true;
+    let _ = state.handle_slash_command("/connect http://127.0.0.1:8080/v1");
+    assert!(!state.persist_api_key_after_connect);
+    state.persist_api_key_after_connect = true;
+    let _ = state.handle_slash_command("/provider local");
+    assert!(!state.persist_api_key_after_connect);
+
+    // 3. Re-selecting active provider with session-only key in `/provider` carries over its key (does not drop it).
+    state.connection.connecting = false;
+    state.open_providers_overlay();
+    if let Some(Overlay::Providers {
+        items, selected, ..
+    }) = &mut state.overlay
+    {
+        *selected = items
+            .iter()
+            .position(|p| p.target == "proj-only")
+            .unwrap();
+    }
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(
+        state.overlay.is_none(),
+        "Enter on active profile with session key should reconnect directly instead of prompting"
+    );
+    let connected_evt = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+        .await
+        .expect("connect event should arrive")
+        .expect("channel should stay open");
+    match connected_evt {
+        crate::state::TuiEvent::Connected { connection, .. } => {
+            assert_eq!(
+                connection.api_key, "sk-session-only-key",
+                "re-selecting active provider must preserve session-only API key"
+            );
+        }
+        other => panic!("expected TuiEvent::Connected, got {other:?}"),
+    }
+
+    // 4. Inline API key dialog sanitizes ANSI escapes from profile detail/env_var.
+    state.open_providers_overlay();
+    if let Some(Overlay::Providers {
+        items, selected, ..
+    }) = &mut state.overlay
+    {
+        *selected = items
+            .iter()
+            .position(|p| p.target == "proj-only")
+            .unwrap();
+    }
+    let _ = handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+    term.draw(|f| crate::ui::draw(f, &state)).unwrap();
+    let buf = term.backend().buffer();
+    let screen: String = (0..buf.area.height)
+        .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !screen.contains('\x1b'),
+        "ANSI escapes must be sanitized in API key dialog:\n{screen:?}"
+    );
+    state.overlay = None;
+
+    // 5. `parse_context_window_arg` rejects tiny positive decimals that round to 0.
+    assert_eq!(crate::state::parse_context_window_arg("0.0001k"), None);
+    assert_eq!(crate::state::parse_context_window_arg("1e-9m"), None);
+    assert_eq!(crate::state::parse_context_window_arg("64k"), Some(65_536));
+
+    // 6. `step_context_window` reaches capabilities above 1M and handles models smaller than 4k.
+    let (next_up, _) = state.step_context_window(true);
+    assert_eq!(next_up, 2_000_000);
+    state.connection.model = "tiny-2k".into();
+    state.connection.context_window = 2_048;
+    state.connection.available_models = vec![
+        entropy::ModelInfo::new("tiny-2k", Some(2_048)).with_max_context_window(Some(2_048)),
+    ];
+    let (next_down, msg_down) = state.step_context_window(false);
+    assert_eq!(next_down, 2_048);
+    assert!(
+        !msg_down.contains("clamped"),
+        "stepping down on <4k model should not emit a bogus clamp warning: {msg_down}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

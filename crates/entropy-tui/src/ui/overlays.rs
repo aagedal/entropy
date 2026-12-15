@@ -3434,6 +3434,7 @@ fn draw_provider_api_key_prompt(
     let inner_w = inner.width.saturating_sub(2).max(16) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::default());
+    let clean_detail = sanitize_terminal_text(&prompt.option.detail);
     lines.push(Line::from(vec![
         Span::raw(" "),
         Span::styled(
@@ -3445,13 +3446,16 @@ fn draw_provider_api_key_prompt(
         Span::styled(
             format!(
                 "  ·  {}",
-                truncate_display(&prompt.option.detail, inner_w.saturating_sub(14).max(12))
+                truncate_display(&clean_detail, inner_w.saturating_sub(14).max(12))
             ),
             Style::default().fg(c_muted()),
         ),
     ]));
     let env_hint = match prompt.env_var.as_deref() {
-        Some(env) => format!(" Paste your API key below (or export `{env}` in your shell):"),
+        Some(env) => {
+            let clean_env = sanitize_terminal_text(env);
+            format!(" Paste your API key below (or export `{clean_env}` in your shell):")
+        }
         None => " Paste your API key below:".to_string(),
     };
     lines.push(Line::from(Span::styled(
@@ -3465,11 +3469,20 @@ fn draw_provider_api_key_prompt(
         None
     } else if prompt.reveal {
         let clean = sanitize_terminal_text(&prompt.input);
-        let chars: Vec<char> = clean.chars().collect();
-        if chars.len() > field_budget {
-            let tail: String = chars[chars.len() - field_budget.saturating_sub(1)..]
-                .iter()
-                .collect();
+        if clean.width() > field_budget {
+            let tail_budget = field_budget.saturating_sub(1);
+            let mut rev_chars = Vec::new();
+            let mut w = 0usize;
+            for ch in clean.chars().rev() {
+                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if w + cw > tail_budget {
+                    break;
+                }
+                w += cw;
+                rev_chars.push(ch);
+            }
+            rev_chars.reverse();
+            let tail: String = rev_chars.into_iter().collect();
             Some(format!("…{tail}"))
         } else {
             Some(clean)

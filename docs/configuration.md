@@ -139,7 +139,7 @@ enabled = false          # set true to enable by default
 provider = "duckduckgo"  # duckduckgo | searxng | firecrawl | kagi | brave | tavily | exa
 ```
 
-Additional top-level options: `edit_mode` (`"replace"` | `"hashline"`), `minimal_context` (`true`/`false`), `persistent_shell` (`true`/`false`), `web_fetch` (`true`/`false`), `auto_update_check` (`true`/`false`), `macos_option_shortcuts` (`true`/`false`), and `max_conversation_width` (columns).
+Additional top-level options: `edit_mode` (`"replace"` | `"hashline"`), `minimal_context` (`true`/`false`), `persistent_shell` (`true`/`false`), `web_fetch` (`true`/`false`), `auto_update_check` (`true`/`false`), `macos_option_shortcuts` (`true`/`false`), and `max_conversation_width` (columns; defaults to `120`, set `0` for unbounded full width).
 
 ---
 

@@ -47,7 +47,7 @@
 
 - **Hierarchical instructions**: Automatically loads `AGENTS.md` / `CLAUDE.md` top-down from repo root to `cwd` (plus `.entropy/SYSTEM.md`) and lazily injects subdirectory instruction files on first file access.
 - **Project memory (`/memory`, `/learn [focus]`)**: Curates concise durable project notes in `.entropy/MEMORY.md` (capped at 3k chars; 0 tokens when absent).
-- **Skills (`SKILL.md`)**: Progressive-disclosure skill index with on-demand loading and `/` autocomplete. Migrate skills/MCP configs from Claude Code, Codex CLI, Pi, or OpenCode via `/import`.
+- **Skills (`SKILL.md`)**: Progressive-disclosure skill index with on-demand loading, `/` autocomplete, and a scrollable Markdown reader (`/skills` + `Space`/`→`, or `/skills show <name>`). Migrate skills/MCP configs from Claude Code, Codex CLI, Pi, or OpenCode via `/import`.
 - **Custom Markdown agents (`/agent`) & advisor (`/oracle <question>`)**: Define project (`.entropy/agents/*.md`) or global custom agent personas, or query a dedicated `[oracle]` model without switching your active session model.
 - **Multimodal input**: Attach images via `--image <PATH>`, `/attach`, or `Ctrl+V` clipboard paste across all 4 wire adapters.
 - **Context mentions**: Type `@` in the composer for fuzzy workspace file autocomplete plus `@diff`, `@staged`, `@problems`, and `@git:<ref>`.
@@ -59,7 +59,7 @@
 | Shortcut | Action |
 | :--- | :--- |
 | `Shift+Tab` | Toggle Plan / Build mode |
-| `Opt+P` / `Alt+P` *(or `F2`)* | Switch provider / profile (`/provider`) |
+| `Opt+P` / `Alt+P` *(or `F2`)* | Switch provider / profile (`/provider`; prompts inline for missing API keys, `Ctrl+K` to set/rotate key) |
 | `Opt+M` / `Alt+M` *(or `F3`)* | Switch model (`/model`) |
 | `Enter` *(while busy)* | Send mid-turn steer |
 | `Opt+Enter` / `Alt+Enter` | Queue follow-up message *(while busy)* / insert newline *(idle)* |

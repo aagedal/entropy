@@ -838,10 +838,19 @@ pub fn parse_ollama_show_context(body: &Value) -> (Option<u64>, Option<u64>) {
     (configured, max_ctx)
 }
 
+/// Returns `true` when `url` targets Ollama's default port (`:11434`).
+pub fn is_ollama_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    reqwest::Url::parse(trimmed)
+        .or_else(|_| reqwest::Url::parse(&format!("http://{trimmed}")))
+        .is_ok_and(|parsed| parsed.port() == Some(11434))
+}
+
 fn is_ollama_models_response(url: &str, body: &Value) -> bool {
-    if let Ok(parsed) = reqwest::Url::parse(url)
-        && parsed.port() == Some(11434)
-    {
+    if is_ollama_url(url) {
         return true;
     }
     body.get("data")
