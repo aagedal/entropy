@@ -120,11 +120,13 @@ pub fn discover_agents_in(
         let Ok(canon_dir) = std::fs::canonicalize(&dir) else {
             continue;
         };
-        if scope == AgentScope::Project
-            && let Some(ref root) = canon_project_root
-            && !canon_dir.starts_with(root)
-        {
-            continue;
+        if scope == AgentScope::Project {
+            let Some(ref root) = canon_project_root else {
+                continue;
+            };
+            if !canon_dir.starts_with(root) {
+                continue;
+            }
         }
         let Ok(entries) = std::fs::read_dir(&canon_dir) else {
             continue;
@@ -216,7 +218,10 @@ pub fn parse_agent_markdown(
                 }
                 match key.as_str() {
                     "name" => name = Some(val.to_string()),
-                    "description" => description = Some(val.to_string()),
+                    "description" => {
+                        let capped: String = val.chars().take(200).collect();
+                        description = Some(capped);
+                    }
                     "mode" | "isolation" => mode = SubagentMode::parse(val),
                     "profile" => profile = Some(val.to_string()),
                     "model" => model = Some(val.to_string()),

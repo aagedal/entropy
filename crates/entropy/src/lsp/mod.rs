@@ -414,6 +414,10 @@ impl LspClient {
             .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
+        // Strip terminal Program Resume Protocol token and provider API keys before applying
+        // explicit user-configured `[lsp.<name>.env]` overrides.
+        cmd.env_remove("OSC7577_TOKEN");
+        crate::secrets::strip_provider_env(cmd.as_std_mut(), &[]);
         for (k, v) in &cfg.env {
             cmd.env(k, v);
         }
@@ -2118,7 +2122,12 @@ impl LspManager {
                     if !resp.is_null() {
                         let edit = parse_workspace_edit(&resp)?;
                         if !edit.is_empty() {
-                            let edit = normalize_workspace_edit_to_utf16(edit, encoding).await;
+                            let edit = normalize_workspace_edit_to_utf16(
+                                edit,
+                                encoding,
+                                &self.canonical_workspace_root,
+                            )
+                            .await;
                             return Ok(Some(edit));
                         }
                     }
@@ -2215,7 +2224,14 @@ impl LspManager {
         if encoding != PositionEncoding::Utf16 {
             for action in &mut actions {
                 if let Some(edit) = action.edit.take() {
-                    action.edit = Some(normalize_workspace_edit_to_utf16(edit, encoding).await);
+                    action.edit = Some(
+                        normalize_workspace_edit_to_utf16(
+                            edit,
+                            encoding,
+                            &self.canonical_workspace_root,
+                        )
+                        .await,
+                    );
                 }
             }
         }
@@ -2252,7 +2268,12 @@ impl LspManager {
         };
         if let Some(edit_val) = resp.get("edit").filter(|v| !v.is_null()) {
             let edit = parse_workspace_edit(edit_val)?;
-            let edit = normalize_workspace_edit_to_utf16(edit, client.position_encoding()).await;
+            let edit = normalize_workspace_edit_to_utf16(
+                edit,
+                client.position_encoding(),
+                &self.canonical_workspace_root,
+            )
+            .await;
             Ok((!edit.is_empty()).then_some(edit))
         } else {
             Ok(None)
@@ -2531,9 +2552,11 @@ pub fn format_lsp_locations(
                 if !is_foreign_unc_path(&candidate, &canon_root)
                     && let Ok(canon) = std::fs::canonicalize(&candidate)
                     && canon.starts_with(&canon_root)
-                    && std::fs::metadata(&canon)
-                        .is_ok_and(|m| m.is_file() && m.len() <= MAX_LOCATION_PREVIEW_FILE_BYTES)
-                    && let Ok(text) = std::fs::read_to_string(&canon)
+                    && let Ok(text) = crate::fs_util::read_bounded_utf8(
+                        &canon,
+                        MAX_LOCATION_PREVIEW_FILE_BYTES as usize,
+                        false,
+                    )
                 {
                     text.lines().map(str::to_string).collect()
                 } else {
@@ -3837,6 +3860,7 @@ async fn convert_outgoing_range_positions(
 async fn normalize_workspace_edit_to_utf16(
     mut edit: LspWorkspaceEdit,
     encoding: PositionEncoding,
+    canonical_workspace_root: &Path,
 ) -> LspWorkspaceEdit {
     if encoding == PositionEncoding::Utf16 || edit.files.is_empty() {
         return edit;
@@ -3854,7 +3878,16 @@ async fn normalize_workspace_edit_to_utf16(
             *c
         });
         if !text_cache.contains_key(path) {
-            let loaded = read_file_utf8_for_encoding(path).await;
+            let loaded = if is_foreign_unc_path(path, canonical_workspace_root) {
+                None
+            } else {
+                match tokio::fs::canonicalize(&*path).await {
+                    Ok(canon) if canon.starts_with(canonical_workspace_root) => {
+                        read_file_utf8_for_encoding(&canon).await
+                    }
+                    _ => None,
+                }
+            };
             text_cache.insert(path.clone(), loaded);
         }
         let Some(text) = text_cache.get(path).and_then(Option::as_deref) else {
@@ -3986,10 +4019,18 @@ fn apply_lsp_text_edits_with_encoding(
         }
     }
 
-    let mut out = text.to_string();
-    for (s, e, _, new_text) in resolved.into_iter().rev() {
-        out.replace_range(s..e, new_text);
+    let extra_bytes: usize = resolved
+        .iter()
+        .map(|&(s, e, _, new_text)| new_text.len().saturating_sub(e - s))
+        .sum();
+    let mut out = String::with_capacity(text.len().saturating_add(extra_bytes));
+    let mut cursor = 0usize;
+    for (s, e, _, new_text) in resolved {
+        out.push_str(&text[cursor..s]);
+        out.push_str(new_text);
+        cursor = e;
     }
+    out.push_str(&text[cursor..]);
     Ok(out)
 }
 

@@ -1672,26 +1672,7 @@ fn strip_env_and_wrappers(tokens: &[String]) -> &[String] {
                             has_split_string = true;
                             break;
                         }
-                        let arg_bytes = arg.as_bytes();
-                        let takes_val = matches!(
-                            arg,
-                            "-u" | "-c"
-                                | "-C"
-                                | "-a"
-                                | "-p"
-                                | "-P"
-                                | "--unset"
-                                | "--chdir"
-                                | "--argv0"
-                        ) || (!arg.starts_with("--")
-                            && arg_bytes.len() > 2
-                            && arg_bytes[1..arg_bytes.len() - 1]
-                                .iter()
-                                .all(|b| matches!(b, b'i' | b'0' | b'v'))
-                            && matches!(
-                                arg_bytes[arg_bytes.len() - 1],
-                                b'u' | b'c' | b'C' | b'a' | b'p' | b'P'
-                            ));
+                        let takes_val = env_flag_takes_value(arg);
                         scan += 1;
                         if takes_val && scan < tokens.len() {
                             scan += 1;
@@ -1817,10 +1798,7 @@ fn strip_env_and_wrappers(tokens: &[String]) -> &[String] {
                         break;
                     }
                     scan += 1;
-                    if (matches!(arg, "--wait" | "--timeout" | "--conflict-exit-code")
-                        || bundled_short_flag_consumes_next(arg, b"sxeunoFvhV", b"wE"))
-                        && scan < tokens.len()
-                    {
+                    if flock_flag_takes_value(arg) && scan < tokens.len() {
                         scan += 1;
                     }
                 }
@@ -2234,6 +2212,22 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
                                 && flag.len() >= 4
                                 && "--file".starts_with(flag))
                             || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('f'))
+                    }))
+            {
+                return false;
+            }
+            // `git blame --contents <file>` / `-S <revs-file>` / `--ignore-revs-file=<file>` can
+            // read and print arbitrary external host files without approval.
+            if args.first().map(String::as_str) == Some("blame")
+                && (has_external_or_traversal_arg(command, args)
+                    || args.iter().any(|t| {
+                        let flag = t.split('=').next().unwrap_or(t.as_str());
+                        t == "-S"
+                            || (flag.starts_with("--")
+                                && flag.len() >= 4
+                                && ("--contents".starts_with(flag)
+                                    || "--ignore-revs-file".starts_with(flag)))
+                            || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('S'))
                     }))
             {
                 return false;
@@ -4020,8 +4014,21 @@ fn is_dangerous_rm_segment(tokens: &[String]) -> bool {
 }
 
 /// Targets that wipe the entire current working directory or its git repository (`rm -rf .`,
-/// `rm -rf *`, `rm -rf ./*`, `rm -rf .git`, `rm -rf .git/*`, `rm -rf ././.`).
+/// `rm -rf *`, `rm -rf ./*`, `rm -rf .git`, `rm -rf .git/*`, `rm -rf ././.`), including Bash/Zsh
+/// brace expansions like `rm -rf {.,x}`.
 fn is_workspace_wiping_rm_target(raw: &str) -> bool {
+    if !raw.contains('{') {
+        return is_workspace_wiping_rm_target_single(raw);
+    }
+    match expand_brace_candidates(raw, 64, 4) {
+        Some(cands) => cands
+            .iter()
+            .any(|c| is_workspace_wiping_rm_target_single(c)),
+        None => true,
+    }
+}
+
+fn is_workspace_wiping_rm_target_single(raw: &str) -> bool {
     let mut collapsed = String::with_capacity(raw.len());
     let mut prev_slash = false;
     for ch in raw.chars() {
@@ -4046,6 +4053,123 @@ fn is_workspace_wiping_rm_target(raw: &str) -> bool {
         }
     }
     matches!(s, "" | "." | "*") || s.split('/').any(|part| part == ".git")
+}
+
+/// Bounded Bash/Zsh brace expansion for destructive-target inspection (`{a,b}` and `{a..b}`).
+/// Returns `None` (fail closed) when nesting exceeds `max_depth` or expanded candidates exceed
+/// `max_candidates`.
+fn expand_brace_candidates(raw: &str, max_candidates: usize, max_depth: usize) -> Option<Vec<String>> {
+    fn find_first_brace_group(s: &str) -> Option<(usize, usize)> {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'{' {
+                // Skip `${var}` parameter expansion, not brace expansion.
+                if i > 0 && bytes[i - 1] == b'$' {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                let mut depth = 0usize;
+                let mut j = i;
+                while j < bytes.len() {
+                    if bytes[j] == b'{' {
+                        depth += 1;
+                    } else if bytes[j] == b'}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            let inner = &s[start + 1..j];
+                            if has_top_level_comma(inner) || inner.contains("..") {
+                                return Some((start, j));
+                            }
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn has_top_level_comma(inner: &str) -> bool {
+        let mut depth = 0usize;
+        for b in inner.bytes() {
+            match b {
+                b'{' => depth += 1,
+                b'}' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn split_top_level_commas(inner: &str) -> Vec<&str> {
+        let mut parts = Vec::new();
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (idx, b) in inner.bytes().enumerate() {
+            match b {
+                b'{' => depth += 1,
+                b'}' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    parts.push(&inner[start..idx]);
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(&inner[start..]);
+        parts
+    }
+
+    let mut current = vec![raw.to_string()];
+    for _ in 0..max_depth {
+        let mut next = Vec::new();
+        let mut expanded_any = false;
+        for item in &current {
+            if let Some((open, close)) = find_first_brace_group(item) {
+                expanded_any = true;
+                let prefix = &item[..open];
+                let inner = &item[open + 1..close];
+                let suffix = &item[close + 1..];
+                let alts: Vec<&str> = if has_top_level_comma(inner) {
+                    split_top_level_commas(inner)
+                } else if let Some((a, rest)) = inner.split_once("..") {
+                    // Range expression `{start..end[..incr]}`: inspect endpoints.
+                    let b = rest.split_once("..").map_or(rest, |(b, _)| b);
+                    vec![a, b]
+                } else {
+                    vec![inner]
+                };
+                for alt in alts {
+                    if next.len() >= max_candidates {
+                        return None;
+                    }
+                    let mut combined = String::with_capacity(prefix.len() + alt.len() + suffix.len());
+                    combined.push_str(prefix);
+                    combined.push_str(alt);
+                    combined.push_str(suffix);
+                    next.push(combined);
+                }
+            } else {
+                if next.len() >= max_candidates {
+                    return None;
+                }
+                next.push(item.clone());
+            }
+        }
+        current = next;
+        if !expanded_any {
+            return Some(current);
+        }
+    }
+    if current.iter().any(|s| find_first_brace_group(s).is_some()) {
+        return None;
+    }
+    Some(current)
 }
 
 /// Returns `true` when `raw` is a clean literal temporary-directory target under `/tmp/...` or
@@ -4159,6 +4283,16 @@ fn contains_non_tmp_recursive_rm_depth(raw: &str, depth: usize) -> bool {
 }
 
 fn is_critical_system_target(raw: &str) -> bool {
+    if !raw.contains('{') {
+        return is_critical_system_target_single(raw);
+    }
+    match expand_brace_candidates(raw, 64, 4) {
+        Some(cands) => cands.iter().any(|c| is_critical_system_target_single(c)),
+        None => true,
+    }
+}
+
+fn is_critical_system_target_single(raw: &str) -> bool {
     const CRITICAL_TOP_LEVEL_DIRS: &[&str] = &[
         "etc", "usr", "users", "home", "system", "library", "var", "boot", "root",
     ];
@@ -4215,6 +4349,27 @@ fn is_critical_system_target(raw: &str) -> bool {
         || raw.starts_with("../")
         || raw.contains("/../")
         || raw.ends_with("/..")
+}
+
+fn env_flag_takes_value(arg: &str) -> bool {
+    let arg_bytes = arg.as_bytes();
+    matches!(
+        arg,
+        "-u" | "-c" | "-C" | "-a" | "-p" | "-P" | "--unset" | "--chdir" | "--argv0"
+    ) || (!arg.starts_with("--")
+        && arg_bytes.len() > 2
+        && arg_bytes[1..arg_bytes.len() - 1]
+            .iter()
+            .all(|b| matches!(b, b'i' | b'0' | b'v'))
+        && matches!(
+            arg_bytes[arg_bytes.len() - 1],
+            b'u' | b'c' | b'C' | b'a' | b'p' | b'P'
+        ))
+}
+
+fn flock_flag_takes_value(arg: &str) -> bool {
+    matches!(arg, "--wait" | "--timeout" | "--conflict-exit-code")
+        || bundled_short_flag_consumes_next(arg, b"sxeunoFvhV", b"wE")
 }
 
 fn find_env_split_string_flag(tok: &str) -> Option<usize> {
@@ -4414,8 +4569,17 @@ fn extract_embedded_shell_commands(tokens: &[String], herestrings: &[String]) ->
     let mut out = Vec::new();
     if first_base == "env" {
         const SPLIT_PREFIX: &str = "--split-string=";
-        for (i, tok) in tokens.iter().enumerate().skip(1) {
+        let mut i = 1;
+        while i < tokens.len() {
+            let tok = tokens[i].as_str();
             if tok == "--" {
+                break;
+            }
+            if !tok.starts_with('-') {
+                if tok.contains('=') {
+                    i += 1;
+                    continue;
+                }
                 break;
             }
             if tok.eq_ignore_ascii_case("--split-string") {
@@ -4423,6 +4587,7 @@ fn extract_embedded_shell_commands(tokens: &[String], herestrings: &[String]) ->
                     let trailing = tokens.get(i + 2..).unwrap_or(&[]);
                     out.push(reconstruct_env_split_string(embedded, trailing));
                 }
+                break;
             } else if tok.len() >= SPLIT_PREFIX.len()
                 && tok.as_bytes()[..SPLIT_PREFIX.len()]
                     .eq_ignore_ascii_case(SPLIT_PREFIX.as_bytes())
@@ -4430,6 +4595,7 @@ fn extract_embedded_shell_commands(tokens: &[String], herestrings: &[String]) ->
                 let payload = &tok[SPLIT_PREFIX.len()..];
                 let trailing = tokens.get(i + 1..).unwrap_or(&[]);
                 out.push(reconstruct_env_split_string(payload, trailing));
+                break;
             } else if let Some(pos) = find_env_split_string_flag(tok) {
                 let after_s = &tok[1 + pos + 1..];
                 if after_s.is_empty() {
@@ -4441,23 +4607,34 @@ fn extract_embedded_shell_commands(tokens: &[String], herestrings: &[String]) ->
                     let trailing = tokens.get(i + 1..).unwrap_or(&[]);
                     out.push(reconstruct_env_split_string(after_s, trailing));
                 }
+                break;
+            }
+            i += 1;
+            if env_flag_takes_value(tok) && i < tokens.len() {
+                i += 1;
             }
         }
     } else if first_base == "flock" {
         const CMD_PREFIX: &str = "--command=";
-        for (i, tok) in tokens.iter().enumerate().skip(1) {
+        let mut i = 1;
+        let mut found_cmd = false;
+        while i < tokens.len() && tokens[i].starts_with('-') {
+            let tok = tokens[i].as_str();
             if tok == "--" {
+                i += 1;
                 break;
             }
             if tok == "-c" || tok == "--command" {
                 if let Some(embedded) = tokens.get(i + 1) {
                     out.push(embedded.clone());
                 }
+                found_cmd = true;
                 break;
             } else if let Some(payload) = tok.strip_prefix(CMD_PREFIX) {
                 out.push(payload.to_string());
+                found_cmd = true;
                 break;
-            } else if !tok.starts_with("--") && tok.starts_with('-') && tok.len() > 2 {
+            } else if !tok.starts_with("--") && tok.len() > 2 {
                 let bytes = &tok.as_bytes()[1..];
                 if let Some(pos) = bytes.iter().position(|&b| b == b'c')
                     && bytes[..pos].iter().all(|b| b"sxeunoFvhV".contains(b))
@@ -4470,7 +4647,27 @@ fn extract_embedded_shell_commands(tokens: &[String], herestrings: &[String]) ->
                     } else {
                         out.push(after_c.to_string());
                     }
+                    found_cmd = true;
                     break;
+                }
+            }
+            i += 1;
+            if flock_flag_takes_value(tok) && i < tokens.len() {
+                i += 1;
+            }
+        }
+        // Handle `flock [options] [--] <lockfile> -c <command>` (positional lockfile before `-c`).
+        if !found_cmd {
+            if i < tokens.len() {
+                i += 1;
+            }
+            if let Some(next) = tokens.get(i).map(String::as_str) {
+                if next == "-c" || next == "--command" {
+                    if let Some(embedded) = tokens.get(i + 1) {
+                        out.push(embedded.clone());
+                    }
+                } else if let Some(payload) = next.strip_prefix(CMD_PREFIX) {
+                    out.push(payload.to_string());
                 }
             }
         }
@@ -6800,5 +6997,75 @@ mod tests {
         );
         assert_eq!(denied.decision, "deny");
         assert!(denied.reason.contains("kubectl delete"), "{denied:?}");
+    }
+
+    #[test]
+    fn closes_env_flock_double_dash_brace_expansion_and_git_blame_external_read_bypasses() {
+        let rules = ApprovalRules::default();
+
+        // 1. `env -u -- -S` and `flock -- <file> -c` must still extract and deny catastrophic payloads.
+        for denied_cmd in [
+            "env -u -- -S 'rm -rf /'",
+            "flock -- /dev/null -c 'rm -rf /'",
+            "rm -rf {/,/tmp/x}",
+            "rm -rf /{,}",
+            "rm -rf {.,x}",
+            "rm -rf /etc{,}",
+            "rm -rf /tmp/a/{,../../etc}",
+            "chmod -R 777 {/,/tmp/x}",
+        ] {
+            let dec = rules.evaluate(
+                "bash",
+                &bash_args(denied_cmd),
+                ApprovalPolicy::Never,
+                None,
+                &[],
+                &[],
+                false,
+            );
+            assert!(
+                matches!(dec, ApprovalDecision::Deny { .. }),
+                "expected Deny for `{denied_cmd}`, got {dec:?}"
+            );
+        }
+
+        // Benign `/tmp` range brace expansion is NOT treated as a critical system target.
+        assert!(!is_critical_system_target("/tmp/build/dir_{1..5}"));
+
+        // 2. `git blame` external file read flags must require approval under Commands policy.
+        for ask_cmd in [
+            "git blame --contents /etc/passwd Cargo.toml",
+            "git blame --contents=/etc/passwd Cargo.toml",
+            "git blame --con=/etc/passwd Cargo.toml",
+            "git blame -S /etc/passwd Cargo.toml",
+            "git blame --ignore-revs-file=/etc/passwd Cargo.toml",
+        ] {
+            assert_eq!(
+                rules.evaluate(
+                    "bash",
+                    &bash_args(ask_cmd),
+                    ApprovalPolicy::Commands,
+                    None,
+                    &[],
+                    &[],
+                    false
+                ),
+                ApprovalDecision::Ask,
+                "expected Ask for `{ask_cmd}`"
+            );
+        }
+        // Plain in-workspace `git blame` remains auto-allowed.
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args("git blame Cargo.toml"),
+                ApprovalPolicy::Commands,
+                None,
+                &[],
+                &[],
+                false
+            ),
+            ApprovalDecision::Allow
+        );
     }
 }

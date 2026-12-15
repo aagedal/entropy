@@ -31,12 +31,9 @@ const MAX_PROJECT_PROMPT_FILE_BYTES: usize = 256 * 1024;
 
 /// Reads an already-canonicalized regular file known to be contained inside its allowed root,
 /// avoiding redundant `canonicalize` syscalls when callers have already verified containment.
-fn read_canonical_regular_file(canon_target: &Path) -> Option<String> {
+pub(crate) fn read_canonical_regular_file(canon_target: &Path) -> Option<String> {
     use std::io::Read as _;
-    let file = std::fs::File::open(canon_target).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+    let file = crate::fs_util::open_regular_file_nonblocking(canon_target, false).ok()?;
     let mut buf = Vec::new();
     file.take(MAX_PROJECT_PROMPT_FILE_BYTES as u64)
         .read_to_end(&mut buf)

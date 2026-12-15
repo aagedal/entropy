@@ -13,6 +13,13 @@ pub(crate) fn open_regular_file_nonblocking(
     path: &Path,
     nofollow: bool,
 ) -> std::io::Result<std::fs::File> {
+    open_regular_file_nonblocking_with_meta(path, nofollow).map(|(file, _)| file)
+}
+
+fn open_regular_file_nonblocking_with_meta(
+    path: &Path,
+    nofollow: bool,
+) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -68,7 +75,34 @@ pub(crate) fn open_regular_file_nonblocking(
             }
         }
     }
-    Ok(file)
+    Ok((file, meta))
+}
+
+/// Acquires an exclusive advisory lock on `file` with a bounded polling timeout so stalled peers
+/// or network filesystems cannot block callers indefinitely.
+pub(crate) fn lock_file_exclusive_with_timeout(
+    file: &std::fs::File,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out after {}ms waiting for file lock", timeout.as_millis()),
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(poll_interval));
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+        }
+    }
 }
 
 /// Reads at most `max_bytes` from a verified regular file, failing with `InvalidData` if the file
@@ -79,8 +113,7 @@ pub(crate) fn read_bounded_bytes(
     max_bytes: usize,
     nofollow: bool,
 ) -> std::io::Result<Vec<u8>> {
-    let file = open_regular_file_nonblocking(path, nofollow)?;
-    let meta = file.metadata()?;
+    let (file, meta) = open_regular_file_nonblocking_with_meta(path, nofollow)?;
     if meta.len() > max_bytes as u64 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

@@ -127,7 +127,7 @@ const MAX_WORKTREE_INCLUDE_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 /// - Caps file count, single-file size, and total copied bytes to avoid hangs or disk bloat.
 pub(crate) fn sync_worktree_includes_sync(repo_root: &Path, worktree_root: &Path) -> usize {
     use std::collections::HashSet;
-    use std::io::{Read as _, Write as _};
+    use std::io::Read as _;
 
     let Ok(canon_repo) = std::fs::canonicalize(repo_root) else {
         return 0;
@@ -236,7 +236,7 @@ pub(crate) fn sync_worktree_includes_sync(repo_root: &Path, worktree_root: &Path
         if !matcher.matched_path_or_any_parents(rel, false).is_ignore() {
             continue;
         }
-        if canon_wt.join(rel).exists() {
+        if std::fs::symlink_metadata(canon_wt.join(rel)).is_ok() {
             continue;
         }
         candidates.push(rel.to_path_buf());
@@ -249,31 +249,19 @@ pub(crate) fn sync_worktree_includes_sync(repo_root: &Path, worktree_root: &Path
     }
 
     // Confirm candidates are actually gitignored so synced files never pollute `git diff`.
-    let mut cmd = std::process::Command::new("git");
-    cmd.args(["check-ignore", "--stdin", "-z"])
-        .current_dir(&canon_repo)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let Ok(mut child) = cmd.spawn() else {
+    // Write stdin concurrently while draining stdout with a bounded timeout so full pipe buffers
+    // on large candidate lists cannot deadlock.
+    let mut stdin_payload = Vec::new();
+    for rel in &candidates {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        stdin_payload.extend_from_slice(rel_str.as_bytes());
+        stdin_payload.push(0);
+    }
+    let Some(stdout) = run_sync_git_check_ignore(&canon_repo, stdin_payload, Duration::from_secs(10))
+    else {
         return 0;
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        for rel in &candidates {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if stdin.write_all(rel_str.as_bytes()).is_err() || stdin.write_all(&[0]).is_err() {
-                break;
-            }
-        }
-    }
-    let Ok(output) = child.wait_with_output() else {
-        return 0;
-    };
-    if !output.status.success() {
-        return 0;
-    }
-    let ignored_set: HashSet<String> = output
-        .stdout
+    let ignored_set: HashSet<String> = stdout
         .split(|&b| b == 0)
         .filter(|slice| !slice.is_empty())
         .map(|slice| String::from_utf8_lossy(slice).replace('\\', "/"))
@@ -309,20 +297,136 @@ pub(crate) fn sync_worktree_includes_sync(repo_root: &Path, worktree_root: &Path
             continue;
         }
         let dst = canon_wt.join(&rel);
-        if dst.exists() {
+        // Reject existing files AND dangling symlinks at destination.
+        if std::fs::symlink_metadata(&dst).is_ok() {
             continue;
         }
-        if let Some(parent) = dst.parent()
-            && std::fs::create_dir_all(parent).is_err()
-        {
+        if !ensure_non_symlink_parent_under(&canon_wt, &rel) {
             continue;
         }
-        if std::fs::copy(&canon_src, &dst).is_ok() {
+        let remaining_total = MAX_WORKTREE_INCLUDE_TOTAL_BYTES.saturating_sub(total_bytes);
+        let max_copy = MAX_WORKTREE_INCLUDE_FILE_BYTES.min(remaining_total);
+        if let Some(written) = copy_regular_file_bounded_no_follow(&canon_src, &dst, max_copy) {
             copied += 1;
-            total_bytes = total_bytes.saturating_add(len);
+            total_bytes = total_bytes.saturating_add(written);
         }
     }
     copied
+}
+
+fn run_sync_git_check_ignore(
+    canon_repo: &Path,
+    stdin_payload: Vec<u8>,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    use std::io::{Read as _, Write as _};
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["check-ignore", "--stdin", "-z"])
+        .current_dir(canon_repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let writer_handle = std::thread::spawn(move || {
+        if let Some(mut s) = stdin {
+            let _ = s.write_all(&stdin_payload);
+        }
+    });
+    let reader_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout {
+            let _ = s.take(1024 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    crate::tools::kill_process_group(Some(child.id()));
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(
+                    Duration::from_millis(10).min(deadline.saturating_duration_since(now)),
+                );
+            }
+            Err(_) => {
+                crate::tools::kill_process_group(Some(child.id()));
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let _ = writer_handle.join();
+    let out = reader_handle.join().ok()?;
+    status.filter(|st| st.success()).map(|_| out)
+}
+
+fn ensure_non_symlink_parent_under(canon_wt: &Path, rel: &Path) -> bool {
+    let Some(parent_rel) = rel.parent() else {
+        return true;
+    };
+    let mut cur = canon_wt.to_path_buf();
+    for comp in parent_rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return false;
+        };
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::create_dir(&cur).is_err() {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    std::fs::canonicalize(&cur).is_ok_and(|c| c.starts_with(canon_wt))
+}
+
+fn copy_regular_file_bounded_no_follow(
+    canon_src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+) -> Option<u64> {
+    use std::io::Read as _;
+    let src_file = crate::fs_util::open_regular_file_nonblocking(canon_src, true).ok()?;
+    let mut dst_opts = std::fs::OpenOptions::new();
+    dst_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        dst_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut dst_file = dst_opts.open(dst).ok()?;
+    let mut limited = src_file.take(max_bytes.saturating_add(1));
+    match std::io::copy(&mut limited, &mut dst_file) {
+        Ok(n) if n <= max_bytes => Some(n),
+        _ => {
+            drop(dst_file);
+            let _ = std::fs::remove_file(dst);
+            None
+        }
+    }
 }
 
 /// Ephemeral detached `git worktree` isolated in a private temp directory for writable sub-agents.
@@ -1993,23 +2097,93 @@ async fn working_diff_summary(
     max_chars: usize,
     staged_only: bool,
 ) -> anyhow::Result<String> {
-    let short_lines = status_short(root).await?;
-    if short_lines.is_empty() {
-        bail!("There are no uncommitted changes to commit.");
-    }
-    let short_txt = short_lines.join("\n");
-    let diff_args: &[&str] = if staged_only {
-        &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--"]
-    } else {
-        &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"]
-    };
-    let diff = run_cmd("git", diff_args, root, Duration::from_secs(10))
+    let (short_txt, diff) = if staged_only {
+        let staged_names = run_cmd(
+            "git",
+            &["diff", "--cached", "--name-status", "--"],
+            root,
+            Duration::from_secs(10),
+        )
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+        if staged_names.is_empty() {
+            bail!("There are no staged changes to commit.");
+        }
+        let diff = run_cmd(
+            "git",
+            &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--"],
+            root,
+            Duration::from_secs(10),
+        )
         .await
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_default();
+        (staged_names, diff)
+    } else {
+        let short_lines = status_short(root).await?;
+        if short_lines.is_empty() {
+            bail!("There are no uncommitted changes to commit.");
+        }
+        let short_txt = short_lines.join("\n");
+        let head_out = run_cmd(
+            "git",
+            &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"],
+            root,
+            Duration::from_secs(10),
+        )
+        .await
+        .ok();
+        let diff = if let Some(o) = head_out.filter(|o| o.status.success()) {
+            let s = String::from_utf8_lossy(&o.stdout).into_owned();
+            if s.trim().is_empty() {
+                String::new()
+            } else {
+                s
+            }
+        } else {
+            // Fallback for unborn HEAD (repos with no commits yet): combine unstaged + staged diff.
+            let mut combined = run_cmd(
+                "git",
+                &["diff", "--no-ext-diff", "--no-textconv", "--"],
+                root,
+                Duration::from_secs(10),
+            )
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+            if let Ok(cached) = run_cmd(
+                "git",
+                &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--"],
+                root,
+                Duration::from_secs(10),
+            )
+            .await
+                && cached.status.success()
+            {
+                let staged = String::from_utf8_lossy(&cached.stdout);
+                if !staged.trim().is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&staged);
+                }
+            }
+            if combined.trim().is_empty() {
+                String::new()
+            } else {
+                combined
+            }
+        };
+        (short_txt, diff)
+    };
     let combined = if diff.is_empty() {
         format!("Changed files:\n{short_txt}")
     } else {
@@ -2274,6 +2448,105 @@ pub fn patch_contains_symlink_entries(patch_text: &str) -> bool {
     false
 }
 
+/// Checks whether a unified diff (even one omitting git's optional `index <mode>` header) modifies
+/// any path that already exists as a symlink in the working tree or git index (`120000`).
+async fn patch_touches_existing_symlink(root: &Path, patch_bytes: &[u8]) -> bool {
+    let Ok(numstat) = run_cmd_with_stdin(
+        "git",
+        &["apply", "--numstat", "-z", "-"],
+        root,
+        Duration::from_secs(10),
+        patch_bytes,
+    )
+    .await
+    else {
+        return false;
+    };
+    if !numstat.status.success() {
+        return false;
+    }
+
+    // `git apply --numstat -z` emits `<add>\t<del>\t<path>\0` (or for renames,
+    // `<add>\t<del>\t\0<old_path>\0<new_path>\0`).
+    let mut paths: Vec<String> = Vec::new();
+    let mut fields = numstat.stdout.split(|&b| b == 0).peekable();
+    while let Some(field) = fields.next() {
+        if field.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(field);
+        let mut tab_parts = s.splitn(3, '\t');
+        let (_add, _del, rest) = match (tab_parts.next(), tab_parts.next(), tab_parts.next()) {
+            (Some(a), Some(d), Some(r)) => (a, d, r),
+            _ => continue,
+        };
+        if rest.is_empty() {
+            if let Some(old_p) = fields.next()
+                && !old_p.is_empty()
+            {
+                paths.push(String::from_utf8_lossy(old_p).into_owned());
+            }
+            if let Some(new_p) = fields.next()
+                && !new_p.is_empty()
+            {
+                paths.push(String::from_utf8_lossy(new_p).into_owned());
+            }
+        } else {
+            paths.push(rest.to_string());
+        }
+    }
+    if paths.is_empty() {
+        return false;
+    }
+
+    let root_owned = root.to_path_buf();
+    let check_paths = paths.clone();
+    let has_worktree_symlink = tokio::task::spawn_blocking(move || {
+        for rel in &check_paths {
+            let mut cur = root_owned.clone();
+            for comp in Path::new(rel).components() {
+                if let std::path::Component::Normal(seg) = comp {
+                    cur.push(seg);
+                    if std::fs::symlink_metadata(&cur)
+                        .is_ok_and(|m| m.file_type().is_symlink())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    if has_worktree_symlink {
+        return true;
+    }
+
+    // Also inspect git index entries in case a tracked symlink (`120000`) was removed from disk.
+    let mut ls_args: Vec<&str> = Vec::with_capacity(paths.len() + 4);
+    ls_args.extend(["ls-files", "-s", "-z", "--"]);
+    for p in &paths {
+        ls_args.push(p.as_str());
+    }
+    if let Ok(ls) = run_cmd("git", &ls_args, root, Duration::from_secs(10)).await
+        && ls.status.success()
+    {
+        for rec in ls.stdout.split(|&b| b == 0) {
+            if rec.is_empty() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(rec);
+            if let Some(mode_tok) = text.split_whitespace().next()
+                && is_git_symlink_mode_token(mode_tok)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Hard size limit for patch files accepted by [`apply_patch_file_with_options`].
 const MAX_PATCH_BYTES: usize = MAX_GIT_OUTPUT_BYTES;
 
@@ -2311,7 +2584,9 @@ async fn apply_patch_file_with_limit(
     })?;
 
     let patch_text = String::from_utf8_lossy(&patch_bytes);
-    if patch_contains_symlink_entries(&patch_text) {
+    if patch_contains_symlink_entries(&patch_text)
+        || patch_touches_existing_symlink(root, &patch_bytes).await
+    {
         bail!(
             "refusing to apply patch `{}` because it creates or modifies symlink entries (mode 120000); use `bash` if a symlink change is intended",
             patch_path.display()
