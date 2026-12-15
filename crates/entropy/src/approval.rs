@@ -7236,7 +7236,7 @@ mod tests {
         assert_eq!(
             rules.evaluate(
                 "bash",
-                &bash_args("date -u +%Y-%m-%d"),
+                &bash_args("date -u"),
                 ApprovalPolicy::Commands,
                 None,
                 &[],
@@ -7244,6 +7244,24 @@ mod tests {
                 false
             ),
             ApprovalDecision::Allow
+        );
+        // `%` is a cmd.exe variable-expansion metacharacter on Windows, so `date -u +%Y-%m-%d`
+        // is allowed on Unix and requires approval on Windows.
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args("date -u +%Y-%m-%d"),
+                ApprovalPolicy::Commands,
+                None,
+                &[],
+                &[],
+                false
+            ),
+            if cfg!(windows) {
+                ApprovalDecision::Ask
+            } else {
+                ApprovalDecision::Allow
+            }
         );
 
         // 3. Generic exec subcommands must not yield overly broad 2-token session prefixes.
