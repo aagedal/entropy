@@ -109,6 +109,7 @@ const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 /// Generous enough for slow local prompt prefill (32k+ tokens on CPU/GPU) and servers (vLLM/SGLang)
 /// that buffer long tool-call JSON payloads before streaming deltas.
 pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const STREAM_TIMEOUT_HINT: &str = "set `stream_idle_timeout_secs` in config.toml or pass `--stream-idle-timeout` (0 disables) for slow/CPU local models";
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(15);
 /// Default `llama-server` KV-cache slot reserved for main-session turns.
 pub const MAIN_CACHE_SLOT: i32 = 0;
@@ -960,6 +961,28 @@ pub(crate) fn short_http_client() -> reqwest::Client {
         .clone()
 }
 
+/// Returns `http_client()` (which enforces `endpoint.effective_idle_timeout()` per phase) when the
+/// user explicitly configured `stream_idle_timeout_secs`, otherwise `short_http_client()` (60s cap).
+pub(crate) fn short_http_client_for_endpoint(endpoint: &ModelEndpoint) -> reqwest::Client {
+    if endpoint.stream_idle_timeout_secs.is_some() {
+        http_client()
+    } else {
+        short_http_client()
+    }
+}
+
+/// Awaits `fut` with `timeout`, treating `Duration::ZERO` as no timeout.
+async fn with_optional_timeout<F: std::future::Future>(
+    timeout: Duration,
+    fut: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    if timeout.is_zero() {
+        Ok(fut.await)
+    } else {
+        tokio::time::timeout(timeout, fut).await
+    }
+}
+
 /// Streams a chat turn over whichever [`WireProtocol`] matches `endpoint.wire_protocol()`.
 pub async fn stream_chat(
     client: &reqwest::Client,
@@ -977,7 +1000,7 @@ pub async fn stream_chat(
         messages,
         tools,
         delta_every,
-        StreamOptions::default(),
+        StreamOptions::for_endpoint(endpoint),
         on_delta,
         None,
     )
@@ -1212,11 +1235,13 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
 
         let stream_outcome: Result<(), (anyhow::Error, Option<String>)> = 'attempt: {
             'stream_loop: loop {
-                let next = match tokio::time::timeout(options.idle_timeout, stream.next()).await {
+                let next = match with_optional_timeout(options.idle_timeout, stream.next()).await {
                     Ok(item) => item,
                     Err(_) => {
                         let secs = options.idle_timeout.as_secs();
-                        let err = anyhow::anyhow!("model stream timed out after {secs}s with no data");
+                        let err = anyhow::anyhow!(
+                            "model stream timed out after {secs}s with no data ({STREAM_TIMEOUT_HINT})"
+                        );
                         let reason = format!("stream timed out after {}s", secs.max(1));
                         break 'attempt Err((err, Some(reason)));
                     }
@@ -1519,11 +1544,11 @@ pub async fn complete_text(
     let response =
         send_request_with_retry(client, endpoint, wire, &body, false, opts, None)
             .await?;
-    let payload: Value = tokio::time::timeout(opts.idle_timeout, response.json())
+    let payload: Value = with_optional_timeout(opts.idle_timeout, response.json())
         .await
         .map_err(|_| {
             anyhow::anyhow!(
-                "timed out reading completion response after {}s",
+                "timed out reading completion response after {}s ({STREAM_TIMEOUT_HINT})",
                 opts.idle_timeout.as_secs().max(1)
             )
         })?
@@ -1736,11 +1761,11 @@ pub async fn complete_cached_prefix_text(
     let opts = StreamOptions::for_endpoint(endpoint);
     let response =
         send_request_with_retry(client, endpoint, wire, &body, false, opts, None).await?;
-    let payload: Value = tokio::time::timeout(opts.idle_timeout, response.json())
+    let payload: Value = with_optional_timeout(opts.idle_timeout, response.json())
         .await
         .map_err(|_| {
             anyhow::anyhow!(
-                "timed out reading completion response after {}s",
+                "timed out reading completion response after {}s ({STREAM_TIMEOUT_HINT})",
                 opts.idle_timeout.as_secs().max(1)
             )
         })?
@@ -2084,7 +2109,7 @@ async fn send_request_with_retry_budget<'a, 'b>(
                 }
             }
         }
-        match tokio::time::timeout(options.idle_timeout, req.send()).await {
+        match with_optional_timeout(options.idle_timeout, req.send()).await {
             Ok(Ok(response)) if response.status().is_success() => {
                 if let Some(level) = pending_downgrade {
                     set_local_cache_support(&endpoint.completions_url, level);
@@ -2104,8 +2129,13 @@ async fn send_request_with_retry_budget<'a, 'b>(
                 let rate_limit_reset =
                     (status.as_u16() == 429).then(|| format_rate_limit_reset(response.headers())).flatten();
                 const MAX_ERROR_BODY_BYTES: usize = 256 * 1024;
+                let err_body_timeout = if options.idle_timeout.is_zero() {
+                    Duration::from_secs(30)
+                } else {
+                    options.idle_timeout
+                };
                 let text = tokio::time::timeout(
-                    options.idle_timeout,
+                    err_body_timeout,
                     read_bounded_error_text(response, MAX_ERROR_BODY_BYTES),
                 )
                 .await
@@ -2304,7 +2334,7 @@ async fn send_request_with_retry_budget<'a, 'b>(
                     continue;
                 }
                 bail!(
-                    "the model server timed out waiting for response headers after {}s",
+                    "the model server timed out waiting for response headers after {}s ({STREAM_TIMEOUT_HINT})",
                     options.idle_timeout.as_secs().max(1)
                 );
             }

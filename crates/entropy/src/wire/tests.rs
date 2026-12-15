@@ -1566,6 +1566,10 @@ fn responses_request_honors_reasoning_summary_and_provider_idle_timeouts() {
     assert_eq!(local.effective_idle_timeout(), DEFAULT_STREAM_IDLE_TIMEOUT);
     let custom = ds.with_stream_idle_timeout_secs(90);
     assert_eq!(custom.effective_idle_timeout(), Duration::from_secs(90));
+    let clamped = local.clone().with_stream_idle_timeout_secs(3);
+    assert_eq!(clamped.effective_idle_timeout(), Duration::from_secs(10));
+    let disabled = local.with_stream_idle_timeout_secs(0);
+    assert_eq!(disabled.effective_idle_timeout(), Duration::ZERO);
 }
 
 #[test]
@@ -2284,10 +2288,64 @@ async fn send_request_with_retry_enforces_idle_timeout_before_headers() {
     .await
     .unwrap_err();
     assert!(
-        err.to_string().contains("timed out"),
-        "expected timeout error, got: {err:#}"
+        err.to_string().contains("timed out")
+            && err.to_string().contains("stream_idle_timeout_secs")
+            && err.to_string().contains("--stream-idle-timeout"),
+        "expected timeout error with config hint, got: {err:#}"
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn stream_idle_timeout_zero_disables_timeout_for_slow_headers_and_chunks() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            // Simulate a slow local prefill before headers arrive.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await;
+            let _ = sock.flush().await;
+            // Simulate slow token generation between SSE chunks.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let chunk = format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
+            let _ = sock.write_all(chunk.as_bytes()).await;
+            let _ = sock.flush().await;
+        }
+    });
+
+    let endpoint = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "cpu-ollama-model",
+        8_192,
+    )
+    .with_stream_idle_timeout_secs(0);
+    assert_eq!(endpoint.effective_idle_timeout(), Duration::ZERO);
+
+    let client = http_client();
+    let reply = stream_chat(
+        &client,
+        &endpoint,
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        Duration::from_millis(10),
+        None,
+    )
+    .await
+    .expect("zero idle timeout should allow slow headers and chunks");
+    assert_eq!(reply.content, "ok");
+    let _ = server.await;
 }
 
 #[test]

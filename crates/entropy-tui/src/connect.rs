@@ -58,6 +58,14 @@ impl std::fmt::Debug for ConnectionSpec {
 }
 
 impl ConnectionSpec {
+    /// Applies an explicit CLI/env `--stream-idle-timeout` override on top of config/profile resolution.
+    pub fn with_stream_idle_timeout_override(mut self, secs: Option<u64>) -> Self {
+        if let Some(secs) = secs {
+            self.stream_idle_timeout_secs = Some(secs);
+        }
+        self
+    }
+
     /// Builds a [`ConnectionSpec`] from CLI overrides, environment variables, and merged config.
     #[allow(clippy::too_many_arguments)]
     pub fn from_cli_and_config(

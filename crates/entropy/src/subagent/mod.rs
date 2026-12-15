@@ -81,6 +81,19 @@ pub(crate) fn subagent_synthesis_timeout(context_window: u64) -> Duration {
     }
 }
 
+/// Endpoint-aware timeout for the final synthesis pass.
+///
+/// Honors explicit `stream_idle_timeout_secs` overrides (`Some(0)` disables the synthesis cutoff;
+/// positive overrides extend the base synthesis timeout to at least the configured idle timeout).
+pub(crate) fn subagent_synthesis_timeout_for_endpoint(endpoint: &ModelEndpoint) -> Option<Duration> {
+    let base = subagent_synthesis_timeout(endpoint.context_window);
+    match endpoint.stream_idle_timeout_secs {
+        Some(0) => None,
+        Some(secs) => Some(base.max(Duration::from_secs(secs.max(10)))),
+        None => Some(base),
+    }
+}
+
 /// Selects the `llama-server` KV-cache slot hint for a sub-agent request.
 ///
 /// - On a known single-slot server (`total_slots == Some(1)`), returns `None` to avoid an
@@ -1793,8 +1806,8 @@ async fn run_subagent_loop_with_capabilities_inner(
             last_reported_prompt_tokens,
         );
         sync_prune_state(&mut child_chat, &prune_state);
-        let synthesis_timeout = subagent_synthesis_timeout(endpoint.context_window);
-        let synth_deadline = tokio::time::Instant::now() + synthesis_timeout;
+        let synthesis_timeout = subagent_synthesis_timeout_for_endpoint(endpoint);
+        let synth_deadline = synthesis_timeout.map(|d| tokio::time::Instant::now() + d);
         let mut synth_tools: &[Value] = &tools;
         let mut disable_tool_calls = false;
         let synth_reply = {
@@ -1805,8 +1818,14 @@ async fn run_subagent_loop_with_capabilities_inner(
                     biased;
                     _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
                     _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
-                    _ = tokio::time::sleep_until(synth_deadline) => {
-                        Err(anyhow::anyhow!("sub-agent synthesis timed out after {}s", synthesis_timeout.as_secs()))
+                    _ = async {
+                        match synth_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        let secs = synthesis_timeout.map_or(0, |d| d.as_secs());
+                        Err(anyhow::anyhow!("sub-agent synthesis timed out after {secs}s"))
                     }
                     r = stream_subagent_reply_with_options(
                         &req.id,

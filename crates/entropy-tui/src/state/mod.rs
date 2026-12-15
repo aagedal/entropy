@@ -753,6 +753,7 @@ pub struct CliConfigOverrides {
     pub model: Option<String>,
     pub context: Option<u64>,
     pub think: Option<ReasoningEffort>,
+    pub stream_idle_timeout_secs: Option<u64>,
     pub approvals: Option<ApprovalPolicy>,
     pub sandbox: Option<SandboxMode>,
     pub check: Option<String>,
@@ -773,6 +774,7 @@ impl std::fmt::Debug for CliConfigOverrides {
             .field("model", &self.model)
             .field("context", &self.context)
             .field("think", &self.think)
+            .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
             .field("approvals", &self.approvals)
             .field("sandbox", &self.sandbox)
             .field("check", &self.check)
@@ -2375,6 +2377,9 @@ impl AppState {
         if let Some(edit_mode) = pending.cli_overrides.edit_mode {
             merged.edit_mode = Some(edit_mode);
         }
+        if let Some(timeout) = pending.cli_overrides.stream_idle_timeout_secs {
+            merged.stream_idle_timeout_secs = Some(timeout);
+        }
 
         let approvals = pending
             .cli_overrides
@@ -2432,7 +2437,8 @@ impl AppState {
                 pending.cli_overrides.model.clone(),
                 pending.cli_overrides.context,
                 pending.cli_overrides.think,
-            ))
+            )
+            .with_stream_idle_timeout_override(pending.cli_overrides.stream_idle_timeout_secs))
         } else {
             None
         };
@@ -2457,7 +2463,11 @@ impl AppState {
             if let Some(fe) = resolved.first_step_effort {
                 self.connection.first_step_effort = Some(fe);
             }
-            if let Some(secs) = resolved.stream_idle_timeout_secs {
+            if let Some(secs) = pending
+                .cli_overrides
+                .stream_idle_timeout_secs
+                .or(resolved.stream_idle_timeout_secs)
+            {
                 self.connection.stream_idle_timeout_secs = Some(secs);
             }
             if !resolved.request_overrides.is_empty() {
@@ -3122,7 +3132,8 @@ impl AppState {
             self.cli_overrides.model.clone(),
             self.cli_overrides.context,
             self.cli_overrides.think,
-        );
+        )
+        .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
 
         let old_root = std::mem::replace(&mut self.workspace_root, new_root.clone());
         self.previous_workspace_root = Some(old_root);
@@ -3160,6 +3171,9 @@ impl AppState {
         }
         if let Some(edit_mode) = self.cli_overrides.edit_mode {
             new_config.edit_mode = Some(edit_mode);
+        }
+        if let Some(timeout) = self.cli_overrides.stream_idle_timeout_secs {
+            new_config.stream_idle_timeout_secs = Some(timeout);
         }
 
         let next_minimal = new_config.minimal_context == Some(true)
@@ -3227,7 +3241,8 @@ impl AppState {
             self.cli_overrides.model.clone(),
             self.cli_overrides.context,
             self.cli_overrides.think,
-        );
+        )
+        .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
         let cli_locked_endpoint = self.cli_overrides.url.is_some()
             || self.cli_overrides.provider.is_some();
         let connect = if !cli_locked_endpoint && next_spec != prev_spec {
@@ -3256,7 +3271,10 @@ impl AppState {
             self.connection.reasoning_summary =
                 resolved.reasoning_summary.unwrap_or(entropy::ReasoningSummary::Auto);
             self.connection.first_step_effort = resolved.first_step_effort;
-            self.connection.stream_idle_timeout_secs = resolved.stream_idle_timeout_secs;
+            self.connection.stream_idle_timeout_secs = self
+                .cli_overrides
+                .stream_idle_timeout_secs
+                .or(resolved.stream_idle_timeout_secs);
         }
 
         let reconnect_mcp = !new_config.mcp.is_empty();
@@ -4025,7 +4043,8 @@ impl AppState {
                 None,
                 None,
                 None,
-            );
+            )
+            .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
             let mode_name = if self.plan_mode { "Plan" } else { "Build" };
             self.push_notice(
                 format!("{mode_name} mode pinned to profile `{prof_name}` — switching…"),

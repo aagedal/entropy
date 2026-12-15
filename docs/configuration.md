@@ -1,0 +1,194 @@
+# Configuration & CLI Reference
+
+Entropy loads global settings from `~/.config/entropy/config.toml` and optional per-project overrides from `<workspace>/.entropy/config.toml`.
+
+Security-sensitive settings in a repository's `.entropy/config.toml` (MCP/LSP servers, hooks, custom tools, `post_edit_check`, approvals/sandbox overrides, custom endpoints, or `stream_idle_timeout_secs` outside `30..=600`) are withheld until you approve the workspace with `/trust` or `--trust-workspace`.
+
+---
+
+## Profiles & Providers
+
+Define reusable local and cloud profiles once in `~/.config/entropy/config.toml`:
+
+```toml
+profile = "local"
+approvals = "commands"    # commands | everything | never
+reasoning_effort = "auto" # auto | off | low | medium | high | xhigh
+post_edit_check = "lsp"   # "lsp" | "auto" | shell command
+
+[profiles.local]
+provider = "superviser"   # superviser | llama-server | lmstudio | ollama | omlx | unsloth
+model = "gemma-4-12b-it"
+
+[profiles.ollama-cpu]
+provider = "ollama"
+model = "qwen3-coder"
+stream_idle_timeout_secs = 1200
+
+[profiles.claude]
+provider = "anthropic"    # reads ANTHROPIC_API_KEY automatically
+model = "claude-sonnet-4-5"
+
+[profiles.gemini]
+provider = "gemini"       # reads GEMINI_API_KEY automatically
+model = "gemini-2.5-pro"
+
+[profiles.openrouter]
+provider = "openrouter"   # reads OPENROUTER_API_KEY automatically
+model = "anthropic/claude-sonnet-4.5"
+```
+
+Pin a repository to a named profile in `.entropy/config.toml` (safe to commit — no raw secrets; or run `/config project`):
+
+```toml
+profile = "claude"
+```
+
+### Built-in Provider Presets
+
+| Category | Preset IDs | Notes |
+| :--- | :--- | :--- |
+| **Local** (auto-probed in parallel) | `superviser` (`:8787`), `llama-server` (`:8080`), `lmstudio` (`:1234`), `ollama` (`:11434`), `omlx` (`:8000`), `unsloth` (`:8888`) | Agent Superviser local API key is read automatically. |
+| **Cloud** (native wire adapters) | `openai` (Responses API), `anthropic` (Messages API), `gemini` (`streamGenerateContent`) | Automatic prompt caching / signed thinking blocks where supported. |
+| **Cloud** (OpenAI-compatible) | `openrouter`, `deepseek`, `groq`, `xai`, `mistral`, `together`, `fireworks` | Reads standard `<PROVIDER>_API_KEY` env vars automatically. |
+
+Per-profile options also include `base_url`, `wire`, `api_key_env`, `context_window`, `reasoning_effort`, `first_step_effort`, `reasoning_summary`, `cache_warming` (`"off"` | `"idle"`), `stream_idle_timeout_secs`, `temperature`, `top_p`, and `[profiles.<name>.extra_body]`.
+
+---
+
+## Slow / CPU Local Models (Timeouts)
+
+By default, Entropy waits **300 seconds** for response headers (prompt prefill) or between streamed SSE chunks. It automatically scales to **600s** for local `>= 250k` windows and DeepSeek/Gemini cloud thinking endpoints, and **900s** for local `>= 500k` windows.
+
+If you run Ollama or `llama-server` on **CPU** (or heavy RAM offload) where prompt prefill or token generation can exceed 5 minutes, raise or disable the timeout:
+
+- **In `~/.config/entropy/config.toml`** (top-level or inside a `[profiles.<name>]` block):
+
+  ```toml
+  # Wait up to 30 minutes per prefill / stream gap (or set 0 to disable the idle timeout)
+  stream_idle_timeout_secs = 1800
+  ```
+
+- **Via CLI flag or environment variable** (overrides `config.toml` and profile settings):
+
+  ```sh
+  entropy --provider ollama --stream-idle-timeout 1800
+  # Or disable the idle timeout completely:
+  entropy --provider ollama --stream-idle-timeout 0
+  # Or set once in your shell:
+  export ENTROPY_STREAM_IDLE_TIMEOUT_SECS=1800
+  ```
+
+Setting `stream_idle_timeout_secs` also extends sub-agent final synthesis timeouts and one-shot helper calls (`/commit`, `/pr`, skill drafting). If you use sub-agents on CPU, you may also want to raise or disable the sub-agent wall-clock budget:
+
+```toml
+[subagent]
+max_duration_secs = 0 # 0 disables wall-clock cutoff
+```
+
+You can inspect the active effective timeout at any time in `/status`.
+
+---
+
+## Permissions & OS Sandbox
+
+```toml
+approvals = "commands"      # commands | everything | never
+sandbox = "workspace"       # off | workspace | workspace-net
+sandbox_writable_paths = ["~/.cargo", "~/.npm"]
+
+[permissions]
+allow_commands = ["cargo test", "git status"]
+deny_commands = ["rm -rf"]
+```
+
+- **macOS**: uses Seatbelt (`sandbox-exec`).
+- **Linux**: uses Bubblewrap (`bwrap`) with automatic kernel **Landlock LSM** fallback (Linux `>= 5.13`; ABI v4+ / `6.7+` also restricts TCP networking).
+- Sensitive credential directories (`~/.ssh`, `~/.aws`, `~/.gnupg`, etc.) are withheld from sandboxed shell writes/reads, and configured provider API keys are stripped from child shell environments and masked in output.
+
+---
+
+## Sub-Agents, Modes & Compaction
+
+```toml
+# Route sub-agents to a fast local model while main turns use a cloud profile
+[subagent]
+profile = "local"
+max_steps = 12
+max_tokens = 196608      # optional cumulative token budget (0 disables)
+max_duration_secs = 180  # optional wall-clock seconds (0 disables)
+
+# Optional per-mode model pinning (Architect / Editor workflow)
+[modes]
+plan_profile = "claude"
+build_profile = "local"
+
+# Optional context compaction tuning
+[compaction]
+buffer = "15%"           # headroom reserved before Stage 2 compaction
+background = true        # async pre-compaction between Stage 1 and Stage 2
+```
+
+---
+
+## MCP Servers, LSP, Custom Tools & Hooks
+
+```toml
+# Stdio or Streamable HTTP MCP servers (started in parallel; lazy discovery >5 tools)
+[mcp.filesystem]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+
+[mcp.remote_docs]
+url = "https://mcp.example.com/mcp"
+bearer_token_env = "DOCS_MCP_TOKEN"
+
+# Optional stdio LSP servers (or set `post_edit_check = "lsp"` to auto-detect)
+[lsp.rust]
+command = "rust-analyzer"
+extensions = ["rs"]
+
+# User-defined shell tools
+[[tools]]
+name = "check"
+description = "Run cargo check on the workspace"
+command = "cargo check --workspace"
+
+# Lifecycle hooks: user-prompt | pre-tool | post-edit | post-tool | pre-compact | stop | post-turn
+[[hooks]]
+event = "post-edit"
+command = "cargo fmt --check"
+```
+
+Remote Streamable HTTP MCP servers also support OAuth 2.0 (`client_credentials` and interactive PKCE + RFC 7591 Dynamic Client Registration via `entropy --mcp-auth <server>` or `/mcp auth <server>`).
+
+---
+
+## CLI Flags & Environment Variables
+
+| Flag | Env Var | Description |
+| :--- | :--- | :--- |
+| `--profile <NAME>` | `ENTROPY_PROFILE` | Named profile from `[profiles.<name>]`. |
+| `--provider <ID>` | `ENTROPY_PROVIDER` | Built-in provider preset (`ollama`, `llama-server`, `anthropic`, etc.). |
+| `--url <URL>` | `ENTROPY_BASE_URL` | API base URL (overrides profile/provider URL). |
+| `--api-key <KEY>` | `ENTROPY_API_KEY` | Explicit API key. |
+| `-m, --model <ID>` | `ENTROPY_MODEL` | Model ID (auto-selected from `/v1/models` when omitted). |
+| `--context <TOKENS>` | `ENTROPY_CONTEXT_WINDOW` | Context window override. |
+| `--think <LEVEL>` | `ENTROPY_THINK` | Reasoning budget: `auto`, `off`, `low`, `medium`, `high`, `xhigh`. |
+| `--stream-idle-timeout <SECS>` | `ENTROPY_STREAM_IDLE_TIMEOUT_SECS` | Idle timeout waiting for headers/SSE chunks (`0` disables; default `300`). |
+| `--approvals <POLICY>` | — | `commands`, `everything`, or `never`. |
+| `--sandbox [MODE]` | — | `workspace` (default when passed), `workspace-net`, or `off`. |
+| `--plan` | — | Start in read-only Plan mode. |
+| `--minimal` | — | Bash-only minimal context mode. |
+| `--edit-mode <MODE>` | — | `replace` (default) or `hashline` (content-hashed line anchors). |
+| `--persistent-shell` | — | Persist `cwd` and exported env vars across `bash` calls. |
+| `-w, --worktree[=NAME]` | — | Launch or re-attach in an isolated git worktree session. |
+| `--web-fetch` / `--web-search` | — | Enable opt-in web tools (auto-disabled under offline `--sandbox workspace`). |
+| `--check <CMD>` | — | Post-edit checker command (or `lsp` / `auto`). |
+| `-c, --continue` / `--session <ID>` | — | Resume the latest or a specific session. |
+| `-p, --prompt <TEXT>` | — | Run non-interactively (`--output text\|jsonl`, `--max-steps`). |
+| `--rpc` / `--acp` | — | Run in bidirectional JSON-lines RPC or ACP v1 stdio mode. |
+| `--inline` | — | Use inline viewport (preserves native terminal scrollback). |
+| `--check-update` / `--update[=TAG]` | `ENTROPY_NO_UPDATE_CHECK` | Check for or install SHA-256 verified GitHub Releases. |
+| — | `ENTROPY_THEME` | Override TUI theme (`dark`, `tokyo`, `catppuccin`, `gruvbox`, `synthwave`, `nord`, `rose-pine`, `light`, `ansi`, `mono`). |
+| — | `ENTROPY_DUMP_WIRE_ERRORS` | Opt-in redacted wire error diagnostic dumps. |

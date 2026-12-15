@@ -1680,7 +1680,7 @@ Rules:\n\
     let est_tokens = (skill.instructions.len() / 3).saturating_add(512);
     let max_tokens = est_tokens.clamp(1024, 4096) as u32;
 
-    let client = crate::wire::short_http_client();
+    let client = crate::wire::short_http_client_for_endpoint(endpoint);
     let raw_str = crate::wire::complete_text(
         &client,
         endpoint,

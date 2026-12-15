@@ -1361,6 +1361,19 @@ fn subagent_slot_selection_synthesis_timeout_and_endpoint_idle_timeout_scale() {
     assert_eq!(local_256k.effective_idle_timeout(), Duration::from_secs(600));
     assert_eq!(local_1m.effective_idle_timeout(), Duration::from_secs(900));
     assert_eq!(cloud_1m.effective_idle_timeout(), Duration::from_secs(300));
+
+    // Endpoint-aware synthesis timeout honors explicit stream_idle_timeout_secs (including 0 = disabled).
+    assert_eq!(
+        subagent_synthesis_timeout_for_endpoint(&local_64k),
+        Some(Duration::from_secs(60))
+    );
+    let slow_cpu = local_64k.clone().with_stream_idle_timeout_secs(1200);
+    assert_eq!(
+        subagent_synthesis_timeout_for_endpoint(&slow_cpu),
+        Some(Duration::from_secs(1200))
+    );
+    let no_timeout = local_64k.with_stream_idle_timeout_secs(0);
+    assert_eq!(subagent_synthesis_timeout_for_endpoint(&no_timeout), None);
 }
 
 #[test]
