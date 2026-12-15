@@ -2587,3 +2587,30 @@ fn cancel_pending_client_requests_recovers_from_poisoned_mutex() {
     cancel_pending_client_requests(&pending, "sess_poison");
     assert!(pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
 }
+
+#[test]
+fn acp_diff_preview_supports_hashline_edit_args() {
+    let root = std::env::temp_dir().join(format!(
+        "entropy-acp-hashline-diff-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let file_path = root.join("sample.rs");
+    std::fs::write(&file_path, "fn a() {}\nfn b() {}\n").unwrap();
+    let h2 = format!("2:{}", entropy::line_content_hash("fn b() {}"));
+    let diff = super::sink::build_acp_diff_content(
+        &root,
+        "edit",
+        &json!({
+            "path": "sample.rs",
+            "start_ref": h2,
+            "new_string": "fn b_renamed() {}"
+        }),
+    )
+    .expect("expected structured diff block for hashline edit");
+    assert_eq!(diff["type"], "diff");
+    assert_eq!(diff["oldText"], "fn a() {}\nfn b() {}\n");
+    assert_eq!(diff["newText"], "fn a() {}\nfn b_renamed() {}\n");
+    let _ = std::fs::remove_dir_all(&root);
+}

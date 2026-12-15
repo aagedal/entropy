@@ -1211,7 +1211,21 @@ fn handle_overlay_key(
                                     .clone()
                                     .filter(|p| entropy::is_worktree_patch_file(p))
                             {
-                                match std::fs::read_to_string(&patch_path) {
+                                const MAX_PATCH_VIEW_BYTES: u64 = 2 * 1024 * 1024;
+                                let read_res = match std::fs::metadata(&patch_path) {
+                                    Ok(meta) if meta.len() > MAX_PATCH_VIEW_BYTES => Err(
+                                        std::io::Error::new(
+                                            std::io::ErrorKind::InvalidData,
+                                            format!(
+                                                "patch file exceeds {} MiB preview cap",
+                                                MAX_PATCH_VIEW_BYTES / (1024 * 1024)
+                                            ),
+                                        ),
+                                    ),
+                                    Ok(_) => std::fs::read_to_string(&patch_path),
+                                    Err(e) => Err(e),
+                                };
+                                match read_res {
                                     Ok(diff) if !diff.trim().is_empty() => {
                                         let title = format!("Worktree patch: {}", sub.title);
                                         let lines: Vec<String> =
@@ -2255,7 +2269,19 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
             }
         }
         Overlay::HistorySearch { query, selected } => {
-            let len = state.composer.filtered_history(query).len();
+            let hist_len = state.composer.history.len();
+            let hist_last = state.composer.history.last().map(String::as_str).unwrap_or("");
+            let cache = state.history_search_cache.borrow();
+            let len = if cache.valid
+                && cache.history_len == hist_len
+                && cache.history_last == hist_last
+                && cache.query == *query
+            {
+                cache.match_indices.len()
+            } else {
+                drop(cache);
+                state.composer.filtered_history(query).len()
+            };
             if up {
                 *selected = selected.saturating_sub(1);
             } else if len > 0 {

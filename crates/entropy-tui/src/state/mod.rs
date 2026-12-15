@@ -10,7 +10,7 @@ mod tests;
 
 pub use commands::ContextBreakdown;
 pub use composer::Composer;
-pub(crate) use composer::expand_special_at_mentions;
+pub(crate) use composer::{expand_special_at_mentions, has_special_at_mentions};
 pub use copy::{
     CopyFilterTab, CopyItem, CopyItemKind, default_copy_tab, filtered_copy_items,
 };
@@ -378,6 +378,34 @@ impl DiffOverlayCache {
         self.width = 0;
         self.theme_gen = 0;
         self.rendered = Vec::new();
+    }
+}
+
+/// Cached body lines for `Overlay::Agents` detail view so 80ms ticks and scrolling don't re-parse
+/// and re-highlight full Markdown results or re-wrap 64 KiB streaming output every frame.
+#[derive(Debug, Default)]
+pub struct AgentDetailCache {
+    pub valid: bool,
+    pub sub_id: String,
+    pub status: String,
+    pub steps_len: usize,
+    pub steps_done_or_failed: usize,
+    pub steps_output_bytes: usize,
+    pub live_text_len: usize,
+    pub result_len: usize,
+    pub focused_step: usize,
+    pub expand_all: bool,
+    pub expanded_steps: Vec<usize>,
+    pub spinner_frame: Option<usize>,
+    pub width: usize,
+    pub theme_gen: u64,
+    pub body_lines: Vec<Line<'static>>,
+}
+
+impl AgentDetailCache {
+    pub fn clear(&mut self) {
+        self.valid = false;
+        self.body_lines.clear();
     }
 }
 
@@ -1792,6 +1820,7 @@ pub struct AppState {
     pub emitted_message_count: usize,
     pub transcript_cache: RefCell<TranscriptCache>,
     pub diff_cache: RefCell<DiffOverlayCache>,
+    pub agent_detail_cache: RefCell<AgentDetailCache>,
     pub diff_overlay_seq: u64,
     pub at_suggest_cache: RefCell<AtSuggestCache>,
     pub slash_suggest_cache: RefCell<SlashSuggestCache>,
@@ -1985,6 +2014,7 @@ impl AppState {
             emitted_message_count: 0,
             transcript_cache: RefCell::new(TranscriptCache::default()),
             diff_cache: RefCell::new(DiffOverlayCache::default()),
+            agent_detail_cache: RefCell::new(AgentDetailCache::default()),
             diff_overlay_seq: 0,
             at_suggest_cache: RefCell::new(AtSuggestCache::default()),
             slash_suggest_cache: RefCell::new(SlashSuggestCache::default()),
@@ -2400,80 +2430,38 @@ impl AppState {
             return false;
         }
         let lower = without.to_ascii_lowercase();
-        matches!(
-            lower.as_str(),
-            "help"
-                | "?"
-                | "shortcuts"
-                | "keys"
-                | "keybindings"
-                | "plan"
-                | "build"
-                | "context"
-                | "ctx"
-                | "model"
-                | "models"
-                | "provider"
-                | "providers"
-                | "profile"
-                | "profiles"
-                | "connect"
-                | "approvals"
-                | "approve"
-                | "sandbox"
-                | "think"
-                | "effort"
-                | "theme"
-                | "check"
-                | "quit"
-                | "exit"
-                | "q"
-                | "new"
-                | "clear"
-                | "sessions"
-                | "history"
-                | "resume"
-                | "search"
-                | "find"
-                | "tasks"
-                | "todo"
-                | "web-search"
-                | "websearch"
-                | "web"
-                | "memory"
-                | "mem"
-                | "learn"
-                | "continue"
-                | "fork"
-                | "branch"
-                | "compact"
-                | "git"
-                | "status"
-                | "diff"
-                | "review"
-                | "commit"
-                | "git-commit"
-                | "push"
-                | "git-push"
-                | "pr"
-                | "git-pr"
-                | "mcp"
-                | "import"
-                | "config"
-                | "trust"
-                | "thinking"
-                | "reasoning"
-                | "tools"
-                | "agents"
-                | "subagents"
-                | "undo"
-                | "redo"
-                | "rewind"
-                | "copy"
-                | "skills"
-                | "attach"
-                | "detach"
-        ) || self.skills.iter().any(|s| s.name.eq_ignore_ascii_case(&lower))
+        composer::is_builtin_slash_command(&lower)
+            || matches!(
+                lower.as_str(),
+                "?" | "shortcuts"
+                    | "keybindings"
+                    | "build"
+                    | "ctx"
+                    | "models"
+                    | "providers"
+                    | "profile"
+                    | "profiles"
+                    | "approve"
+                    | "effort"
+                    | "exit"
+                    | "q"
+                    | "clear"
+                    | "history"
+                    | "resume"
+                    | "find"
+                    | "todo"
+                    | "websearch"
+                    | "web"
+                    | "mem"
+                    | "branch"
+                    | "git-commit"
+                    | "git-push"
+                    | "git-pr"
+                    | "reasoning"
+                    | "subagents"
+                    | "minimal-context"
+            )
+            || self.skills.iter().any(|s| s.name.eq_ignore_ascii_case(&lower))
     }
 
     /// Reconciles orphaned sub-agents, restores persisted per-turn file checkpoints, and flags
@@ -2833,6 +2821,7 @@ impl AppState {
         self.live_tool_outputs.clear();
         self.live_tool_output_gen = self.live_tool_output_gen.wrapping_add(1);
         self.diff_cache.borrow_mut().clear();
+        self.agent_detail_cache.borrow_mut().clear();
         self.tool_started_at.clear();
         self.tool_durations_ms.clear();
         self.turn_started_at = None;

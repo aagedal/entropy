@@ -329,8 +329,9 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or(ApprovalPolicy::Commands)
         };
         let mut rules = config.permissions.clone();
-        rules.allow_trusted_verify =
-            !loaded.trust.is_untrusted() || sandbox != SandboxMode::Off;
+        let workspace_trusted = cli.trust_workspace
+            || matches!(loaded.trust, entropy::WorkspaceTrustStatus::Trusted { .. });
+        rules.allow_trusted_verify = workspace_trusted || sandbox != SandboxMode::Off;
         if cli.minimal {
             rules.default_deny_dangerous = true;
             rules.ask_on_recursive_rm = true;
@@ -840,7 +841,7 @@ pub(crate) fn build_turn_config_with_host(
         .bash
         .then(|| shell_runner.clone());
 
-    let minimal_context = host.minimal_context && capabilities.bash;
+    let minimal_context = host.minimal_context && capabilities.bash && capabilities.edits;
     let mut prompt_cfg = PromptConfig::local(project_name, workspace_root.clone(), shell_label.clone());
     if sandbox.is_enabled() {
         prompt_cfg.internet = sandbox.allows_network();
@@ -3013,11 +3014,6 @@ pub(crate) fn submit_user_message(
 
     let turn_message_index = state.chat.messages.len();
     let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, &text));
-    let text = crate::state::expand_special_at_mentions(
-        &text,
-        &state.workspace_root,
-        state.lsp_manager.as_deref(),
-    );
 
     let images = std::mem::take(&mut state.pending_images);
     let user_msg = build_user_message(&text, &images, None);
@@ -3140,6 +3136,7 @@ fn launch_turn_task(
     let sessions = state.sessions.clone();
     let store = state.store.clone();
     let workspace_root = state.workspace_root.clone();
+    let lsp_for_at_expand = state.lsp_manager.clone();
     let mut chat_clone = state.chat.clone();
     let chat_id = chat_clone.id.clone();
     let tx = tx.clone();
@@ -3171,6 +3168,51 @@ fn launch_turn_task(
             turn_id,
             tx: Some(tx.clone()),
         };
+        if save_before_run {
+            let expanded_opt = if let Some(last_msg) = chat_clone.messages.last() {
+                let raw_prompt = match &last_msg["content"] {
+                    serde_json::Value::String(s) => Some(s.clone()),
+                    serde_json::Value::Array(parts) => parts
+                        .iter()
+                        .find(|p| p["type"].as_str() == Some("text"))
+                        .and_then(|p| p["text"].as_str())
+                        .map(str::to_string),
+                    _ => None,
+                };
+                if let Some(raw_text) =
+                    raw_prompt.filter(|t| crate::state::has_special_at_mentions(t))
+                {
+                    let ws_root = workspace_root.clone();
+                    let lsp_opt = lsp_for_at_expand.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::state::expand_special_at_mentions(
+                            &raw_text,
+                            &ws_root,
+                            lsp_opt.as_deref(),
+                        )
+                    })
+                    .await
+                    .ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(expanded) = expanded_opt
+                && let Some(last_msg) = chat_clone.messages.last_mut()
+            {
+                if last_msg["content"].is_string() {
+                    last_msg["content"] = serde_json::Value::String(expanded);
+                } else if let Some(parts) = last_msg["content"].as_array_mut()
+                    && let Some(text_part) = parts
+                        .iter_mut()
+                        .find(|p| p["type"].as_str() == Some("text"))
+                {
+                    text_part["text"] = serde_json::Value::String(expanded);
+                }
+            }
+        }
         if save_before_run
             && let Err(e) = store.save_async(&mut chat_clone).await
         {

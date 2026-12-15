@@ -22,7 +22,7 @@ use super::{
     ALT_R_LABEL, SPINNER, blend_color, c_accent, c_accent_alt, c_badge_fg, c_border_focus,
     c_border_subtle, c_branch, c_code_bg, c_diff_add_bg, c_diff_del_bg, c_err, c_key_bg, c_muted,
     c_ok, c_sel_bg, c_surface_bg, c_surface_fg, c_think_border, c_think_fg, c_tool_accent,
-    c_tool_bg, c_tool_border, c_user_bg, c_user_fg, c_warn, context_meter_bar,
+    c_tool_bg, c_tool_border, c_user_bg, c_user_fg, c_warn, context_meter_bar, theme_generation,
 };
 use super::format::{
     fmt_pct_compact, fmt_relative_age, fmt_tokens, fmt_tokens_detailed,
@@ -497,12 +497,15 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .iter()
                 .map(|&idx| {
                     let entry = &state.composer.history[idx];
-                    let single_line = entry.replace('\n', " ⏎ ");
-                    let clean = sanitize_terminal_text(&single_line);
+                    let single_line = if entry.contains('\n') {
+                        std::borrow::Cow::Owned(entry.replace('\n', " ⏎ "))
+                    } else {
+                        std::borrow::Cow::Borrowed(entry.as_str())
+                    };
                     ListItem::new(Line::from(vec![
                         Span::styled("  ", Style::default()),
                         Span::styled(
-                            truncate_display(&clean, max_w),
+                            truncate_display(&single_line, max_w),
                             Style::default().fg(c_surface_fg()),
                         ),
                     ]))
@@ -1340,7 +1343,7 @@ fn draw_copy_overlay(
             };
             let overhead = num_tag.width() + badge_text.width() + 2 + meta.width();
             let sum_budget = inner_w.saturating_sub(overhead).max(10);
-            let shown = truncate_display(&sanitize_terminal_text(&item.summary), sum_budget);
+            let shown = truncate_display(&item.summary, sum_budget);
             let pad = inner_w
                 .saturating_sub(num_tag.width() + badge_text.width() + 1 + shown.width() + meta.width());
             ListItem::new(Line::from(vec![
@@ -1425,7 +1428,7 @@ fn draw_copy_overlay(
         };
         let mut preview_lines: Vec<Line<'static>> = Vec::with_capacity(max_lines);
         for raw in preview_raw.iter().take(take_n) {
-            let clean = truncate_display(&sanitize_terminal_text(raw), max_cols.max(8));
+            let clean = truncate_display(raw, max_cols.max(8));
             let mut spans = vec![Span::styled(" ", Style::default().bg(bg))];
             if is_code {
                 for mut sp in crate::highlight::highlight_line_stateful(lang, &clean, &mut in_block_comment) {
@@ -1633,54 +1636,110 @@ fn render_wrapped_scrollable_lines(
         state.overlay_max_scroll.set(0);
         return;
     }
-    /// Zero-allocation wrapped visual row count for `lines` at display width `wrap_w`
-    /// (approximating Ratatui's `Paragraph::wrap(Wrap { trim: false })` word-wrapping without
-    /// allocating temporary strings per line).
-    fn count_wrapped_rows(lines: &[Line<'static>], wrap_w: usize) -> usize {
+
+    /// Word-wraps styled `Line`s to exact visual rows of display width `<= wrap_w` so `max_scroll`
+    /// always matches the rendered line count without undercounting word wraps.
+    fn wrap_styled_lines(lines: &[Line<'static>], wrap_w: usize) -> Vec<Line<'static>> {
         use unicode_segmentation::UnicodeSegmentation as _;
         let wrap_w = wrap_w.max(1);
-        let mut total = 0usize;
+        let mut out: Vec<Line<'static>> = Vec::with_capacity(lines.len());
         for line in lines {
-            let mut col = 0usize;
-            let mut rows = 1usize;
+            if line.spans.is_empty() || line.width() <= wrap_w {
+                out.push(line.clone());
+                continue;
+            }
+            // Tokenize spans into alternating whitespace and non-whitespace runs so we break at
+            // word boundaries whenever possible, hard-wrapping only words wider than `wrap_w`.
+            let mut tokens: Vec<(String, Style, usize, bool)> = Vec::new();
             for span in &line.spans {
-                for g in span.content.graphemes(true) {
-                    let gw = g.width();
-                    if col > 0 && col + gw > wrap_w {
-                        rows += 1;
-                        col = gw;
-                    } else {
-                        col += gw;
+                let s = span.content.as_ref();
+                if s.is_empty() {
+                    continue;
+                }
+                let mut cur = String::new();
+                let mut cur_ws: Option<bool> = None;
+                for g in s.graphemes(true) {
+                    let is_ws = g.chars().all(char::is_whitespace);
+                    if cur_ws.is_some_and(|prev| prev != is_ws) && !cur.is_empty() {
+                        let w = cur.width();
+                        tokens.push((std::mem::take(&mut cur), span.style, w, cur_ws.unwrap_or(false)));
+                    }
+                    cur.push_str(g);
+                    cur_ws = Some(is_ws);
+                }
+                if !cur.is_empty() {
+                    let w = cur.width();
+                    tokens.push((cur, span.style, w, cur_ws.unwrap_or(false)));
+                }
+            }
+
+            let mut cur_spans: Vec<Span<'static>> = Vec::new();
+            let mut cur_w = 0usize;
+            for (tok, style, tok_w, is_ws) in tokens {
+                if cur_w > 0 && cur_w + tok_w > wrap_w {
+                    out.push(Line::from(std::mem::take(&mut cur_spans)));
+                    cur_w = 0;
+                    if is_ws {
+                        // Drop line-breaking whitespace at wrap boundary (matching Wrap behavior).
+                        continue;
+                    }
+                }
+                if tok_w <= wrap_w {
+                    cur_spans.push(Span::styled(tok, style));
+                    cur_w += tok_w;
+                } else {
+                    // Single token wider than `wrap_w`: hard-wrap on grapheme boundaries.
+                    let mut chunk = String::new();
+                    let mut chunk_w = 0usize;
+                    for g in tok.graphemes(true) {
+                        let gw = g.width();
+                        if cur_w + chunk_w > 0 && cur_w + chunk_w + gw > wrap_w {
+                            if !chunk.is_empty() {
+                                cur_spans.push(Span::styled(std::mem::take(&mut chunk), style));
+                            }
+                            out.push(Line::from(std::mem::take(&mut cur_spans)));
+                            cur_w = 0;
+                            chunk_w = 0;
+                        }
+                        chunk.push_str(g);
+                        chunk_w += gw;
+                    }
+                    if !chunk.is_empty() {
+                        cur_spans.push(Span::styled(chunk, style));
+                        cur_w += chunk_w;
                     }
                 }
             }
-            total += rows;
+            if !cur_spans.is_empty() {
+                out.push(Line::from(cur_spans));
+            }
         }
-        total
+        out
     }
 
-    let raw_rows = count_wrapped_rows(&lines, area.width as usize);
-    let (total_rows, text_area) = if raw_rows > area.height as usize && area.width > 2 {
+    let first_pass = wrap_styled_lines(&lines, area.width as usize);
+    let (wrapped, text_area) = if first_pass.len() > area.height as usize && area.width > 2 {
         let narrow_w = area.width.saturating_sub(1);
         (
-            count_wrapped_rows(&lines, narrow_w as usize),
+            wrap_styled_lines(&lines, narrow_w as usize),
             Rect {
                 width: narrow_w,
                 ..area
             },
         )
     } else {
-        (raw_rows, area)
+        (first_pass, area)
     };
-    let max_scroll = total_rows.saturating_sub(area.height as usize);
+    let max_scroll = wrapped.len().saturating_sub(area.height as usize);
     state.overlay_max_scroll.set(max_scroll);
     let scroll_top = scroll.min(max_scroll);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll_top.min(u16::MAX as usize) as u16, 0)),
-        text_area,
-    );
+    let visible_end = (scroll_top + area.height as usize).min(wrapped.len());
+    let visible: Vec<Line<'static>> = wrapped
+        .into_iter()
+        .skip(scroll_top)
+        .take(visible_end.saturating_sub(scroll_top))
+        .collect();
+    frame.render_widget(Paragraph::new(visible), text_area);
     if max_scroll > 0 && area.width > 2 {
         let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
@@ -1835,9 +1894,9 @@ fn draw_agent_detail_overlay(
     frame.render_widget(block, popup);
 
     let width = inner.width.saturating_sub(2).max(16) as usize;
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut header_lines: Vec<Line<'static>> = Vec::with_capacity(4);
 
-    // Breadcrumb & telemetry strip.
+    // Breadcrumb & telemetry strip (always fresh so elapsed time ticks cleanly).
     let status_color = if sub.is_running() {
         c_accent()
     } else if sub.status == "done" {
@@ -1847,7 +1906,7 @@ fn draw_agent_detail_overlay(
     } else {
         c_err()
     };
-    lines.push(Line::from(vec![
+    header_lines.push(Line::from(vec![
         Span::styled("Parent ", Style::default().fg(c_muted())),
         Span::styled(sanitize_terminal_text(&parent_label), Style::default().fg(c_surface_fg())),
         Span::styled(" › ", Style::default().fg(c_accent())),
@@ -1860,7 +1919,7 @@ fn draw_agent_detail_overlay(
             Style::default().fg(c_accent_alt()).add_modifier(Modifier::BOLD),
         ),
     ]));
-    lines.push(Line::from(vec![
+    header_lines.push(Line::from(vec![
         Span::styled("Status: ", Style::default().fg(c_muted())),
         Span::styled(
             sanitize_terminal_text(&sub.status),
@@ -1896,146 +1955,221 @@ fn draw_agent_detail_overlay(
             ),
             _ => (format!("Worktree patch no longer on disk ({fname})"), c_muted()),
         };
-        lines.push(Line::from(vec![
+        header_lines.push(Line::from(vec![
             Span::styled("Patch: ", Style::default().fg(c_muted())),
             Span::styled(label, Style::default().fg(color).add_modifier(Modifier::BOLD)),
         ]));
     }
-    lines.push(Line::from(Span::styled(
+    header_lines.push(Line::from(Span::styled(
         "─".repeat(width),
         Style::default().fg(c_border_subtle()),
     )));
 
-    // Prompt section.
-    if !sub.prompt.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "Task Prompt",
-            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
-        )));
-        for l in wrap_plain(&sub.prompt, width) {
-            lines.push(Line::from(Span::styled(l, Style::default().fg(c_user_fg()))));
-        }
-        lines.push(Line::default());
-    }
+    // Cache heavy body sections (prompt wrap, step outputs, live streaming wrap, and Markdown
+    // result highlighting) across 80ms spinner ticks and scroll events.
+    let steps_done_or_failed = sub
+        .steps
+        .iter()
+        .filter(|s| matches!(s.status.as_str(), "done" | "failed"))
+        .count();
+    let has_running_step = steps_done_or_failed < sub.steps.len();
+    let steps_output_bytes: usize = sub.steps.iter().map(|s| s.output.len()).sum();
+    let live_text_len = sub.live_text.as_deref().map_or(0, str::len);
+    let result_len = sub.result.as_deref().map_or(0, str::len);
+    let focused_step = view.focused_step.min(sub.steps.len().saturating_sub(1));
+    let mut expanded_steps: Vec<usize> = view.expanded_steps.iter().copied().collect();
+    expanded_steps.sort_unstable();
+    let spinner_frame = has_running_step.then_some((state.tick as usize) % SPINNER.len());
+    let theme_gen = theme_generation();
 
-    // Tool steps with expandable outputs.
-    if !sub.steps.is_empty() {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "Steps ({}) — Tab/n/p focus · Enter/e toggle output · a toggle all",
-                sub.steps.len()
-            ),
-            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
-        )));
-        for (s_idx, step) in sub.steps.iter().enumerate() {
-            let focused = s_idx == view.focused_step.min(sub.steps.len().saturating_sub(1));
-            let expanded = view.expand_all || view.expanded_steps.contains(&s_idx);
-            let (mark, col) = match step.status.as_str() {
-                "done" => ("✓", c_ok()),
-                "failed" => ("✗", c_err()),
-                _ => (SPINNER[(state.tick as usize) % SPINNER.len()], c_accent()),
-            };
-            let arrow = if expanded { "▾" } else { "▸" };
-            let row_bg = if focused { c_user_bg() } else { c_surface_bg() };
-            let out_line_count = if step.output.is_empty() {
-                0
-            } else {
-                step.output.lines().count()
-            };
-            let count_hint = if out_line_count == 0 {
-                String::new()
-            } else {
-                format!(" ({out_line_count} lines)")
-            };
-            lines.push(Line::from(vec![
-                Span::styled(format!("{arrow} "), Style::default().fg(c_accent()).bg(row_bg)),
-                Span::styled(format!("#{:<2} ", s_idx + 1), Style::default().fg(c_muted()).bg(row_bg)),
-                Span::styled(format!("{mark} "), Style::default().fg(col).bg(row_bg)),
-                Span::styled(
-                    truncate_display(&step.label(), width.saturating_sub(24)),
-                    Style::default()
-                        .fg(if focused { c_user_fg() } else { c_surface_fg() })
-                        .bg(row_bg)
-                        .add_modifier(if focused { Modifier::BOLD } else { Modifier::empty() }),
-                ),
-                Span::styled(count_hint, Style::default().fg(c_muted()).bg(row_bg)),
-            ]));
+    {
+        let mut cache = state.agent_detail_cache.borrow_mut();
+        let hit = cache.valid
+            && cache.sub_id == *sub_id
+            && cache.status == sub.status
+            && cache.steps_len == sub.steps.len()
+            && cache.steps_done_or_failed == steps_done_or_failed
+            && cache.steps_output_bytes == steps_output_bytes
+            && cache.live_text_len == live_text_len
+            && cache.result_len == result_len
+            && cache.focused_step == focused_step
+            && cache.expand_all == view.expand_all
+            && cache.expanded_steps == expanded_steps
+            && cache.spinner_frame == spinner_frame
+            && cache.width == width
+            && cache.theme_gen == theme_gen;
+        if !hit {
+            let mut body: Vec<Line<'static>> = Vec::new();
+            // Prompt section.
+            if !sub.prompt.is_empty() {
+                body.push(Line::from(Span::styled(
+                    "Task Prompt",
+                    Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+                )));
+                for l in wrap_plain(&sub.prompt, width) {
+                    body.push(Line::from(Span::styled(l, Style::default().fg(c_user_fg()))));
+                }
+                body.push(Line::default());
+            }
 
-            if !step.output.is_empty() {
-                let trimmed_out = step.output.trim_end();
-                if expanded {
-                    let mut shown = 0usize;
-                    let mut total_trimmed = 0usize;
-                    for raw_line in trimmed_out.lines() {
-                        total_trimmed += 1;
-                        if shown < 200 {
-                            lines.push(Line::from(Span::styled(
-                                format!("    {}", truncate_display(raw_line, width.saturating_sub(4))),
+            // Tool steps with expandable outputs.
+            if !sub.steps.is_empty() {
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "Steps ({}) — Tab/n/p focus · Enter/e toggle output · a toggle all",
+                        sub.steps.len()
+                    ),
+                    Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+                )));
+                for (s_idx, step) in sub.steps.iter().enumerate() {
+                    let focused = s_idx == focused_step;
+                    let expanded = view.expand_all || view.expanded_steps.contains(&s_idx);
+                    let (mark, col) = match step.status.as_str() {
+                        "done" => ("✓", c_ok()),
+                        "failed" => ("✗", c_err()),
+                        _ => (SPINNER[spinner_frame.unwrap_or(0)], c_accent()),
+                    };
+                    let arrow = if expanded { "▾" } else { "▸" };
+                    let row_bg = if focused { c_user_bg() } else { c_surface_bg() };
+                    let out_line_count = if step.output.is_empty() {
+                        0
+                    } else {
+                        step.output.lines().count()
+                    };
+                    let count_hint = if out_line_count == 0 {
+                        String::new()
+                    } else {
+                        format!(" ({out_line_count} lines)")
+                    };
+                    body.push(Line::from(vec![
+                        Span::styled(format!("{arrow} "), Style::default().fg(c_accent()).bg(row_bg)),
+                        Span::styled(
+                            format!("#{:<2} ", s_idx + 1),
+                            Style::default().fg(c_muted()).bg(row_bg),
+                        ),
+                        Span::styled(format!("{mark} "), Style::default().fg(col).bg(row_bg)),
+                        Span::styled(
+                            truncate_display(&step.label(), width.saturating_sub(24)),
+                            Style::default()
+                                .fg(if focused { c_user_fg() } else { c_surface_fg() })
+                                .bg(row_bg)
+                                .add_modifier(if focused {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                        Span::styled(count_hint, Style::default().fg(c_muted()).bg(row_bg)),
+                    ]));
+
+                    if !step.output.is_empty() {
+                        let trimmed_out = step.output.trim_end();
+                        if expanded {
+                            let mut shown = 0usize;
+                            let mut total_trimmed = 0usize;
+                            for raw_line in trimmed_out.lines() {
+                                total_trimmed += 1;
+                                if shown < 200 {
+                                    body.push(Line::from(Span::styled(
+                                        format!(
+                                            "    {}",
+                                            truncate_display(raw_line, width.saturating_sub(4))
+                                        ),
+                                        Style::default().fg(c_muted()),
+                                    )));
+                                    shown += 1;
+                                }
+                            }
+                            if total_trimmed > 200 {
+                                body.push(Line::from(Span::styled(
+                                    format!("    … ({} more lines)", total_trimmed - 200),
+                                    Style::default().fg(c_muted()),
+                                )));
+                            }
+                        } else if let Some(first) = trimmed_out.lines().next() {
+                            body.push(Line::from(Span::styled(
+                                format!("    {}", truncate_display(first, width.saturating_sub(4))),
                                 Style::default().fg(c_muted()),
                             )));
-                            shown += 1;
                         }
                     }
-                    if total_trimmed > 200 {
-                        lines.push(Line::from(Span::styled(
-                            format!("    … ({} more lines)", total_trimmed - 200),
-                            Style::default().fg(c_muted()),
-                        )));
-                    }
-                } else if let Some(first) = trimmed_out.lines().next() {
-                    lines.push(Line::from(Span::styled(
-                        format!("    {}", truncate_display(first, width.saturating_sub(4))),
-                        Style::default().fg(c_muted()),
+                }
+                body.push(Line::default());
+            }
+
+            // Live output or final synthesis summary.
+            if let Some(live) = &sub.live_text
+                && !live.trim().is_empty()
+            {
+                body.push(Line::from(Span::styled(
+                    "Streaming Output",
+                    Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+                )));
+                for l in wrap_plain(live, width) {
+                    body.push(Line::from(Span::styled(
+                        l,
+                        Style::default().fg(c_surface_fg()),
                     )));
                 }
+                body.push(Line::default());
             }
+            if let Some(result) = &sub.result
+                && !result.trim().is_empty()
+            {
+                body.push(Line::from(Span::styled(
+                    "Final Summary",
+                    Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
+                )));
+                for row in render_markdown_rows(result, width) {
+                    let adapted: Vec<Span<'static>> = row
+                        .into_iter()
+                        .map(|mut sp| {
+                            if sp.style.fg.is_none() || sp.style.fg == Some(Color::Reset) {
+                                sp.style = sp.style.fg(c_surface_fg());
+                            }
+                            sp
+                        })
+                        .collect();
+                    body.push(Line::from(adapted));
+                }
+            }
+
+            cache.valid = true;
+            cache.sub_id.clear();
+            cache.sub_id.push_str(sub_id);
+            cache.status.clear();
+            cache.status.push_str(&sub.status);
+            cache.steps_len = sub.steps.len();
+            cache.steps_done_or_failed = steps_done_or_failed;
+            cache.steps_output_bytes = steps_output_bytes;
+            cache.live_text_len = live_text_len;
+            cache.result_len = result_len;
+            cache.focused_step = focused_step;
+            cache.expand_all = view.expand_all;
+            cache.expanded_steps = expanded_steps;
+            cache.spinner_frame = spinner_frame;
+            cache.width = width;
+            cache.theme_gen = theme_gen;
+            cache.body_lines = body;
         }
-        lines.push(Line::default());
     }
 
-    // Live output or final synthesis summary.
-    if let Some(live) = &sub.live_text
-        && !live.trim().is_empty()
-    {
-        lines.push(Line::from(Span::styled(
-            "Streaming Output",
-            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
-        )));
-        for l in wrap_plain(live, width) {
-            lines.push(Line::from(Span::styled(l, Style::default().fg(c_surface_fg()))));
-        }
-        lines.push(Line::default());
-    }
-    if let Some(result) = &sub.result
-        && !result.trim().is_empty()
-    {
-        lines.push(Line::from(Span::styled(
-            "Final Summary",
-            Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
-        )));
-        for row in render_markdown_rows(result, width) {
-            let adapted: Vec<Span<'static>> = row
-                .into_iter()
-                .map(|mut sp| {
-                    if sp.style.fg.is_none() || sp.style.fg == Some(Color::Reset) {
-                        sp.style = sp.style.fg(c_surface_fg());
-                    }
-                    sp
-                })
-                .collect();
-            lines.push(Line::from(adapted));
-        }
-    }
-
-    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    let cache = state.agent_detail_cache.borrow();
+    let total_lines = header_lines.len() + cache.body_lines.len();
+    let max_scroll = total_lines.saturating_sub(inner.height as usize);
     state.overlay_max_scroll.set(max_scroll);
     let scroll_top = view.scroll.min(max_scroll);
-    let visible_end = (scroll_top + inner.height as usize).min(lines.len());
-    let visible: Vec<Line<'static>> = lines
-        .into_iter()
-        .skip(scroll_top)
-        .take(visible_end - scroll_top)
-        .collect();
+    let visible_end = (scroll_top + inner.height as usize).min(total_lines);
+    let mut visible: Vec<Line<'static>> = Vec::with_capacity(visible_end.saturating_sub(scroll_top));
+    let header_len = header_lines.len();
+    for row_idx in scroll_top..visible_end {
+        if row_idx < header_len {
+            visible.push(header_lines[row_idx].clone());
+        } else {
+            visible.push(cache.body_lines[row_idx - header_len].clone());
+        }
+    }
+    drop(cache);
     frame.render_widget(Paragraph::new(visible), inner);
     if max_scroll > 0 && inner.width > 2 {
         let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);

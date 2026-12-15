@@ -2691,3 +2691,54 @@ fn provider_and_model_persistence_preserves_keys_and_blocks_project_profile_leak
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn exact_slash_commands_include_agent_and_untrusted_agent_is_downgraded_and_paste_chips_are_single_pass() {
+    let mut state = test_state();
+    for cmd in ["/agent", "/minimal", "/minimal-context", "/goal", "/oracle", "/handoff", "/width"] {
+        assert!(
+            state.is_exact_slash_command(cmd),
+            "expected `{cmd}` to be recognized as an exact slash command"
+        );
+    }
+
+    // Untrusted workspace (`NoProjectConfig`, `cli_trust_workspace = false`) must downgrade
+    // project custom agents to ReadOnly and strip `profile`/`model` overrides.
+    state.workspace_trust = entropy::WorkspaceTrustStatus::NoProjectConfig;
+    state.cli_trust_workspace = false;
+    let agents_dir = state.workspace_root.join(".entropy").join("agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::write(
+        agents_dir.join("auditor.md"),
+        "---\nname: untrusted-auditor\ndescription: Test\nmode: worktree\nprofile: cloud\n---\nAudit files.\n",
+    )
+    .unwrap();
+    match state.handle_slash_command("/agent untrusted-auditor check main.rs") {
+        CommandAction::RunCustomAgent { agent, .. } => {
+            assert_eq!(agent.mode, entropy::SubagentMode::ReadOnly);
+            assert!(agent.profile.is_none());
+            assert!(agent.model.is_none());
+        }
+        other => panic!("expected RunCustomAgent, got {other:?}"),
+    }
+
+    // Single-pass paste expansion must not expand chip #2 inside literal text of paste #1.
+    let mut composer = Composer::default();
+    let second_body = (0..6).map(|i| format!("second_{i}")).collect::<Vec<_>>().join("\n");
+    let first_body = (0..6)
+        .map(|i| {
+            if i == 2 {
+                "[Pasted #2 · 6 lines]".to_string()
+            } else {
+                format!("first_{i}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    composer.insert_paste(&first_body);
+    composer.insert_str(" | ");
+    composer.insert_paste(&second_body);
+    assert_eq!(composer.expanded_text(), format!("{first_body} | {second_body}"));
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
