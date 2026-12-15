@@ -155,7 +155,7 @@ S5_EXPECTED_FACTS: list[tuple[str, str]] = [
 
 def extract_final_text_for_verify(harness: str, raw_stdout: str) -> str:
     """Extracts the final assistant text from JSONL / stream-json outputs when applicable."""
-    if harness == "entropy":
+    if harness in {"entropy", "entropy-hashline"}:
         last_msg = ""
         for line in raw_stdout.splitlines():
             line = line.strip()
@@ -706,7 +706,7 @@ def summarize_trace(
     }
 
 
-VALID_HARNESSES: tuple[str, ...] = ("entropy", "claude", "codex", "opencode", "pi", "omp", "vibe", "a0lite")
+VALID_HARNESSES: tuple[str, ...] = ("entropy", "entropy-hashline", "claude", "codex", "opencode", "pi", "omp", "vibe", "a0lite")
 DEFAULT_TOKEN_COST_WEIGHT = 0.005
 
 
@@ -1251,7 +1251,7 @@ def build_harness_command(
     if cargo_target_dir is not None:
         env["CARGO_TARGET_DIR"] = str(cargo_target_dir)
 
-    if harness == "entropy":
+    if harness in {"entropy", "entropy-hashline"}:
         up_lower = upstream.lower()
         if "anthropic.com" in up_lower:
             url_arg = f"{proxy_url}/v1/messages"
@@ -1273,6 +1273,8 @@ def build_harness_command(
             "--approvals",
             "never",
         ]
+        if harness == "entropy-hashline":
+            cmd.extend(["--edit-mode", "hashline"])
         if context_window:
             cmd.extend(["--context", str(context_window)])
         if enable_lsp:
@@ -1661,7 +1663,7 @@ def build_harness_command(
         cmd = [a0_bin, "--isolated", "pipe"]
         return cmd, env
 
-    raise ValueError(f"Unknown harness `{harness}` (expected: entropy, claude, codex, opencode, pi, omp, vibe, a0lite)")
+    raise ValueError(f"Unknown harness `{harness}` (expected: entropy, entropy-hashline, claude, codex, opencode, pi, omp, vibe, a0lite)")
 
 
 def run_one(
@@ -1887,7 +1889,7 @@ def main() -> int:
     parser.add_argument(
         "--harnesses",
         default="entropy",
-        help="Comma-separated harnesses to run: entropy,claude,codex,opencode,pi,omp,vibe,a0lite",
+        help="Comma-separated harnesses to run: entropy,entropy-hashline,claude,codex,opencode,pi,omp,vibe,a0lite",
     )
     parser.add_argument(
         "--suite",

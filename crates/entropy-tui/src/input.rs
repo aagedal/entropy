@@ -7,7 +7,7 @@ use std::time::Duration;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use entropy::{compact_chat_with_focus, git};
+use entropy::{compact_chat_with_focus, git, handoff_chat};
 use tokio::sync::mpsc;
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -2787,6 +2787,273 @@ pub(crate) fn dispatch_action(
                 });
             });
         }
+        CommandAction::Oracle { question } => {
+            let root = state.workspace_root.clone();
+            let project_name = state.project_name.clone();
+            let project_id = state.project_id.clone();
+            let chat_id = state.chat.id.clone();
+            let store = state.store.clone();
+            let parent_endpoint = state.connection.endpoint();
+            let endpoint = state
+                .config
+                .resolve_oracle_endpoint(&parent_endpoint)
+                .unwrap_or_else(|| {
+                    let mut ep = parent_endpoint.clone();
+                    ep.reasoning_effort = entropy::ReasoningEffort::High;
+                    ep
+                });
+            let model_label = endpoint.model.clone();
+            let sessions = state.sessions.clone();
+            let lsp = if state.capabilities.bash && !state.sandbox.is_enabled() {
+                state.lsp_manager.clone()
+            } else {
+                None
+            };
+            let context_summary = if !state.chat.messages.is_empty() || state.chat.compaction.is_some() {
+                let s = entropy::context::fallback_extractive_summary(
+                    &state.chat,
+                    state.chat.messages.len(),
+                );
+                (!s.trim().is_empty()).then(|| entropy::clip(&s, 4_000))
+            } else {
+                None
+            };
+            let profile = entropy::RuntimeProfile::detect(&endpoint);
+            let sub_budget =
+                entropy::SubagentBudget::for_profile(&profile, entropy::SubagentMode::ReadOnly)
+                    .with_overrides(
+                        state.config.oracle.max_steps.or(Some(8)),
+                        state.config.subagent.max_tokens,
+                        state.config.subagent.max_duration_secs,
+                    );
+            let max_steps = state.config.oracle.max_steps;
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let call_id = format!(
+                    "oracle_{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis())
+                );
+                let req = entropy::build_oracle_request(
+                    &call_id,
+                    &question,
+                    context_summary.as_deref(),
+                    max_steps,
+                );
+                let (_parent_tx, parent_cancel) = tokio::sync::watch::channel(false);
+                let sub_cancel = sessions.register_subagent_cancel(&req.id);
+                struct OracleTaskGuard {
+                    sessions: std::sync::Arc<entropy::SessionManager>,
+                    req_id: String,
+                    chat_id: String,
+                    question: String,
+                    model_label: String,
+                    tx: Option<mpsc::UnboundedSender<TuiEvent>>,
+                }
+                impl Drop for OracleTaskGuard {
+                    fn drop(&mut self) {
+                        self.sessions.unregister_subagent_cancel(&self.req_id);
+                        if let Some(tx) = self.tx.take() {
+                            let _ = tx.send(TuiEvent::OracleFinished {
+                                chat_id: self.chat_id.clone(),
+                                question: self.question.clone(),
+                                model_label: self.model_label.clone(),
+                                result: Err("internal error: oracle task panicked".into()),
+                            });
+                        }
+                    }
+                }
+                let mut guard = OracleTaskGuard {
+                    sessions: sessions.clone(),
+                    req_id: req.id.clone(),
+                    chat_id: chat_id.clone(),
+                    question: question.clone(),
+                    model_label: model_label.clone(),
+                    tx: Some(tx.clone()),
+                };
+                let observer = crate::state::TuiSubagentObserver { tx: tx.clone() };
+                let persistence = entropy::SubagentPersistence { store, project_id };
+                let folders = vec![entropy::WorkspaceFolder {
+                    path: root,
+                    writable: false,
+                }];
+                let output = entropy::run_subagent_loop_with_budget(
+                    &project_name,
+                    &chat_id,
+                    &folders,
+                    &endpoint,
+                    &model_label,
+                    &req,
+                    parent_cancel,
+                    sub_cancel,
+                    Some(&observer),
+                    Some(&persistence),
+                    sub_budget,
+                    lsp,
+                )
+                .await;
+                guard.tx = None;
+                drop(guard);
+                let result = if let Some(err) = output.strip_prefix("Sub-agent error:") {
+                    Err(err.trim().to_string())
+                } else {
+                    Ok(output)
+                };
+                let _ = tx.send(TuiEvent::OracleFinished {
+                    chat_id,
+                    question,
+                    model_label,
+                    result,
+                });
+            });
+        }
+        CommandAction::RunCustomAgent { agent, task } => {
+            let root = state.workspace_root.clone();
+            let project_name = state.project_name.clone();
+            let project_id = state.project_id.clone();
+            let chat_id = state.chat.id.clone();
+            let store = state.store.clone();
+            let parent_endpoint = state.connection.endpoint();
+            let endpoint = state
+                .config
+                .resolve_profile_endpoint(
+                    agent.profile.as_deref(),
+                    agent.model.as_deref(),
+                    None,
+                    &parent_endpoint,
+                )
+                .unwrap_or_else(|| parent_endpoint.clone());
+            let model_label = endpoint.model.clone();
+            let sessions = state.sessions.clone();
+            let lsp = if state.capabilities.bash && !state.sandbox.is_enabled() {
+                state.lsp_manager.clone()
+            } else {
+                None
+            };
+            let runner: Option<std::sync::Arc<dyn entropy::CommandRunner>> =
+                if state.capabilities.bash {
+                    let extra_paths: Vec<std::path::PathBuf> = state
+                        .config
+                        .sandbox_writable_paths
+                        .iter()
+                        .filter_map(|raw| entropy::expand_sandbox_path(raw, &root))
+                        .collect();
+                    let secret_vars = entropy::collect_config_secret_env_vars(&state.config);
+                    if state.sandbox.is_enabled() {
+                        Some(std::sync::Arc::new(
+                            entropy::SandboxedShellRunner::new(&root, state.sandbox)
+                                .with_extra_writable_paths(extra_paths)
+                                .with_stripped_env(secret_vars),
+                        ))
+                    } else {
+                        Some(std::sync::Arc::new(
+                            entropy::LocalShellRunner::new(&root).with_stripped_env(secret_vars),
+                        ))
+                    }
+                } else {
+                    None
+                };
+            let extra_sandbox_paths: Vec<std::path::PathBuf> = state
+                .config
+                .sandbox_writable_paths
+                .iter()
+                .filter_map(|raw| entropy::expand_sandbox_path(raw, &root))
+                .collect();
+            let secret_env_vars = entropy::collect_config_secret_env_vars(&state.config);
+            let sub_caps = entropy::SubagentCapabilities {
+                runner,
+                sandbox: state.sandbox,
+                sandbox_writable_paths: extra_sandbox_paths,
+                allow_worktree: state.capabilities.edits && agent.mode == entropy::SubagentMode::Worktree,
+                rules: state.config.permissions.clone(),
+                secret_env_vars,
+            };
+            let profile = entropy::RuntimeProfile::detect(&endpoint);
+            let sub_budget = entropy::SubagentBudget::for_profile(&profile, agent.mode)
+                .with_overrides(
+                    agent.max_steps.or(state.config.subagent.max_steps),
+                    state.config.subagent.max_tokens,
+                    state.config.subagent.max_duration_secs,
+                );
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let call_id = format!(
+                    "agent_{}_{}",
+                    agent.name,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis())
+                );
+                let req = entropy::build_custom_agent_request(&call_id, &agent, &task);
+                let (_parent_tx, parent_cancel) = tokio::sync::watch::channel(false);
+                let sub_cancel = sessions.register_subagent_cancel(&req.id);
+                struct CustomAgentGuard {
+                    sessions: std::sync::Arc<entropy::SessionManager>,
+                    req_id: String,
+                    chat_id: String,
+                    agent_name: String,
+                    task: String,
+                    tx: Option<mpsc::UnboundedSender<TuiEvent>>,
+                }
+                impl Drop for CustomAgentGuard {
+                    fn drop(&mut self) {
+                        self.sessions.unregister_subagent_cancel(&self.req_id);
+                        if let Some(tx) = self.tx.take() {
+                            let _ = tx.send(TuiEvent::CustomAgentFinished {
+                                chat_id: self.chat_id.clone(),
+                                agent_name: self.agent_name.clone(),
+                                task: self.task.clone(),
+                                result: Err("internal error: custom agent task panicked".into()),
+                            });
+                        }
+                    }
+                }
+                let mut guard = CustomAgentGuard {
+                    sessions: sessions.clone(),
+                    req_id: req.id.clone(),
+                    chat_id: chat_id.clone(),
+                    agent_name: agent.name.clone(),
+                    task: task.clone(),
+                    tx: Some(tx.clone()),
+                };
+                let observer = crate::state::TuiSubagentObserver { tx: tx.clone() };
+                let persistence = entropy::SubagentPersistence { store, project_id };
+                let folders = vec![entropy::WorkspaceFolder {
+                    path: root,
+                    writable: false,
+                }];
+                let output = entropy::run_subagent_loop_with_capabilities(
+                    &project_name,
+                    &chat_id,
+                    &folders,
+                    &endpoint,
+                    &model_label,
+                    &req,
+                    parent_cancel,
+                    sub_cancel,
+                    Some(&observer),
+                    Some(&persistence),
+                    sub_budget,
+                    lsp,
+                    sub_caps,
+                )
+                .await;
+                guard.tx = None;
+                drop(guard);
+                let result = if let Some(err) = output.strip_prefix("Sub-agent error:") {
+                    Err(err.trim().to_string())
+                } else {
+                    Ok(output)
+                };
+                let _ = tx.send(TuiEvent::CustomAgentFinished {
+                    chat_id,
+                    agent_name: agent.name,
+                    task,
+                    result,
+                });
+            });
+        }
         CommandAction::GitStatus => {
             let root = state.workspace_root.clone();
             let tx = tx.clone();
@@ -2999,6 +3266,66 @@ pub(crate) fn dispatch_action(
                 let _ = tx.send(TuiEvent::CompactFinished {
                     seq,
                     chat_id,
+                    result: res,
+                });
+            });
+        }
+        CommandAction::Handoff { goal } => {
+            let store = state.store.clone();
+            let endpoint = state.connection.endpoint();
+            let source_chat = state.chat.clone();
+            let source_chat_id = source_chat.id.clone();
+            let sessions = state.sessions.clone();
+            let (mut stopped, _steer_rx, _follow_up_rx) =
+                match sessions.begin_turn(&source_chat_id, &state.project_id) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        state.push_notice(format!("Cannot hand off right now: {e:#}"), true);
+                        return LoopEffect::None;
+                    }
+                };
+            state.busy = true;
+            state.busy_label = Some("handing off…".into());
+            state.turn_started_at = Some(std::time::Instant::now());
+            state.compact_seq = state.compact_seq.wrapping_add(1);
+            let seq = state.compact_seq;
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                struct HandoffTaskGuard {
+                    sessions: std::sync::Arc<entropy::SessionManager>,
+                    seq: u64,
+                    chat_id: String,
+                    tx: Option<mpsc::UnboundedSender<TuiEvent>>,
+                }
+                impl Drop for HandoffTaskGuard {
+                    fn drop(&mut self) {
+                        if let Some(tx) = self.tx.take() {
+                            self.sessions.end_turn(&self.chat_id);
+                            let _ = tx.send(TuiEvent::HandoffFinished {
+                                seq: self.seq,
+                                source_chat_id: self.chat_id.clone(),
+                                result: Err("internal error: handoff task panicked".into()),
+                            });
+                        }
+                    }
+                }
+                let mut guard = HandoffTaskGuard {
+                    sessions: sessions.clone(),
+                    seq,
+                    chat_id: source_chat_id.clone(),
+                    tx: Some(tx.clone()),
+                };
+                let res = tokio::select! {
+                    r = handoff_chat(&store, &endpoint, &source_chat, &goal) => {
+                        r.map(Box::new).map_err(|e| format!("{e:#}"))
+                    }
+                    _ = stopped.wait_for(|s| *s) => Err("Handoff cancelled.".into()),
+                };
+                sessions.end_turn(&source_chat_id);
+                guard.tx = None;
+                let _ = tx.send(TuiEvent::HandoffFinished {
+                    seq,
+                    source_chat_id,
                     result: res,
                 });
             });

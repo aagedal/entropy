@@ -115,6 +115,21 @@ impl From<ThinkArg> for ReasoningEffort {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum EditModeArg {
+    Replace,
+    Hashline,
+}
+
+impl From<EditModeArg> for entropy::EditMode {
+    fn from(value: EditModeArg) -> Self {
+        match value {
+            EditModeArg::Replace => entropy::EditMode::Replace,
+            EditModeArg::Hashline => entropy::EditMode::Hashline,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum OutputFormat {
     #[default]
@@ -265,6 +280,15 @@ struct Cli {
     /// (catastrophic commands and non-/tmp recursive `rm` remain guarded). Off by default.
     #[arg(long, alias = "minimal-context", conflicts_with_all = ["no_bash", "no_edits"])]
     minimal: bool,
+
+    /// Dry-run permission/sandbox evaluation for a shell command without executing it, then exit.
+    /// Combine with `--output jsonl` for machine-readable JSON output.
+    #[arg(long = "policy-check", value_name = "COMMAND")]
+    policy_check: Option<String>,
+
+    /// Opt-in file editing protocol: `replace` (default, 0 extra tokens) or `hashline` (content-hash line anchors).
+    #[arg(long = "edit-mode", value_enum)]
+    edit_mode: Option<EditModeArg>,
 }
 
 #[tokio::main]
@@ -283,6 +307,52 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let trust_store_path = WorkspaceTrustStore::default_path();
+
+    if let Some(cmd_to_check) = cli.policy_check {
+        let loaded = EntropyConfig::load_with_trust(
+            Some(&raw_workspace_root),
+            trust_store_path.as_deref(),
+            cli.trust_workspace,
+        );
+        let config = loaded.config;
+        let sandbox = cli
+            .sandbox
+            .map(SandboxMode::from)
+            .or_else(|| config.sandbox_mode())
+            .unwrap_or(SandboxMode::Off);
+        let policy = if cli.minimal {
+            ApprovalPolicy::Never
+        } else {
+            cli.approvals
+                .map(ApprovalPolicy::from)
+                .or_else(|| config.approval_policy())
+                .unwrap_or(ApprovalPolicy::Commands)
+        };
+        let mut rules = config.permissions.clone();
+        rules.allow_trusted_verify =
+            !loaded.trust.is_untrusted() || sandbox != SandboxMode::Off;
+        if cli.minimal {
+            rules.default_deny_dangerous = true;
+            rules.ask_on_recursive_rm = true;
+        }
+        let report = rules.explain_bash_command(&cmd_to_check, policy, sandbox);
+        if cli.output == OutputFormat::Jsonl {
+            println!("{}", serde_json::to_string(&report)?);
+        } else {
+            println!(
+                "Decision: {}\nReason: {}\nPolicy: {} | Sandbox: {} | Trusted verify: {}",
+                report.decision.to_uppercase(),
+                report.reason,
+                report.approval_policy,
+                report.sandbox,
+                if report.trusted_verify_enabled { "yes" } else { "no" },
+            );
+            if let Some(prefix) = &report.suggested_prefix {
+                println!("Suggested allow prefix: {prefix}");
+            }
+        }
+        return Ok(());
+    }
 
     // Handle `--mcp-auth` and validate `--image` paths against the caller's workspace BEFORE
     // creating any new git worktree so early exits/errors never leak orphaned worktrees.
@@ -400,6 +470,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if cli.minimal {
         config.minimal_context = Some(true);
+    }
+    if let Some(mode) = cli.edit_mode {
+        config.edit_mode = Some(mode.into());
     }
 
     let spec = ConnectionSpec::from_cli_and_config(
@@ -797,6 +870,7 @@ pub(crate) fn build_turn_config_with_host(
     let runtime_profile = entropy::RuntimeProfile::detect(&endpoint);
     let mut workspace = Workspace::new(&folders, runner.clone(), capabilities.edits)?
         .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
+        .with_edit_mode(config.edit_mode.unwrap_or_default())
         .with_secret_env_vars(config_secret_env_vars.clone())
         .with_bash_only(minimal_context);
     if let Some(host_fs) = host.host_fs {
@@ -2939,6 +3013,11 @@ pub(crate) fn submit_user_message(
 
     let turn_message_index = state.chat.messages.len();
     let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, &text));
+    let text = crate::state::expand_special_at_mentions(
+        &text,
+        &state.workspace_root,
+        state.lsp_manager.as_deref(),
+    );
 
     let images = std::mem::take(&mut state.pending_images);
     let user_msg = build_user_message(&text, &images, None);

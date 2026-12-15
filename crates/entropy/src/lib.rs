@@ -11,6 +11,7 @@
 //! - [`engine`]: Streaming OpenAI-compatible turn loop with mid-turn steering (`steer`),
 //!   interactive tool approvals, and pluggable read-only sub-agents.
 
+pub mod agents;
 pub mod approval;
 pub mod attachments;
 pub mod chat;
@@ -37,9 +38,14 @@ pub mod subagent;
 pub mod tools;
 pub mod wire;
 
+pub use agents::{
+    AgentScope, CustomAgent, build_custom_agent_request, default_global_agent_dirs,
+    discover_agents, discover_agents_in, format_agent_index, parse_agent_markdown,
+};
 pub use approval::{
-    ApprovalDecision, ApprovalRules, extract_bash_command, has_shell_metacharacters,
-    matches_command_prefix, session_tool_approval_key, suggest_command_prefix,
+    ApprovalDecision, ApprovalRules, PolicyCheckReport, extract_bash_command,
+    has_shell_metacharacters, matches_command_prefix, session_tool_approval_key,
+    suggest_command_prefix,
 };
 pub use attachments::{
     ImageAttachment, MAX_IMAGES_PER_MESSAGE, build_tool_message, build_user_message,
@@ -53,20 +59,26 @@ pub use chat::{
 pub use checkpoint::{CheckpointRecorder, RestoreReport, TurnCheckpoint};
 pub use config::{
     CompactionConfig, CustomToolConfig, EntropyConfig, LoadedConfig, McpOAuthConfig,
-    McpServerConfig, ProfileConfig, ProjectConfigSplit, ResolvedEndpointConfig, SubagentConfig,
-    TrustedWorkspaceEntry, WORKSPACE_GENERAL_TRUST_DIGEST, WebSearchConfig, WebSearchProviderKind,
-    WorkspaceTrustStatus, WorkspaceTrustStore, config_sha256_hex,
+    McpServerConfig, ModesConfig, OracleConfig, ProfileConfig, ProjectConfigSplit,
+    ResolvedEndpointConfig, SubagentConfig, TrustedWorkspaceEntry, WORKSPACE_GENERAL_TRUST_DIGEST,
+    WebSearchConfig, WebSearchProviderKind, WorkspaceTrustStatus, WorkspaceTrustStore,
+    config_sha256_hex,
 };
 pub use context::{
     COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget, PruneReport, PruneState,
     TokenCalibrator, parse_compaction_buffer, plan_compaction_for_budget,
 };
-pub use edit::{EditOutcome, EditSpec, MatchStrategy, apply_edit, apply_multi_edit, unified_diff};
+pub use edit::{
+    EditMode, EditOutcome, EditSpec, HashlineEditSpec, MatchStrategy, apply_edit,
+    apply_hashline_edits, apply_multi_edit, format_hashline, line_content_hash, parse_hashline_ref,
+    unified_diff,
+};
 pub use engine::{
-    ApprovalPolicy, DoomLoopGuard, EventSink, GOAL_MAX_STEPS, HarnessEvent, MAX_STEPS,
-    ModelEndpoint, SessionManager, StopReason, StreamReply, SubagentHandler, TokenUsage, ToolCall,
-    TurnConfig, TurnMetrics, compact_chat, compact_chat_with_focus, contains_unparsed_tool_call,
-    is_short_intent_without_action, normalize_inline_thinking, run_turn,
+    ApprovalPolicy, DoomLoopGuard, EventSink, GOAL_MAX_STEPS, HandoffResult, HarnessEvent,
+    MAX_STEPS, ModelEndpoint, SessionManager, StopReason, StreamReply, SubagentHandler, TokenUsage,
+    ToolCall, TurnConfig, TurnMetrics, compact_chat, compact_chat_with_focus,
+    contains_unparsed_tool_call, handoff_chat, is_short_intent_without_action,
+    normalize_inline_thinking, run_turn,
 };
 pub use events::{DEFAULT_EVENT_LOG_CAPACITY, EventLog, SequencedEvent};
 pub use git::{
@@ -74,8 +86,9 @@ pub use git::{
     ReviewTarget, SessionWorktreeInfo, WorktreeChanges, create_or_attach_session_worktree,
 };
 pub use hooks::{
-    HookConfig, HookEvent, HookRunner, PreToolHookOutcome, StopHookOutcome, detect_post_edit_check,
-    is_lsp_post_edit_mode, resolve_post_edit_check, resolve_post_edit_check_with_trust,
+    HookConfig, HookEvent, HookRunner, PreToolHookOutcome, StopHookOutcome, UserPromptHookOutcome,
+    detect_post_edit_check, is_lsp_post_edit_mode, resolve_post_edit_check,
+    resolve_post_edit_check_with_trust,
 };
 pub use import::{
     ImportApplyResult, ImportReport, ImportSource, ImportedMcpServer, ImportedSkill,
@@ -127,8 +140,8 @@ pub use subagent::{
     DEFAULT_CLOUD_SUBAGENT_DURATION_SECS, DEFAULT_LOCAL_SUBAGENT_DURATION_SECS,
     DEFAULT_LOCAL_SUBAGENT_STEPS, DefaultSubagentHandler, MAX_SUBAGENT_STEPS, SubagentBudget, SubagentCapabilities,
     SubagentEvent, SubagentMode, SubagentObserver, SubagentPersistence, SubagentRequest,
-    WorktreePatchInfo, build_review_request, discard_worktree_patch, extract_worktree_patch_path,
-    is_worktree_patch_file, list_worktree_patches, run_subagent_loop,
+    WorktreePatchInfo, build_oracle_request, build_review_request, discard_worktree_patch,
+    extract_worktree_patch_path, is_worktree_patch_file, list_worktree_patches, run_subagent_loop,
     run_subagent_loop_with_budget, run_subagent_loop_with_capabilities,
     run_subagent_loop_with_options,
 };

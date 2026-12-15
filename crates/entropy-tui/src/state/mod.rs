@@ -10,6 +10,7 @@ mod tests;
 
 pub use commands::ContextBreakdown;
 pub use composer::Composer;
+pub(crate) use composer::expand_special_at_mentions;
 pub use copy::{
     CopyFilterTab, CopyItem, CopyItemKind, default_copy_tab, filtered_copy_items,
 };
@@ -761,9 +762,26 @@ pub enum TuiEvent {
         chat_id: String,
         result: Result<Option<String>, String>,
     },
+    HandoffFinished {
+        seq: u64,
+        source_chat_id: String,
+        result: Result<Box<entropy::HandoffResult>, String>,
+    },
     ReviewFinished {
         chat_id: String,
         label: String,
+        result: Result<String, String>,
+    },
+    OracleFinished {
+        chat_id: String,
+        question: String,
+        model_label: String,
+        result: Result<String, String>,
+    },
+    CustomAgentFinished {
+        chat_id: String,
+        agent_name: String,
+        task: String,
         result: Result<String, String>,
     },
     ClipboardImageLoaded {
@@ -1090,29 +1108,63 @@ fn compute_edit_or_write_diff(
         };
         entropy::unified_diff(rel_path, &existing, &target_content, context_lines, max_diff_lines)
     } else if let Some(edits_arr) = val.get("edits").and_then(Value::as_array) {
-        let specs: Vec<entropy::EditSpec> = edits_arr
-            .iter()
-            .filter_map(|item| {
-                Some(entropy::EditSpec {
-                    old_string: item["old_string"].as_str()?.to_string(),
-                    new_string: item["new_string"].as_str()?.to_string(),
-                    replace_all: item["replace_all"].as_bool().unwrap_or(false),
+        if edits_arr
+            .first()
+            .and_then(Value::as_object)
+            .is_some_and(|o| o.contains_key("start_ref"))
+        {
+            let specs: Vec<entropy::HashlineEditSpec> = edits_arr
+                .iter()
+                .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                .collect();
+            if specs.is_empty() {
+                return None;
+            }
+            entropy::apply_hashline_edits(rel_path, &existing, &specs)
+                .ok()
+                .map(|o| o.diff)?
+        } else {
+            let specs: Vec<entropy::EditSpec> = edits_arr
+                .iter()
+                .filter_map(|item| {
+                    Some(entropy::EditSpec {
+                        old_string: item["old_string"].as_str()?.to_string(),
+                        new_string: item["new_string"].as_str()?.to_string(),
+                        replace_all: item["replace_all"].as_bool().unwrap_or(false),
+                    })
                 })
-            })
-            .collect();
-        if specs.is_empty() {
-            return None;
+                .collect();
+            if specs.is_empty() {
+                return None;
+            }
+            match entropy::apply_multi_edit(rel_path, &existing, &specs) {
+                Ok(outcome) => outcome.diff,
+                Err(_) => entropy::unified_diff(
+                    rel_path,
+                    &specs[0].old_string,
+                    &specs[0].new_string,
+                    fallback_context_lines,
+                    max_diff_lines,
+                ),
+            }
         }
-        match entropy::apply_multi_edit(rel_path, &existing, &specs) {
-            Ok(outcome) => outcome.diff,
-            Err(_) => entropy::unified_diff(
-                rel_path,
-                &specs[0].old_string,
-                &specs[0].new_string,
-                fallback_context_lines,
-                max_diff_lines,
-            ),
-        }
+    } else if let Some(start_ref) = val.get("start_ref").and_then(Value::as_str) {
+        let spec = entropy::HashlineEditSpec {
+            start_ref: start_ref.to_string(),
+            end_ref: val
+                .get("end_ref")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            new_string: val
+                .get("new_string")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            after: val.get("after").and_then(Value::as_bool).unwrap_or(false),
+        };
+        entropy::apply_hashline_edits(rel_path, &existing, &[spec])
+            .ok()
+            .map(|o| o.diff)?
     } else {
         let old = val["old_string"].as_str()?;
         let new = val["new_string"].as_str()?;
@@ -1570,6 +1622,13 @@ pub enum CommandAction {
     Review {
         args: String,
     },
+    Oracle {
+        question: String,
+    },
+    RunCustomAgent {
+        agent: entropy::CustomAgent,
+        task: String,
+    },
     GitCommit {
         message: Option<String>,
         stage_all: Option<bool>,
@@ -1581,6 +1640,9 @@ pub enum CommandAction {
     },
     Compact {
         focus: Option<String>,
+    },
+    Handoff {
+        goal: String,
     },
     LearnMemory {
         focus: Option<String>,
@@ -3487,6 +3549,35 @@ impl AppState {
         } else {
             self.capabilities = self.build_capabilities;
             self.push_notice("Switched to Build mode (edits & commands enabled).", false);
+        }
+        // Optional per-mode profile pinning (`[modes]` in config.toml: e.g. cloud model for Plan,
+        // local model for Build). Zero overhead when `[modes]` is unset.
+        let target_profile = if self.plan_mode {
+            self.config.modes.plan_profile.as_deref()
+        } else {
+            self.config.modes.build_profile.as_deref()
+        }
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+        if let Some(prof_name) = target_profile
+            && self.connection.profile.as_deref() != Some(prof_name)
+        {
+            let spec = ConnectionSpec::from_cli_and_config(
+                &self.config,
+                Some(prof_name.to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            let mode_name = if self.plan_mode { "Plan" } else { "Build" };
+            self.push_notice(
+                format!("{mode_name} mode pinned to profile `{prof_name}` — switching…"),
+                false,
+            );
+            return CommandAction::Connect(spec);
         }
         if !self.config.mcp.is_empty()
             && (prev_edits != self.capabilities.edits || prev_bash != self.capabilities.bash)

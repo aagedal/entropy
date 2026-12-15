@@ -632,6 +632,43 @@ impl AppState {
                     }
                 }
             }
+            TuiEvent::HandoffFinished {
+                seq,
+                source_chat_id,
+                result,
+            } => {
+                if seq != self.compact_seq || source_chat_id != self.chat.id {
+                    return;
+                }
+                self.busy = false;
+                self.busy_label = None;
+                self.turn_started_at = None;
+                self.step_started_at = None;
+                match result {
+                    Ok(handoff) => {
+                        self.chat = handoff.chat;
+                        self.reset_transient_session_state(true, true);
+                        self.emitted_message_count = 0;
+                        if !handoff.next_goal.is_empty() && self.composer.text.trim().is_empty() {
+                            self.composer.insert_str(&handoff.next_goal);
+                        }
+                        let mode_note = if handoff.used_fallback {
+                            " (extractive fallback)"
+                        } else {
+                            ""
+                        };
+                        self.push_notice(
+                            format!(
+                                "Handed off to a clean linked session{mode_note}. Press Enter to start the next goal."
+                            ),
+                            false,
+                        );
+                    }
+                    Err(e) => {
+                        self.push_notice(format!("Handoff failed: {e}"), true);
+                    }
+                }
+            }
             TuiEvent::ReviewFinished {
                 chat_id,
                 label,
@@ -663,6 +700,73 @@ impl AppState {
                     }
                     Err(e) => {
                         self.push_notice(format!("Review failed: {e}"), true);
+                    }
+                }
+            }
+            TuiEvent::OracleFinished {
+                chat_id,
+                question,
+                model_label,
+                result,
+            } => {
+                if chat_id != self.chat.id {
+                    return;
+                }
+                self.load_persisted_subagents();
+                match result {
+                    Ok(advice) => {
+                        if !self.busy {
+                            self.chat.messages.push(json!({
+                                "role": "user",
+                                "content": format!("/oracle ({model_label}): {question}")
+                            }));
+                            self.chat.messages.push(json!({
+                                "role": "assistant",
+                                "content": advice
+                            }));
+                            let _ = self.store.save(&mut self.chat);
+                            self.scroll_to_bottom();
+                        } else {
+                            self.push_notice(
+                                format!("Oracle ({model_label}):\n{advice}"),
+                                false,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        self.push_notice(format!("Oracle consultation failed: {e}"), true);
+                    }
+                }
+            }
+            TuiEvent::CustomAgentFinished {
+                chat_id,
+                agent_name,
+                task,
+                result,
+            } => {
+                if chat_id != self.chat.id {
+                    return;
+                }
+                self.load_persisted_subagents();
+                match result {
+                    Ok(report) => {
+                        if !self.busy {
+                            self.chat.messages.push(json!({
+                                "role": "user",
+                                "content": format!("/agent {agent_name}: {task}")
+                            }));
+                            self.chat.messages.push(json!({
+                                "role": "assistant",
+                                "content": report
+                            }));
+                            let _ = self.store.save(&mut self.chat);
+                            self.scroll_to_bottom();
+                        } else {
+                            self.push_notice(format!("Agent `{agent_name}`:\n{report}"), false);
+                        }
+                    }
+                    Err(e) => {
+                        self.push_notice(format!("Agent `{agent_name}` failed: {e}"), true);
                     }
                 }
             }

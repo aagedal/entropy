@@ -3950,3 +3950,82 @@ async fn batch_read_enforces_byte_budget_and_defers_unread_subdir_agents_md() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn hashline_edit_mode_is_opt_in_and_applies_anchored_edits_end_to_end() {
+    let (root, default_ws) = workspace("hashline-e2e");
+    let app = root.join("app");
+    std::fs::write(
+        app.join("demo.rs"),
+        "fn greet() {\n    let msg = \"hi\";\n    println!(\"{msg}\");\n}\n",
+    )
+    .unwrap();
+
+    // Default `EditMode::Replace` schema must NOT include `start_ref` (0 extra tokens).
+    let default_defs = serde_json::to_string(&default_ws.definitions()).unwrap();
+    assert!(!default_defs.contains("start_ref"), "default edit schema should not include hashline fields");
+
+    let folders = [WorkspaceFolder {
+        path: app.clone(),
+        writable: true,
+    }];
+    let hash_ws = Workspace::new(&folders, None, true)
+        .unwrap()
+        .with_edit_mode(crate::edit::EditMode::Hashline);
+    let hash_defs = serde_json::to_string(&hash_ws.definitions()).unwrap();
+    assert!(hash_defs.contains("start_ref"), "hashline edit schema must advertise start_ref");
+
+    let read_out = run(&hash_ws, "read", json!({"path": "demo.rs"})).await;
+    let h2 = format!("2:{}", crate::edit::line_content_hash("    let msg = \"hi\";"));
+    assert!(read_out.contains(&format!("{h2}|    let msg = \"hi\";")), "{read_out}");
+
+    let edit_out = run(
+        &hash_ws,
+        "edit",
+        json!({
+            "path": "demo.rs",
+            "start_ref": h2,
+            "new_string": "    let msg = \"hello\";"
+        }),
+    )
+    .await;
+    assert!(edit_out.contains("Edited demo.rs"), "{edit_out}");
+    assert_eq!(
+        std::fs::read_to_string(app.join("demo.rs")).unwrap(),
+        "fn greet() {\n    let msg = \"hello\";\n    println!(\"{msg}\");\n}\n"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn directory_outline_ranks_referenced_core_modules_before_leaf_files() {
+    let (root, ws) = workspace("ranked-dir-outline");
+    let app = root.join("app");
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::write(
+        app.join("src/a_leaf.rs"),
+        "use crate::z_core::CoreLedger;\nfn call_a() { CoreLedger::new(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/b_leaf.rs"),
+        "use crate::z_core::{CoreLedger, apply_entry};\nfn call_b() { apply_entry(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/z_core.rs"),
+        "//! Central ledger engine.\npub struct CoreLedger;\npub fn apply_entry() {}\n",
+    )
+    .unwrap();
+
+    let out = run(&ws, "read", json!({"path": "src", "outline": true})).await;
+    let core_pos = out.find("src/z_core.rs").expect("missing z_core.rs");
+    let leaf_pos = out.find("src/a_leaf.rs").expect("missing a_leaf.rs");
+    assert!(
+        core_pos < leaf_pos,
+        "expected most-referenced z_core.rs to rank ahead of a_leaf.rs:\n{out}"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}

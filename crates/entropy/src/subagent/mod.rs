@@ -442,6 +442,42 @@ pub fn build_review_request(
     }
 }
 
+/// Builds a read-only [`SubagentRequest`] for an `/oracle` frontier-advisor consultation
+/// (zero base prompt token overhead on normal turns).
+pub fn build_oracle_request(
+    call_id: impl Into<String>,
+    question: &str,
+    context_summary: Option<&str>,
+    max_steps: Option<usize>,
+) -> SubagentRequest {
+    let q = question.trim();
+    let mut prompt = String::from(
+        "You are the Oracle — a senior engineering advisor consulted for a second opinion on \
+         root-cause debugging, architecture, edge cases, and subtle tradeoffs.\n\
+         Use `read`, `grep`, and `glob` to verify facts directly in the repository before advising. \
+         Cite exact `path:line` locations and return a concise, concrete recommendation.\n\n\
+         ## Question\n",
+    );
+    prompt.push_str(q);
+    prompt.push('\n');
+    if let Some(ctx) = context_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str("\n## Current session context\n");
+        prompt.push_str(ctx);
+        prompt.push('\n');
+    }
+    let short: String = q.chars().take(48).collect();
+    let suffix = if q.chars().count() > 48 { "…" } else { "" };
+    SubagentRequest {
+        id: call_id.into(),
+        role: "Oracle".into(),
+        title: format!("Oracle: {short}{suffix}"),
+        prompt,
+        mode: SubagentMode::ReadOnly,
+        resume: None,
+        max_steps,
+    }
+}
+
 /// Optional persistence target for saving a sub-agent's full transcript as a linked child chat.
 #[derive(Debug, Clone)]
 pub struct SubagentPersistence {

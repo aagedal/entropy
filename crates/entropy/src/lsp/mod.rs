@@ -1706,6 +1706,37 @@ impl LspManager {
         Ok(format_lsp_diagnostics(&mut collected))
     }
 
+    /// Returns a non-blocking snapshot of all cached LSP errors/warnings across currently running
+    /// language servers (used by `@problems` context mentions without blocking the TUI).
+    pub fn cached_diagnostics_summary(&self) -> Option<String> {
+        let Ok(clients_guard) = self.clients.try_lock() else {
+            return None;
+        };
+        let mut collected: Vec<(String, LspDiagnostic)> = Vec::new();
+        for client in clients_guard.values() {
+            let Ok(diag_guard) = client.shared.diagnostics.lock() else {
+                continue;
+            };
+            for (uri, entry) in diag_guard.iter() {
+                let rel = file_uri_to_path(uri)
+                    .map(|p| {
+                        display_rel_path_cached(
+                            &self.canonical_workspace_root,
+                            self.raw_workspace_root.as_deref(),
+                            &p,
+                        )
+                    })
+                    .unwrap_or_else(|| uri.to_string());
+                for diag in &entry.items {
+                    if diag.severity <= 2 {
+                        collected.push((rel.clone(), diag.clone()));
+                    }
+                }
+            }
+        }
+        format_lsp_diagnostics(&mut collected)
+    }
+
     /// Queries `textDocument/documentSymbol` for `path`, distinguishing missing/failing servers
     /// from an empty symbol list.
     pub async fn document_symbols_checked(

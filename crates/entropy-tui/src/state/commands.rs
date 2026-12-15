@@ -695,7 +695,11 @@ impl AppState {
         }];
         let mut tool_defs: Vec<serde_json::Value> =
             Workspace::new(&folders, shell_runner.clone(), self.capabilities.edits)
-                .map(|ws| ws.with_bash_only(minimal).definitions())
+                .map(|ws| {
+                    ws.with_edit_mode(self.config.edit_mode.unwrap_or_default())
+                        .with_bash_only(minimal)
+                        .definitions()
+                })
                 .unwrap_or_default();
         let mut mcp_tool_count = 0usize;
         if !minimal {
@@ -1573,6 +1577,97 @@ impl AppState {
                     args: rest.to_string(),
                 }
             }
+            "oracle" => {
+                if !self.connection.is_ready() {
+                    self.push_notice("No model selected. Run `/model` or `/provider` first.", true);
+                    return CommandAction::None;
+                }
+                let question = rest.trim().to_string();
+                if question.is_empty() {
+                    self.push_notice(
+                        "Usage: `/oracle <question>` — consult `[oracle]` profile (or active model at high reasoning) in an isolated read-only advisor run.",
+                        true,
+                    );
+                    return CommandAction::None;
+                }
+                let target_label = self
+                    .config
+                    .oracle
+                    .profile
+                    .as_deref()
+                    .or(self.config.oracle.model.as_deref())
+                    .unwrap_or(&self.connection.model);
+                self.push_notice(
+                    format!("Consulting Oracle (`{target_label}`) in isolated read-only context…"),
+                    false,
+                );
+                CommandAction::Oracle { question }
+            }
+            "agent" => {
+                let trusted = !self.workspace_trust.is_untrusted();
+                let agents = entropy::discover_agents(Some(&self.workspace_root), trusted);
+                let trimmed = rest.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+                    if agents.is_empty() {
+                        self.push_notice(
+                            "No custom agents found. Add Markdown role files to `.entropy/agents/<name>.md` or `~/.config/entropy/agents/<name>.md`.",
+                            false,
+                        );
+                    } else {
+                        let mut lines = vec![format!("Custom agents ({}):", agents.len())];
+                        for a in &agents {
+                            let prof = a
+                                .profile
+                                .as_deref()
+                                .map(|p| format!(", profile={p}"))
+                                .unwrap_or_default();
+                            lines.push(format!(
+                                "  /agent {} <task>  [{} · {}{}] — {}",
+                                a.name,
+                                a.scope.label(),
+                                a.mode.label(),
+                                prof,
+                                a.description
+                            ));
+                        }
+                        self.push_notice(lines.join("\n"), false);
+                    }
+                    return CommandAction::None;
+                }
+                let mut parts = trimmed.splitn(2, char::is_whitespace);
+                let raw_name = parts.next().unwrap_or("").trim();
+                let task = parts.next().unwrap_or("").trim().to_string();
+                let slug = entropy::skills::slugify(raw_name);
+                let Some(agent) = agents.into_iter().find(|a| a.name == slug) else {
+                    self.push_notice(
+                        format!(
+                            "Unknown custom agent `{raw_name}`. Run `/agent` to list available roles in `.entropy/agents/` or `~/.config/entropy/agents/`."
+                        ),
+                        true,
+                    );
+                    return CommandAction::None;
+                };
+                if task.is_empty() {
+                    self.push_notice(
+                        format!("Usage: `/agent {} <task>` — {}", agent.name, agent.description),
+                        true,
+                    );
+                    return CommandAction::None;
+                }
+                if !self.connection.is_ready() {
+                    self.push_notice("No model selected. Run `/model` or `/provider` first.", true);
+                    return CommandAction::None;
+                }
+                self.push_notice(
+                    format!(
+                        "Starting custom agent `{}` ({})…",
+                        agent.name,
+                        agent.mode.label()
+                    ),
+                    false,
+                );
+                CommandAction::RunCustomAgent { agent, task }
+            }
             "undo" => {
                 if self.undo_last_checkpoint() {
                     CommandAction::RefreshGit
@@ -2012,6 +2107,23 @@ impl AppState {
                     self.push_notice("Compacting earlier turns…", false);
                 }
                 CommandAction::Compact { focus }
+            }
+            "handoff" => {
+                if self.busy {
+                    self.push_notice("Wait for the current turn to finish before handing off.", true);
+                    return CommandAction::None;
+                }
+                if !self.connection.is_ready() {
+                    self.push_notice("No model selected. Run `/model` first.", true);
+                    return CommandAction::None;
+                }
+                if self.chat.messages.is_empty() && self.chat.compaction.is_none() {
+                    self.push_notice("Nothing to hand off yet — start a conversation first.", true);
+                    return CommandAction::None;
+                }
+                let goal = rest.trim().to_string();
+                self.push_notice("Distilling handoff brief into a clean session…", false);
+                CommandAction::Handoff { goal }
             }
             "git" => {
                 self.push_notice("Checking Git status…", false);

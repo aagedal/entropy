@@ -4,8 +4,211 @@
 //! Extracts concise top-level and indented declarations with 1-based line numbers so models can
 //! locate functions, types, and methods in large files without burning context on full-file reads.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+/// Maximum number of files analyzed for cross-file reference ranking in a single directory outline.
+pub(super) const MAX_RANK_FILES: usize = 256;
+/// Maximum bytes scanned per file when counting cross-file identifier references.
+const MAX_RANK_BYTES_PER_FILE: usize = 64 * 1024;
+/// Symbols defined in more than this many files are treated as generic and excluded from ranking.
+const MAX_SYMBOL_FILE_FREQ: usize = 8;
+
+/// Extracts notable defined identifier names (structs, classes, traits, interfaces, functions,
+/// constants) from a source file for lightweight cross-file reference ranking.
+fn extract_defined_identifiers(path: &Path, text: &str) -> Vec<String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (pub_syms, other_syms) = match ext.as_str() {
+        "rs" => compact_rust_symbols(text),
+        "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => compact_js_ts_symbols(text),
+        "py" | "pyi" => compact_python_symbols(text),
+        "go" => compact_go_symbols(text),
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => compact_c_cpp_symbols(text),
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for sym in pub_syms.into_iter().chain(other_syms) {
+        // Entries look like `"struct Engine"`, `"fn run_turn"`, `"class Worker"`, `"type Foo"`.
+        let name = sym.split_whitespace().last().unwrap_or("").trim();
+        if name.len() < 4 || is_generic_rank_ident(name) {
+            continue;
+        }
+        if seen.insert(name.to_string()) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+fn is_generic_rank_ident(ident: &str) -> bool {
+    matches!(
+        ident,
+        "main"
+            | "init"
+            | "default"
+            | "from"
+            | "into"
+            | "test"
+            | "tests"
+            | "error"
+            | "Error"
+            | "Result"
+            | "result"
+            | "config"
+            | "Config"
+            | "state"
+            | "State"
+            | "value"
+            | "Value"
+            | "data"
+            | "item"
+            | "Item"
+            | "type"
+            | "self"
+            | "Self"
+            | "index"
+            | "helper"
+            | "setup"
+            | "build"
+            | "parse"
+            | "format"
+            | "render"
+            | "update"
+            | "handle"
+            | "create"
+            | "delete"
+            | "clone"
+            | "drop"
+            | "next"
+            | "read"
+            | "write"
+    )
+}
+
+/// Tokenizes unique ASCII identifier tokens (`[A-Za-z_][A-Za-z0-9_]*`, length >= 4) in `text`
+/// up to `MAX_RANK_BYTES_PER_FILE`.
+fn collect_unique_identifiers(text: &str) -> HashSet<&str> {
+    let limit = text.len().min(MAX_RANK_BYTES_PER_FILE);
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &text[..end];
+    let bytes = slice.as_bytes();
+    let mut idents = HashSet::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i - start >= 4 {
+                idents.insert(&slice[start..i]);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    idents
+}
+
+/// Ranks directory source files by cross-file symbol reference centrality (a lightweight,
+/// zero-dependency analogue of Aider's PageRank repo map).
+///
+/// Returns `(ordered_indices, ref_counts)` where `ordered_indices` is sorted by descending
+/// centrality score with deterministic tie-breaking by original (alphabetical) index.
+/// When no cross-file references exist among the files, the original alphabetical order is
+/// preserved verbatim.
+pub(super) fn rank_directory_files(files: &[(&Path, &str)]) -> (Vec<usize>, Vec<usize>) {
+    let n = files.len();
+    if n <= 1 {
+        return ((0..n).collect(), vec![0; n]);
+    }
+
+    // 1. Build symbol -> defining file indices.
+    let mut sym_defs: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, (path, text)) in files.iter().enumerate() {
+        for ident in extract_defined_identifiers(path, text) {
+            sym_defs.entry(ident).or_default().push(idx);
+        }
+    }
+    sym_defs.retain(|_, defs| !defs.is_empty() && defs.len() <= MAX_SYMBOL_FILE_FREQ);
+
+    if sym_defs.is_empty() {
+        return ((0..n).collect(), vec![0; n]);
+    }
+
+    // 2. Count directed cross-file edges (file `src` references symbols defined in `dst`).
+    let mut edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    let mut in_refs: Vec<usize> = vec![0; n];
+    for (src, (_, text)) in files.iter().enumerate() {
+        let tokens = collect_unique_identifiers(text);
+        let mut target_counts: HashMap<usize, usize> = HashMap::new();
+        for tok in tokens {
+            if let Some(defs) = sym_defs.get(tok) {
+                for &dst in defs {
+                    if dst != src {
+                        *target_counts.entry(dst).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        for (dst, weight) in target_counts {
+            in_refs[dst] = in_refs[dst].saturating_add(weight);
+            edges[src].push((dst, weight));
+        }
+    }
+
+    if in_refs.iter().all(|&r| r == 0) {
+        return ((0..n).collect(), in_refs);
+    }
+
+    // 3. Lightweight 2-iteration damped centrality propagation (PageRank-style) so core files
+    //    referenced by other central files rank highest.
+    let mut scores: Vec<f64> = vec![1.0 / (n as f64); n];
+    let damping = 0.85_f64;
+    for _ in 0..3 {
+        let mut next = vec![(1.0 - damping) / (n as f64); n];
+        for (src, out_edges) in edges.iter().enumerate() {
+            let total_w: usize = out_edges.iter().map(|(_, w)| *w).sum();
+            if total_w == 0 {
+                continue;
+            }
+            let share = damping * scores[src] / (total_w as f64);
+            for &(dst, w) in out_edges {
+                next[dst] += share * (w as f64);
+            }
+        }
+        scores = next;
+    }
+
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        // Primary: files with >0 incoming references ahead of 0-ref files;
+        // Secondary: PageRank centrality score (quantized to avoid float-noise ties);
+        // Tertiary: raw incoming ref count; Final: original alphabetical index.
+        let has_ref_a = in_refs[a] > 0;
+        let has_ref_b = in_refs[b] > 0;
+        has_ref_b
+            .cmp(&has_ref_a)
+            .then_with(|| {
+                let sa = (scores[a] * 1_000_000.0).round() as i64;
+                let sb = (scores[b] * 1_000_000.0).round() as i64;
+                sb.cmp(&sa)
+            })
+            .then_with(|| in_refs[b].cmp(&in_refs[a]))
+            .then_with(|| a.cmp(&b))
+    });
+    (order, in_refs)
+}
 
 /// Returns `true` when `path` has a file extension supported by [`heuristic_outline`].
 pub(super) fn supports_outline(path: &Path) -> bool {
@@ -774,5 +977,41 @@ fn helper_one() {}
         assert_eq!(exported[0], "fn fn_0");
         assert_eq!(exported[1], "fn fn_1");
         assert_eq!(exported[499], "fn fn_499");
+    }
+
+    #[test]
+    fn rank_directory_files_surfaces_most_referenced_core_modules_first() {
+        let core_path = Path::new("src/z_core.rs");
+        let a_leaf = Path::new("src/a_leaf.rs");
+        let b_leaf = Path::new("src/b_leaf.rs");
+        let c_leaf = Path::new("src/c_leaf.rs");
+
+        let core_src = "pub struct LedgerEngine;\npub fn apply_transaction() {}\n";
+        let leaf_a = "use crate::z_core::LedgerEngine;\nfn run_a() { apply_transaction(); }\n";
+        let leaf_b = "use crate::z_core::LedgerEngine;\nfn run_b() {}\n";
+        let leaf_c = "fn standalone() {}\n";
+
+        // Input is alphabetical: a_leaf, b_leaf, c_leaf, z_core.
+        let files = [
+            (a_leaf, leaf_a),
+            (b_leaf, leaf_b),
+            (c_leaf, leaf_c),
+            (core_path, core_src),
+        ];
+        let (order, refs) = rank_directory_files(&files);
+        assert_eq!(order[0], 3, "most-referenced z_core.rs should rank first: {order:?}, refs={refs:?}");
+        assert!(refs[3] >= 3, "expected >=3 incoming symbol references, got {}", refs[3]);
+    }
+
+    #[test]
+    fn rank_directory_files_preserves_alphabetical_order_without_cross_refs() {
+        let files = [
+            (Path::new("src/a.rs"), "pub struct AlphaOnly;\n"),
+            (Path::new("src/b.rs"), "pub struct BetaOnly;\n"),
+            (Path::new("src/c.rs"), "pub struct GammaOnly;\n"),
+        ];
+        let (order, refs) = rank_directory_files(&files);
+        assert_eq!(order, vec![0, 1, 2]);
+        assert_eq!(refs, vec![0, 0, 0]);
     }
 }
