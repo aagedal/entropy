@@ -52,7 +52,7 @@ entropy -p "Summarize Cargo.toml" --output jsonl       # Headless scripting
 
 ### Lean Tools & Context Management
 - **7 focused core tools**: `read`, `glob`, `grep`, `write`, `edit` (with opt-in `hashline` mode), streaming `bash` (with background jobs & test-output compaction), and isolated `subagent`.
-- **Zero-idle-cost optional tools**: `lsp`, `web_fetch`, `web_search`, `tasks`, custom tools, and lazy-discovered MCP tools add **0 tokens** when unused.
+- **Zero-idle-cost optional tools**: `lsp`, `web_fetch`, `web_search`, custom tools, and lazy-discovered MCP tools add **0 tokens** when unused (plus a persisted interactive `tasks` checklist).
 - **KV-cache stability & two-stage compaction**: Local `llama-server` slot affinity (`cache_prompt` + `id_slot`), epoch-scoped pruning, split-turn compaction (`/compact`), and live `/context` telemetry.
 - **Local-model resilience**: Deterministic tool-argument repair, streaming repetition & doom-loop guards, truncation/overflow recovery, and crash-safe `/continue` reconciliation.
 
@@ -60,7 +60,7 @@ entropy -p "Summarize Cargo.toml" --output jsonl       # Headless scripting
 
 ### Fast Terminal UI & Workflows
 - **Instant launch & prompt queueing**: Start typing immediately while backends and MCP servers connect in the background.
-- **Rich terminal UX**: Live-preview `/theme` picker (10 palettes), syntax highlighting, pre-approval unified diffs, mouse selection + `/copy`, inline scrollback (`--inline`), and mid-turn steering (`Opt+Enter` / `Alt+Enter`).
+- **Rich terminal UX**: Live-preview `/theme` picker (10 palettes), syntax highlighting, pre-approval unified diffs, mouse selection + `/copy`, inline scrollback (`--inline`), mid-turn steering (`Enter` while busy), and queued follow-ups (`Opt+Enter` / `Alt+Enter`).
 - **Sessions & checkpoints**: Tree-view `/sessions`, full-text `/search`, `/fork`, `/handoff`, `/cd` workspace switching, and persistent per-turn `/undo`, `/redo`, and `/rewind` (`Esc×2`).
 - **Built-in Git & project knowledge**: `/diff`, `/review`, `/commit`, `/push`, `/pr`, plus `AGENTS.md` / `CLAUDE.md`, project memory (`/memory`, `/learn`), `SKILL.md` skills (`/import`), and custom Markdown agents (`/agent`).
 
@@ -74,7 +74,7 @@ entropy -p "Summarize Cargo.toml" --output jsonl       # Headless scripting
 > Details: [Permissions & OS Sandbox →](docs/configuration.md#permissions--os-sandbox)
 
 ### Sub-Agents, Extensibility & Editor Protocols
-- **Isolated sub-agents**: Parallel `read_only`, `verify`, and ephemeral git `worktree` sub-agents (with patch review & 3-way apply via `Ctrl+A`) plus optional dedicated `[subagent]` model routing.
+- **Isolated sub-agents**: Parallel `read_only`, `verify`, and ephemeral git `worktree` sub-agents (with patch review & apply via `Ctrl+A` and optional 3-way merge apply via `subagent`/RPC/ACP) plus optional dedicated `[subagent]` model routing.
 - **MCP, LSP, custom tools & hooks**: Parallel stdio & Streamable HTTP MCP (including OAuth 2.0 PKCE + DCR), stdio LSP diagnostics & navigation, user-defined `[[tools]]`, and lifecycle `[[hooks]]`.
 - **Headless, RPC & ACP**: Scriptable `-p` mode (`text`/`jsonl`), cursor-resumable `--rpc`, and native **ACP v1** (`--acp`) for Zed, T3 Code, Neovim, and JetBrains.
 
@@ -191,7 +191,7 @@ Add `entropy` as a git dependency in your `Cargo.toml` (see [docs/automation-and
 
 ```toml
 [dependencies]
-entropy = { git = "https://github.com/aagedal/entropy", tag = "v0.13.0" }
+entropy = { git = "https://github.com/aagedal/entropy", tag = "v0.13.1" }
 ```
 
 ## License
