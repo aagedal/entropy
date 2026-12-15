@@ -2935,3 +2935,127 @@ fn slash_cd_switches_workspace_resets_security_boundaries_and_rejects_stale_even
     let _ = std::fs::remove_dir_all(&root_b);
     let _ = std::fs::remove_file(&trust_store);
 }
+
+#[test]
+fn interactive_switches_preserve_cli_idle_timeout_and_avoid_default_profile_bleed() {
+    let mut state = test_state();
+    state.cli_overrides.stream_idle_timeout_secs = Some(1800);
+    state.config.profile = Some("work".into());
+    state.config.profiles.insert(
+        "work".into(),
+        entropy::ProfileConfig {
+            provider: Some("openai".into()),
+            stream_idle_timeout_secs: Some(45),
+            temperature: Some(0.15),
+            cache_warming: Some(entropy::CacheWarmingMode::Idle),
+            ..Default::default()
+        },
+    );
+
+    // 1. `/provider work` and `/connect work` must honor CLI `--stream-idle-timeout`.
+    match state.handle_slash_command("/provider work") {
+        CommandAction::Connect(spec) => {
+            assert_eq!(spec.stream_idle_timeout_secs, Some(1800));
+        }
+        other => panic!("expected Connect, got {other:?}"),
+    }
+    match state.handle_slash_command("/connect work") {
+        CommandAction::Connect(spec) => {
+            assert_eq!(spec.stream_idle_timeout_secs, Some(1800));
+        }
+        other => panic!("expected Connect, got {other:?}"),
+    }
+
+    // 2. Non-profile active connection must NOT inherit `[profiles.work]` overrides on reload.
+    state.connection.profile = None;
+    state.connection.provider = Some("anthropic".into());
+    state.connection.request_overrides = Default::default();
+    state.connection.cache_warming = entropy::CacheWarmingMode::Off;
+    state.connection.stream_idle_timeout_secs = Some(1800);
+
+    let cfg_path = state.workspace_root.join("non-profile-reload.toml");
+    std::fs::write(
+        &cfg_path,
+        "profile = \"work\"\n\n[profiles.work]\nprovider = \"openai\"\nstream_idle_timeout_secs = 45\ntemperature = 0.15\ncache_warming = \"idle\"\n",
+    )
+    .unwrap();
+    state.reload_global_config_from(&cfg_path, None).unwrap();
+    assert_eq!(state.connection.request_overrides.temperature, None);
+    assert_eq!(state.connection.cache_warming, entropy::CacheWarmingMode::Off);
+    assert_eq!(state.connection.stream_idle_timeout_secs, Some(1800));
+    let _ = std::fs::remove_file(&cfg_path);
+}
+
+#[test]
+fn cd_while_connecting_reissues_probe_and_mode_toggle_preserves_mcp_reconnect() {
+    let mut state = test_state();
+    let dir_b = std::env::temp_dir().join(format!(
+        "entropy-cd-connecting-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir_b);
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let trust_store = std::env::temp_dir().join(format!(
+        "entropy-cd-connecting-trust-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&trust_store);
+
+    // 1. `/cd` while an initial connection probe is in flight must return `connect: Some(_)`.
+    state.connection.connecting = true;
+    match state.change_workspace_with_store(dir_b.to_str().unwrap(), Some(&trust_store)) {
+        CommandAction::WorkspaceChanged { connect, .. } => {
+            assert!(
+                connect.is_some(),
+                "/cd while connecting must re-issue connection probe under the new connect_seq"
+            );
+        }
+        other => panic!("expected WorkspaceChanged, got {other:?}"),
+    }
+
+    // 2. `toggle_plan_mode` with `[modes].build_profile` + configured MCP servers must
+    //    both reconnect MCP and connect the pinned profile, clearing stale pin flags.
+    state.plan_mode = true;
+    state.capabilities = crate::WorkspaceCapabilities {
+        edits: false,
+        bash: false,
+        subagents: true,
+    };
+    state.build_capabilities = crate::WorkspaceCapabilities {
+        edits: true,
+        bash: true,
+        subagents: true,
+    };
+    state.config.modes.build_profile = Some("local".into());
+    state.config.profiles.insert(
+        "local".into(),
+        entropy::ProfileConfig {
+            provider: Some("llama-server".into()),
+            ..Default::default()
+        },
+    );
+    state.config.mcp.insert(
+        "fs".into(),
+        entropy::McpServerConfig {
+            command: "echo".into(),
+            ..Default::default()
+        },
+    );
+    state.connection.profile = None;
+    state.connection.connecting = false;
+    state.pin_after_connect = true;
+    state.persist_after_connect = true;
+
+    match state.toggle_plan_mode() {
+        CommandAction::ConnectAndMcpReconnect(spec) => {
+            assert_eq!(spec.profile.as_deref(), Some("local"));
+        }
+        other => panic!("expected ConnectAndMcpReconnect, got {other:?}"),
+    }
+    assert!(state.connection.connecting);
+    assert!(!state.pin_after_connect);
+    assert!(!state.persist_after_connect);
+
+    let _ = std::fs::remove_dir_all(&dir_b);
+    let _ = std::fs::remove_file(&trust_store);
+}

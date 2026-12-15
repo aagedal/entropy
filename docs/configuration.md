@@ -127,7 +127,19 @@ build_profile = "local"
 [compaction]
 buffer = "15%"           # headroom reserved before Stage 2 compaction
 background = true        # async pre-compaction between Stage 1 and Stage 2
+
+# Optional advisor model for `/oracle <question>`
+[oracle]
+profile = "claude"
+reasoning_effort = "high"
+
+# Optional web search provider configuration (used with `--web-search`)
+[web_search]
+enabled = false          # set true to enable by default
+provider = "duckduckgo"  # duckduckgo | searxng | firecrawl | kagi | brave | tavily | exa
 ```
+
+Additional top-level options: `edit_mode` (`"replace"` | `"hashline"`), `minimal_context` (`true`/`false`), `persistent_shell` (`true`/`false`), `web_fetch` (`true`/`false`), `auto_update_check` (`true`/`false`), `macos_option_shortcuts` (`true`/`false`), and `max_conversation_width` (columns).
 
 ---
 
@@ -154,7 +166,7 @@ name = "check"
 description = "Run cargo check on the workspace"
 command = "cargo check --workspace"
 
-# Lifecycle hooks: user-prompt | pre-tool | post-edit | post-tool | pre-compact | stop | post-turn
+# Lifecycle hooks: session-start | user-prompt | pre-tool | post-edit | post-tool | pre-compact | stop | post-turn
 [[hooks]]
 event = "post-edit"
 command = "cargo fmt --check"
@@ -185,10 +197,18 @@ Remote Streamable HTTP MCP servers also support OAuth 2.0 (`client_credentials` 
 | `-w, --worktree[=NAME]` | — | Launch or re-attach in an isolated git worktree session. |
 | `--web-fetch` / `--web-search` | — | Enable opt-in web tools (auto-disabled under offline `--sandbox workspace`). |
 | `--check <CMD>` | — | Post-edit checker command (or `lsp` / `auto`). |
+| `--image <PATH>` | — | Attach an image file to the initial prompt (repeatable). |
+| `--trust-workspace` | — | Trust the current workspace's `.entropy/config.toml` for this run. |
+| `--mcp-auth <SERVER>` | — | Run interactive OAuth 2.0 PKCE login for a remote HTTP MCP server. |
+| `--policy-check <CMD>` | — | Evaluate a shell command against approval rules and exit. |
+| `--no-edits` / `--no-bash` / `--no-subagents` | — | Disable specific capability groups for the session. |
+| `--chats-dir <PATH>` | — | Override session history storage directory. |
 | `-c, --continue` / `--session <ID>` | — | Resume the latest or a specific session. |
 | `-p, --prompt <TEXT>` | — | Run non-interactively (`--output text\|jsonl`, `--max-steps`). |
 | `--rpc` / `--acp` | — | Run in bidirectional JSON-lines RPC or ACP v1 stdio mode. |
 | `--inline` | — | Use inline viewport (preserves native terminal scrollback). |
-| `--check-update` / `--update[=TAG]` | `ENTROPY_NO_UPDATE_CHECK` | Check for or install SHA-256 verified GitHub Releases. |
+| `--check-update` / `--update[=TAG]` / `--force-update` | — | Check for or install SHA-256 verified GitHub Releases. |
+| — | `ENTROPY_NO_UPDATE_CHECK` | Disable automatic 12-hour startup update checks. |
 | — | `ENTROPY_THEME` | Override TUI theme (`dark`, `tokyo`, `catppuccin`, `gruvbox`, `synthwave`, `nord`, `rose-pine`, `light`, `ansi`, `mono`). |
+| — | `NO_COLOR` | Disable ANSI colors in the TUI. |
 | — | `ENTROPY_DUMP_WIRE_ERRORS` | Opt-in redacted wire error diagnostic dumps. |

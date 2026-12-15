@@ -1749,6 +1749,7 @@ pub enum CommandAction {
     ContinueTurn,
     RefreshModels,
     Connect(ConnectionSpec),
+    ConnectAndMcpReconnect(ConnectionSpec),
     GitStatus,
     GitDiff {
         args: Vec<String>,
@@ -2450,29 +2451,12 @@ impl AppState {
             && self.capabilities.edits
             && !self.plan_mode;
         if connect.is_none() {
-            let resolved = merged.resolve_endpoint(
-                pending.cli_overrides.profile.as_deref(),
-                pending.cli_overrides.provider.as_deref(),
+            self.connection.apply_config_overrides(
+                &merged,
+                pending.cli_overrides.stream_idle_timeout_secs,
+                false,
+                true,
             );
-            if let Some(cw) = resolved.cache_warming {
-                self.connection.cache_warming = cw;
-            }
-            if let Some(rs) = resolved.reasoning_summary {
-                self.connection.reasoning_summary = rs;
-            }
-            if let Some(fe) = resolved.first_step_effort {
-                self.connection.first_step_effort = Some(fe);
-            }
-            if let Some(secs) = pending
-                .cli_overrides
-                .stream_idle_timeout_secs
-                .or(resolved.stream_idle_timeout_secs)
-            {
-                self.connection.stream_idle_timeout_secs = Some(secs);
-            }
-            if !resolved.request_overrides.is_empty() {
-                self.connection.request_overrides.merge_from(&resolved.request_overrides);
-            }
         }
         self.config = merged;
         let approvals_specified = pending.cli_overrides.approvals.is_some()
@@ -3245,7 +3229,9 @@ impl AppState {
         .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
         let cli_locked_endpoint = self.cli_overrides.url.is_some()
             || self.cli_overrides.provider.is_some();
-        let connect = if !cli_locked_endpoint && next_spec != prev_spec {
+        let connect = if (!cli_locked_endpoint && next_spec != prev_spec)
+            || self.connection.connecting
+        {
             Some(next_spec)
         } else {
             None
@@ -3262,19 +3248,12 @@ impl AppState {
         // When keeping the same endpoint connection, replace per-workspace request/endpoint
         // overrides cleanly from `new_config` so Workspace A's trusted headers/overrides never bleed.
         if connect.is_none() {
-            let resolved = new_config.resolve_endpoint(
-                self.cli_overrides.profile.as_deref(),
-                self.cli_overrides.provider.as_deref(),
+            self.connection.apply_config_overrides(
+                &new_config,
+                self.cli_overrides.stream_idle_timeout_secs,
+                false,
+                false,
             );
-            self.connection.request_overrides = resolved.request_overrides;
-            self.connection.cache_warming = resolved.cache_warming.unwrap_or_default();
-            self.connection.reasoning_summary =
-                resolved.reasoning_summary.unwrap_or(entropy::ReasoningSummary::Auto);
-            self.connection.first_step_effort = resolved.first_step_effort;
-            self.connection.stream_idle_timeout_secs = self
-                .cli_overrides
-                .stream_idle_timeout_secs
-                .or(resolved.stream_idle_timeout_secs);
         }
 
         let reconnect_mcp = !new_config.mcp.is_empty();
@@ -4031,6 +4010,8 @@ impl AppState {
         }
         .map(str::trim)
         .filter(|s| !s.is_empty());
+        let reconnect_mcp = !self.config.mcp.is_empty()
+            && (prev_edits != self.capabilities.edits || prev_bash != self.capabilities.bash);
         if let Some(prof_name) = target_profile
             && self.connection.profile.as_deref() != Some(prof_name)
         {
@@ -4045,16 +4026,21 @@ impl AppState {
                 None,
             )
             .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
+            self.connection.connecting = true;
+            self.pin_after_connect = false;
+            self.persist_after_connect = false;
             let mode_name = if self.plan_mode { "Plan" } else { "Build" };
             self.push_notice(
                 format!("{mode_name} mode pinned to profile `{prof_name}` — switching…"),
                 false,
             );
-            return CommandAction::Connect(spec);
+            return if reconnect_mcp {
+                CommandAction::ConnectAndMcpReconnect(spec)
+            } else {
+                CommandAction::Connect(spec)
+            };
         }
-        if !self.config.mcp.is_empty()
-            && (prev_edits != self.capabilities.edits || prev_bash != self.capabilities.bash)
-        {
+        if reconnect_mcp {
             CommandAction::McpReconnect
         } else {
             CommandAction::None

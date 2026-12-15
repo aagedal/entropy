@@ -2,6 +2,16 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [0.13.1] - 2026-12-15
+
+### Improvements & Documentation
+- **Configurable stream idle timeouts (`--stream-idle-timeout` / `ENTROPY_STREAM_IDLE_TIMEOUT_SECS`)**: Added a CLI/env override for `stream_idle_timeout_secs` and allowed `0` to disable idle timeouts (for slow/CPU local models) across `ModelEndpoint`, wire streaming/completions, sub-agent synthesis timeouts, one-shot helper calls (`/commit`, `/pr`, skill drafting), `/status` display (`disabled`), reloads, `/cd`, interactive provider/profile switches, and ACP.
+- **Modular documentation under `docs/`**: Condensed `README.md` and split reference docs into [`docs/configuration.md`](docs/configuration.md), [`docs/tools-and-context.md`](docs/tools-and-context.md), [`docs/tui-and-workflows.md`](docs/tui-and-workflows.md), and [`docs/automation-and-protocols.md`](docs/automation-and-protocols.md), aligned with the current CLI flags, config keys, shortcuts, hooks, and tool behavior.
+
+### Security, Reliability & TUI/ACP Fixes
+- **Approval, crash-replay & updater hardening**: Closed hard-deny bypasses for shell-owned and piped quoted heredocs combined with command substitution (`sh $() <<'EOF'`, ``s`echo`h <<'EOF'``), bash `|&` pipes, or piped subshells/command groups (`cat <<'EOF' | (sh)`, `cat <<'EOF' | { true; sh; }`, `(cat <<'EOF') | sh`); routed `engine::turn::replay_policy_for_tool_call` through `tools::replay_policy_for_args` so mutating `tasks` calls and unconfigured `subagent` calls are never auto-replayed on crash recovery; and fixed `parse_sha256sums` to skip stray single-token non-comment lines instead of aborting checksum lookup.
+- **TUI & ACP connection-state isolation**: Preserved CLI `--stream-idle-timeout` across interactive `/provider`, `/connect`, and `Overlay::Providers` switches (and `first_step_effort` in `from_connect_target`); fixed `/cd` while an initial/in-flight connection probe is running so it re-issues the probe under the new `connect_seq` instead of deadlocking `connection.connecting = true`; fixed `toggle_plan_mode` (`Shift+Tab` / `/plan` / `/build`) with `[modes]` profile pinning so it still reconnects MCP servers and clears stale `pin_after_connect`/`persist_after_connect` flags; prevented unrelated default `[profiles.<name>]` overrides from bleeding into active non-profile provider/URL connections on `/config edit`, `/cd`, and `/trust`; and refreshed `session.connection` overrides when ACP `build_acp_session` opens a session in a different `cwd`.
+
 ## [0.13.0] - 2026-12-15
 
 ### New Features & Harness Upgrades

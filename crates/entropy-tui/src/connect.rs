@@ -304,6 +304,7 @@ impl ConnectionSpec {
         let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty()) else {
             return Self {
                 api_key: key_override,
+                first_step_effort: config.first_step_effort,
                 reasoning_summary: config.reasoning_summary,
                 cache_warming: config.cache_warming,
                 stream_idle_timeout_secs: config.stream_idle_timeout_secs,
@@ -331,6 +332,7 @@ impl ConnectionSpec {
         if matches!(raw.to_ascii_lowercase().as_str(), "local" | "auto" | "discover") {
             return Self {
                 api_key: key_override,
+                first_step_effort: config.first_step_effort,
                 reasoning_summary: config.reasoning_summary,
                 cache_warming: config.cache_warming,
                 stream_idle_timeout_secs: config.stream_idle_timeout_secs,
@@ -511,6 +513,77 @@ impl Connection {
     /// True if this connection points at a known non-local API endpoint that requires a missing API key.
     pub fn missing_required_key(&self) -> bool {
         self.api_key.trim().is_empty() && self.api_key_env.is_some()
+    }
+
+    /// Refreshes endpoint override fields (`request_overrides`, `cache_warming`,
+    /// `reasoning_summary`, `first_step_effort`, `stream_idle_timeout_secs`, and optionally
+    /// `reasoning_effort`) from `config` for this active connection without bleeding an unrelated
+    /// default `[profiles.<name>]` into a non-profile provider or raw-URL connection.
+    pub fn apply_config_overrides(
+        &mut self,
+        config: &EntropyConfig,
+        cli_stream_idle_timeout_secs: Option<u64>,
+        update_reasoning_effort: bool,
+        merge_only: bool,
+    ) {
+        let (
+            cache_warming,
+            reasoning_summary,
+            first_step_effort,
+            stream_idle_timeout_secs,
+            reasoning_effort,
+            request_overrides,
+        ) = if let Some(active_profile) = self.profile.as_deref() {
+            let profile_arg = (config.profile.as_deref().map(str::trim)
+                != Some(active_profile.trim()))
+            .then_some(active_profile);
+            let resolved = config.resolve_endpoint(profile_arg, None);
+            (
+                resolved.cache_warming,
+                resolved.reasoning_summary,
+                resolved.first_step_effort,
+                resolved.stream_idle_timeout_secs,
+                resolved.reasoning_effort,
+                resolved.request_overrides,
+            )
+        } else {
+            (
+                config.cache_warming,
+                config.reasoning_summary,
+                config.first_step_effort,
+                config.stream_idle_timeout_secs,
+                config.reasoning_effort,
+                config.top_level_request_overrides(),
+            )
+        };
+
+        let effective_timeout = cli_stream_idle_timeout_secs.or(stream_idle_timeout_secs);
+        if merge_only {
+            if let Some(cw) = cache_warming {
+                self.cache_warming = cw;
+            }
+            if let Some(rs) = reasoning_summary {
+                self.reasoning_summary = rs;
+            }
+            if let Some(fe) = first_step_effort {
+                self.first_step_effort = Some(fe);
+            }
+            if let Some(secs) = effective_timeout {
+                self.stream_idle_timeout_secs = Some(secs);
+            }
+            if !request_overrides.is_empty() {
+                self.request_overrides.merge_from(&request_overrides);
+            }
+        } else {
+            self.cache_warming = cache_warming.unwrap_or_default();
+            self.reasoning_summary = reasoning_summary.unwrap_or_default();
+            self.first_step_effort = first_step_effort;
+            self.stream_idle_timeout_secs = effective_timeout;
+            self.request_overrides = request_overrides;
+        }
+        if update_reasoning_effort && let Some(re) = reasoning_effort {
+            self.reasoning_effort = re;
+        }
     }
 }
 

@@ -16,7 +16,6 @@ use crate::hooks::{HookEvent, PreToolHookOutcome, StopHookOutcome};
 use crate::subagent::SubagentMode;
 use crate::tools::{
     OutputCallback, ReplayPolicy, inline_output_cap, offload_if_large_for_workspace_async,
-    replay_policy,
 };
 use super::compact::{CompactionCacheContext, run_compaction_summary_with_plan};
 use super::sse::is_truncated_tool_call;
@@ -3006,16 +3005,17 @@ fn build_cut_thought_recovery_prompt(reasoning: &str) -> String {
 }
 
 pub(super) fn replay_policy_for_tool_call(call: &ToolCall, cfg: &TurnConfig) -> ReplayPolicy {
-    if call.name == "subagent" && cfg.subagents.is_some() {
-        return crate::tools::replay_policy_for_args(&call.name, &call.arguments);
-    }
-    if call.name == "lsp" && crate::lsp::is_lsp_mutating_args(&call.arguments) {
-        return ReplayPolicy::Unsafe;
+    if call.name == "subagent" {
+        return if cfg.subagents.is_some() {
+            crate::tools::replay_policy_for_args(&call.name, &call.arguments)
+        } else {
+            ReplayPolicy::Unsafe
+        };
     }
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
         return provider.replay_policy_for_args(&call.name, &call.arguments);
     }
-    replay_policy(&call.name)
+    crate::tools::replay_policy_for_args(&call.name, &call.arguments)
 }
 
 fn tool_call_needs_approval(call: &ToolCall, cfg: &TurnConfig) -> bool {

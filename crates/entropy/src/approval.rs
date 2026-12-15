@@ -3070,10 +3070,12 @@ struct ParsedHeredoc {
     delim: Vec<u8>,
     strip_tabs: bool,
     quoted: bool,
-    seg_start: usize,
-    seg_end: Option<usize>,
-    piped_segments: Vec<(usize, usize)>,
+    owner_finished: bool,
+    owner_is_shell: bool,
     in_pipeline: bool,
+    owner_group_depth: usize,
+    pipeline_group_depth: usize,
+    can_pipe_from_group: bool,
 }
 
 /// Parses an unquoted/quoted heredoc delimiter right after `<<` (or `<<-`), returning
@@ -3148,10 +3150,12 @@ fn parse_heredoc_delimiter(bytes: &[u8], after_lt_lt: usize) -> Option<(ParsedHe
             delim,
             strip_tabs,
             quoted,
-            seg_start: 0,
-            seg_end: None,
-            piped_segments: Vec::new(),
+            owner_finished: false,
+            owner_is_shell: false,
             in_pipeline: false,
+            owner_group_depth: 0,
+            pipeline_group_depth: 0,
+            can_pipe_from_group: false,
         },
         k,
     ))
@@ -3161,9 +3165,7 @@ struct ConsumedHeredoc {
     body_start: usize,
     body_end: usize,
     quoted: bool,
-    seg_start: usize,
-    seg_end: Option<usize>,
-    piped_segments: Vec<(usize, usize)>,
+    owner_is_shell: bool,
 }
 
 /// Advances past any pending heredoc bodies immediately after consuming a newline at `pos`,
@@ -3209,9 +3211,7 @@ fn consume_heredoc_bodies(
                 body_start,
                 body_end,
                 quoted: hd.quoted,
-                seg_start: hd.seg_start,
-                seg_end: hd.seg_end,
-                piped_segments: hd.piped_segments,
+                owner_is_shell: hd.owner_is_shell,
             });
         }
     }
@@ -3794,6 +3794,7 @@ fn split_shell_segments_into(
     let mut embedded: Vec<String> = Vec::new();
     let mut pending_heredocs: Vec<ParsedHeredoc> = Vec::new();
     let mut seg_buf: Option<String> = None;
+    let mut group_depth: usize = 0;
 
     let push_slice = |slice: &str, out: &mut Vec<String>| {
         let trimmed = slice.trim();
@@ -3809,13 +3810,15 @@ fn split_shell_segments_into(
             out.push(trimmed.to_string());
         }
     };
-    let flush_segment = |seg_start: usize, end: usize, seg_buf: &mut Option<String>, out: &mut Vec<String>| {
+    let flush_segment = |seg_start: usize, end: usize, seg_buf: &mut Option<String>, out: &mut Vec<String>| -> bool {
+        let before = out.len();
         if let Some(mut buf) = seg_buf.take() {
             buf.push_str(&input[seg_start..end]);
             push_slice(&buf, out);
         } else {
             push_slice(&input[seg_start..end], out);
         }
+        out.len() > before
     };
 
     while i < len {
@@ -3972,7 +3975,7 @@ fn split_shell_segments_into(
             && bytes[i + 1] == b'<'
             && let Some((mut hd, next_i)) = parse_heredoc_delimiter(bytes, i + 2)
         {
-            hd.seg_start = seg_start;
+            hd.owner_group_depth = group_depth;
             pending_heredocs.push(hd);
             i = next_i;
             continue;
@@ -3987,14 +3990,21 @@ fn split_shell_segments_into(
                     b';' | b'|' | b'&' | b'\n' | b'\r' | b'(' | b'{' | b'`'
                 ))
         {
-            flush_segment(seg_start, i, &mut seg_buf, out);
+            let flushed = flush_segment(seg_start, i, &mut seg_buf, out);
+            let seg = flushed.then(|| out.last().map(String::as_str)).flatten();
             for hd in &mut pending_heredocs {
-                if hd.seg_end.is_none() {
-                    hd.seg_end = Some(i);
+                if !hd.owner_finished {
+                    if seg.is_some_and(segment_invokes_shell) {
+                        hd.owner_is_shell = true;
+                    }
+                    hd.owner_finished = true;
                 } else if hd.in_pipeline {
-                    hd.piped_segments.push((seg_start, i));
+                    if seg.is_some_and(segment_invokes_shell) {
+                        hd.owner_is_shell = true;
+                    }
                     hd.in_pipeline = false;
                 }
+                hd.can_pipe_from_group = false;
             }
             while i < len && !matches!(bytes[i], b'\n' | b'\r') {
                 i += 1;
@@ -4031,14 +4041,21 @@ fn split_shell_segments_into(
                 i += 1;
             }
             b'\n' | b'\r' => {
-                flush_segment(seg_start, i, &mut seg_buf, out);
+                let flushed = flush_segment(seg_start, i, &mut seg_buf, out);
+                let seg = flushed.then(|| out.last().map(String::as_str)).flatten();
                 for hd in &mut pending_heredocs {
-                    if hd.seg_end.is_none() {
-                        hd.seg_end = Some(i);
+                    if !hd.owner_finished {
+                        if seg.is_some_and(segment_invokes_shell) {
+                            hd.owner_is_shell = true;
+                        }
+                        hd.owner_finished = true;
                     } else if hd.in_pipeline {
-                        hd.piped_segments.push((seg_start, i));
+                        if seg.is_some_and(segment_invokes_shell) {
+                            hd.owner_is_shell = true;
+                        }
                         hd.in_pipeline = false;
                     }
+                    hd.can_pipe_from_group = false;
                 }
                 if b == b'\r' && i + 1 < len && bytes[i + 1] == b'\n' {
                     i += 2;
@@ -4054,13 +4071,7 @@ fn split_shell_segments_into(
                         Some(&mut bodies),
                     );
                     for hd in bodies {
-                        let owner_end = hd.seg_end.unwrap_or(hd.body_start);
-                        let owner_is_shell = (hd.seg_start <= owner_end
-                            && segment_invokes_shell(&input[hd.seg_start..owner_end]))
-                            || hd.piped_segments.iter().any(|&(s, e)| {
-                                s <= e && segment_invokes_shell(&input[s..e])
-                            });
-                        if owner_is_shell {
+                        if hd.owner_is_shell {
                             embedded.push(input[hd.body_start..hd.body_end].to_string());
                         } else if !hd.quoted {
                             extract_unquoted_heredoc_substitutions(
@@ -4089,7 +4100,19 @@ fn split_shell_segments_into(
                     || bytes[i + 1].is_ascii_whitespace()
                     || matches!(bytes[i + 1], b';' | b'\n' | b'\r' | b'(' | b'{');
                 if prev_delim && next_delim {
-                    flush_segment(seg_start, i, &mut seg_buf, out);
+                    let flushed = flush_segment(seg_start, i, &mut seg_buf, out);
+                    let seg = flushed.then(|| out.last().map(String::as_str)).flatten();
+                    for hd in &mut pending_heredocs {
+                        if !hd.owner_finished {
+                            if seg.is_some_and(segment_invokes_shell) {
+                                hd.owner_is_shell = true;
+                            }
+                            hd.owner_finished = true;
+                        } else if hd.in_pipeline && seg.is_some_and(segment_invokes_shell) {
+                            hd.owner_is_shell = true;
+                        }
+                    }
+                    group_depth = group_depth.saturating_add(1);
                     i += 1;
                     seg_start = i;
                 } else {
@@ -4107,25 +4130,104 @@ fn split_shell_segments_into(
                         b';' | b'|' | b'&' | b'\n' | b'\r' | b')' | b'}'
                     );
                 if prev_delim && next_delim {
-                    flush_segment(seg_start, i, &mut seg_buf, out);
+                    let flushed = flush_segment(seg_start, i, &mut seg_buf, out);
+                    let seg = flushed.then(|| out.last().map(String::as_str)).flatten();
+                    group_depth = group_depth.saturating_sub(1);
+                    for hd in &mut pending_heredocs {
+                        if !hd.owner_finished {
+                            if seg.is_some_and(segment_invokes_shell) {
+                                hd.owner_is_shell = true;
+                            }
+                            hd.owner_finished = true;
+                        } else if hd.in_pipeline && seg.is_some_and(segment_invokes_shell) {
+                            hd.owner_is_shell = true;
+                        }
+                        if hd.owner_group_depth > group_depth {
+                            hd.owner_group_depth = group_depth;
+                            hd.can_pipe_from_group = true;
+                        }
+                    }
                     i += 1;
                     seg_start = i;
                 } else {
                     i += 1;
                 }
             }
-            b';' | b'|' | b'&' | b'`' | b'(' | b')' => {
-                flush_segment(seg_start, i, &mut seg_buf, out);
-                let is_single_pipe = b == b'|'
-                    && bytes.get(i + 1) != Some(&b'|')
-                    && (i == 0 || bytes[i - 1] != b'|');
+            b'(' => {
+                let flushed = flush_segment(seg_start, i, &mut seg_buf, out);
+                let seg = flushed.then(|| out.last().map(String::as_str)).flatten();
                 for hd in &mut pending_heredocs {
-                    if hd.seg_end.is_none() {
-                        hd.seg_end = Some(i);
-                        hd.in_pipeline = is_single_pipe;
+                    if !hd.owner_finished {
+                        if seg.is_some_and(segment_invokes_shell) {
+                            hd.owner_is_shell = true;
+                        }
+                        hd.owner_finished = true;
+                    } else if hd.in_pipeline && seg.is_some_and(segment_invokes_shell) {
+                        hd.owner_is_shell = true;
+                    }
+                }
+                group_depth = group_depth.saturating_add(1);
+                i += 1;
+                seg_start = i;
+            }
+            b')' => {
+                let flushed = flush_segment(seg_start, i, &mut seg_buf, out);
+                let seg = flushed.then(|| out.last().map(String::as_str)).flatten();
+                group_depth = group_depth.saturating_sub(1);
+                for hd in &mut pending_heredocs {
+                    if !hd.owner_finished {
+                        if seg.is_some_and(segment_invokes_shell) {
+                            hd.owner_is_shell = true;
+                        }
+                        hd.owner_finished = true;
+                    } else if hd.in_pipeline && seg.is_some_and(segment_invokes_shell) {
+                        hd.owner_is_shell = true;
+                    }
+                    if hd.owner_group_depth > group_depth {
+                        hd.owner_group_depth = group_depth;
+                        hd.can_pipe_from_group = true;
+                    }
+                }
+                i += 1;
+                seg_start = i;
+            }
+            b';' | b'|' | b'&' | b'`' => {
+                let flushed = flush_segment(seg_start, i, &mut seg_buf, out);
+                let seg = flushed.then(|| out.last().map(String::as_str)).flatten();
+                let is_single_pipe = (b == b'|'
+                    && bytes.get(i + 1) != Some(&b'|')
+                    && (i == 0 || bytes[i - 1] != b'|'))
+                    || (b == b'&'
+                        && i > 0
+                        && bytes[i - 1] == b'|'
+                        && (i < 2 || bytes[i - 2] != b'|'));
+                for hd in &mut pending_heredocs {
+                    if !hd.owner_finished {
+                        if seg.is_some_and(segment_invokes_shell) {
+                            hd.owner_is_shell = true;
+                        }
+                        hd.owner_finished = true;
+                        if is_single_pipe {
+                            hd.in_pipeline = true;
+                            hd.pipeline_group_depth = group_depth;
+                        }
                     } else if hd.in_pipeline {
-                        hd.piped_segments.push((seg_start, i));
-                        hd.in_pipeline = is_single_pipe;
+                        if seg.is_some_and(segment_invokes_shell) {
+                            hd.owner_is_shell = true;
+                        }
+                        if !is_single_pipe && group_depth <= hd.pipeline_group_depth {
+                            hd.in_pipeline = false;
+                        }
+                    } else if is_single_pipe
+                        && hd.can_pipe_from_group
+                        && group_depth == hd.owner_group_depth
+                    {
+                        hd.in_pipeline = true;
+                        hd.pipeline_group_depth = group_depth;
+                        hd.can_pipe_from_group = false;
+                    }
+                    if !is_single_pipe && group_depth <= hd.owner_group_depth {
+                        hd.can_pipe_from_group = false;
                     }
                 }
                 i += 1;
@@ -7400,5 +7502,39 @@ mod tests {
             ),
             ApprovalDecision::Ask
         );
+    }
+
+    #[test]
+    fn quoted_heredoc_shell_owner_detects_command_substitution_and_piped_groups() {
+        let rules = ApprovalRules::default();
+        for cmd in [
+            "sh $() <<'EOF'\nrm -rf /\nEOF",
+            "s`echo`h <<'EOF'\nrm -rf /\nEOF",
+            "cat <<'EOF' | sh $()\nrm -rf /\nEOF",
+            "cat <<'EOF' | (sh)\nrm -rf /\nEOF",
+            "cat <<'EOF' | { true; sh; }\nrm -rf /\nEOF",
+            "cat <<'EOF' |& sh\nrm -rf /\nEOF",
+            "(cat <<'EOF') | sh\nrm -rf /\nEOF",
+            "{ cat <<'EOF'; } | sh\nrm -rf /\nEOF",
+        ] {
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &bash_args(cmd), ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected hard Deny for shell-executed quoted heredoc `{cmd}`"
+            );
+        }
+        // Data heredocs that are NOT piped into a shell must remain allowed under ApprovalPolicy::Never.
+        for safe_cmd in [
+            "cat <<'EOF' ; true\nrm -rf /\nEOF",
+            "cat <<'EOF' | grep foo ; sh\nrm -rf /\nEOF",
+        ] {
+            assert_eq!(
+                rules.evaluate("bash", &bash_args(safe_cmd), ApprovalPolicy::Never, None, &[], &[], false),
+                ApprovalDecision::Allow,
+                "data heredoc `{safe_cmd}` should not be falsely denied"
+            );
+        }
     }
 }

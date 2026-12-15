@@ -1943,7 +1943,10 @@ fn handle_overlay_key(
                                 return LoopEffect::None;
                             }
                             let spec =
-                                ConnectionSpec::from_provider_target(&state.config, &opt.kind);
+                                ConnectionSpec::from_provider_target(&state.config, &opt.kind)
+                                    .with_stream_idle_timeout_override(
+                                        state.cli_overrides.stream_idle_timeout_secs,
+                                    );
                             state.connection.connecting = true;
                             state.pin_after_connect = true;
                             state.persist_after_connect = false;
@@ -1977,7 +1980,10 @@ fn handle_overlay_key(
                             .map(|p| (*p).clone());
                         if let Some(opt) = chosen {
                             let spec =
-                                ConnectionSpec::from_provider_target(&state.config, &opt.kind);
+                                ConnectionSpec::from_provider_target(&state.config, &opt.kind)
+                                    .with_stream_idle_timeout_override(
+                                        state.cli_overrides.stream_idle_timeout_secs,
+                                    );
                             state.connection.connecting = true;
                             state.pin_after_connect = false;
                             state.persist_after_connect = true;
@@ -2709,6 +2715,20 @@ pub(crate) fn dispatch_action(
         CommandAction::ContinueTurn => resume_interrupted_turn(state, tx),
         CommandAction::RefreshModels => spawn_model_refresh(state, tx),
         CommandAction::Connect(spec) => {
+            state.connect_seq = state.connect_seq.wrapping_add(1);
+            state.models_seq = state.models_seq.wrapping_add(1);
+            let seq = state.connect_seq;
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let conn = resolve_connection_spec(spec).await;
+                let _ = tx.send(TuiEvent::Connected {
+                    seq,
+                    connection: conn,
+                });
+            });
+        }
+        CommandAction::ConnectAndMcpReconnect(spec) => {
+            crate::spawn_mcp_connect_with_pending(state, tx);
             state.connect_seq = state.connect_seq.wrapping_add(1);
             state.models_seq = state.models_seq.wrapping_add(1);
             let seq = state.connect_seq;
