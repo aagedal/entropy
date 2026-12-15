@@ -305,12 +305,22 @@ pub(super) fn heuristic_outline(path: &Path, text: &str, byte_budget: usize) -> 
     heuristic_outline_after(path, text, 0, byte_budget)
 }
 
+#[inline]
+fn fnv1a_ident_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 /// Pre-extracted per-file data for bounded-memory, single-pass directory outlining & ranking.
 pub(super) struct PreextractedOutlineFile {
     pub(super) line_count: usize,
     pub(super) summary: Option<String>,
-    pub(super) defined_idents: Vec<String>,
-    pub(super) ref_tokens: HashSet<String>,
+    pub(super) defined_ident_hashes: Vec<u64>,
+    pub(super) ref_token_hashes: HashSet<u64>,
 }
 
 /// Extracts summary, line count, defined identifiers, and cross-file reference tokens in a single
@@ -360,9 +370,9 @@ pub(super) fn preextract_for_directory_outline(
     };
 
     let summary = format_compact_summary(doc, &pub_syms, &other_syms, max_symbols);
-    let mut defined_idents = Vec::new();
+    let mut defined_ident_hashes = Vec::new();
     if rank_syms {
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<u64> = HashSet::new();
         for sym in pub_syms.iter().chain(other_syms.iter()) {
             let name = if is_c_cpp {
                 extract_c_cpp_declared_ident(sym).unwrap_or("")
@@ -372,21 +382,22 @@ pub(super) fn preextract_for_directory_outline(
             if name.len() < 4 || is_generic_rank_ident(name) {
                 continue;
             }
-            if seen.insert(name.to_string()) {
-                defined_idents.push(name.to_string());
+            let h = fnv1a_ident_hash(name);
+            if seen.insert(h) {
+                defined_ident_hashes.push(h);
             }
         }
     }
-    let ref_tokens: HashSet<String> = collect_unique_identifiers(text)
+    let ref_token_hashes: HashSet<u64> = collect_unique_identifiers(text)
         .into_iter()
-        .map(str::to_string)
+        .map(fnv1a_ident_hash)
         .collect();
 
     PreextractedOutlineFile {
         line_count,
         summary,
-        defined_idents,
-        ref_tokens,
+        defined_ident_hashes,
+        ref_token_hashes,
     }
 }
 
@@ -399,10 +410,10 @@ pub(super) fn rank_preextracted_files(
     if n <= 1 {
         return ((0..n).collect(), vec![0; n]);
     }
-    let mut sym_defs: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut sym_defs: HashMap<u64, Vec<usize>> = HashMap::new();
     for (idx, file) in files.iter().enumerate() {
-        for ident in &file.defined_idents {
-            sym_defs.entry(ident.as_str()).or_default().push(idx);
+        for &ident_hash in &file.defined_ident_hashes {
+            sym_defs.entry(ident_hash).or_default().push(idx);
         }
     }
     sym_defs.retain(|_, defs| !defs.is_empty() && defs.len() <= MAX_SYMBOL_FILE_FREQ);
@@ -414,8 +425,8 @@ pub(super) fn rank_preextracted_files(
     let mut in_refs: Vec<usize> = vec![0; n];
     for (src, file) in files.iter().enumerate() {
         let mut target_counts: HashMap<usize, usize> = HashMap::new();
-        for tok in &file.ref_tokens {
-            if let Some(defs) = sym_defs.get(tok.as_str()) {
+        for &tok_hash in &file.ref_token_hashes {
+            if let Some(defs) = sym_defs.get(&tok_hash) {
                 for &dst in defs {
                     if dst != src {
                         *target_counts.entry(dst).or_insert(0) += 1;

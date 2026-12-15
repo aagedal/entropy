@@ -453,7 +453,6 @@ fn lexical_normalize_and_cached_uri_keys_avoid_redundant_canonicalize() {
         active_progress: std::sync::Mutex::new(HashMap::new()),
         position_encoding: AtomicU8::new(PositionEncoding::Utf16.to_u8()),
         child: std::sync::Mutex::new(None),
-        #[cfg(unix)]
         child_pid: None,
         canon_workspace_root: lexical_normalize_path(Path::new("/private/tmp/proj")),
         raw_workspace_root: Some(lexical_normalize_path(Path::new("/tmp/proj"))),
@@ -1342,7 +1341,6 @@ fn diagnostics_and_uri_key_cache_are_cleanly_bounded() {
         active_progress: std::sync::Mutex::new(HashMap::new()),
         position_encoding: AtomicU8::new(PositionEncoding::Utf16.to_u8()),
         child: std::sync::Mutex::new(None),
-        #[cfg(unix)]
         child_pid: None,
         canon_workspace_root: PathBuf::from("/tmp/ws"),
         raw_workspace_root: None,

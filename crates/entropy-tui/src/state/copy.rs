@@ -40,11 +40,12 @@ impl CopyItemKind {
 }
 
 /// Filter tabs shown at the top of the `/copy` overlay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CopyFilterTab {
     Bash,
     Outputs,
     Code,
+    #[default]
     All,
 }
 
@@ -230,34 +231,68 @@ fn push_markdown_blocks(items: &mut Vec<CopyItem>, content: &str) {
     }
 }
 
-/// Filters `items` by active `tab` and case-insensitive whitespace-separated query tokens.
-pub fn filtered_copy_items<'a>(
-    items: &'a [CopyItem],
+/// Zero-allocation ASCII case-insensitive substring match (`needle_lower` must already be lowercase).
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    let first = n[0];
+    let limit = h.len() - n.len();
+    for i in 0..=limit {
+        if h[i].to_ascii_lowercase() == first && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Computes matching indices into `items` for `tab` and case-insensitive whitespace-separated
+/// query tokens without allocating lowercased copies of each item's full content.
+pub fn filtered_copy_indices(
+    items: &[CopyItem],
     tab: CopyFilterTab,
     filter: &str,
-) -> Vec<&'a CopyItem> {
+) -> Vec<usize> {
     let needles: Vec<String> = filter
         .split_whitespace()
         .map(str::to_ascii_lowercase)
         .collect();
     items
         .iter()
-        .filter(|item| tab.matches(item.kind))
-        .filter(|item| {
+        .enumerate()
+        .filter(|(_, item)| tab.matches(item.kind))
+        .filter(|(_, item)| {
             if needles.is_empty() {
                 return true;
             }
-            let badge_l = item.badge.to_ascii_lowercase();
-            let content_l = item.content.to_ascii_lowercase();
-            let ctx_l = item
-                .context
-                .as_deref()
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_default();
-            needles
-                .iter()
-                .all(|n| badge_l.contains(n) || content_l.contains(n) || ctx_l.contains(n))
+            needles.iter().all(|n| {
+                contains_ascii_ci(&item.badge, n)
+                    || contains_ascii_ci(&item.content, n)
+                    || item
+                        .context
+                        .as_deref()
+                        .is_some_and(|ctx| contains_ascii_ci(ctx, n))
+            })
         })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Filters `items` by active `tab` and case-insensitive whitespace-separated query tokens.
+pub fn filtered_copy_items<'a>(
+    items: &'a [CopyItem],
+    tab: CopyFilterTab,
+    filter: &str,
+) -> Vec<&'a CopyItem> {
+    filtered_copy_indices(items, tab, filter)
+        .into_iter()
+        .map(|idx| &items[idx])
         .collect()
 }
 

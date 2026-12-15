@@ -109,27 +109,23 @@ pub fn clean_ansi_and_cr(raw: &str) -> String {
         return raw.to_string();
     }
 
-    let stripped = if has_esc {
-        strip_ansi(raw)
+    let stripped: std::borrow::Cow<'_, str> = if has_esc {
+        std::borrow::Cow::Owned(strip_ansi(raw))
     } else {
-        raw.to_string()
+        std::borrow::Cow::Borrowed(raw)
     };
 
     if !stripped.contains('\r') {
-        return stripped;
+        return stripped.into_owned();
     }
 
-    // Normalize `\r\n` -> `\n` first, then for bare `\r` progress overwrites keep only the last
-    // non-empty frame on each line.
-    let normalized = stripped.replace("\r\n", "\n");
-    if !normalized.contains('\r') {
-        return normalized;
-    }
-    let mut out = String::with_capacity(normalized.len());
-    for (i, line) in normalized.split('\n').enumerate() {
+    // Handle `\r\n` line endings and bare `\r` progress-bar overwrites in a single pass.
+    let mut out = String::with_capacity(stripped.len());
+    for (i, raw_line) in stripped.split('\n').enumerate() {
         if i > 0 {
             out.push('\n');
         }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.contains('\r') {
             let final_frame = line
                 .split('\r')

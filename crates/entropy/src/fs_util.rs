@@ -16,7 +16,13 @@ pub(crate) fn open_regular_file_nonblocking(
     open_regular_file_nonblocking_with_meta(path, nofollow).map(|(file, _)| file)
 }
 
-fn open_regular_file_nonblocking_with_meta(
+/// Opens `path` for reading without blocking on FIFOs (`O_NONBLOCK` on Unix), verifies via
+/// `fstat` that the opened descriptor is a regular file, and returns both the file handle and
+/// its `Metadata` so callers don't perform a duplicate `fstat`.
+///
+/// On POSIX systems `O_NONBLOCK` has no effect on regular-file reads, so once `fstat` proves
+/// the descriptor is a regular file we avoid two redundant `fcntl(F_GETFL/F_SETFL)` syscalls.
+pub(crate) fn open_regular_file_nonblocking_with_meta(
     path: &Path,
     nofollow: bool,
 ) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
@@ -61,19 +67,6 @@ fn open_regular_file_nonblocking_with_meta(
             std::io::ErrorKind::InvalidInput,
             "not a regular file",
         ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd as _;
-        let fd = file.as_raw_fd();
-        // SAFETY: `fd` is a live open descriptor owned by `file`.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags >= 0 {
-            // SAFETY: clearing `O_NONBLOCK` on a verified regular-file descriptor is valid.
-            unsafe {
-                libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
-            }
-        }
     }
     Ok((file, meta))
 }

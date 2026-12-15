@@ -418,21 +418,30 @@ fn read_delta_with_state(
                 // Some OpenAI-compatible gateways (e.g., Gemini OpenAI-compat, Ollama/proxies)
                 // reuse `index: 0` across multiple distinct tool calls. Track `wire_idx -> slot`
                 // so continuation chunks (whether they omit or repeat `id`) land on the right call.
+                let incoming_name = part["function"]["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty());
+                let slot_has_complete_json_args = |slot: &ToolCall| -> bool {
+                    let trimmed = slot.arguments.trim();
+                    !trimmed.is_empty()
+                        && trimmed.starts_with('{')
+                        && trimmed.ends_with('}')
+                        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+                };
                 if let Some(id) = new_id {
                     if let Some(existing) = calls.iter().position(|c| c.id == id) {
                         state.index_to_slot.insert(wire_idx, existing);
                         existing
                     } else {
                         let mapped = state.index_to_slot.get(&wire_idx).copied().unwrap_or(wire_idx);
-                        let incoming_name = part["function"]["name"]
-                            .as_str()
-                            .filter(|s| !s.is_empty());
                         let slot_already_occupied = mapped < calls.len()
                             && ((!calls[mapped].id.is_empty() && calls[mapped].id != id)
                                 || (calls[mapped].id.is_empty()
                                     && !calls[mapped].name.is_empty()
-                                    && incoming_name
-                                        .is_some_and(|n| n != calls[mapped].name.as_str())));
+                                    && (incoming_name
+                                        .is_some_and(|n| n != calls[mapped].name.as_str())
+                                        || (incoming_name.is_some()
+                                            && slot_has_complete_json_args(&calls[mapped])))));
                         if slot_already_occupied {
                             if calls.len() > 256 {
                                 continue;
@@ -446,7 +455,28 @@ fn read_delta_with_state(
                         }
                     }
                 } else {
-                    state.index_to_slot.get(&wire_idx).copied().unwrap_or(wire_idx)
+                    let mapped = state.index_to_slot.get(&wire_idx).copied().unwrap_or(wire_idx);
+                    // Even when a gateway omits `id` entirely and reuses `index: 0`, a chunk
+                    // carrying a new `function.name` after the current slot already has a
+                    // complete JSON arguments object (or a different name with arguments) begins
+                    // a distinct tool call rather than concatenating onto the previous one.
+                    let starts_new_unnamed_call = mapped < calls.len()
+                        && !calls[mapped].name.is_empty()
+                        && incoming_name.is_some_and(|n| {
+                            slot_has_complete_json_args(&calls[mapped])
+                                || (n != calls[mapped].name.as_str()
+                                    && !calls[mapped].arguments.is_empty())
+                        });
+                    if starts_new_unnamed_call {
+                        if calls.len() > 256 {
+                            continue;
+                        }
+                        let new_slot = calls.len();
+                        state.index_to_slot.insert(wire_idx, new_slot);
+                        new_slot
+                    } else {
+                        mapped
+                    }
                 }
             }
             Some(_) => continue,
@@ -535,6 +565,25 @@ mod tests {
 
         assert_eq!(reply.stop_reason, Some(StopReason::Other("refusal".into())));
         assert!(reply.is_refusal());
+    }
+
+    #[test]
+    fn unnamed_tool_calls_reusing_index_zero_split_into_separate_slots() {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        let mut state = OpenAiStreamState::default();
+
+        let call1 = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#;
+        let call2 = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"grep","arguments":"{\"pattern\":\"foo\"}"}}]}}]}"#;
+
+        consume_sse_event_with_state(call1, &mut reply, &mut calls, &mut state).unwrap();
+        consume_sse_event_with_state(call2, &mut reply, &mut calls, &mut state).unwrap();
+
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(calls[0].arguments, r#"{"path":"a.rs"}"#);
+        assert_eq!(calls[1].name, "grep");
+        assert_eq!(calls[1].arguments, r#"{"pattern":"foo"}"#);
     }
 }
 

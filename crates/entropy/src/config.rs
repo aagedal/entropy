@@ -889,6 +889,10 @@ pub struct EntropyConfig {
     /// those symbols directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_option_shortcuts: Option<bool>,
+    /// Enable non-blocking background update checks against GitHub Releases on interactive TUI
+    /// startup (cached for 12 hours; defaults to `true`; also disabled by `ENTROPY_NO_UPDATE_CHECK=1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update_check: Option<bool>,
     /// Optional shell command run after `edit`/`write` to append diagnostics on non-zero exit
     /// (e.g. `"cargo check --message-format=short"` or `"tsc --noEmit"`). Supports `{{path}}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1014,6 +1018,7 @@ impl std::fmt::Debug for EntropyConfig {
             theme,
             max_conversation_width,
             macos_option_shortcuts,
+            auto_update_check,
             post_edit_check,
             post_edit_check_timeout_secs,
             web_fetch,
@@ -1057,6 +1062,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("theme", theme)
             .field("max_conversation_width", max_conversation_width)
             .field("macos_option_shortcuts", macos_option_shortcuts)
+            .field("auto_update_check", auto_update_check)
             .field("post_edit_check", post_edit_check)
             .field("post_edit_check_timeout_secs", post_edit_check_timeout_secs)
             .field("web_fetch", web_fetch)
@@ -1490,6 +1496,15 @@ impl EntropyConfig {
         safe.theme = self.theme.clone();
         safe.max_conversation_width = self.max_conversation_width;
         safe.macos_option_shortcuts = self.macos_option_shortcuts;
+        match self.auto_update_check {
+            Some(false) => safe.auto_update_check = Some(false),
+            Some(true) => {
+                sensitive.push(
+                    "auto_update_check = true (triggers background GitHub release checks)".into(),
+                );
+            }
+            None => {}
+        }
 
         // Disabling background compaction is safe; enabling it or altering the compaction buffer
         // can trigger extra background LLM calls or aggressive context eviction and requires trust.
@@ -2223,6 +2238,9 @@ impl EntropyConfig {
         if other.macos_option_shortcuts.is_some() {
             self.macos_option_shortcuts = other.macos_option_shortcuts;
         }
+        if other.auto_update_check.is_some() {
+            self.auto_update_check = other.auto_update_check;
+        }
         if other_post_edit_check.is_some() {
             self.post_edit_check = other_post_edit_check;
         }
@@ -2382,6 +2400,12 @@ impl EntropyConfig {
             .unwrap_or(cfg!(target_os = "macos"))
     }
 
+    /// Returns whether background startup update checks are enabled (`true` by default unless
+    /// `auto_update_check = false` or `ENTROPY_NO_UPDATE_CHECK=1`).
+    pub fn auto_update_check_enabled(&self) -> bool {
+        self.auto_update_check.unwrap_or(true) && !crate::update::is_update_check_disabled_by_env()
+    }
+
     /// Resolves a dedicated [`ModelEndpoint`] for read-only sub-agents from `[subagent]`,
     /// falling back to `parent` for any unspecified fields. Returns `None` if `[subagent]` does
     /// not override any endpoint parameters.
@@ -2408,6 +2432,12 @@ impl EntropyConfig {
                 apply_profile(&mut resolved, prof, name);
             } else if let Some(preset) = find_provider_preset(name) {
                 apply_preset(&mut resolved, preset);
+            } else {
+                tracing::warn!(
+                    profile = name,
+                    "ignoring unknown [subagent].profile; neither a configured profile nor a built-in preset"
+                );
+                return None;
             }
         }
         if let Some(prov_name) = sub.provider.as_deref().map(str::trim).filter(|s| !s.is_empty())

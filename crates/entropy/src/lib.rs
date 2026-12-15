@@ -36,6 +36,7 @@ pub mod secrets;
 pub mod skills;
 pub mod subagent;
 pub mod tools;
+pub mod update;
 pub mod wire;
 
 pub use agents::{
@@ -163,4 +164,12 @@ pub use tools::{
     clip_inline, compact_command_output, html_to_markdown, inline_output_cap, is_blocked_ip, kind,
     offload_if_large, replay_policy, run_process, run_process_streaming,
     subagent_inline_output_cap,
+};
+pub use update::{
+    ArchiveFormat, CURRENT_VERSION, DEFAULT_RELEASE_REPO, DEFAULT_UPDATE_CHECK_TTL_SECS,
+    InstallMethod, ReleaseTarget, SemVer, UpdateCheckResult, UpdateEndpoints, UpdateOptions,
+    UpdateOutcome, check_for_update, check_for_update_with_endpoints, cleanup_old_binary,
+    default_update_cache_path, detect_install_method, detect_install_method_from_path,
+    is_update_check_disabled_by_env, normalize_release_tag, parse_semver, parse_sha256sums,
+    perform_update, perform_update_with_endpoints, verify_executable_magic,
 };

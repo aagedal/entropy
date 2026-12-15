@@ -177,6 +177,7 @@ impl AppState {
                             last_usage: entropy::TokenUsage::default(),
                             steps: Vec::new(),
                             live_text: None,
+                            live_text_gen: 0,
                             result: None,
                             patch_path: None,
                             patch_exists: false,
@@ -230,6 +231,7 @@ impl AppState {
                             text
                         };
                         sub.live_text = Some(capped);
+                        sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
                     }
                 }
                 SubagentEvent::Completed {
@@ -244,6 +246,7 @@ impl AppState {
                         sub.started_at = None;
                         sub.status = "done".into();
                         sub.live_text = None;
+                        sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
                         sub.patch_path = patch_path
                             .filter(|p| entropy::is_worktree_patch_file(p));
                         sub.refresh_patch_exists();
@@ -267,6 +270,7 @@ impl AppState {
                         sub.started_at = None;
                         sub.status = "cancelled".into();
                         sub.live_text = None;
+                        sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
                         sub.result = Some(reason);
                         if child_chat.is_some() {
                             sub.child_chat_id = child_chat;
@@ -287,6 +291,7 @@ impl AppState {
                         sub.started_at = None;
                         sub.status = format!("failed: {error}");
                         sub.live_text = None;
+                        sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
                         sub.result = Some(error);
                         if child_chat.is_some() {
                             sub.child_chat_id = child_chat;
@@ -297,11 +302,15 @@ impl AppState {
                     }
                 }
             },
-            TuiEvent::SkillsLoaded(skills) => {
-                self.skills = skills;
+            TuiEvent::SkillsLoaded { seq, skills } => {
+                if seq == self.workspace_seq {
+                    self.skills = skills;
+                }
             }
-            TuiEvent::GitUpdated(git) => {
-                self.git = git;
+            TuiEvent::GitUpdated { seq, summary } => {
+                if seq == self.workspace_seq {
+                    self.git = summary;
+                }
             }
             TuiEvent::CommitDraftReady { message, stage_all } => {
                 let scope_flag = if stage_all { "--all" } else { "--staged" };
@@ -361,8 +370,10 @@ impl AppState {
                 let text = format!("$ {command}\n{output}");
                 self.push_notice(text, is_error);
             }
-            TuiEvent::FilesIndexed(files) => {
-                self.set_workspace_files(files);
+            TuiEvent::FilesIndexed { seq, files } => {
+                if seq == self.workspace_seq {
+                    self.set_workspace_files(files);
+                }
             }
             TuiEvent::SearchResults { seq, query, hits } => {
                 if seq == self.search_seq
@@ -419,6 +430,99 @@ impl AppState {
                     self.refresh_skills();
                 }
                 self.push_notice(result.message, result.is_error);
+            }
+            TuiEvent::UpdateCheckFinished { result, silent } => {
+                self.update_in_progress = false;
+                match result {
+                    Ok(info) => {
+                        if info.update_available {
+                            let hint = match info.install_method {
+                                entropy::InstallMethod::Homebrew => {
+                                    "run `brew upgrade entropy` or `/update --force`".to_string()
+                                }
+                                entropy::InstallMethod::DevBuild => {
+                                    "rebuild from git or run `/update --force`".to_string()
+                                }
+                                _ => "run `/update` to upgrade".to_string(),
+                            };
+                            let msg = format!(
+                                "Update available: v{} → {} ({hint}). {}",
+                                info.current_version, info.latest_tag, info.release_url
+                            );
+                            self.update_available = Some(info);
+                            self.push_notice(msg, false);
+                        } else {
+                            self.update_available = None;
+                            if !silent {
+                                self.push_notice(
+                                    format!(
+                                        "Entropy v{} is up to date (latest: {}).",
+                                        info.current_version, info.latest_tag
+                                    ),
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if !silent {
+                            self.push_notice(format!("Update check failed: {err}"), true);
+                        }
+                    }
+                }
+            }
+            TuiEvent::UpdateInstallFinished { result } => {
+                self.update_in_progress = false;
+                match result {
+                    Ok(entropy::UpdateOutcome::AlreadyUpToDate {
+                        current_version,
+                        latest_tag,
+                        ..
+                    }) => {
+                        self.update_available = None;
+                        self.push_notice(
+                            format!(
+                                "Entropy v{current_version} is already up to date (latest: {latest_tag}). Use `/update --force` to reinstall."
+                            ),
+                            false,
+                        );
+                    }
+                    Ok(entropy::UpdateOutcome::Updated {
+                        from_version,
+                        to_tag,
+                        exe_path,
+                        sha256,
+                        ..
+                    }) => {
+                        self.update_available = None;
+                        let short_sha: String = sha256.chars().take(12).collect();
+                        self.push_notice(
+                            format!(
+                                "Updated Entropy v{from_version} → {to_tag} at {} (SHA-256 {short_sha}…). Restart `entropy` to run the new binary.",
+                                exe_path.display()
+                            ),
+                            false,
+                        );
+                    }
+                    Ok(entropy::UpdateOutcome::ManagedExternally {
+                        install_method,
+                        current_version,
+                        latest_tag,
+                        hint,
+                        ..
+                    }) => {
+                        self.push_notice(
+                            format!(
+                                "Entropy v{current_version} → {latest_tag} is managed via {}. Run `{hint}` (or `/update --force` to replace the binary directly).",
+                                install_method.label()
+                            ),
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        self.push_notice(format!("Update failed: {err}"), true);
+                    }
+                }
             }
             TuiEvent::LearnMemoryFinished { result } => match result {
                 Ok(res) => {

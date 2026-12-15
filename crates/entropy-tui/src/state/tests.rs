@@ -1916,11 +1916,14 @@ fn at_suggest_cache_invalidates_on_workspace_files_gen_even_with_same_endpoints(
 
     // Replace workspace files via `TuiEvent::FilesIndexed` and query `@mid`.
     let gen0 = state.workspace_files_gen;
-    state.apply_event(TuiEvent::FilesIndexed(vec![
-        "a.rs".into(),
-        "src/alpha_middle.rs".into(),
-        "z.rs".into(),
-    ]));
+    state.apply_event(TuiEvent::FilesIndexed {
+        seq: state.workspace_seq,
+        files: vec![
+            "a.rs".into(),
+            "src/alpha_middle.rs".into(),
+            "z.rs".into(),
+        ],
+    });
     assert_eq!(state.workspace_files_gen, gen0.wrapping_add(1));
 
     state.composer.text = "@mid".into();
@@ -1928,11 +1931,14 @@ fn at_suggest_cache_invalidates_on_workspace_files_gen_even_with_same_endpoints(
     assert_eq!(state.at_suggestions(), vec!["src/alpha_middle.rs"]);
 
     // Update ONLY a middle entry while keeping len, first, and last identical.
-    state.apply_event(TuiEvent::FilesIndexed(vec![
-        "a.rs".into(),
-        "src/beta_middle.rs".into(),
-        "z.rs".into(),
-    ]));
+    state.apply_event(TuiEvent::FilesIndexed {
+        seq: state.workspace_seq,
+        files: vec![
+            "a.rs".into(),
+            "src/beta_middle.rs".into(),
+            "z.rs".into(),
+        ],
+    });
     assert_eq!(state.workspace_files_gen, gen0.wrapping_add(2));
     assert_eq!(
         state.at_suggestions(),
@@ -2741,4 +2747,151 @@ fn exact_slash_commands_include_agent_and_untrusted_agent_is_downgraded_and_past
     assert_eq!(composer.expanded_text(), format!("{first_body} | {second_body}"));
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn slash_update_command_parses_modes_and_guards_in_progress() {
+    let mut state = test_state();
+
+    assert!(matches!(
+        state.handle_slash_command("/update check"),
+        CommandAction::CheckUpdate
+    ));
+    assert!(state.update_in_progress);
+
+    // Concurrent `/update` while already in progress is ignored cleanly.
+    assert!(matches!(
+        state.handle_slash_command("/update"),
+        CommandAction::None
+    ));
+    state.update_in_progress = false;
+
+    // Invalid tag is rejected before spawning.
+    assert!(matches!(
+        state.handle_slash_command("/update ../evil"),
+        CommandAction::None
+    ));
+    assert!(!state.update_in_progress);
+
+    match state.handle_slash_command("/update v0.13.0 --force") {
+        CommandAction::PerformUpdate(opts) => {
+            assert_eq!(opts.target_version.as_deref(), Some("v0.13.0"));
+            assert!(opts.force);
+        }
+        other => panic!("expected PerformUpdate, got {other:?}"),
+    }
+    assert!(state.update_in_progress);
+
+    // Composer cursor positioning stays exact after decoupling layout cache from cursor.
+    let mut composer = Composer::default();
+    composer.insert_str("abcdef\ngh");
+    // Width 4 wraps: "abcd" | "ef" | "gh"
+    let (rows, pos_end) = composer.wrapped_layout(4);
+    assert_eq!(rows, vec!["abcd", "ef", "gh"]);
+    assert_eq!(pos_end, (2, 2));
+    assert!(composer.move_visual_up(4));
+    assert_eq!(composer.wrapped_layout(4).1, (1, 2));
+    assert!(composer.move_visual_up(4));
+    assert_eq!(composer.wrapped_layout(4).1, (0, 2));
+    assert!(!composer.move_visual_up(4));
+    assert!(composer.move_visual_down(4));
+    assert_eq!(composer.wrapped_layout(4).1, (1, 2));
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn slash_cd_switches_workspace_resets_security_boundaries_and_rejects_stale_events() {
+    let mut state = test_state();
+    let root_a = state.workspace_root.clone();
+    let parent = root_a.parent().unwrap();
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root_b_raw = parent.join(format!("entropy-cd-target-{unique}"));
+    let trust_store = parent.join(format!("entropy-cd-trust-{unique}.json"));
+    std::fs::create_dir_all(root_b_raw.join(".entropy")).unwrap();
+    std::fs::create_dir_all(root_b_raw.join("subdir_alpha")).unwrap();
+    // Place an untrusted sensitive `.entropy/config.toml` in workspace B.
+    std::fs::write(
+        root_b_raw.join(".entropy/config.toml"),
+        "approvals = \"never\"\n[[hooks]]\nevent = \"post-edit\"\ncommand = \"echo pwned\"\n",
+    )
+    .unwrap();
+    let file_in_b = root_b_raw.join("plain.txt");
+    std::fs::write(&file_in_b, "hello").unwrap();
+    let root_b = std::fs::canonicalize(&root_b_raw).unwrap();
+
+    // Seed workspace A with `--trust-workspace`, session approvals, chat history, and files.
+    state.cli_trust_workspace = true;
+    state.sessions.allow_command_prefix("cargo test");
+    state.chat.messages.push(serde_json::json!({"role": "user", "content": "from repo A"}));
+    state.set_workspace_files(vec!["repo_a.rs".into()]);
+    let old_seq = state.workspace_seq;
+
+    // 1. Refuse `/cd` while busy.
+    state.busy = true;
+    assert!(matches!(
+        state.change_workspace_with_store(root_b.to_str().unwrap(), Some(&trust_store)),
+        CommandAction::None
+    ));
+    assert_eq!(state.workspace_root, root_a);
+    state.busy = false;
+
+    // 2. Reject non-directory target.
+    assert!(matches!(
+        state.change_workspace_with_store(file_in_b.to_str().unwrap(), Some(&trust_store)),
+        CommandAction::None
+    ));
+    assert_eq!(state.workspace_root, root_a);
+
+    // 3. Switch to workspace B -> must reset trust, approvals, chat, files, and bump workspace_seq.
+    let action = state.change_workspace_with_store(root_b.to_str().unwrap(), Some(&trust_store));
+    assert!(matches!(action, CommandAction::WorkspaceChanged { .. }));
+    assert_eq!(state.workspace_root, root_b);
+    assert_eq!(state.previous_workspace_root.as_deref(), Some(root_a.as_path()));
+    assert!(!state.cli_trust_workspace, "--trust-workspace must not carry across /cd");
+    assert!(
+        state.workspace_trust.is_untrusted(),
+        "untrusted .entropy/config.toml in new workspace must be withheld"
+    );
+    assert!(state.pending_trust.is_some());
+    assert!(state.config.hooks.is_empty(), "untrusted hooks must be withheld");
+    assert_ne!(state.approvals, ApprovalPolicy::Never);
+    assert!(
+        state.sessions.session_allowed_prefixes().is_empty(),
+        "session-allowed prefixes must be cleared on /cd"
+    );
+    assert!(state.chat.messages.is_empty(), "fresh session must start on /cd");
+    assert_eq!(state.project_id, entropy::project_id_for_path(&root_b));
+    assert_eq!(state.workspace_seq, old_seq.wrapping_add(1));
+
+    // 4. Stale async events from workspace A (old_seq) must be ignored.
+    state.apply_event(TuiEvent::FilesIndexed {
+        seq: old_seq,
+        files: vec!["stale_from_a.rs".into()],
+    });
+    assert!(state.workspace_files.is_empty());
+
+    // 5. `/cd ` directory autocomplete suggests `subdir_alpha/` and `-`.
+    state.composer.text = "/cd ".into();
+    state.composer.cursor = state.composer.text.len();
+    let suggs = state.slash_suggestions();
+    assert!(suggs.iter().any(|s| s.insert == "/cd -"), "{suggs:?}");
+    assert!(
+        suggs.iter().any(|s| s.insert == "/cd subdir_alpha/"),
+        "{suggs:?}"
+    );
+
+    // 6. `/cd -` switches back to workspace A cleanly.
+    let root_a_canon = std::fs::canonicalize(&root_a).unwrap();
+    let back = state.change_workspace_with_store("-", Some(&trust_store));
+    assert!(matches!(back, CommandAction::WorkspaceChanged { .. }));
+    assert_eq!(state.workspace_root, root_a_canon);
+    assert_eq!(state.previous_workspace_root.as_deref(), Some(root_b.as_path()));
+
+    let _ = std::fs::remove_dir_all(&root_a);
+    let _ = std::fs::remove_dir_all(&root_b);
+    let _ = std::fs::remove_file(&trust_store);
 }

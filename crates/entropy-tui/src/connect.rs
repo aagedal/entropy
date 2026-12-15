@@ -16,7 +16,7 @@ use entropy::{
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 65_536;
 
 /// Target endpoint specification resolved from CLI flags, config/profiles, or `/connect`.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ConnectionSpec {
     pub profile: Option<String>,
     pub provider: Option<String>,

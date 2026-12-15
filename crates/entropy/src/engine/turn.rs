@@ -449,7 +449,22 @@ pub(super) fn build_bg_compaction_chat(
         .map_or(0, |c| c.before_index)
         .min(chat.messages.len());
     let end = if wire == crate::WireProtocol::AnthropicMessages {
-        chat.messages.len()
+        // `spawn_bg_compaction` is launched right after appending the new assistant `tool_calls`
+        // message and BEFORE those calls execute. Exclude that unanswered trailing assistant
+        // `tool_calls` message so Anthropic background compaction never runs
+        // `repair_dangling_wire_tool_calls` (which would fabricate "Interrupted" receipts for
+        // live in-flight calls and miss the warm prompt-cache breakpoint on the prior message).
+        let mut e = chat.messages.len();
+        if e > start
+            && let Some(last) = chat.messages.last()
+            && last["role"].as_str() == Some("assistant")
+            && last["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| !calls.is_empty())
+        {
+            e -= 1;
+        }
+        e
     } else {
         plan.split_index.min(chat.messages.len()).max(start)
     };
@@ -576,11 +591,13 @@ async fn run_turn_inner(
     let system = json!({ "role": "system", "content": cfg.system_prompt });
     let client = crate::wire::http_client();
     let wire = cfg.endpoint.wire_protocol();
-    let direct_keys: Vec<(&str, &str)> = if cfg.endpoint.api_key.trim().is_empty() {
-        Vec::new()
-    } else {
-        vec![("ENDPOINT_API_KEY", cfg.endpoint.api_key.as_str())]
-    };
+    let mut direct_keys: Vec<(&str, &str)> = Vec::with_capacity(cfg.workspace.direct_secrets().len() + 1);
+    if !cfg.endpoint.api_key.trim().is_empty() {
+        direct_keys.push(("ENDPOINT_API_KEY", cfg.endpoint.api_key.as_str()));
+    }
+    for s in cfg.workspace.direct_secrets() {
+        direct_keys.push(("CONFIG_SECRET", s.as_str()));
+    }
     let secret_masker = Arc::new(crate::secrets::SecretMasker::from_provider_env(
         cfg.workspace.secret_env_vars(),
         &direct_keys,
@@ -700,7 +717,7 @@ async fn run_turn_inner(
             for note in hooks.run_session_start(stopped.clone()).await {
                 sink.emit(HarnessEvent::Notice {
                     chat: chat.id.clone(),
-                    text: note.trim().to_string(),
+                    text: secret_masker.mask(note.trim()).into_owned(),
                 });
             }
         }
@@ -755,13 +772,14 @@ async fn run_turn_inner(
                             .rev()
                             .find(|m| m["role"].as_str() == Some("user"))
                     {
+                        let masked_extra = secret_masker.mask(&extra);
                         if let Some(s) = last_user_mut["content"].as_str() {
                             last_user_mut["content"] =
-                                json!(format!("{s}\n\n[Hook context]\n{extra}"));
+                                json!(format!("{s}\n\n[Hook context]\n{masked_extra}"));
                         } else if let Some(arr) = last_user_mut["content"].as_array_mut() {
                             arr.push(json!({
                                 "type": "text",
-                                "text": format!("\n\n[Hook context]\n{extra}")
+                                "text": format!("\n\n[Hook context]\n{masked_extra}")
                             }));
                         }
                     }
@@ -2904,29 +2922,30 @@ fn attach_tool_result_nudges(
 }
 
 pub(crate) fn ensure_unique_call_ids_in_messages(messages: &[Value], calls: &mut [ToolCall]) {
+    use std::borrow::Cow;
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicU64, Ordering};
     static TURN_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    let mut existing: HashSet<String> = HashSet::new();
+    let mut existing: HashSet<Cow<'_, str>> = HashSet::new();
     for msg in messages {
         if let Some(id) = msg["tool_call_id"].as_str().filter(|s| !s.is_empty()) {
-            existing.insert(id.to_string());
+            existing.insert(Cow::Borrowed(id));
         }
         if let Some(arr) = msg["tool_calls"].as_array() {
             for c in arr {
                 if let Some(id) = c["id"].as_str().filter(|s| !s.is_empty()) {
-                    existing.insert(id.to_string());
+                    existing.insert(Cow::Borrowed(id));
                 }
             }
         }
     }
     for call in calls.iter_mut() {
-        if call.id.is_empty() || !existing.insert(call.id.clone()) {
+        if call.id.is_empty() || !existing.insert(Cow::Owned(call.id.clone())) {
             loop {
                 let seq = TURN_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
                 let candidate = format!("call_u{seq}");
-                if existing.insert(candidate.clone()) {
+                if existing.insert(Cow::Owned(candidate.clone())) {
                     call.id = candidate;
                     break;
                 }

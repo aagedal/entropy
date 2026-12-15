@@ -592,9 +592,10 @@ impl CommandRunner for AcpTerminalRunner {
                 fn drop(&mut self) {
                     if let Some(tid) = self.terminal_id.take()
                         && !self.bridge.is_closed()
+                        && let Ok(handle) = tokio::runtime::Handle::try_current()
                     {
                         let bridge = self.bridge.clone();
-                        tokio::spawn(async move {
+                        handle.spawn(async move {
                             let _ = bridge
                                 .request(
                                     "terminal/kill",

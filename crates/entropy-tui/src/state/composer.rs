@@ -40,10 +40,9 @@ struct ComposerLayoutCache {
     text_gen: u64,
     text_ptr: usize,
     text_len: usize,
-    cursor: usize,
     width: usize,
     rows: Vec<String>,
-    cursor_pos: (usize, usize),
+    ranges: Vec<WrappedRowRange>,
 }
 
 /// Multi-line text composer with cursor, undo/redo stack, large-paste chips & prompt history.
@@ -688,7 +687,8 @@ impl Composer {
         (line, col)
     }
 
-    /// Populates `self.layout_cache` for `(text_gen, cursor, width)` using grapheme-aware wrapping.
+    /// Populates `self.layout_cache` for `(text_gen, width)` using grapheme-aware wrapping.
+    /// Decoupled from `self.cursor` so Left/Right/Up/Down cursor moves never re-wrap rows.
     fn ensure_wrapped_layout_cached(&self, width: usize) {
         let max_w = width.max(1);
         let text_ptr = self.text.as_ptr() as usize;
@@ -699,7 +699,6 @@ impl Composer {
                 && cache.text_gen == self.text_gen
                 && cache.text_ptr == text_ptr
                 && cache.text_len == text_len
-                && cache.cursor == self.cursor
                 && cache.width == max_w
             {
                 return;
@@ -707,46 +706,71 @@ impl Composer {
         }
 
         let mut rows: Vec<String> = Vec::new();
+        let mut ranges: Vec<WrappedRowRange> = Vec::new();
         let mut cur_row = String::new();
+        let mut row_start = 0usize;
         let mut cur_w = 0usize;
-        let mut cursor_pos: Option<(usize, usize)> = None;
 
         for (byte_idx, g) in self.text.grapheme_indices(true) {
             let end_idx = byte_idx + g.len();
-            let cursor_here = self.cursor >= byte_idx && self.cursor < end_idx;
-            if cursor_here {
-                cursor_pos = Some((rows.len(), cur_w));
-            }
             if g == "\n" || g == "\r\n" {
                 rows.push(std::mem::take(&mut cur_row));
+                ranges.push(WrappedRowRange {
+                    start: row_start,
+                    end: byte_idx,
+                    soft_wrapped: false,
+                });
+                row_start = end_idx;
                 cur_w = 0;
                 continue;
             }
             let gw = g.width();
             if cur_w + gw > max_w && !cur_row.is_empty() {
                 rows.push(std::mem::take(&mut cur_row));
+                ranges.push(WrappedRowRange {
+                    start: row_start,
+                    end: byte_idx,
+                    soft_wrapped: true,
+                });
+                row_start = byte_idx;
                 cur_w = 0;
-                if cursor_here {
-                    cursor_pos = Some((rows.len(), 0));
-                }
             }
             cur_row.push_str(g);
             cur_w += gw;
         }
-        if cursor_pos.is_none() {
-            cursor_pos = Some((rows.len(), cur_w));
-        }
         rows.push(cur_row);
+        ranges.push(WrappedRowRange {
+            start: row_start,
+            end: self.text.len(),
+            soft_wrapped: false,
+        });
 
         let mut cache = self.layout_cache.borrow_mut();
         cache.valid = true;
         cache.text_gen = self.text_gen;
         cache.text_ptr = text_ptr;
         cache.text_len = text_len;
-        cache.cursor = self.cursor;
         cache.width = max_w;
         cache.rows = rows;
-        cache.cursor_pos = cursor_pos.unwrap_or((0, 0));
+        cache.ranges = ranges;
+    }
+
+    /// Computes `(cursor_row, cursor_col)` from cached `ranges` in `O(log rows + row_len)`.
+    fn cursor_pos_in_ranges(&self, ranges: &[WrappedRowRange]) -> (usize, usize) {
+        if ranges.is_empty() {
+            return (0, 0);
+        }
+        let cursor = self.cursor.min(self.text.len());
+        let row_idx = ranges
+            .partition_point(|r| r.start <= cursor)
+            .saturating_sub(1);
+        let row = ranges[row_idx];
+        let mut slice_end = cursor.clamp(row.start, row.end);
+        while slice_end > row.start && !self.text.is_char_boundary(slice_end) {
+            slice_end -= 1;
+        }
+        let col = unicode_width::UnicodeWidthStr::width(&self.text[row.start..slice_end]);
+        (row_idx, col)
     }
 
     /// Borrows the cached grapheme-wrapped rows and `(row, col)` cursor without cloning.
@@ -757,7 +781,8 @@ impl Composer {
     ) -> R {
         self.ensure_wrapped_layout_cached(width);
         let cache = self.layout_cache.borrow();
-        f(&cache.rows, cache.cursor_pos)
+        let cursor_pos = self.cursor_pos_in_ranges(&cache.ranges);
+        f(&cache.rows, cursor_pos)
     }
 
     /// Computes visually wrapped rows and the `(row, col)` cursor position for a composer box of `width` columns.
@@ -765,61 +790,8 @@ impl Composer {
     pub fn wrapped_layout(&self, width: usize) -> (Vec<String>, (usize, usize)) {
         self.ensure_wrapped_layout_cached(width);
         let cache = self.layout_cache.borrow();
-        (cache.rows.clone(), cache.cursor_pos)
-    }
-
-    /// Computes `(start_byte, end_byte, soft_wrapped_next)` for each visual row at `width` columns,
-    /// along with `(cursor_row, cursor_col)` matching [`Self::wrapped_layout`].
-    fn wrapped_row_ranges(&self, width: usize) -> (Vec<WrappedRowRange>, (usize, usize)) {
-        let max_w = width.max(1);
-        let mut rows: Vec<WrappedRowRange> = Vec::new();
-        let mut row_start = 0usize;
-        let mut cur_w = 0usize;
-        let mut has_chars = false;
-        let mut cursor_pos: Option<(usize, usize)> = None;
-
-        for (byte_idx, g) in self.text.grapheme_indices(true) {
-            let end_idx = byte_idx + g.len();
-            let cursor_here = self.cursor >= byte_idx && self.cursor < end_idx;
-            if cursor_here {
-                cursor_pos = Some((rows.len(), cur_w));
-            }
-            if g == "\n" || g == "\r\n" {
-                rows.push(WrappedRowRange {
-                    start: row_start,
-                    end: byte_idx,
-                    soft_wrapped: false,
-                });
-                row_start = end_idx;
-                cur_w = 0;
-                has_chars = false;
-                continue;
-            }
-            let gw = g.width();
-            if cur_w + gw > max_w && has_chars {
-                rows.push(WrappedRowRange {
-                    start: row_start,
-                    end: byte_idx,
-                    soft_wrapped: true,
-                });
-                row_start = byte_idx;
-                cur_w = 0;
-                if cursor_here {
-                    cursor_pos = Some((rows.len(), 0));
-                }
-            }
-            cur_w += gw;
-            has_chars = true;
-        }
-        if cursor_pos.is_none() {
-            cursor_pos = Some((rows.len(), cur_w));
-        }
-        rows.push(WrappedRowRange {
-            start: row_start,
-            end: self.text.len(),
-            soft_wrapped: false,
-        });
-        (rows, cursor_pos.unwrap_or((0, 0)))
+        let cursor_pos = self.cursor_pos_in_ranges(&cache.ranges);
+        (cache.rows.clone(), cursor_pos)
     }
 
     /// Moves cursor up one visually wrapped row at `width` columns, preserving visual column.
@@ -828,11 +800,16 @@ impl Composer {
         if width == 0 {
             return self.move_up();
         }
-        let (rows, (cur_row, target_col)) = self.wrapped_row_ranges(width);
-        if cur_row == 0 {
-            return false;
-        }
-        let prev = rows[cur_row - 1];
+        self.ensure_wrapped_layout_cached(width);
+        let (cur_row, target_col, prev) = {
+            let cache = self.layout_cache.borrow();
+            let (cur_row, target_col) = self.cursor_pos_in_ranges(&cache.ranges);
+            if cur_row == 0 {
+                return false;
+            }
+            (cur_row, target_col, cache.ranges[cur_row - 1])
+        };
+        let _ = cur_row;
         let mut pos = prev.start + byte_offset_for_col(&self.text[prev.start..prev.end], target_col);
         if prev.soft_wrapped && pos == prev.end && prev.start < prev.end {
             pos = prev_char_boundary(&self.text, prev.end);
@@ -847,11 +824,15 @@ impl Composer {
         if width == 0 {
             return self.move_down();
         }
-        let (rows, (cur_row, target_col)) = self.wrapped_row_ranges(width);
-        if cur_row + 1 >= rows.len() {
-            return false;
-        }
-        let next = rows[cur_row + 1];
+        self.ensure_wrapped_layout_cached(width);
+        let (target_col, next) = {
+            let cache = self.layout_cache.borrow();
+            let (cur_row, target_col) = self.cursor_pos_in_ranges(&cache.ranges);
+            if cur_row + 1 >= cache.ranges.len() {
+                return false;
+            }
+            (target_col, cache.ranges[cur_row + 1])
+        };
         let mut pos = next.start + byte_offset_for_col(&self.text[next.start..next.end], target_col);
         if next.soft_wrapped && pos == next.end && next.start < next.end {
             pos = prev_char_boundary(&self.text, next.end);
@@ -861,7 +842,7 @@ impl Composer {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct WrappedRowRange {
     start: usize,
     end: usize,
@@ -969,6 +950,8 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("thinking", "", "Toggle reasoning visibility (Ctrl+T)", false),
     ("theme", "[preset]", "Open live theme picker or switch palette (dark, tokyo, catppuccin, gruvbox, synthwave, nord, rose-pine, light, ansi, mono)", false),
     ("width", "[cols|off]", "Cap max conversation column width on wide terminals (e.g. /width 100 or /width off)", false),
+    ("cd", "[path|-|~]", "Switch active workspace directory (resets trust, approvals, & session)", false),
+    ("update", "[check|<version>|--force]", "Check for or install a new verified Entropy release", false),
     ("keys", "", "Open keyboard shortcuts viewer (? or F1)", false),
     ("help", "", "Show slash commands", false),
     ("quit", "", "Exit Entropy", false),
@@ -993,6 +976,11 @@ const CONFIG_OPTIONS: &[(&str, &str)] = &[
     ("project", "Pin active profile/provider/model to .entropy/config.toml (no secrets)"),
     ("show", "Show active endpoint, profile, approvals, and extensions"),
     ("edit", "Open ~/.config/entropy/config.toml in $EDITOR"),
+];
+
+const UPDATE_OPTIONS: &[(&str, &str)] = &[
+    ("check", "Check GitHub Releases for a newer version without installing"),
+    ("--force", "Force reinstall even if already up to date or managed externally"),
 ];
 
 const THINK_OPTIONS: &[(&str, &str)] = &[
@@ -1344,6 +1332,23 @@ impl AppState {
                         })
                         .collect();
                 }
+                "update" => {
+                    return UPDATE_OPTIONS
+                        .iter()
+                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/update {opt}"),
+                            label: format!("/update {opt}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some("Update".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "cd" => {
+                    return self.cd_directory_suggestions(rest_raw.trim_start());
+                }
                 "import" => {
                     if let Some(skill_sub) = arg_q
                         .strip_prefix("skills ")
@@ -1621,6 +1626,125 @@ impl AppState {
     }
 
     /// Moves selection up or down in the active slash autosuggest list (wrapping cleanly).
+    fn cd_directory_suggestions(&self, raw_arg: &str) -> Vec<SlashSuggestion> {
+        let mut out = Vec::new();
+        let trimmed = raw_arg.trim_start();
+
+        // Quick shortcuts when the user hasn't typed a path separator yet.
+        if (trimmed.is_empty() || trimmed == "-")
+            && let Some(prev) = &self.previous_workspace_root
+        {
+            out.push(SlashSuggestion {
+                insert: "/cd -".into(),
+                label: "/cd -".into(),
+                arg_hint: String::new(),
+                description: format!("Switch back to {}", prev.display()),
+                badge: Some("Prev".into()),
+                needs_more_input: false,
+            });
+        }
+        if trimmed.is_empty() {
+            out.push(SlashSuggestion {
+                insert: "/cd ..".into(),
+                label: "/cd ..".into(),
+                arg_hint: String::new(),
+                description: "Parent directory".into(),
+                badge: Some("Dir".into()),
+                needs_more_input: false,
+            });
+            out.push(SlashSuggestion {
+                insert: "/cd ~".into(),
+                label: "/cd ~".into(),
+                arg_hint: String::new(),
+                description: "Home directory".into(),
+                badge: Some("Dir".into()),
+                needs_more_input: false,
+            });
+        }
+
+        // Split typed path into `(dir_prefix, name_prefix)` for fast single-level directory completion.
+        let unquoted = trimmed
+            .strip_prefix('"')
+            .or_else(|| trimmed.strip_prefix('\''))
+            .unwrap_or(trimmed);
+        let sep_pos = unquoted.rfind(['/', '\\']);
+        let (typed_dir, name_prefix) = match sep_pos {
+            Some(pos) => (&unquoted[..=pos], &unquoted[pos + 1..]),
+            None => ("", unquoted),
+        };
+        let search_dir = if typed_dir.is_empty() {
+            self.workspace_root.clone()
+        } else if typed_dir == "~/" || typed_dir == "~\\" || typed_dir.starts_with("~/") || typed_dir.starts_with("~\\") {
+            let Some(home) = directories::BaseDirs::new()
+                .map(|b| b.home_dir().to_path_buf())
+                .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+                .or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from))
+            else {
+                return out;
+            };
+            let rest = typed_dir
+                .strip_prefix("~/")
+                .or_else(|| typed_dir.strip_prefix("~\\"))
+                .unwrap_or("");
+            if rest.is_empty() { home } else { home.join(rest) }
+        } else {
+            let p = std::path::Path::new(typed_dir);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                self.workspace_root.join(p)
+            }
+        };
+
+        let prefix_lower = name_prefix.to_ascii_lowercase();
+        let show_hidden = name_prefix.starts_with('.');
+        let Ok(entries) = std::fs::read_dir(&search_dir) else {
+            return out;
+        };
+        let mut dirs: Vec<String> = Vec::new();
+        for entry in entries.take(256).flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let is_dir = ft.is_dir()
+                || (ft.is_symlink() && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
+            if !is_dir {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !show_hidden
+                && (name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules"))
+            {
+                continue;
+            }
+            if !prefix_lower.is_empty() && !name.to_ascii_lowercase().starts_with(&prefix_lower) {
+                continue;
+            }
+            dirs.push(name);
+        }
+        dirs.sort_by_key(|a| a.to_ascii_lowercase());
+        let cap = 14usize.saturating_sub(out.len());
+        for name in dirs.into_iter().take(cap) {
+            let display = format!("{typed_dir}{name}/");
+            let insert = if display.contains(char::is_whitespace) {
+                format!("/cd \"{display}\"")
+            } else {
+                format!("/cd {display}")
+            };
+            out.push(SlashSuggestion {
+                insert,
+                label: format!("/cd {display}"),
+                arg_hint: String::new(),
+                description: format!("Switch workspace to {display}"),
+                badge: Some("Dir".into()),
+                needs_more_input: false,
+            });
+        }
+        out
+    }
+
     pub fn move_slash_selection(&mut self, delta: isize) -> bool {
         let len = self.slash_suggestions().len();
         if len == 0 {

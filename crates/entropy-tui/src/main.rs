@@ -41,7 +41,7 @@ use entropy::{
     WorkspaceTrustStatus, WorkspaceTrustStore, build_user_message, files, git, models,
     project_id_for_path, run_turn, skills,
 };
-use futures_util::{FutureExt, StreamExt};
+use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc;
@@ -289,11 +289,107 @@ struct Cli {
     /// Opt-in file editing protocol: `replace` (default, 0 extra tokens) or `hashline` (content-hash line anchors).
     #[arg(long = "edit-mode", value_enum)]
     edit_mode: Option<EditModeArg>,
+
+    /// Check GitHub Releases for a newer version of Entropy and exit (supports `--output jsonl`).
+    #[arg(long = "check-update")]
+    check_update: bool,
+
+    /// Self-update Entropy to the latest GitHub Release (or `--update=vX.Y.Z`) with SHA-256 verification and exit.
+    #[arg(
+        long = "update",
+        value_name = "TAG",
+        num_args = 0..=1,
+        default_missing_value = "",
+        require_equals = true
+    )]
+    update: Option<String>,
+
+    /// Force reinstall when using `--update` even if already up to date or managed by Homebrew/Cargo dev build.
+    #[arg(long = "force-update")]
+    force_update: bool,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    entropy::cleanup_old_binary();
     let cli = Cli::parse();
+
+    if cli.check_update {
+        let info = entropy::check_for_update(true).await?;
+        if cli.output == OutputFormat::Jsonl {
+            println!("{}", serde_json::to_string(&info)?);
+        } else if info.update_available {
+            println!(
+                "Update available: v{} -> {} ({})\nInstall method: {}\nUpgrade: {}",
+                info.current_version,
+                info.latest_tag,
+                info.release_url,
+                info.install_method.label(),
+                info.install_method.upgrade_hint(),
+            );
+            if let Some(notes) = &info.release_notes {
+                println!("\n{notes}");
+            }
+        } else {
+            println!(
+                "Entropy v{} is up to date (latest: {}).",
+                info.current_version, info.latest_tag
+            );
+        }
+        return Ok(());
+    }
+
+    if let Some(tag_arg) = cli.update {
+        let target_version = (!tag_arg.trim().is_empty()).then_some(tag_arg);
+        let opts = entropy::UpdateOptions {
+            target_version,
+            force: cli.force_update,
+        };
+        let outcome = entropy::perform_update(&opts).await?;
+        if cli.output == OutputFormat::Jsonl {
+            println!("{}", serde_json::to_string(&outcome)?);
+        } else {
+            match outcome {
+                entropy::UpdateOutcome::AlreadyUpToDate {
+                    current_version,
+                    latest_tag,
+                    ..
+                } => {
+                    println!(
+                        "Entropy v{current_version} is already up to date (latest: {latest_tag}). Pass --force-update to reinstall."
+                    );
+                }
+                entropy::UpdateOutcome::Updated {
+                    from_version,
+                    to_tag,
+                    exe_path,
+                    release_url,
+                    sha256,
+                    ..
+                } => {
+                    let short_sha: String = sha256.chars().take(12).collect();
+                    println!(
+                        "Updated Entropy v{from_version} -> {to_tag}\nBinary: {}\nSHA-256: {short_sha}…\nRelease: {release_url}",
+                        exe_path.display()
+                    );
+                }
+                entropy::UpdateOutcome::ManagedExternally {
+                    install_method,
+                    current_version,
+                    latest_tag,
+                    hint,
+                    release_url,
+                    ..
+                } => {
+                    println!(
+                        "Entropy v{current_version} -> {latest_tag} appears to be installed via {}.\nRecommended upgrade: {hint}\n(Or pass --force-update to replace the binary directly.)\nRelease: {release_url}",
+                        install_method.label()
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
 
     let raw_workspace_root = match cli.dir {
         Some(d) => std::fs::canonicalize(&d)
@@ -791,6 +887,7 @@ pub(crate) fn build_turn_config_with_host(
         .filter_map(|raw| entropy::expand_sandbox_path(raw, workspace_root))
         .collect();
     let config_secret_env_vars = entropy::collect_config_secret_env_vars(config);
+    let config_direct_secrets = entropy::collect_config_direct_secrets(config);
     let (shell_runner, shell_label): (Arc<dyn CommandRunner>, String) = if let Some(host_runner) =
         host.runner
     {
@@ -873,6 +970,7 @@ pub(crate) fn build_turn_config_with_host(
         .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
         .with_edit_mode(config.edit_mode.unwrap_or_default())
         .with_secret_env_vars(config_secret_env_vars.clone())
+        .with_direct_secrets(config_direct_secrets.clone())
         .with_bash_only(minimal_context);
     if let Some(host_fs) = host.host_fs {
         workspace = workspace.with_host_fs(host_fs);
@@ -943,6 +1041,7 @@ pub(crate) fn build_turn_config_with_host(
                 allow_worktree: capabilities.edits,
                 rules: effective_rules.clone(),
                 secret_env_vars: config_secret_env_vars.clone(),
+                direct_secrets: config_direct_secrets.clone(),
             },
         }) as Arc<dyn SubagentHandler>
     });
@@ -1086,6 +1185,43 @@ where
     exec_res?;
     cursor_res?;
     Ok(())
+}
+
+#[cfg(unix)]
+struct ResizeSignal {
+    sigwinch: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(not(unix))]
+struct ResizeSignal;
+
+impl ResizeSignal {
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                sigwinch: tokio::signal::unix::signal(
+                    tokio::signal::unix::SignalKind::window_change(),
+                )
+                .ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self
+        }
+    }
+
+    async fn wait(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(s) = self.sigwinch.as_mut() {
+                let _ = s.recv().await;
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1383,6 +1519,7 @@ async fn tui_event_loop(
     let mut welcome_ticker = tokio::time::interval(Duration::from_millis(50));
     welcome_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut term_signals = TermSignals::install();
+    let mut resize_signal = ResizeSignal::install();
     let mut last_screen_buffer: Option<ratatui::buffer::Buffer> = None;
     let mut ws_refresh_in_flight = false;
     let mut ws_refresh_dirty = false;
@@ -1418,22 +1555,42 @@ async fn tui_event_loop(
     {
         let root = state.workspace_root.clone();
         let trusted = state.is_workspace_trusted();
+        let ws_seq = state.workspace_seq;
         let tx = tx.clone();
         tokio::task::spawn_blocking(move || {
             let global_dirs = skills::default_global_dirs();
             let discovered = skills::discover_in_with_trust(Some(&root), &global_dirs, trusted);
-            let _ = tx.send(TuiEvent::SkillsLoaded(discovered));
+            let _ = tx.send(TuiEvent::SkillsLoaded {
+                seq: ws_seq,
+                skills: discovered,
+            });
         });
     }
     {
         let root = state.workspace_root.clone();
+        let ws_seq = state.workspace_seq;
         let tx = tx.clone();
         tokio::task::spawn_blocking(move || {
             let indexed = files::index_workspace_files(&root);
-            let _ = tx.send(TuiEvent::FilesIndexed(indexed));
+            let _ = tx.send(TuiEvent::FilesIndexed {
+                seq: ws_seq,
+                files: indexed,
+            });
         });
     }
-    spawn_git_probe(&state.workspace_root, &tx);
+    spawn_git_probe(&state.workspace_root, state.workspace_seq, &tx);
+    if state.config.auto_update_check_enabled() {
+        let tx_upd = tx.clone();
+        tokio::spawn(async move {
+            let result = entropy::check_for_update(false)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx_upd.send(TuiEvent::UpdateCheckFinished {
+                result,
+                silent: true,
+            });
+        });
+    }
     let allowed_mcp =
         filter_allowed_mcp_servers(&state.config.mcp, state.capabilities, state.sandbox);
     if !allowed_mcp.is_empty() {
@@ -1504,9 +1661,9 @@ async fn tui_event_loop(
                 }
                 let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
                 let draw_res = terminal.draw(|f| ui::draw(f, &state)).map(|completed| {
-                    if state.overlay.is_some() {
+                    if state.overlay.is_some() && state.screen_selection.is_some() {
                         last_screen_buffer = Some(completed.buffer.clone());
-                    } else {
+                    } else if state.overlay.is_none() {
                         last_screen_buffer = None;
                     }
                 });
@@ -1550,6 +1707,11 @@ async fn tui_event_loop(
             biased;
             _ = term_signals.wait() => {
                 state.should_quit = true;
+            }
+            _ = resize_signal.wait() => {
+                state.clear_selection();
+                dirty = true;
+                urgent_draw = true;
             }
             maybe_ev = term_events.next() => {
                 let Some(Ok(first_ev)) = maybe_ev else {
@@ -1677,13 +1839,25 @@ async fn tui_event_loop(
                     if state.should_quit || recreated_stream || processed >= 64 {
                         break;
                     }
-                    match term_events.next().now_or_never() {
-                        Some(Some(Ok(ev))) => next_ev = Some(ev),
-                        Some(None) | Some(Some(Err(_))) => {
+                    // Drain any already-buffered terminal events directly via non-blocking
+                    // `crossterm::event::poll(ZERO)` rather than `term_events.next().now_or_never()`:
+                    // `now_or_never()` polls `EventStream` with a no-op waker, which arms
+                    // crossterm's background reader thread with that no-op waker and causes
+                    // `EventStream` to ignore the real Tokio waker on the subsequent `select!`,
+                    // stalling idle resize/input wakeups until the 15s `idle_check` tick.
+                    match crossterm::event::poll(Duration::ZERO) {
+                        Ok(true) => match crossterm::event::read() {
+                            Ok(ev) => next_ev = Some(ev),
+                            Err(_) => {
+                                stream_closed = true;
+                                break;
+                            }
+                        },
+                        Ok(false) => break,
+                        Err(_) => {
                             stream_closed = true;
                             break;
                         }
-                        None => break,
                     }
                 }
                 if stream_closed {
@@ -1713,7 +1887,7 @@ async fn tui_event_loop(
                         | TuiEvent::ShellFinished { .. }
                         | TuiEvent::PatchApplied { .. }
                 );
-                if matches!(ev, TuiEvent::FilesIndexed(_)) {
+                if matches!(ev, TuiEvent::FilesIndexed { .. }) {
                     ws_refresh_in_flight = false;
                     if ws_refresh_dirty {
                         ws_refresh_dirty = false;
@@ -1743,7 +1917,7 @@ async fn tui_event_loop(
                     ) {
                         refresh_git = true;
                     }
-                    if matches!(next, TuiEvent::FilesIndexed(_)) {
+                    if matches!(next, TuiEvent::FilesIndexed { .. }) {
                         ws_refresh_in_flight = false;
                         if ws_refresh_dirty {
                             ws_refresh_dirty = false;
@@ -1763,12 +1937,16 @@ async fn tui_event_loop(
                         ws_refresh_dirty = true;
                     } else {
                         ws_refresh_in_flight = true;
-                        spawn_git_probe(&state.workspace_root, &tx);
+                        let ws_seq = state.workspace_seq;
+                        spawn_git_probe(&state.workspace_root, ws_seq, &tx);
                         let root = state.workspace_root.clone();
                         let tx_idx = tx.clone();
                         tokio::task::spawn_blocking(move || {
                             let indexed = files::index_workspace_files(&root);
-                            let _ = tx_idx.send(TuiEvent::FilesIndexed(indexed));
+                            let _ = tx_idx.send(TuiEvent::FilesIndexed {
+                                seq: ws_seq,
+                                files: indexed,
+                            });
                         });
                     }
                 }
@@ -2859,12 +3037,16 @@ pub(crate) fn spawn_quick_shell(
     });
 }
 
-pub(crate) fn spawn_git_probe(workspace_root: &std::path::Path, tx: &mpsc::UnboundedSender<TuiEvent>) {
+pub(crate) fn spawn_git_probe(
+    workspace_root: &std::path::Path,
+    seq: u64,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) {
     let root = workspace_root.to_path_buf();
     let tx = tx.clone();
     tokio::task::spawn_blocking(move || {
         let summary = git::probe_summary(&root);
-        let _ = tx.send(TuiEvent::GitUpdated(summary));
+        let _ = tx.send(TuiEvent::GitUpdated { seq, summary });
     });
 }
 

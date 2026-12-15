@@ -448,6 +448,20 @@ pub fn consume_anthropic_sse(
     state: &mut AnthropicStreamState,
 ) -> anyhow::Result<()> {
     for value in super::extract_sse_json_values(raw) {
+        if value["type"].as_str() != Some("error")
+            && let Some(err) = value.get("error").filter(|v| !v.is_null())
+        {
+            let err_type = err["type"].as_str().unwrap_or("");
+            let msg = err["message"]
+                .as_str()
+                .or_else(|| err.as_str())
+                .unwrap_or("Anthropic stream error");
+            if err_type.is_empty() {
+                bail!("the model server said: {msg}");
+            } else {
+                bail!("the model server said ({err_type}): {msg}");
+            }
+        }
         match value["type"].as_str().unwrap_or("") {
             "error" => {
                 let err_type = value["error"]["type"].as_str().unwrap_or("");
