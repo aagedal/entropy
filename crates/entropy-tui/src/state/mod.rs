@@ -3900,8 +3900,11 @@ impl AppState {
                 .api_key_env
                 .as_deref()
                 .or_else(|| preset.and_then(|p| p.api_key_env));
+            let is_active = self.connection.profile.as_deref() == Some(name.as_str());
+            let has_active_key = is_active && !self.connection.api_key.trim().is_empty();
             let has_key = prof.api_key.as_deref().is_some_and(|k| !k.trim().is_empty())
-                || env_name.is_some_and(|e| std::env::var(e).is_ok_and(|v| !v.trim().is_empty()));
+                || env_name.is_some_and(|e| std::env::var(e).is_ok_and(|v| !v.trim().is_empty()))
+                || has_active_key;
             let is_local = preset.is_some_and(|p| p.is_local)
                 || (env_name.is_none()
                     && prof.base_url.as_deref().is_some_and(|u| {
@@ -3924,7 +3927,6 @@ impl AppState {
                 (None, None, Some(u)) => u.clone(),
                 (None, None, None) => "profile".into(),
             };
-            let is_active = self.connection.profile.as_deref() == Some(name.as_str());
             out.push(ProviderOption {
                 target: name.clone(),
                 kind: ProviderTarget::Profile(name.clone()),
@@ -4308,6 +4310,30 @@ impl AppState {
         })
     }
 
+    /// Persists the active connection's API key into `path`. Returns `Ok(true)` when written,
+    /// or `Ok(false)` when connected to a project-only profile absent from global config.
+    pub fn persist_global_api_key_to(&self, path: &Path) -> Result<bool, String> {
+        let key = self.connection.api_key.trim().to_string();
+        if key.is_empty() {
+            return Ok(false);
+        }
+        if let Some(profile_name) = self.connection.profile.as_deref() {
+            let mut found = false;
+            mutate_global_config_file(path, |global| {
+                if let Some(prof) = global.profiles.get_mut(profile_name) {
+                    prof.api_key = Some(key.clone());
+                    found = true;
+                }
+            })?;
+            Ok(found)
+        } else {
+            mutate_global_config_file(path, |global| {
+                global.api_key = Some(key.clone());
+            })?;
+            Ok(true)
+        }
+    }
+
     /// Persists the active provider's API key to private global `~/.config/entropy/config.toml`
     /// (`0600`) when explicitly requested by the user in the `/provider` API key dialog.
     pub(crate) fn persist_global_api_key(&mut self) {
@@ -4321,27 +4347,34 @@ impl AppState {
             }
             if !cfg!(test)
                 && let Some(path) = EntropyConfig::global_path()
-                && let Err(err) = mutate_global_config_file(&path, |global| {
-                    if let Some(prof) = global.profiles.get_mut(&profile_name) {
-                        prof.api_key = Some(key.clone());
-                    }
-                })
             {
-                self.push_notice(
-                    format!(
-                        "Connected for this session, but couldn't save API key to {}: {err}",
-                        path.display()
-                    ),
-                    true,
-                );
+                match self.persist_global_api_key_to(&path) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.push_notice(
+                            format!(
+                                "Connected for this session, but profile `{profile_name}` is not defined in {} — define `[profiles.{profile_name}]` there or export its API key env var to persist it.",
+                                path.display()
+                            ),
+                            true,
+                        );
+                    }
+                    Err(err) => {
+                        self.push_notice(
+                            format!(
+                                "Connected for this session, but couldn't save API key to {}: {err}",
+                                path.display()
+                            ),
+                            true,
+                        );
+                    }
+                }
             }
         } else {
             self.config.api_key = Some(key.clone());
             if !cfg!(test)
                 && let Some(path) = EntropyConfig::global_path()
-                && let Err(err) = mutate_global_config_file(&path, |global| {
-                    global.api_key = Some(key.clone());
-                })
+                && let Err(err) = self.persist_global_api_key_to(&path)
             {
                 self.push_notice(
                     format!(
@@ -4508,23 +4541,21 @@ impl AppState {
         let cur = self.connection.context_window;
         let max_cap = self.connection.max_context_window_capability();
         let next = if up {
-            let candidate = PRESETS
-                .iter()
-                .copied()
-                .find(|&p| p > cur)
-                .unwrap_or(cur);
-            match max_cap {
-                Some(cap) if cur >= cap => cap,
-                Some(cap) => candidate.min(cap),
-                None => candidate,
+            match (PRESETS.iter().copied().find(|&p| p > cur), max_cap) {
+                (_, Some(cap)) if cur >= cap => cap,
+                (Some(p), Some(cap)) => p.min(cap),
+                (None, Some(cap)) => cap,
+                (Some(p), None) => p,
+                (None, None) => cur,
             }
         } else {
+            let floor = max_cap.map_or(4_096, |c| 4_096u64.min(c).max(1));
             PRESETS
                 .iter()
                 .rev()
                 .copied()
                 .find(|&p| p < cur)
-                .unwrap_or(4_096)
+                .unwrap_or(floor)
         };
         self.apply_context_window_override(Some(next))
     }
@@ -4547,14 +4578,16 @@ pub fn parse_context_window_arg(raw: &str) -> Option<u64> {
         if !m.is_finite() || m <= 0.0 || m > 128.0 {
             return None;
         }
-        return Some((m * 1_048_576.0).round() as u64);
+        let tokens = (m * 1_048_576.0).round() as u64;
+        return (tokens > 0).then_some(tokens);
     }
     if let Some(k_str) = cleaned.strip_suffix('k') {
         let k: f64 = k_str.trim().parse().ok()?;
         if !k.is_finite() || k <= 0.0 || k > 131_072.0 {
             return None;
         }
-        return Some((k * 1_024.0).round() as u64);
+        let tokens = (k * 1_024.0).round() as u64;
+        return (tokens > 0).then_some(tokens);
     }
     cleaned.parse::<u64>().ok().filter(|&n| n > 0)
 }

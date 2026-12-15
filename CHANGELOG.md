@@ -2,6 +2,17 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [0.13.2] - 2026-12-16
+
+### TUI UX & Packaging Improvements
+- **Inline `/provider` API key prompt**: Selecting a cloud provider or profile missing an API key in `/provider` (or pressing `Ctrl+K` on any non-local provider/profile) now opens a masked inline API key dialog with bracketed paste, `Ctrl+R` show/hide toggle, and `Tab` opt-in persistence to private global `~/.config/entropy/config.toml` (`0600`) after a successful connection.
+- **Interactive `/skills` reader, 120-col default width & bounded `/context` overrides**: Added a scrollable Markdown reader inside `/skills` (`Space`/`→` to inspect, `[`/`]` to cycle skills, or `/skills show <name>`), defaulted `max_conversation_width` to `120` columns on wide terminals (`/width auto` resets to default, `/width off` or `0` restores full width), and added capability-bounded context window overrides (`/context <size|auto>` and `[`/`]`/`a` in the `/context` modal) backed by `llama-server` `/props` `n_ctx` and Ollama `/api/ps` + `/api/show` probing.
+- **Faster first launch after upgrades**: Self-updates (`entropy --update` / `/update`) and Homebrew `post_install` now run a silent bounded `--version` warm-up on the newly installed binary so OS verification (such as macOS `syspolicyd`/XProtect) and disk page caching finish during installation.
+
+### Security, Reliability & Review Fixes
+- **`/provider` session-key preservation & persistence hardening**: Preserved active session-only API keys when re-selecting the active provider or profile in `/provider` (`Enter`/`Ctrl+S`) and showed `✓ key set` for active session-key profiles; cleared stale `persist_api_key_after_connect` flags on `/connect` and `/provider <target>`; alerted users instead of silently skipping when opting to save a key for a project-only profile absent from global config; and sanitized profile detail/`api_key_env` text with Unicode display-width tail truncation in the inline API key dialog.
+- **Context bounds, Ollama detection & updater warmup hardening**: Rejected sub-token decimal sizes that round to `0` in `parse_context_window_arg`; fixed `step_context_window` to step up to model capabilities above `1M` and avoid bogus clamp warnings on `<4k` models; switched Ollama `:11434` detection in `connect.rs` to URL port parsing (`models::is_ollama_url`); serialized updater warm-up spawns via `spawn_tokio_command` with OS + target-arch gating; and displayed effective clamped width in `/width` with updated configuration/workflow docs.
+
 ## [0.13.1] - 2026-12-15
 
 ### Improvements & Documentation

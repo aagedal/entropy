@@ -1114,12 +1114,15 @@ impl AppState {
                             ),
                             false,
                         ),
-                        Some(w) => self.push_notice(
-                            format!(
-                                "Max conversation width: `{w}` cols. Use `/width <cols>` (min 40), `/width auto` ({default_w}), or `/width off` (full)."
-                            ),
-                            false,
-                        ),
+                        Some(w) => {
+                            let eff = w.max(40);
+                            self.push_notice(
+                                format!(
+                                    "Max conversation width: `{eff}` cols. Use `/width <cols>` (min 40), `/width auto` ({default_w}), or `/width off` (full)."
+                                ),
+                                false,
+                            )
+                        }
                         None => self.push_notice(
                             format!(
                                 "Max conversation width: `{default_w}` cols (default). Use `/width <cols>` (min 40) or `/width off` (full width)."
@@ -1604,6 +1607,7 @@ impl AppState {
                     self.connection.connecting = true;
                     self.pin_after_connect = false;
                     self.persist_after_connect = true;
+                    self.persist_api_key_after_connect = false;
                     let label = spec
                         .label
                         .clone()
@@ -2252,6 +2256,7 @@ impl AppState {
                 self.connection.connecting = true;
                 self.pin_after_connect = false;
                 self.persist_after_connect = true;
+                self.persist_api_key_after_connect = false;
                 if let Some(t) = target {
                     self.push_notice(format!("Connecting to {t}…"), false);
                 } else {

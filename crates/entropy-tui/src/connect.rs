@@ -491,8 +491,7 @@ impl Connection {
 
     /// Returns `true` when connected to an Ollama server (preset or `:11434`).
     pub fn is_ollama(&self) -> bool {
-        self.provider.as_deref() == Some("ollama")
-            || self.base_url.contains(":11434")
+        self.provider.as_deref() == Some("ollama") || models::is_ollama_url(&self.base_url)
     }
 
     /// Returns `true` when connected to a `llama-server` backend.
@@ -965,7 +964,8 @@ async fn finalize_connection(
     match models::fetch_models_with_timeout(&base_url, &api_key, timeout).await {
         Ok(mut found) => {
             let picked = pick_model(model_arg.as_deref(), &found);
-            let is_ollama = provider.as_deref() == Some("ollama") || base_url.contains(":11434");
+            let is_ollama =
+                provider.as_deref() == Some("ollama") || models::is_ollama_url(&base_url);
             if is_ollama && !picked.is_empty() {
                 enrich_ollama_model_info(&base_url, &api_key, &picked, &mut found).await;
             }
