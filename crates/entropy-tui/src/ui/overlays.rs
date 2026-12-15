@@ -247,7 +247,10 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let list_items: Vec<ListItem> = rows
+            let sel_idx = (*selected).min(rows.len().saturating_sub(1));
+            let (win_start, win_end) =
+                super::centered_scroll_window(rows.len(), sel_idx, chunks[1].height as usize);
+            let list_items: Vec<ListItem> = rows[win_start..win_end]
                 .iter()
                 .map(|row| {
                     let c = &items[row.item_idx];
@@ -293,10 +296,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .collect();
             let list = List::new(list_items)
                 .highlight_style(list_highlight_style())
-                .highlight_symbol("▸ ")
-                .scroll_padding(chunks[1].height as usize / 2);
+                .highlight_symbol("▸ ");
             let mut list_state = ListState::default();
-            list_state.select(Some((*selected).min(rows.len().saturating_sub(1))));
+            list_state.select(Some(sel_idx.saturating_sub(win_start)));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
         }
         Overlay::Search {
@@ -574,7 +576,10 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 frame.render_widget(Paragraph::new(msg).style(Style::default().fg(c_muted())), chunks[1]);
                 return;
             }
-            let list_items: Vec<ListItem> = filtered
+            let sel_idx = (*selected).min(filtered.len().saturating_sub(1));
+            let (win_start, win_end) =
+                super::centered_scroll_window(filtered.len(), sel_idx, chunks[1].height as usize);
+            let list_items: Vec<ListItem> = filtered[win_start..win_end]
                 .iter()
                 .map(|m| {
                     let is_active = m.id == state.connection.model;
@@ -621,10 +626,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .collect();
             let list = List::new(list_items)
                 .highlight_style(list_highlight_style())
-                .highlight_symbol("▸ ")
-                .scroll_padding(chunks[1].height as usize / 2);
+                .highlight_symbol("▸ ");
             let mut list_state = ListState::default();
-            list_state.select(Some((*selected).min(filtered.len().saturating_sub(1))));
+            list_state.select(Some(sel_idx.saturating_sub(win_start)));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
         }
         Overlay::Providers { items, filter, selected } => {
@@ -661,7 +665,10 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 return;
             }
             let inner_w = chunks[1].width.saturating_sub(2) as usize;
-            let list_items: Vec<ListItem> = filtered
+            let sel_idx = (*selected).min(filtered.len().saturating_sub(1));
+            let (win_start, win_end) =
+                super::centered_scroll_window(filtered.len(), sel_idx, chunks[1].height as usize);
+            let list_items: Vec<ListItem> = filtered[win_start..win_end]
                 .iter()
                 .map(|p| {
                     let active = if p.is_active { "● " } else { "  " };
@@ -695,10 +702,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .collect();
             let list = List::new(list_items)
                 .highlight_style(list_highlight_style())
-                .highlight_symbol("▸ ")
-                .scroll_padding(chunks[1].height as usize / 2);
+                .highlight_symbol("▸ ");
             let mut list_state = ListState::default();
-            list_state.select(Some((*selected).min(filtered.len().saturating_sub(1))));
+            list_state.select(Some(sel_idx.saturating_sub(win_start)));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
         }
         Overlay::Skills { items, selected } => {
@@ -1322,11 +1328,13 @@ fn draw_copy_overlay(
 
     let sel_idx = selected.min(matches.len() - 1);
     let inner_w = chunks[2].width.saturating_sub(2) as usize;
-    let list_items: Vec<ListItem> = matches
+    let (win_start, win_end) =
+        super::centered_scroll_window(matches.len(), sel_idx, chunks[2].height as usize);
+    let list_items: Vec<ListItem> = matches[win_start..win_end]
         .iter()
         .enumerate()
-        .map(|(i, item)| {
-            let num_tag = format!("#{:<2} ", i + 1);
+        .map(|(off, item)| {
+            let num_tag = format!("#{:<2} ", win_start + off + 1);
             let badge_color = match item.kind {
                 CopyItemKind::BashSnippet => c_ok(),
                 CopyItemKind::BashCommand => c_accent(),
@@ -1367,10 +1375,9 @@ fn draw_copy_overlay(
         .collect();
     let list = List::new(list_items)
         .highlight_style(list_highlight_style())
-        .highlight_symbol("▸ ")
-        .scroll_padding(chunks[2].height as usize / 2);
+        .highlight_symbol("▸ ");
     let mut list_state = ListState::default();
-    list_state.select(Some(sel_idx));
+    list_state.select(Some(sel_idx.saturating_sub(win_start)));
     frame.render_stateful_widget(list, chunks[2], &mut list_state);
 
     // 4 & 5. Live preview pane for the selected item.

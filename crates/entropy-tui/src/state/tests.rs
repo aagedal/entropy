@@ -957,6 +957,7 @@ fn async_event_generation_guards_checkpoint_cap_and_subagent_output_cap() {
         std::fs::write(&f, format!("v{i}\n")).unwrap();
         let ckpt = rec.finish().unwrap();
         state.apply_event(TuiEvent::TurnFinished {
+            project_id: state.project_id.clone(),
             chat_id: chat_id.clone(),
             turn_id: 0,
             error: None,
@@ -1667,6 +1668,7 @@ fn import_skills_slash_command_trust_gating_autocomplete_and_refresh() {
     .unwrap();
     state.skills.clear();
     state.apply_event(TuiEvent::SkillImportFinished {
+        seq: state.workspace_seq,
         result: entropy::SkillImportRunOutcome {
             message: "Imported /imported-demo".into(),
             is_error: false,
@@ -1714,6 +1716,7 @@ fn review_regressions_metrics_preserves_disk_compaction_history_redacts_provider
         },
     });
     state.apply_event(TuiEvent::TurnFinished {
+        project_id: state.project_id.clone(),
         chat_id: state.chat.id.clone(),
         turn_id: 1,
         error: None,
@@ -2821,10 +2824,15 @@ fn slash_cd_switches_workspace_resets_security_boundaries_and_rejects_stale_even
     .unwrap();
     let file_in_b = root_b_raw.join("plain.txt");
     std::fs::write(&file_in_b, "hello").unwrap();
-    let root_b = std::fs::canonicalize(&root_b_raw).unwrap();
+    let root_b = canonicalize_workspace_path(&root_b_raw).unwrap();
 
-    // Seed workspace A with `--trust-workspace`, session approvals, chat history, and files.
+    // Seed workspace A with `--trust-workspace`, session approvals, pending pin/persist flags,
+    // request overrides, chat history, and files.
     state.cli_trust_workspace = true;
+    state.pin_after_connect = true;
+    state.persist_after_connect = true;
+    state.connection.request_overrides.temperature = Some(0.25);
+    let old_connect_seq = state.connect_seq;
     state.sessions.allow_command_prefix("cargo test");
     state.chat.messages.push(serde_json::json!({"role": "user", "content": "from repo A"}));
     state.set_workspace_files(vec!["repo_a.rs".into()]);
@@ -2866,6 +2874,13 @@ fn slash_cd_switches_workspace_resets_security_boundaries_and_rejects_stale_even
     assert!(state.chat.messages.is_empty(), "fresh session must start on /cd");
     assert_eq!(state.project_id, entropy::project_id_for_path(&root_b));
     assert_eq!(state.workspace_seq, old_seq.wrapping_add(1));
+    assert!(!state.pin_after_connect, "pin_after_connect must reset on /cd");
+    assert!(!state.persist_after_connect, "persist_after_connect must reset on /cd");
+    assert_ne!(state.connect_seq, old_connect_seq, "connect_seq must bump on /cd");
+    assert!(
+        state.connection.request_overrides.temperature.is_none(),
+        "request_overrides from workspace A must not bleed into workspace B"
+    );
 
     // 4. Stale async events from workspace A (old_seq) must be ignored.
     state.apply_event(TuiEvent::FilesIndexed {
@@ -2873,6 +2888,31 @@ fn slash_cd_switches_workspace_resets_security_boundaries_and_rejects_stale_even
         files: vec!["stale_from_a.rs".into()],
     });
     assert!(state.workspace_files.is_empty());
+    state.apply_event(TuiEvent::CommitDraftReady {
+        seq: old_seq,
+        message: "stale commit from A".into(),
+        stage_all: true,
+    });
+    assert!(state.composer.text.is_empty(), "stale CommitDraftReady must not overwrite composer");
+    state.apply_event(TuiEvent::DiffLoaded {
+        seq: old_seq,
+        title: "stale diff".into(),
+        result: Ok("+line".into()),
+    });
+    assert!(state.overlay.is_none(), "stale DiffLoaded must not open overlay");
+
+    // Silent startup update check must not clear `update_in_progress` for a manual `/update`.
+    state.update_in_progress = true;
+    state.apply_event(TuiEvent::UpdateCheckFinished {
+        result: Err("offline".into()),
+        silent: true,
+    });
+    assert!(state.update_in_progress);
+    state.apply_event(TuiEvent::UpdateCheckFinished {
+        result: Err("offline".into()),
+        silent: false,
+    });
+    assert!(!state.update_in_progress);
 
     // 5. `/cd ` directory autocomplete suggests `subdir_alpha/` and `-`.
     state.composer.text = "/cd ".into();
@@ -2885,7 +2925,7 @@ fn slash_cd_switches_workspace_resets_security_boundaries_and_rejects_stale_even
     );
 
     // 6. `/cd -` switches back to workspace A cleanly.
-    let root_a_canon = std::fs::canonicalize(&root_a).unwrap();
+    let root_a_canon = canonicalize_workspace_path(&root_a).unwrap();
     let back = state.change_workspace_with_store("-", Some(&trust_store));
     assert!(matches!(back, CommandAction::WorkspaceChanged { .. }));
     assert_eq!(state.workspace_root, root_a_canon);

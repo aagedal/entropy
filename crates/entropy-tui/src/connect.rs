@@ -912,19 +912,35 @@ fn is_local_url(base_url: &str) -> bool {
     entropy::is_local_url(base_url)
 }
 
-/// Returns `true` only for HTTPS requests targeting `api.openai.com` without URL userinfo.
-pub(crate) fn is_openai_cloud_host(base_url: &str) -> bool {
+/// Extracts the validated authority (`host[:port]`) of an `http`/`https` URL, rejecting
+/// control characters, backslash authority confusion, and `@` userinfo credentials.
+fn extract_strict_url_authority(base_url: &str, require_https: bool) -> Option<&str> {
     let trimmed = base_url.trim();
-    let Some(after_scheme) = trimmed.strip_prefix("https://") else {
-        return false;
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let after_scheme = if require_https {
+        trimmed.strip_prefix("https://")?
+    } else {
+        trimmed
+            .strip_prefix("http://")
+            .or_else(|| trimmed.strip_prefix("https://"))?
     };
     let authority = after_scheme
-        .split(['/', '?', '#'])
+        .split(['/', '\\', '?', '#'])
         .next()
         .unwrap_or("");
-    if authority.contains('@') {
-        return false;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
     }
+    Some(authority)
+}
+
+/// Returns `true` only for HTTPS requests targeting `api.openai.com` without URL userinfo.
+pub(crate) fn is_openai_cloud_host(base_url: &str) -> bool {
+    let Some(authority) = extract_strict_url_authority(base_url, true) else {
+        return false;
+    };
     let host = authority
         .split(':')
         .next()
@@ -955,20 +971,9 @@ fn label_for_url(base_url: &str) -> String {
 }
 
 fn is_local_unsloth_url(base_url: &str) -> bool {
-    let trimmed = base_url.trim();
-    let Some(after_scheme) = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-    else {
+    let Some(authority) = extract_strict_url_authority(base_url, false) else {
         return false;
     };
-    let authority = after_scheme
-        .split(['/', '?', '#', '\\'])
-        .next()
-        .unwrap_or("");
-    if authority.contains('@') {
-        return false;
-    }
     authority.eq_ignore_ascii_case("127.0.0.1:8888")
         || authority.eq_ignore_ascii_case("localhost:8888")
         || authority.eq_ignore_ascii_case("[::1]:8888")
@@ -997,26 +1002,9 @@ fn pick_model(requested: Option<&str>, available: &[ModelInfo]) -> String {
 /// backslash authority confusion, or control characters) points to a local Agent Superviser
 /// listener (`127.0.0.1:8787`, `localhost:8787`, or `[::1]:8787`).
 fn is_local_superviser_url(base_url: &str) -> bool {
-    let trimmed = base_url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-        return false;
-    }
-    let Some(after_scheme) = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-    else {
+    let Some(authority) = extract_strict_url_authority(base_url, false) else {
         return false;
     };
-    // Split on `\` too (WHATWG `url::Url` treats `\` as an authority delimiter in http/https URLs)
-    // and fail closed on any `@` userinfo so `http://attacker.example\@127.0.0.1:8787/v1` cannot
-    // exfiltrate the local API key.
-    let authority = after_scheme
-        .split(['/', '\\', '?', '#'])
-        .next()
-        .unwrap_or("");
-    if authority.contains('@') {
-        return false;
-    }
     authority.eq_ignore_ascii_case("127.0.0.1:8787")
         || authority.eq_ignore_ascii_case("localhost:8787")
         || authority.eq_ignore_ascii_case("[::1]:8787")

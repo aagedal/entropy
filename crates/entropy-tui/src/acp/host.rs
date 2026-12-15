@@ -342,13 +342,15 @@ impl HostFileSystem for AcpHostFileSystem {
         path: &Path,
         content: &str,
     ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
+        let path_buf = path.to_path_buf();
         let path_str = path.display().to_string();
         let body = content.to_string();
         Box::pin(async move {
             if self.bridge.is_closed() || *self.cancel.borrow() {
                 return Err("cancelled".into());
             }
-            if !self.write_enabled {
+            // Fall back to local disk for allowed paths outside the workspace cwd (matching read_text_file).
+            if !self.write_enabled || !path_is_inside_cwd(&self.cwd, &path_buf) {
                 return Ok(false);
             }
             let res = self

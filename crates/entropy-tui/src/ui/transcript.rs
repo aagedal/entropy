@@ -871,7 +871,9 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
             for (off, raw_line) in slice[local_start..local_end].iter().enumerate() {
                 let abs_line = cursor + local_start + off;
                 let mut line = raw_line.clone();
-                if let Some(ref needle) = search_needle {
+                if let Some(ref needle) = search_needle
+                    && cache.search.match_lines.binary_search(&abs_line).is_ok()
+                {
                     let is_current = active_match_line == Some(abs_line);
                     line = highlight_search_matches_in_line(line, needle, is_current);
                 }
@@ -4848,12 +4850,65 @@ fn try_parse_md_link(
     Some((label, url, k + 1))
 }
 
-/// Wraps an already-styled span sequence cleanly at word boundaries (falling back to character
+/// Wraps an already-styled span sequence cleanly at word boundaries (falling back to grapheme
 /// splits for long unbroken tokens) without losing inline styles across wrapped lines.
 fn wrap_styled_spans(spans: &[Span<'static>], max_width: usize) -> Vec<Vec<Span<'static>>> {
+    use unicode_segmentation::UnicodeSegmentation as _;
+
     let max_width = max_width.max(8);
     if spans.is_empty() {
         return vec![vec![]];
+    }
+
+    // Fast path: sanitize spans and measure display width; when the entire line already fits
+    // (the common case during streaming & resizes), skip per-word tokenization & String splitting.
+    let mut sanitized_total_w = 0usize;
+    let mut needs_wrap = false;
+    let mut leading_ws_only = true;
+    for span in spans {
+        let clean = sanitize_terminal_text_cow(&span.content);
+        let effective = if leading_ws_only {
+            let trimmed = clean.trim_start();
+            if !trimmed.is_empty() {
+                leading_ws_only = false;
+            }
+            trimmed
+        } else {
+            clean.as_ref()
+        };
+        sanitized_total_w += effective.width();
+        if sanitized_total_w > max_width {
+            needs_wrap = true;
+            break;
+        }
+    }
+    if !needs_wrap {
+        let mut row: Vec<Span<'static>> = Vec::with_capacity(spans.len());
+        let mut stripping_leading = true;
+        for span in spans {
+            let clean = sanitize_terminal_text_cow(&span.content);
+            let slice = if stripping_leading {
+                let trimmed = clean.trim_start();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                stripping_leading = false;
+                trimmed
+            } else {
+                clean.as_ref()
+            };
+            if slice.is_empty() {
+                continue;
+            }
+            if let Some(last) = row.last_mut()
+                && last.style == span.style
+            {
+                last.content.to_mut().push_str(slice);
+            } else {
+                row.push(Span::styled(slice.to_string(), span.style));
+            }
+        }
+        return vec![row];
     }
 
     // Tokenize into styled chunks split on whitespace runs so word wrapping preserves styles.
@@ -4913,22 +4968,23 @@ fn wrap_styled_spans(spans: &[Span<'static>], max_width: usize) -> Vec<Vec<Span<
             cur_w = pw;
             continue;
         }
-        // Long word exceeding `max_width`: split by character width.
+        // Long word exceeding `max_width`: split by Unicode grapheme cluster display width
+        // so ZWJ emoji and combining marks are never torn across lines.
         if !cur_row.is_empty() {
             rows.push(std::mem::take(&mut cur_row));
             cur_w = 0;
         }
         let mut chunk = String::new();
         let mut chunk_w = 0usize;
-        for ch in piece.chars() {
-            let cw = ch.width().unwrap_or(0);
-            if chunk_w + cw > max_width && !chunk.is_empty() {
+        for g in piece.graphemes(true) {
+            let gw = g.width();
+            if chunk_w + gw > max_width && !chunk.is_empty() {
                 push_styled(&mut cur_row, std::mem::take(&mut chunk), style);
                 rows.push(std::mem::take(&mut cur_row));
                 chunk_w = 0;
             }
-            chunk.push(ch);
-            chunk_w += cw;
+            chunk.push_str(g);
+            chunk_w += gw;
         }
         if !chunk.is_empty() {
             push_styled(&mut cur_row, chunk, style);

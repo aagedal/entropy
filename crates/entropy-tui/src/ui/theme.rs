@@ -579,7 +579,8 @@ fn detect_theme_with_name() -> (&'static str, Theme) {
                 tp.as_str(),
                 "iTerm.app" | "WezTerm" | "ghostty" | "vscode" | "Hyper" | "rio" | "WarpTerminal"
             )
-        });
+        })
+        || std::env::var_os("WT_SESSION").is_some_and(|v| !v.is_empty());
     if !truecolor && !cfg!(test) {
         return ("ansi", Theme::ansi16());
     }

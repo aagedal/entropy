@@ -494,7 +494,7 @@ pub fn append_project_memory_bullets_capped(
         }
         existing_len = updated.trim().chars().count();
         seen.insert(cleaned_lower);
-        added.push(raw.trim().to_string());
+        added.push(cleaned);
     }
 
     if !added.is_empty() {

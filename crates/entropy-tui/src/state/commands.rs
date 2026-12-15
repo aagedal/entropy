@@ -238,6 +238,9 @@ impl AppState {
         if self.cli_overrides.minimal_context {
             merged.minimal_context = Some(true);
         }
+        if let Some(edit_mode) = self.cli_overrides.edit_mode {
+            merged.edit_mode = Some(edit_mode);
+        }
 
         let prev_sandbox_paths = self.config.sandbox_writable_paths.clone();
         let had_config_approvals = self.config.approval_policy().is_some();

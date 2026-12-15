@@ -83,7 +83,10 @@ pub fn build_gemini_request_for_window(
                     .filter(|s| !s.is_empty());
                 let has_calls = msg["tool_calls"]
                     .as_array()
-                    .is_some_and(|c| c.iter().any(|call| !call["function"]["name"].as_str().unwrap_or("").is_empty()));
+                    .is_some_and(|c| {
+                        c.iter()
+                            .any(|call| !call["function"]["name"].as_str().unwrap_or("").trim().is_empty())
+                    });
                 if let Some(thinking) = msg["reasoning"].as_str()
                     && !thinking.is_empty()
                     && let Some(sig) = sig
@@ -505,11 +508,11 @@ fn sanitize_gemini_schema_inner<'a>(
                     let has_null = types.contains(&"null");
                     if let Some(&primary) = types.iter().find(|&&t| t != "null") {
                         clean.insert("type".into(), Value::String(primary.to_string()));
-                        if has_null {
-                            clean.insert("nullable".into(), Value::Bool(true));
-                        }
-                        continue;
                     }
+                    if has_null {
+                        clean.insert("nullable".into(), Value::Bool(true));
+                    }
+                    continue;
                 }
                 if matches!(
                     k.as_str(),

@@ -306,14 +306,20 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     draw_composer(frame, composer_area, state, subagent_sidebar_active);
     draw_footer(frame, chunks[9], state);
 
-    let suggestions = state.slash_suggestions();
-    if !suggestions.is_empty() {
-        draw_slash_popup(frame, area, composer_area, &suggestions, state.slash_selected);
-    } else {
-        let at_items = state.at_suggestions();
-        if !at_items.is_empty() {
-            draw_at_popup(frame, area, composer_area, &at_items, state.at_selected);
+    let drew_slash = state.with_slash_suggestions(|suggestions| {
+        if !suggestions.is_empty() {
+            draw_slash_popup(frame, area, composer_area, suggestions, state.slash_selected);
+            true
+        } else {
+            false
         }
+    });
+    if !drew_slash {
+        state.with_at_suggestions(|at_items| {
+            if !at_items.is_empty() {
+                draw_at_popup(frame, area, composer_area, at_items, state.at_selected);
+            }
+        });
     }
 
     if let Some(overlay) = &state.overlay {

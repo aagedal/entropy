@@ -328,6 +328,7 @@ pub struct CachedLiveToolBody {
 #[derive(Debug, Default)]
 pub struct SlashSuggestCache {
     pub valid: bool,
+    pub workspace_seq: u64,
     pub composer_text: String,
     pub skills_len: usize,
     pub skills_first_name: String,
@@ -339,6 +340,9 @@ pub struct SlashSuggestCache {
     pub theme_gen: u64,
     pub profiles_len: usize,
     pub items: Vec<SlashSuggestion>,
+    /// Cached `(search_dir, mtime, sorted_subdir_names)` for `/cd` directory completion so
+    /// typing characters inside the same directory avoids repeated `read_dir` syscalls.
+    pub cd_dir_cache: Option<(PathBuf, Option<std::time::SystemTime>, Vec<String>)>,
 }
 
 /// One cached owned row for `Overlay::Sessions` tree display.
@@ -719,6 +723,26 @@ impl TranscriptCache {
     }
 }
 
+/// Canonicalizes a workspace path and strips Windows verbatim `\\?\` prefixes (for standard
+/// local drive paths) so `/cd .`, `project_id_for_path`, and UI headers match `current_dir()`.
+pub(crate) fn canonicalize_workspace_path(path: &Path) -> std::io::Result<PathBuf> {
+    let canon = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    {
+        if let Some(s) = canon.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return Ok(PathBuf::from(format!(r"\\{rest}")));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\")
+                && rest.len() < 260
+            {
+                return Ok(PathBuf::from(rest));
+            }
+        }
+    }
+    Ok(canon)
+}
+
 /// CLI flag overrides preserved so accepting workspace trust mid-session does not clobber explicit CLI flags.
 #[derive(Clone, Default)]
 pub struct CliConfigOverrides {
@@ -736,6 +760,7 @@ pub struct CliConfigOverrides {
     pub web_search: bool,
     pub persistent_shell: bool,
     pub minimal_context: bool,
+    pub edit_mode: Option<entropy::EditMode>,
 }
 
 impl std::fmt::Debug for CliConfigOverrides {
@@ -755,6 +780,7 @@ impl std::fmt::Debug for CliConfigOverrides {
             .field("web_search", &self.web_search)
             .field("persistent_shell", &self.persistent_shell)
             .field("minimal_context", &self.minimal_context)
+            .field("edit_mode", &self.edit_mode)
             .finish()
     }
 }
@@ -796,10 +822,12 @@ pub enum TuiEvent {
         summary: Option<GitSummary>,
     },
     CommitDraftReady {
+        seq: u64,
         message: String,
         stage_all: bool,
     },
     GitActionFinished {
+        seq: u64,
         message: String,
         is_error: bool,
     },
@@ -808,10 +836,12 @@ pub enum TuiEvent {
         result: Result<String, String>,
     },
     DiffLoaded {
+        seq: u64,
         title: String,
         result: Result<String, String>,
     },
     ShellFinished {
+        seq: u64,
         command: String,
         output: String,
         is_error: bool,
@@ -841,9 +871,11 @@ pub enum TuiEvent {
         result: Result<Option<TokenUsage>, String>,
     },
     LearnMemoryFinished {
+        seq: u64,
         result: Result<entropy::LearnMemoryResult, String>,
     },
     SkillImportFinished {
+        seq: u64,
         result: entropy::SkillImportRunOutcome,
     },
     UpdateCheckFinished {
@@ -905,6 +937,7 @@ pub enum TuiEvent {
         diff_preview: Vec<String>,
     },
     TurnFinished {
+        project_id: String,
         chat_id: String,
         turn_id: u64,
         error: Option<String>,
@@ -2314,7 +2347,15 @@ impl AppState {
             }
         }
 
-        let mut merged = pending.global_config.clone();
+        // Reload current global config from disk (falling back to the snapshot captured at startup
+        // or `/cd`) so runtime changes made before `/trust` (e.g. `/theme`, `/config save`) aren't clobbered.
+        let mut merged = EntropyConfig::global_path()
+            .filter(|p| p.is_file())
+            .and_then(|p| {
+                let loaded = EntropyConfig::load_from_paths(Some(&p), None, None, false);
+                loaded.warnings.is_empty().then_some(loaded.global)
+            })
+            .unwrap_or_else(|| pending.global_config.clone());
         merged.merge(pending.project_config.clone());
         if let Some(check) = &pending.cli_overrides.check {
             merged.post_edit_check = Some(check.clone());
@@ -2330,6 +2371,9 @@ impl AppState {
         }
         if pending.cli_overrides.minimal_context {
             merged.minimal_context = Some(true);
+        }
+        if let Some(edit_mode) = pending.cli_overrides.edit_mode {
+            merged.edit_mode = Some(edit_mode);
         }
 
         let approvals = pending
@@ -3037,7 +3081,7 @@ impl AppState {
             }
         };
 
-        let new_root = match std::fs::canonicalize(&target_candidate) {
+        let new_root = match canonicalize_workspace_path(&target_candidate) {
             Ok(p) => p,
             Err(e) => {
                 self.push_notice(
@@ -3114,6 +3158,9 @@ impl AppState {
         if self.cli_overrides.minimal_context {
             new_config.minimal_context = Some(true);
         }
+        if let Some(edit_mode) = self.cli_overrides.edit_mode {
+            new_config.edit_mode = Some(edit_mode);
+        }
 
         let next_minimal = new_config.minimal_context == Some(true)
             && self.build_capabilities.bash
@@ -3188,6 +3235,29 @@ impl AppState {
         } else {
             None
         };
+
+        // Always cancel any in-flight `/connect` / `Ctrl+S` pin-to-project from the old workspace
+        // so it can never write Workspace A's model/provider into Workspace B's `.entropy/config.toml`.
+        self.pin_after_connect = false;
+        self.persist_after_connect = false;
+        self.connect_seq = self.connect_seq.wrapping_add(1);
+        self.models_seq = self.models_seq.wrapping_add(1);
+        self.active_turn_id = self.active_turn_id.wrapping_add(1);
+
+        // When keeping the same endpoint connection, replace per-workspace request/endpoint
+        // overrides cleanly from `new_config` so Workspace A's trusted headers/overrides never bleed.
+        if connect.is_none() {
+            let resolved = new_config.resolve_endpoint(
+                self.cli_overrides.profile.as_deref(),
+                self.cli_overrides.provider.as_deref(),
+            );
+            self.connection.request_overrides = resolved.request_overrides;
+            self.connection.cache_warming = resolved.cache_warming.unwrap_or_default();
+            self.connection.reasoning_summary =
+                resolved.reasoning_summary.unwrap_or(entropy::ReasoningSummary::Auto);
+            self.connection.first_step_effort = resolved.first_step_effort;
+            self.connection.stream_idle_timeout_secs = resolved.stream_idle_timeout_secs;
+        }
 
         let reconnect_mcp = !new_config.mcp.is_empty();
         self.config = new_config;

@@ -2194,8 +2194,18 @@ pub fn collect_compacted_files(chat: &Chat, split_index: usize) -> (Vec<String>,
     let mut read_set: BTreeSet<String> = BTreeSet::new();
     let mut modified_set: BTreeSet<String> = BTreeSet::new();
     if let Some(prev) = &chat.compaction {
-        read_set.extend(prev.read_files.iter().cloned());
-        modified_set.extend(prev.modified_files.iter().cloned());
+        read_set.extend(
+            prev.read_files
+                .iter()
+                .map(|p| normalize_meta_path(p))
+                .filter(|p| !p.is_empty()),
+        );
+        modified_set.extend(
+            prev.modified_files
+                .iter()
+                .map(|p| normalize_meta_path(p))
+                .filter(|p| !p.is_empty()),
+        );
     }
     let end = split_index.min(chat.messages.len());
     let start = chat.compaction.as_ref().map_or(0, |c| c.before_index).min(end);
@@ -2217,19 +2227,19 @@ pub fn collect_compacted_files(chat: &Chat, split_index: usize) -> (Vec<String>,
                     if let Some(path) = parsed
                         .get("path")
                         .and_then(Value::as_str)
-                        .map(str::trim)
+                        .map(normalize_meta_path)
                         .filter(|s| !s.is_empty())
                     {
-                        read_set.insert(path.to_string());
+                        read_set.insert(path);
                     }
                     if let Some(paths) = parsed.get("paths").and_then(Value::as_array) {
                         for item in paths {
                             if let Some(path) = item
                                 .as_str()
-                                .map(str::trim)
+                                .map(normalize_meta_path)
                                 .filter(|s| !s.is_empty())
                             {
-                                read_set.insert(path.to_string());
+                                read_set.insert(path);
                             }
                         }
                     }
@@ -2238,21 +2248,21 @@ pub fn collect_compacted_files(chat: &Chat, split_index: usize) -> (Vec<String>,
                     let Some(path) = parsed
                         .get("path")
                         .and_then(Value::as_str)
-                        .map(str::trim)
+                        .map(normalize_meta_path)
                         .filter(|s| !s.is_empty())
                     else {
                         continue;
                     };
-                    modified_set.insert(path.to_string());
+                    modified_set.insert(path);
                 }
                 "lsp" if crate::lsp::is_lsp_mutating_args(raw_args) => {
                     if let Some(path) = parsed
                         .get("path")
                         .and_then(Value::as_str)
-                        .map(str::trim)
+                        .map(normalize_meta_path)
                         .filter(|s| !s.is_empty())
                     {
-                        modified_set.insert(path.to_string());
+                        modified_set.insert(path);
                     }
                 }
                 "subagent" => {

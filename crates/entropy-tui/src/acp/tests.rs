@@ -1120,7 +1120,7 @@ async fn acp_cwd_validation_trust_isolation_and_mcp_policy_gating() {
     );
     assert_eq!(
         resolve_session_cwd(&json!({ "cwd": "subdir" }), &ws_a).unwrap(),
-        std::fs::canonicalize(&sub_a).unwrap()
+        crate::state::canonicalize_workspace_path(&sub_a).unwrap()
     );
     assert!(resolve_session_cwd(&json!({ "cwd": "does_not_exist" }), &ws_a).is_err());
 

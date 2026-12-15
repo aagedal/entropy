@@ -2102,7 +2102,9 @@ fn has_dangerous_builtin_exec_flags(command: &str) -> bool {
             return true;
         }
     }
-    match first_base {
+    let first_lower = first_base.to_ascii_lowercase();
+    let first_cmd = first_lower.strip_suffix(".exe").unwrap_or(&first_lower);
+    match first_cmd {
         "fd" => args.iter().any(|t| {
             matches!(t.as_str(), "-x" | "-X" | "--exec" | "--exec-batch")
                 || t.starts_with("--exec=")
@@ -2113,11 +2115,31 @@ fn has_dangerous_builtin_exec_flags(command: &str) -> bool {
         }),
         "rg" => args.iter().any(|t| t == "--pre" || t.starts_with("--pre=")),
         "git" => {
-            let subcmd = args
-                .iter()
-                .find(|t| !t.starts_with('-'))
-                .map(String::as_str)
-                .unwrap_or("");
+            let mut subcmd = "";
+            let mut skip_next = false;
+            for t in args {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if t.starts_with('-') {
+                    if matches!(
+                        t.as_str(),
+                        "-c" | "-C"
+                            | "--config-env"
+                            | "--git-dir"
+                            | "--work-tree"
+                            | "--exec-path"
+                            | "--namespace"
+                            | "--super-prefix"
+                    ) {
+                        skip_next = true;
+                    }
+                    continue;
+                }
+                subcmd = t.as_str();
+                break;
+            }
             args.iter().any(|t| {
                 let flag = t.split('=').next().unwrap_or(t.as_str());
                 t == "-c"
@@ -2445,11 +2467,7 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
                 "--pastebin",
                 "--html",
             ];
-            if command
-                .split_whitespace()
-                .skip(1)
-                .any(|raw| is_external_or_traversal_path(raw.trim_matches(['"', '\''])))
-            {
+            if has_external_or_traversal_arg(command, args) {
                 return false;
             }
             let mut end_of_flags = false;
@@ -3775,6 +3793,7 @@ fn split_shell_segments_into(
     let mut escaped = false;
     let mut embedded: Vec<String> = Vec::new();
     let mut pending_heredocs: Vec<ParsedHeredoc> = Vec::new();
+    let mut seg_buf: Option<String> = None;
 
     let push_slice = |slice: &str, out: &mut Vec<String>| {
         let trimmed = slice.trim();
@@ -3788,6 +3807,14 @@ fn split_shell_segments_into(
         };
         if !trimmed.is_empty() {
             out.push(trimmed.to_string());
+        }
+    };
+    let flush_segment = |seg_start: usize, end: usize, seg_buf: &mut Option<String>, out: &mut Vec<String>| {
+        if let Some(mut buf) = seg_buf.take() {
+            buf.push_str(&input[seg_start..end]);
+            push_slice(&buf, out);
+        } else {
+            push_slice(&input[seg_start..end], out);
         }
     };
 
@@ -3892,6 +3919,26 @@ fn split_shell_segments_into(
                 }
             }
         }
+        // Unquoted `$(...)` executes an embedded command while keeping the surrounding command
+        // segment intact (prevents `rm $() -rf /` or `r$()m -rf /` from splitting around `$()`).
+        if b == b'$' && i + 1 < len && bytes[i + 1] == b'(' {
+            let inner_start = i + 2;
+            match scan_dollar_paren_end(input, inner_start, depth + 1) {
+                ScanParenResult::Closed(end_j) => {
+                    embedded.push(input[inner_start..end_j - 1].to_string());
+                    seg_buf
+                        .get_or_insert_with(String::new)
+                        .push_str(&input[seg_start..i]);
+                    i = end_j;
+                    seg_start = end_j;
+                    continue;
+                }
+                ScanParenResult::DepthExceeded | ScanParenResult::Unclosed => {
+                    *depth_exceeded = true;
+                    break;
+                }
+            }
+        }
 
         // Preserve unquoted redirection operators containing `&` or `|` (`>&`, `<&`, `>|`, `&>`,
         // `&>>`) within the current command segment so `shell_split_unquote_for_deny` can strip
@@ -3940,7 +3987,7 @@ fn split_shell_segments_into(
                     b';' | b'|' | b'&' | b'\n' | b'\r' | b'(' | b'{' | b'`'
                 ))
         {
-            push_slice(&input[seg_start..i], out);
+            flush_segment(seg_start, i, &mut seg_buf, out);
             for hd in &mut pending_heredocs {
                 if hd.seg_end.is_none() {
                     hd.seg_end = Some(i);
@@ -3957,14 +4004,16 @@ fn split_shell_segments_into(
         }
 
         // Unquoted backticks execute embedded commands with POSIX `\$`, `` \` ``, `\\` unescaping
-        // (enabling nested backticks like ``echo `echo \`sudo id\```).
+        // while keeping the surrounding command segment intact (prevents ``rm `` -rf /`` splits).
         if b == b'`'
             && let Some(end_j) = scan_backtick_end(bytes, i + 1)
         {
-            push_slice(&input[seg_start..i], out);
             embedded.push(unescape_backtick_body(&input[i + 1..end_j - 1], false));
+            seg_buf
+                .get_or_insert_with(String::new)
+                .push_str(&input[seg_start..i]);
             i = end_j;
-            seg_start = i;
+            seg_start = end_j;
             continue;
         }
 
@@ -3982,7 +4031,7 @@ fn split_shell_segments_into(
                 i += 1;
             }
             b'\n' | b'\r' => {
-                push_slice(&input[seg_start..i], out);
+                flush_segment(seg_start, i, &mut seg_buf, out);
                 for hd in &mut pending_heredocs {
                     if hd.seg_end.is_none() {
                         hd.seg_end = Some(i);
@@ -4040,7 +4089,7 @@ fn split_shell_segments_into(
                     || bytes[i + 1].is_ascii_whitespace()
                     || matches!(bytes[i + 1], b';' | b'\n' | b'\r' | b'(' | b'{');
                 if prev_delim && next_delim {
-                    push_slice(&input[seg_start..i], out);
+                    flush_segment(seg_start, i, &mut seg_buf, out);
                     i += 1;
                     seg_start = i;
                 } else {
@@ -4058,7 +4107,7 @@ fn split_shell_segments_into(
                         b';' | b'|' | b'&' | b'\n' | b'\r' | b')' | b'}'
                     );
                 if prev_delim && next_delim {
-                    push_slice(&input[seg_start..i], out);
+                    flush_segment(seg_start, i, &mut seg_buf, out);
                     i += 1;
                     seg_start = i;
                 } else {
@@ -4066,7 +4115,7 @@ fn split_shell_segments_into(
                 }
             }
             b';' | b'|' | b'&' | b'`' | b'(' | b')' => {
-                push_slice(&input[seg_start..i], out);
+                flush_segment(seg_start, i, &mut seg_buf, out);
                 let is_single_pipe = b == b'|'
                     && bytes.get(i + 1) != Some(&b'|')
                     && (i == 0 || bytes[i - 1] != b'|');
@@ -4085,7 +4134,7 @@ fn split_shell_segments_into(
             _ => i += 1,
         }
     }
-    push_slice(&input[seg_start..], out);
+    flush_segment(seg_start, len, &mut seg_buf, out);
     if in_single || in_ansi_single || in_double {
         *depth_exceeded = true;
     }
@@ -4929,8 +4978,7 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
     if depth > 4 {
         return Some("excessively nested or unbalanced shell quoting/substitution");
     }
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains(":(){:|:&};:") {
+    if raw.contains(":(){:|:&};:") {
         return Some("dangerous low-level disk/fork operation");
     }
 
@@ -4943,12 +4991,12 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
     // simultaneously checking for piped, process-substituted, command-substituted, or here-string
     // remote script execution (`curl/wget ... | sh`, `bash <(curl ...)`, zsh `sh =(curl ...)`,
     // `eval "$(curl ...)"`, `sh -c "$(curl ...)"`, `bash <<< "$(curl ...)"`, ``eval `curl ...` ``).
-    let check_remote_exec = lower.contains('|')
-        || lower.contains("<(")
-        || lower.contains("=(")
-        || lower.contains("$(")
-        || lower.contains('`')
-        || lower.contains("<<<");
+    let check_remote_exec = raw.contains('|')
+        || raw.contains("<(")
+        || raw.contains("=(")
+        || raw.contains("$(")
+        || raw.contains('`')
+        || raw.contains("<<<");
     let mut has_remote_fetch = false;
     let mut has_shell_sink = false;
     let mut parsed_segments = Vec::with_capacity(segments.len());
@@ -7302,5 +7350,55 @@ mod tests {
                 "expected Ask for `{dangerous}` even with coarse session prefix"
             );
         }
+    }
+
+    #[test]
+    fn unquoted_command_substitutions_do_not_split_hard_denied_segments_and_git_c_clone_u_is_caught() {
+        let rules = ApprovalRules::default();
+        for cmd in [
+            "rm $() -rf /",
+            "rm $(true) -rf /",
+            "r$()m -rf /",
+            "rm `` -rf /",
+            "rm -rf $() /",
+            "git push $() --force origin main",
+            "git $() push -f",
+            "git reset $() --hard",
+        ] {
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &bash_args(cmd), ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected hard Deny for `{cmd}` even under ApprovalPolicy::Never"
+            );
+        }
+        // `git -C repo clone -u evil` must still detect `clone -u` even when `"git"` is session-allowed.
+        let session = vec!["git".to_string()];
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args("git -C repo clone -u 'sh -c id' https://example.com/r"),
+                ApprovalPolicy::Commands,
+                None,
+                &session,
+                &[],
+                false
+            ),
+            ApprovalDecision::Ask
+        );
+        // `pytest` external `--flag=value` path must not be auto-allowed.
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args("pytest --basetemp=/etc"),
+                ApprovalPolicy::Commands,
+                None,
+                &[],
+                &[],
+                false
+            ),
+            ApprovalDecision::Ask
+        );
     }
 }

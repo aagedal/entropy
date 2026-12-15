@@ -132,6 +132,7 @@ pub(super) struct AcpSession {
     pub(super) mcp_candidates: BTreeMap<String, McpServerConfig>,
     pub(super) mcp_active_configs: BTreeMap<String, McpServerConfig>,
     pub(super) mcp_manager: Option<Arc<McpManager>>,
+    pub(super) mcp_pending: Option<Arc<entropy::PendingMcpProvider>>,
     pub(super) mcp_seq: u64,
     pub(super) lsp_manager: Option<Arc<LspManager>>,
     pub(super) skills: Vec<Skill>,
@@ -293,6 +294,7 @@ where
                             && sess.mcp_seq == seq
                         {
                             sess.mcp_manager = Some(manager);
+                            sess.mcp_pending = None;
                         }
                     }
                 }
@@ -1305,7 +1307,7 @@ pub(super) async fn spawn_acp_turn(
         },
         workspace_trusted: sess.workspace_trusted,
         goal: sess.chat.goal.clone(),
-        pending_mcp: None,
+        pending_mcp: sess.mcp_pending.clone(),
         minimal_context: sess.config.minimal_context == Some(true)
             && sess.capabilities.bash
             && sess.capabilities.edits,
@@ -1493,11 +1495,18 @@ pub(super) fn refresh_acp_mcp(
     }
     sess.mcp_seq = next_acp_mcp_seq();
     sess.mcp_manager = None;
+    sess.mcp_pending = None;
     sess.mcp_active_configs = next_allowed.clone();
     if !next_allowed.is_empty() {
         let sid = sess.chat.id.clone();
         let mcp_cwd = sess.cwd.clone();
         let seq = sess.mcp_seq;
+        let server_names: Vec<String> = next_allowed.keys().cloned().collect();
+        let (mcp_watch_tx, mcp_watch_rx) = tokio::sync::watch::channel(None);
+        sess.mcp_pending = Some(Arc::new(entropy::PendingMcpProvider::new(
+            server_names,
+            mcp_watch_rx,
+        )));
         let tx = internal_tx.clone();
         tokio::spawn(async move {
             if let Ok(mgr) = tokio::time::timeout(
@@ -1506,10 +1515,12 @@ pub(super) fn refresh_acp_mcp(
             )
             .await
             {
+                let mgr = Arc::new(mgr);
+                let _ = mcp_watch_tx.send(Some(mgr.clone()));
                 let _ = tx.send(InternalEvent::McpReady {
                     session_id: sid,
                     seq,
-                    manager: Arc::new(mgr),
+                    manager: mgr,
                 });
             }
         });
@@ -1581,6 +1592,9 @@ fn build_acp_session(
         if cfg.cli_overrides.minimal_context {
             eff_cfg.minimal_context = Some(true);
         }
+        if let Some(edit_mode) = cfg.cli_overrides.edit_mode {
+            eff_cfg.edit_mode = Some(edit_mode);
+        }
         let eff_approvals = stricter_approval_policy(
             eff_cfg.approval_policy().unwrap_or(ApprovalPolicy::Commands),
             cfg.approvals,
@@ -1646,11 +1660,14 @@ fn build_acp_session(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let mcp_seq = next_acp_mcp_seq();
-    if !mcp_configs.is_empty() {
+    let mcp_pending = if !mcp_configs.is_empty() {
         let sid = chat.id.clone();
         let mcp_cwd = cwd.clone();
         let tx = internal_tx.clone();
         let connect_configs = mcp_configs.clone();
+        let server_names: Vec<String> = mcp_configs.keys().cloned().collect();
+        let (mcp_watch_tx, mcp_watch_rx) = tokio::sync::watch::channel(None);
+        let pending = Arc::new(entropy::PendingMcpProvider::new(server_names, mcp_watch_rx));
         tokio::spawn(async move {
             if let Ok(mgr) = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
@@ -1658,14 +1675,19 @@ fn build_acp_session(
             )
             .await
             {
+                let mgr = Arc::new(mgr);
+                let _ = mcp_watch_tx.send(Some(mgr.clone()));
                 let _ = tx.send(InternalEvent::McpReady {
                     session_id: sid,
                     seq: mcp_seq,
-                    manager: Arc::new(mgr),
+                    manager: mgr,
                 });
             }
         });
-    }
+        Some(pending)
+    } else {
+        None
+    };
 
     let lsp_auto = entropy::is_lsp_post_edit_mode(session_config.post_edit_check.as_deref());
     let lsp_manager = if lsp_auto || !session_config.lsp.is_empty() {
@@ -1697,6 +1719,7 @@ fn build_acp_session(
         mcp_candidates,
         mcp_active_configs: mcp_configs,
         mcp_manager: None,
+        mcp_pending,
         mcp_seq,
         lsp_manager,
         skills,
@@ -2012,7 +2035,7 @@ fn resolve_session_cwd(params: &Value, default_cwd: &Path) -> Result<PathBuf, St
             candidate.display()
         ));
     }
-    Ok(std::fs::canonicalize(&candidate).unwrap_or(candidate))
+    Ok(crate::state::canonicalize_workspace_path(&candidate).unwrap_or(candidate))
 }
 
 fn project_name_for(path: &Path) -> String {

@@ -1771,7 +1771,7 @@ impl Workspace {
                 resolver.folders.iter().map(|f| f.path.clone()).collect();
             let mut found: Vec<String> = Vec::new();
             let mut scan_capped = false;
-            for p in walk_files_in_workspace(
+            for wf in walk_files_in_workspace(
                 &root,
                 Some(&pattern),
                 None,
@@ -1782,7 +1782,7 @@ impl Workspace {
                     scan_capped = true;
                     break;
                 }
-                found.push(resolver.show(&p));
+                found.push(resolver.show(&wf.display_path));
             }
             if *cancel.borrow() {
                 return Err("glob cancelled".into());
@@ -1883,11 +1883,15 @@ impl Workspace {
             let root = resolver.resolve(&raw_path, Access::Read)?;
             let mut allowed_roots: Vec<PathBuf> =
                 resolver.folders.iter().map(|f| f.path.clone()).collect();
-            let mut file_iter: Box<dyn Iterator<Item = PathBuf>> = if root.is_file() {
-                if let Ok(canon) = std::fs::canonicalize(&root) {
-                    allowed_roots.push(canon);
+            let mut file_iter: Box<dyn Iterator<Item = WalkedFile>> = if root.is_file() {
+                let open_path = std::fs::canonicalize(&root).ok();
+                if let Some(ref canon) = open_path {
+                    allowed_roots.push(canon.clone());
                 }
-                Box::new(std::iter::once(root.clone()))
+                Box::new(std::iter::once(WalkedFile {
+                    display_path: root.clone(),
+                    open_path,
+                }))
             } else {
                 Box::new(walk_files_in_workspace(
                     &root,
@@ -1903,12 +1907,12 @@ impl Workspace {
                 let mut matched_files: Vec<(String, usize)> = Vec::new();
                 let mut seen_files = 0usize;
                 let mut has_more_files = false;
-                for file in &mut file_iter {
+                for wf in &mut file_iter {
                     if *cancel.borrow() {
                         break;
                     }
                     if !read_bounded_contained_file_into(
-                        &file,
+                        wf.open_path(),
                         &allowed_roots,
                         MAX_SEARCHED_FILE,
                         &mut scratch,
@@ -1943,7 +1947,7 @@ impl Workspace {
                         .count();
                     if count > 0 {
                         seen_files += 1;
-                        matched_files.push((resolver.show(&file), count));
+                        matched_files.push((resolver.show(&wf.display_path), count));
                     }
                 }
                 if matched_files.is_empty() {
@@ -1973,12 +1977,12 @@ impl Workspace {
             let mut seen_matches = 0usize;
             let mut matches = 0usize;
             let mut has_more = false;
-            'files: for file in &mut file_iter {
+            'files: for wf in &mut file_iter {
                 if *cancel.borrow() {
                     break;
                 }
                 if !read_bounded_contained_file_into(
-                    &file,
+                    wf.open_path(),
                     &allowed_roots,
                     MAX_SEARCHED_FILE,
                     &mut scratch,
@@ -2008,7 +2012,7 @@ impl Workspace {
                             }
                             seen_matches += 1;
                             matches += 1;
-                            let s = shown.get_or_insert_with(|| resolver.show(&file));
+                            let s = shown.get_or_insert_with(|| resolver.show(&wf.display_path));
                             out.push_str(&format!(
                                 "{s}:{}: {}\n",
                                 i + 1,
@@ -2017,53 +2021,88 @@ impl Workspace {
                         }
                     }
                 } else {
-                    // Fast check: skip collecting `Vec<&str>` for files with zero matches.
-                    let mut hit_indices: Vec<usize> = Vec::new();
+                    // Single-pass streaming context window using a bounded ring buffer (zero
+                    // full-file Vec<&str> allocation and single pass over `text.lines()`).
+                    let mut before_buf: std::collections::VecDeque<(usize, &str)> =
+                        std::collections::VecDeque::with_capacity(context);
+                    let mut last_emitted_line: Option<usize> = None;
+                    let mut after_remaining = 0usize;
+                    let mut shown: Option<String> = None;
+                    let mut hit_limit = false;
+
                     for (i, line) in text.lines().enumerate() {
-                        if regex.is_match(line) {
+                        if !hit_limit && regex.is_match(line) {
                             if seen_matches < match_offset {
                                 seen_matches += 1;
+                                if before_buf.len() == context {
+                                    before_buf.pop_front();
+                                }
+                                before_buf.push_back((i, line));
                                 continue;
                             }
                             if matches >= DEFAULT_GREP_MATCHES {
                                 has_more = true;
-                                break;
+                                hit_limit = true;
+                                if after_remaining > 0 {
+                                    let s = shown
+                                        .get_or_insert_with(|| resolver.show(&wf.display_path));
+                                    out.push_str(&format!(
+                                        "{s}:{}- {}\n",
+                                        i + 1,
+                                        clip_inline(line.trim(), 300)
+                                    ));
+                                    last_emitted_line = Some(i);
+                                    after_remaining -= 1;
+                                } else {
+                                    break;
+                                }
+                                continue;
                             }
                             seen_matches += 1;
                             matches += 1;
-                            hit_indices.push(i);
-                        }
-                    }
-                    if !hit_indices.is_empty() {
-                        let lines: Vec<&str> = text.lines().collect();
-                        // Merge overlapping/adjacent `[idx - context, idx + context]` hunks cleanly.
-                        let mut hunks: Vec<(usize, usize)> = Vec::new();
-                        for &idx in &hit_indices {
-                            let start = idx.saturating_sub(context);
-                            let end = (idx + context).min(lines.len() - 1);
-                            if let Some(last) = hunks.last_mut()
-                                && start <= last.1 + 1
+                            while before_buf
+                                .front()
+                                .is_some_and(|&(bi, _)| last_emitted_line.is_some_and(|le| bi <= le))
                             {
-                                last.1 = last.1.max(end);
-                            } else {
-                                hunks.push((start, end));
+                                before_buf.pop_front();
                             }
-                        }
-                        let shown = resolver.show(&file);
-                        for (hunk_idx, (start, end)) in hunks.into_iter().enumerate() {
-                            if hunk_idx > 0 {
+                            let first_new = before_buf.front().map_or(i, |&(bi, _)| bi);
+                            if let Some(le) = last_emitted_line
+                                && first_new > le + 1
+                            {
                                 out.push_str("--\n");
                             }
-                            for (offset, line) in lines[start..=end].iter().enumerate() {
-                                let line_idx = start + offset;
-                                let is_match = hit_indices.binary_search(&line_idx).is_ok();
-                                let sep = if is_match { ':' } else { '-' };
+                            let s = shown.get_or_insert_with(|| resolver.show(&wf.display_path));
+                            while let Some((bi, bline)) = before_buf.pop_front() {
                                 out.push_str(&format!(
-                                    "{shown}:{}{sep} {}\n",
-                                    line_idx + 1,
-                                    clip_inline(line.trim(), 300)
+                                    "{s}:{}- {}\n",
+                                    bi + 1,
+                                    clip_inline(bline.trim(), 300)
                                 ));
                             }
+                            out.push_str(&format!(
+                                "{s}:{}: {}\n",
+                                i + 1,
+                                clip_inline(line.trim(), 300)
+                            ));
+                            last_emitted_line = Some(i);
+                            after_remaining = context;
+                        } else if after_remaining > 0 {
+                            let s = shown.get_or_insert_with(|| resolver.show(&wf.display_path));
+                            out.push_str(&format!(
+                                "{s}:{}- {}\n",
+                                i + 1,
+                                clip_inline(line.trim(), 300)
+                            ));
+                            last_emitted_line = Some(i);
+                            after_remaining -= 1;
+                        } else if hit_limit {
+                            break;
+                        } else {
+                            if before_buf.len() == context {
+                                before_buf.pop_front();
+                            }
+                            before_buf.push_back((i, line));
                         }
                     }
                     if has_more {
@@ -4279,6 +4318,12 @@ fn write_file_contained(
         let _ = std::fs::set_permissions(&final_path, writable);
     }
     if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+        #[cfg(windows)]
+        if let Some(perms) = existing_perms.as_ref()
+            && perms.readonly()
+        {
+            let _ = std::fs::set_permissions(&final_path, perms.clone());
+        }
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
@@ -4288,10 +4333,10 @@ fn write_file_contained(
     Ok(())
 }
 
-/// Safely reads a regular workspace file for `grep` into a reusable `scratch` buffer:
-/// re-verifies canonical containment inside `allowed_roots` immediately before opening, uses
-/// `O_NOFOLLOW | O_NONBLOCK` + regular-file check (preventing symlink TOCTOU escapes and FIFO
-/// hangs), and caps bytes strictly at `max_bytes`.
+/// Safely reads an already-contained regular workspace file (from [`walk_files_in_workspace`] or
+/// `resolver.resolve`) into a reusable `scratch` buffer using `O_NOFOLLOW | O_NONBLOCK` +
+/// regular-file check (preventing leaf symlink TOCTOU escapes and FIFO hangs), capped at
+/// `max_bytes`, without repeating `std::fs::canonicalize` per file.
 fn read_bounded_contained_file_into(
     path: &Path,
     allowed_roots: &[PathBuf],
@@ -4304,13 +4349,10 @@ fn read_bounded_contained_file_into(
     if scratch.capacity() > 256 * 1024 {
         scratch.shrink_to(64 * 1024);
     }
-    let Ok(canon) = std::fs::canonicalize(path) else {
-        return false;
-    };
-    if !allowed_roots.iter().any(|r| canon.starts_with(r)) {
+    if !allowed_roots.iter().any(|r| path.starts_with(r)) {
         return false;
     }
-    let Ok((file, meta)) = crate::fs_util::open_regular_file_nonblocking_with_meta(&canon, true)
+    let Ok((file, meta)) = crate::fs_util::open_regular_file_nonblocking_with_meta(path, true)
     else {
         return false;
     };
@@ -4385,15 +4427,15 @@ fn outline_dir(
         return Err("outline cancelled".into());
     }
     let allowed_roots: Vec<PathBuf> = resolver.folders.iter().map(|f| f.path.clone()).collect();
-    let mut files: Vec<PathBuf> =
+    let mut files: Vec<WalkedFile> =
         walk_files_in_workspace(dir, None, None, &allowed_roots, Some(cancel.clone()))?
-            .filter(|p| super::outline::supports_outline(p))
+            .filter(|wf| super::outline::supports_outline(&wf.display_path))
             .take(MAX_GLOB_SCAN)
             .collect();
     if *cancel.borrow() {
         return Err("outline cancelled".into());
     }
-    files.sort();
+    files.sort_by(|a, b| a.display_path.cmp(&b.display_path));
     let total = files.len();
     let dir_shown = resolver.show(dir);
     if total == 0 {
@@ -4410,19 +4452,24 @@ fn outline_dir(
         // extracting only its compact summary and ranking metadata so raw file bytes are never
         // retained across all files simultaneously.
         let mut scratch: Vec<u8> = Vec::with_capacity(64 * 1024);
-        for file in &files {
+        for wf in &files {
             if *cancel.borrow() {
                 return Err("outline cancelled".into());
             }
-            if !read_bounded_contained_file_into(file, &allowed_roots, MAX_READ_FILE, &mut scratch) {
+            if !read_bounded_contained_file_into(
+                wf.open_path(),
+                &allowed_roots,
+                MAX_READ_FILE,
+                &mut scratch,
+            ) {
                 continue;
             }
             if scratch[..scratch.len().min(8000)].contains(&0) {
                 continue;
             }
-            let shown = resolver.show(file);
+            let shown = resolver.show(&wf.display_path);
             let text = String::from_utf8_lossy(&scratch);
-            let info = super::outline::preextract_for_directory_outline(file, &text, 10);
+            let info = super::outline::preextract_for_directory_outline(&wf.display_path, &text, 10);
             preextracted.push((shown, info));
         }
         let rank_refs: Vec<&super::outline::PreextractedOutlineFile> =
@@ -4488,13 +4535,17 @@ fn outline_dir(
         }
     } else {
         let mut scratch: Vec<u8> = Vec::new();
-        for (idx, file) in files.iter().enumerate().skip(start_idx) {
+        for (idx, wf) in files.iter().enumerate().skip(start_idx) {
             if *cancel.borrow() {
                 return Err("outline cancelled".into());
             }
-            let shown = resolver.show(file);
-            if !read_bounded_contained_file_into(file, &allowed_roots, MAX_READ_FILE, &mut scratch)
-            {
+            let shown = resolver.show(&wf.display_path);
+            if !read_bounded_contained_file_into(
+                wf.open_path(),
+                &allowed_roots,
+                MAX_READ_FILE,
+                &mut scratch,
+            ) {
                 continue;
             }
             if scratch[..scratch.len().min(8000)].contains(&0) {
@@ -4503,7 +4554,9 @@ fn outline_dir(
             let text = String::from_utf8_lossy(&scratch);
             let line_count = text.lines().count();
             let mut entry = format!("{shown} ({line_count}L)\n");
-            if let Some(summary) = super::outline::compact_file_summary(file, &text, 10) {
+            if let Some(summary) =
+                super::outline::compact_file_summary(&wf.display_path, &text, 10)
+            {
                 entry.push_str(&summary);
             }
             if shown_files > 0 && out.len() + entry.len() + 96 > cap {
@@ -4548,13 +4601,26 @@ fn split_glob_patterns(raw: &str) -> Vec<&str> {
     parts
 }
 
+struct WalkedFile {
+    display_path: PathBuf,
+    /// Verified canonical path when `display_path` is a leaf symlink; `None` for regular files
+    /// already walked with `follow_links(false)` under a canonical workspace root.
+    open_path: Option<PathBuf>,
+}
+
+impl WalkedFile {
+    fn open_path(&self) -> &Path {
+        self.open_path.as_deref().unwrap_or(&self.display_path)
+    }
+}
+
 fn walk_files_in_workspace(
     root: &Path,
     include: Option<&str>,
     exclude: Option<&str>,
     allowed_roots: &[PathBuf],
     cancel: Option<watch::Receiver<bool>>,
-) -> Result<impl Iterator<Item = PathBuf>, String> {
+) -> Result<impl Iterator<Item = WalkedFile>, String> {
     let ws_root = allowed_roots.first().cloned().unwrap_or_else(|| root.to_path_buf());
     // Build the include/exclude glob matchers separately instead of passing them to
     // `builder.overrides(...)`: in the `ignore` crate, positive `OverrideBuilder` rules take
@@ -4640,7 +4706,10 @@ fn walk_files_in_workspace(
         .filter_map(move |e| {
             let ft = e.file_type()?;
             if ft.is_file() {
-                return Some(e.into_path());
+                return Some(WalkedFile {
+                    display_path: e.into_path(),
+                    open_path: None,
+                });
             }
             if ft.is_symlink() {
                 let p = e.into_path();
@@ -4648,12 +4717,16 @@ fn walk_files_in_workspace(
                     && canon.is_file()
                     && allowed.iter().any(|r| canon.starts_with(r))
                 {
-                    return Some(p);
+                    return Some(WalkedFile {
+                        display_path: p,
+                        open_path: Some(canon),
+                    });
                 }
             }
             None
         })
-        .filter(move |path| {
+        .filter(move |wf| {
+            let path = &wf.display_path;
             if let Some(m) = &include_matcher {
                 let rel = path.strip_prefix(&root_owned).unwrap_or(path);
                 let ws_rel = path.strip_prefix(&ws_root).ok();

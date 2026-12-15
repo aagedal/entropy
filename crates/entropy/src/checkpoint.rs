@@ -211,6 +211,13 @@ impl TurnCheckpoint {
                     if let Ok(meta) = std::fs::symlink_metadata(path)
                         && !meta.file_type().is_symlink()
                     {
+                        #[cfg(windows)]
+                        if meta.permissions().readonly() {
+                            let mut perms = meta.permissions();
+                            #[allow(clippy::permissions_set_readonly_false)]
+                            perms.set_readonly(false);
+                            let _ = std::fs::set_permissions(path, perms);
+                        }
                         std::fs::remove_file(path)?;
                         report.removed.push(path.clone());
                     }

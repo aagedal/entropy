@@ -1239,11 +1239,20 @@ async fn rpc_mcp_read_resource_and_get_prompt_respect_runtime_mode_and_sandbox()
     // `sync_rpc_mcp_manager` clears disallowed MCP servers on mode/sandbox transitions.
     let mut active_cfgs = unit_cfg.config.mcp.clone();
     let mut mgr_opt = Some(Arc::new(empty_mgr));
+    let mut pending_opt = None;
     let sync_gen = Arc::new(AtomicU64::new(0));
     let (internal_tx, _internal_rx) = mpsc::unbounded_channel();
-    sync_rpc_mcp_manager(&unit_cfg, &mut active_cfgs, &mut mgr_opt, &sync_gen, &internal_tx);
+    sync_rpc_mcp_manager(
+        &unit_cfg,
+        &mut active_cfgs,
+        &mut mgr_opt,
+        &mut pending_opt,
+        &sync_gen,
+        &internal_tx,
+    );
     assert!(active_cfgs.is_empty());
     assert!(mgr_opt.is_none());
+    assert!(pending_opt.is_none());
     assert_eq!(sync_gen.load(Ordering::Acquire), 1);
 
     mock_mcp.abort();

@@ -1453,7 +1453,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                 matches!(c.name.as_str(), "read" | "glob" | "grep")
                     || (c.name == "lsp" && !crate::lsp::is_lsp_mutating_args(&c.arguments))
             });
-            let outputs: Vec<String> = if all_readonly {
+            let outputs: Vec<(bool, String)> = if all_readonly {
                 for sub_call in &reply.calls {
                     emit_step_started(observer, &req.id, sub_call);
                 }
@@ -1464,9 +1464,9 @@ async fn run_subagent_loop_with_capabilities_inner(
                     let cancel_rx = tool_cancel_rx.clone();
                     async move {
                         if crate::engine::sse::is_truncated_tool_call(reply_ref, sub_call) {
-                            return truncated_tool_call_error(&sub_call.name);
+                            return (false, truncated_tool_call_error(&sub_call.name));
                         }
-                        ws_ref
+                        let out = ws_ref
                             .run_streaming_for_call_masked(
                                 &sub_call.id,
                                 &sub_call.name,
@@ -1477,7 +1477,8 @@ async fn run_subagent_loop_with_capabilities_inner(
                                 None,
                                 Some(masker_ref),
                             )
-                            .await
+                            .await;
+                        (true, out)
                     }
                 });
                 match run_tool_future_with_grace(
@@ -1523,7 +1524,12 @@ async fn run_subagent_loop_with_capabilities_inner(
                         reply
                             .calls
                             .iter()
-                            .map(|_| "Error: Sub-agent wall-clock budget reached.".to_string())
+                            .map(|_| {
+                                (
+                                    false,
+                                    "Error: Sub-agent wall-clock budget reached.".to_string(),
+                                )
+                            })
                             .collect()
                     }
                 }
@@ -1531,6 +1537,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                 // Mutating or shell calls run sequentially with destructive-command denylist enforcement,
                 // emitting StepStarted right before each call and StepFinished right after it completes.
                 let mut seq_out = Vec::with_capacity(reply.calls.len());
+                let mut seq_executed = Vec::with_capacity(reply.calls.len());
                 for (call_idx, sub_call) in reply.calls.iter().enumerate() {
                     if *parent_cancel.borrow() {
                         record_cancelled_tool_batch(
@@ -1561,13 +1568,16 @@ async fn run_subagent_loop_with_capabilities_inner(
                     }
                     emit_step_started(observer, &req.id, sub_call);
 
-                    let res = if stop_reason == BudgetStopReason::TimeBudget {
-                        "Error: Sub-agent wall-clock budget reached.".to_string()
+                    let (executed, res) = if stop_reason == BudgetStopReason::TimeBudget {
+                        (
+                            false,
+                            "Error: Sub-agent wall-clock budget reached.".to_string(),
+                        )
                     } else if crate::engine::sse::is_truncated_tool_call(&reply, sub_call) {
-                        truncated_tool_call_error(&sub_call.name)
+                        (false, truncated_tool_call_error(&sub_call.name))
                     } else {
                         match prepare_subagent_tool_args(sub_call, &tools, req.mode, &caps.rules) {
-                            Err(err_msg) => err_msg,
+                            Err(err_msg) => (false, err_msg),
                             Ok(effective_args) => {
                                 let tool_fut = workspace.run_streaming_for_call_masked(
                                     &sub_call.id,
@@ -1589,7 +1599,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                                 )
                                 .await
                                 {
-                                    ToolWaitOutcome::Completed(r) => r,
+                                    ToolWaitOutcome::Completed(r) => (true, r),
                                     ToolWaitOutcome::ParentCancelled => {
                                         record_cancelled_tool_batch(
                                             &req.id,
@@ -1619,7 +1629,11 @@ async fn run_subagent_loop_with_capabilities_inner(
                                     }
                                     ToolWaitOutcome::DeadlineExceeded => {
                                         stop_reason = BudgetStopReason::TimeBudget;
-                                        "Error: Sub-agent wall-clock budget reached.".to_string()
+                                        (
+                                            false,
+                                            "Error: Sub-agent wall-clock budget reached."
+                                                .to_string(),
+                                        )
                                     }
                                 }
                             }
@@ -1641,8 +1655,9 @@ async fn run_subagent_loop_with_capabilities_inner(
                         );
                     }
                     seq_out.push(res);
+                    seq_executed.push(executed);
                 }
-                seq_out
+                seq_executed.into_iter().zip(seq_out).collect()
             };
 
             let total_calls = reply.calls.len();
@@ -1669,12 +1684,18 @@ async fn run_subagent_loop_with_capabilities_inner(
                 && step + 1 < max_steps
                 && (near_token_budget || near_time_budget || near_step_limit);
 
-            for (call_idx, (sub_call, mut tool_out)) in reply.calls.iter().zip(outputs).enumerate()
+            for (call_idx, (sub_call, (executed, mut tool_out))) in
+                reply.calls.iter().zip(outputs).enumerate()
             {
                 let failed = tool_output_failed(&sub_call.name, &tool_out);
-                if let Some(nudge) = doom_guard.record(&sub_call.name, &sub_call.arguments, &tool_out)
+                if executed
+                    && let Some(nudge) =
+                        doom_guard.record(&sub_call.name, &sub_call.arguments, &tool_out)
                 {
-                    crate::attachments::append_tool_result_note(&mut tool_out, &format!("\n\n{nudge}"));
+                    crate::attachments::append_tool_result_note(
+                        &mut tool_out,
+                        &format!("\n\n{nudge}"),
+                    );
                 }
                 // Append a one-shot wrap-up nudge only to the trailing tool result of the batch so
                 // earlier messages stay byte-for-byte stable for KV-cache prefix reuse.
@@ -1716,16 +1737,16 @@ async fn run_subagent_loop_with_capabilities_inner(
             )
             .await;
 
-            if doom_guard.total_nudges() >= 3 {
-                stop_reason = BudgetStopReason::DoomLoop;
+            if hit_time_budget {
+                stop_reason = BudgetStopReason::TimeBudget;
                 break;
             }
             if hit_token_budget {
                 stop_reason = BudgetStopReason::TokenBudget;
                 break;
             }
-            if hit_time_budget {
-                stop_reason = BudgetStopReason::TimeBudget;
+            if doom_guard.total_nudges() >= 3 {
+                stop_reason = BudgetStopReason::DoomLoop;
                 break;
             }
         }

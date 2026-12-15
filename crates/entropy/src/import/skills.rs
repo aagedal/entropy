@@ -1296,11 +1296,15 @@ fn git_clone_args(validated_url: &str) -> [&str; 19] {
     } else {
         "protocol.ssh.allow=always"
     };
+    #[cfg(windows)]
+    const NO_HOOKS_PATH: &str = "core.hooksPath=NUL";
+    #[cfg(not(windows))]
+    const NO_HOOKS_PATH: &str = "core.hooksPath=/dev/null";
     [
         "-c",
         "core.symlinks=false",
         "-c",
-        "core.hooksPath=/dev/null",
+        NO_HOOKS_PATH,
         "-c",
         "core.fsmonitor=false",
         "-c",
@@ -2007,14 +2011,15 @@ fn write_file_atomic(path: &Path, bytes: &[u8], executable: bool) -> anyhow::Res
             parent.display()
         )
     })?;
-    {
+    let write_res = {
         use std::io::Write as _;
-        if let Err(err) = f.write_all(bytes).and_then(|_| f.sync_all()) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err).with_context(|| format!("writing {}", path.display()));
-        }
-    }
+        f.write_all(bytes).and_then(|_| f.sync_all())
+    };
     drop(f);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing {}", path.display()));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

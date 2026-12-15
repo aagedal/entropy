@@ -261,6 +261,7 @@ where
     } else {
         None
     };
+    let mut mcp_pending: Option<Arc<entropy::PendingMcpProvider>> = None;
     let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
     let lsp_manager = if lsp_auto || !cfg.config.lsp.is_empty() {
         let mgr = LspManager::new(&cfg.workspace_root, cfg.config.lsp.clone(), lsp_auto);
@@ -494,6 +495,7 @@ where
                     InternalEvent::McpReady { generation, manager } => {
                         if mcp_sync_gen.load(Ordering::Acquire) == generation {
                             mcp_manager = Some(manager);
+                            mcp_pending = None;
                         }
                     }
                     InternalEvent::AsyncOpDone => {
@@ -634,6 +636,7 @@ where
                             &cfg,
                             post_edit_check.as_deref(),
                             mcp_manager.clone(),
+                            mcp_pending.clone(),
                             lsp_manager.clone(),
                             sessions.clone(),
                             event_log.clone(),
@@ -717,6 +720,7 @@ where
                             &cfg,
                             post_edit_check.as_deref(),
                             mcp_manager.clone(),
+                            mcp_pending.clone(),
                             lsp_manager.clone(),
                             sessions.clone(),
                             event_log.clone(),
@@ -1266,6 +1270,7 @@ where
                                     &cfg,
                                     &mut mcp_active_configs,
                                     &mut mcp_manager,
+                                    &mut mcp_pending,
                                     &mcp_sync_gen,
                                     &internal_tx,
                                 );
@@ -1296,6 +1301,7 @@ where
                                     &cfg,
                                     &mut mcp_active_configs,
                                     &mut mcp_manager,
+                                    &mut mcp_pending,
                                     &mcp_sync_gen,
                                     &internal_tx,
                                 );
@@ -1410,6 +1416,7 @@ where
                             &cfg,
                             &mut mcp_active_configs,
                             &mut mcp_manager,
+                            &mut mcp_pending,
                             &mcp_sync_gen,
                             &internal_tx,
                         );
@@ -1747,6 +1754,7 @@ fn spawn_rpc_turn(
     cfg: &RpcConfig,
     post_edit_check: Option<&str>,
     mcp: Option<Arc<McpManager>>,
+    pending_mcp: Option<Arc<entropy::PendingMcpProvider>>,
     lsp: Option<Arc<LspManager>>,
     sessions: Arc<SessionManager>,
     event_log: Arc<EventLog>,
@@ -1768,7 +1776,7 @@ fn spawn_rpc_turn(
         runner: host_runner,
         workspace_trusted: cfg.workspace_trusted,
         goal: chat.goal.clone(),
-        pending_mcp: None,
+        pending_mcp,
         minimal_context: cfg.config.minimal_context == Some(true)
             && cfg.capabilities.bash
             && cfg.capabilities.edits,
@@ -1859,6 +1867,7 @@ fn sync_rpc_mcp_manager(
     cfg: &RpcConfig,
     active_configs: &mut std::collections::BTreeMap<String, entropy::McpServerConfig>,
     mcp_manager: &mut Option<Arc<McpManager>>,
+    mcp_pending: &mut Option<Arc<entropy::PendingMcpProvider>>,
     mcp_sync_gen: &Arc<AtomicU64>,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
 ) {
@@ -1868,10 +1877,17 @@ fn sync_rpc_mcp_manager(
     }
     let generation = mcp_sync_gen.fetch_add(1, Ordering::AcqRel) + 1;
     *mcp_manager = None;
+    *mcp_pending = None;
     *active_configs = next.clone();
     if !next.is_empty() {
         let workspace_root = cfg.workspace_root.clone();
         let sync_gen = mcp_sync_gen.clone();
+        let server_names: Vec<String> = next.keys().cloned().collect();
+        let (mcp_watch_tx, mcp_watch_rx) = tokio::sync::watch::channel(None);
+        *mcp_pending = Some(Arc::new(entropy::PendingMcpProvider::new(
+            server_names,
+            mcp_watch_rx,
+        )));
         let tx = internal_tx.clone();
         tokio::spawn(async move {
             if let Ok(mgr) = tokio::time::timeout(
@@ -1881,9 +1897,11 @@ fn sync_rpc_mcp_manager(
             .await
                 && sync_gen.load(Ordering::Acquire) == generation
             {
+                let mgr = Arc::new(mgr);
+                let _ = mcp_watch_tx.send(Some(mgr.clone()));
                 let _ = tx.send(InternalEvent::McpReady {
                     generation,
-                    manager: Arc::new(mgr),
+                    manager: mgr,
                 });
             }
         });

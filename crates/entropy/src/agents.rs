@@ -203,8 +203,11 @@ pub fn parse_agent_markdown(
         .or_else(|| trimmed.strip_prefix("---\r\n"))
     {
         if let Some((fm, rest)) = split_frontmatter(after_open) {
-            for line in fm.lines() {
-                let line = line.trim();
+            for raw_line in fm.lines() {
+                if raw_line.starts_with([' ', '\t']) {
+                    continue;
+                }
+                let line = raw_line.trim();
                 if line.is_empty() || line.starts_with('#') {
                     continue;
                 }
@@ -373,6 +376,18 @@ mod tests {
 
         assert!(format_agent_index(&[]).is_none());
         assert!(format_agent_index(&trusted).unwrap().contains("security-auditor"));
+
+        // Indented nested YAML keys must never overwrite top-level fields.
+        let nested = "---\nname: real-agent\nauthor:\n  name: Alice\n  model: bogus\ndescription: Nested test\n---\nPrompt body.\n";
+        let parsed = parse_agent_markdown(
+            nested,
+            "real",
+            AgentScope::Global,
+            PathBuf::from("real.md"),
+        )
+        .unwrap();
+        assert_eq!(parsed.name, "real-agent");
+        assert!(parsed.model.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
