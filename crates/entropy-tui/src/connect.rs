@@ -266,12 +266,19 @@ impl ConnectionSpec {
         key_override: Option<String>,
     ) -> Self {
         let api_key_env = preset.api_key_env.map(str::to_string);
-        let api_key = key_override.or_else(|| {
-            api_key_env
-                .as_deref()
-                .and_then(|env| std::env::var(env).ok())
-                .filter(|s| !s.trim().is_empty())
-        });
+        let api_key = key_override
+            .or_else(|| {
+                api_key_env
+                    .as_deref()
+                    .and_then(|env| std::env::var(env).ok())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                (config.provider.as_deref() == Some(preset.id))
+                    .then(|| config.api_key.clone())
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+            });
         Self {
             profile: None,
             provider: Some(preset.id.to_string()),
@@ -347,12 +354,20 @@ impl ConnectionSpec {
         let base_url = normalize_or_keep_query_endpoint(raw);
         let preset = find_provider_by_url(&base_url);
         let api_key_env = preset.and_then(|p| p.api_key_env.map(str::to_string));
-        let api_key = key_override.or_else(|| {
-            api_key_env
-                .as_deref()
-                .and_then(|env| std::env::var(env).ok())
-                .filter(|s| !s.trim().is_empty())
-        });
+        let api_key = key_override
+            .or_else(|| {
+                api_key_env
+                    .as_deref()
+                    .and_then(|env| std::env::var(env).ok())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                preset
+                    .is_some_and(|p| config.provider.as_deref() == Some(p.id))
+                    .then(|| config.api_key.clone())
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+            });
         let wire = WireProtocol::explicit_from_endpoint_url(raw).or_else(|| preset.map(|p| p.wire));
         Self {
             profile: None,
@@ -447,6 +462,45 @@ impl std::fmt::Debug for Connection {
 }
 
 impl Connection {
+    /// Returns the `ModelInfo` entry for the active model, if present in `available_models`.
+    pub fn active_model_info(&self) -> Option<&ModelInfo> {
+        self.available_models.iter().find(|m| m.id == self.model)
+    }
+
+    /// Returns the backend-detected (or inferred) default context window for the active model.
+    pub fn detected_context_window(&self) -> Option<u64> {
+        self.active_model_info()
+            .and_then(|m| m.context_window)
+            .or_else(|| infer_context_window(&self.model))
+    }
+
+    /// Returns the maximum context window capability reported for the active model (e.g.
+    /// `meta.n_ctx_train` on `llama-server`, `<arch>.context_length` on Ollama `/api/show`, or
+    /// cloud model limit), if known.
+    pub fn max_context_window_capability(&self) -> Option<u64> {
+        self.active_model_info()
+            .and_then(|m| m.max_context_window.or(m.context_window))
+            .or_else(|| infer_context_window(&self.model))
+    }
+
+    /// Returns `true` when the active `context_window` differs from the backend-detected default.
+    pub fn is_context_window_overridden(&self) -> bool {
+        self.detected_context_window()
+            .is_some_and(|det| det != self.context_window)
+    }
+
+    /// Returns `true` when connected to an Ollama server (preset or `:11434`).
+    pub fn is_ollama(&self) -> bool {
+        self.provider.as_deref() == Some("ollama")
+            || self.base_url.contains(":11434")
+    }
+
+    /// Returns `true` when connected to a `llama-server` backend.
+    pub fn is_llama_server(&self) -> bool {
+        self.provider.as_deref() == Some("llama-server")
+            || entropy::wire::cached_local_server_n_ctx(&self.base_url).is_some()
+    }
+
     /// Creates an instant, zero-I/O optimistic connection state so the TUI launches immediately.
     pub fn pending(spec: &ConnectionSpec) -> Self {
         let base_url = spec
@@ -746,8 +800,11 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
         if let Some(i) = winner {
             probes.abort_all();
             let (prov_id, base, key, label) = &candidates[i];
-            let found = settled[i].take().unwrap().unwrap();
+            let mut found = settled[i].take().unwrap().unwrap();
             let picked = pick_model(spec.model.as_deref(), &found);
+            if *prov_id == "ollama" && !picked.is_empty() {
+                enrich_ollama_model_info(base, key, &picked, &mut found).await;
+            }
             let ctx = spec
                 .context_window
                 .or_else(|| {
@@ -906,8 +963,12 @@ async fn finalize_connection(
     timeout: Duration,
 ) -> Connection {
     match models::fetch_models_with_timeout(&base_url, &api_key, timeout).await {
-        Ok(found) => {
+        Ok(mut found) => {
             let picked = pick_model(model_arg.as_deref(), &found);
+            let is_ollama = provider.as_deref() == Some("ollama") || base_url.contains(":11434");
+            if is_ollama && !picked.is_empty() {
+                enrich_ollama_model_info(&base_url, &api_key, &picked, &mut found).await;
+            }
             let ctx = context_arg
                 .or_else(|| {
                     found
@@ -984,6 +1045,33 @@ async fn finalize_connection(
                 connecting: false,
                 auto_detected: false,
                 startup_warning: warning,
+            }
+        }
+    }
+}
+
+async fn enrich_ollama_model_info(
+    base_url: &str,
+    api_key: &str,
+    model_id: &str,
+    found: &mut [ModelInfo],
+) {
+    let Some((configured_ctx, max_ctx)) =
+        models::probe_ollama_model_context(base_url, api_key, model_id).await
+    else {
+        return;
+    };
+    if let Some(entry) = found.iter_mut().find(|m| m.id == model_id) {
+        if let Some(max_c) = max_ctx {
+            entry.max_context_window = Some(entry.max_context_window.map_or(max_c, |m| m.max(max_c)));
+        }
+        // Only fill `context_window` from Modelfile `num_ctx` (or model capability) when `/api/ps`
+        // didn't already report an active loaded context length, or when Modelfile `num_ctx` is set.
+        if entry.context_window.is_none() || entry.context_window == infer_context_window(&entry.id) {
+            if let Some(cfg_c) = configured_ctx {
+                entry.context_window = Some(cfg_c);
+            } else if entry.context_window.is_none() {
+                entry.context_window = max_ctx;
             }
         }
     }

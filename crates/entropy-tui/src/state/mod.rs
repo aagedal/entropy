@@ -1636,6 +1636,37 @@ pub struct ProviderOption {
     pub is_active: bool,
 }
 
+/// Modal prompt state inside `Overlay::Providers` when connecting to a cloud provider/profile
+/// whose API key is not yet set in the environment or config.
+#[derive(Clone)]
+pub struct ProviderApiKeyPrompt {
+    pub option: ProviderOption,
+    pub env_var: Option<String>,
+    pub input: String,
+    /// When `true`, also persist the key to private global `~/.config/entropy/config.toml` (`0600`)
+    /// after a successful connection; when `false`, use for this session only.
+    pub save_to_global: bool,
+    /// When `true`, show the entered key in plain text; otherwise mask with `•`.
+    pub reveal: bool,
+    pub error: Option<String>,
+}
+
+impl std::fmt::Debug for ProviderApiKeyPrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderApiKeyPrompt")
+            .field("option", &self.option.target)
+            .field("env_var", &self.env_var)
+            .field(
+                "input",
+                &if self.input.is_empty() { "" } else { "[REDACTED]" },
+            )
+            .field("save_to_global", &self.save_to_global)
+            .field("reveal", &self.reveal)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
 /// Interactive modal overlays triggered by slash commands or hotkeys.
 #[derive(Debug, Clone)]
 pub enum Overlay {
@@ -1665,6 +1696,8 @@ pub enum Overlay {
         items: Vec<ProviderOption>,
         filter: String,
         selected: usize,
+        /// Inline API key entry dialog opened when selecting a provider/profile that lacks a key.
+        api_key_prompt: Option<ProviderApiKeyPrompt>,
     },
     Agents {
         selected: usize,
@@ -1693,6 +1726,9 @@ pub enum Overlay {
     Skills {
         items: Vec<Skill>,
         selected: usize,
+        /// When `Some(scroll)`, renders the selected skill's full Markdown instructions in a
+        /// scrollable reader view so users can inspect it before activating.
+        detail_scroll: Option<usize>,
     },
     Themes {
         selected: usize,
@@ -1956,6 +1992,9 @@ pub struct AppState {
     pub pin_after_connect: bool,
     /// When true, the next matching `TuiEvent::Connected` will persist the resolved provider choice to `~/.config/entropy/config.toml`.
     pub persist_after_connect: bool,
+    /// When true (explicit user opt-in in the `/provider` API key dialog), also save the entered
+    /// API key to private global `~/.config/entropy/config.toml` (`0600`) once the connection succeeds.
+    pub persist_api_key_after_connect: bool,
     pub scroll_from_bottom: usize,
     /// Anchored `scroll_top` line index when `!auto_follow` so streaming never shifts the viewport.
     pub scroll_top_anchor: Cell<Option<usize>>,
@@ -2155,6 +2194,7 @@ impl AppState {
             compact_seq: 0,
             pin_after_connect: false,
             persist_after_connect: false,
+            persist_api_key_after_connect: false,
             scroll_from_bottom: 0,
             scroll_top_anchor: Cell::new(None),
             max_scroll: Cell::new(0),
@@ -3241,6 +3281,7 @@ impl AppState {
         // so it can never write Workspace A's model/provider into Workspace B's `.entropy/config.toml`.
         self.pin_after_connect = false;
         self.persist_after_connect = false;
+        self.persist_api_key_after_connect = false;
         self.connect_seq = self.connect_seq.wrapping_add(1);
         self.models_seq = self.models_seq.wrapping_add(1);
         self.active_turn_id = self.active_turn_id.wrapping_add(1);
@@ -3844,6 +3885,7 @@ impl AppState {
             items,
             filter: String::new(),
             selected,
+            api_key_prompt: None,
         });
     }
 
@@ -3921,9 +3963,19 @@ impl AppState {
 
         // 3. Built-in local & cloud presets.
         for preset in BUILTIN_PROVIDERS {
-            let has_key = preset.api_key_env.is_some_and(|env| {
+            let has_env_key = preset.api_key_env.is_some_and(|env| {
                 std::env::var(env).is_ok_and(|v| !v.trim().is_empty())
             });
+            let has_saved_key = self.config.provider.as_deref() == Some(preset.id)
+                && self
+                    .config
+                    .api_key
+                    .as_deref()
+                    .is_some_and(|k| !k.trim().is_empty());
+            let has_active_key = self.connection.profile.is_none()
+                && self.connection.provider.as_deref() == Some(preset.id)
+                && !self.connection.api_key.trim().is_empty();
+            let has_key = has_env_key || has_saved_key || has_active_key;
             let status = if preset.is_local {
                 "local".into()
             } else if has_key {
@@ -4029,6 +4081,7 @@ impl AppState {
             self.connection.connecting = true;
             self.pin_after_connect = false;
             self.persist_after_connect = false;
+            self.persist_api_key_after_connect = false;
             let mode_name = if self.plan_mode { "Plan" } else { "Build" };
             self.push_notice(
                 format!("{mode_name} mode pinned to profile `{prof_name}` — switching…"),
@@ -4131,7 +4184,40 @@ impl AppState {
         self.overlay = Some(Overlay::Skills {
             items: self.skills.clone(),
             selected: 0,
+            detail_scroll: None,
         });
+    }
+
+    pub fn open_skill_reader(&mut self, query: &str) {
+        self.refresh_skills();
+        let needle = query.trim().trim_start_matches('/');
+        if needle.is_empty() {
+            self.overlay = Some(Overlay::Skills {
+                items: self.skills.clone(),
+                selected: 0,
+                detail_scroll: (!self.skills.is_empty()).then_some(0),
+            });
+            return;
+        }
+        let slug = entropy::skills::slugify(needle);
+        let idx = self
+            .skills
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(needle) || s.name == slug);
+        if let Some(selected) = idx {
+            self.overlay = Some(Overlay::Skills {
+                items: self.skills.clone(),
+                selected,
+                detail_scroll: Some(0),
+            });
+        } else {
+            self.push_notice(
+                format!(
+                    "No discovered skill named `{needle}`. Run `/skills` to browse available skills."
+                ),
+                true,
+            );
+        }
     }
 
     /// Opens the live-preview interactive `/theme` palette picker, remembering the active theme so
@@ -4222,6 +4308,52 @@ impl AppState {
         })
     }
 
+    /// Persists the active provider's API key to private global `~/.config/entropy/config.toml`
+    /// (`0600`) when explicitly requested by the user in the `/provider` API key dialog.
+    pub(crate) fn persist_global_api_key(&mut self) {
+        let key = self.connection.api_key.trim().to_string();
+        if key.is_empty() {
+            return;
+        }
+        if let Some(profile_name) = self.connection.profile.clone() {
+            if let Some(prof) = self.config.profiles.get_mut(&profile_name) {
+                prof.api_key = Some(key.clone());
+            }
+            if !cfg!(test)
+                && let Some(path) = EntropyConfig::global_path()
+                && let Err(err) = mutate_global_config_file(&path, |global| {
+                    if let Some(prof) = global.profiles.get_mut(&profile_name) {
+                        prof.api_key = Some(key.clone());
+                    }
+                })
+            {
+                self.push_notice(
+                    format!(
+                        "Connected for this session, but couldn't save API key to {}: {err}",
+                        path.display()
+                    ),
+                    true,
+                );
+            }
+        } else {
+            self.config.api_key = Some(key.clone());
+            if !cfg!(test)
+                && let Some(path) = EntropyConfig::global_path()
+                && let Err(err) = mutate_global_config_file(&path, |global| {
+                    global.api_key = Some(key.clone());
+                })
+            {
+                self.push_notice(
+                    format!(
+                        "Connected for this session, but couldn't save API key to {}: {err}",
+                        path.display()
+                    ),
+                    true,
+                );
+            }
+        }
+    }
+
     /// Persists the active provider settings to `~/.config/entropy/config.toml` and keeps
     /// `self.config` in sync in memory.
     pub(crate) fn persist_provider_settings(&mut self) {
@@ -4298,6 +4430,133 @@ impl AppState {
         self.push_notice(format!("Switched model to `{}`.", model.id), false);
     }
 
+    /// Sets or resets a session context window override (`None` restores the backend-detected
+    /// default). Requested sizes are floored at `4,096` tokens and clamped so they never exceed
+    /// the active model's known capability (`max_context_window`).
+    pub fn apply_context_window_override(&mut self, requested: Option<u64>) -> (u64, String) {
+        const MIN_CTX: u64 = 4_096;
+        let detected = self.connection.detected_context_window();
+        let max_cap = self.connection.max_context_window_capability();
+
+        let Some(raw) = requested else {
+            let restored = detected.unwrap_or(crate::connect::DEFAULT_CONTEXT_WINDOW);
+            self.connection.context_window = restored;
+            self.usage_size = restored;
+            let label = crate::ui::format::fmt_tokens(restored);
+            let msg = if detected.is_some() {
+                format!("Context window reset to backend default ({label} tokens).")
+            } else {
+                format!("Context window reset to default ({label} tokens).")
+            };
+            return (restored, msg);
+        };
+
+        let floor = max_cap.map_or(MIN_CTX, |c| MIN_CTX.min(c).max(1));
+        let mut target = raw.max(floor);
+        let mut notes: Vec<String> = Vec::new();
+        if raw < floor {
+            let floor_lbl = crate::ui::format::fmt_tokens(floor);
+            notes.push(format!("raised to minimum {floor_lbl}"));
+        }
+        if let Some(cap) = max_cap
+            && target > cap
+        {
+            let cap_lbl = crate::ui::format::fmt_tokens(cap);
+            let req_lbl = crate::ui::format::fmt_tokens(target);
+            target = cap;
+            notes.push(format!(
+                "clamped from {req_lbl} to model max capability ({cap_lbl})"
+            ));
+        }
+
+        self.connection.context_window = target;
+        self.usage_size = target;
+
+        if let Some(det) = detected
+            && target > det
+        {
+            let det_lbl = crate::ui::format::fmt_tokens(det);
+            if self.connection.is_llama_server() {
+                notes.push(format!(
+                    "llama-server currently reports a {det_lbl} slot — restart with `llama-server -c {target}` to raise the server limit"
+                ));
+            } else if self.connection.is_ollama() {
+                notes.push(format!(
+                    "Ollama's /v1 endpoint uses its loaded context ({det_lbl}) — set `OLLAMA_CONTEXT_LENGTH={target}` or Modelfile `PARAMETER num_ctx {target}` to raise the server limit"
+                ));
+            }
+        }
+
+        let target_lbl = crate::ui::format::fmt_tokens(target);
+        let msg = if notes.is_empty() {
+            format!("Context window set to {target_lbl} tokens ({target}).")
+        } else {
+            format!(
+                "Context window set to {target_lbl} tokens ({target}) — {}.",
+                notes.join("; ")
+            )
+        };
+        (target, msg)
+    }
+
+    /// Steps the active context window up (`delta > 0`) or down (`delta < 0`) through standard
+    /// token-window presets, bounded by `[4_096, max_context_window_capability]`.
+    pub fn step_context_window(&mut self, up: bool) -> (u64, String) {
+        const PRESETS: &[u64] = &[
+            4_096, 8_192, 16_384, 32_768, 65_536, 131_072, 200_000, 262_144, 524_288, 1_048_576,
+        ];
+        let cur = self.connection.context_window;
+        let max_cap = self.connection.max_context_window_capability();
+        let next = if up {
+            let candidate = PRESETS
+                .iter()
+                .copied()
+                .find(|&p| p > cur)
+                .unwrap_or(cur);
+            match max_cap {
+                Some(cap) if cur >= cap => cap,
+                Some(cap) => candidate.min(cap),
+                None => candidate,
+            }
+        } else {
+            PRESETS
+                .iter()
+                .rev()
+                .copied()
+                .find(|&p| p < cur)
+                .unwrap_or(4_096)
+        };
+        self.apply_context_window_override(Some(next))
+    }
+
+}
+
+/// Parses a human-friendly context window size (`"32k"`, `"128k"`, `"1m"`, `"65536"`, `"131_072"`).
+pub fn parse_context_window_arg(raw: &str) -> Option<u64> {
+    let cleaned: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|&c| c != '_' && c != ',')
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if let Some(m_str) = cleaned.strip_suffix('m') {
+        let m: f64 = m_str.trim().parse().ok()?;
+        if !m.is_finite() || m <= 0.0 || m > 128.0 {
+            return None;
+        }
+        return Some((m * 1_048_576.0).round() as u64);
+    }
+    if let Some(k_str) = cleaned.strip_suffix('k') {
+        let k: f64 = k_str.trim().parse().ok()?;
+        if !k.is_finite() || k <= 0.0 || k > 131_072.0 {
+            return None;
+        }
+        return Some((k * 1_024.0).round() as u64);
+    }
+    cleaned.parse::<u64>().ok().filter(|&n| n > 0)
 }
 
 /// Formats a duration in milliseconds compactly (`320ms`, `4.2s`, `1m 12s`).

@@ -140,7 +140,7 @@ pub(super) fn extract_image_names(content: &Value) -> Vec<String> {
     names
 }
 
-pub(super) fn fmt_tokens(n: u64) -> String {
+pub(crate) fn fmt_tokens(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.2}M", (n as f64) / 1_000_000.0)
     } else if n >= 1_000 {

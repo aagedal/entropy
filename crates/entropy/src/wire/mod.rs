@@ -293,6 +293,53 @@ fn local_slots_table() -> &'static Mutex<HashMap<String, (usize, Instant)>> {
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn local_n_ctx_table() -> &'static Mutex<HashMap<String, (u64, Instant)>> {
+    static TABLE: OnceLock<Mutex<HashMap<String, (u64, Instant)>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns the cached runtime per-slot context window (`default_generation_settings.n_ctx`)
+/// discovered from a local `llama-server` `/props` endpoint, if known and not expired.
+pub fn cached_local_server_n_ctx(url: &str) -> Option<u64> {
+    if !is_local_url(url) {
+        return None;
+    }
+    let key = local_origin_key(url)?;
+    let mut table = local_n_ctx_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    get_cached_ttl(&mut table, &key, Instant::now(), CAPABILITY_CACHE_TTL)
+}
+
+/// Records the known runtime per-slot context window (`n_ctx`) for a local server origin.
+pub fn record_local_server_n_ctx(url: &str, n_ctx: u64) {
+    if !is_local_url(url) || n_ctx == 0 {
+        return;
+    }
+    if let Some(key) = local_origin_key(url) {
+        let mut table = local_n_ctx_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        insert_cached_ttl(
+            &mut table,
+            key,
+            n_ctx,
+            Instant::now(),
+            CAPABILITY_CACHE_MAX_ENTRIES,
+            CAPABILITY_CACHE_TTL,
+        );
+    }
+}
+
+/// Extracts the active runtime per-slot context window (`default_generation_settings.n_ctx` or
+/// top-level `n_ctx`) from a `llama-server` `GET /props` JSON payload.
+pub fn parse_llama_props_n_ctx(body: &Value) -> Option<u64> {
+    body.pointer("/default_generation_settings/n_ctx")
+        .or_else(|| body.get("n_ctx"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+}
+
 fn local_origin_key(url: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(url.trim())
         .or_else(|_| reqwest::Url::parse(&format!("http://{}", url.trim())))
@@ -468,6 +515,9 @@ pub async fn probe_local_total_slots(url: &str, api_key: &str) -> Option<usize> 
     if let Some(levels) = parse_llama_props_thinking_levels(&body) {
         record_local_thinking_levels(url, levels);
     }
+    if let Some(n_ctx) = parse_llama_props_n_ctx(&body) {
+        record_local_server_n_ctx(url, n_ctx);
+    }
     let slots = body
         .get("total_slots")
         .and_then(Value::as_u64)
@@ -537,6 +587,10 @@ pub fn clear_endpoint_capability_caches(url: &str) {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         table.remove(orig);
+        let mut n_ctx_table = local_n_ctx_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        n_ctx_table.remove(orig);
     }
     {
         let mut table = text_only_endpoints()

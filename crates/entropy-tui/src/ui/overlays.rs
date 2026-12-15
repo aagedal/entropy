@@ -68,7 +68,12 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         Overlay::Agents { .. }
         | Overlay::Diff { .. }
         | Overlay::Status { .. }
-        | Overlay::Context { .. } => centered_rect(88, 82, area),
+        | Overlay::Context { .. }
+        | Overlay::Skills { detail_scroll: Some(_), .. } => centered_rect(88, 82, area),
+        Overlay::Providers {
+            api_key_prompt: Some(_),
+            ..
+        } => centered_rect(72, 42, area),
         Overlay::Providers { .. }
         | Overlay::Shortcuts { .. }
         | Overlay::Search { .. }
@@ -631,7 +636,16 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             list_state.select(Some(sel_idx.saturating_sub(win_start)));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
         }
-        Overlay::Providers { items, filter, selected } => {
+        Overlay::Providers {
+            items,
+            filter,
+            selected,
+            api_key_prompt,
+        } => {
+            if let Some(prompt) = api_key_prompt {
+                draw_provider_api_key_prompt(frame, popup, prompt);
+                return;
+            }
             let filtered = filtered_providers(items, filter);
             let title_pos = if filtered.is_empty() {
                 " Providers & Profiles ".to_string()
@@ -644,7 +658,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             };
             let block = Block::default()
                 .title(Span::styled(title_pos, Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
-                .title_bottom(Span::styled(" Enter switch · Ctrl+S pin to project · Esc close ", Style::default().fg(c_muted())))
+                .title_bottom(Span::styled(" Enter switch/set key · Ctrl+K key · Ctrl+S pin · Esc close ", Style::default().fg(c_muted())))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_border_focus()))
@@ -707,7 +721,17 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             list_state.select(Some(sel_idx.saturating_sub(win_start)));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
         }
-        Overlay::Skills { items, selected } => {
+        Overlay::Skills {
+            items,
+            selected,
+            detail_scroll,
+        } => {
+            if let Some(scroll) = detail_scroll
+                && !items.is_empty()
+            {
+                draw_skill_detail_overlay(frame, popup, state, items, *selected, *scroll);
+                return;
+            }
             let title_pos = if items.is_empty() {
                 " Skills ".to_string()
             } else {
@@ -715,7 +739,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             };
             let block = Block::default()
                 .title(Span::styled(title_pos, Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
-                .title_bottom(Span::styled(" Enter insert `/skill` · Esc close ", Style::default().fg(c_muted())))
+                .title_bottom(Span::styled(" Space/→ read · Enter insert `/skill` · Esc close ", Style::default().fg(c_muted())))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_border_focus()))
@@ -3223,7 +3247,7 @@ fn draw_context_overlay(
             Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
         ))
         .title_bottom(Span::styled(
-            " Esc close · c compact · r refresh · s status ",
+            " Esc close · [ ] resize · a auto · c compact · r refresh · s status ",
             Style::default().fg(c_muted()),
         ))
         .borders(Borders::ALL)
@@ -3270,6 +3294,37 @@ fn draw_context_overlay(
     lines.push(Line::from(Span::styled(
         format!("  {}", meta_parts.join("  ·  ")),
         Style::default().fg(c_muted()),
+    )));
+
+    // Context window origin / model capability note + override hint.
+    let detected_ctx = state.connection.detected_context_window();
+    let max_cap = state.connection.max_context_window_capability();
+    let overridden = state.connection.is_context_window_overridden();
+    let win_note = match (overridden, detected_ctx, max_cap) {
+        (true, Some(det), Some(cap)) if cap > det => format!(
+            "  Window: {} (override · backend {} · model max {})",
+            fmt_tokens(bd.context_window),
+            fmt_tokens(det),
+            fmt_tokens(cap),
+        ),
+        (true, Some(det), _) => format!(
+            "  Window: {} (override · backend {})",
+            fmt_tokens(bd.context_window),
+            fmt_tokens(det),
+        ),
+        (false, Some(_), Some(cap)) if cap > bd.context_window => format!(
+            "  Window: {} (backend · model max {} · `[` `]` or `/context <size>` to override)",
+            fmt_tokens(bd.context_window),
+            fmt_tokens(cap),
+        ),
+        _ => format!(
+            "  Window: {} (auto · `[` `]` or `/context <size>` to override)",
+            fmt_tokens(bd.context_window),
+        ),
+    };
+    lines.push(Line::from(Span::styled(
+        win_note,
+        Style::default().fg(if overridden { c_accent_alt() } else { c_muted() }),
     )));
 
     if state.usage_cached > 0 || state.usage_cache_write > 0 || state.chat.compaction.is_some() {
@@ -3342,6 +3397,262 @@ fn draw_context_overlay(
             ),
             Style::default().fg(c_branch()),
         )));
+    }
+
+    render_wrapped_scrollable_lines(frame, inner, state, scroll, lines);
+}
+
+fn draw_provider_api_key_prompt(
+    frame: &mut Frame,
+    popup: Rect,
+    prompt: &crate::state::ProviderApiKeyPrompt,
+) {
+    let clean_label = sanitize_terminal_text(&prompt.option.label);
+    let title = format!(" API Key · {clean_label} ");
+    let block = Block::default()
+        .title(Span::styled(
+            truncate_display(&title, popup.width.saturating_sub(2) as usize),
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            truncate_display(
+                " Enter connect · Tab toggle save · Ctrl+R show/hide · Esc back ",
+                popup.width.saturating_sub(2) as usize,
+            ),
+            Style::default().fg(c_muted()),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_border_focus()))
+        .style(surface_style());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let inner_w = inner.width.saturating_sub(2).max(16) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::default());
+    lines.push(Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            clean_label,
+            Style::default()
+                .fg(c_surface_fg())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "  ·  {}",
+                truncate_display(&prompt.option.detail, inner_w.saturating_sub(14).max(12))
+            ),
+            Style::default().fg(c_muted()),
+        ),
+    ]));
+    let env_hint = match prompt.env_var.as_deref() {
+        Some(env) => format!(" Paste your API key below (or export `{env}` in your shell):"),
+        None => " Paste your API key below:".to_string(),
+    };
+    lines.push(Line::from(Span::styled(
+        env_hint,
+        Style::default().fg(c_muted()),
+    )));
+    lines.push(Line::default());
+
+    let field_budget = inner_w.saturating_sub(6).max(12);
+    let display_input = if prompt.input.is_empty() {
+        None
+    } else if prompt.reveal {
+        let clean = sanitize_terminal_text(&prompt.input);
+        let chars: Vec<char> = clean.chars().collect();
+        if chars.len() > field_budget {
+            let tail: String = chars[chars.len() - field_budget.saturating_sub(1)..]
+                .iter()
+                .collect();
+            Some(format!("…{tail}"))
+        } else {
+            Some(clean)
+        }
+    } else {
+        let count = prompt.input.chars().count().min(field_budget);
+        Some("•".repeat(count))
+    };
+    let field_line = match display_input {
+        Some(shown) => {
+            let pad = field_budget.saturating_sub(shown.width());
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    " › ",
+                    Style::default().fg(c_accent()).bg(c_user_bg()),
+                ),
+                Span::styled(
+                    shown,
+                    Style::default()
+                        .fg(c_user_fg())
+                        .bg(c_user_bg())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("▏", Style::default().fg(c_accent()).bg(c_user_bg())),
+                Span::styled(" ".repeat(pad), Style::default().bg(c_user_bg())),
+            ])
+        }
+        None => {
+            let placeholder = truncate_display("Paste or type API key…", field_budget);
+            let pad = field_budget.saturating_sub(placeholder.width());
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    " › ",
+                    Style::default().fg(c_accent()).bg(c_user_bg()),
+                ),
+                Span::styled("▏", Style::default().fg(c_accent()).bg(c_user_bg())),
+                Span::styled(placeholder, Style::default().fg(c_muted()).bg(c_user_bg())),
+                Span::styled(" ".repeat(pad), Style::default().bg(c_user_bg())),
+            ])
+        }
+    };
+    lines.push(field_line);
+    lines.push(Line::default());
+
+    let (checkbox, save_label, save_color) = if prompt.save_to_global {
+        (
+            "[x]",
+            " Save key to ~/.config/entropy/config.toml (0600)",
+            c_ok(),
+        )
+    } else {
+        (
+            "[ ]",
+            " Use for this session only (press Tab to save in ~/.config/entropy/config.toml)",
+            c_muted(),
+        )
+    };
+    lines.push(Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            checkbox,
+            Style::default()
+                .fg(if prompt.save_to_global { c_ok() } else { c_accent() })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(save_label, Style::default().fg(save_color)),
+    ]));
+
+    if let Some(err) = prompt.error.as_deref() {
+        lines.push(Line::default());
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                sanitize_terminal_text(err),
+                Style::default().fg(c_err()).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .style(surface_style()),
+        inner,
+    );
+}
+
+fn draw_skill_detail_overlay(
+    frame: &mut Frame,
+    popup: Rect,
+    state: &AppState,
+    items: &[entropy::Skill],
+    selected: usize,
+    scroll: usize,
+) {
+    let idx = selected.min(items.len().saturating_sub(1));
+    let Some(skill) = items.get(idx) else {
+        return;
+    };
+    let clean_name = sanitize_terminal_text(&skill.name);
+    let sibling_tag = if items.len() > 1 {
+        format!(" ({}/{})", idx + 1, items.len())
+    } else {
+        String::new()
+    };
+    let title = format!(" Skill · /{clean_name}{sibling_tag} ");
+    let nav_hint = if items.len() > 1 {
+        " ↑↓/PgUp/PgDn scroll · [ ] prev/next · Enter insert `/skill` · ←/Esc back "
+    } else {
+        " ↑↓/PgUp/PgDn scroll · Enter insert `/skill` · ←/Esc back "
+    };
+    let block = Block::default()
+        .title(Span::styled(
+            truncate_display(&title, popup.width.saturating_sub(2) as usize),
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            truncate_display(nav_hint, popup.width.saturating_sub(2) as usize),
+            Style::default().fg(c_muted()),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_border_focus()))
+        .style(surface_style());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let width = inner.width.saturating_sub(2).max(16) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let display_path = sanitize_terminal_text(&skill.path.display().to_string());
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("/{clean_name}"),
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            format!("[{}]", skill.scope.label()),
+            Style::default().fg(c_accent_alt()),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Source: ", Style::default().fg(c_muted())),
+        Span::styled(display_path, Style::default().fg(c_muted())),
+    ]));
+    if !skill.description.trim().is_empty() {
+        let clean_desc = sanitize_terminal_text(&skill.description);
+        lines.push(Line::from(vec![
+            Span::styled("Summary: ", Style::default().fg(c_muted())),
+            Span::styled(clean_desc, Style::default().fg(c_surface_fg())),
+        ]));
+    }
+    lines.push(Line::from(Span::styled(
+        "─".repeat(width),
+        Style::default().fg(c_border_subtle()),
+    )));
+    lines.push(Line::default());
+
+    let body_text = sanitize_terminal_multiline(&skill.instructions);
+    if body_text.trim().is_empty() {
+        lines.push(Line::from(Span::styled(
+            "(This skill has no instruction body.)",
+            Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
+        )));
+    } else {
+        for row in render_markdown_rows(&body_text, width) {
+            let adapted: Vec<Span<'static>> = row
+                .into_iter()
+                .map(|mut sp| {
+                    sp.content = sanitize_terminal_text(sp.content.as_ref()).into();
+                    if sp.style.fg.is_none() || sp.style.fg == Some(Color::Reset) {
+                        sp.style = sp.style.fg(c_surface_fg());
+                    }
+                    sp
+                })
+                .collect();
+            lines.push(Line::from(adapted));
+        }
     }
 
     render_wrapped_scrollable_lines(frame, inner, state, scroll, lines);
