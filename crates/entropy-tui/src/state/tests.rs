@@ -2885,9 +2885,10 @@ fn slash_cd_switches_workspace_resets_security_boundaries_and_rejects_stale_even
     );
 
     // 6. `/cd -` switches back to workspace A cleanly.
+    let root_a_canon = std::fs::canonicalize(&root_a).unwrap();
     let back = state.change_workspace_with_store("-", Some(&trust_store));
     assert!(matches!(back, CommandAction::WorkspaceChanged { .. }));
-    assert_eq!(state.workspace_root, root_a);
+    assert_eq!(state.workspace_root, root_a_canon);
     assert_eq!(state.previous_workspace_root.as_deref(), Some(root_b.as_path()));
 
     let _ = std::fs::remove_dir_all(&root_a);

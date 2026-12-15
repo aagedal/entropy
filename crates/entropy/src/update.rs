@@ -1004,8 +1004,12 @@ fn extract_archive_member(
             Ok(())
         }
         ArchiveFormat::Zip => {
-            // Try built-in bsdtar first (present on Windows 10 1803+, macOS, and many Linux distros).
-            let tar_res = std::process::Command::new("tar")
+            // Try built-in bsdtar first (on Windows prefer System32\tar.exe over Git's GNU tar).
+            #[cfg(windows)]
+            let tar_bin = Path::new(r"C:\Windows\System32\tar.exe");
+            #[cfg(not(windows))]
+            let tar_bin = Path::new("tar");
+            let tar_res = std::process::Command::new(tar_bin)
                 .arg("-xf")
                 .arg(archive_file)
                 .arg("-C")
@@ -1026,10 +1030,10 @@ fn extract_archive_member(
                         "-NoProfile",
                         "-NonInteractive",
                         "-Command",
-                        "Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force",
+                        "Expand-Archive -LiteralPath $env:ENTROPY_ZIP_SRC -DestinationPath $env:ENTROPY_ZIP_DST -Force",
                     ])
-                    .arg(archive_file)
-                    .arg(extract_dir)
+                    .env("ENTROPY_ZIP_SRC", archive_file)
+                    .env("ENTROPY_ZIP_DST", extract_dir)
                     .output()
                     .context("failed to spawn PowerShell `Expand-Archive` to extract release zip")?;
                 if !output.status.success() {
@@ -1040,7 +1044,7 @@ fn extract_archive_member(
                         stderr.trim()
                     );
                 }
-                return Ok(());
+                Ok(())
             }
 
             #[cfg(not(windows))]
@@ -1348,16 +1352,45 @@ mod tests {
                 assert!(status.success(), "failed to create test tar.gz");
             }
             ArchiveFormat::Zip => {
-                let status = std::process::Command::new("tar")
-                    .arg("-C")
-                    .arg(&tmp)
-                    .arg("-a")
-                    .arg("-cf")
-                    .arg(&archive_path)
-                    .arg(format!("entropy-{tag}-{}", target.triple))
-                    .status()
-                    .unwrap();
-                assert!(status.success(), "failed to create test zip");
+                #[cfg(windows)]
+                {
+                    let bsdtar_ok = std::process::Command::new(r"C:\Windows\System32\tar.exe")
+                        .arg("-C")
+                        .arg(&tmp)
+                        .arg("-a")
+                        .arg("-cf")
+                        .arg(&archive_path)
+                        .arg(format!("entropy-{tag}-{}", target.triple))
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if !bsdtar_ok {
+                        let status = std::process::Command::new("powershell")
+                            .args([
+                                "-NoProfile",
+                                "-NonInteractive",
+                                "-Command",
+                                "Compress-Archive -LiteralPath $env:ENTROPY_ZIP_SRC -DestinationPath $env:ENTROPY_ZIP_DST -Force",
+                            ])
+                            .env("ENTROPY_ZIP_SRC", &pkg_dir)
+                            .env("ENTROPY_ZIP_DST", &archive_path)
+                            .status()
+                            .unwrap();
+                        assert!(status.success(), "failed to create test zip");
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let status = std::process::Command::new("tar")
+                        .arg("-C")
+                        .arg(&tmp)
+                        .arg("-a")
+                        .arg("-cf")
+                        .arg(&archive_path)
+                        .arg(format!("entropy-{tag}-{}", target.triple))
+                        .status()
+                        .unwrap();
+                    assert!(status.success(), "failed to create test zip");
+                }
             }
         }
         std::fs::read(&archive_path).unwrap()

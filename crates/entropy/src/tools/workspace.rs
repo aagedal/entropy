@@ -3373,6 +3373,30 @@ struct PreFileSnapshot {
     dev_ino: (u64, u64),
 }
 
+impl PreFileSnapshot {
+    fn is_stat_unchanged(
+        &self,
+        meta: &std::fs::Metadata,
+        racy_cutoff: std::time::SystemTime,
+    ) -> bool {
+        let Some(pre_mt) = self.mtime else {
+            return false;
+        };
+        if meta.modified().ok() != Some(pre_mt) || pre_mt >= racy_cutoff {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            (meta.dev(), meta.ino()) == self.dev_ino
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+}
+
 /// Pre-bash Git working-tree snapshot used to capture file edits, deletions, and creations made
 /// by shell commands into [`CheckpointRecorder`] so `/undo` and `/rewind` revert `bash` changes too.
 struct GitBashSnapshot {
@@ -3797,20 +3821,7 @@ async fn record_git_bash_changes(
                     Ok(meta) if !meta.is_file() => true,
                     Ok(meta) if meta.len() != before.bytes.len() as u64 => true,
                     Ok(meta) => {
-                        let stat_unchanged = before.mtime.is_some_and(|pre_mt| {
-                            meta.modified().ok() == Some(pre_mt) && pre_mt < racy_cutoff
-                        }) && {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::MetadataExt as _;
-                                (meta.dev(), meta.ino()) == before.dev_ino
-                            }
-                            #[cfg(not(unix))]
-                            {
-                                true
-                            }
-                        };
-                        if stat_unchanged {
+                        if before.is_stat_unchanged(&meta, racy_cutoff) {
                             false
                         } else {
                             read_regular_checkpoint_bytes(&path)
