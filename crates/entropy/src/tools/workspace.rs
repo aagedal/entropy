@@ -3379,20 +3379,17 @@ impl PreFileSnapshot {
         meta: &std::fs::Metadata,
         racy_cutoff: std::time::SystemTime,
     ) -> bool {
-        let Some(pre_mt) = self.mtime else {
-            return false;
-        };
-        if meta.modified().ok() != Some(pre_mt) || pre_mt >= racy_cutoff {
-            return false;
-        }
+        let mtime_ok = self
+            .mtime
+            .is_some_and(|pre_mt| meta.modified().ok() == Some(pre_mt) && pre_mt < racy_cutoff);
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
-            (meta.dev(), meta.ino()) == self.dev_ino
+            mtime_ok && (meta.dev(), meta.ino()) == self.dev_ino
         }
         #[cfg(not(unix))]
         {
-            true
+            mtime_ok
         }
     }
 }
