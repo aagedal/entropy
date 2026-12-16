@@ -4054,3 +4054,82 @@ async fn grep_prefilter_does_not_drop_matches_for_start_of_text_or_inline_flag_p
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn bash_modification_refreshes_tracker_while_external_edit_remains_guarded() {
+    let (root, _) = workspace("bash-refresh-tracker");
+    let main = root.join("app");
+    let file = main.join("src/lib.rs");
+    let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(main.clone()));
+    let ws = Workspace::new(
+        &[WorkspaceFolder { path: main, writable: true }],
+        Some(runner),
+        true,
+    )
+    .unwrap();
+
+    // 1. Read file to register its initial stamp in `FileReadTracker`.
+    let initial = run(&ws, "read", json!({"path": "src/lib.rs"})).await;
+    assert!(initial.contains("fn one()"), "{initial}");
+
+    // 2. Agent modifies the file via its own `bash` tool -> tracker refreshes stamp so
+    //    subsequent `edit` succeeds without a spurious stale-file bounce.
+    let append_cmd = if cfg!(windows) {
+        "echo fn from_bash() {}>> src\\lib.rs"
+    } else {
+        "printf '\\nfn from_bash() {}\\n' >> src/lib.rs"
+    };
+    let bash_out = run(
+        &ws,
+        "bash",
+        json!({
+            "description": "Append helper function to src/lib.rs",
+            "command": append_cmd
+        }),
+    )
+    .await;
+    assert!(bash_out.contains("exit code 0"), "{bash_out}");
+
+    let edit_after_bash = run(
+        &ws,
+        "edit",
+        json!({"path": "src/lib.rs", "old_string": "fn one() {}", "new_string": "fn one_edited() {}"}),
+    )
+    .await;
+    assert!(
+        edit_after_bash.starts_with("Edited src/lib.rs"),
+        "expected edit after own bash to succeed, got: {edit_after_bash}"
+    );
+
+    // 3. External modification outside `bash` is STILL rejected by the stale-file guard.
+    std::fs::write(&file, "fn external_change() {}\n").unwrap();
+    let stale = run(
+        &ws,
+        "edit",
+        json!({"path": "src/lib.rs", "old_string": "fn external_change() {}", "new_string": "fn nope() {}"}),
+    )
+    .await;
+    assert!(stale.contains("changed on disk since you last read it"), "{stale}");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn bash_schema_exposes_optional_description_and_configured_max_timeout() {
+    let (root, _) = workspace("bash-schema-opts");
+    let main = root.join("app");
+    let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(main.clone()));
+    let ws = Workspace::new(
+        &[WorkspaceFolder { path: main, writable: true }],
+        Some(runner),
+        true,
+    )
+    .unwrap();
+    let ws_custom = ws.with_max_bash_timeout(1800).with_bash_only(true);
+    let defs = ws_custom.definitions();
+    assert_eq!(defs.len(), 1);
+    let props = &defs[0]["function"]["parameters"]["properties"];
+    assert_eq!(props["description"]["type"], "string");
+    assert_eq!(props["timeout"]["description"], "Secs (1..1800)");
+    let _ = std::fs::remove_dir_all(root);
+}

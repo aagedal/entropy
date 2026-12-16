@@ -1449,6 +1449,69 @@ class ContextBenchTests(unittest.TestCase):
                 "MAX_STEPS = 100",
             )
 
+    def test_build_entropy_minimal_command_omits_plan_and_lsp_and_extracts_jsonl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ws = tmp_path / "repo"
+            ws.mkdir()
+            cmd_ro, _ = run_bench.build_harness_command(
+                "entropy-minimal",
+                "inspect",
+                "http://127.0.0.1:9999",
+                "http://127.0.0.1:8080/v1",
+                "qwen4-35b-a3b",
+                ws,
+                "entropy",
+                25,
+                temp_dir=tmp_path,
+                writable=False,
+                enable_lsp=True,
+                context_window=16384,
+            )
+            self.assertIn("--minimal", cmd_ro)
+            self.assertNotIn("--plan", cmd_ro)
+            self.assertNotIn("--trust-workspace", cmd_ro)
+            self.assertIn("--chats-dir", cmd_ro)
+            self.assertIn("16384", cmd_ro)
+
+            jsonl_out = json.dumps(
+                {"type": "message", "message": {"role": "assistant", "content": "MAX_STEPS = 100"}}
+            )
+            self.assertEqual(
+                run_bench.extract_final_text_for_verify("entropy-minimal", jsonl_out),
+                "MAX_STEPS = 100",
+            )
+
+    def test_build_freehand_harness_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ws = tmp_path / "repo"
+            ws.mkdir()
+            cmd, env = run_bench.build_harness_command(
+                "freehand",
+                "solve it",
+                "http://127.0.0.1:9999",
+                "http://127.0.0.1:8080/v1",
+                "qwen4-35b-a3b",
+                ws,
+                "entropy",
+                25,
+                temp_dir=tmp_path,
+                writable=True,
+                context_window=24576,
+            )
+            self.assertEqual(cmd[-2:], ["-p", "solve it"])
+            fh_home = Path(env["FREEHAND_HOME"])
+            cfg = json.loads((fh_home / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["provider"], "openai-chat")
+            self.assertEqual(cfg["model"], "qwen4-35b-a3b")
+            self.assertEqual(cfg["api_base"], "http://127.0.0.1:9999/v1")
+            self.assertEqual(cfg["auth"], "none")
+            self.assertEqual(cfg["session_titles"], "off")
+            self.assertIsNone(cfg["model_catalog_url"])
+            self.assertEqual(cfg["context_window"], 24576)
+            self.assertEqual(cfg["projects"][str(ws)], "untrusted")
+
 
 if __name__ == "__main__":
     unittest.main()

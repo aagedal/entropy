@@ -696,6 +696,7 @@ impl AppState {
                         self.persist_provider_settings();
                     }
                 }
+                self.sync_minimal_context_for_active_profile();
                 if save_api_key && self.connection.reachable {
                     self.persist_global_api_key();
                 }

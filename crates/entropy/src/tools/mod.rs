@@ -24,7 +24,8 @@ pub(crate) use process::{kill_process_group, spawn_tokio_command};
 pub use process::{
     BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry,
     DEFAULT_IDLE_BACKGROUND_SECS, DEFAULT_TIMEOUT, ForegroundOutcome, LocalShellRunner,
-    MAX_TIMEOUT, OUTPUT_HEAD, OUTPUT_TAIL, OutputCallback, PersistentShellRunner, ToolProvider,
+    MAX_CONFIGURABLE_TIMEOUT, MAX_TIMEOUT, OUTPUT_HEAD, OUTPUT_TAIL, OutputCallback,
+    PersistentShellRunner, ToolProvider,
     run_process, run_process_streaming,
 };
 pub use web::{

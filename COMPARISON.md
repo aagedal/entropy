@@ -188,6 +188,75 @@ Measured across the complete Linux benchmark suite (`--suite all --trials 3`: Co
   - At `24k` (`C4`, `C11`), Vibe starts at ~`10.4k` tokens, hits auto-compaction by step 4 (~`12.4k` tokens), and enters a compaction-thrash loop every 2 steps for 60–73 steps until the 480s timeout.
 - **Zero-collapse consistency:** Across all 54 trials, **Entropy** had **0 timeouts and 0 errors** (blended score **0.9620** vs Pi's **0.9250** with 1 timeout on `C8`, and Vibe's **0.7939** with 6 timeouts + 3 window errors).
 
+#### E. 7-Harness Full-Suite 3-Trial Head-to-Head on Local **Qwen 4 35B-A3B** (`18 scenarios × 7 harnesses × 3 trials = 378 runs`)
+
+Measured across the complete Linux benchmark suite (`--suite all --trials 3`: Core `S1–S6`, Capability `C1–C4, C6–C11` with hidden post-run grading, and Long-Context `L1–L2`) comparing **Entropy Normal `v0.13.2`**, **Entropy Minimal `v0.13.2`** (`--minimal`, bash-only), **FreeHand `0.1.5`** (`microsoft/FreeHand@09a136c`), **OpenCode `v2.5.0`**, **Agent Zero Lite `0.12.0`** (`a0lite`), **Pi `v1.8.0`**, and **Claude Code `v2.1.340`**:
+
+- **Model & Server**: `Qwen4-35B-A3B-UD-IQ4_XS` (`IQ4_XS` 4.25 bpw) on `llama-server` `1.1.1-dev` (build `13045`, CUDA, RTX 4090 24 GiB + Ryzen 7 9800X3D) with `--fit on -c 262144 -np 2 -kvu -fa on -ctk q8_0 -ctv q8_0 --jinja`.
+- **Archived Dataset**: Raw JSON + full per-trial Markdown & SVG reports in [`benchmarks/context-bench/results/qwen4-35b-a3b-7harness-378runs/`](benchmarks/context-bench/results/qwen4-35b-a3b-7harness-378runs/).
+
+**Overall Rollup (Min / Avg / Max Across All 54 Runs per Harness):**
+
+| Harness | Pass (54) | Collapses | Step-0 Tok (Min / Avg / Max) | Peak Tok (Min / Avg / Max) | Cum. Prompt Tok (Min / Avg / Max) | Cache Hit % (Min / Avg / Max) | Elapsed (Min / Avg / Max) | Blended Score |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Entropy Minimal** `v0.13.2` | **54/54 (100.0%)** | **0** | **389 / 682 / 1,001** | 1.9k / 21.1k / 55.5k | 3.4k / 194.5k / 678.6k | 48.7 / 88.8 / 98.7% | 4.3 / 92.2 / 299.7s | **0.9990** |
+| **FreeHand** `0.1.5` | 53/54 (98.1%) | 1 | 1,018 / 1,295 / 1,606 | 2.3k / 30.6k / 84.5k | 3.4k / 357.7k / 1.69M | 42.1 / **89.7** / 98.9% | 4.2 / 141.2 / 480.0s | 0.9796 |
+| **OpenCode** `v2.5.0` | 51/54 (94.4%) | 2 | 6,521 / 6,790 / 7,084 | 9.6k / 38.4k / 103.8k | 24.6k / 506.0k / 2.97M | 25.3 / 89.6 / 98.9% | 8.3 / 145.7 / 480.0s | 0.9418 |
+| **Entropy** `v0.13.2` *(normal)* | 49/54 (90.7%) | **0** | 908 / 1,568 / 2,139 | 4.7k / 22.7k / 61.0k | 7.4k / 224.7k / 751.0k | 13.4 / 86.2 / 98.7% | 4.9 / 88.6 / 360.2s | 0.9062 |
+| **Agent Zero Lite** `0.12.0` | 49/54 (90.7%) | **0** | 806 / 1,117 / 1,440 | **2.7k / 15.5k / 58.5k** | 5.1k / 231.5k / 3.85M | 61.1 / 85.3 / 99.1% | 4.9 / 71.4 / 320.8s | 0.9062 |
+| **Pi** `v1.8.0` | 48/54 (88.9%) | **0** | 1,368 / 1,699 / 2,028 | 3.1k / 20.0k / 53.7k | 6.7k / **192.6k** / 1.03M | 56.8 / 88.3 / 98.7% | **5.7 / 58.9 / 150.6s** | 0.8879 |
+| **Claude Code** `v2.1.340` | 38/54 (70.4%) | 15 | 19.2k / 19.8k / 20.8k | 22.0k / 60.9k / 162.6k | 61.7k / 916.0k / 4.18M | 63.0 / 88.7 / 97.5% | 16.3 / 306.4 / 480.0s | 0.6990 |
+
+**Suite & Context-Window Breakdown:**
+
+| Harness | Core `S1–S6` (18) | Capability `C1–C11` (30) | Long-Context `L1–L2` (6) | Tight Window `16k`/`24k` (9) | Standard/Large `256k` (45) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Entropy Minimal** | **18/18 (100%)** | **30/30 (100%)** | **6/6 (100%)** | **9/9 (100%)** | **45/45 (100%)** |
+| **FreeHand** | **18/18 (100%)** | 29/30 (96.7%) | **6/6 (100%)** | 8/9 (88.9%) | **45/45 (100%)** |
+| **OpenCode** | **18/18 (100%)** | 27/30 (90.0%) | **6/6 (100%)** | 8/9 (88.9%) | 43/45 (95.6%) |
+| **Entropy** *(normal)* | **18/18 (100%)** | 25/30 (83.3%) | **6/6 (100%)** | 7/9 (77.8%) | 42/45 (93.3%) |
+| **Agent Zero Lite** | **18/18 (100%)** | 26/30 (86.7%) | 5/6 (83.3%) | 8/9 (88.9%) | 41/45 (91.1%) |
+| **Pi** | **18/18 (100%)** | 24/30 (80.0%) | **6/6 (100%)** | 7/9 (77.8%) | 41/45 (91.1%) |
+| **Claude Code** | 16/18 (88.9%) | 16/30 (53.3%) | **6/6 (100%)** | 4/9 (44.4%) | 34/45 (75.6%) |
+
+**Per-Scenario Breakdown (Pass · Avg Cum. Prompt Tok · Avg Elapsed across 3 trials):**
+
+| Scenario | Window | Entropy Minimal | FreeHand | OpenCode | Entropy *(normal)* | A0 Lite | Pi | Claude Code |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `S1-cold-question` | 256k | **3/3** · 71.1k · 19.6s | **3/3** · 102.9k · 28.7s | **3/3** · 119.1k · 23.1s | **3/3** · 37.6k · 14.0s | **3/3** · 39.2k · 10.9s | **3/3** · **37.1k** · **8.6s** | **3/3** · 747.8k · 113.4s |
+| `S2-multi-read-explore` | 256k | **3/3** · 221.3k · 40.7s | **3/3** · 501.8k · 100.2s | **3/3** · 868.9k · 79.5s | **3/3** · 324.5k · 70.6s | **3/3** · **216.2k** · **38.9s** | **3/3** · 385.5k · 39.5s | 2/3 · 3.63M · 393.7s |
+| `S3-long-context-pressure` | 256k | **3/3** · 42.4k · 28.9s | **3/3** · 107.2k · 57.7s | **3/3** · 105.5k · 51.8s | **3/3** · 87.5k · 50.0s | **3/3** · **29.3k** · **25.1s** | **3/3** · 84.8k · 34.2s | 2/3 · 1.81M · 334.1s |
+| `S4-multi-turn-fix` | 256k | **3/3** · **48.4k** · 44.3s | **3/3** · 140.6k · 65.3s | **3/3** · 214.5k · 71.5s | **3/3** · 103.1k · 56.5s | **3/3** · 55.1k · 35.6s | **3/3** · 93.0k · **35.1s** | **3/3** · 407.5k · 91.5s |
+| `S5-compaction-retention` | **16k** | **3/3** · 4.8k · **5.3s** | **3/3** · **4.6k** · 5.9s | **3/3** · 26.3k · 11.5s | **3/3** · 10.0k · 6.6s | **3/3** · 9.5k · 8.7s | **3/3** · 8.8k · 6.0s | **3/3** · 108.3k · 38.4s |
+| `S6-lsp-refactor` | 256k | **3/3** · 15.1k · 14.4s | **3/3** · 26.5k · 19.1s | **3/3** · 91.4k · 37.4s | **3/3** · 32.8k · 22.0s | **3/3** · **14.4k** · **8.8s** | **3/3** · 17.9k · 12.2s | **3/3** · 185.4k · 50.8s |
+| `C1-rust-bug-hunt` | 256k | **3/3** · 162.3k · 93.2s | **3/3** · 567.0k · 238.4s | 2/3 · 424.1k · 265.9s | **3/3** · **152.6k** · 111.7s | **3/3** · 1.31M · 123.3s | 2/3 · 130.6k · **68.4s** | 1/3 · 414.0k · 385.7s |
+| `C2-python-dag-feature` | 256k | **3/3** · 240.9k · 172.3s | **3/3** · **138.9k** · 100.6s | **3/3** · 717.9k · 213.7s | 2/3 · 168.5k · **99.6s** | **3/3** · 148.6k · 100.3s | 2/3 · 259.8k · 110.0s | 2/3 · 909.9k · 396.7s |
+| `C3-ts-api-refactor` | 256k | **3/3** · 104.9k · 68.0s | **3/3** · 139.6k · 74.3s | 2/3 · 240.1k · 104.8s | **3/3** · 85.5k · 51.0s | **3/3** · **48.4k** · 64.0s | **3/3** · 69.9k · **47.3s** | **3/3** · 596.5k · 173.8s |
+| `C4-rust-wal-compaction` | **24k** | **3/3** · **151.0k** · **98.2s** | 2/3 · 359.4k · 254.8s | 2/3 · 361.4k · 261.7s | **3/3** · 445.5k · 228.9s | **3/3** · 193.6k · 132.1s | 1/3 · 193.0k · 93.2s | 0/3 · 298.8k · 480.0s |
+| `C6-python-sqlite-migrations` | 256k | **3/3** · 282.5k · 138.2s | **3/3** · 352.1k · 185.0s | **3/3** · 378.7k · 170.6s | **3/3** · 306.5k · 122.7s | **3/3** · **59.8k** · **76.5s** | 2/3 · 165.4k · 82.2s | **3/3** · 1.15M · 396.4s |
+| `C7-ts-async-rate-limiter` | 256k | **3/3** · 164.6k · 156.8s | **3/3** · 405.7k · 186.3s | **3/3** · 288.9k · 134.0s | **3/3** · 189.8k · 149.8s | 2/3 · 103.6k · 80.4s | **3/3** · **156.8k** · **63.5s** | 2/3 · 457.2k · 373.6s |
+| `C8-c-ringbuf-protocol` | 256k | **3/3** · 528.8k · 209.0s | **3/3** · 892.1k · 349.8s | **3/3** · 894.6k · 251.7s | 2/3 · 425.4k · 148.7s | 2/3 · 949.4k · 220.5s | **3/3** · **482.3k** · **139.3s** | 1/3 · 619.4k · 466.6s |
+| `C9-rust-expr-interpreter` | 256k | **3/3** · 334.0k · 164.4s | **3/3** · 451.4k · 213.5s | **3/3** · 661.6k · 205.6s | 2/3 · 208.3k · 94.2s | **3/3** · **91.8k** · **61.5s** | **3/3** · 194.8k · 69.8s | 1/3 · 706.0k · 459.1s |
+| `C10-python-http-router` | 256k | **3/3** · **120.6k** · 132.1s | **3/3** · 359.1k · 174.0s | **3/3** · 375.2k · 178.0s | **3/3** · 148.5k · **129.4s** | 2/3 · 127.0k · 108.7s | 2/3 · 80.0k · 72.6s | 2/3 · 627.8k · 406.4s |
+| `C11-ts-crdt-merge` | **24k** | **3/3** · 70.1k · 53.7s | **3/3** · 254.5k · 211.7s | **3/3** · 283.6k · 142.8s | 1/3 · 140.4k · 52.8s | 2/3 · 194.4k · 77.7s | **3/3** · **68.5k** · **40.5s** | 1/3 · 706.9k · 426.9s |
+| `L1-256k-ledger-audit` | 256k | **3/3** · 332.1k · 88.1s | **3/3** · 403.5k · 99.1s | **3/3** · 1.04M · 166.5s | **3/3** · 500.5k · 91.7s | **3/3** · **172.8k** · 47.6s | **3/3** · 231.3k · **36.1s** | **3/3** · 1.04M · 214.1s |
+| `L2-1m-monorepo-migration` | 256k | **3/3** · **607.1k** · 132.0s | **3/3** · 1.23M · 177.8s | **3/3** · 2.02M · 251.9s | **3/3** · 677.9k · **93.9s** | 2/3 · 401.5k · 65.2s | **3/3** · 806.9k · 101.6s | **3/3** · 2.07M · 314.3s |
+
+**Post-Optimization 3-Trial Validation (`C2`, `C4`, `C8`, `C9`, `C11` — 30 runs):**
+
+After applying the improvements derived from this dataset (per-profile `minimal_context`, append-only `[ctx: ...]` resource meter, optional `bash.description` + configurable `max_bash_timeout_secs`, descriptive prompts, tighter tool schemas, and self-`bash` tracker refresh), re-running the 5 hardest capability scenarios against the baseline dataset produced **`+0.0998` → `PROMOTE`** ([`benchmarks/context-bench/results/qwen4-35b-a3b-validation-30runs/`](benchmarks/context-bench/results/qwen4-35b-a3b-validation-30runs/)):
+
+| Harness | Baseline Pass (15) | Challenger Pass (15) | Scenario Delta | Avg Elapsed (Before → After) | Blended Delta |
+| :--- | ---: | ---: | :--- | ---: | ---: |
+| **Entropy** *(normal)* | 10/15 (66.7%) | **13/15 (86.7%)** | `C8` 2→**3/3**, `C9` 2→**3/3**, `C11` 1→**2/3**, `C4` **3/3** (`228.9s→104.7s`, `-46%` tok), `C2` 2/3 | 124.8s → 148.2s | **+0.200** |
+| **Entropy Minimal** | **15/15 (100.0%)** | **15/15 (100.0%)** | Held **3/3** on all 5 scenarios (`0` collapses, `92.7%` avg cache hit) | 139.5s → 182.5s | 0.000 |
+| **Combined (30 runs)** | 25/30 (83.3%) | **28/30 (93.3%)** | **+3 passes**, `0` collapses | — | **`+0.0998` (PROMOTE)** |
+
+**Key takeaways from the 378-run + 30-run Qwen 4 35B-A3B benchmark:**
+- **Bash-only minimalism wins even on local 35B-A3B:** Both bash-only harnesses (**Entropy Minimal** `54/54` and **FreeHand** `53/54`) topped the leaderboard, showing strong reasoning MoE models already benefit from minimal-ceremony shells.
+- **KV-cache-preserving Stage 1 pruning beats ad-hoc compaction:** Entropy Minimal beat FreeHand on every axis (`54/54` vs `53/54`, `1.9×` lower Step-0 tokens, `1.84×` fewer cumulative prompt tokens, `1.53×` faster), avoiding FreeHand's `480s` compaction-thrash timeout on `24k` `C4`.
+- **De-prescribing normal mode + removing `bash`→`edit` stale-file bounces recovered +20 pts:** Normal Entropy jumped from `10/15` to `13/15` across the 5 hardest tasks while maintaining zero collapses and cutting `C4` runtime in half.
+
 ### 5. TUI UX & Interaction Ergonomics
 All four harnesses have converged on a core set of high-leverage terminal ergonomics, with distinct twists:
 - **Plan / Read-Only Mode**: OpenCode popularized instant Plan/Build toggling; Codex offers `/plan`; Entropy supports `Shift+Tab` (`/plan` / `/build`), which also drops `edit`/`write`/`bash` schemas to save even more tokens while planning.

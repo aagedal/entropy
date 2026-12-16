@@ -15,7 +15,8 @@ use crate::edit::{self, EditMode, EditSpec, HashlineEditSpec};
 use crate::fs_util::open_regular_file_nonblocking;
 use super::process::{
     BackgroundProcessManager, CommandRunner, DEFAULT_IDLE_BACKGROUND_SECS, DEFAULT_TIMEOUT,
-    ForegroundOutcome, MAX_TIMEOUT, OutputCallback, interpolate_shell_template,
+    ForegroundOutcome, MAX_CONFIGURABLE_TIMEOUT, MAX_TIMEOUT, OutputCallback,
+    interpolate_shell_template,
 };
 use super::{
     HostFileSystem, MAX_RESULT, PathMapper, WorkspaceFolder, clip, clip_inline,
@@ -355,6 +356,33 @@ impl FileReadTracker {
         }
     }
 
+    /// Refreshes recorded disk stamps for all currently tracked files (clearing cached read ranges)
+    /// after the agent's own `bash` command completes, so self-inflicted shell edits or formatters
+    /// do not trigger spurious stale-file bounces on subsequent `edit` calls while external edits
+    /// between calls remain guarded.
+    pub fn refresh_all_tracked_from_disk(&self) {
+        let paths: Vec<PathBuf> = self
+            .files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        for path in paths {
+            let Ok(bytes) = read_bounded_file_bytes_opt(&path) else {
+                continue;
+            };
+            let stamp = FileStamp::of(&bytes);
+            let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tracked) = guard.get_mut(&path)
+                && tracked.stamp != stamp
+            {
+                tracked.stamp = stamp;
+                tracked.ranges.clear();
+            }
+        }
+    }
+
     /// Clears cached read ranges across all tracked files while keeping content fingerprints
     /// intact (call after Stage 1 pruning or Stage 2 compaction evicts earlier tool outputs).
     pub fn clear_read_ranges(&self) {
@@ -519,6 +547,8 @@ pub struct Workspace {
     /// When `true`, exposes only the `bash` tool (minimal context mode) and refuses other
     /// built-in workspace tools even if invoked directly.
     bash_only: bool,
+    /// Maximum explicit `timeout` (seconds) accepted by `bash` (`MAX_TIMEOUT` = 600 by default).
+    max_bash_timeout: u64,
     /// Lazily cached tool schemas so every tool call can reuse parameter schemas without
     /// rebuilding the full OpenAI tool definitions JSON array.
     cached_defs: OnceLock<Vec<Value>>,
@@ -571,6 +601,7 @@ impl Workspace {
             fallback_secret_masker: OnceLock::new(),
             edits,
             bash_only: false,
+            max_bash_timeout: MAX_TIMEOUT,
             cached_defs: OnceLock::new(),
         })
     }
@@ -579,6 +610,13 @@ impl Workspace {
     /// structured file tools (`read`, `glob`, `grep`, `write`, `edit`, `lsp`).
     pub fn with_bash_only(mut self, bash_only: bool) -> Self {
         self.bash_only = bash_only;
+        self.cached_defs = OnceLock::new();
+        self
+    }
+
+    /// Configures the upper bound for explicit `bash(timeout: ...)` requests (`1..=3600`s).
+    pub fn with_max_bash_timeout(mut self, secs: u64) -> Self {
+        self.max_bash_timeout = secs.clamp(1, MAX_CONFIGURABLE_TIMEOUT);
         self.cached_defs = OnceLock::new();
         self
     }
@@ -805,6 +843,7 @@ impl Workspace {
                 }
             })
         };
+        let timeout_desc = format!("Secs (1..{})", self.max_bash_timeout);
         if self.bash_only {
             let mut tools = Vec::new();
             if let Some(runner) = &self.runner {
@@ -824,7 +863,8 @@ impl Workspace {
                     &desc,
                     json!({
                         "command": { "type": "string" },
-                        "timeout": { "type": "integer", "description": "Secs (1..600)" }
+                        "description": { "type": "string", "description": "Short summary" },
+                        "timeout": { "type": "integer", "description": timeout_desc }
                     }),
                     &["command"],
                 ));
@@ -834,22 +874,22 @@ impl Workspace {
         let mut tools = vec![
             tool(
                 "read",
-                "Read file (text/image), batch (`paths`), dir, or symbol outline (`outline: true`).",
+                "Read file/dir, batch (`paths`), or symbol outline (`outline: true`).",
                 json!({
                     "path": { "type": "string" },
-                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Batch multiple files" },
+                    "paths": { "type": "array", "items": { "type": "string" } },
                     "offset": { "type": "integer", "description": "1-based line" },
                     "limit": { "type": "integer" },
                     "outline": { "type": "boolean" },
-                    "line_numbers": { "type": "boolean", "description": "Prefix line nums" },
-                    "full_lines": { "type": "boolean", "description": "No line clip" },
-                    "force": { "type": "boolean", "description": "Skip dedup" }
+                    "line_numbers": { "type": "boolean" },
+                    "full_lines": { "type": "boolean" },
+                    "force": { "type": "boolean" }
                 }),
                 &[],
             ),
             tool(
                 "glob",
-                "Find files by glob (e.g. `**/*.rs`). Respects .gitignore.",
+                "Find files by glob (`**/*.rs`). Respects .gitignore.",
                 json!({
                     "pattern": { "type": "string" },
                     "path": { "type": "string" }
@@ -868,7 +908,7 @@ impl Workspace {
                     "case_insensitive": { "type": "boolean" },
                     "context": { "type": "integer", "description": "0..10" },
                     "files_only": { "type": "boolean" },
-                    "offset": { "type": "integer", "description": "0-based skip" }
+                    "offset": { "type": "integer" }
                 }),
                 &["pattern"],
             ),
@@ -980,8 +1020,9 @@ impl Workspace {
                 &desc,
                 json!({
                     "command": { "type": "string" },
+                    "description": { "type": "string", "description": "Short summary" },
                     "cwd": { "type": "string" },
-                    "timeout": { "type": "integer", "description": "Secs (1..600)" },
+                    "timeout": { "type": "integer", "description": timeout_desc },
                     "background": { "type": "boolean" },
                     "bg": { "type": "string", "description": "`list|output:<id>|wait:<id>|stop:<id>`" }
                 }),
@@ -3255,7 +3296,7 @@ impl Workspace {
         let explicit_timeout = args.get("timeout").and_then(Value::as_u64);
         let timeout = explicit_timeout
             .unwrap_or(DEFAULT_TIMEOUT)
-            .clamp(1, MAX_TIMEOUT);
+            .clamp(1, self.max_bash_timeout);
         let timeout_dur = Duration::from_secs(timeout);
         if explicit_timeout.is_none()
             && let Some(idle_timeout) = self.idle_background_timeout
@@ -3276,6 +3317,7 @@ impl Workspace {
                     if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
                         record_git_bash_changes(self.main(), snap, ckpt).await;
                     }
+                    self.read_tracker.refresh_all_tracked_from_disk();
                     output.output = super::compact_command_output(&output.output);
                     return Ok(output.format());
                 }
@@ -3314,6 +3356,7 @@ impl Workspace {
                     if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
                         record_git_bash_changes(self.main(), snap, ckpt).await;
                     }
+                    self.read_tracker.refresh_all_tracked_from_disk();
                     return Err(err);
                 }
             }
@@ -3324,6 +3367,7 @@ impl Workspace {
         if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
             record_git_bash_changes(self.main(), snap, ckpt).await;
         }
+        self.read_tracker.refresh_all_tracked_from_disk();
         let mut output = res?;
         output.output = super::compact_command_output(&output.output);
         Ok(output.format())

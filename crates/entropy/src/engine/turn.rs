@@ -2309,6 +2309,10 @@ async fn run_turn_inner(
                     for (offset, (call, (executed, mut result))) in
                         slice.iter().zip(results).enumerate()
                     {
+                        let is_final = run_end == total_calls
+                            && offset + 1 == slice.len()
+                            && !*stopped.borrow()
+                            && pending_steers.is_empty();
                         attach_tool_result_nudges(
                             &mut doom_guard,
                             sink.as_ref(),
@@ -2316,15 +2320,32 @@ async fn run_turn_inner(
                             call,
                             &mut result,
                             executed,
-                            run_end == total_calls
-                                && offset + 1 == slice.len()
-                                && !*stopped.borrow()
-                                && pending_steers.is_empty(),
+                            is_final,
                             step,
                             effective_max_steps,
                             &mut soft_step_nudged,
                             &mut final_step_nudged,
                         );
+                        if cfg.resource_meter
+                            && is_final
+                            && let Some(meter) = format_resource_meter(
+                                recovery.last_reported_prompt_tokens.unwrap_or(0),
+                                budget.context_window,
+                                reply.usage.map(|u| u.prompt_tokens).unwrap_or(0),
+                                reply.usage.map(|u| u.cached_tokens).unwrap_or(0),
+                                metrics_guard.started.elapsed(),
+                                crate::models::estimate_cost_usd(
+                                    &metrics_guard.model,
+                                    &metrics_guard.completions_url,
+                                    metrics_guard.prompt_tokens,
+                                    metrics_guard.completion_tokens,
+                                    metrics_guard.cached_tokens,
+                                    metrics_guard.cache_write_tokens,
+                                ),
+                            )
+                        {
+                            crate::attachments::append_tool_result_note(&mut result, &meter);
+                        }
                         let mut tool_msg = crate::attachments::build_tool_message(&call.id, &result);
                         secret_masker.mask_tool_message(&mut tool_msg);
                         batch_msgs.push(tool_msg);
@@ -2444,6 +2465,10 @@ async fn run_turn_inner(
                     for (offset, (call, (executed, mut result))) in
                         slice.iter().zip(results).enumerate()
                     {
+                        let is_final = run_end == total_calls
+                            && offset + 1 == slice.len()
+                            && !*stopped.borrow()
+                            && pending_steers.is_empty();
                         attach_tool_result_nudges(
                             &mut doom_guard,
                             sink.as_ref(),
@@ -2451,15 +2476,32 @@ async fn run_turn_inner(
                             call,
                             &mut result,
                             executed,
-                            run_end == total_calls
-                                && offset + 1 == slice.len()
-                                && !*stopped.borrow()
-                                && pending_steers.is_empty(),
+                            is_final,
                             step,
                             effective_max_steps,
                             &mut soft_step_nudged,
                             &mut final_step_nudged,
                         );
+                        if cfg.resource_meter
+                            && is_final
+                            && let Some(meter) = format_resource_meter(
+                                recovery.last_reported_prompt_tokens.unwrap_or(0),
+                                budget.context_window,
+                                reply.usage.map(|u| u.prompt_tokens).unwrap_or(0),
+                                reply.usage.map(|u| u.cached_tokens).unwrap_or(0),
+                                metrics_guard.started.elapsed(),
+                                crate::models::estimate_cost_usd(
+                                    &metrics_guard.model,
+                                    &metrics_guard.completions_url,
+                                    metrics_guard.prompt_tokens,
+                                    metrics_guard.completion_tokens,
+                                    metrics_guard.cached_tokens,
+                                    metrics_guard.cache_write_tokens,
+                                ),
+                            )
+                        {
+                            crate::attachments::append_tool_result_note(&mut result, &meter);
+                        }
                         let mut tool_msg = crate::attachments::build_tool_message(&call.id, &result);
                         secret_masker.mask_tool_message(&mut tool_msg);
                         batch_msgs.push(tool_msg);
@@ -2727,6 +2769,7 @@ async fn run_turn_inner(
                 crate::attachments::append_tool_result_note(&mut result, &diag);
             }
 
+            let is_final = idx + 1 == total_calls && !*stopped.borrow() && pending_steers.is_empty();
             attach_tool_result_nudges(
                 &mut doom_guard,
                 sink.as_ref(),
@@ -2734,12 +2777,32 @@ async fn run_turn_inner(
                 call,
                 &mut result,
                 executed,
-                idx + 1 == total_calls && !*stopped.borrow() && pending_steers.is_empty(),
+                is_final,
                 step,
                 effective_max_steps,
                 &mut soft_step_nudged,
                 &mut final_step_nudged,
             );
+            if cfg.resource_meter
+                && is_final
+                && let Some(meter) = format_resource_meter(
+                    recovery.last_reported_prompt_tokens.unwrap_or(0),
+                    budget.context_window,
+                    reply.usage.map(|u| u.prompt_tokens).unwrap_or(0),
+                    reply.usage.map(|u| u.cached_tokens).unwrap_or(0),
+                    metrics_guard.started.elapsed(),
+                    crate::models::estimate_cost_usd(
+                        &metrics_guard.model,
+                        &metrics_guard.completions_url,
+                        metrics_guard.prompt_tokens,
+                        metrics_guard.completion_tokens,
+                        metrics_guard.cached_tokens,
+                        metrics_guard.cache_write_tokens,
+                    ),
+                )
+            {
+                crate::attachments::append_tool_result_note(&mut result, &meter);
+            }
 
             let mut tool_msg = crate::attachments::build_tool_message(&call.id, &result);
             secret_masker.mask_tool_message(&mut tool_msg);
@@ -2946,6 +3009,62 @@ fn attach_tool_result_nudges(
             text: notice,
         });
     }
+}
+
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.2}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 10_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else if tokens >= 1_000 {
+        if tokens.is_multiple_of(1_000) {
+            format!("{}k", tokens / 1_000)
+        } else {
+            format!("{:.1}k", tokens as f64 / 1_000.0)
+        }
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Formats a compact, append-only resource meter footer for the final tool result of a step
+/// (never mutating earlier messages, preserving KV-cache prefix byte-identity).
+pub(crate) fn format_resource_meter(
+    used_tokens: u64,
+    context_window: u64,
+    step_prompt_tokens: u64,
+    step_cached_tokens: u64,
+    elapsed: Duration,
+    cost_usd: Option<f64>,
+) -> Option<String> {
+    if used_tokens == 0 || context_window == 0 {
+        return None;
+    }
+    let pct = ((used_tokens as f64 / context_window as f64) * 100.0).round() as u64;
+    let mut parts = vec![format!(
+        "ctx: {}/{} ({pct}%)",
+        format_compact_tokens(used_tokens),
+        format_compact_tokens(context_window),
+    )];
+    if step_prompt_tokens > 0 && step_cached_tokens > 0 {
+        let cache_pct = ((step_cached_tokens.min(step_prompt_tokens) as f64
+            / step_prompt_tokens as f64)
+            * 100.0)
+            .round() as u64;
+        parts.push(format!("cache: {cache_pct}%"));
+    }
+    let secs = elapsed.as_secs();
+    if secs >= 60 {
+        parts.push(format!("{}m{:02}s", secs / 60, secs % 60));
+    } else {
+        parts.push(format!("{secs}s"));
+    }
+    if let Some(cost) = cost_usd
+        && cost >= 0.005
+    {
+        parts.push(format!("${cost:.2}"));
+    }
+    Some(format!("\n[{}]", parts.join(" · ")))
 }
 
 pub(crate) fn ensure_unique_call_ids_in_messages(messages: &[Value], calls: &mut [ToolCall]) {
@@ -3640,6 +3759,35 @@ mod tests {
             detect_goal_marker("Blocked even if mentioning <goal_complete>: [GOAL_BLOCKED]"),
             GoalMarker::Blocked
         );
+    }
+
+    #[test]
+    fn format_resource_meter_emits_compact_append_only_footer() {
+        assert_eq!(
+            format_resource_meter(0, 24_576, 0, 0, Duration::from_secs(5), None),
+            None
+        );
+        let local = format_resource_meter(
+            14_200,
+            24_000,
+            14_000,
+            13_160,
+            Duration::from_secs(42),
+            None,
+        )
+        .unwrap();
+        assert_eq!(local, "\n[ctx: 14.2k/24.0k (59%) · cache: 94% · 42s]");
+
+        let cloud = format_resource_meter(
+            85_000,
+            200_000,
+            80_000,
+            0,
+            Duration::from_secs(125),
+            Some(0.14),
+        )
+        .unwrap();
+        assert_eq!(cloud, "\n[ctx: 85.0k/200.0k (43%) · 2m05s · $0.14]");
     }
 }
 

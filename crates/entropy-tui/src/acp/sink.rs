@@ -1044,6 +1044,13 @@ fn format_tool_title_value(name: &str, args: &Value) -> String {
         "bash" => {
             if let Some(bg) = args["bg"].as_str().filter(|s| !s.trim().is_empty()) {
                 format!("Background job `{bg}`")
+            } else if let Some(desc) = args["description"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let short: String = desc.chars().take(72).collect();
+                if args["background"].as_bool().unwrap_or(false) {
+                    format!("Run background: {short}")
+                } else {
+                    short
+                }
             } else {
                 let cmd = args["command"].as_str().unwrap_or("");
                 let short: String = cmd.chars().take(72).collect();

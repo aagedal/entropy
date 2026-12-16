@@ -82,6 +82,13 @@ pub(crate) fn summarize_tool_args(name: &str, raw_args: &str) -> String {
         "bash" => {
             if let Some(bg) = args["bg"].as_str().filter(|s| !s.trim().is_empty()) {
                 format!("bg {bg}")
+            } else if let Some(desc) = args["description"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let short = truncate_inline(desc, 86);
+                if args["background"].as_bool().unwrap_or(false) {
+                    format!("& {short}")
+                } else {
+                    short
+                }
             } else {
                 let cmd = truncate_inline(args["command"].as_str().unwrap_or(""), 86);
                 if args["background"].as_bool().unwrap_or(false) {

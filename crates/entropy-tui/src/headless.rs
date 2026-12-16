@@ -276,8 +276,9 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         bail!("{msg}");
     }
     let sandbox = config.sandbox_mode().unwrap_or(SandboxMode::Off);
-    let minimal_context =
-        config.minimal_context == Some(true) && capabilities.bash && capabilities.edits;
+    let minimal_context = config.effective_minimal_context(connection.profile.as_deref(), None)
+        && capabilities.bash
+        && capabilities.edits;
     let mcp = if minimal_context {
         None
     } else {

@@ -581,6 +581,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if cli.minimal {
         config.minimal_context = Some(true);
+        for prof in config.profiles.values_mut() {
+            prof.minimal_context = None;
+        }
     }
     if let Some(mode) = cli.edit_mode {
         config.edit_mode = Some(mode.into());
@@ -600,8 +603,11 @@ async fn main() -> anyhow::Result<()> {
         cli.think.map(Into::into),
     )
     .with_stream_idle_timeout_override(cli.stream_idle_timeout);
-    let minimal_active =
-        config.minimal_context == Some(true) && !cli.plan && !cli.no_bash && !cli.no_edits;
+    let minimal_active = (cli.minimal
+        || config.effective_minimal_context(spec.profile.as_deref(), spec.provider.as_deref()))
+        && !cli.plan
+        && !cli.no_bash
+        && !cli.no_edits;
     let base_approvals: ApprovalPolicy = cli
         .approvals
         .map(Into::into)
@@ -989,6 +995,7 @@ pub(crate) fn build_turn_config_with_host(
         .with_edit_mode(config.edit_mode.unwrap_or_default())
         .with_secret_env_vars(config_secret_env_vars.clone())
         .with_direct_secrets(config_direct_secrets.clone())
+        .with_max_bash_timeout(config.effective_max_bash_timeout_secs())
         .with_bash_only(minimal_context);
     if let Some(host_fs) = host.host_fs {
         workspace = workspace.with_host_fs(host_fs);
@@ -1155,6 +1162,7 @@ pub(crate) fn build_turn_config_with_host(
         hooks,
         compaction: config.compaction.clone(),
         minimal_context,
+        resource_meter: config.resource_meter_enabled(),
         max_steps: MAX_STEPS,
     })
 }

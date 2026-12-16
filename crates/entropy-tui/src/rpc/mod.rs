@@ -819,7 +819,9 @@ where
                         )
                         .with_compaction_buffer(cfg.config.compaction.buffer.as_deref());
                         let active = context::active_messages(&chat);
-                        let minimal_context = cfg.config.minimal_context == Some(true)
+                        let minimal_context = cfg
+                            .config
+                            .effective_minimal_context(cfg.connection.profile.as_deref(), None)
                             && cfg.capabilities.bash
                             && cfg.capabilities.edits;
                         let discovered_skills = if minimal_context {
@@ -1777,7 +1779,9 @@ fn spawn_rpc_turn(
         workspace_trusted: cfg.workspace_trusted,
         goal: chat.goal.clone(),
         pending_mcp,
-        minimal_context: cfg.config.minimal_context == Some(true)
+        minimal_context: cfg
+            .config
+            .effective_minimal_context(cfg.connection.profile.as_deref(), None)
             && cfg.capabilities.bash
             && cfg.capabilities.edits,
     };

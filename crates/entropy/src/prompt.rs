@@ -736,7 +736,8 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
     let mut prompt = if cfg.minimal_context {
         format!(
             "You are Entropy, a coding agent working on \"{name}\" in minimal context (bash-only) mode. \
-             Use `bash` to inspect, search, edit, and verify files directly. Combine related shell operations when practical, make focused changes, and verify when possible. Keep replies concise.\n\n\
+             Use `bash` to inspect, search, edit, and verify files directly. Combine related shell operations when practical, make focused changes, and verify edge cases when possible. \
+             Oversized outputs offload to a temp file path shown in the result; commands silent for 45s without an explicit `timeout` auto-background; a `[ctx: ...]` footer reports context usage, cache hit rate, and elapsed time. Keep replies concise.\n\n\
              Main folder: {main}\n",
             name = cfg.project_name,
             main = cfg.display_main,
@@ -745,7 +746,7 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
         format!(
             "You are Entropy, a coding agent working on \"{name}\". \
              For greetings or simple questions, reply directly without calling tools. \
-             For coding tasks, inspect relevant code before editing, make focused changes, and verify when possible. Keep replies concise.\n\n\
+             For coding tasks, inspect relevant code before editing, make focused changes, and verify edge cases when possible. Keep replies concise.\n\n\
              Main folder: {main}\n",
             name = cfg.project_name,
             main = cfg.display_main,
@@ -774,20 +775,21 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
 
     if !cfg.minimal_context {
         prompt.push('\n');
-        match (cfg.edits, cfg.subagents) {
-            (true, true) => prompt.push_str(
-                "Batch independent tool calls in parallel, multi-file reads via `read(paths: [...])`, and same-file edits in one `edit` (`edits` array). Use `grep` for targeted lookups, `read(outline: true)` on directories/files for broad surveys, and `subagent` for deep multi-file traces so raw reads stay out of main context.\n",
-            ),
-            (true, false) => prompt.push_str(
-                "Batch independent tool calls in parallel, multi-file reads via `read(paths: [...])`, and same-file edits in one `edit` (`edits` array).\n",
-            ),
-            (false, true) => prompt.push_str(
-                "Batch independent tool calls in parallel and multi-file reads via `read(paths: [...])`; use `grep` for targeted lookups, `read(outline: true)` on directories/files for broad surveys, and `subagent` for deep multi-file traces so raw reads stay out of main context.\n",
-            ),
-            (false, false) => prompt.push_str(
-                "Batch independent tool calls in parallel and multi-file reads via `read(paths: [...])`.\n",
-            ),
+        let mut caps: Vec<&str> = vec![
+            "batch independent tool calls in parallel",
+            "read multiple files via `read(paths: [...])`",
+        ];
+        if cfg.edits {
+            caps.push("apply multiple hunks in one `edit` (`edits` array)");
         }
+        if cfg.commands {
+            caps.push("run scripts or edge-case checks via `bash`");
+        }
+        if cfg.subagents {
+            caps.push("delegate broad read-only surveys to `subagent`");
+        }
+        let last = caps.pop().unwrap();
+        prompt.push_str(&format!("You can {}, and {last}.\n", caps.join(", ")));
     }
 
     if !cfg.edits && !cfg.commands {
@@ -985,9 +987,8 @@ mod tests {
         assert!(p.contains("Also read-only: /a/docs"));
         assert!(p.contains("`edit`") && !p.contains("`bash`"));
         assert!(
-            p.contains("Batch independent tool calls in parallel")
-                && p.contains("same-file edits")
-                && p.contains("read(outline: true)")
+            p.contains("batch independent tool calls in parallel")
+                && p.contains("`edit` (`edits` array)")
                 && p.contains("subagent")
         );
         assert!(p.contains("Run `cargo test` before finishing."));
