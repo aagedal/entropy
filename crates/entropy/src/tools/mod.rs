@@ -20,7 +20,10 @@ pub(crate) use process::apply_noninteractive_env;
 pub(crate) use process::interpolate_shell_template;
 #[cfg(unix)]
 pub(crate) use process::shell_single_quote;
-pub(crate) use process::{kill_process_group, spawn_tokio_command};
+pub(crate) use process::{
+    bash_output_has_failure_footer, is_bash_failure_status_line, kill_process_group,
+    spawn_tokio_command,
+};
 pub use process::{
     BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry,
     DEFAULT_IDLE_BACKGROUND_SECS, DEFAULT_TIMEOUT, ForegroundOutcome, LocalShellRunner,

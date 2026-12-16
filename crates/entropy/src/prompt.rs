@@ -576,7 +576,7 @@ pub async fn distill_project_memory(
     user.push_str("Recent session transcript:\n");
     user.push_str(&transcript);
 
-    let client = crate::wire::http_client();
+    let client = crate::wire::short_http_client_for_endpoint(endpoint);
     let raw = crate::wire::complete_text(&client, endpoint, system, &user, 350, Some(0.1)).await?;
     let bullets = parse_learned_memory_bullets(&raw);
     let root_for_save = workspace_root.to_path_buf();

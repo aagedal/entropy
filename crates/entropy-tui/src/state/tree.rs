@@ -241,13 +241,6 @@ fn visit_tree<'a>(
     }
 }
 
-pub fn filtered_sessions<'a>(items: &'a [ChatSummary], filter: &str) -> Vec<&'a ChatSummary> {
-    build_session_tree(items, filter)
-        .into_iter()
-        .map(|row| row.summary)
-        .collect()
-}
-
 pub fn filtered_providers<'a>(
     items: &'a [ProviderOption],
     filter: &str,

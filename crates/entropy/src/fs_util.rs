@@ -2,7 +2,7 @@
 //! and symlink TOCTOU races), bounded reads, and atomic private file writes.
 
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Opens `path` for reading without blocking on FIFOs (`O_NONBLOCK` on Unix), verifies via
 /// `fstat` that the opened descriptor is a regular file, and clears `O_NONBLOCK`.
@@ -142,9 +142,46 @@ pub(crate) fn read_bounded_utf8(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-/// Ensures `dir` exists with owner-only (`0o700`) permissions on Unix.
+/// Strips the Windows verbatim `\\?\` / `\\?\UNC\` prefix from canonicalized paths so they can
+/// safely be joined with forward-slash relative paths (e.g. from Git) or passed to external tools.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub(crate) fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// Joins a Git forward-slash relative path onto `root`, normalizing separators on Windows so
+/// paths remain valid even when `root` uses verbatim/backslash form.
+#[allow(dead_code)]
+pub(crate) fn join_git_rel_path(root: &Path, rel: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        root.join(rel.replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        root.join(rel)
+    }
+}
+
+/// Ensures `dir` exists with owner-only (`0o700`) permissions on Unix when newly created.
 #[allow(dead_code)]
 pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let existed = std::fs::symlink_metadata(dir).is_ok();
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -154,7 +191,7 @@ pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
     }
     builder.create(dir)?;
     #[cfg(unix)]
-    {
+    if !existed {
         use std::os::unix::fs::PermissionsExt as _;
         if let Ok(meta) = std::fs::symlink_metadata(dir)
             && !meta.file_type().is_symlink()
@@ -230,6 +267,16 @@ pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::io::Result
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
+    }
+
+    #[cfg(windows)]
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
     }
 
     if let Err(err) = std::fs::rename(&tmp, path) {

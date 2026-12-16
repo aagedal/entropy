@@ -954,13 +954,10 @@ fn extract_normalized_error_signature(tool: &str, result: &str) -> Option<String
         return normalize_error_line(first);
     }
 
-    // For `bash`, treat non-zero exit codes or explicit `Error:` results as failures.
-    let is_failure = trimmed.starts_with("Error:")
-        || trimmed.lines().rev().take(3).any(|line| {
-            let l = line.trim().to_ascii_lowercase();
-            (l.starts_with("(exit code ") && !l.starts_with("(exit code 0)"))
-                || l.contains("killed by a signal")
-        });
+    // For `bash`, treat non-zero exit codes, signal kills, timeouts, or explicit `Error:` results
+    // as failures.
+    let is_failure =
+        trimmed.starts_with("Error:") || crate::tools::bash_output_has_failure_footer(trimmed);
     if !is_failure {
         return None;
     }

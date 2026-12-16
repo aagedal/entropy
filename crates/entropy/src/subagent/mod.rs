@@ -3296,17 +3296,9 @@ async fn stream_subagent_reply_with_options(
 }
 
 /// Returns `true` when `bash` tool output ends with a non-zero exit marker such as
-/// `(exit code 1)` or `(timed out ...)`.
+/// `(exit code 1)`, `(no output, exit code 1)`, `(killed by a signal)`, or `(timed out ...)`.
 fn has_nonzero_exit_code(output: &str) -> bool {
-    let trimmed = output.trim_end();
-    if let Some(pos) = trimmed.rfind("(exit code ") {
-        let rest = &trimmed[pos + "(exit code ".len()..];
-        if let Some(end) = rest.find(')') {
-            let code_str = rest[..end].trim();
-            return code_str != "0" && !code_str.is_empty();
-        }
-    }
-    trimmed.ends_with("timed out)")
+    crate::tools::bash_output_has_failure_footer(output)
 }
 
 #[cfg(test)]

@@ -1418,15 +1418,20 @@ fn parse_token_response(
 }
 
 fn oauth_refresh_async_lock(server_url: &str) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    use std::sync::Weak;
+    static LOCKS: OnceLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let key = McpTokenStore::canonical_key(server_url);
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(
-        guard
-            .entry(key)
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-    )
+    if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if guard.len() >= 256 {
+        guard.retain(|_, v| v.strong_count() > 0);
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(key, Arc::downgrade(&lock));
+    lock
 }
 
 /// Loads a valid token from `store_path` for `server_url`, transparently refreshing it if expired.

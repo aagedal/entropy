@@ -116,11 +116,10 @@ pub fn build_responses_request_with_options(
             let func = t.get("function")?;
             let name = func.get("name")?.as_str()?;
             let description = func.get("description").and_then(Value::as_str).unwrap_or("");
-            let raw_parameters = func
-                .get("parameters")
-                .cloned()
-                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-            let parameters = sanitize_responses_schema(&raw_parameters);
+            let parameters = match func.get("parameters") {
+                Some(raw_parameters) => sanitize_responses_schema(raw_parameters),
+                None => json!({ "type": "object", "properties": {} }),
+            };
             Some(json!({
                 "type": "function",
                 "name": name,

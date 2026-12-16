@@ -522,7 +522,8 @@ pub async fn repo_root_for(dir: &Path) -> Option<PathBuf> {
         return None;
     }
     let path = PathBuf::from(raw);
-    Some(tokio::fs::canonicalize(&path).await.unwrap_or(path))
+    let canon = tokio::fs::canonicalize(&path).await.unwrap_or(path);
+    Some(crate::fs_util::strip_windows_verbatim_prefix(canon))
 }
 
 impl EphemeralWorktree {
@@ -1506,7 +1507,7 @@ fn format_untracked_file_diff(repo_root: &Path, canon_root: &Path, rel_path: &st
     use std::io::Read as _;
 
     let rel_norm = rel_path.replace('\\', "/");
-    let full = repo_root.join(rel_path);
+    let full = crate::fs_util::join_git_rel_path(repo_root, rel_path);
     let sym_meta = std::fs::symlink_metadata(&full).ok()?;
     if sym_meta.file_type().is_symlink() {
         let target = std::fs::read_link(&full).ok()?;

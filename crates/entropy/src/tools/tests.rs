@@ -4133,3 +4133,17 @@ fn bash_schema_exposes_optional_description_and_configured_max_timeout() {
     assert_eq!(props["timeout"]["description"], "Secs (1..1800)");
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn bash_failure_footer_detects_silent_exits_and_signals_without_stdout_spoofing() {
+    assert!(super::bash_output_has_failure_footer("(no output, exit code 1)"));
+    assert!(super::bash_output_has_failure_footer("(no output, killed by a signal)"));
+    assert!(super::bash_output_has_failure_footer("boom\n(killed by a signal)"));
+    assert!(super::bash_output_has_failure_footer(
+        "err\n(exit code 2)\n[ctx: 1.2k/24k (5%) · 1s]"
+    ));
+    assert!(!super::bash_output_has_failure_footer("(no output, exit code 0)"));
+    assert!(!super::bash_output_has_failure_footer(
+        "simulated stderr (exit code 1)\n(exit code 0)"
+    ));
+}

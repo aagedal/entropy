@@ -1364,8 +1364,12 @@ fn apply_indented_spans(
             out.push_str(eol);
         }
         let mut end = m.byte_end;
-        if new_norm.is_empty() && old_has_trailing_nl && text[end..].starts_with(eol) {
-            end += eol.len();
+        if new_norm.is_empty() && old_has_trailing_nl {
+            if text[end..].starts_with("\r\n") {
+                end += 2;
+            } else if text[end..].starts_with('\n') {
+                end += 1;
+            }
         }
         cursor = end;
     }
@@ -2480,5 +2484,20 @@ mod tests {
         )
         .unwrap();
         assert!(brace_out.updated.contains("if ready {\n"), "{}", brace_out.updated);
+    }
+
+    #[test]
+    fn mixed_eol_indented_deletion_does_not_leave_stray_blank_line() {
+        // Dominant EOL is `\n`, but the deleted indented line ends with `\r\n`.
+        let content = "fn main() {\n    let a = 1;\n    let drop_me = 2;\r\n    let b = 3;\n}\n";
+        let res = apply_edit(
+            "mixed.rs",
+            content,
+            "  let drop_me = 2;\n",
+            "",
+            false,
+        )
+        .unwrap();
+        assert_eq!(res.updated, "fn main() {\n    let a = 1;\n    let b = 3;\n}\n");
     }
 }

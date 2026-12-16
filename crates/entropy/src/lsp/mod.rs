@@ -1004,7 +1004,8 @@ impl LspClient {
         let access_seq = self.doc_access_seq.fetch_add(1, Ordering::Relaxed);
         let (doc_lock, evicted_docs) = {
             let mut locks = self.doc_locks.lock().unwrap_or_else(|e| e.into_inner());
-            let mut evicted: Vec<(String, DocLock)> = Vec::new();
+            let mut evicted: Vec<(String, tokio::sync::OwnedMutexGuard<Option<SyncedDocState>>)> =
+                Vec::new();
             if !locks.contains_key(&uri) && locks.len() >= MAX_TRACKED_DIAGNOSTIC_URIS {
                 let mut idle: Vec<(u64, String)> = locks
                     .iter()
@@ -1014,8 +1015,10 @@ impl LspClient {
                 idle.sort_unstable_by_key(|(seq, _)| *seq);
                 let evict_count = (locks.len() / 4).max(1).min(idle.len());
                 for (_, old_uri) in idle.into_iter().take(evict_count) {
-                    if let Some((_, old_lock)) = locks.remove(&old_uri) {
-                        evicted.push((old_uri, old_lock));
+                    if let Some((_, old_lock)) = locks.get(&old_uri)
+                        && let Ok(owned_guard) = Arc::clone(old_lock).try_lock_owned()
+                    {
+                        evicted.push((old_uri, owned_guard));
                     }
                 }
             }
@@ -1025,17 +1028,27 @@ impl LspClient {
             entry.0 = access_seq;
             (Arc::clone(&entry.1), evicted)
         };
-        for (old_uri, old_lock) in evicted_docs {
-            if let Ok(guard) = old_lock.try_lock()
-                && guard.is_some()
-            {
+        for (old_uri, mut old_guard) in evicted_docs {
+            if old_guard.is_some() {
                 let _ = self
                     .notify(
                         "textDocument/didClose",
                         json!({ "textDocument": { "uri": old_uri } }),
                     )
                     .await;
+                *old_guard = None;
             }
+            let mut locks = self.doc_locks.lock().unwrap_or_else(|e| e.into_inner());
+            // Remove the entry only if no concurrent task acquired a clone of this lock while
+            // `didClose` was in flight (`locks` + `old_guard` == 2 strong references).
+            if locks
+                .get(&old_uri)
+                .is_some_and(|(_, lock)| Arc::strong_count(lock) == 2)
+            {
+                locks.remove(&old_uri);
+            }
+            drop(locks);
+            drop(old_guard);
         }
         let mut doc_state = doc_lock.lock().await;
         let prev_rev = self.revision_of(&uri);
@@ -2516,6 +2529,8 @@ pub fn format_lsp_workspace_symbols(
     out
 }
 
+const MAX_LSP_NESTING_DEPTH: usize = 32;
+
 /// Formats normalized [`LspSymbol`]s into a compact, token-efficient indented outline capped by
 /// `byte_budget`.
 pub fn format_lsp_symbols(symbols: &[LspSymbol], byte_budget: usize) -> String {
@@ -2526,6 +2541,9 @@ pub fn format_lsp_symbols(symbols: &[LspSymbol], byte_budget: usize) -> String {
         out: &mut String,
         omitted: &mut usize,
     ) {
+        if depth > MAX_LSP_NESTING_DEPTH {
+            return;
+        }
         let indent = "  ".repeat(depth.min(4));
         for sym in items {
             let range = if sym.end_line > sym.start_line {
@@ -2542,18 +2560,24 @@ pub fn format_lsp_symbols(symbols: &[LspSymbol], byte_budget: usize) -> String {
                 .unwrap_or_default();
             let line = format!("{indent}{range} {} {}{detail}\n", sym.kind, sym.name);
             if !out.is_empty() && out.len() + line.len() > budget {
-                *omitted += 1 + count_symbols(&sym.children);
+                *omitted += 1 + count_symbols(&sym.children, depth + 1);
                 continue;
             }
             out.push_str(&line);
-            if !sym.children.is_empty() {
+            if !sym.children.is_empty() && depth < MAX_LSP_NESTING_DEPTH {
                 write_rec(&sym.children, depth + 1, budget, out, omitted);
             }
         }
     }
 
-    fn count_symbols(items: &[LspSymbol]) -> usize {
-        items.iter().map(|s| 1 + count_symbols(&s.children)).sum()
+    fn count_symbols(items: &[LspSymbol], depth: usize) -> usize {
+        if depth > MAX_LSP_NESTING_DEPTH {
+            return 0;
+        }
+        items
+            .iter()
+            .map(|s| 1 + count_symbols(&s.children, depth + 1))
+            .sum()
     }
 
     let mut out = String::new();
@@ -2825,7 +2849,10 @@ fn parse_lsp_hover(val: &Value) -> Option<String> {
     let contents = val.get("contents")?;
     let mut parts: Vec<String> = Vec::new();
 
-    fn collect(item: &Value, out: &mut Vec<String>) {
+    fn collect(item: &Value, depth: usize, out: &mut Vec<String>) {
+        if depth > MAX_LSP_NESTING_DEPTH {
+            return;
+        }
         if let Some(s) = item.as_str() {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
@@ -2833,7 +2860,7 @@ fn parse_lsp_hover(val: &Value) -> Option<String> {
             }
         } else if let Some(arr) = item.as_array() {
             for elem in arr {
-                collect(elem, out);
+                collect(elem, depth + 1, out);
             }
         } else if let Some(obj) = item.as_object()
             && let Some(val_str) = obj.get("value").and_then(Value::as_str)
@@ -2851,7 +2878,7 @@ fn parse_lsp_hover(val: &Value) -> Option<String> {
         }
     }
 
-    collect(contents, &mut parts);
+    collect(contents, 0, &mut parts);
     let joined = parts.join("\n\n");
     let trimmed = joined.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -3236,7 +3263,10 @@ fn parse_workspace_symbols_with_raw(
 }
 
 fn parse_document_symbols(val: &Value) -> Vec<LspSymbol> {
-    fn parse_one(item: &Value) -> Option<LspSymbol> {
+    fn parse_one(item: &Value, depth: usize) -> Option<LspSymbol> {
+        if depth > MAX_LSP_NESTING_DEPTH {
+            return None;
+        }
         let name = item["name"].as_str()?.trim();
         if name.is_empty() {
             return None;
@@ -3263,11 +3293,18 @@ fn parse_document_symbols(val: &Value) -> Vec<LspSymbol> {
         )
         .unwrap_or(u32::MAX)
         .saturating_add(1);
-        let children = item
-            .get("children")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(parse_one).collect())
-            .unwrap_or_default();
+        let children = if depth < MAX_LSP_NESTING_DEPTH {
+            item.get("children")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|child| parse_one(child, depth + 1))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         Some(LspSymbol {
             name: name.to_string(),
@@ -3282,7 +3319,7 @@ fn parse_document_symbols(val: &Value) -> Vec<LspSymbol> {
     let Some(arr) = val.as_array() else {
         return Vec::new();
     };
-    arr.iter().filter_map(parse_one).collect()
+    arr.iter().filter_map(|item| parse_one(item, 0)).collect()
 }
 
 fn parse_lsp_locations(

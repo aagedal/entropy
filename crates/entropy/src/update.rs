@@ -667,12 +667,18 @@ pub async fn check_for_update_with_endpoints(
     force_refresh: bool,
 ) -> anyhow::Result<UpdateCheckResult> {
     let current_ver = parse_semver(current_version)?;
-    let install_method = detect_install_method(exe_path);
+    let exe_owned = exe_path.to_path_buf();
+    let cache_owned = (!force_refresh).then(|| cache_path.map(Path::to_path_buf)).flatten();
+    let (install_method, cached_opt) = tokio::task::spawn_blocking(move || {
+        let method = detect_install_method(&exe_owned);
+        let cached = cache_owned.as_deref().and_then(load_update_cache);
+        (method, cached)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("update pre-check task failed: {e}"))?;
     let now = now_epoch_secs();
 
-    if !force_refresh
-        && let Some(path) = cache_path
-        && let Some(cached) = load_update_cache(path)
+    if let Some(cached) = cached_opt
         && now
             .checked_sub(cached.checked_at_epoch_secs)
             .is_some_and(|age| age < ttl_secs)
@@ -695,16 +701,15 @@ pub async fn check_for_update_with_endpoints(
         fetch_release_metadata(&client, endpoints, None).await?;
 
     if let Some(path) = cache_path {
-        save_update_cache(
-            path,
-            &CachedUpdateCheck {
-                checked_at_epoch_secs: now,
-                latest_tag: latest_tag.clone(),
-                latest_version: latest_ver.to_string(),
-                release_url: release_url.clone(),
-                release_notes: release_notes.clone(),
-            },
-        );
+        let path_owned = path.to_path_buf();
+        let entry = CachedUpdateCheck {
+            checked_at_epoch_secs: now,
+            latest_tag: latest_tag.clone(),
+            latest_version: latest_ver.to_string(),
+            release_url: release_url.clone(),
+            release_notes: release_notes.clone(),
+        };
+        let _ = tokio::task::spawn_blocking(move || save_update_cache(&path_owned, &entry)).await;
     }
 
     Ok(UpdateCheckResult {
@@ -818,16 +823,16 @@ pub async fn perform_update_with_endpoints(
         if requested_tag.is_none()
             && let Some(path) = cache_path
         {
-            save_update_cache(
-                path,
-                &CachedUpdateCheck {
-                    checked_at_epoch_secs: now_epoch_secs(),
-                    latest_tag: latest_tag.clone(),
-                    latest_version: latest_ver.to_string(),
-                    release_url: release_url.clone(),
-                    release_notes: release_notes.clone(),
-                },
-            );
+            let path_owned = path.to_path_buf();
+            let entry = CachedUpdateCheck {
+                checked_at_epoch_secs: now_epoch_secs(),
+                latest_tag: latest_tag.clone(),
+                latest_version: latest_ver.to_string(),
+                release_url: release_url.clone(),
+                release_notes: release_notes.clone(),
+            };
+            let _ =
+                tokio::task::spawn_blocking(move || save_update_cache(&path_owned, &entry)).await;
         }
         return Ok(UpdateOutcome::AlreadyUpToDate {
             current_version: current_ver.to_string(),
@@ -836,9 +841,14 @@ pub async fn perform_update_with_endpoints(
         });
     }
 
-    let resolved_exe = std::fs::canonicalize(exe_path)
-        .map(strip_windows_verbatim_path)
-        .unwrap_or_else(|_| exe_path.to_path_buf());
+    let exe_owned = exe_path.to_path_buf();
+    let resolved_exe = tokio::task::spawn_blocking(move || {
+        std::fs::canonicalize(&exe_owned)
+            .map(strip_windows_verbatim_path)
+            .unwrap_or(exe_owned)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("executable path resolution failed: {e}"))?;
     let install_method = detect_install_method_from_path(&resolved_exe);
     if !options.force
         && matches!(install_method, InstallMethod::Homebrew | InstallMethod::DevBuild)
@@ -984,16 +994,15 @@ pub async fn perform_update_with_endpoints(
     if requested_tag.is_none()
         && let Some(path) = cache_path
     {
-        save_update_cache(
-            path,
-            &CachedUpdateCheck {
-                checked_at_epoch_secs: now_epoch_secs(),
-                latest_tag: latest_tag.clone(),
-                latest_version: latest_ver.to_string(),
-                release_url: release_url.clone(),
-                release_notes,
-            },
-        );
+        let path_owned = path.to_path_buf();
+        let entry = CachedUpdateCheck {
+            checked_at_epoch_secs: now_epoch_secs(),
+            latest_tag: latest_tag.clone(),
+            latest_version: latest_ver.to_string(),
+            release_url: release_url.clone(),
+            release_notes,
+        };
+        let _ = tokio::task::spawn_blocking(move || save_update_cache(&path_owned, &entry)).await;
     }
 
     Ok(UpdateOutcome::Updated {

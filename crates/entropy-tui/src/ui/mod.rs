@@ -1323,7 +1323,11 @@ fn draw_composer(
     } else if state.plan_mode {
         (" Plan (read-only) ", c_warn())
     } else if state.minimal_context {
-        (" Minimal (bash-only · auto-run) ", c_warn())
+        if state.effective_approvals() == entropy::ApprovalPolicy::Never {
+            (" Minimal (bash-only · auto-run) ", c_warn())
+        } else {
+            (" Minimal (bash-only) ", c_warn())
+        }
     } else if has_compact_subagent_strip {
         (
             " Prompt → Entropy (main) ",
@@ -1369,7 +1373,11 @@ fn draw_composer(
         } else if state.plan_mode {
             "Ask Entropy to inspect, plan, or review…"
         } else if state.minimal_context {
-            "Minimal bash-only mode (approvals OFF; /minimal off to restore)…"
+            if state.effective_approvals() == entropy::ApprovalPolicy::Never {
+                "Minimal bash-only mode (approvals OFF; /minimal off to restore)…"
+            } else {
+                "Minimal bash-only mode (/minimal off to restore)…"
+            }
         } else {
             "Ask Entropy to inspect, edit, or run tests…"
         };

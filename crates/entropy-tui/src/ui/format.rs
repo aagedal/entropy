@@ -110,6 +110,49 @@ pub(crate) fn summarize_tool_args(name: &str, raw_args: &str) -> String {
     }
 }
 
+/// Approval-safe summary for tool calls shown in the interactive approval banner.
+///
+/// For `bash`, **always** displays the real shell command (or `bg` action) and optional `cwd`,
+/// never letting a model-supplied `description` string replace or hide the command being executed.
+pub(crate) fn summarize_tool_args_for_approval(name: &str, raw_args: &str) -> String {
+    if name == "bash" {
+        let parsed = serde_json::from_str::<Value>(raw_args).ok();
+        if let Some(bg) = parsed
+            .as_ref()
+            .and_then(|v| v["bg"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("bg {bg}");
+        }
+        let raw_cmd = entropy::extract_bash_command(raw_args);
+        let cmd_text = if raw_cmd.trim().is_empty() {
+            raw_args
+        } else {
+            raw_cmd.as_str()
+        };
+        let mut out = truncate_inline(cmd_text, 86);
+        if let Some(cwd) = parsed
+            .as_ref()
+            .and_then(|v| v["cwd"].as_str().or_else(|| v["workdir"].as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let short_cwd = truncate_inline(cwd, 32);
+            out = format!("[in {short_cwd}] {out}");
+        }
+        if parsed
+            .as_ref()
+            .and_then(|v| v["background"].as_bool())
+            .unwrap_or(false)
+        {
+            return format!("& {out}");
+        }
+        return out;
+    }
+    summarize_tool_args(name, raw_args)
+}
+
 pub(super) fn extract_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),

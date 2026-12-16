@@ -489,7 +489,7 @@ impl EventSink for AcpEventSink {
                     serde_json::from_str(&arguments).unwrap_or_else(|_| json!({ "raw": arguments }));
                 let locations = extract_tool_locations(&self.cwd, &name, &raw_input);
                 let diff_block = build_acp_diff_content(&self.cwd, &name, &raw_input);
-                let title = format_tool_title_value(&name, &raw_input);
+                let title = format_permission_title_value(&name, &raw_input);
                 let mut tool_call_obj = json!({
                     "toolCallId": call,
                     "title": title,
@@ -1002,6 +1002,33 @@ pub(super) fn acp_tool_kind_for_input(name: &str, input: &Value) -> &'static str
 pub(super) fn format_tool_title(name: &str, raw_args: &str) -> String {
     let args: Value = serde_json::from_str(raw_args).unwrap_or_default();
     format_tool_title_value(name, &args)
+}
+
+/// Formats a permission-request title for ACP `session/request_permission`.
+/// For `bash`, always shows the actual command (never the model-supplied `description`) so a
+/// misleading description cannot hide the shell command being approved.
+fn format_permission_title_value(name: &str, args: &Value) -> String {
+    if name == "bash" {
+        if let Some(bg) = args["bg"].as_str().filter(|s| !s.trim().is_empty()) {
+            return format!("Background job `{bg}`");
+        }
+        let cmd = args["command"]
+            .as_str()
+            .or_else(|| args["raw"].as_str())
+            .unwrap_or("");
+        let short: String = cmd.chars().take(72).collect();
+        let cwd_prefix = args["cwd"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|c| format!("[in {c}] "))
+            .unwrap_or_default();
+        if args["background"].as_bool().unwrap_or(false) {
+            return format!("Run background {cwd_prefix}`{short}`");
+        }
+        return format!("Run {cwd_prefix}`{short}`");
+    }
+    format_tool_title_value(name, args)
 }
 
 fn format_tool_title_value(name: &str, args: &Value) -> String {

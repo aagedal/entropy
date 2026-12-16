@@ -77,9 +77,59 @@ struct ReadRange {
     recorded_at_seq: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrackedStat {
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+}
+
+impl TrackedStat {
+    fn from_meta(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let dev_ino = {
+            use std::os::unix::fs::MetadataExt as _;
+            (meta.dev(), meta.ino())
+        };
+        Self {
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+            #[cfg(unix)]
+            dev_ino,
+        }
+    }
+
+    fn from_path(path: &Path) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        meta.file_type().is_file().then(|| Self::from_meta(&meta))
+    }
+
+    fn is_unchanged(&self, meta: &std::fs::Metadata, racy_cutoff: std::time::SystemTime) -> bool {
+        if meta.len() != self.len {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if (meta.dev(), meta.ino()) != self.dev_ino {
+                return false;
+            }
+        }
+        let Some(prev_mtime) = self.mtime else {
+            return false;
+        };
+        let Ok(cur_mtime) = meta.modified() else {
+            return false;
+        };
+        prev_mtime == cur_mtime && cur_mtime < racy_cutoff
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TrackedFile {
     stamp: FileStamp,
+    stat: Option<TrackedStat>,
     ranges: Vec<ReadRange>,
     /// True when the latest tracked state came directly from `write` without a subsequent `read`.
     written_by_agent: bool,
@@ -132,6 +182,7 @@ impl FileReadTracker {
     /// Records the latest observed content fingerprint and invalidates cached read ranges for
     /// `canonical_path` (used after `edit` or empty-file reads).
     pub fn record(&self, canonical_path: &Path, bytes: &[u8]) {
+        let stat = TrackedStat::from_path(canonical_path);
         self.files
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -139,6 +190,7 @@ impl FileReadTracker {
                 canonical_path.to_path_buf(),
                 TrackedFile {
                     stamp: FileStamp::of(bytes),
+                    stat,
                     ranges: Vec::new(),
                     written_by_agent: false,
                     clobber_warned: false,
@@ -150,6 +202,7 @@ impl FileReadTracker {
     /// with a continuation fragment (dropping the file's opening header) can be guarded against
     /// silent chunked-write clobbering.
     pub(crate) fn record_write(&self, canonical_path: &Path, bytes: &[u8]) {
+        let stat = TrackedStat::from_path(canonical_path);
         self.files
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -157,6 +210,7 @@ impl FileReadTracker {
                 canonical_path.to_path_buf(),
                 TrackedFile {
                     stamp: FileStamp::of(bytes),
+                    stat,
                     ranges: Vec::new(),
                     written_by_agent: true,
                     clobber_warned: false,
@@ -245,15 +299,18 @@ impl FileReadTracker {
             byte_budget,
             recorded_at_seq: seq,
         };
+        let stat = TrackedStat::from_path(canonical_path);
         let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard
             .entry(canonical_path.to_path_buf())
             .or_insert_with(|| TrackedFile {
                 stamp,
+                stat,
                 ranges: Vec::new(),
                 written_by_agent: false,
                 clobber_warned: false,
             });
+        entry.stat = stat;
         entry.written_by_agent = false;
         entry.clobber_warned = false;
         if entry.stamp != stamp {
@@ -334,6 +391,14 @@ impl FileReadTracker {
         }
     }
 
+    /// Returns `true` when no files are currently tracked.
+    pub fn is_empty(&self) -> bool {
+        self.files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
     /// Updates the recorded stamp from disk if `canonical_path` is already tracked (used after a
     /// `post-edit` auto-formatter like `rustfmt` reformats an edited file), clearing cached ranges.
     pub fn refresh_from_disk(&self, canonical_path: &Path) {
@@ -345,13 +410,15 @@ impl FileReadTracker {
         if !is_tracked {
             return;
         }
-        let Ok(bytes) = read_bounded_file_bytes_opt(canonical_path) else {
+        let Ok((bytes, meta)) = read_bounded_file_bytes_with_meta_opt(canonical_path) else {
             return;
         };
         let stamp = FileStamp::of(&bytes);
+        let stat = Some(TrackedStat::from_meta(&meta));
         let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tracked) = guard.get_mut(canonical_path) {
             tracked.stamp = stamp;
+            tracked.stat = stat;
             tracked.ranges.clear();
         }
     }
@@ -360,25 +427,55 @@ impl FileReadTracker {
     /// after the agent's own `bash` command completes, so self-inflicted shell edits or formatters
     /// do not trigger spurious stale-file bounces on subsequent `edit` calls while external edits
     /// between calls remain guarded.
+    ///
+    /// Uses lightweight `(len, mtime, dev, ino)` stat metadata with a 2-second racy-mtime cutoff
+    /// to skip full-file reads and hashing on unchanged files, and batches updates under a single
+    /// mutex acquisition.
     pub fn refresh_all_tracked_from_disk(&self) {
-        let paths: Vec<PathBuf> = self
-            .files
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .cloned()
-            .collect();
-        for path in paths {
-            let Ok(bytes) = read_bounded_file_bytes_opt(&path) else {
+        let snapshot: Vec<(PathBuf, FileStamp, Option<TrackedStat>)> = {
+            let guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_empty() {
+                return;
+            }
+            guard
+                .iter()
+                .map(|(p, t)| (p.clone(), t.stamp, t.stat))
+                .collect()
+        };
+        let racy_cutoff = std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(2))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let mut updates: Vec<(PathBuf, FileStamp, FileStamp, Option<TrackedStat>)> = Vec::new();
+        for (path, prev_stamp, prev_stat) in snapshot {
+            if let Some(stat) = prev_stat
+                && let Ok(meta) = std::fs::symlink_metadata(&path)
+                && meta.file_type().is_file()
+                && stat.is_unchanged(&meta, racy_cutoff)
+            {
+                continue;
+            }
+            let Ok((bytes, meta)) = read_bounded_file_bytes_with_meta_opt(&path) else {
                 continue;
             };
-            let stamp = FileStamp::of(&bytes);
-            let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
+            let new_stamp = FileStamp::of(&bytes);
+            let new_stat = Some(TrackedStat::from_meta(&meta));
+            if new_stamp != prev_stamp || new_stat != prev_stat {
+                updates.push((path, prev_stamp, new_stamp, new_stat));
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        for (path, prev_stamp, new_stamp, new_stat) in updates {
             if let Some(tracked) = guard.get_mut(&path)
-                && tracked.stamp != stamp
+                && tracked.stamp == prev_stamp
             {
-                tracked.stamp = stamp;
-                tracked.ranges.clear();
+                tracked.stat = new_stat;
+                if tracked.stamp != new_stamp {
+                    tracked.stamp = new_stamp;
+                    tracked.ranges.clear();
+                }
             }
         }
     }
@@ -2215,8 +2312,12 @@ impl Workspace {
             {
                 Ok(Some(symbols)) => {
                     let count = symbols.len();
-                    let body =
-                        crate::lsp::format_lsp_workspace_symbols(self.main(), &symbols, byte_budget);
+                    let root = self.main().to_path_buf();
+                    let body = tokio::task::spawn_blocking(move || {
+                        crate::lsp::format_lsp_workspace_symbols(&root, &symbols, byte_budget)
+                    })
+                    .await
+                    .unwrap_or_default();
                     Ok(format!(
                         "[workspace_symbol `{query}` — {count} match{}]\n{body}",
                         if count == 1 { "" } else { "es" }
@@ -3317,7 +3418,7 @@ impl Workspace {
                     if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
                         record_git_bash_changes(self.main(), snap, ckpt).await;
                     }
-                    self.read_tracker.refresh_all_tracked_from_disk();
+                    self.refresh_tracked_after_bash().await;
                     output.output = super::compact_command_output(&output.output);
                     return Ok(output.format());
                 }
@@ -3356,7 +3457,7 @@ impl Workspace {
                     if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
                         record_git_bash_changes(self.main(), snap, ckpt).await;
                     }
-                    self.read_tracker.refresh_all_tracked_from_disk();
+                    self.refresh_tracked_after_bash().await;
                     return Err(err);
                 }
             }
@@ -3367,10 +3468,18 @@ impl Workspace {
         if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
             record_git_bash_changes(self.main(), snap, ckpt).await;
         }
-        self.read_tracker.refresh_all_tracked_from_disk();
+        self.refresh_tracked_after_bash().await;
         let mut output = res?;
         output.output = super::compact_command_output(&output.output);
         Ok(output.format())
+    }
+
+    async fn refresh_tracked_after_bash(&self) {
+        if self.read_tracker.is_empty() {
+            return;
+        }
+        let tracker = Arc::clone(&self.read_tracker);
+        let _ = tokio::task::spawn_blocking(move || tracker.refresh_all_tracked_from_disk()).await;
     }
 
     fn register_bg_git_snapshot(
@@ -3499,7 +3608,7 @@ impl GitBashSnapshot {
 }
 
 fn find_enclosing_git_root(start: &Path) -> Option<PathBuf> {
-    let mut cur = std::fs::canonicalize(start).ok()?;
+    let mut cur = crate::fs_util::strip_windows_verbatim_prefix(std::fs::canonicalize(start).ok()?);
     loop {
         if cur.join(".git").exists() {
             return Some(cur);
@@ -3556,7 +3665,7 @@ async fn git_porcelain_paths(
         } else {
             None
         };
-        if git_root.join(&path).starts_with(canon_workspace) {
+        if crate::fs_util::join_git_rel_path(git_root, &path).starts_with(canon_workspace) {
             if x == b'?' && y == b'?' {
                 untracked.insert(path);
             } else {
@@ -3564,7 +3673,7 @@ async fn git_porcelain_paths(
             }
         }
         if let Some(orig) = orig_path
-            && git_root.join(&orig).starts_with(canon_workspace)
+            && crate::fs_util::join_git_rel_path(git_root, &orig).starts_with(canon_workspace)
         {
             dirty.insert(orig);
         }
@@ -3782,7 +3891,8 @@ async fn capture_git_bash_snapshot(
 ) -> Option<GitBashSnapshot> {
     let root_owned = root.to_path_buf();
     let (canon_workspace, git_root) = tokio::task::spawn_blocking(move || {
-        let canon = std::fs::canonicalize(&root_owned).ok()?;
+        let canon =
+            crate::fs_util::strip_windows_verbatim_prefix(std::fs::canonicalize(&root_owned).ok()?);
         let git_root = find_enclosing_git_root(&canon)?;
         Some((canon, git_root))
     })
@@ -3805,7 +3915,7 @@ async fn capture_git_bash_snapshot(
         let mut map = HashMap::with_capacity(candidates.len());
         let mut total_bytes = 0usize;
         for rel in candidates {
-            let full_path = git_root_for_read.join(&rel);
+            let full_path = crate::fs_util::join_git_rel_path(&git_root_for_read, &rel);
             if ckpt.as_ref().is_some_and(|c| c.has_recorded(&full_path)) {
                 continue;
             }
@@ -3894,7 +4004,7 @@ async fn record_git_bash_changes(
         tokio::task::spawn_blocking(move || {
             let mut changed_pre = Vec::new();
             for (rel, before) in pre_file_bytes {
-                let path = git_root_for_fs.join(&rel);
+                let path = crate::fs_util::join_git_rel_path(&git_root_for_fs, &rel);
                 let modified = match std::fs::symlink_metadata(&path) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
                     Err(_) => false,
@@ -3916,7 +4026,7 @@ async fn record_git_bash_changes(
 
             let mut new_untracked_files = Vec::new();
             for rel in untracked_candidates {
-                let full = git_root_for_fs.join(&rel);
+                let full = crate::fs_util::join_git_rel_path(&git_root_for_fs, &rel);
                 if std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_file()) {
                     new_untracked_files.push(full);
                 }
@@ -3924,7 +4034,7 @@ async fn record_git_bash_changes(
 
             let mut dirty_regular_or_missing = Vec::new();
             for rel in dirty_candidates {
-                let full = git_root_for_fs.join(&rel);
+                let full = crate::fs_util::join_git_rel_path(&git_root_for_fs, &rel);
                 // Skip paths that currently exist on disk as a symlink or directory so `/undo`
                 // never fails or overwrites a non-regular entry.
                 if let Ok(meta) = std::fs::symlink_metadata(&full)
@@ -3957,7 +4067,10 @@ async fn record_git_bash_changes(
         let head_blobs =
             read_git_head_blobs_bounded_batch(&git_root, &dirty_regular_or_missing).await;
         for (rel, head_bytes) in head_blobs {
-            ckpt.record_initial_bytes(&git_root.join(&rel), head_bytes);
+            ckpt.record_initial_bytes(
+                &crate::fs_util::join_git_rel_path(&git_root, &rel),
+                head_bytes,
+            );
         }
     }
 }
@@ -3997,7 +4110,9 @@ pub(super) fn read_bounded_file_bytes(path: &Path, shown: &str) -> Result<Vec<u8
     read_bounded_from_file(file, shown)
 }
 
-fn read_bounded_file_bytes_opt(path: &Path) -> std::io::Result<Vec<u8>> {
+fn read_bounded_file_bytes_with_meta_opt(
+    path: &Path,
+) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
     let file = open_regular_file_nonblocking(path, true)?;
     let meta = file.metadata()?;
     if meta.len() > MAX_READ_FILE {
@@ -4015,7 +4130,7 @@ fn read_bounded_file_bytes_opt(path: &Path) -> std::io::Result<Vec<u8>> {
             "file too large",
         ));
     }
-    Ok(bytes)
+    Ok((bytes, meta))
 }
 
 /// Atomically writes `bytes` to `target` strictly contained within canonical writable `root`.

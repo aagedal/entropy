@@ -1712,6 +1712,9 @@ impl EntropyConfig {
             if let Some(e) = prof.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 details.push(format!("api_key_env={e}"));
             }
+            if prof.minimal_context == Some(true) {
+                details.push("minimal_context=true".into());
+            }
             if details.is_empty() {
                 sensitive.push(format!("[profiles.{name}]"));
             } else {
@@ -2437,6 +2440,22 @@ impl EntropyConfig {
         cli_provider: Option<&str>,
     ) -> bool {
         self.resolve_endpoint(cli_profile, cli_provider).minimal_context == Some(true)
+    }
+
+    /// Resolves whether minimal context (bash-only) mode is enabled for an already-resolved active
+    /// connection (`active_profile` is `Some(name)` only when connected via a named `[profiles.<name>]`,
+    /// or `None` when connected via a raw URL / provider preset / auto-detect).
+    ///
+    /// Unlike [`Self::effective_minimal_context`], passing `None` checks only top-level
+    /// `self.minimal_context` and never falls back to `self.profile`, preventing unrelated default
+    /// profile settings from bleeding into non-profile connections.
+    pub fn effective_minimal_context_for_active_profile(&self, active_profile: Option<&str>) -> bool {
+        let from_profile = active_profile
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|name| self.profiles.get(name))
+            .and_then(|p| p.minimal_context);
+        from_profile.or(self.minimal_context) == Some(true)
     }
 
     /// Effective `bash` tool timeout cap in seconds (`600` default, clamped `1..=3600`).
@@ -4158,5 +4177,15 @@ disabled = true
             "expected sensitive timeout notice: {:?}",
             split.sensitive_items
         );
+
+        // `effective_minimal_context_for_active_profile(None)` must NOT bleed default `profile = "frontier"`
+        // (`minimal_context = true`) onto non-profile URL/provider connections.
+        cfg.profile = Some("frontier".into());
+        cfg.minimal_context = None;
+        assert!(cfg.effective_minimal_context_for_active_profile(Some("frontier")));
+        assert!(!cfg.effective_minimal_context_for_active_profile(None));
+        cfg.minimal_context = Some(true);
+        assert!(cfg.effective_minimal_context_for_active_profile(None));
+        assert!(!cfg.effective_minimal_context_for_active_profile(Some("local12b")));
     }
 }

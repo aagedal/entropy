@@ -3020,5 +3020,14 @@ fn slash_popup_and_list_overlays_center_selection_with_context_above_and_below()
     assert!(active_screen.contains("MINIMAL"), "{active_screen}");
     assert!(active_screen.contains("Minimal (bash-only"), "{active_screen}");
 
+    // `/status` Tab 4 must reflect minimal context mode accurately.
+    state.overlay = Some(Overlay::Status { tab: 3, scroll: 0 });
+    modal_term.draw(|f| draw(f, &state)).unwrap();
+    let status_tab4 = render_buf_text(modal_term.backend().buffer());
+    assert!(
+        status_tab4.contains("bash (minimal context mode)"),
+        "expected minimal tools label on /status Tab 4:\n{status_tab4}"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

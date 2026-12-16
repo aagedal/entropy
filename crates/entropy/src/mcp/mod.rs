@@ -1908,19 +1908,23 @@ impl McpSseParser {
                 "MCP SSE stream from `{server_name}` exceeded {MCP_MAX_RESPONSE_BYTES} byte limit"
             )));
         }
+        let prev_len = self.buf.len();
         self.buf.extend_from_slice(chunk);
 
+        let mut scan_from = prev_len;
         if !self.bom_checked {
             if self.buf.len() < 3 {
                 if [0xEF, 0xBB, 0xBF].starts_with(&self.buf) {
                     return Ok(None);
                 }
                 self.bom_checked = true;
+                scan_from = 0;
             } else {
                 if self.buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
                     self.buf.drain(..3);
                 }
                 self.bom_checked = true;
+                scan_from = 0;
             }
         }
 
@@ -1931,14 +1935,15 @@ impl McpSseParser {
                 consumed = 1;
             }
         }
+        scan_from = scan_from.max(consumed);
 
         let expected_id = self.expected_id;
         let allow_stateless_fallback = self.allow_stateless_fallback;
-        while let Some(rel_sep) = self.buf[consumed..]
+        while let Some(rel_sep) = self.buf[scan_from..]
             .iter()
             .position(|&b| b == b'\n' || b == b'\r')
         {
-            let line_end = consumed + rel_sep;
+            let line_end = scan_from + rel_sep;
             let sep = self.buf[line_end];
             let line_start = consumed;
             if sep == b'\r' {
@@ -1955,6 +1960,7 @@ impl McpSseParser {
             } else {
                 consumed = line_end + 1;
             }
+            scan_from = consumed;
             if let Some(res) = Self::process_line_into(
                 &mut self.data_lines,
                 expected_id,

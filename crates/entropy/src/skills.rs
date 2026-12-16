@@ -490,11 +490,15 @@ pub fn format_skill_index(skills: &[Skill], workspace_root: &Path) -> String {
             .or_else(|_| skill.path.strip_prefix(workspace_root))
             .map(|p| p.display().to_string().replace('\\', "/"))
             .unwrap_or_else(|_| {
-                std::fs::canonicalize(&skill.path)
-                    .ok()
-                    .and_then(|c| c.strip_prefix(&canon_root).ok().map(Path::to_path_buf))
-                    .map(|p| p.display().to_string().replace('\\', "/"))
-                    .unwrap_or_else(|| skill.path.display().to_string())
+                if skill.scope == SkillScope::Project {
+                    std::fs::canonicalize(&skill.path)
+                        .ok()
+                        .and_then(|c| c.strip_prefix(&canon_root).ok().map(Path::to_path_buf))
+                        .map(|p| p.display().to_string().replace('\\', "/"))
+                        .unwrap_or_else(|| skill.path.display().to_string())
+                } else {
+                    skill.path.display().to_string()
+                }
             });
         let display_path = sanitize_index_inline(&raw_display_path);
         let name = sanitize_index_inline(&skill.name);

@@ -1,7 +1,5 @@
 //! Modal overlays: help, shortcuts, model/provider/session/skill pickers, rewind, agents, and diff viewer.
 
-use std::collections::HashMap;
-
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -13,9 +11,8 @@ use ratatui::widgets::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::state::{
-    AgentDetailView, AppState, CachedSessionRow, ContextBreakdown, CopyFilterTab, CopyItem,
-    CopyItemKind, Overlay, build_session_tree, filtered_models,
-    filtered_providers, truncate_inline,
+    AgentDetailView, AppState, ContextBreakdown, CopyFilterTab, CopyItem, CopyItemKind, Overlay,
+    filtered_models, filtered_providers, truncate_inline,
 };
 use super::{
     ALT_ARROWS_COMPACT, ALT_ARROWS_LABEL, ALT_C_LABEL, ALT_ENTER_LABEL, ALT_M_LABEL, ALT_P_LABEL,
@@ -161,51 +158,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             frame.render_stateful_widget(list, popup, &mut list_state);
         }
         Overlay::Sessions { items, filter, selected } => {
-            let items_ptr = items.as_ptr() as usize;
-            let items_len = items.len();
-            let first_id = items.first().map(|s| s.id.as_str()).unwrap_or("");
-            let last_id = items.last().map(|s| s.id.as_str()).unwrap_or("");
-            let first_updated = items.first().map(|s| s.updated).unwrap_or(0);
-            {
-                let mut cache = state.session_tree_cache.borrow_mut();
-                let hit = cache.valid
-                    && cache.items_ptr == items_ptr
-                    && cache.items_len == items_len
-                    && cache.first_id == first_id
-                    && cache.last_id == last_id
-                    && cache.first_updated == first_updated
-                    && cache.filter == *filter;
-                if !hit {
-                    let id_to_idx: HashMap<&str, usize> = items
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| (s.id.as_str(), i))
-                        .collect();
-                    let built = build_session_tree(items, filter);
-                    cache.rows = built
-                        .into_iter()
-                        .filter_map(|row| {
-                            let &item_idx = id_to_idx.get(row.summary.id.as_str())?;
-                            Some(CachedSessionRow {
-                                item_idx,
-                                prefix: row.prefix,
-                                depth: row.depth,
-                                orphaned_branch: row.orphaned_branch,
-                            })
-                        })
-                        .collect();
-                    cache.valid = true;
-                    cache.items_ptr = items_ptr;
-                    cache.items_len = items_len;
-                    cache.first_id.clear();
-                    cache.first_id.push_str(first_id);
-                    cache.last_id.clear();
-                    cache.last_id.push_str(last_id);
-                    cache.first_updated = first_updated;
-                    cache.filter.clear();
-                    cache.filter.push_str(filter);
-                }
-            }
+            state.session_tree_cache.borrow_mut().ensure(items, filter);
             let tree_cache = state.session_tree_cache.borrow();
             let rows = &tree_cache.rows;
             let bottom_hint = if state.confirm_delete_session.is_some() {
@@ -2797,30 +2750,39 @@ fn draw_status_overlay(
             }
         }
         _ => {
+            let minimal_active =
+                state.minimal_context && state.capabilities.bash && state.capabilities.edits;
             lines.push(section_hdr("Built-in Capabilities & Extensions"));
-            let mut caps = vec!["read", "glob", "grep"];
-            if state.capabilities.edits {
-                caps.extend(["write", "edit"]);
-            }
-            if state.capabilities.bash {
-                caps.push("bash");
-            }
-            if state.capabilities.subagents {
-                caps.push("subagent");
-            }
-            if state.config.web_fetch.unwrap_or(false) && state.sandbox.allows_network() {
-                caps.push("web_fetch");
-            }
-            if state.config.web_search.is_enabled() && state.sandbox.allows_network() {
-                caps.push("web_search");
-            }
+            let active_tools_str = if minimal_active {
+                "bash (minimal context mode)".to_string()
+            } else {
+                let mut caps = vec!["read", "glob", "grep"];
+                if state.capabilities.edits {
+                    caps.extend(["write", "edit"]);
+                }
+                if state.capabilities.bash {
+                    caps.push("bash");
+                }
+                if state.capabilities.subagents {
+                    caps.push("subagent");
+                }
+                if state.config.web_fetch.unwrap_or(false) && state.sandbox.allows_network() {
+                    caps.push("web_fetch");
+                }
+                if state.config.web_search.is_enabled() && state.sandbox.allows_network() {
+                    caps.push("web_search");
+                }
+                caps.join(", ")
+            };
             lines.push(kv_hint(
                 "Active tools",
-                caps.join(", "),
+                active_tools_str,
                 c_surface_fg(),
-                "Shift+Tab (Plan/Build) · --no-edits · --no-bash · --no-subagents",
+                "Shift+Tab (Plan/Build) · /minimal · --no-edits · --no-bash · --no-subagents",
             ));
-            let web_search_val = if !state.config.web_search.is_enabled() {
+            let web_search_val = if minimal_active {
+                "disabled (minimal context mode)".into()
+            } else if !state.config.web_search.is_enabled() {
                 "off".into()
             } else if !state.sandbox.allows_network() {
                 format!("blocked by sandbox ({})", state.config.web_search.effective_provider().as_str())
@@ -2830,14 +2792,19 @@ fn draw_status_overlay(
             lines.push(kv_hint(
                 "Web search",
                 web_search_val,
-                if state.config.web_search.is_enabled() && state.sandbox.allows_network() {
+                if !minimal_active
+                    && state.config.web_search.is_enabled()
+                    && state.sandbox.allows_network()
+                {
                     c_ok()
                 } else {
                     c_muted()
                 },
                 "/web-search on|off · config.toml: [web_search] ([e])",
             ));
-            let web_fetch_val = if !state.config.web_fetch.unwrap_or(false) {
+            let web_fetch_val = if minimal_active {
+                "disabled (minimal context mode)".into()
+            } else if !state.config.web_fetch.unwrap_or(false) {
                 "off".into()
             } else if !state.sandbox.allows_network() {
                 "blocked by offline sandbox".into()
@@ -2847,7 +2814,10 @@ fn draw_status_overlay(
             lines.push(kv_hint(
                 "Web fetch",
                 web_fetch_val,
-                if state.config.web_fetch.unwrap_or(false) && state.sandbox.allows_network() {
+                if !minimal_active
+                    && state.config.web_fetch.unwrap_or(false)
+                    && state.sandbox.allows_network()
+                {
                     c_ok()
                 } else {
                     c_muted()
@@ -2863,7 +2833,8 @@ fn draw_status_overlay(
                 c_surface_fg(),
                 "/check <cmd|lsp|auto|off> · config.toml: post_edit_check",
             ));
-            let lsp_active = state.lsp_manager.is_some()
+            let lsp_active = !minimal_active
+                && state.lsp_manager.is_some()
                 && state.capabilities.bash
                 && !state.sandbox.is_enabled();
             let lsp_auto = entropy::is_lsp_post_edit_mode(state.post_edit_check.as_deref());
@@ -2874,6 +2845,8 @@ fn draw_status_overlay(
                     (true, n) => format!("active (auto + {n} custom)"),
                     (false, n) => format!("active ({n} configured)"),
                 }
+            } else if minimal_active {
+                "disabled (minimal context mode)".into()
             } else if state.lsp_manager.is_some() {
                 "disabled (sandbox / plan / no-bash)".into()
             } else {
@@ -2887,8 +2860,12 @@ fn draw_status_overlay(
             ));
             lines.push(kv_hint(
                 "Custom tools",
-                state.config.tools.len().to_string(),
-                c_surface_fg(),
+                if minimal_active && !state.config.tools.is_empty() {
+                    format!("{} (disabled in minimal mode)", state.config.tools.len())
+                } else {
+                    state.config.tools.len().to_string()
+                },
+                if minimal_active { c_muted() } else { c_surface_fg() },
                 "config.toml: [[tools]] ([e])",
             ));
             lines.push(kv_hint(
@@ -2899,12 +2876,20 @@ fn draw_status_overlay(
             ));
             lines.push(kv_hint(
                 "Discovered skills",
-                state.skills.len().to_string(),
-                c_surface_fg(),
+                if minimal_active && !state.skills.is_empty() {
+                    format!("{} (suppressed in minimal mode)", state.skills.len())
+                } else {
+                    state.skills.len().to_string()
+                },
+                if minimal_active { c_muted() } else { c_surface_fg() },
                 "/skills · /import skills · .entropy/skills/",
             ));
             lines.push(Line::default());
-            lines.push(section_hdr("MCP Servers"));
+            lines.push(section_hdr(if minimal_active {
+                "MCP Servers (suppressed in minimal context mode)"
+            } else {
+                "MCP Servers"
+            }));
             if state.mcp_statuses.is_empty() {
                 lines.push(Line::from(Span::styled(
                     "  None configured — run `/import` or add `[mcp.<name>]` in config.toml ([e]).",
@@ -3615,60 +3600,136 @@ fn draw_skill_detail_overlay(
         return;
     }
 
-    let width = inner.width.saturating_sub(2).max(16) as usize;
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let display_path = sanitize_terminal_text(&skill.path.display().to_string());
-    lines.push(Line::from(vec![
-        Span::styled(
-            format!("/{clean_name}"),
-            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            format!("[{}]", skill.scope.label()),
-            Style::default().fg(c_accent_alt()),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("Source: ", Style::default().fg(c_muted())),
-        Span::styled(display_path, Style::default().fg(c_muted())),
-    ]));
-    if !skill.description.trim().is_empty() {
-        let clean_desc = sanitize_terminal_text(&skill.description);
-        lines.push(Line::from(vec![
-            Span::styled("Summary: ", Style::default().fg(c_muted())),
-            Span::styled(clean_desc, Style::default().fg(c_surface_fg())),
-        ]));
-    }
-    lines.push(Line::from(Span::styled(
-        "─".repeat(width),
-        Style::default().fg(c_border_subtle()),
-    )));
-    lines.push(Line::default());
-
-    let body_text = sanitize_terminal_multiline(&skill.instructions);
-    if body_text.trim().is_empty() {
-        lines.push(Line::from(Span::styled(
-            "(This skill has no instruction body.)",
-            Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
-        )));
-    } else {
-        for row in render_markdown_rows(&body_text, width) {
-            let adapted: Vec<Span<'static>> = row
-                .into_iter()
-                .map(|mut sp| {
-                    sp.content = sanitize_terminal_text(sp.content.as_ref()).into();
-                    if sp.style.fg.is_none() || sp.style.fg == Some(Color::Reset) {
-                        sp.style = sp.style.fg(c_surface_fg());
+    let text_width = inner.width.saturating_sub(1).max(16) as usize;
+    let theme_gen = super::theme_generation();
+    {
+        let mut cache = state.skill_detail_cache.borrow_mut();
+        let hit = cache.valid
+            && cache.skill_path == skill.path
+            && cache.instructions_len == skill.instructions.len()
+            && cache.width == text_width
+            && cache.theme_gen == theme_gen;
+        if !hit {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            let display_path = sanitize_terminal_text(&skill.path.display().to_string());
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("/{clean_name}"),
+                    Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    format!("[{}]", skill.scope.label()),
+                    Style::default().fg(c_accent_alt()),
+                ),
+            ]));
+            for wrapped_src in wrap_plain(&format!("Source: {display_path}"), text_width) {
+                lines.push(Line::from(Span::styled(
+                    wrapped_src,
+                    Style::default().fg(c_muted()),
+                )));
+            }
+            if !skill.description.trim().is_empty() {
+                let clean_desc = sanitize_terminal_text(&skill.description);
+                for (idx, wrapped_desc) in
+                    wrap_plain(&format!("Summary: {clean_desc}"), text_width)
+                        .into_iter()
+                        .enumerate()
+                {
+                    if idx == 0 {
+                        if let Some(rest) = wrapped_desc.strip_prefix("Summary: ") {
+                            lines.push(Line::from(vec![
+                                Span::styled("Summary: ", Style::default().fg(c_muted())),
+                                Span::styled(
+                                    rest.to_string(),
+                                    Style::default().fg(c_surface_fg()),
+                                ),
+                            ]));
+                        } else {
+                            lines.push(Line::from(Span::styled(
+                                wrapped_desc,
+                                Style::default().fg(c_surface_fg()),
+                            )));
+                        }
+                    } else {
+                        lines.push(Line::from(Span::styled(
+                            wrapped_desc,
+                            Style::default().fg(c_surface_fg()),
+                        )));
                     }
-                    sp
-                })
-                .collect();
-            lines.push(Line::from(adapted));
+                }
+            }
+            lines.push(Line::from(Span::styled(
+                "─".repeat(text_width),
+                Style::default().fg(c_border_subtle()),
+            )));
+            lines.push(Line::default());
+
+            let body_text = sanitize_terminal_multiline(&skill.instructions);
+            if body_text.trim().is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "(This skill has no instruction body.)",
+                    Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
+                )));
+            } else {
+                for row in render_markdown_rows(&body_text, text_width) {
+                    let adapted: Vec<Span<'static>> = row
+                        .into_iter()
+                        .map(|mut sp| {
+                            if sp.style.fg.is_none() || sp.style.fg == Some(Color::Reset) {
+                                sp.style = sp.style.fg(c_surface_fg());
+                            }
+                            sp
+                        })
+                        .collect();
+                    lines.push(Line::from(adapted));
+                }
+            }
+            cache.valid = true;
+            cache.skill_path = skill.path.clone();
+            cache.instructions_len = skill.instructions.len();
+            cache.width = text_width;
+            cache.theme_gen = theme_gen;
+            cache.lines = lines;
         }
     }
 
-    render_wrapped_scrollable_lines(frame, inner, state, scroll, lines);
+    let cache = state.skill_detail_cache.borrow();
+    let total = cache.lines.len();
+    let view_h = inner.height as usize;
+    let max_scroll = total.saturating_sub(view_h);
+    state.overlay_max_scroll.set(max_scroll);
+    let clamped_scroll = scroll.min(max_scroll);
+    let text_area = if total > view_h && inner.width > 2 {
+        Rect {
+            width: inner.width.saturating_sub(1),
+            ..inner
+        }
+    } else {
+        inner
+    };
+    let visible: Vec<Line<'static>> = cache
+        .lines
+        .iter()
+        .skip(clamped_scroll)
+        .take(view_h)
+        .cloned()
+        .collect();
+    frame.render_widget(Paragraph::new(visible), text_area);
+    if total > view_h && inner.width > 2 {
+        let mut sb = ScrollbarState::new(max_scroll.saturating_add(1)).position(clamped_scroll);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_symbol("┃")
+                .track_style(Style::default().fg(c_border_subtle()))
+                .thumb_style(Style::default().fg(c_muted())),
+            inner,
+            &mut sb,
+        );
+    }
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {

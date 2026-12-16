@@ -17,9 +17,7 @@ pub use copy::{
 };
 #[cfg(test)]
 pub use copy::extract_fenced_code_blocks;
-pub use tree::{
-    build_session_tree, filtered_models, filtered_providers, filtered_sessions,
-};
+pub use tree::{build_session_tree, filtered_models, filtered_providers};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -367,6 +365,55 @@ pub struct SessionTreeCache {
     pub rows: Vec<CachedSessionRow>,
 }
 
+impl SessionTreeCache {
+    /// Refreshes the cached session tree only when `items` or `filter` has changed.
+    pub fn ensure(&mut self, items: &[ChatSummary], filter: &str) {
+        let items_ptr = items.as_ptr() as usize;
+        let items_len = items.len();
+        let first_id = items.first().map(|s| s.id.as_str()).unwrap_or("");
+        let last_id = items.last().map(|s| s.id.as_str()).unwrap_or("");
+        let first_updated = items.first().map(|s| s.updated).unwrap_or(0);
+        let hit = self.valid
+            && self.items_ptr == items_ptr
+            && self.items_len == items_len
+            && self.first_id == first_id
+            && self.last_id == last_id
+            && self.first_updated == first_updated
+            && self.filter == filter;
+        if hit {
+            return;
+        }
+        let id_to_idx: HashMap<&str, usize> = items
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.id.as_str(), i))
+            .collect();
+        let built = build_session_tree(items, filter);
+        self.rows = built
+            .into_iter()
+            .filter_map(|row| {
+                let &item_idx = id_to_idx.get(row.summary.id.as_str())?;
+                Some(CachedSessionRow {
+                    item_idx,
+                    prefix: row.prefix,
+                    depth: row.depth,
+                    orphaned_branch: row.orphaned_branch,
+                })
+            })
+            .collect();
+        self.valid = true;
+        self.items_ptr = items_ptr;
+        self.items_len = items_len;
+        self.first_id.clear();
+        self.first_id.push_str(first_id);
+        self.last_id.clear();
+        self.last_id.push_str(last_id);
+        self.first_updated = first_updated;
+        self.filter.clear();
+        self.filter.push_str(filter);
+    }
+}
+
 /// Cached filtered prompt history indices for `Overlay::HistorySearch`.
 #[derive(Debug, Default)]
 pub struct HistorySearchCache {
@@ -424,6 +471,25 @@ impl AgentDetailCache {
         self.valid = false;
         self.running_spinner_rows.clear();
         self.body_lines.clear();
+    }
+}
+
+/// Cached wrapped Markdown lines for the `/skills` detail reader overlay so scrolling and idle
+/// animation ticks are O(visible_height) instead of re-parsing/highlighting Markdown every frame.
+#[derive(Debug, Default)]
+pub struct SkillDetailCache {
+    pub valid: bool,
+    pub skill_path: PathBuf,
+    pub instructions_len: usize,
+    pub width: usize,
+    pub theme_gen: u64,
+    pub lines: Vec<Line<'static>>,
+}
+
+impl SkillDetailCache {
+    pub fn clear(&mut self) {
+        self.valid = false;
+        self.lines.clear();
     }
 }
 
@@ -1149,8 +1215,9 @@ impl PendingApproval {
 
     /// Returns the cached compact argument summary for rendering in the approval bar.
     pub fn summary(&self) -> &str {
-        self.summary_cache
-            .get_or_init(|| crate::ui::format::summarize_tool_args(&self.name, &self.arguments))
+        self.summary_cache.get_or_init(|| {
+            crate::ui::format::summarize_tool_args_for_approval(&self.name, &self.arguments)
+        })
     }
 
     /// Returns a clean session-allow target for `[p]`: a command prefix (e.g. `"cargo fmt"`)
@@ -1346,14 +1413,27 @@ pub fn compute_approval_full_preview(
         let cmd = entropy::extract_bash_command(arguments);
         let mut lines = Vec::new();
         if let Ok(val) = serde_json::from_str::<Value>(arguments) {
-            if let Some(wd) = val["workdir"].as_str().filter(|s| !s.trim().is_empty()) {
-                lines.push(format!("# workdir: {wd}"));
+            if let Some(desc) = val["description"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                lines.push(format!("# description: {desc}"));
             }
-            if let Some(bg) = val["bg"].as_str().filter(|s| !s.trim().is_empty()) {
+            if let Some(cwd) = val["cwd"]
+                .as_str()
+                .or_else(|| val["workdir"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                lines.push(format!("# cwd: {cwd}"));
+            }
+            if val["background"].as_bool().unwrap_or(false) {
+                lines.push("# background: true".to_string());
+            }
+            if let Some(bg) = val["bg"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 lines.push(format!("# bg: {bg}"));
             }
-            if let Some(timeout) = val["timeout_ms"].as_u64() {
-                lines.push(format!("# timeout_ms: {timeout}"));
+            if let Some(timeout) = val["timeout"].as_u64() {
+                lines.push(format!("# timeout: {timeout}s"));
+            } else if let Some(timeout_ms) = val["timeout_ms"].as_u64() {
+                lines.push(format!("# timeout_ms: {timeout_ms}"));
             }
             if !lines.is_empty() {
                 lines.push(String::new());
@@ -1873,6 +1953,9 @@ pub struct AppState {
     /// Minimal context (bash-only) mode: exposes only `bash` and turns off interactive approvals
     /// while keeping catastrophic + non-`/tmp` recursive `rm` safety guards active.
     pub minimal_context: bool,
+    /// Tracks whether `minimal_context` was active before entering Plan mode so exiting Plan mode
+    /// cleanly restores it.
+    pub was_minimal_before_plan: bool,
     /// Approval policy active before entering minimal context mode, restored when exiting it.
     pub saved_approvals_before_minimal: Option<ApprovalPolicy>,
     pub approvals: ApprovalPolicy,
@@ -1975,6 +2058,7 @@ pub struct AppState {
     pub transcript_cache: RefCell<TranscriptCache>,
     pub diff_cache: RefCell<DiffOverlayCache>,
     pub agent_detail_cache: RefCell<AgentDetailCache>,
+    pub skill_detail_cache: RefCell<SkillDetailCache>,
     pub diff_overlay_seq: u64,
     pub at_suggest_cache: RefCell<AtSuggestCache>,
     pub slash_suggest_cache: RefCell<SlashSuggestCache>,
@@ -2062,7 +2146,8 @@ impl AppState {
         let sandbox = config.sandbox_mode().unwrap_or(SandboxMode::Off);
         let persistent_shell = config.persistent_shell.unwrap_or(false);
         let plan_mode = !capabilities.edits && !capabilities.bash;
-        let minimal_context = config.effective_minimal_context(connection.profile.as_deref(), None)
+        let minimal_context = config
+            .effective_minimal_context_for_active_profile(connection.profile.as_deref())
             && capabilities.bash
             && capabilities.edits
             && !plan_mode;
@@ -2103,6 +2188,7 @@ impl AppState {
             build_capabilities: capabilities,
             plan_mode,
             minimal_context,
+            was_minimal_before_plan: false,
             saved_approvals_before_minimal: None,
             approvals,
             sandbox,
@@ -2179,6 +2265,7 @@ impl AppState {
             transcript_cache: RefCell::new(TranscriptCache::default()),
             diff_cache: RefCell::new(DiffOverlayCache::default()),
             agent_detail_cache: RefCell::new(AgentDetailCache::default()),
+            skill_detail_cache: RefCell::new(SkillDetailCache::default()),
             diff_overlay_seq: 0,
             at_suggest_cache: RefCell::new(AtSuggestCache::default()),
             slash_suggest_cache: RefCell::new(SlashSuggestCache::default()),
@@ -2414,6 +2501,9 @@ impl AppState {
         }
         if pending.cli_overrides.minimal_context {
             merged.minimal_context = Some(true);
+            for prof in merged.profiles.values_mut() {
+                prof.minimal_context = None;
+            }
         }
         if let Some(edit_mode) = pending.cli_overrides.edit_mode {
             merged.edit_mode = Some(edit_mode);
@@ -2427,11 +2517,27 @@ impl AppState {
             .approvals
             .or_else(|| pending.project_config.approval_policy())
             .unwrap_or(self.approvals);
-        let sandbox = pending
+        let requested_sandbox = pending
             .cli_overrides
             .sandbox
             .or_else(|| pending.project_config.sandbox_mode())
             .unwrap_or(self.sandbox);
+        let mut sandbox_warning: Option<String> = None;
+        let sandbox = if requested_sandbox.is_enabled() && requested_sandbox != self.sandbox {
+            match entropy::SandboxedShellRunner::check_available_for_mode(requested_sandbox) {
+                Ok(()) => requested_sandbox,
+                Err(err) => {
+                    sandbox_warning = Some(format!(
+                        "Warning: trusted workspace requested sandbox `{}` which is unavailable ({err}); keeping `{}`.",
+                        requested_sandbox.config_value(),
+                        self.sandbox.config_value()
+                    ));
+                    self.sandbox
+                }
+            }
+        } else {
+            requested_sandbox
+        };
         if pending.cli_overrides.sandbox.is_some() || sandbox.is_enabled() {
             merged.sandbox = Some(sandbox.config_value().to_string());
         }
@@ -2486,8 +2592,12 @@ impl AppState {
 
         let reconnect_mcp = !merged.mcp.is_empty();
         let next_persistent_shell = merged.persistent_shell.unwrap_or(false);
+        let effective_profile = connect
+            .as_ref()
+            .map(|s| s.profile.as_deref())
+            .unwrap_or(self.connection.profile.as_deref());
         let next_minimal_context = (pending.cli_overrides.minimal_context
-            || merged.effective_minimal_context(self.connection.profile.as_deref(), None))
+            || merged.effective_minimal_context_for_active_profile(effective_profile))
             && self.capabilities.bash
             && self.capabilities.edits
             && !self.plan_mode;
@@ -2529,6 +2639,9 @@ impl AppState {
             config_sha256: pending.config_sha256,
         };
         self.refresh_skills();
+        if let Some(warn) = sandbox_warning {
+            self.push_notice(warn, true);
+        }
         if matches!(self.overlay, Some(Overlay::TrustWorkspace)) {
             self.overlay = None;
         }
@@ -2746,6 +2859,7 @@ impl AppState {
             &global_dirs,
             self.is_workspace_trusted(),
         );
+        self.skill_detail_cache.borrow_mut().clear();
     }
 
     /// Resets slash and `@file` autosuggest selection/dismissal after the user edits the composer text.
@@ -3193,6 +3307,9 @@ impl AppState {
         }
         if self.cli_overrides.minimal_context {
             new_config.minimal_context = Some(true);
+            for prof in new_config.profiles.values_mut() {
+                prof.minimal_context = None;
+            }
         }
         if let Some(edit_mode) = self.cli_overrides.edit_mode {
             new_config.edit_mode = Some(edit_mode);
@@ -3201,8 +3318,33 @@ impl AppState {
             new_config.stream_idle_timeout_secs = Some(timeout);
         }
 
+        let next_spec = ConnectionSpec::from_cli_and_config(
+            &new_config,
+            self.cli_overrides.profile.clone(),
+            self.cli_overrides.provider.clone(),
+            self.cli_overrides.url.clone(),
+            self.cli_overrides.api_key.clone(),
+            self.cli_overrides.model.clone(),
+            self.cli_overrides.context,
+            self.cli_overrides.think,
+        )
+        .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
+        let cli_locked_endpoint =
+            self.cli_overrides.url.is_some() || self.cli_overrides.provider.is_some();
+        let connect = if (!cli_locked_endpoint && next_spec != prev_spec)
+            || self.connection.connecting
+        {
+            Some(next_spec)
+        } else {
+            None
+        };
+
+        let next_profile = connect
+            .as_ref()
+            .map(|s| s.profile.as_deref())
+            .unwrap_or(self.connection.profile.as_deref());
         let next_minimal = (self.cli_overrides.minimal_context
-            || new_config.effective_minimal_context(self.connection.profile.as_deref(), None))
+            || new_config.effective_minimal_context_for_active_profile(next_profile))
             && self.build_capabilities.bash
             && self.build_capabilities.edits
             && !self.plan_mode;
@@ -3216,11 +3358,26 @@ impl AppState {
         } else {
             base_approvals
         };
-        let next_sandbox = self
+        let requested_sandbox = self
             .cli_overrides
             .sandbox
             .or_else(|| new_config.sandbox_mode())
             .unwrap_or(SandboxMode::Off);
+        let mut cd_sandbox_warning: Option<String> = None;
+        let next_sandbox = if requested_sandbox.is_enabled() {
+            match entropy::SandboxedShellRunner::check_available_for_mode(requested_sandbox) {
+                Ok(()) => requested_sandbox,
+                Err(err) => {
+                    cd_sandbox_warning = Some(format!(
+                        "Warning: workspace requested sandbox `{}` which is unavailable ({err}); using `off`.",
+                        requested_sandbox.config_value(),
+                    ));
+                    SandboxMode::Off
+                }
+            }
+        } else {
+            requested_sandbox
+        };
         if self.cli_overrides.sandbox.is_some() || next_sandbox.is_enabled() {
             new_config.sandbox = Some(next_sandbox.config_value().to_string());
         }
@@ -3254,27 +3411,6 @@ impl AppState {
         let lsp_manager = if lsp_auto || !new_config.lsp.is_empty() {
             let mgr = LspManager::new(&self.workspace_root, new_config.lsp.clone(), lsp_auto);
             mgr.is_active().then(|| Arc::new(mgr))
-        } else {
-            None
-        };
-
-        let next_spec = ConnectionSpec::from_cli_and_config(
-            &new_config,
-            self.cli_overrides.profile.clone(),
-            self.cli_overrides.provider.clone(),
-            self.cli_overrides.url.clone(),
-            self.cli_overrides.api_key.clone(),
-            self.cli_overrides.model.clone(),
-            self.cli_overrides.context,
-            self.cli_overrides.think,
-        )
-        .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
-        let cli_locked_endpoint = self.cli_overrides.url.is_some()
-            || self.cli_overrides.provider.is_some();
-        let connect = if (!cli_locked_endpoint && next_spec != prev_spec)
-            || self.connection.connecting
-        {
-            Some(next_spec)
         } else {
             None
         };
@@ -3346,6 +3482,9 @@ impl AppState {
             ),
             false,
         );
+        if let Some(warn) = cd_sandbox_warning {
+            self.push_notice(warn, true);
+        }
         for warning in config_warnings {
             self.push_notice(warning, true);
         }
@@ -4032,18 +4171,20 @@ impl AppState {
         self.plan_mode = !self.plan_mode;
         if self.plan_mode {
             let exited_minimal = if self.minimal_context {
+                self.was_minimal_before_plan = true;
                 self.minimal_context = false;
                 if let Some(prev) = self.saved_approvals_before_minimal.take() {
                     self.approvals = prev;
                 }
                 true
             } else {
+                self.was_minimal_before_plan = false;
                 false
             };
             self.capabilities.edits = false;
             self.capabilities.bash = false;
             let extra = if exited_minimal {
-                " Exited minimal context mode and restored approvals."
+                " Paused minimal context mode and restored approvals."
             } else {
                 ""
             };
@@ -4055,7 +4196,27 @@ impl AppState {
             );
         } else {
             self.capabilities = self.build_capabilities;
-            self.push_notice("Switched to Build mode (edits & commands enabled).", false);
+            let restore_minimal = (self.was_minimal_before_plan
+                || self.cli_overrides.minimal_context
+                || self
+                    .config
+                    .effective_minimal_context_for_active_profile(self.connection.profile.as_deref()))
+                && self.capabilities.bash
+                && self.capabilities.edits;
+            self.was_minimal_before_plan = false;
+            if restore_minimal && !self.minimal_context {
+                self.saved_approvals_before_minimal = Some(self.approvals);
+                self.minimal_context = true;
+                if self.cli_overrides.approvals.is_none() {
+                    self.approvals = ApprovalPolicy::Never;
+                }
+                self.push_notice(
+                    "Switched to Build mode — restored minimal context mode (bash-only).",
+                    false,
+                );
+            } else {
+                self.push_notice("Switched to Build mode (edits & commands enabled).", false);
+            }
         }
         // Optional per-mode profile pinning (`[modes]` in config.toml: e.g. cloud model for Plan,
         // local model for Build). Zero overhead when `[modes]` is unset.
@@ -4193,13 +4354,31 @@ impl AppState {
         }
         let target = self
             .config
-            .effective_minimal_context(self.connection.profile.as_deref(), None);
+            .effective_minimal_context_for_active_profile(self.connection.profile.as_deref());
+        let profile_label = self
+            .connection
+            .profile
+            .as_deref()
+            .map(|p| format!("profile `{p}`"))
+            .unwrap_or_else(|| "config".to_string());
         if target && !self.minimal_context {
             self.saved_approvals_before_minimal = Some(self.approvals);
             self.minimal_context = true;
             if self.cli_overrides.approvals.is_none() {
                 self.approvals = ApprovalPolicy::Never;
             }
+            let approvals_note = match self.effective_approvals() {
+                ApprovalPolicy::Never => "approvals OFF",
+                ApprovalPolicy::Commands => "approvals: commands",
+                ApprovalPolicy::Everything => "approvals: everything",
+            };
+            self.push_notice(
+                format!(
+                    "Minimal context mode ON via {profile_label} (bash-only, {approvals_note}; catastrophic commands & non-/tmp `rm -rf` remain guarded). Use `/minimal off` to restore full tools."
+                ),
+                true,
+            );
+            self.set_warn_toast("Minimal context ON (bash-only)");
         } else if !target && self.minimal_context {
             self.minimal_context = false;
             if self.cli_overrides.approvals.is_none()
@@ -4207,6 +4386,18 @@ impl AppState {
             {
                 self.approvals = prev;
             }
+            let policy_label = match self.effective_approvals() {
+                ApprovalPolicy::Commands => "commands",
+                ApprovalPolicy::Everything => "everything",
+                ApprovalPolicy::Never => "never",
+            };
+            self.push_notice(
+                format!(
+                    "Minimal context mode OFF via {profile_label} — restored full toolset and approvals (`{policy_label}`)."
+                ),
+                false,
+            );
+            self.set_toast("Minimal context OFF");
         }
     }
 

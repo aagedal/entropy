@@ -392,6 +392,11 @@ where
         }
     });
 
+    let initial_minimal = cfg
+        .config
+        .effective_minimal_context_for_active_profile(cfg.connection.profile.as_deref())
+        && cfg.capabilities.bash
+        && cfg.capabilities.edits;
     // Emit startup handshake.
     write_json_line(
         &writer,
@@ -404,7 +409,8 @@ where
             "model": cfg.connection.model,
             "wire": cfg.connection.wire.label(),
             "context_window": cfg.connection.context_window,
-            "mode": if plan_mode { "plan" } else { "build" },
+            "mode": if initial_minimal { "minimal" } else if plan_mode { "plan" } else { "build" },
+            "minimal_context": initial_minimal,
             "approvals": approval_policy_label(if sessions.is_auto_allow_session() { ApprovalPolicy::Never } else { cfg.approvals }),
             "sandbox": cfg.sandbox.config_value(),
             "think": cfg.connection.reasoning_effort.config_value(),
@@ -783,6 +789,13 @@ where
                     RpcCommand::State => {
                         let (_, last_metrics, session_metrics) =
                             metrics_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let minimal_context = cfg
+                            .config
+                            .effective_minimal_context_for_active_profile(
+                                cfg.connection.profile.as_deref(),
+                            )
+                            && cfg.capabilities.bash
+                            && cfg.capabilities.edits;
                         write_ok(
                             &writer,
                             req_id,
@@ -793,7 +806,8 @@ where
                                 "model": cfg.connection.model,
                                 "wire": cfg.connection.wire.label(),
                                 "context_window": cfg.connection.context_window,
-                                "mode": if plan_mode { "plan" } else { "build" },
+                                "mode": if minimal_context { "minimal" } else if plan_mode { "plan" } else { "build" },
+                                "minimal_context": minimal_context,
                                 "approvals": approval_policy_label(if sessions.is_auto_allow_session() { ApprovalPolicy::Never } else { cfg.approvals }),
                                 "sandbox": cfg.sandbox.config_value(),
                                 "think": cfg.connection.reasoning_effort.config_value(),
@@ -818,10 +832,17 @@ where
                             cfg.connection.wire,
                         )
                         .with_compaction_buffer(cfg.config.compaction.buffer.as_deref());
-                        let active = context::active_messages(&chat);
+                        let mut active = context::active_messages(&chat);
+                        context::reapply_existing_pruning_stubs(
+                            &mut active,
+                            &budget,
+                            &chat.prune_state,
+                        );
                         let minimal_context = cfg
                             .config
-                            .effective_minimal_context(cfg.connection.profile.as_deref(), None)
+                            .effective_minimal_context_for_active_profile(
+                                cfg.connection.profile.as_deref(),
+                            )
                             && cfg.capabilities.bash
                             && cfg.capabilities.edits;
                         let discovered_skills = if minimal_context {
@@ -1768,22 +1789,27 @@ fn spawn_rpc_turn(
 ) -> anyhow::Result<()> {
     let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, project_id)?;
     let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, checkpoint_label));
-    let discovered_skills = entropy::skills::discover_in_with_trust(
-        Some(&cfg.workspace_root),
-        &entropy::skills::default_global_dirs(),
-        cfg.workspace_trusted,
-    );
+    let minimal_context = cfg
+        .config
+        .effective_minimal_context_for_active_profile(cfg.connection.profile.as_deref())
+        && cfg.capabilities.bash
+        && cfg.capabilities.edits;
+    let discovered_skills = if minimal_context {
+        Vec::new()
+    } else {
+        entropy::skills::discover_in_with_trust(
+            Some(&cfg.workspace_root),
+            &entropy::skills::default_global_dirs(),
+            cfg.workspace_trusted,
+        )
+    };
     let host_overrides = crate::TurnHostOverrides {
         host_fs: None,
         runner: host_runner,
         workspace_trusted: cfg.workspace_trusted,
         goal: chat.goal.clone(),
         pending_mcp,
-        minimal_context: cfg
-            .config
-            .effective_minimal_context(cfg.connection.profile.as_deref(), None)
-            && cfg.capabilities.bash
-            && cfg.capabilities.edits,
+        minimal_context,
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(
         project_name,

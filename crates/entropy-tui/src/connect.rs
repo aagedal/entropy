@@ -248,6 +248,7 @@ impl ConnectionSpec {
                 reasoning_summary: config.reasoning_summary,
                 cache_warming: config.cache_warming,
                 stream_idle_timeout_secs: config.stream_idle_timeout_secs,
+                request_overrides: config.top_level_request_overrides(),
                 ..Default::default()
             },
             crate::state::ProviderTarget::Preset(id) => {
@@ -315,6 +316,7 @@ impl ConnectionSpec {
                 reasoning_summary: config.reasoning_summary,
                 cache_warming: config.cache_warming,
                 stream_idle_timeout_secs: config.stream_idle_timeout_secs,
+                request_overrides: config.top_level_request_overrides(),
                 ..Default::default()
             };
         };
@@ -343,6 +345,7 @@ impl ConnectionSpec {
                 reasoning_summary: config.reasoning_summary,
                 cache_warming: config.cache_warming,
                 stream_idle_timeout_secs: config.stream_idle_timeout_secs,
+                request_overrides: config.top_level_request_overrides(),
                 ..Default::default()
             };
         }
