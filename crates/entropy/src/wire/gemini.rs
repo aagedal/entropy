@@ -45,11 +45,46 @@ pub fn build_gemini_request_with_effort(
     )
 }
 
+/// Returns true for Gemini models that strictly require thinking mode and reject
+/// `thinkingConfig.thinkingBudget = 0` with HTTP 400 (`gemini-2.5-pro`, `gemini-3-pro`, etc.).
+pub(crate) fn is_always_thinking_gemini_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    base.starts_with("gemini-2.5-pro")
+        || (base.starts_with("gemini-3") && base.contains("pro"))
+        || (base.starts_with("gemini-4") && base.contains("pro"))
+}
+
 /// Window-aware variant of [`build_gemini_request_with_effort`] that dynamically clamps
 /// `thinkingBudget` against `max_output_tokens` and `remaining_window` so at least
 /// `max(25%, 1,024)` tokens remain reserved for the final answer / tool call.
 #[allow(clippy::too_many_arguments)]
 pub fn build_gemini_request_for_window(
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    max_output_tokens: Option<u32>,
+    temperature: Option<f32>,
+    reasoning_effort: ReasoningEffort,
+    remaining_window: Option<u64>,
+) -> Value {
+    build_gemini_request_for_model_and_window(
+        "",
+        system_prompt,
+        messages,
+        tools,
+        max_output_tokens,
+        temperature,
+        reasoning_effort,
+        remaining_window,
+    )
+}
+
+/// Model- and window-aware Gemini request builder. Avoids emitting `thinkingBudget: 0` on
+/// always-thinking Gemini Pro models (`gemini-2.5-pro`, `gemini-3-pro`) that reject budget `0`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_gemini_request_for_model_and_window(
+    model: &str,
     system_prompt: &str,
     messages: &[Value],
     tools: &[Value],
@@ -270,7 +305,9 @@ pub fn build_gemini_request_for_window(
     match reasoning_effort {
         ReasoningEffort::Auto => {}
         ReasoningEffort::Off => {
-            gen_cfg.insert("thinkingConfig".into(), json!({ "thinkingBudget": 0 }));
+            if !is_always_thinking_gemini_model(model) {
+                gen_cfg.insert("thinkingConfig".into(), json!({ "thinkingBudget": 0 }));
+            }
         }
         ReasoningEffort::Low
         | ReasoningEffort::Medium
@@ -514,6 +551,13 @@ fn sanitize_gemini_schema_inner<'a>(
                     }
                     continue;
                 }
+                if k == "const" {
+                    // Convert JSON Schema `const` to single-value `enum` supported by Gemini v1beta.
+                    if !clean.contains_key("enum") {
+                        clean.insert("enum".into(), Value::Array(vec![v.clone()]));
+                    }
+                    continue;
+                }
                 if matches!(
                     k.as_str(),
                     "$schema"
@@ -524,7 +568,17 @@ fn sanitize_gemini_schema_inner<'a>(
                         | "additionalProperties"
                         | "default"
                         | "title"
-                        | "const"
+                        | "oneOf"
+                        | "allOf"
+                        | "not"
+                        | "exclusiveMinimum"
+                        | "exclusiveMaximum"
+                        | "multipleOf"
+                        | "examples"
+                        | "patternProperties"
+                        | "minProperties"
+                        | "maxProperties"
+                        | "uniqueItems"
                 ) {
                     continue;
                 }

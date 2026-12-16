@@ -68,6 +68,8 @@ impl StopReason {
                     | "prohibited_content"
                     | "blocklist"
                     | "spii"
+                    | "recitation"
+                    | "image_safety"
             ),
             _ => false,
         }
@@ -293,12 +295,25 @@ pub(crate) fn consume_sse_event_with_state(
 ) -> anyhow::Result<()> {
     for value in crate::wire::extract_sse_json_values(raw) {
         if let Some(error) = value.get("error").filter(|v| !v.is_null()) {
+            let code_str: Option<String> = error
+                .get("code")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.as_i64().map(|n| format!("status {n}")))
+                })
+                .or_else(|| error.get("type").and_then(Value::as_str).map(str::to_string))
+                .or_else(|| error.get("status").and_then(Value::as_str).map(str::to_string))
+                .filter(|s| !s.trim().is_empty());
             let msg = error
                 .get("message")
                 .and_then(Value::as_str)
                 .or_else(|| error.as_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| error.to_string());
+            if let Some(code) = code_str {
+                bail!("the model server said ({code}): {msg}");
+            }
             bail!("the model server said: {msg}");
         }
         let mut usage_recorded = false;

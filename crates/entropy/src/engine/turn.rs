@@ -1740,6 +1740,16 @@ async fn run_turn_inner(
                 chat: chat.id.clone(),
                 text: format!("Provider blocked or refused the response ({reason})."),
             });
+        } else if let Some(crate::engine::StopReason::Other(r)) = &reply.stop_reason
+            && matches!(
+                r.trim().to_ascii_lowercase().as_str(),
+                "malformed_function_call" | "unexpected_tool_call"
+            )
+        {
+            sink.emit(HarnessEvent::Notice {
+                chat: chat.id.clone(),
+                text: format!("Provider stopped due to tool-call syntax error ({}).", r.trim()),
+            });
         }
 
         if reply.calls.is_empty() {

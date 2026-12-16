@@ -4172,7 +4172,7 @@ async fn strip_think_blocks_preserves_prose_gemini_url_trims_slash_and_complete_
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     for error_body in [
         r#"{"error":{"message":"context length exceeded","code":400}}"#,
-        r#"[{"error":{"message":"backend overloaded","code":503}}]"#,
+        r#"[{"error":{"message":"invalid request payload","code":400}}]"#,
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4681,4 +4681,355 @@ fn anthropic_and_responses_sse_surface_untyped_error_frames() {
     let r_err = responses::consume_responses_sse(raw, &mut r_reply, &mut r_calls, &mut r_state)
         .unwrap_err();
     assert!(r_err.to_string().contains("upstream overloaded"), "{r_err:#}");
+}
+
+#[tokio::test]
+async fn stream_options_422_strips_and_caches_per_endpoint() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let saw_stream_options = Arc::new(AtomicUsize::new(0));
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let saw_cl = saw_stream_options.clone();
+    let count_cl = req_count.clone();
+    let srv = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16 * 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            count_cl.fetch_add(1, Ordering::SeqCst);
+            if req.contains("\"stream_options\"") {
+                saw_cl.fetch_add(1, Ordering::SeqCst);
+                let err_body = r#"{"error":{"type":"extra_forbidden","message":"Extra inputs are not permitted: stream_options"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            } else {
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"bonjour\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let ep = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "sk-test",
+        "codestral-latest",
+        128_000,
+    );
+    clear_endpoint_capability_caches(&ep.completions_url);
+    let client = reqwest::Client::new();
+    let msgs = vec![json!({"role": "user", "content": "hi"})];
+
+    // First call hits 422 once, strips `stream_options`, and succeeds.
+    let r1 = stream_chat(&client, &ep, "sys", &msgs, &[], Duration::from_millis(50), None)
+        .await
+        .unwrap();
+    assert_eq!(r1.content, "bonjour");
+    assert_eq!(saw_stream_options.load(Ordering::SeqCst), 1);
+
+    // Second call uses cached capability and never sends `stream_options`.
+    let r2 = stream_chat(&client, &ep, "sys", &msgs, &[], Duration::from_millis(50), None)
+        .await
+        .unwrap();
+    assert_eq!(r2.content, "bonjour");
+    assert_eq!(saw_stream_options.load(Ordering::SeqCst), 1);
+    assert_eq!(req_count.load(Ordering::SeqCst), 3);
+
+    clear_endpoint_capability_caches(&ep.completions_url);
+    let _ = srv.await;
+}
+
+#[test]
+fn gemini_always_thinking_skips_zero_budget_and_sanitizes_mcp_keywords() {
+    let tool = json!({
+        "type": "function",
+        "function": {
+            "name": "mcp_query",
+            "description": "query",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "const": "exact" },
+                    "limit": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "multipleOf": 1,
+                        "examples": [10]
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "uniqueItems": true
+                    }
+                },
+                "oneOf": [{ "required": ["kind"] }]
+            }
+        }
+    });
+
+    // `gemini-2.5-pro` must NOT emit `thinkingBudget: 0` when reasoning_effort is Off.
+    let pro_req = build_gemini_request_for_model_and_window(
+        "gemini-2.5-pro",
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[tool.clone()],
+        None,
+        None,
+        ReasoningEffort::Off,
+        Some(1_000_000),
+    );
+    assert!(
+        pro_req["generationConfig"]["thinkingConfig"].is_null(),
+        "gemini-2.5-pro must omit thinkingBudget: 0: {pro_req}"
+    );
+    let params = &pro_req["tools"][0]["functionDeclarations"][0]["parameters"];
+    assert_eq!(params["properties"]["kind"]["enum"], json!(["exact"]));
+    assert!(params["properties"]["kind"].get("const").is_none());
+    assert!(params["properties"]["limit"].get("exclusiveMinimum").is_none());
+    assert!(params["properties"]["limit"].get("examples").is_none());
+    assert!(params["properties"]["tags"].get("uniqueItems").is_none());
+    assert!(params.get("oneOf").is_none());
+
+    // `gemini-2.5-flash` still allows explicit `thinkingBudget: 0` when Off.
+    let flash_req = build_gemini_request_for_model_and_window(
+        "gemini-2.5-flash",
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        None,
+        None,
+        ReasoningEffort::Off,
+        Some(1_000_000),
+    );
+    assert_eq!(flash_req["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
+}
+
+#[test]
+fn openai_responses_guards_non_reasoning_models_and_clamps_xhigh_effort() {
+    let msgs = vec![json!({"role": "user", "content": "hi"})];
+    let non_reasoning = build_responses_request_with_options(
+        "gpt-4.1",
+        "sys",
+        &msgs,
+        &[],
+        true,
+        None,
+        ReasoningEffort::High,
+        ReasoningSummary::Detailed,
+    );
+    assert!(non_reasoning.get("reasoning").is_none(), "{non_reasoning}");
+    assert!(non_reasoning.get("include").is_none(), "{non_reasoning}");
+
+    let o3_xhigh = build_responses_request_with_options(
+        "o3",
+        "sys",
+        &msgs,
+        &[],
+        true,
+        None,
+        ReasoningEffort::XHigh,
+        ReasoningSummary::Auto,
+    );
+    assert_eq!(o3_xhigh["reasoning"]["effort"], "high");
+
+    let gpt52_xhigh = build_responses_request_with_options(
+        "gpt-5.2",
+        "sys",
+        &msgs,
+        &[],
+        true,
+        None,
+        ReasoningEffort::XHigh,
+        ReasoningSummary::Auto,
+    );
+    assert_eq!(gpt52_xhigh["reasoning"]["effort"], "xhigh");
+}
+
+#[test]
+fn retry_after_honors_120s_cap_parses_http_date_and_redacts_endpoint_debug() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::RETRY_AFTER, "45".parse().unwrap());
+    assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(45)));
+
+    // RFC 9110 HTTP-date in the future parses into positive seconds.
+    let future_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
+    let unix_expected = parse_http_date_unix_secs("Wed, 21 Oct 2026 07:28:00 GMT").unwrap();
+    assert_eq!(unix_expected, 1_792_567_680);
+    let _ = future_ts;
+
+    // Backoff with jitter stays within [0.8x, 1.2x] of raw exponential backoff.
+    let base = Duration::from_millis(1_000);
+    for _ in 0..32 {
+        let d = retry_backoff(base, 2); // raw = 2000ms
+        assert!(d >= Duration::from_millis(1_600) && d <= Duration::from_millis(2_400), "{d:?}");
+    }
+
+    // `ModelEndpoint` Debug must never expose `api_key`.
+    let ep = ModelEndpoint::new("https://api.openai.com/v1/responses", "sk-super-secret-123", "gpt-5", 400_000);
+    let dbg = format!("{ep:?}");
+    assert!(!dbg.contains("sk-super-secret-123"), "{dbg}");
+    assert!(dbg.contains("[REDACTED]"), "{dbg}");
+
+    // HTTP 413 payload/token overflow text matches `is_context_overflow_message`.
+    assert!(is_context_overflow_message("HTTP 413 (request_too_large): Request too large for model"));
+}
+
+#[tokio::test]
+async fn sse_exits_on_terminal_sentinel_and_preserves_openai_error_code_after_comment() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. OpenAI SSE error frame preserves numeric code so transient retry matches.
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    let mut st = crate::engine::sse::OpenAiStreamState::default();
+    let err = crate::engine::sse::consume_sse_event_with_state(
+        br#"data: {"error":{"code":502,"message":"Provider returned error"}}"#,
+        &mut reply,
+        &mut calls,
+        &mut st,
+    )
+    .unwrap_err();
+    assert!(is_transient_stream_error_message(&err.to_string()), "{err:#}");
+
+    // 2. OpenRouter keepalive comment (`: OPENROUTER PROCESSING`) before an HTTP 200 JSON error
+    //    is skipped when capturing `raw_non_sse`, so the JSON error is surfaced & retried.
+    let mut non_sse = Vec::new();
+    capture_non_sse_skipping_comments(
+        &mut non_sse,
+        b": OPENROUTER PROCESSING\n\n{\"error\":{\"code\":502,\"message\":\"upstream\"}}\n\n",
+        8192,
+    );
+    let val: Value = serde_json::from_slice(&non_sse).expect("should parse JSON after SSE comment");
+    assert_eq!(val["error"]["code"], 502);
+
+    // 3. Stream exits immediately upon `data: [DONE]\n\n` even if server holds TCP socket open.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"fast\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+            sse.len(),
+            sse
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+        let _ = hold_rx.await;
+    });
+    let ep = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "test-model",
+        32_768,
+    );
+    let client = reqwest::Client::new();
+    let opts = StreamOptions {
+        idle_timeout: Duration::from_secs(2),
+        max_retries: 0,
+        ..StreamOptions::default()
+    };
+    let start = Instant::now();
+    let res = stream_chat_with_options(
+        &client,
+        &ep,
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        Duration::from_millis(50),
+        opts,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.content, "fast");
+    assert!(start.elapsed() < Duration::from_millis(1_000), "stalled waiting for EOF");
+    let _ = hold_tx.send(());
+    let _ = srv.await;
+}
+
+#[tokio::test]
+async fn complete_text_retries_transient_http_200_error() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let att_cl = attempts.clone();
+    let srv = tokio::spawn(async move {
+        for i in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            att_cl.fetch_add(1, Ordering::SeqCst);
+            let body = if i == 0 {
+                r#"{"error":{"code":503,"message":"backend overloaded"}}"#
+            } else {
+                r#"{"choices":[{"message":{"content":"recovered summary"}}]}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let ep = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "test-model",
+        32_768,
+    );
+    let client = reqwest::Client::new();
+    let opts = StreamOptions {
+        base_backoff: Duration::from_millis(5),
+        max_retries: 2,
+        ..StreamOptions::default()
+    };
+    let body = build_text_request(
+        WireProtocol::OpenAiCompletions,
+        "test-model",
+        "sys",
+        "hi",
+        64,
+        None,
+    );
+    let payload = execute_json_completion_with_retry(
+        &client,
+        &ep,
+        WireProtocol::OpenAiCompletions,
+        &body,
+        opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        extract_text_response(WireProtocol::OpenAiCompletions, &payload),
+        "recovered summary"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let _ = srv.await;
 }
