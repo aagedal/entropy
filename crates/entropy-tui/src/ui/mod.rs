@@ -4,6 +4,7 @@
 
 pub(crate) mod entropy_3d;
 pub(crate) mod format;
+mod markdown;
 mod overlays;
 pub(crate) mod theme;
 mod transcript;
