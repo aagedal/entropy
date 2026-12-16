@@ -54,7 +54,7 @@ Add `entropy` as a git dependency in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-entropy = { git = "https://github.com/aagedal/entropy", tag = "v0.13.2" }
+entropy = { git = "https://github.com/aagedal/entropy", tag = "v0.13.3" }
 ```
 
 Implement `CommandRunner` (for custom OS sandboxes or VMs), `EventSink`, and optionally `HostFileSystem`, `SubagentHandler`, or `ToolProvider`, then call `entropy::run_turn(...)`.
