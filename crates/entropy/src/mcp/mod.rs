@@ -3596,17 +3596,7 @@ impl ToolProvider for PendingMcpProvider {
     }
 }
 
-async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
-    if *cancel.borrow() {
-        return;
-    }
-    while cancel.changed().await.is_ok() {
-        if *cancel.borrow() {
-            return;
-        }
-    }
-    std::future::pending::<()>().await;
-}
+use crate::wait_cancelled;
 
 fn qualify_tool_name(server: &str, tool: &str) -> String {
     let clean = |s: &str| -> String {

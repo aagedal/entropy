@@ -2479,12 +2479,7 @@ impl EntropyConfig {
     }
 
     pub fn approval_policy(&self) -> Option<ApprovalPolicy> {
-        match self.approvals.as_deref()?.trim().to_ascii_lowercase().as_str() {
-            "commands" | "cmd" => Some(ApprovalPolicy::Commands),
-            "everything" | "all" => Some(ApprovalPolicy::Everything),
-            "never" | "auto" => Some(ApprovalPolicy::Never),
-            _ => None,
-        }
+        self.approvals.as_deref().and_then(ApprovalPolicy::parse)
     }
 
     pub fn sandbox_mode(&self) -> Option<SandboxMode> {

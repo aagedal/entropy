@@ -6,8 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use anyhow::Context;
 use base64::Engine as _;
 use entropy::{
-    ContextBudget, ImageAttachment, Skill, SubagentBudget, SubagentPersistence, WorktreePatchInfo,
-    WorkspaceFolder, build_review_request, compact_chat_with_focus, context,
+    ContextBudget, ImageAttachment, Skill, SubagentBudget, SubagentPersistence, WorkspaceFolder, build_review_request, compact_chat_with_focus, context,
     discard_worktree_patch, git, list_worktree_patches, run_subagent_loop_with_budget,
 };
 use serde_json::{Value, json};
@@ -614,7 +613,7 @@ pub(super) async fn try_handle_acp_slash_command(
             }
             let target_str = target_parts.join(" ");
             let patches = list_worktree_patches(&cfg.store, &sess.project_id, &sess.chat.id);
-            let Some(chosen) = resolve_patch_target(&patches, target_str.trim()) else {
+            let Some(chosen) = entropy::resolve_worktree_patch(&patches, target_str.trim()) else {
                 emit_text_chunk(
                     writer,
                     session_id,
@@ -645,7 +644,7 @@ pub(super) async fn try_handle_acp_slash_command(
         }
         "discard-patch" => {
             let patches = list_worktree_patches(&cfg.store, &sess.project_id, &sess.chat.id);
-            let Some(chosen) = resolve_patch_target(&patches, rest.trim()) else {
+            let Some(chosen) = entropy::resolve_worktree_patch(&patches, rest.trim()) else {
                 emit_text_chunk(
                     writer,
                     session_id,
@@ -683,28 +682,6 @@ pub(super) async fn try_handle_acp_slash_command(
         }
         _ => false,
     }
-}
-
-fn resolve_patch_target<'a>(
-    patches: &'a [WorktreePatchInfo],
-    target: &str,
-) -> Option<&'a WorktreePatchInfo> {
-    if target.is_empty() {
-        return patches
-            .iter()
-            .rev()
-            .find(|p| p.exists)
-            .or_else(|| patches.last());
-    }
-    patches.iter().rev().find(|p| {
-        p.subagent_id == target
-            || p.child_chat_id == target
-            || p.patch_path.to_string_lossy() == target
-            || p.patch_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == target)
-    })
 }
 
 fn format_acp_context_breakdown(sess: &AcpSession) -> String {

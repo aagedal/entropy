@@ -72,6 +72,31 @@ pub enum ApprovalPolicy {
 }
 
 impl ApprovalPolicy {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "commands" | "cmd" => Some(Self::Commands),
+            "everything" | "all" => Some(Self::Everything),
+            "never" | "auto" | "yolo" => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Commands => "commands",
+            Self::Everything => "everything",
+            Self::Never => "never",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Commands => "ask:cmd",
+            Self::Everything => "ask:all",
+            Self::Never => "auto",
+        }
+    }
+
     pub fn asks(self, tool: &str) -> bool {
         match self {
             Self::Never => false,

@@ -581,6 +581,102 @@ pub async fn run_turn(
     .await
 }
 
+/// Executes a synchronous Stage 2 compaction plan (with `PreCompact` hook, cancellation handling,
+/// extractive fallback, read/instruction cache invalidation, persistence, and post-compaction
+/// steering drain). Returns `Ok(true)` when compaction completed, or `Ok(false)` when `stopped`
+/// fired and pending steering/follow-up messages were drained.
+#[allow(clippy::too_many_arguments)]
+async fn execute_stage2_compaction(
+    sessions: &SessionManager,
+    sink: &Arc<dyn EventSink>,
+    cfg: &TurnConfig,
+    client: &reqwest::Client,
+    wire: crate::WireProtocol,
+    chat: &mut Chat,
+    plan: context::CompactionPlan,
+    cache_inputs: Option<(&[Value], ContextBudget)>,
+    strict_save: bool,
+    bg_compact: &mut Option<PendingBackgroundCompaction>,
+    recovery: &mut TurnRecoveryState,
+    doom_guard: &mut DoomLoopGuard,
+    stopped: &mut watch::Receiver<bool>,
+    steer_rx: &mut mpsc::UnboundedReceiver<Value>,
+    follow_up_rx: &mut mpsc::UnboundedReceiver<Value>,
+) -> anyhow::Result<bool> {
+    let pre_compact_focus = if let Some(hooks) = cfg.hooks.as_ref()
+        && hooks.has_event(HookEvent::PreCompact)
+    {
+        hooks.run_pre_compact(None, stopped.clone()).await
+    } else {
+        None
+    };
+    let compact_res = {
+        let cache_ctx = cache_inputs.map(|(tools, budget)| CompactionCacheContext {
+            system_prompt: &cfg.system_prompt,
+            tools,
+            chat_id: &chat.id,
+            budget,
+            last_user_pos_override: None,
+        });
+        tokio::select! {
+            r = run_compaction_summary_with_plan(
+                client,
+                &cfg.endpoint,
+                chat,
+                &plan,
+                pre_compact_focus.as_deref(),
+                cache_ctx.as_ref(),
+            ) => Some(r),
+            _ = wait_stopped(stopped) => None,
+        }
+    };
+    let Some(compact_res) = compact_res else {
+        drain_and_close_pending(
+            sessions,
+            sink.as_ref(),
+            &cfg.store,
+            chat,
+            steer_rx,
+            follow_up_rx,
+        )
+        .await;
+        return Ok(false);
+    };
+    let summary = match compact_res {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(
+                chat = %chat.id,
+                error = %err,
+                "Stage 2 compaction LLM call failed; falling back to extractive summary"
+            );
+            context::fallback_extractive_summary(chat, plan.split_index)
+        }
+    };
+    *bg_compact = None;
+    chat.set_compaction_with_files(
+        plan.split_index,
+        summary,
+        plan.read_files,
+        plan.modified_files,
+    );
+    cfg.workspace.clear_read_cache();
+    cfg.workspace.clear_loaded_instructions();
+    if !sessions.is_deleted(&chat.id) {
+        if strict_save {
+            cfg.store.save_async(chat).await?;
+        } else {
+            let _ = cfg.store.save_async(chat).await;
+        }
+    }
+    // Drain any steering message that arrived during synchronous Stage 2 compaction so
+    // the very next inference call reflects the user's updated direction immediately.
+    if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, steer_rx).await? > 0 {
+        recovery.reset_on_user_input(wire, doom_guard);
+    }
+    Ok(true)
+}
+
 async fn run_turn_inner(
     sessions: &SessionManager,
     sink: Arc<dyn EventSink>,
@@ -1205,71 +1301,26 @@ async fn run_turn_inner(
                     2,
                 )
             {
-                let pre_compact_focus = if let Some(hooks) = cfg.hooks.as_ref()
-                    && hooks.has_event(HookEvent::PreCompact)
+                if !execute_stage2_compaction(
+                    sessions,
+                    &sink,
+                    &cfg,
+                    &client,
+                    wire,
+                    chat,
+                    plan,
+                    Some((&tools, budget)),
+                    true,
+                    &mut bg_compact,
+                    &mut recovery,
+                    &mut doom_guard,
+                    &mut stopped,
+                    &mut steer_rx,
+                    &mut follow_up_rx,
+                )
+                .await?
                 {
-                    hooks.run_pre_compact(None, stopped.clone()).await
-                } else {
-                    None
-                };
-                let cache_ctx = CompactionCacheContext {
-                    system_prompt: &cfg.system_prompt,
-                    tools: &tools,
-                    chat_id: &chat.id,
-                    budget,
-                    last_user_pos_override: None,
-                };
-                let compact_res = tokio::select! {
-                    r = run_compaction_summary_with_plan(
-                        &client,
-                        &cfg.endpoint,
-                        chat,
-                        &plan,
-                        pre_compact_focus.as_deref(),
-                        Some(&cache_ctx),
-                    ) => r,
-                    _ = wait_stopped(&mut stopped) => {
-                        drain_and_close_pending(
-                            sessions,
-                            sink.as_ref(),
-                            &cfg.store,
-                            chat,
-                            &mut steer_rx,
-                            &mut follow_up_rx,
-                        )
-                        .await;
-                        return Ok(());
-                    }
-                };
-                let summary = match compact_res {
-                    Ok(s) => s,
-                    Err(err) => {
-                        tracing::warn!(
-                            chat = %chat.id,
-                            error = %err,
-                            "Stage 2 compaction LLM call failed; falling back to extractive summary"
-                        );
-                        context::fallback_extractive_summary(chat, plan.split_index)
-                    }
-                };
-                bg_compact = None;
-                chat.set_compaction_with_files(
-                    plan.split_index,
-                    summary,
-                    plan.read_files,
-                    plan.modified_files,
-                );
-                cfg.workspace.clear_read_cache();
-                cfg.workspace.clear_loaded_instructions();
-                if !sessions.is_deleted(&chat.id) {
-                    cfg.store.save_async(chat).await?;
-                }
-                // Drain any steering message that arrived during synchronous Stage 2 compaction so
-                // the very next inference call reflects the user's updated direction immediately.
-                if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx).await?
-                    > 0
-                {
-                    recovery.reset_on_user_input(wire, &mut doom_guard);
+                    return Ok(());
                 }
                 active = context::active_messages_for_wire(chat, wire);
                 let (_, post_compact_raw) = context::apply_pruning_epoch_with_calibrator(
@@ -1456,62 +1507,26 @@ async fn run_turn_inner(
                                 .min(budget.keep_recent_tokens / 2)
                                 .max(1_024);
                             if let Some(plan) = context::plan_compaction(chat, emergency_keep, 2) {
-                                let pre_compact_focus = if let Some(hooks) = cfg.hooks.as_ref()
-                                    && hooks.has_event(HookEvent::PreCompact)
-                                {
-                                    hooks.run_pre_compact(None, stopped.clone()).await
-                                } else {
-                                    None
-                                };
-                                let summary = tokio::select! {
-                                    r = run_compaction_summary_with_plan(
-                                        &client,
-                                        &cfg.endpoint,
-                                        chat,
-                                        &plan,
-                                        pre_compact_focus.as_deref(),
-                                        None,
-                                    ) => match r {
-                                        Ok(s) => s,
-                                        Err(_) => context::fallback_extractive_summary(chat, plan.split_index),
-                                    },
-                                    _ = wait_stopped(&mut stopped) => {
-                                        drain_and_close_pending(
-                                            sessions,
-                                            sink.as_ref(),
-                                            &cfg.store,
-                                            chat,
-                                            &mut steer_rx,
-                                            &mut follow_up_rx,
-                                        )
-                                        .await;
-                                        return Ok(());
-                                    }
-                                };
-                                bg_compact = None;
-                                chat.set_compaction_with_files(
-                                    plan.split_index,
-                                    summary,
-                                    plan.read_files,
-                                    plan.modified_files,
-                                );
-                                cfg.workspace.clear_read_cache();
-                                cfg.workspace.clear_loaded_instructions();
-                                if !sessions.is_deleted(&chat.id) {
-                                    let _ = cfg.store.save_async(chat).await;
-                                }
-                                // Drain any steering message that arrived during overflow compaction.
-                                if drain_messages(
+                                if !execute_stage2_compaction(
                                     sessions,
-                                    sink.as_ref(),
-                                    &cfg.store,
+                                    &sink,
+                                    &cfg,
+                                    &client,
+                                    wire,
                                     chat,
+                                    plan,
+                                    None,
+                                    false,
+                                    &mut bg_compact,
+                                    &mut recovery,
+                                    &mut doom_guard,
+                                    &mut stopped,
                                     &mut steer_rx,
+                                    &mut follow_up_rx,
                                 )
                                 .await?
-                                    > 0
                                 {
-                                    recovery.reset_on_user_input(wire, &mut doom_guard);
+                                    return Ok(());
                                 }
                                 active = context::active_messages_for_wire(chat, wire);
                                 // Re-apply any retained prune stubs (and allow one emergency prune pass
@@ -1832,53 +1847,28 @@ async fn run_turn_inner(
                                 .min(budget.keep_recent_tokens / 2)
                                 .max(1_024);
                             if let Some(plan) = context::plan_compaction(chat, emergency_keep, 2) {
-                                let pre_compact_focus = if let Some(hooks) = cfg.hooks.as_ref()
-                                    && hooks.has_event(HookEvent::PreCompact)
+                                if !execute_stage2_compaction(
+                                    sessions,
+                                    &sink,
+                                    &cfg,
+                                    &client,
+                                    wire,
+                                    chat,
+                                    plan,
+                                    None,
+                                    false,
+                                    &mut bg_compact,
+                                    &mut recovery,
+                                    &mut doom_guard,
+                                    &mut stopped,
+                                    &mut steer_rx,
+                                    &mut follow_up_rx,
+                                )
+                                .await?
                                 {
-                                    hooks.run_pre_compact(None, stopped.clone()).await
-                                } else {
-                                    None
-                                };
-                                let summary = tokio::select! {
-                                    r = run_compaction_summary_with_plan(
-                                        &client,
-                                        &cfg.endpoint,
-                                        chat,
-                                        &plan,
-                                        pre_compact_focus.as_deref(),
-                                        None,
-                                    ) => match r {
-                                        Ok(s) => s,
-                                        Err(_) => {
-                                            context::fallback_extractive_summary(chat, plan.split_index)
-                                        }
-                                    },
-                                    _ = wait_stopped(&mut stopped) => {
-                                        drain_and_close_pending(
-                                            sessions,
-                                            sink.as_ref(),
-                                            &cfg.store,
-                                            chat,
-                                            &mut steer_rx,
-                                            &mut follow_up_rx,
-                                        )
-                                        .await;
-                                        return Ok(());
-                                    }
-                                };
-                                bg_compact = None;
-                                chat.set_compaction_with_files(
-                                    plan.split_index,
-                                    summary,
-                                    plan.read_files,
-                                    plan.modified_files,
-                                );
-                                cfg.workspace.clear_read_cache();
-                                cfg.workspace.clear_loaded_instructions();
-                                recovery.last_reported_prompt_tokens = None;
-                                if !sessions.is_deleted(&chat.id) {
-                                    let _ = cfg.store.save_async(chat).await;
+                                    return Ok(());
                                 }
+                                recovery.last_reported_prompt_tokens = None;
                                 freed_note = Some("compacted earlier turns".to_string());
                             }
                         }

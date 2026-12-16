@@ -1882,20 +1882,11 @@ fn apply_session_model(sess: &mut AcpSession, model_id: &str) {
 }
 
 pub(super) fn parse_approval_policy(raw: &str) -> Option<ApprovalPolicy> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "commands" | "cmd" => Some(ApprovalPolicy::Commands),
-        "everything" | "all" => Some(ApprovalPolicy::Everything),
-        "never" | "auto" | "yolo" => Some(ApprovalPolicy::Never),
-        _ => None,
-    }
+    ApprovalPolicy::parse(raw)
 }
 
 pub(super) fn approval_policy_value(policy: ApprovalPolicy) -> &'static str {
-    match policy {
-        ApprovalPolicy::Commands => "commands",
-        ApprovalPolicy::Everything => "everything",
-        ApprovalPolicy::Never => "never",
-    }
+    policy.as_str()
 }
 
 pub(super) fn session_config_options(sess: &AcpSession) -> Value {

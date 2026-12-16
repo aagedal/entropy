@@ -3046,17 +3046,7 @@ fn push_ring_bytes(ring: &mut VecDeque<u8>, bytes: &[u8], cap: usize) {
     }
 }
 
-async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
-    if *cancel.borrow() {
-        return;
-    }
-    while cancel.changed().await.is_ok() {
-        if *cancel.borrow() {
-            return;
-        }
-    }
-    std::future::pending::<()>().await;
-}
+use crate::wait_cancelled;
 
 #[cfg(all(test, unix))]
 mod tests {

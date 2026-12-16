@@ -20,7 +20,7 @@ use entropy::{
     ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, ContextBudget, DEFAULT_EVENT_LOG_CAPACITY,
     EntropyConfig, EventLog, EventSink, HarnessEvent, ImageAttachment, LspManager, MAX_STEPS,
     McpManager, ReasoningEffort, SandboxMode, SessionManager, TurnCheckpoint, TurnMetrics,
-    WorktreePatchInfo, build_user_message, compact_chat_with_focus, context,
+    build_user_message, compact_chat_with_focus, context,
     discard_worktree_patch, git, infer_context_window, list_worktree_patches,
     project_id_for_path, run_turn,
 };
@@ -1616,7 +1616,7 @@ where
                         }
                         let patches = list_worktree_patches(&cfg.store, &project_id, &chat.id);
                         let target_str = target.as_deref().map(str::trim).unwrap_or("");
-                        let Some(chosen) = resolve_rpc_patch(&patches, target_str) else {
+                        let Some(chosen) = entropy::resolve_worktree_patch(&patches, target_str) else {
                             write_err(&writer, req_id, "no matching worktree patch found").await;
                             continue;
                         };
@@ -1648,7 +1648,7 @@ where
                     RpcCommand::DiscardPatch { target } => {
                         let patches = list_worktree_patches(&cfg.store, &project_id, &chat.id);
                         let target_str = target.as_deref().map(str::trim).unwrap_or("");
-                        let Some(chosen) = resolve_rpc_patch(&patches, target_str) else {
+                        let Some(chosen) = entropy::resolve_worktree_patch(&patches, target_str) else {
                             write_err(&writer, req_id, "no matching worktree patch found").await;
                             continue;
                         };
@@ -1727,28 +1727,6 @@ async fn emit_rpc_event(
         return true;
     }
     write_json_line(writer, ev).await || !writer.is_closed()
-}
-
-fn resolve_rpc_patch<'a>(
-    patches: &'a [WorktreePatchInfo],
-    target: &str,
-) -> Option<&'a WorktreePatchInfo> {
-    if target.is_empty() {
-        return patches
-            .iter()
-            .rev()
-            .find(|p| p.exists)
-            .or_else(|| patches.last());
-    }
-    patches.iter().rev().find(|p| {
-        p.subagent_id == target
-            || p.child_chat_id == target
-            || p.patch_path.to_string_lossy() == target
-            || p.patch_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == target)
-    })
 }
 
 fn rpc_persistent_runner(
@@ -1980,11 +1958,7 @@ fn check_rpc_mcp_allowed(
 }
 
 fn approval_policy_label(policy: ApprovalPolicy) -> &'static str {
-    match policy {
-        ApprovalPolicy::Commands => "commands",
-        ApprovalPolicy::Everything => "everything",
-        ApprovalPolicy::Never => "never",
-    }
+    policy.as_str()
 }
 
 fn load_rpc_images(workspace_root: &Path, paths: &[String]) -> anyhow::Result<Vec<ImageAttachment>> {

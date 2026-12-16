@@ -15,7 +15,11 @@
 //! snippet in the error so the model can correct its call without re-reading the whole file.
 //! Multi-hunk edits (`apply_multi_edit`) are applied atomically in memory first.
 
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Opt-in file editing protocol for `read` + `edit`.
 ///
@@ -1897,6 +1901,263 @@ pub fn unified_diff(path: &str, before: &str, after: &str, context: usize, max_l
     out_lines.join("\n")
 }
 
+/// Default upper bound (2 MiB) on file sizes read for interactive diff previews.
+pub const MAX_PREVIEW_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Result of computing a workspace-contained preview for a pending `edit` or `write` tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditPreview {
+    /// Original `path` argument from the tool call (trimmed).
+    pub rel_path: String,
+    /// Resolved path joined against `workspace_root`.
+    pub resolved_path: PathBuf,
+    /// Previous text (`None` for a brand-new `write` target, `Some(...)` for an existing file or
+    /// fallback `old_string`).
+    pub old_text: Option<String>,
+    /// Resulting preview text (or fallback `new_string`).
+    pub new_text: String,
+    /// Precomputed unified diff when an `edit` applied cleanly against the current file contents.
+    pub applied_diff: Option<String>,
+    /// `true` when an `edit` could not apply against the on-disk/virtual file and fell back to the
+    /// raw `old_string` → `new_string` pair.
+    pub is_fallback: bool,
+}
+
+/// Safely previews a pending `edit` or `write` tool call inside `workspace_root`, failing closed if
+/// the target escapes the canonicalized workspace root or exceeds `max_file_bytes`.
+///
+/// When `virtual_files` is supplied (e.g. ACP chained edits before approval), updated file contents
+/// within `max_file_bytes` are tracked under the canonicalized target path so subsequent edits to
+/// the same file preview cumulatively.
+pub fn preview_edit_or_write(
+    workspace_root: &Path,
+    name: &str,
+    args: &Value,
+    max_file_bytes: u64,
+    virtual_files: Option<&mut HashMap<PathBuf, String>>,
+) -> Option<EditPreview> {
+    if !matches!(name, "edit" | "write") {
+        return None;
+    }
+    let rel_path = args.get("path").and_then(Value::as_str)?.trim();
+    if rel_path.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(rel_path);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        workspace_root.join(candidate)
+    };
+    // Enforce workspace containment before reading disk so a prompt-injected tool call targeting
+    // outside files can never exfiltrate file contents into a permission/diff preview.
+    let ws_canon = std::fs::canonicalize(workspace_root).ok()?;
+    let (cache_key, on_disk_path) = if let Ok(target_canon) = std::fs::canonicalize(&resolved) {
+        if !target_canon.starts_with(&ws_canon) {
+            return None;
+        }
+        (target_canon.clone(), Some(target_canon))
+    } else {
+        // Non-existent target (e.g. `write` creating a new file): verify no `..` component exists
+        // in the unresolved tail and the deepest existing ancestor stays inside `ws_canon`.
+        let mut ancestor = resolved.clone();
+        while !ancestor.exists() {
+            if ancestor
+                .components()
+                .next_back()
+                .is_some_and(|c| matches!(c, Component::ParentDir))
+            {
+                return None;
+            }
+            if !ancestor.pop() {
+                return None;
+            }
+        }
+        let ancestor_canon = std::fs::canonicalize(&ancestor).ok()?;
+        if !ancestor_canon.starts_with(&ws_canon) {
+            return None;
+        }
+        let tail = resolved.strip_prefix(&ancestor).ok()?;
+        (ancestor_canon.join(tail), None)
+    };
+
+    let existing: Option<String> = if let Some(cached) = virtual_files
+        .as_deref()
+        .and_then(|cache| cache.get(&cache_key).cloned())
+    {
+        Some(cached)
+    } else if let Some(canon_path) = on_disk_path {
+        let meta = std::fs::metadata(&canon_path).ok()?;
+        if !meta.is_file() || meta.len() > max_file_bytes {
+            return None;
+        }
+        std::fs::read_to_string(&canon_path).ok()
+    } else {
+        None
+    };
+
+    match name {
+        "write" => {
+            let new_content = args.get("content").and_then(Value::as_str)?;
+            let append = args.get("append").and_then(Value::as_bool).unwrap_or(false);
+            let final_text = if append {
+                match &existing {
+                    Some(prev) => format!("{prev}{new_content}"),
+                    None => new_content.to_string(),
+                }
+            } else {
+                new_content.to_string()
+            };
+            if let Some(cache) = virtual_files
+                && (final_text.len() as u64) <= max_file_bytes
+            {
+                cache.insert(cache_key, final_text.clone());
+            }
+            Some(EditPreview {
+                rel_path: rel_path.to_string(),
+                resolved_path: resolved,
+                old_text: existing,
+                new_text: final_text,
+                applied_diff: None,
+                is_fallback: false,
+            })
+        }
+        "edit" => {
+            let base_text = existing.as_deref().unwrap_or("");
+            if let Some(edits_arr) = args.get("edits").and_then(Value::as_array) {
+                let is_hashline_batch = edits_arr
+                    .first()
+                    .and_then(Value::as_object)
+                    .is_some_and(|o| o.contains_key("start_ref"));
+                if is_hashline_batch {
+                    let specs: Vec<HashlineEditSpec> = edits_arr
+                        .iter()
+                        .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                        .collect();
+                    if specs.is_empty() {
+                        return None;
+                    }
+                    let outcome = apply_hashline_edits(rel_path, base_text, &specs).ok()?;
+                    if let Some(cache) = virtual_files
+                        && (outcome.updated.len() as u64) <= max_file_bytes
+                    {
+                        cache.insert(cache_key, outcome.updated.clone());
+                    }
+                    return Some(EditPreview {
+                        rel_path: rel_path.to_string(),
+                        resolved_path: resolved,
+                        old_text: Some(base_text.to_string()),
+                        new_text: outcome.updated,
+                        applied_diff: Some(outcome.diff),
+                        is_fallback: false,
+                    });
+                }
+                let specs: Vec<EditSpec> = edits_arr
+                    .iter()
+                    .filter_map(|item| {
+                        Some(EditSpec {
+                            old_string: item.get("old_string")?.as_str()?.to_string(),
+                            new_string: item.get("new_string")?.as_str()?.to_string(),
+                            replace_all: item
+                                .get("replace_all")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        })
+                    })
+                    .collect();
+                if specs.is_empty() {
+                    return None;
+                }
+                if let Ok(outcome) = apply_multi_edit(rel_path, base_text, &specs) {
+                    if let Some(cache) = virtual_files
+                        && (outcome.updated.len() as u64) <= max_file_bytes
+                    {
+                        cache.insert(cache_key, outcome.updated.clone());
+                    }
+                    return Some(EditPreview {
+                        rel_path: rel_path.to_string(),
+                        resolved_path: resolved,
+                        old_text: Some(base_text.to_string()),
+                        new_text: outcome.updated,
+                        applied_diff: Some(outcome.diff),
+                        is_fallback: false,
+                    });
+                }
+                return Some(EditPreview {
+                    rel_path: rel_path.to_string(),
+                    resolved_path: resolved,
+                    old_text: Some(specs[0].old_string.clone()),
+                    new_text: specs[0].new_string.clone(),
+                    applied_diff: None,
+                    is_fallback: true,
+                });
+            }
+
+            if let Some(start_ref) = args.get("start_ref").and_then(Value::as_str) {
+                let spec = HashlineEditSpec {
+                    start_ref: start_ref.to_string(),
+                    end_ref: args
+                        .get("end_ref")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    new_string: args
+                        .get("new_string")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    after: args.get("after").and_then(Value::as_bool).unwrap_or(false),
+                };
+                let outcome = apply_hashline_edits(rel_path, base_text, &[spec]).ok()?;
+                if let Some(cache) = virtual_files
+                    && (outcome.updated.len() as u64) <= max_file_bytes
+                {
+                    cache.insert(cache_key, outcome.updated.clone());
+                }
+                return Some(EditPreview {
+                    rel_path: rel_path.to_string(),
+                    resolved_path: resolved,
+                    old_text: Some(base_text.to_string()),
+                    new_text: outcome.updated,
+                    applied_diff: Some(outcome.diff),
+                    is_fallback: false,
+                });
+            }
+
+            let old_s = args.get("old_string").and_then(Value::as_str)?;
+            let new_s = args.get("new_string").and_then(Value::as_str)?;
+            let replace_all = args
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Ok(outcome) = apply_edit(rel_path, base_text, old_s, new_s, replace_all) {
+                if let Some(cache) = virtual_files
+                    && (outcome.updated.len() as u64) <= max_file_bytes
+                {
+                    cache.insert(cache_key, outcome.updated.clone());
+                }
+                Some(EditPreview {
+                    rel_path: rel_path.to_string(),
+                    resolved_path: resolved,
+                    old_text: Some(base_text.to_string()),
+                    new_text: outcome.updated,
+                    applied_diff: Some(outcome.diff),
+                    is_fallback: false,
+                })
+            } else {
+                Some(EditPreview {
+                    rel_path: rel_path.to_string(),
+                    resolved_path: resolved,
+                    old_text: Some(old_s.to_string()),
+                    new_text: new_s.to_string(),
+                    applied_diff: None,
+                    is_fallback: true,
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2499,5 +2760,90 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res.updated, "fn main() {\n    let a = 1;\n    let b = 3;\n}\n");
+    }
+
+    #[test]
+    fn preview_edit_or_write_enforces_containment_and_virtual_chaining() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-edit-preview-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        let outside = base.join("secret.txt");
+        std::fs::write(&outside, "SECRET").unwrap();
+        std::fs::write(ws.join("a.txt"), "hello\n").unwrap();
+
+        // Outside paths must fail closed.
+        assert!(
+            preview_edit_or_write(
+                &ws,
+                "write",
+                &serde_json::json!({ "path": outside.display().to_string(), "content": "x" }),
+                MAX_PREVIEW_FILE_BYTES,
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            preview_edit_or_write(
+                &ws,
+                "write",
+                &serde_json::json!({ "path": "../secret.txt", "content": "x" }),
+                MAX_PREVIEW_FILE_BYTES,
+                None,
+            )
+            .is_none()
+        );
+
+        // Safe relative normalization through an existing subdir stays inside workspace.
+        let nested_new = preview_edit_or_write(
+            &ws,
+            "write",
+            &serde_json::json!({ "path": "sub/../created.txt", "content": "new\n" }),
+            MAX_PREVIEW_FILE_BYTES,
+            None,
+        )
+        .expect("safe sub/../created.txt inside workspace should preview");
+        assert_eq!(nested_new.old_text, None);
+        assert_eq!(nested_new.new_text, "new\n");
+
+        // Oversized existing file returns None rather than pretending file is new.
+        assert!(
+            preview_edit_or_write(
+                &ws,
+                "write",
+                &serde_json::json!({ "path": "a.txt", "content": "x" }),
+                2,
+                None,
+            )
+            .is_none()
+        );
+
+        // Chained virtual_files edits accumulate without touching disk.
+        let mut virtual_files = HashMap::new();
+        let p1 = preview_edit_or_write(
+            &ws,
+            "edit",
+            &serde_json::json!({ "path": "a.txt", "old_string": "hello", "new_string": "hi" }),
+            MAX_PREVIEW_FILE_BYTES,
+            Some(&mut virtual_files),
+        )
+        .unwrap();
+        assert_eq!(p1.old_text.as_deref(), Some("hello\n"));
+        assert_eq!(p1.new_text, "hi\n");
+        let p2 = preview_edit_or_write(
+            &ws,
+            "edit",
+            &serde_json::json!({ "path": "a.txt", "old_string": "hi", "new_string": "hey" }),
+            MAX_PREVIEW_FILE_BYTES,
+            Some(&mut virtual_files),
+        )
+        .unwrap();
+        assert_eq!(p2.old_text.as_deref(), Some("hi\n"));
+        assert_eq!(p2.new_text, "hey\n");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
