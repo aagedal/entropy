@@ -46,14 +46,17 @@ Multi-trial runs (`--trials 3`) emit explicit **Min / Avg / Max** tables, Unicod
 
 ```sh
 python3 benchmarks/context-bench/run_bench.py \
-  --harnesses entropy,pi,vibe,omp,opencode,codex,claude \
-  --suite capability \
+  --harnesses entropy,entropy-minimal,pi,a0lite,freehand,opencode,claude \
+  --suite all \
   --trials 3 \
+  --resume \
   --upstream http://127.0.0.1:8080/v1 \
   --model qwen4-35b-a3b \
   --entropy-bin target/release/entropy \
   --out benchmarks/context-bench/out-cap
 ```
+
+Archived full-suite Qwen 4 35B-A3B results (`378` runs across 7 harnesses + `30`-run post-optimization validation) live under [`results/`](results/).
 
 ## Quick Start
 

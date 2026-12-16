@@ -19,6 +19,8 @@ pub const OUTPUT_HEAD: usize = 64 << 10;
 pub const OUTPUT_TAIL: usize = 64 << 10;
 pub const DEFAULT_TIMEOUT: u64 = 120;
 pub const MAX_TIMEOUT: u64 = 600;
+/// Upper safety ceiling for user-configured `max_bash_timeout_secs` (1 hour).
+pub const MAX_CONFIGURABLE_TIMEOUT: u64 = 3600;
 /// Default silent-output duration (seconds) before a foreground `bash` command without an explicit
 /// `timeout` is automatically promoted to [`BackgroundProcessManager`] instead of blocking.
 pub const DEFAULT_IDLE_BACKGROUND_SECS: u64 = 45;

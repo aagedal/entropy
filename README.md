@@ -120,17 +120,21 @@ profile = "claude"
 
 Entropy ships a reproducible recording-proxy benchmark in [`benchmarks/context-bench/`](benchmarks/context-bench/README.md) (`S1`–`S6`, Capability `C1`–`C11`, Long-Context `L1`–`L2`) measuring real server-reported tokens, KV-cache hit rates, verified correctness, and tight-window retention.
 
-### Full-Suite 3-Trial Head-to-Head on Local Qwen 4 35B-A3B (`18 scenarios × 3 trials = 162 runs`)
+### Full-Suite 3-Trial Head-to-Head on Local Qwen 4 35B-A3B (`18 scenarios × 7 harnesses × 3 trials = 378 runs`)
 
-Measured live via `benchmarks/context-bench/run_bench.py --suite all --trials 3` on **`Qwen4-35B-A3B-UD-IQ4_XS`** (`llama-server`, RTX 4090 24 GiB + Ryzen 7 9800X3D, `256k` ctx):
+Measured live via `benchmarks/context-bench/run_bench.py --suite all --trials 3` on **`Qwen4-35B-A3B-UD-IQ4_XS`** (`llama-server`, RTX 4090 24 GiB + Ryzen 7 9800X3D, `256k` unified KV cache, 2 slots, `480s` default cap):
 
-| Harness | Overall (18 scens) | Tight Window (`16k`/`24k`) | Standard/Large (15 scens) | Avg Step-0 Tok | Avg Cum. Prompt Tok | Avg Elapsed | Collapses | Blended Score |
+| Harness | Overall (54) | Tight Window (`16k`/`24k`) | Standard/Large (45) | Step-0 Tok (Min/Avg/Max) | Cum. Prompt Tok (Min/Avg/Max) | Elapsed (Min/Avg/Max) | Collapses | Blended Score |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Entropy** `v0.11.1` | **52/54 (96.3%)** | **9/9 (100%)** | **43/45 (95.6%)** | **1,513** | 180,975 | 65.6s | **0** | **0.9620** |
-| **Pi** `v1.8.0` | 50/54 (92.6%) | 7/9 (77.8%) | **43/45 (95.6%)** | 1,699 | **176,000** | **64.9s** | 1 | 0.9250 |
-| **Mistral Vibe** `v3.2.3` | 43/54 (79.6%) | 0/9 (0.0%) | **43/45 (95.6%)** | 10,299 | 469,417 | 140.0s | 9 | 0.7939 |
+| **Entropy Minimal** `v0.13.2` | **54/54 (100.0%)** | **9/9 (100%)** | **45/45 (100%)** | **389 / 682 / 1,001** | 3.4k / 194.5k / 678.6k | 4.3 / 92.2 / 299.7s | **0** | **0.9990** |
+| **FreeHand** `0.1.5` | 53/54 (98.1%) | 8/9 (88.9%) | **45/45 (100%)** | 1,018 / 1,295 / 1,606 | 3.4k / 357.7k / 1.69M | 4.2 / 141.2 / 480.0s | 1 | 0.9796 |
+| **OpenCode** `v2.5.0` | 51/54 (94.4%) | 8/9 (88.9%) | 43/45 (95.6%) | 6,521 / 6,790 / 7,084 | 24.6k / 506.0k / 2.97M | 8.3 / 145.7 / 480.0s | 2 | 0.9418 |
+| **Entropy** `v0.13.2` *(normal)* | 49/54 (90.7%) | 7/9 (77.8%) | 42/45 (93.3%) | 908 / 1,568 / 2,139 | 7.4k / 224.7k / 751.0k | 4.9 / 88.6 / 360.2s | **0** | 0.9062 |
+| **Agent Zero Lite** `0.12.0` | 49/54 (90.7%) | 8/9 (88.9%) | 41/45 (91.1%) | 806 / 1,117 / 1,440 | 5.1k / 231.5k / 3.85M | 4.9 / 71.4 / 320.8s | **0** | 0.9062 |
+| **Pi** `v1.8.0` | 48/54 (88.9%) | 7/9 (77.8%) | 41/45 (91.1%) | 1,368 / 1,699 / 2,028 | 6.7k / **192.6k** / 1.03M | **5.7 / 58.9 / 150.6s** | **0** | 0.8879 |
+| **Claude Code** `v2.1.340` | 38/54 (70.4%) | 4/9 (44.4%) | 34/45 (75.6%) | 19.2k / 19.8k / 20.8k | 61.7k / 916.0k / 4.18M | 16.3 / 306.4 / 480.0s | 15 | 0.6990 |
 
-See [COMPARISON.md](COMPARISON.md) for the full 18-scenario table, cold-start payload sizes, and protocol notes.
+See [COMPARISON.md](COMPARISON.md) for the full 18-scenario breakdown, the post-optimization validation delta (`+0.0998` → `PROMOTE`, lifting normal Entropy on the 5 hardest capability tasks from `10/15` → `13/15`), and archived datasets in [`benchmarks/context-bench/results/`](benchmarks/context-bench/results/).
 
 <details>
 <summary>5-harness comparison on local 12B &amp; 27B models (64k ctx) &amp; how to reproduce</summary>

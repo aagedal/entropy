@@ -1308,7 +1308,9 @@ pub(super) async fn spawn_acp_turn(
         workspace_trusted: sess.workspace_trusted,
         goal: sess.chat.goal.clone(),
         pending_mcp: sess.mcp_pending.clone(),
-        minimal_context: sess.config.minimal_context == Some(true)
+        minimal_context: sess
+            .config
+            .effective_minimal_context(sess.connection.profile.as_deref(), None)
             && sess.capabilities.bash
             && sess.capabilities.edits,
     };

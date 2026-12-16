@@ -7,7 +7,7 @@ peak context usage, and KV/prompt cache hit rates across coding agent harnesses 
 coding scenarios (not just "hi").
 
 Supports:
-  - Recording-proxy harnesses: entropy, claude (via ANTHROPIC_BASE_URL), pi, omp, opencode, codex, vibe, a0lite
+  - Recording-proxy harnesses: entropy, entropy-minimal, entropy-hashline, claude (via ANTHROPIC_BASE_URL), pi, omp, opencode, codex, vibe, a0lite, freehand
   - Native telemetry imports (--import-telemetry): e.g. Antigravity or any closed-source harness
     whose traffic cannot be routed through a plain localhost HTTP proxy.
 """
@@ -155,7 +155,7 @@ S5_EXPECTED_FACTS: list[tuple[str, str]] = [
 
 def extract_final_text_for_verify(harness: str, raw_stdout: str) -> str:
     """Extracts the final assistant text from JSONL / stream-json outputs when applicable."""
-    if harness in {"entropy", "entropy-hashline"}:
+    if harness in {"entropy", "entropy-hashline", "entropy-minimal"}:
         last_msg = ""
         for line in raw_stdout.splitlines():
             line = line.strip()
@@ -706,7 +706,7 @@ def summarize_trace(
     }
 
 
-VALID_HARNESSES: tuple[str, ...] = ("entropy", "entropy-hashline", "claude", "codex", "opencode", "pi", "omp", "vibe", "a0lite")
+VALID_HARNESSES: tuple[str, ...] = ("entropy", "entropy-minimal", "entropy-hashline", "claude", "codex", "opencode", "pi", "omp", "vibe", "a0lite", "freehand")
 DEFAULT_TOKEN_COST_WEIGHT = 0.005
 
 
@@ -1226,6 +1226,16 @@ def resolve_a0lite_bin() -> str:
     return "a0lite"
 
 
+def resolve_freehand_bin() -> str:
+    found = shutil.which("freehand")
+    if found:
+        return found
+    local_bin = Path.home() / ".local" / "bin" / "freehand"
+    if local_bin.is_file():
+        return str(local_bin)
+    return "freehand"
+
+
 def build_harness_stdin(harness: str, prompt: str) -> str | None:
     if harness == "a0lite":
         return json.dumps({"message": prompt}, ensure_ascii=False) + "\n"
@@ -1251,7 +1261,7 @@ def build_harness_command(
     if cargo_target_dir is not None:
         env["CARGO_TARGET_DIR"] = str(cargo_target_dir)
 
-    if harness in {"entropy", "entropy-hashline"}:
+    if harness in {"entropy", "entropy-hashline", "entropy-minimal"}:
         up_lower = upstream.lower()
         if "anthropic.com" in up_lower:
             url_arg = f"{proxy_url}/v1/messages"
@@ -1273,13 +1283,19 @@ def build_harness_command(
             "--approvals",
             "never",
         ]
+        if temp_dir is not None:
+            chats_dir = temp_dir / "entropy-chats"
+            chats_dir.mkdir(parents=True, exist_ok=True)
+            cmd.extend(["--chats-dir", str(chats_dir)])
         if harness == "entropy-hashline":
             cmd.extend(["--edit-mode", "hashline"])
+        if harness == "entropy-minimal":
+            cmd.append("--minimal")
         if context_window:
             cmd.extend(["--context", str(context_window)])
-        if enable_lsp:
+        if enable_lsp and harness != "entropy-minimal":
             cmd.append("--trust-workspace")
-        if not writable:
+        if not writable and harness != "entropy-minimal":
             cmd.append("--plan")
         cmd.extend(
             [
@@ -1370,10 +1386,12 @@ def build_harness_command(
         (oc_root / "config").mkdir(parents=True, exist_ok=True)
         (oc_root / "data").mkdir(parents=True, exist_ok=True)
         (oc_root / "cache").mkdir(parents=True, exist_ok=True)
+        (oc_root / "state").mkdir(parents=True, exist_ok=True)
         env["OPENCODE_CONFIG_DIR"] = str(oc_root / "config")
         env["XDG_CONFIG_HOME"] = str(oc_root / "config")
         env["XDG_DATA_HOME"] = str(oc_root / "data")
         env["XDG_CACHE_HOME"] = str(oc_root / "cache")
+        env["XDG_STATE_HOME"] = str(oc_root / "state")
         env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
         env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
         model_entry: dict[str, Any] = {"name": model}
@@ -1663,7 +1681,51 @@ def build_harness_command(
         cmd = [a0_bin, "--isolated", "pipe"]
         return cmd, env
 
-    raise ValueError(f"Unknown harness `{harness}` (expected: entropy, entropy-hashline, claude, codex, opencode, pi, omp, vibe, a0lite)")
+    if harness == "freehand":
+        fh_bin = resolve_freehand_bin()
+        fh_home = (temp_dir or Path(tempfile.mkdtemp(prefix="entropy-bench-freehand-"))) / "freehand-home"
+        fh_home.mkdir(parents=True, exist_ok=True)
+        env["FREEHAND_HOME"] = str(fh_home)
+        up_lower = upstream.lower()
+        is_anthropic = "anthropic.com" in up_lower
+        is_openai = "api.openai.com" in up_lower
+        if is_anthropic:
+            provider = "anthropic"
+            api_base = proxy_url
+        elif is_openai:
+            provider = "openai-responses"
+            api_base = f"{proxy_url}/v1"
+        else:
+            provider = "openai-chat"
+            api_base = f"{proxy_url}/v1"
+        resolved_repo = repo.resolve()
+        projects_map = {
+            str(repo): "untrusted",
+            str(resolved_repo): "untrusted",
+        }
+        fh_cfg: dict[str, Any] = {
+            "provider": provider,
+            "model": model,
+            "api_base": api_base,
+            "session_titles": "off",
+            "model_catalog_url": None,
+            "projects": projects_map,
+        }
+        if is_anthropic and env.get("ANTHROPIC_API_KEY"):
+            fh_cfg["auth"] = "api_key"
+            fh_cfg["api_key_env"] = "ANTHROPIC_API_KEY"
+        elif is_openai and env.get("OPENAI_API_KEY"):
+            fh_cfg["auth"] = "api_key"
+            fh_cfg["api_key_env"] = "OPENAI_API_KEY"
+        else:
+            fh_cfg["auth"] = "none"
+        if context_window:
+            fh_cfg["context_window"] = int(context_window)
+        (fh_home / "config.json").write_text(json.dumps(fh_cfg, indent=2) + "\n", encoding="utf-8")
+        cmd = [fh_bin, "-p", prompt]
+        return cmd, env
+
+    raise ValueError(f"Unknown harness `{harness}` (expected: {', '.join(VALID_HARNESSES)})")
 
 
 def run_one(
@@ -1889,7 +1951,7 @@ def main() -> int:
     parser.add_argument(
         "--harnesses",
         default="entropy",
-        help="Comma-separated harnesses to run: entropy,entropy-hashline,claude,codex,opencode,pi,omp,vibe,a0lite",
+        help="Comma-separated harnesses to run: " + ",".join(VALID_HARNESSES),
     )
     parser.add_argument(
         "--suite",
@@ -1948,6 +2010,7 @@ def main() -> int:
         default=None,
         help="Optional JSON file with native telemetry rows (e.g. Antigravity) to include in report",
     )
+    parser.add_argument("--resume", action="store_true", help="Resume from existing results.json in --out, skipping completed (scenario, harness, trial) entries")
     parser.add_argument("--mock", action="store_true", help="Run against offline mock SSE server")
     args = parser.parse_args()
 
@@ -1972,6 +2035,16 @@ def main() -> int:
 
     args.out.mkdir(parents=True, exist_ok=True)
     rows: list[dict[str, Any]] = []
+    completed_keys: set[tuple[str, str, int | None]] = set()
+    existing_results = args.out / "results.json"
+    if args.resume and existing_results.is_file():
+        loaded = json.loads(existing_results.read_text(encoding="utf-8"))
+        if isinstance(loaded, list):
+            rows.extend(loaded)
+            for r in loaded:
+                if isinstance(r, dict):
+                    completed_keys.add((str(r.get("scenario", "")), str(r.get("harness", "")), r.get("trial")))
+            print(f"Resuming from {existing_results} ({len(rows)} existing rows).", flush=True)
 
     entropy_bin = (
         str(Path(args.entropy_bin).resolve())
@@ -1986,6 +2059,8 @@ def main() -> int:
         for harness in harnesses:
             for trial_idx in range(1, args.trials + 1):
                 trial_num = trial_idx if args.trials > 1 else None
+                if (scenario, harness, trial_num) in completed_keys:
+                    continue
                 trial_tag = f" [trial {trial_idx}/{args.trials}]" if args.trials > 1 else ""
                 print(f"Running {harness} on {scenario} ({args.model}){trial_tag}…", flush=True)
                 row = run_one(

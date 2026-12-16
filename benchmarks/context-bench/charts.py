@@ -8,6 +8,8 @@ from typing import Any
 # Colorblind-friendly palette keyed by harness name (fallback cycles deterministically).
 HARNESS_COLORS: dict[str, str] = {
     "entropy": "#2563eb",
+    "entropy-minimal": "#0ea5e9",
+    "entropy-hashline": "#4f46e5",
     "entropy-baseline": "#64748b",
     "entropy-fixed": "#16a34a",
     "claude": "#d97706",
@@ -16,6 +18,8 @@ HARNESS_COLORS: dict[str, str] = {
     "pi": "#dc2626",
     "omp": "#0891b2",
     "vibe": "#ea580c",
+    "a0lite": "#db2777",
+    "freehand": "#14b8a6",
 }
 FALLBACK_PALETTE: list[str] = [
     "#2563eb",

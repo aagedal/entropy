@@ -326,7 +326,8 @@ impl AppState {
             false,
         );
 
-        let next_minimal_context = merged.minimal_context == Some(true)
+        let next_minimal_context = (self.cli_overrides.minimal_context
+            || merged.effective_minimal_context(self.connection.profile.as_deref(), None))
             && self.capabilities.bash
             && self.capabilities.edits
             && !self.plan_mode;

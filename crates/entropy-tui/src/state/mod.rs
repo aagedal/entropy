@@ -2062,7 +2062,7 @@ impl AppState {
         let sandbox = config.sandbox_mode().unwrap_or(SandboxMode::Off);
         let persistent_shell = config.persistent_shell.unwrap_or(false);
         let plan_mode = !capabilities.edits && !capabilities.bash;
-        let minimal_context = config.minimal_context == Some(true)
+        let minimal_context = config.effective_minimal_context(connection.profile.as_deref(), None)
             && capabilities.bash
             && capabilities.edits
             && !plan_mode;
@@ -2486,7 +2486,8 @@ impl AppState {
 
         let reconnect_mcp = !merged.mcp.is_empty();
         let next_persistent_shell = merged.persistent_shell.unwrap_or(false);
-        let next_minimal_context = merged.minimal_context == Some(true)
+        let next_minimal_context = (pending.cli_overrides.minimal_context
+            || merged.effective_minimal_context(self.connection.profile.as_deref(), None))
             && self.capabilities.bash
             && self.capabilities.edits
             && !self.plan_mode;
@@ -3200,7 +3201,8 @@ impl AppState {
             new_config.stream_idle_timeout_secs = Some(timeout);
         }
 
-        let next_minimal = new_config.minimal_context == Some(true)
+        let next_minimal = (self.cli_overrides.minimal_context
+            || new_config.effective_minimal_context(self.connection.profile.as_deref(), None))
             && self.build_capabilities.bash
             && self.build_capabilities.edits
             && !self.plan_mode;
@@ -4179,6 +4181,33 @@ impl AppState {
             false,
         );
         self.set_toast("Minimal context OFF");
+    }
+
+    /// Synchronizes `minimal_context` (and approval policy) when the active profile changes.
+    pub(crate) fn sync_minimal_context_for_active_profile(&mut self) {
+        if self.cli_overrides.minimal_context || self.plan_mode {
+            return;
+        }
+        if !self.capabilities.bash || !self.capabilities.edits {
+            return;
+        }
+        let target = self
+            .config
+            .effective_minimal_context(self.connection.profile.as_deref(), None);
+        if target && !self.minimal_context {
+            self.saved_approvals_before_minimal = Some(self.approvals);
+            self.minimal_context = true;
+            if self.cli_overrides.approvals.is_none() {
+                self.approvals = ApprovalPolicy::Never;
+            }
+        } else if !target && self.minimal_context {
+            self.minimal_context = false;
+            if self.cli_overrides.approvals.is_none()
+                && let Some(prev) = self.saved_approvals_before_minimal.take()
+            {
+                self.approvals = prev;
+            }
+        }
     }
 
     pub fn open_skills_overlay(&mut self) {

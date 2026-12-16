@@ -609,6 +609,9 @@ pub struct TurnConfig {
     /// Minimal context (bash-only) mode: suppresses `tasks`, `subagent`, and extra tools so only
     /// `workspace.definitions()` (`bash`) is exposed, and enforces destructive + recursive `rm` guards.
     pub minimal_context: bool,
+    /// Append a compact one-line `[ctx: ...]` resource meter to the final tool result of each step
+    /// (`true` by default; zero KV-cache penalty because prior messages are never mutated).
+    pub resource_meter: bool,
     pub max_steps: usize,
 }
 
@@ -635,8 +638,14 @@ impl TurnConfig {
             hooks: None,
             compaction: CompactionConfig::default(),
             minimal_context: false,
+            resource_meter: true,
             max_steps: MAX_STEPS,
         }
+    }
+
+    pub fn with_resource_meter(mut self, enabled: bool) -> Self {
+        self.resource_meter = enabled;
+        self
     }
 
     pub fn with_approvals(mut self, approvals: ApprovalPolicy) -> Self {

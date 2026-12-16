@@ -711,8 +711,11 @@ fn format_acp_context_breakdown(sess: &AcpSession) -> String {
     )
     .with_compaction_buffer(sess.config.compaction.buffer.as_deref());
     let active = context::active_messages(&sess.chat);
-    let minimal_context =
-        sess.config.minimal_context == Some(true) && sess.capabilities.bash && sess.capabilities.edits;
+    let minimal_context = sess
+        .config
+        .effective_minimal_context(sess.connection.profile.as_deref(), None)
+        && sess.capabilities.bash
+        && sess.capabilities.edits;
     let mut prompt_cfg = entropy::PromptConfig::local(
         &sess.project_name,
         sess.cwd.clone(),

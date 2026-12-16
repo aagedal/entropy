@@ -90,6 +90,10 @@ pub struct ProfileConfig {
     /// Optional provider-specific extra top-level JSON request fields (e.g. `top_k`, `min_p`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_body: BTreeMap<String, Value>,
+    /// Optional per-profile minimal context (bash-only) override (`true` / `false`).
+    /// Overrides top-level `minimal_context` when this profile is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimal_context: Option<bool>,
 }
 
 /// Effective endpoint settings resolved from config, active profile, and provider preset.
@@ -112,6 +116,7 @@ pub struct ResolvedEndpointConfig {
     pub reasoning_summary: Option<ReasoningSummary>,
     pub cache_warming: Option<CacheWarmingMode>,
     pub stream_idle_timeout_secs: Option<u64>,
+    pub minimal_context: Option<bool>,
     pub request_overrides: RequestOverrides,
 }
 
@@ -247,6 +252,7 @@ impl std::fmt::Debug for ProfileConfig {
             .field("temperature", &self.temperature)
             .field("top_p", &self.top_p)
             .field("extra_body", &self.extra_body)
+            .field("minimal_context", &self.minimal_context)
             .finish()
     }
 }
@@ -269,6 +275,7 @@ impl std::fmt::Debug for ResolvedEndpointConfig {
             .field("reasoning_summary", &self.reasoning_summary)
             .field("cache_warming", &self.cache_warming)
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
+            .field("minimal_context", &self.minimal_context)
             .field("request_overrides", &self.request_overrides)
             .finish()
     }
@@ -852,6 +859,13 @@ pub struct EntropyConfig {
     /// Security-sensitive in project `.entropy/config.toml` (requires workspace trust).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimal_context: Option<bool>,
+    /// Append a compact one-line `[ctx: ...]` resource meter to the final tool result of each step
+    /// (`true` by default; zero KV-cache penalty because prior messages are never mutated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_meter: Option<bool>,
+    /// Maximum explicit `timeout` (seconds) accepted by the `bash` tool (`600` by default, clamped `1..=3600`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bash_timeout_secs: Option<u64>,
     /// Opt-in file editing protocol (`"replace"` default = 0 extra tokens; `"hashline"` tags `read`
     /// lines with compact content hashes for hash-anchored `edit` calls).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1011,6 +1025,8 @@ impl std::fmt::Debug for EntropyConfig {
             top_p,
             persistent_shell,
             minimal_context,
+            resource_meter,
+            max_bash_timeout_secs,
             edit_mode,
             modes,
             oracle,
@@ -1055,6 +1071,8 @@ impl std::fmt::Debug for EntropyConfig {
             .field("top_p", top_p)
             .field("persistent_shell", persistent_shell)
             .field("minimal_context", minimal_context)
+            .field("resource_meter", resource_meter)
+            .field("max_bash_timeout_secs", max_bash_timeout_secs)
             .field("edit_mode", edit_mode)
             .field("modes", modes)
             .field("oracle", oracle)
@@ -1594,6 +1612,18 @@ impl EntropyConfig {
             }
             Some(false) => safe.minimal_context = Some(false),
             None => {}
+        }
+        // `resource_meter` only formats an append-only status line on tool results.
+        safe.resource_meter = self.resource_meter;
+        if let Some(secs) = self.max_bash_timeout_secs {
+            if (1..=crate::tools::MAX_TIMEOUT).contains(&secs) {
+                safe.max_bash_timeout_secs = Some(secs);
+            } else {
+                sensitive.push(format!(
+                    "max_bash_timeout_secs = {secs} (exceeds default {}s cap)",
+                    crate::tools::MAX_TIMEOUT
+                ));
+            }
         }
         // `edit_mode` only affects local file read/edit formatting (no endpoint/exec escalation).
         safe.edit_mode = self.edit_mode;
@@ -2214,6 +2244,12 @@ impl EntropyConfig {
         if other.minimal_context.is_some() {
             self.minimal_context = other.minimal_context;
         }
+        if other.resource_meter.is_some() {
+            self.resource_meter = other.resource_meter;
+        }
+        if other.max_bash_timeout_secs.is_some() {
+            self.max_bash_timeout_secs = other.max_bash_timeout_secs;
+        }
         if other.edit_mode.is_some() {
             self.edit_mode = other.edit_mode;
         }
@@ -2301,6 +2337,9 @@ impl EntropyConfig {
                 out.profile = Some(prov_name.to_string());
                 apply_profile(&mut out, prof, prov_name);
             }
+            if out.minimal_context.is_none() {
+                out.minimal_context = self.minimal_context;
+            }
             return out;
         }
 
@@ -2319,6 +2358,9 @@ impl EntropyConfig {
                 if cli_profile.is_none() {
                     self.apply_top_level_refinements(&mut out);
                 }
+                if out.minimal_context.is_none() {
+                    out.minimal_context = self.minimal_context;
+                }
                 return out;
             }
             // Convenience: if `--profile openrouter` or `profile = "openrouter"` matches a built-in
@@ -2327,6 +2369,9 @@ impl EntropyConfig {
                 apply_preset(&mut out, preset);
                 if cli_profile.is_none() {
                     self.apply_top_level_refinements(&mut out);
+                }
+                if out.minimal_context.is_none() {
+                    out.minimal_context = self.minimal_context;
                 }
                 return out;
             }
@@ -2377,8 +2422,33 @@ impl EntropyConfig {
         if let Some(timeout) = self.stream_idle_timeout_secs {
             out.stream_idle_timeout_secs = Some(timeout);
         }
+        if let Some(mc) = self.minimal_context {
+            out.minimal_context = Some(mc);
+        }
         out.request_overrides.merge_from(&self.top_level_request_overrides());
         out
+    }
+
+    /// Resolves whether minimal context (bash-only) mode is enabled for the active profile.
+    /// Per-profile `minimal_context` takes precedence over top-level `minimal_context`.
+    pub fn effective_minimal_context(
+        &self,
+        cli_profile: Option<&str>,
+        cli_provider: Option<&str>,
+    ) -> bool {
+        self.resolve_endpoint(cli_profile, cli_provider).minimal_context == Some(true)
+    }
+
+    /// Effective `bash` tool timeout cap in seconds (`600` default, clamped `1..=3600`).
+    pub fn effective_max_bash_timeout_secs(&self) -> u64 {
+        self.max_bash_timeout_secs
+            .unwrap_or(crate::tools::MAX_TIMEOUT)
+            .clamp(1, crate::tools::MAX_CONFIGURABLE_TIMEOUT)
+    }
+
+    /// Whether the append-only model-visible resource meter is enabled (`true` by default).
+    pub fn resource_meter_enabled(&self) -> bool {
+        self.resource_meter.unwrap_or(true)
     }
 
     pub fn top_level_request_overrides(&self) -> RequestOverrides {
@@ -2789,6 +2859,9 @@ fn apply_profile(out: &mut ResolvedEndpointConfig, prof: &ProfileConfig, name: &
     }
     if let Some(timeout) = prof.stream_idle_timeout_secs {
         out.stream_idle_timeout_secs = Some(timeout);
+    }
+    if let Some(mc) = prof.minimal_context {
+        out.minimal_context = Some(mc);
     }
     out.request_overrides.merge_from(&RequestOverrides {
         temperature: prof.temperature,
@@ -4017,5 +4090,73 @@ disabled = true
             ..Default::default()
         };
         assert_eq!(srv_empty.resolved_bearer_token(), None);
+    }
+
+    #[test]
+    fn per_profile_minimal_context_and_resource_meter_and_max_bash_timeout_resolve_and_gate() {
+        let mut cfg = EntropyConfig {
+            minimal_context: Some(false),
+            ..Default::default()
+        };
+        cfg.profiles.insert(
+            "frontier".into(),
+            ProfileConfig {
+                provider: Some("anthropic".into()),
+                minimal_context: Some(true),
+                ..Default::default()
+            },
+        );
+        cfg.profiles.insert(
+            "local12b".into(),
+            ProfileConfig {
+                base_url: Some("http://127.0.0.1:8080/v1".into()),
+                minimal_context: Some(false),
+                ..Default::default()
+            },
+        );
+        cfg.profiles.insert(
+            "inherit".into(),
+            ProfileConfig {
+                base_url: Some("http://127.0.0.1:8080/v1".into()),
+                ..Default::default()
+            },
+        );
+
+        assert!(cfg.effective_minimal_context(Some("frontier"), None));
+        assert!(!cfg.effective_minimal_context(Some("local12b"), None));
+        assert!(!cfg.effective_minimal_context(Some("inherit"), None));
+
+        // Profile explicit `false` overrides global `true`, while `None` inherits global `true`.
+        cfg.minimal_context = Some(true);
+        assert!(!cfg.effective_minimal_context(Some("local12b"), None));
+        assert!(cfg.effective_minimal_context(Some("inherit"), None));
+
+        // Defaults and clamping.
+        assert!(cfg.resource_meter_enabled());
+        assert_eq!(cfg.effective_max_bash_timeout_secs(), crate::tools::MAX_TIMEOUT);
+        cfg.max_bash_timeout_secs = Some(9999);
+        assert_eq!(
+            cfg.effective_max_bash_timeout_secs(),
+            crate::tools::MAX_CONFIGURABLE_TIMEOUT
+        );
+
+        // Untrusted project config allows `resource_meter` and `max_bash_timeout_secs <= 600`,
+        // but flags raising `max_bash_timeout_secs > 600` as sensitive.
+        let proj = EntropyConfig {
+            resource_meter: Some(false),
+            max_bash_timeout_secs: Some(1200),
+            ..Default::default()
+        };
+        let split = proj.split_safe_and_sensitive();
+        assert_eq!(split.safe.resource_meter, Some(false));
+        assert_eq!(split.safe.max_bash_timeout_secs, None);
+        assert!(
+            split
+                .sensitive_items
+                .iter()
+                .any(|s| s.contains("max_bash_timeout_secs = 1200")),
+            "expected sensitive timeout notice: {:?}",
+            split.sensitive_items
+        );
     }
 }
