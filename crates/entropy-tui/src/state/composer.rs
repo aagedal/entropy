@@ -1937,10 +1937,18 @@ fn run_bounded_git_cmd(workspace_root: &std::path::Path, args: &[&str]) -> Optio
         .stderr(std::process::Stdio::null());
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || -> Vec<u8> {
+    let reader = std::thread::spawn(move || -> (Vec<u8>, bool) {
         let mut buf = Vec::new();
-        let _ = stdout.take(MAX_AT_MENTION_GIT_STDOUT_BYTES).read_to_end(&mut buf);
-        buf
+        // Read up to cap + 1 bytes so we know when output was truncated (which causes git to exit
+        // with SIGPIPE once the read end closes).
+        let _ = stdout
+            .take(MAX_AT_MENTION_GIT_STDOUT_BYTES.saturating_add(1))
+            .read_to_end(&mut buf);
+        let truncated = (buf.len() as u64) > MAX_AT_MENTION_GIT_STDOUT_BYTES;
+        if truncated {
+            buf.truncate(MAX_AT_MENTION_GIT_STDOUT_BYTES as usize);
+        }
+        (buf, truncated)
     });
     let deadline = std::time::Instant::now() + AT_MENTION_GIT_TIMEOUT;
     let status = loop {
@@ -1964,8 +1972,8 @@ fn run_bounded_git_cmd(workspace_root: &std::path::Path, args: &[&str]) -> Optio
             }
         }
     };
-    let bytes = reader.join().ok()?;
-    if !status.is_some_and(|st| st.success()) {
+    let (bytes, truncated) = reader.join().ok()?;
+    if !truncated && !status.is_some_and(|st| st.success()) {
         return None;
     }
     let text = String::from_utf8_lossy(&bytes);

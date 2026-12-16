@@ -423,24 +423,41 @@ async fn main() -> anyhow::Result<()> {
             cli.trust_workspace,
         );
         let config = loaded.config;
+        let spec = ConnectionSpec::from_cli_and_config(
+            &config,
+            cli.profile.clone(),
+            cli.provider.clone(),
+            cli.url.clone(),
+            cli.api_key.clone(),
+            cli.model.clone(),
+            cli.context,
+            cli.think.map(Into::into),
+        );
+        let minimal_active = (cli.minimal
+            || config.effective_minimal_context_for_active_profile(spec.profile.as_deref()))
+            && !cli.plan
+            && !cli.no_bash
+            && !cli.no_edits;
         let sandbox = cli
             .sandbox
             .map(SandboxMode::from)
             .or_else(|| config.sandbox_mode())
             .unwrap_or(SandboxMode::Off);
-        let policy = if cli.minimal {
+        let base_policy = cli
+            .approvals
+            .map(ApprovalPolicy::from)
+            .or_else(|| config.approval_policy())
+            .unwrap_or(ApprovalPolicy::Commands);
+        let policy = if minimal_active && cli.approvals.is_none() {
             ApprovalPolicy::Never
         } else {
-            cli.approvals
-                .map(ApprovalPolicy::from)
-                .or_else(|| config.approval_policy())
-                .unwrap_or(ApprovalPolicy::Commands)
+            base_policy
         };
         let mut rules = config.permissions.clone();
         let workspace_trusted = cli.trust_workspace
             || matches!(loaded.trust, entropy::WorkspaceTrustStatus::Trusted { .. });
         rules.allow_trusted_verify = workspace_trusted || sandbox != SandboxMode::Off;
-        if cli.minimal {
+        if minimal_active {
             rules.default_deny_dangerous = true;
             rules.ask_on_recursive_rm = true;
         }
@@ -604,7 +621,7 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_stream_idle_timeout_override(cli.stream_idle_timeout);
     let minimal_active = (cli.minimal
-        || config.effective_minimal_context(spec.profile.as_deref(), spec.provider.as_deref()))
+        || config.effective_minimal_context_for_active_profile(spec.profile.as_deref()))
         && !cli.plan
         && !cli.no_bash
         && !cli.no_edits;
@@ -1406,8 +1423,15 @@ async fn run_tui(
                 .or_else(|| app_state.config.approval_policy())
                 .unwrap_or(ApprovalPolicy::Commands),
         );
+        let approvals_note = match app_state.effective_approvals() {
+            ApprovalPolicy::Never => "approvals OFF",
+            ApprovalPolicy::Commands => "approvals: commands",
+            ApprovalPolicy::Everything => "approvals: everything",
+        };
         app_state.push_notice(
-            "Minimal context mode ON (bash-only, approvals OFF; catastrophic commands & non-/tmp `rm -rf` remain guarded). Use `/minimal off` to restore full tools & approvals.",
+            format!(
+                "Minimal context mode ON (bash-only, {approvals_note}; catastrophic commands & non-/tmp `rm -rf` remain guarded). Use `/minimal off` to restore full tools & approvals."
+            ),
             true,
         );
     }

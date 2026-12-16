@@ -1310,7 +1310,7 @@ pub(super) async fn spawn_acp_turn(
         pending_mcp: sess.mcp_pending.clone(),
         minimal_context: sess
             .config
-            .effective_minimal_context(sess.connection.profile.as_deref(), None)
+            .effective_minimal_context_for_active_profile(sess.connection.profile.as_deref())
             && sess.capabilities.bash
             && sess.capabilities.edits,
     };
@@ -1593,6 +1593,9 @@ fn build_acp_session(
         }
         if cfg.cli_overrides.minimal_context {
             eff_cfg.minimal_context = Some(true);
+            for prof in eff_cfg.profiles.values_mut() {
+                prof.minimal_context = None;
+            }
         }
         if let Some(edit_mode) = cfg.cli_overrides.edit_mode {
             eff_cfg.edit_mode = Some(edit_mode);
@@ -1600,10 +1603,19 @@ fn build_acp_session(
         if let Some(timeout) = cfg.cli_overrides.stream_idle_timeout_secs {
             eff_cfg.stream_idle_timeout_secs = Some(timeout);
         }
-        let eff_approvals = stricter_approval_policy(
-            eff_cfg.approval_policy().unwrap_or(ApprovalPolicy::Commands),
-            cfg.approvals,
-        );
+        let eff_approvals = if cfg.cli_overrides.minimal_context
+            && cfg.cli_overrides.approvals.is_none()
+        {
+            match eff_cfg.approval_policy() {
+                Some(explicit) => stricter_approval_policy(explicit, cfg.approvals),
+                None => cfg.approvals,
+            }
+        } else {
+            stricter_approval_policy(
+                eff_cfg.approval_policy().unwrap_or(ApprovalPolicy::Commands),
+                cfg.approvals,
+            )
+        };
         let eff_sandbox = stricter_sandbox_mode(
             eff_cfg.sandbox_mode().unwrap_or(SandboxMode::Off),
             cfg.sandbox,

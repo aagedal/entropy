@@ -691,6 +691,37 @@ async fn run_turn_inner(
                 metrics,
             });
         }
+
+        fn maybe_append_resource_meter(
+            &self,
+            enabled: bool,
+            result: &mut String,
+            used_tokens: u64,
+            context_window: u64,
+            step_usage: Option<crate::TokenUsage>,
+        ) {
+            if !enabled {
+                return;
+            }
+            let cost = crate::models::estimate_cost_usd(
+                &self.model,
+                &self.completions_url,
+                self.prompt_tokens,
+                self.completion_tokens,
+                self.cached_tokens,
+                self.cache_write_tokens,
+            );
+            if let Some(meter) = format_resource_meter(
+                used_tokens,
+                context_window,
+                step_usage.map(|u| u.prompt_tokens).unwrap_or(0),
+                step_usage.map(|u| u.cached_tokens).unwrap_or(0),
+                self.started.elapsed(),
+                cost,
+            ) {
+                crate::attachments::append_tool_result_note(result, &meter);
+            }
+        }
     }
     impl Drop for TurnMetricsGuard {
         fn drop(&mut self) {
@@ -2326,26 +2357,13 @@ async fn run_turn_inner(
                             &mut soft_step_nudged,
                             &mut final_step_nudged,
                         );
-                        if cfg.resource_meter
-                            && is_final
-                            && let Some(meter) = format_resource_meter(
-                                recovery.last_reported_prompt_tokens.unwrap_or(0),
-                                budget.context_window,
-                                reply.usage.map(|u| u.prompt_tokens).unwrap_or(0),
-                                reply.usage.map(|u| u.cached_tokens).unwrap_or(0),
-                                metrics_guard.started.elapsed(),
-                                crate::models::estimate_cost_usd(
-                                    &metrics_guard.model,
-                                    &metrics_guard.completions_url,
-                                    metrics_guard.prompt_tokens,
-                                    metrics_guard.completion_tokens,
-                                    metrics_guard.cached_tokens,
-                                    metrics_guard.cache_write_tokens,
-                                ),
-                            )
-                        {
-                            crate::attachments::append_tool_result_note(&mut result, &meter);
-                        }
+                        metrics_guard.maybe_append_resource_meter(
+                            cfg.resource_meter && is_final,
+                            &mut result,
+                            recovery.last_reported_prompt_tokens.unwrap_or(0),
+                            budget.context_window,
+                            reply.usage,
+                        );
                         let mut tool_msg = crate::attachments::build_tool_message(&call.id, &result);
                         secret_masker.mask_tool_message(&mut tool_msg);
                         batch_msgs.push(tool_msg);
@@ -2482,26 +2500,13 @@ async fn run_turn_inner(
                             &mut soft_step_nudged,
                             &mut final_step_nudged,
                         );
-                        if cfg.resource_meter
-                            && is_final
-                            && let Some(meter) = format_resource_meter(
-                                recovery.last_reported_prompt_tokens.unwrap_or(0),
-                                budget.context_window,
-                                reply.usage.map(|u| u.prompt_tokens).unwrap_or(0),
-                                reply.usage.map(|u| u.cached_tokens).unwrap_or(0),
-                                metrics_guard.started.elapsed(),
-                                crate::models::estimate_cost_usd(
-                                    &metrics_guard.model,
-                                    &metrics_guard.completions_url,
-                                    metrics_guard.prompt_tokens,
-                                    metrics_guard.completion_tokens,
-                                    metrics_guard.cached_tokens,
-                                    metrics_guard.cache_write_tokens,
-                                ),
-                            )
-                        {
-                            crate::attachments::append_tool_result_note(&mut result, &meter);
-                        }
+                        metrics_guard.maybe_append_resource_meter(
+                            cfg.resource_meter && is_final,
+                            &mut result,
+                            recovery.last_reported_prompt_tokens.unwrap_or(0),
+                            budget.context_window,
+                            reply.usage,
+                        );
                         let mut tool_msg = crate::attachments::build_tool_message(&call.id, &result);
                         secret_masker.mask_tool_message(&mut tool_msg);
                         batch_msgs.push(tool_msg);
@@ -2783,26 +2788,13 @@ async fn run_turn_inner(
                 &mut soft_step_nudged,
                 &mut final_step_nudged,
             );
-            if cfg.resource_meter
-                && is_final
-                && let Some(meter) = format_resource_meter(
-                    recovery.last_reported_prompt_tokens.unwrap_or(0),
-                    budget.context_window,
-                    reply.usage.map(|u| u.prompt_tokens).unwrap_or(0),
-                    reply.usage.map(|u| u.cached_tokens).unwrap_or(0),
-                    metrics_guard.started.elapsed(),
-                    crate::models::estimate_cost_usd(
-                        &metrics_guard.model,
-                        &metrics_guard.completions_url,
-                        metrics_guard.prompt_tokens,
-                        metrics_guard.completion_tokens,
-                        metrics_guard.cached_tokens,
-                        metrics_guard.cache_write_tokens,
-                    ),
-                )
-            {
-                crate::attachments::append_tool_result_note(&mut result, &meter);
-            }
+            metrics_guard.maybe_append_resource_meter(
+                cfg.resource_meter && is_final,
+                &mut result,
+                recovery.last_reported_prompt_tokens.unwrap_or(0),
+                budget.context_window,
+                reply.usage,
+            );
 
             let mut tool_msg = crate::attachments::build_tool_message(&call.id, &result);
             secret_masker.mask_tool_message(&mut tool_msg);

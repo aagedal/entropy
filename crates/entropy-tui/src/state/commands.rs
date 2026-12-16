@@ -237,6 +237,9 @@ impl AppState {
         }
         if self.cli_overrides.minimal_context {
             merged.minimal_context = Some(true);
+            for prof in merged.profiles.values_mut() {
+                prof.minimal_context = None;
+            }
         }
         if let Some(edit_mode) = self.cli_overrides.edit_mode {
             merged.edit_mode = Some(edit_mode);
@@ -327,7 +330,7 @@ impl AppState {
         );
 
         let next_minimal_context = (self.cli_overrides.minimal_context
-            || merged.effective_minimal_context(self.connection.profile.as_deref(), None))
+            || merged.effective_minimal_context_for_active_profile(self.connection.profile.as_deref()))
             && self.capabilities.bash
             && self.capabilities.edits
             && !self.plan_mode;
@@ -700,14 +703,24 @@ impl AppState {
         }];
         let mut tool_defs: Vec<serde_json::Value> =
             Workspace::new(&folders, shell_runner.clone(), self.capabilities.edits)
-                .map(|ws| {
-                    ws.with_edit_mode(self.config.edit_mode.unwrap_or_default())
-                        .with_bash_only(minimal)
-                        .definitions()
+                .map(|mut ws| {
+                    ws = ws
+                        .with_edit_mode(self.config.edit_mode.unwrap_or_default())
+                        .with_max_bash_timeout(self.config.effective_max_bash_timeout_secs())
+                        .with_bash_only(minimal);
+                    if !minimal
+                        && self.capabilities.bash
+                        && !self.sandbox.is_enabled()
+                        && let Some(lsp) = &self.lsp_manager
+                    {
+                        ws = ws.with_lsp(Arc::clone(lsp));
+                    }
+                    ws.definitions()
                 })
                 .unwrap_or_default();
         let mut mcp_tool_count = 0usize;
         if !minimal {
+            tool_defs.push(entropy::engine::tasks_tool_definition());
             if self.capabilities.subagents {
                 let sub = DefaultSubagentHandler {
                     project_name: self.project_name.clone(),
@@ -770,8 +783,10 @@ impl AppState {
             .map(context::estimate_value_tokens)
             .sum();
 
-        // Split active conversation into user/assistant messages vs `role: "tool"` outputs.
-        let active = context::active_messages(&self.chat);
+        // Split active conversation into user/assistant messages vs `role: "tool"` outputs,
+        // applying any active Stage-1 pruning stubs so `/context` matches the real wire payload.
+        let mut active = context::active_messages(&self.chat);
+        context::reapply_existing_pruning_stubs(&mut active, &budget, &self.chat.prune_state);
         let mut conversation_tokens = 0u64;
         let mut conversation_messages = 0usize;
         let mut tool_outputs_tokens = 0u64;
@@ -860,7 +875,7 @@ impl AppState {
             tool_count,
             mcp_tool_count,
             skills_tokens,
-            skills_count: self.skills.len(),
+            skills_count: if minimal { 0 } else { self.skills.len() },
             conversation_tokens,
             conversation_messages,
             tool_outputs_tokens,
@@ -1441,9 +1456,14 @@ impl AppState {
                     }
                     "status" => {
                         if self.minimal_context {
+                            let approvals_label = match self.effective_approvals() {
+                                ApprovalPolicy::Never => "never",
+                                ApprovalPolicy::Commands => "commands",
+                                ApprovalPolicy::Everything => "everything",
+                            };
                             self.push_notice(
                                 format!(
-                                    "Minimal context mode: ON (bash-only, approvals: never, OS sandbox: {}). Catastrophic commands & non-/tmp `rm -rf` remain guarded. Use `/minimal off` to exit.",
+                                    "Minimal context mode: ON (bash-only, approvals: {approvals_label}, OS sandbox: {}). Catastrophic commands & non-/tmp `rm -rf` remain guarded. Use `/minimal off` to exit.",
                                     self.sandbox.config_value()
                                 ),
                                 false,

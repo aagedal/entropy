@@ -74,7 +74,10 @@ pub(super) fn expand_acp_skill_prompt(trimmed: &str, skills: &[Skill]) -> Option
         Some((c, r)) => (c.trim(), r.trim()),
         None => (without.trim(), ""),
     };
-    let skill = skills.iter().find(|s| s.name == cmd)?;
+    let slug = entropy::skills::slugify(cmd);
+    let skill = skills
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(cmd) || s.name == slug)?;
     let mut expanded = format!(
         "<skill name=\"{}\" path=\"{}\">\n{}\n</skill>",
         skill.name,
@@ -710,10 +713,11 @@ fn format_acp_context_breakdown(sess: &AcpSession) -> String {
         sess.connection.wire,
     )
     .with_compaction_buffer(sess.config.compaction.buffer.as_deref());
-    let active = context::active_messages(&sess.chat);
+    let mut active = context::active_messages(&sess.chat);
+    context::reapply_existing_pruning_stubs(&mut active, &budget, &sess.chat.prune_state);
     let minimal_context = sess
         .config
-        .effective_minimal_context(sess.connection.profile.as_deref(), None)
+        .effective_minimal_context_for_active_profile(sess.connection.profile.as_deref())
         && sess.capabilities.bash
         && sess.capabilities.edits;
     let mut prompt_cfg = entropy::PromptConfig::local(

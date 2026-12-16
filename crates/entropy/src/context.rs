@@ -1351,8 +1351,8 @@ fn is_diagnostic_line(line: &str) -> bool {
     {
         return true;
     }
-    if starts_with_ascii_ci(line, "(exit code ") {
-        return !starts_with_ascii_ci(&line["(exit code ".len()..], "0)");
+    if crate::tools::is_bash_failure_status_line(line) {
+        return true;
     }
     false
 }
@@ -2544,14 +2544,16 @@ fn format_messages_for_compaction(
     let mut out = String::new();
     for msg in messages {
         let role = msg["role"].as_str().unwrap_or("unknown");
-        let content = match &msg["content"] {
-            Value::String(s) => s.clone(),
-            Value::Array(parts) => parts
-                .iter()
-                .filter_map(|p| p.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            _ => String::new(),
+        let content: std::borrow::Cow<'_, str> = match &msg["content"] {
+            Value::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
+            Value::Array(parts) => std::borrow::Cow::Owned(
+                parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => std::borrow::Cow::Borrowed(""),
         };
         let trimmed = content.trim();
         let effective_clip = if role == "tool" {

@@ -47,6 +47,80 @@ impl CommandOutput {
     }
 }
 
+fn unwrap_bash_status_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+        return None;
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    if inner.len() >= "no output,".len()
+        && inner.is_char_boundary("no output,".len())
+        && inner[.."no output,".len()].eq_ignore_ascii_case("no output,")
+    {
+        Some(inner["no output,".len()..].trim_start())
+    } else {
+        Some(inner)
+    }
+}
+
+/// Returns `true` when `line` is a `CommandOutput::format` status line reporting exit code `0`.
+pub(crate) fn is_bash_exit_zero_status_line(line: &str) -> bool {
+    let Some(status) = unwrap_bash_status_line(line) else {
+        return false;
+    };
+    const PREFIX: &str = "exit code ";
+    status.len() > PREFIX.len()
+        && status.is_char_boundary(PREFIX.len())
+        && status[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+        && status[PREFIX.len()..].trim() == "0"
+}
+
+/// Returns `true` when `line` is a `CommandOutput::format` status line reporting a non-zero exit
+/// code, signal termination, or timeout (covering both `(exit code N)` and `(no output, exit code N)`).
+pub(crate) fn is_bash_failure_status_line(line: &str) -> bool {
+    let Some(status) = unwrap_bash_status_line(line) else {
+        return false;
+    };
+    const EXIT_PREFIX: &str = "exit code ";
+    if status.len() > EXIT_PREFIX.len()
+        && status.is_char_boundary(EXIT_PREFIX.len())
+        && status[..EXIT_PREFIX.len()].eq_ignore_ascii_case(EXIT_PREFIX)
+    {
+        let code = status[EXIT_PREFIX.len()..].trim();
+        return !code.is_empty() && code != "0";
+    }
+    if status.eq_ignore_ascii_case("killed by a signal") {
+        return true;
+    }
+    const TIMED_OUT: &str = "timed out";
+    (status.len() >= TIMED_OUT.len()
+        && status.is_char_boundary(TIMED_OUT.len())
+        && status[..TIMED_OUT.len()].eq_ignore_ascii_case(TIMED_OUT))
+        || (status.len() >= TIMED_OUT.len()
+            && status.is_char_boundary(status.len() - TIMED_OUT.len())
+            && status[status.len() - TIMED_OUT.len()..].eq_ignore_ascii_case(TIMED_OUT))
+}
+
+/// Returns `true` when `bash` tool output ends with a non-zero exit, signal kill, or timeout
+/// status footer (stopping at an explicit exit-code-0 footer so stdout lines cannot spoof failures).
+pub(crate) fn bash_output_has_failure_footer(output: &str) -> bool {
+    for line in output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(3)
+    {
+        if is_bash_exit_zero_status_line(line) {
+            return false;
+        }
+        if is_bash_failure_status_line(line) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Outcome of a foreground `bash` execution that may auto-promote silent commands to background.
 #[derive(Debug, Clone)]
 pub enum ForegroundOutcome {

@@ -14,8 +14,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use crate::connect::{ConnectionSpec, resolve_connection_spec};
 use crate::state::{
     AgentDetailView, AppState, CommandAction, Overlay, ScreenSelection, SelectionMode,
-    SelectionPoint, TranscriptSelection, TuiEvent, filtered_models,
-    filtered_providers, filtered_sessions,
+    SelectionPoint, TranscriptSelection, TuiEvent, filtered_models, filtered_providers,
 };
 use crate::{
     resume_interrupted_turn, spawn_git_probe, spawn_model_refresh, spawn_quick_shell,
@@ -1649,7 +1648,8 @@ fn handle_overlay_key(
             }
         }
         Overlay::Sessions { items, filter, selected } => {
-            let filtered_len = filtered_sessions(items, filter).len();
+            state.session_tree_cache.borrow_mut().ensure(items, filter);
+            let filtered_len = state.session_tree_cache.borrow().rows.len();
             if is_ctrl_shortcut(key.modifiers) {
                 match key.code {
                     KeyCode::Char('n') => {
@@ -1658,9 +1658,14 @@ fn handle_overlay_key(
                         return LoopEffect::None;
                     }
                     KeyCode::Char('d') => {
-                        let chosen = filtered_sessions(items, filter)
-                            .get((*selected).min(filtered_len.saturating_sub(1)))
-                            .map(|c| (*c).clone());
+                        let chosen = {
+                            let cache = state.session_tree_cache.borrow();
+                            cache
+                                .rows
+                                .get((*selected).min(filtered_len.saturating_sub(1)))
+                                .and_then(|row| items.get(row.item_idx))
+                                .cloned()
+                        };
                         if let Some(item) = chosen {
                             if state.confirm_delete_session.as_deref() == Some(item.id.as_str()) {
                                 state.confirm_delete_session = None;
@@ -1670,7 +1675,8 @@ fn handle_overlay_key(
                                     state.start_new_chat();
                                 }
                                 *items = state.store.list(&state.project_id);
-                                let new_len = filtered_sessions(items, filter).len();
+                                state.session_tree_cache.borrow_mut().ensure(items, filter);
+                                let new_len = state.session_tree_cache.borrow().rows.len();
                                 if *selected >= new_len {
                                     *selected = new_len.saturating_sub(1);
                                 }
@@ -1714,9 +1720,14 @@ fn handle_overlay_key(
                         *selected = 0;
                     }
                     KeyCode::Enter => {
-                        let chosen = filtered_sessions(items, filter)
-                            .get((*selected).min(filtered_len.saturating_sub(1)))
-                            .map(|c| c.id.clone());
+                        let chosen = {
+                            let cache = state.session_tree_cache.borrow();
+                            cache
+                                .rows
+                                .get((*selected).min(filtered_len.saturating_sub(1)))
+                                .and_then(|row| items.get(row.item_idx))
+                                .map(|c| c.id.clone())
+                        };
                         if let Some(id) = chosen {
                             state.switch_to_session(&id);
                         }
@@ -2501,7 +2512,8 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
             }
         }
         Overlay::Sessions { items, filter, selected } => {
-            let len = filtered_sessions(items, filter).len();
+            state.session_tree_cache.borrow_mut().ensure(items, filter);
+            let len = state.session_tree_cache.borrow().rows.len();
             if up {
                 *selected = selected.saturating_sub(1);
             } else if len > 0 {
