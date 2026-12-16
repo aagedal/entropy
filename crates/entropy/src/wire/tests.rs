@@ -4785,7 +4785,7 @@ fn gemini_always_thinking_skips_zero_budget_and_sanitizes_mcp_keywords() {
         "gemini-2.5-pro",
         "sys",
         &[json!({"role": "user", "content": "hi"})],
-        &[tool.clone()],
+        std::slice::from_ref(&tool),
         None,
         None,
         ReasoningEffort::Off,

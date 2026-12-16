@@ -1656,9 +1656,18 @@ async fn tui_event_loop<W: io::Write>(
     let mut urgent_draw = true;
     const FRAME_BUDGET: Duration = Duration::from_millis(16);
     let mut last_draw_at = Instant::now() - FRAME_BUDGET;
+    #[derive(PartialEq, Eq)]
+    struct OscResumeKey {
+        empty_chat: bool,
+        chat_id: String,
+        workspace_seq: u64,
+        profile: Option<String>,
+        plan_mode: bool,
+        sandbox: SandboxMode,
+        persistent_shell: bool,
+    }
     let mut osc7577 = resume::Osc7577Resume::from_env();
-    let mut last_osc_key: Option<(bool, String, u64, Option<String>, bool, SandboxMode, bool)> =
-        None;
+    let mut last_osc_key: Option<OscResumeKey> = None;
     let mut last_user_interaction = Instant::now();
     const WELCOME_IDLE_PAUSE: Duration = Duration::from_secs(60);
     let mut idle_check = tokio::time::interval(Duration::from_secs(15));
@@ -1671,13 +1680,13 @@ async fn tui_event_loop<W: io::Write>(
     while !state.should_quit {
         if osc7577.is_active() {
             let osc_unchanged = last_osc_key.as_ref().is_some_and(|k| {
-                k.0 == state.chat.messages.is_empty()
-                    && k.1 == state.chat.id
-                    && k.2 == state.workspace_seq
-                    && k.3 == state.connection.profile
-                    && k.4 == state.plan_mode
-                    && k.5 == state.sandbox
-                    && k.6 == state.persistent_shell
+                k.empty_chat == state.chat.messages.is_empty()
+                    && k.chat_id == state.chat.id
+                    && k.workspace_seq == state.workspace_seq
+                    && k.profile == state.connection.profile
+                    && k.plan_mode == state.plan_mode
+                    && k.sandbox == state.sandbox
+                    && k.persistent_shell == state.persistent_shell
             });
             if !osc_unchanged {
                 // Only emit `--session <id>` once the chat has messages persisted to disk;
@@ -1697,15 +1706,15 @@ async fn tui_event_loop<W: io::Write>(
                     state.persistent_shell,
                 );
                 osc7577.update(cmd);
-                last_osc_key = Some((
-                    state.chat.messages.is_empty(),
-                    state.chat.id.clone(),
-                    state.workspace_seq,
-                    state.connection.profile.clone(),
-                    state.plan_mode,
-                    state.sandbox,
-                    state.persistent_shell,
-                ));
+                last_osc_key = Some(OscResumeKey {
+                    empty_chat: state.chat.messages.is_empty(),
+                    chat_id: state.chat.id.clone(),
+                    workspace_seq: state.workspace_seq,
+                    profile: state.connection.profile.clone(),
+                    plan_mode: state.plan_mode,
+                    sandbox: state.sandbox,
+                    persistent_shell: state.persistent_shell,
+                });
             }
         }
         if (state.busy || state.warm_seq != warm_handle_seq)
