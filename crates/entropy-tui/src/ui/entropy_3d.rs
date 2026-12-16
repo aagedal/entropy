@@ -437,13 +437,17 @@ pub fn render_entropy_3d_rows(
         let scale = 1.0 + pulse_env * 0.09 + pulse_ring_hit * 0.06 + reform_flash * 0.06;
 
         // Apply orbital vortex swirl proportional to dispersion so particles curve gracefully.
-        let swirl_angle = disp * p.swirl * (1.0 + 0.5 * (t * TAU).sin());
-        let (sw_s, sw_c) = swirl_angle.sin_cos();
-        let dx = p.drift[0] * disp;
-        let dy = p.drift[1] * disp;
-        let dz = p.drift[2] * disp;
-        let swirled_x = dx * sw_c - dy * sw_s;
-        let swirled_y = dx * sw_s + dy * sw_c;
+        // Skip trig completely when `disp == 0.0` (Phase 1 OrderPulse & Phase 4 Reformation tail).
+        let (swirled_x, swirled_y, dz) = if disp > 0.0 {
+            let swirl_angle = disp * p.swirl * (1.0 + 0.5 * (t * TAU).sin());
+            let (sw_s, sw_c) = swirl_angle.sin_cos();
+            let dx = p.drift[0] * disp;
+            let dy = p.drift[1] * disp;
+            let dz = p.drift[2] * disp;
+            (dx * sw_c - dy * sw_s, dx * sw_s + dy * sw_c, dz)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
 
         // Subtle gravity-wave pinch boost right as the wave sweeps past this particle.
         let pinch = if wave_active && disp > 0.02 {

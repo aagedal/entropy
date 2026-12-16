@@ -150,6 +150,7 @@ fn build_transcript_segments(
     cache: &mut crate::state::TranscriptCache,
     width: usize,
     theme_gen: u64,
+    main_activity: Option<&crate::state::MainAgentActivity>,
 ) -> (Vec<TranscriptSegment>, Vec<usize>, usize, TranscriptLayoutKey) {
     let layout_key = TranscriptLayoutKey {
         width,
@@ -591,13 +592,11 @@ fn build_transcript_segments(
             }
         } else if state.streaming_reasoning.is_empty() && state.pending_approval.is_none() {
             let mut live_lines = Vec::new();
-            let activity = state.main_agent_activity();
-            let (phase_text, phase_color) = match activity
-                .as_ref()
+            let (phase_text, phase_color) = match main_activity
                 .and_then(crate::state::MainAgentActivity::transcript_label)
             {
                 Some(label) => {
-                    let color = match activity {
+                    let color = match main_activity {
                         Some(crate::state::MainAgentActivity::WaitingOnSubagents { .. }) => {
                             c_branch()
                         }
@@ -630,7 +629,12 @@ fn build_transcript_segments(
     (segments, seg_starts, total_lines, layout_key)
 }
 
-pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
+pub(super) fn draw_transcript(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    main_activity: Option<&crate::state::MainAgentActivity>,
+) {
     let block = Block::default()
         .borders(Borders::TOP)
         .border_style(Style::default().fg(c_border_subtle()));
@@ -644,7 +648,7 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
     let theme_gen = super::theme_generation();
     let mut cache = state.transcript_cache.borrow_mut();
     let (mut segments, seg_starts, total_lines, layout_key) =
-        build_transcript_segments(state, &mut cache, width, theme_gen);
+        build_transcript_segments(state, &mut cache, width, theme_gen, main_activity);
 
     let max_scroll = total_lines.saturating_sub(visible);
     state.max_scroll.set(max_scroll);
@@ -675,9 +679,17 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
             && cache.search.live_tool_output_gen == state.live_tool_output_gen;
 
         if !search_cache_hit {
-            if cache.search.layout_key != Some(layout_key) || cache.search.query_lower != *needle {
+            let geometry_changed = cache.search.layout_key.is_none_or(|prev| {
+                prev.width != layout_key.width
+                    || prev.show_thinking != layout_key.show_thinking
+                    || prev.expand_tools != layout_key.expand_tools
+                    || prev.raw_mode != layout_key.raw_mode
+                    || prev.compaction_before != layout_key.compaction_before
+            });
+            if geometry_changed || cache.search.query_lower != *needle {
                 cache.search.per_message_matches.clear();
                 cache.search.per_notice_matches.clear();
+                cache.search.clear_streaming_prefixes();
             }
             if cache.search.per_notice_gen != state.notices_gen
                 || cache.search.per_notice_count != state.notices.len()
@@ -716,45 +728,128 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
                 rel
             };
 
-            for (seg_idx, seg) in segments.iter_mut().enumerate() {
+            let cache_ref = &mut *cache;
+            for (seg_idx, seg) in segments.iter().enumerate() {
                 let line_base = seg_starts[seg_idx];
                 match *seg {
                     TranscriptSegment::Cached(msg_idx) => {
-                        if cache.search.per_message_matches[msg_idx].is_none() {
-                            let slice = cache.rendered_messages[msg_idx].as_deref().unwrap_or(&[]);
+                        if cache_ref.search.per_message_matches[msg_idx].is_none() {
+                            let slice = cache_ref.rendered_messages[msg_idx].as_deref().unwrap_or(&[]);
                             let rel = scan_slice(slice, needle.as_str(), &mut scratch);
-                            cache.search.per_message_matches[msg_idx] = Some(rel);
+                            cache_ref.search.per_message_matches[msg_idx] = Some(rel);
                         }
-                        if let Some(rel) = cache.search.per_message_matches[msg_idx].as_ref() {
+                        if let Some(rel) = cache_ref.search.per_message_matches[msg_idx].as_ref() {
                             match_lines.extend(rel.iter().map(|&r| line_base + r));
                         }
                     }
                     TranscriptSegment::Evicted { msg_idx, .. } => {
-                        if cache.search.per_message_matches[msg_idx].is_none() {
-                            ensure_segment_materialized(seg, state, &mut cache, width);
-                            let slice = cache.rendered_messages[msg_idx].as_deref().unwrap_or(&[]);
-                            let rel = scan_slice(slice, needle.as_str(), &mut scratch);
-                            cache.search.per_message_matches[msg_idx] = Some(rel);
+                        if cache_ref.search.per_message_matches[msg_idx].is_none() {
+                            // Render into a temporary buffer rather than pinning far-offscreen
+                            // evicted messages back into `rendered_messages` RAM.
+                            let msg = &state.chat.messages[msg_idx];
+                            let (tmp_lines, _, _) = render_message_lines(
+                                msg_idx,
+                                msg,
+                                state,
+                                &cache_ref.call_meta,
+                                &cache_ref.completed_calls,
+                                width,
+                            );
+                            let rel = scan_slice(&tmp_lines, needle.as_str(), &mut scratch);
+                            cache_ref.search.per_message_matches[msg_idx] = Some(rel);
                         }
-                        if let Some(rel) = cache.search.per_message_matches[msg_idx].as_ref() {
+                        if let Some(rel) = cache_ref.search.per_message_matches[msg_idx].as_ref() {
                             match_lines.extend(rel.iter().map(|&r| line_base + r));
                         }
                     }
                     TranscriptSegment::CachedNotice(slot) => {
-                        if cache.search.per_notice_matches[slot].is_none() {
-                            let slice = cache
+                        if cache_ref.search.per_notice_matches[slot].is_none() {
+                            let slice = cache_ref
                                 .rendered_notices
                                 .get(slot)
                                 .map_or(&[][..], |(_, lines)| lines.as_slice());
                             let rel = scan_slice(slice, needle.as_str(), &mut scratch);
-                            cache.search.per_notice_matches[slot] = Some(rel);
+                            cache_ref.search.per_notice_matches[slot] = Some(rel);
                         }
-                        if let Some(rel) = cache.search.per_notice_matches[slot].as_ref() {
+                        if let Some(rel) = cache_ref.search.per_notice_matches[slot].as_ref() {
                             match_lines.extend(rel.iter().map(|&r| line_base + r));
                         }
                     }
+                    TranscriptSegment::StreamingContentPrefix(end) => {
+                        let prefix_slice = &cache_ref.streaming.prefix_lines[..end];
+                        if cache_ref.search.streaming_content_prefix_epoch
+                            != state.streaming_content_epoch
+                            || cache_ref.search.streaming_content_prefix_scanned > end
+                        {
+                            cache_ref.search.streaming_content_prefix_epoch =
+                                state.streaming_content_epoch;
+                            cache_ref.search.streaming_content_prefix_scanned = 0;
+                            cache_ref.search.streaming_content_prefix_matches.clear();
+                        }
+                        let scanned = cache_ref.search.streaming_content_prefix_scanned;
+                        if scanned < end {
+                            for (rel_off, line) in prefix_slice[scanned..].iter().enumerate() {
+                                scratch.clear();
+                                for s in &line.spans {
+                                    scratch.push_str(s.content.as_ref());
+                                }
+                                scratch.make_ascii_lowercase();
+                                if scratch.contains(needle.as_str()) {
+                                    cache_ref
+                                        .search
+                                        .streaming_content_prefix_matches
+                                        .push(scanned + rel_off);
+                                }
+                            }
+                            cache_ref.search.streaming_content_prefix_scanned = end;
+                        }
+                        match_lines.extend(
+                            cache_ref
+                                .search
+                                .streaming_content_prefix_matches
+                                .iter()
+                                .map(|&r| line_base + r),
+                        );
+                    }
+                    TranscriptSegment::StreamingThinkPrefix => {
+                        let prefix_slice = cache_ref.streaming_thinking.prefix_lines.as_slice();
+                        let end = prefix_slice.len();
+                        if cache_ref.search.streaming_think_prefix_epoch
+                            != state.streaming_reasoning_epoch
+                            || cache_ref.search.streaming_think_prefix_scanned > end
+                        {
+                            cache_ref.search.streaming_think_prefix_epoch =
+                                state.streaming_reasoning_epoch;
+                            cache_ref.search.streaming_think_prefix_scanned = 0;
+                            cache_ref.search.streaming_think_prefix_matches.clear();
+                        }
+                        let scanned = cache_ref.search.streaming_think_prefix_scanned;
+                        if scanned < end {
+                            for (rel_off, line) in prefix_slice[scanned..].iter().enumerate() {
+                                scratch.clear();
+                                for s in &line.spans {
+                                    scratch.push_str(s.content.as_ref());
+                                }
+                                scratch.make_ascii_lowercase();
+                                if scratch.contains(needle.as_str()) {
+                                    cache_ref
+                                        .search
+                                        .streaming_think_prefix_matches
+                                        .push(scanned + rel_off);
+                                }
+                            }
+                            cache_ref.search.streaming_think_prefix_scanned = end;
+                        }
+                        match_lines.extend(
+                            cache_ref
+                                .search
+                                .streaming_think_prefix_matches
+                                .iter()
+                                .map(|&r| line_base + r),
+                        );
+                    }
                     _ => {
-                        let slice = seg_slice(seg, &cache);
+                        let slice = seg_slice(seg, cache_ref);
                         for (off, line) in slice.iter().enumerate() {
                             scratch.clear();
                             for s in &line.spans {
@@ -1210,7 +1305,7 @@ pub fn extract_transcript_selection(
     let theme_gen = super::theme_generation();
     let mut cache = state.transcript_cache.borrow_mut();
     let (mut segments, seg_starts, total_lines, _) =
-        build_transcript_segments(state, &mut cache, width, theme_gen);
+        build_transcript_segments(state, &mut cache, width, theme_gen, state.main_agent_activity().as_ref());
     if total_lines == 0 || start.line >= total_lines {
         return None;
     }
@@ -1329,7 +1424,7 @@ pub fn select_transcript_word(
     let theme_gen = super::theme_generation();
     let mut cache = state.transcript_cache.borrow_mut();
     let (mut segments, seg_starts, total_lines, _) =
-        build_transcript_segments(state, &mut cache, width, theme_gen);
+        build_transcript_segments(state, &mut cache, width, theme_gen, state.main_agent_activity().as_ref());
     if pt.line >= total_lines {
         return None;
     }
@@ -1382,7 +1477,7 @@ pub fn select_transcript_line(
     let theme_gen = super::theme_generation();
     let mut cache = state.transcript_cache.borrow_mut();
     let (mut segments, seg_starts, total_lines, _) =
-        build_transcript_segments(state, &mut cache, width, theme_gen);
+        build_transcript_segments(state, &mut cache, width, theme_gen, state.main_agent_activity().as_ref());
     if line_idx >= total_lines {
         return None;
     }

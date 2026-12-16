@@ -280,6 +280,14 @@ pub struct TranscriptSearchCache {
     pub per_notice_matches: Vec<Option<Vec<usize>>>,
     pub per_notice_gen: u64,
     pub per_notice_count: usize,
+    /// Incremental streaming prefix match caches so `Ctrl+F` during fast streaming scans only
+    /// newly committed prefix lines (`O(delta)`) instead of rescanning from line 0 every 50ms.
+    pub streaming_content_prefix_epoch: u64,
+    pub streaming_content_prefix_scanned: usize,
+    pub streaming_content_prefix_matches: Vec<usize>,
+    pub streaming_think_prefix_epoch: u64,
+    pub streaming_think_prefix_scanned: usize,
+    pub streaming_think_prefix_matches: Vec<usize>,
 }
 
 impl TranscriptSearchCache {
@@ -303,11 +311,22 @@ impl TranscriptSearchCache {
         self.per_notice_matches.clear();
         self.per_notice_gen = 0;
         self.per_notice_count = 0;
+        self.clear_streaming_prefixes();
+    }
+
+    pub fn clear_streaming_prefixes(&mut self) {
+        self.streaming_content_prefix_epoch = 0;
+        self.streaming_content_prefix_scanned = 0;
+        self.streaming_content_prefix_matches.clear();
+        self.streaming_think_prefix_epoch = 0;
+        self.streaming_think_prefix_scanned = 0;
+        self.streaming_think_prefix_matches.clear();
     }
 
     pub fn invalidate_per_message(&mut self) {
         self.per_message_matches.clear();
         self.per_notice_matches.clear();
+        self.clear_streaming_prefixes();
     }
 }
 
@@ -758,17 +777,30 @@ impl TranscriptCache {
     }
 
     /// Ensures the cached line slots match `key` and `messages.len()`.
+    ///
+    /// When only `theme_gen` changed (e.g. live `/theme` preview), line counts and wrapping are
+    /// invariant so `cached_line_counts` and search text matches are preserved—keeping offscreen
+    /// messages lazily evicted and reducing theme-preview redraws from `O(M)` to `O(visible)`.
     pub fn prepare_layout(&mut self, key: TranscriptLayoutKey, message_count: usize) {
         if self.key != Some(key) {
+            let geometry_unchanged = self.key.is_some_and(|prev| {
+                prev.width == key.width
+                    && prev.show_thinking == key.show_thinking
+                    && prev.expand_tools == key.expand_tools
+                    && prev.raw_mode == key.raw_mode
+                    && prev.compaction_before == key.compaction_before
+            });
             self.key = Some(key);
             self.rendered_messages.clear();
-            self.cached_line_counts.clear();
             self.cached_total_lines = 0;
             self.cached_message_count = 0;
             self.dangling_cached_indices.clear();
             self.assistant_prefix_cache.clear();
             self.live_tool_bodies.clear();
-            self.search.invalidate_per_message();
+            if !geometry_unchanged {
+                self.cached_line_counts.clear();
+                self.search.invalidate_per_message();
+            }
         }
         if self.rendered_messages.len() > message_count {
             for lines in self.rendered_messages[message_count..].iter().flatten() {
@@ -1878,6 +1910,14 @@ pub struct AppState {
     pub notices_gen: u64,
     pub busy: bool,
     pub active_turn_id: u64,
+    /// Tracks whether the active turn invoked any non-read-only tool (used to skip unnecessary
+    /// post-turn full workspace file re-indexing on pure Q&A / read-only turns).
+    pub turn_may_have_mutated_files: bool,
+    /// Snapshot of `turn_may_have_mutated_files` captured when the last turn finished.
+    pub last_turn_may_have_mutated_files: bool,
+    /// Tracks whether the active turn spawned or interacted with any subagent (used to skip
+    /// scanning the project chat directory on `TurnFinished` when no subagents ran).
+    pub turn_used_subagent: bool,
     pub max_steps: usize,
     pub turn_started_at: Option<Instant>,
     /// Start instant of the current assistant streaming step (reset on every new step so multi-step live `tok/s` stays accurate).
@@ -2107,6 +2147,9 @@ impl AppState {
             notices_gen: 0,
             busy: false,
             active_turn_id: 0,
+            turn_may_have_mutated_files: false,
+            last_turn_may_have_mutated_files: false,
+            turn_used_subagent: false,
             max_steps: entropy::MAX_STEPS,
             turn_started_at: None,
             step_started_at: None,

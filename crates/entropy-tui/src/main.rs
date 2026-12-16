@@ -26,7 +26,7 @@ use crossterm::event::{
     EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
-use crossterm::execute;
+use crossterm::{execute, queue};
 use crossterm::terminal::{
     BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
     disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement,
@@ -1381,7 +1381,7 @@ async fn run_tui(
         {
             KBD_ENHANCED.store(true, Ordering::SeqCst);
         }
-        let backend = CrosstermBackend::new(stdout);
+        let backend = CrosstermBackend::new(io::BufWriter::with_capacity(64 * 1024, stdout));
         Terminal::with_options(
             backend,
             TerminalOptions {
@@ -1406,7 +1406,7 @@ async fn run_tui(
         {
             KBD_ENHANCED.store(true, Ordering::SeqCst);
         }
-        let backend = CrosstermBackend::new(stdout);
+        let backend = CrosstermBackend::new(io::BufWriter::with_capacity(64 * 1024, stdout));
         Terminal::new(backend)?
     };
 
@@ -1564,8 +1564,8 @@ impl TermSignals {
     }
 }
 
-async fn tui_event_loop(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+async fn tui_event_loop<W: io::Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
     mut state: AppState,
     initial_spec: ConnectionSpec,
     custom_chats_dir: Option<PathBuf>,
@@ -1657,6 +1657,10 @@ async fn tui_event_loop(
     const FRAME_BUDGET: Duration = Duration::from_millis(16);
     let mut last_draw_at = Instant::now() - FRAME_BUDGET;
     let mut osc7577 = resume::Osc7577Resume::from_env();
+    let mut last_osc_key: Option<(bool, String, u64, Option<String>, bool, SandboxMode, bool)> =
+        None;
+    let mut last_user_interaction = Instant::now();
+    const WELCOME_IDLE_PAUSE: Duration = Duration::from_secs(60);
     let mut idle_check = tokio::time::interval(Duration::from_secs(15));
     idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut warm_handle: Option<tokio::task::JoinHandle<()>> = None;
@@ -1666,23 +1670,43 @@ async fn tui_event_loop(
 
     while !state.should_quit {
         if osc7577.is_active() {
-            // Only emit `--session <id>` once the chat has messages persisted to disk;
-            // otherwise restoring a brand-new empty chat would fail with file-not-found.
-            let session_arg = if state.chat.messages.is_empty() {
-                ""
-            } else {
-                state.chat.id.as_str()
-            };
-            let cmd = resume::build_resume_command(
-                session_arg,
-                &state.workspace_root,
-                custom_chats_dir.as_deref(),
-                state.connection.profile.as_deref(),
-                state.plan_mode,
-                state.sandbox,
-                state.persistent_shell,
-            );
-            osc7577.update(cmd);
+            let osc_unchanged = last_osc_key.as_ref().is_some_and(|k| {
+                k.0 == state.chat.messages.is_empty()
+                    && k.1 == state.chat.id
+                    && k.2 == state.workspace_seq
+                    && k.3 == state.connection.profile
+                    && k.4 == state.plan_mode
+                    && k.5 == state.sandbox
+                    && k.6 == state.persistent_shell
+            });
+            if !osc_unchanged {
+                // Only emit `--session <id>` once the chat has messages persisted to disk;
+                // otherwise restoring a brand-new empty chat would fail with file-not-found.
+                let session_arg = if state.chat.messages.is_empty() {
+                    ""
+                } else {
+                    state.chat.id.as_str()
+                };
+                let cmd = resume::build_resume_command(
+                    session_arg,
+                    &state.workspace_root,
+                    custom_chats_dir.as_deref(),
+                    state.connection.profile.as_deref(),
+                    state.plan_mode,
+                    state.sandbox,
+                    state.persistent_shell,
+                );
+                osc7577.update(cmd);
+                last_osc_key = Some((
+                    state.chat.messages.is_empty(),
+                    state.chat.id.clone(),
+                    state.workspace_seq,
+                    state.connection.profile.clone(),
+                    state.plan_mode,
+                    state.sandbox,
+                    state.persistent_shell,
+                ));
+            }
         }
         if (state.busy || state.warm_seq != warm_handle_seq)
             && let Some(handle) = warm_handle.take()
@@ -1697,7 +1721,7 @@ async fn tui_event_loop(
                 if state.inline_mode {
                     flush_inline_messages(terminal, &mut state)?;
                 }
-                let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
+                let _ = queue!(terminal.backend_mut(), BeginSynchronizedUpdate);
                 let draw_res = terminal.draw(|f| ui::draw(f, &state)).map(|completed| {
                     if state.overlay.is_some() && state.screen_selection.is_some() {
                         last_screen_buffer = Some(completed.buffer.clone());
@@ -1727,8 +1751,11 @@ async fn tui_event_loop(
             .clamp(24, 78)
             .saturating_sub(4)
             >= 50;
-        let welcome_animating =
-            welcome_visible && welcome_stage_fits && !state.busy && !state.inline_mode;
+        let welcome_animating = welcome_visible
+            && welcome_stage_fits
+            && !state.busy
+            && !state.inline_mode
+            && last_user_interaction.elapsed() < WELCOME_IDLE_PAUSE;
         let needs_animation = state.busy
             || state.connection.connecting
             || welcome_animating
@@ -1755,6 +1782,7 @@ async fn tui_event_loop(
                 let Some(Ok(first_ev)) = maybe_ev else {
                     break;
                 };
+                last_user_interaction = Instant::now();
                 // Drain immediately ready terminal events (up to 64) before drawing so high-rate
                 // mouse drags, wheel bursts, and key repeats coalesce cleanly within FRAME_BUDGET.
                 let mut next_ev = Some(first_ev);
@@ -1921,10 +1949,9 @@ async fn tui_event_loop(
                 }
                 let mut refresh_git = matches!(
                     &ev,
-                    TuiEvent::TurnFinished { .. }
-                        | TuiEvent::ShellFinished { .. }
-                        | TuiEvent::PatchApplied { .. }
+                    TuiEvent::ShellFinished { .. } | TuiEvent::PatchApplied { .. }
                 );
+                let is_turn_finished = matches!(&ev, TuiEvent::TurnFinished { .. });
                 if matches!(&ev, TuiEvent::FilesIndexed { seq, .. } if *seq == state.workspace_seq) {
                     ws_refresh_in_flight = false;
                     if ws_refresh_dirty {
@@ -1937,6 +1964,9 @@ async fn tui_event_loop(
                     TuiEvent::Connected { seq, .. } if *seq == state.connect_seq
                 );
                 state.apply_event(ev);
+                if is_turn_finished && state.last_turn_may_have_mutated_files {
+                    refresh_git = true;
+                }
                 // Cap per-tick draining so high-volume ToolOutput/Delta bursts never starve
                 // user input (Esc / Ctrl+C) or terminal redraws.
                 let mut drained = 0usize;
@@ -1949,12 +1979,11 @@ async fn tui_event_loop(
                     }
                     if matches!(
                         &next,
-                        TuiEvent::TurnFinished { .. }
-                            | TuiEvent::ShellFinished { .. }
-                            | TuiEvent::PatchApplied { .. }
+                        TuiEvent::ShellFinished { .. } | TuiEvent::PatchApplied { .. }
                     ) {
                         refresh_git = true;
                     }
+                    let next_turn_finished = matches!(&next, TuiEvent::TurnFinished { .. });
                     if matches!(
                         &next,
                         TuiEvent::FilesIndexed { seq, .. } if *seq == state.workspace_seq
@@ -1972,6 +2001,9 @@ async fn tui_event_loop(
                         check_queued = true;
                     }
                     state.apply_event(next);
+                    if next_turn_finished && state.last_turn_may_have_mutated_files {
+                        refresh_git = true;
+                    }
                 }
                 if refresh_git {
                     if ws_refresh_in_flight {
@@ -2145,8 +2177,8 @@ pub(crate) fn inline_flushable_limit(
 }
 
 /// Flushes newly finalized messages directly into native terminal scrollback in `--inline` mode.
-fn flush_inline_messages(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+fn flush_inline_messages<W: io::Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
     state: &mut AppState,
 ) -> anyhow::Result<()> {
     let total = state.chat.messages.len();
@@ -2196,8 +2228,8 @@ fn flush_inline_messages(
 
 /// Leaves alternate screen & disables mouse capture so the user can natively scroll, select,
 /// and copy any part of the plain-text transcript, then restores the TUI on keypress.
-fn enter_raw_scrollback_view(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+fn enter_raw_scrollback_view<W: io::Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
     state: &AppState,
 ) -> anyhow::Result<()> {
     use std::sync::atomic::Ordering;

@@ -3031,3 +3031,110 @@ fn slash_popup_and_list_overlays_center_selection_with_context_above_and_below()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn theme_only_invalidation_preserves_line_counts_and_renders_only_visible_messages() {
+    let root = std::env::temp_dir().join(format!("entropy-tui-theme-opt-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let mut chat = Chat::new("p1");
+    for i in 0..20 {
+        chat.messages.push(json!({
+            "role": if i % 2 == 0 { "user" } else { "assistant" },
+            "content": format!("Message #{i}\nLine two of message {i}\nLine three of message {i}")
+        }));
+    }
+    let state = AppState::new(
+        root.clone(),
+        store,
+        Connection::pending(&crate::connect::ConnectionSpec::default()),
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    let mut term = Terminal::new(TestBackend::new(90, 20)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+
+    // Initial render caches all 20 line counts.
+    {
+        let cache = state.transcript_cache.borrow();
+        assert_eq!(cache.cached_line_counts.len(), 20);
+        assert!(cache.cached_line_counts.iter().all(Option::is_some));
+    }
+
+    // Switching theme bumps `theme_gen` without changing geometry: offscreen messages must stay
+    // lazily evicted while only the bottom visible viewport messages are re-rendered.
+    let prev_theme = active_theme_name();
+    let other_theme = if prev_theme == "nord" { "catppuccin" } else { "nord" };
+    assert!(set_theme_by_name(other_theme).is_ok());
+    term.draw(|f| draw(f, &state)).unwrap();
+    {
+        let cache = state.transcript_cache.borrow();
+        assert!(
+            cache.cached_line_counts.iter().all(Option::is_some),
+            "theme-only change must preserve all cached line counts"
+        );
+        let materialized = cache.rendered_messages.iter().filter(|m| m.is_some()).count();
+        assert!(
+            materialized < 10,
+            "expected only visible messages materialized after theme switch, got {materialized}/20"
+        );
+        assert!(
+            cache.rendered_messages[0].is_none(),
+            "far-offscreen message 0 should remain unmaterialized after theme switch"
+        );
+    }
+    let _ = set_theme_by_name(prev_theme);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn streaming_search_scans_prefix_incrementally_across_deltas() {
+    let root = std::env::temp_dir().join(format!("entropy-tui-stream-search-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        Connection::pending(&crate::connect::ConnectionSpec::default()),
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new("p1"),
+    );
+    state.busy = true;
+    state.set_streaming_delta(
+        "alpha needle one\nbeta line\nstill streaming".into(),
+        String::new(),
+    );
+    state.transcript_search = Some(crate::state::TranscriptSearch {
+        query: "needle".into(),
+        current: 0,
+        pending_jump: std::cell::Cell::new(false),
+    });
+    let mut term = Terminal::new(TestBackend::new(90, 24)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let first_scanned = state.transcript_cache.borrow().search.streaming_content_prefix_scanned;
+    assert!(first_scanned >= 2, "expected committed prefix lines scanned, got {first_scanned}");
+    assert_eq!(state.transcript_search_matches.borrow().len(), 1);
+
+    // Append more committed lines containing a second match; prefix scanner advances monotonically.
+    state.set_streaming_delta(
+        "alpha needle one\nbeta line\ngamma line\ndelta needle two\ntail".into(),
+        String::new(),
+    );
+    term.draw(|f| draw(f, &state)).unwrap();
+    let second_scanned = state.transcript_cache.borrow().search.streaming_content_prefix_scanned;
+    assert!(second_scanned > first_scanned, "{second_scanned} <= {first_scanned}");
+    assert_eq!(state.transcript_search_matches.borrow().len(), 2);
+    let _ = std::fs::remove_dir_all(&root);
+}

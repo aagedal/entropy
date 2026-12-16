@@ -970,11 +970,12 @@ fn wrap_styled_spans(spans: &[Span<'static>], max_width: usize) -> Vec<Vec<Span<
         return vec![vec![]];
     }
 
-    // Fast path: sanitize spans and measure display width; when the entire line already fits
-    // (the common case during streaming & resizes), skip per-word tokenization & String splitting.
+    // Fast path: sanitize spans once and measure display width; when the entire line already fits
+    // (the common case during streaming & resizes), skip per-word tokenization & double sanitization.
     let mut sanitized_total_w = 0usize;
     let mut needs_wrap = false;
     let mut leading_ws_only = true;
+    let mut cleaned_spans: Vec<(std::borrow::Cow<'_, str>, Style)> = Vec::with_capacity(spans.len());
     for span in spans {
         let clean = sanitize_terminal_text_cow(&span.content);
         let effective = if leading_ws_only {
@@ -987,16 +988,16 @@ fn wrap_styled_spans(spans: &[Span<'static>], max_width: usize) -> Vec<Vec<Span<
             clean.as_ref()
         };
         sanitized_total_w += effective.width();
+        cleaned_spans.push((clean, span.style));
         if sanitized_total_w > max_width {
             needs_wrap = true;
             break;
         }
     }
     if !needs_wrap {
-        let mut row: Vec<Span<'static>> = Vec::with_capacity(spans.len());
+        let mut row: Vec<Span<'static>> = Vec::with_capacity(cleaned_spans.len());
         let mut stripping_leading = true;
-        for span in spans {
-            let clean = sanitize_terminal_text_cow(&span.content);
+        for (clean, style) in cleaned_spans {
             let slice = if stripping_leading {
                 let trimmed = clean.trim_start();
                 if trimmed.is_empty() {
@@ -1011,11 +1012,11 @@ fn wrap_styled_spans(spans: &[Span<'static>], max_width: usize) -> Vec<Vec<Span<
                 continue;
             }
             if let Some(last) = row.last_mut()
-                && last.style == span.style
+                && last.style == style
             {
                 last.content.to_mut().push_str(slice);
             } else {
-                row.push(Span::styled(slice.to_string(), span.style));
+                row.push(Span::styled(slice.to_string(), style));
             }
         }
         return vec![row];

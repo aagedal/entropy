@@ -243,7 +243,12 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         ])
         .split(area);
 
-    draw_header(frame, chunks[0], state);
+    let main_activity = if state.busy {
+        state.main_agent_activity()
+    } else {
+        None
+    };
+    draw_header(frame, chunks[0], state, main_activity.as_ref());
     // When side-by-side split-pane `/diff` or the docked Sub-agents sidebar is active on a wide
     // terminal, narrow the transcript viewport to the left side so chat reflows cleanly beside it.
     let transcript_area = if split_diff_active {
@@ -276,7 +281,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         state.subagent_sidebar_rows.borrow_mut().clear();
         center_rect(chunks[1])
     };
-    draw_transcript(frame, transcript_area, state);
+    draw_transcript(frame, transcript_area, state, main_activity.as_ref());
     if subagent_pill_height > 0 {
         let pill_rect = center_rect(chunks[2]);
         state.subagent_pill_rect.set(pill_rect);
@@ -858,7 +863,12 @@ fn draw_subagent_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
+fn draw_header(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    main_activity: Option<&crate::state::MainAgentActivity>,
+) {
     let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
     let (brand_glyph, brand_color) = if state.busy || state.connection.connecting {
         let phase = (state.tick as usize / 3) % BRAND_PULSE.len();
@@ -945,7 +955,7 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
                     format!("  {spin} {total_secs:.1}s"),
                     Style::default().fg(c_accent()),
                 ));
-                if let Some(activity) = state.main_agent_activity()
+                if let Some(activity) = main_activity
                     && let Some(label) = activity.header_label()
                 {
                     let act_color = match activity {
