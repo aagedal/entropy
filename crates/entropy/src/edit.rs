@@ -1968,7 +1968,7 @@ pub fn preview_edit_or_write(
     {
         Some(cached)
     } else if let Some(canon_path) = on_disk_path {
-        crate::fs_util::read_bounded_utf8(&canon_path, max_file_bytes as usize, true).ok()
+        Some(crate::fs_util::read_bounded_utf8(&canon_path, max_file_bytes as usize, true).ok()?)
     } else {
         None
     };
