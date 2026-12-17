@@ -260,10 +260,14 @@ async fn streamable_http_handles_sse_pagination_headers_and_session_expiry() {
 #[tokio::test]
 async fn connects_multiple_servers_in_parallel_with_deterministic_order() {
     let mut servers = BTreeMap::new();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
     for name in ["alpha", "beta", "gamma"] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let tool_name = format!("tool_{name}");
+        let in_flight = Arc::clone(&in_flight);
+        let peak_in_flight = Arc::clone(&peak_in_flight);
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
@@ -275,7 +279,10 @@ async fn connects_multiple_servers_in_parallel_with_deterministic_order() {
                 let method = body["method"].as_str().unwrap_or("");
                 let id = body["id"].as_u64().unwrap_or(0);
                 if method == "initialize" {
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_in_flight.fetch_max(cur, Ordering::SeqCst);
                     tokio::time::sleep(Duration::from_millis(120)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
                 }
                 let resp = match method {
                     "initialize" => {
@@ -305,15 +312,17 @@ async fn connects_multiple_servers_in_parallel_with_deterministic_order() {
         );
     }
 
-    let start = std::time::Instant::now();
     let mgr = McpManager::connect_all(&servers, Path::new(".")).await;
-    let elapsed = start.elapsed();
 
     let names: Vec<&str> = mgr.statuses().iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, vec!["alpha", "beta", "gamma"]);
     assert_eq!(mgr.tool_count(), 3);
-    // Sequential 3 × 120ms would take >= 360ms; parallel should finish comfortably under 300ms.
-    assert!(elapsed < Duration::from_millis(300), "expected parallel startup, took {elapsed:?}");
+    // Verify servers actually overlapped during `initialize` instead of relying on brittle wall-clock timings.
+    let peak = peak_in_flight.load(Ordering::SeqCst);
+    assert!(
+        peak >= 2,
+        "expected parallel MCP startup (peak concurrent initialize >= 2, got {peak})"
+    );
 }
 
 #[cfg(unix)]
