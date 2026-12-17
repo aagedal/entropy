@@ -2,7 +2,7 @@
 //! and integrated terminal (`terminal/*`) execution.
 
 use std::future::Future;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -280,23 +280,7 @@ fn path_is_inside_cwd(cwd: &Path, target: &Path) -> bool {
     } else {
         cwd.join(target)
     };
-    if let Ok(canon) = std::fs::canonicalize(&resolved) {
-        return canon.starts_with(&ws_canon);
-    }
-    let mut ancestor = resolved;
-    while !ancestor.exists() {
-        if ancestor
-            .components()
-            .next_back()
-            .is_some_and(|c| matches!(c, Component::ParentDir))
-        {
-            return false;
-        }
-        if !ancestor.pop() {
-            return false;
-        }
-    }
-    std::fs::canonicalize(&ancestor).is_ok_and(|c| c.starts_with(&ws_canon))
+    entropy::resolve_real_path(&resolved).is_some_and(|p| p.starts_with(&ws_canon))
 }
 
 impl HostFileSystem for AcpHostFileSystem {
@@ -528,33 +512,35 @@ impl CommandRunner for AcpTerminalRunner {
                         next_req_id: cleanup_next_id,
                         transport_closed: cleanup_closed,
                     };
-                    tokio::spawn(async move {
-                        if cleanup_bridge.is_closed() {
-                            return;
-                        }
-                        let _ = cleanup_bridge
-                            .request(
-                                "terminal/kill",
-                                json!({
-                                    "sessionId": cleanup_bridge.session_id,
-                                    "terminalId": tid,
-                                }),
-                                Duration::from_secs(2),
-                                None,
-                            )
-                            .await;
-                        let _ = cleanup_bridge
-                            .request(
-                                "terminal/release",
-                                json!({
-                                    "sessionId": cleanup_bridge.session_id,
-                                    "terminalId": tid,
-                                }),
-                                Duration::from_secs(2),
-                                None,
-                            )
-                            .await;
-                    });
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            if cleanup_bridge.is_closed() {
+                                return;
+                            }
+                            let _ = cleanup_bridge
+                                .request(
+                                    "terminal/kill",
+                                    json!({
+                                        "sessionId": cleanup_bridge.session_id,
+                                        "terminalId": tid,
+                                    }),
+                                    Duration::from_secs(2),
+                                    None,
+                                )
+                                .await;
+                            let _ = cleanup_bridge
+                                .request(
+                                    "terminal/release",
+                                    json!({
+                                        "sessionId": cleanup_bridge.session_id,
+                                        "terminalId": tid,
+                                    }),
+                                    Duration::from_secs(2),
+                                    None,
+                                )
+                                .await;
+                        });
+                    }
                 }
             });
 

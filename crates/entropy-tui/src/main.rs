@@ -1579,7 +1579,6 @@ async fn tui_event_loop<W: io::Write>(
     welcome_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut term_signals = TermSignals::install();
     let mut resize_signal = ResizeSignal::install();
-    let mut last_screen_buffer: Option<ratatui::buffer::Buffer> = None;
     let mut ws_refresh_in_flight = false;
     let mut ws_refresh_dirty = false;
 
@@ -1731,13 +1730,7 @@ async fn tui_event_loop<W: io::Write>(
                     flush_inline_messages(terminal, &mut state)?;
                 }
                 let _ = queue!(terminal.backend_mut(), BeginSynchronizedUpdate);
-                let draw_res = terminal.draw(|f| ui::draw(f, &state)).map(|completed| {
-                    if state.overlay.is_some() && state.screen_selection.is_some() {
-                        last_screen_buffer = Some(completed.buffer.clone());
-                    } else if state.overlay.is_none() {
-                        last_screen_buffer = None;
-                    }
-                });
+                let draw_res = terminal.draw(|f| ui::draw(f, &state)).map(|_| ());
                 let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
                 draw_res?;
                 dirty = false;
@@ -1886,11 +1879,28 @@ async fn tui_event_loop<W: io::Write>(
                                     urgent_draw = true;
                                 }
                                 MouseEffect::CopyScreenSelection => {
-                                    if let Some(sel) = state.screen_selection
-                                        && let Some(buf) = last_screen_buffer.as_ref()
-                                        && let Some(text) = ui::extract_screen_selection(buf, sel)
-                                    {
-                                        copy_text_to_clipboard(&mut state, "selection", &text);
+                                    if let Some(sel) = state.screen_selection {
+                                        let mut extracted: Option<String> = None;
+                                        let _ = queue!(
+                                            terminal.backend_mut(),
+                                            BeginSynchronizedUpdate
+                                        );
+                                        let draw_res =
+                                            terminal.draw(|f| ui::draw(f, &state)).map(|completed| {
+                                                extracted = ui::extract_screen_selection(
+                                                    completed.buffer,
+                                                    sel,
+                                                );
+                                            });
+                                        let _ = execute!(
+                                            terminal.backend_mut(),
+                                            EndSynchronizedUpdate
+                                        );
+                                        draw_res?;
+                                        last_draw_at = Instant::now();
+                                        if let Some(text) = extracted {
+                                            copy_text_to_clipboard(&mut state, "selection", &text);
+                                        }
                                     }
                                     dirty = true;
                                     urgent_draw = true;

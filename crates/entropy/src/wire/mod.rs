@@ -1412,7 +1412,17 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                             .then(|| "transient stream error".to_string());
                         break 'attempt Err((err, retry_reason));
                     }
-                    let is_terminal = is_terminal_sse_event(wire, event);
+                    let is_terminal = match wire {
+                        WireProtocol::AnthropicMessages => {
+                            anthropic_state.saw_terminal || is_terminal_sse_header(wire, event)
+                        }
+                        WireProtocol::OpenAiResponses => {
+                            responses_state.saw_terminal || is_terminal_sse_header(wire, event)
+                        }
+                        WireProtocol::OpenAiCompletions | WireProtocol::GoogleGenAi => {
+                            is_terminal_sse_header(wire, event)
+                        }
+                    };
                     consumed = end;
                     scan_from = end;
                     if let Some(abort) =
@@ -2101,6 +2111,9 @@ fn parse_http_date_unix_secs(raw: &str) -> Option<i64> {
     if parts.len() != 6 || !parts[5].eq_ignore_ascii_case("GMT") {
         return None;
     }
+    if !parts[1].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let day: i64 = parts[1].parse().ok()?;
     let month: i64 = match parts[2].to_ascii_lowercase().as_str() {
         "jan" => 1,
@@ -2117,15 +2130,28 @@ fn parse_http_date_unix_secs(raw: &str) -> Option<i64> {
         "dec" => 12,
         _ => return None,
     };
+    if !parts[3].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let year: i64 = parts[3].parse().ok()?;
     if !(1970..=9999).contains(&year) || !(1..=31).contains(&day) {
         return None;
     }
     let mut hms = parts[4].split(':');
-    let hour: i64 = hms.next()?.parse().ok()?;
-    let min: i64 = hms.next()?.parse().ok()?;
-    let sec: i64 = hms.next()?.parse().ok()?;
-    if hms.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+    let hour_str = hms.next()?;
+    let min_str = hms.next()?;
+    let sec_str = hms.next()?;
+    if hms.next().is_some()
+        || !hour_str.bytes().all(|b| b.is_ascii_digit())
+        || !min_str.bytes().all(|b| b.is_ascii_digit())
+        || !sec_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hour: i64 = hour_str.parse().ok()?;
+    let min: i64 = min_str.parse().ok()?;
+    let sec: i64 = sec_str.parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
         return None;
     }
     // Howard Hinnant's civil-from-date days since 1970-01-01.
@@ -3175,39 +3201,20 @@ fn has_sse_field_line(raw: &[u8]) -> bool {
     sse_lines(&text).any(|l| l.starts_with("data:") || l.starts_with("event:"))
 }
 
-/// Returns `true` when an SSE event block represents a protocol-level terminal frame so the
-/// streaming loop can return immediately instead of waiting on a stalled proxy socket close.
-fn is_terminal_sse_event(wire: WireProtocol, raw: &[u8]) -> bool {
+/// Fast header/sentinel check for protocol-level terminal SSE frames without re-parsing JSON
+/// payloads (JSON `type` terminal checks are tracked during `consume_*_sse` state updates).
+fn is_terminal_sse_header(wire: WireProtocol, raw: &[u8]) -> bool {
     let text = String::from_utf8_lossy(raw);
     match wire {
         WireProtocol::OpenAiCompletions => sse_lines(&text)
             .filter_map(|l| l.strip_prefix("data:"))
             .any(|d| d.trim() == "[DONE]"),
-        WireProtocol::AnthropicMessages => {
-            if sse_lines(&text)
-                .filter_map(|l| l.strip_prefix("event:"))
-                .any(|e| e.trim() == "message_stop")
-            {
-                return true;
-            }
-            extract_sse_json_values(raw)
-                .iter()
-                .any(|v| v["type"].as_str() == Some("message_stop"))
-        }
-        WireProtocol::OpenAiResponses => {
-            if sse_lines(&text)
-                .filter_map(|l| l.strip_prefix("event:"))
-                .any(|e| matches!(e.trim(), "response.completed" | "response.incomplete"))
-            {
-                return true;
-            }
-            extract_sse_json_values(raw).iter().any(|v| {
-                matches!(
-                    v["type"].as_str(),
-                    Some("response.completed" | "response.incomplete")
-                )
-            })
-        }
+        WireProtocol::AnthropicMessages => sse_lines(&text)
+            .filter_map(|l| l.strip_prefix("event:"))
+            .any(|e| e.trim() == "message_stop"),
+        WireProtocol::OpenAiResponses => sse_lines(&text)
+            .filter_map(|l| l.strip_prefix("event:"))
+            .any(|e| matches!(e.trim(), "response.completed" | "response.incomplete")),
         WireProtocol::GoogleGenAi => false,
     }
 }

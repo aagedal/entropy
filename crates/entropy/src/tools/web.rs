@@ -120,36 +120,42 @@ impl reqwest::dns::Resolve for SsrfGuardDnsResolver {
 
 /// Shared cached SSRF-safe `reqwest::Client` reusing TLS root certificates and connection pools
 /// while validating every DNS lookup against [`is_blocked_ip`] and disabling automatic redirects.
-pub(super) fn ssrf_safe_http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(WEB_FETCH_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .user_agent(concat!("entropy/", env!("CARGO_PKG_VERSION")))
-            .dns_resolver(Arc::new(SsrfGuardDnsResolver))
-            .build()
-            .expect("failed to build SSRF-safe HTTP client")
-    })
+pub(super) fn ssrf_safe_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(WEB_FETCH_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .user_agent(concat!("entropy/", env!("CARGO_PKG_VERSION")))
+                .dns_resolver(Arc::new(SsrfGuardDnsResolver))
+                .build()
+                .map_err(|e| format!("failed to build SSRF-safe HTTP client: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 /// Shared cached direct `reqwest::Client` (no redirects, no proxy) for explicitly trusted
 /// self-hosted backends (local Firecrawl / SearXNG) and private-host unit tests.
-pub(super) fn direct_http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(WEB_FETCH_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .user_agent(concat!("entropy/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("failed to build direct HTTP client")
-    })
+pub(super) fn direct_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(WEB_FETCH_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .user_agent(concat!("entropy/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .map_err(|e| format!("failed to build direct HTTP client: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
-fn http_client(allow_private: bool) -> &'static reqwest::Client {
+fn http_client(allow_private: bool) -> Result<&'static reqwest::Client, String> {
     if allow_private {
         direct_http_client()
     } else {
@@ -329,7 +335,7 @@ async fn fetch_url(
         let safe_display = redact_url_userinfo(&current);
         validate_url_target(&current, allow_private)?;
 
-        let client = http_client(allow_private);
+        let client = http_client(allow_private)?;
         let req_fut = client
             .get(current.clone())
             .header(
@@ -477,7 +483,8 @@ async fn fetch_via_firecrawl(
         let safe_display = redact_url_userinfo(&target);
         validate_url_target(&target, allow_private).map_err(FirecrawlScrapeError::Blocked)?;
 
-        let probe_client = http_client(allow_private);
+        let probe_client =
+            http_client(allow_private).map_err(|_| FirecrawlScrapeError::Unavailable)?;
         let head_resp = tokio::select! {
             r = probe_client.head(target.clone()).send() => r,
             _ = wait_cancelled(&mut cancel) => return Err(FirecrawlScrapeError::Cancelled),
@@ -542,7 +549,7 @@ async fn fetch_via_firecrawl(
     if !matches!(endpoint.scheme(), "http" | "https") {
         return Err(FirecrawlScrapeError::Unavailable);
     }
-    let client = direct_http_client();
+    let client = direct_http_client().map_err(|_| FirecrawlScrapeError::Unavailable)?;
 
     let mut req = client
         .post(endpoint)
@@ -1462,8 +1469,14 @@ mod tests {
 
     #[test]
     fn ssrf_safe_http_client_is_cached_and_validate_url_target_blocks_private_targets() {
-        assert!(std::ptr::eq(ssrf_safe_http_client(), ssrf_safe_http_client()));
-        assert!(std::ptr::eq(direct_http_client(), direct_http_client()));
+        assert!(std::ptr::eq(
+            ssrf_safe_http_client().unwrap(),
+            ssrf_safe_http_client().unwrap()
+        ));
+        assert!(std::ptr::eq(
+            direct_http_client().unwrap(),
+            direct_http_client().unwrap()
+        ));
 
         for blocked in [
             "http://127.0.0.1/admin",

@@ -166,6 +166,7 @@ pub use tools::{
     offload_if_large, replay_policy, run_process, run_process_streaming,
     subagent_inline_output_cap,
 };
+pub use fs_util::resolve_real_path;
 pub use update::{
     ArchiveFormat, CURRENT_VERSION, DEFAULT_RELEASE_REPO, DEFAULT_UPDATE_CHECK_TTL_SECS,
     InstallMethod, ReleaseTarget, SemVer, UpdateCheckResult, UpdateEndpoints, UpdateOptions,

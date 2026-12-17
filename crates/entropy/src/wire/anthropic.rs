@@ -439,6 +439,7 @@ pub struct AnthropicStreamState {
     output_tokens: u64,
     cached_tokens: u64,
     cache_write_tokens: u64,
+    pub(super) saw_terminal: bool,
 }
 
 pub fn consume_anthropic_sse(
@@ -652,6 +653,9 @@ pub fn consume_anthropic_sse(
                         );
                     }
                 }
+            }
+            "message_stop" => {
+                state.saw_terminal = true;
             }
             _ => {}
         }

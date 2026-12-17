@@ -16,7 +16,7 @@
 //! Multi-hunk edits (`apply_multi_edit`) are applied atomically in memory first.
 
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1950,36 +1950,17 @@ pub fn preview_edit_or_write(
         workspace_root.join(candidate)
     };
     // Enforce workspace containment before reading disk so a prompt-injected tool call targeting
-    // outside files can never exfiltrate file contents into a permission/diff preview.
+    // outside files (including via dangling symlinks) can never escape containment or exfiltrate
+    // file contents into a permission/diff preview.
     let ws_canon = std::fs::canonicalize(workspace_root).ok()?;
-    let (cache_key, on_disk_path) = if let Ok(target_canon) = std::fs::canonicalize(&resolved) {
-        if !target_canon.starts_with(&ws_canon) {
-            return None;
-        }
-        (target_canon.clone(), Some(target_canon))
-    } else {
-        // Non-existent target (e.g. `write` creating a new file): verify no `..` component exists
-        // in the unresolved tail and the deepest existing ancestor stays inside `ws_canon`.
-        let mut ancestor = resolved.clone();
-        while !ancestor.exists() {
-            if ancestor
-                .components()
-                .next_back()
-                .is_some_and(|c| matches!(c, Component::ParentDir))
-            {
-                return None;
-            }
-            if !ancestor.pop() {
-                return None;
-            }
-        }
-        let ancestor_canon = std::fs::canonicalize(&ancestor).ok()?;
-        if !ancestor_canon.starts_with(&ws_canon) {
-            return None;
-        }
-        let tail = resolved.strip_prefix(&ancestor).ok()?;
-        (ancestor_canon.join(tail), None)
-    };
+    let real_target = crate::fs_util::resolve_real_path(&resolved)?;
+    if !real_target.starts_with(&ws_canon) {
+        return None;
+    }
+    let on_disk_path = std::fs::canonicalize(&resolved)
+        .ok()
+        .filter(|c| c.starts_with(&ws_canon));
+    let cache_key = on_disk_path.clone().unwrap_or(real_target);
 
     let existing: Option<String> = if let Some(cached) = virtual_files
         .as_deref()
@@ -1987,11 +1968,7 @@ pub fn preview_edit_or_write(
     {
         Some(cached)
     } else if let Some(canon_path) = on_disk_path {
-        let meta = std::fs::metadata(&canon_path).ok()?;
-        if !meta.is_file() || meta.len() > max_file_bytes {
-            return None;
-        }
-        std::fs::read_to_string(&canon_path).ok()
+        crate::fs_util::read_bounded_utf8(&canon_path, max_file_bytes as usize, true).ok()
     } else {
         None
     };

@@ -167,7 +167,7 @@ pub(super) enum InternalEvent {
     McpReady {
         session_id: String,
         seq: u64,
-        manager: Arc<McpManager>,
+        manager: Option<Arc<McpManager>>,
     },
 }
 
@@ -293,7 +293,7 @@ where
                         if let Some(sess) = acp_sessions.get_mut(&session_id)
                             && sess.mcp_seq == seq
                         {
-                            sess.mcp_manager = Some(manager);
+                            sess.mcp_manager = manager;
                             sess.mcp_pending = None;
                         }
                     }
@@ -1511,20 +1511,19 @@ pub(super) fn refresh_acp_mcp(
         )));
         let tx = internal_tx.clone();
         tokio::spawn(async move {
-            if let Ok(mgr) = tokio::time::timeout(
+            let mgr = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
                 McpManager::connect_all(&next_allowed, &mcp_cwd),
             )
             .await
-            {
-                let mgr = Arc::new(mgr);
-                let _ = mcp_watch_tx.send(Some(mgr.clone()));
-                let _ = tx.send(InternalEvent::McpReady {
-                    session_id: sid,
-                    seq,
-                    manager: mgr,
-                });
-            }
+            .ok()
+            .map(Arc::new);
+            let _ = mcp_watch_tx.send(mgr.clone());
+            let _ = tx.send(InternalEvent::McpReady {
+                session_id: sid,
+                seq,
+                manager: mgr,
+            });
         });
     }
 }
@@ -1698,20 +1697,19 @@ fn build_acp_session(
         let (mcp_watch_tx, mcp_watch_rx) = tokio::sync::watch::channel(None);
         let pending = Arc::new(entropy::PendingMcpProvider::new(server_names, mcp_watch_rx));
         tokio::spawn(async move {
-            if let Ok(mgr) = tokio::time::timeout(
+            let mgr = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
                 McpManager::connect_all(&connect_configs, &mcp_cwd),
             )
             .await
-            {
-                let mgr = Arc::new(mgr);
-                let _ = mcp_watch_tx.send(Some(mgr.clone()));
-                let _ = tx.send(InternalEvent::McpReady {
-                    session_id: sid,
-                    seq: mcp_seq,
-                    manager: mgr,
-                });
-            }
+            .ok()
+            .map(Arc::new);
+            let _ = mcp_watch_tx.send(mgr.clone());
+            let _ = tx.send(InternalEvent::McpReady {
+                session_id: sid,
+                seq: mcp_seq,
+                manager: mgr,
+            });
         });
         Some(pending)
     } else {

@@ -782,8 +782,14 @@ async fn run_subagent_loop_with_capabilities_inner(
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from);
     let prior_patch_path: Option<std::path::PathBuf> = match prior_patch_candidate {
-        Some(path) if tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()) => Some(path),
-        _ => None,
+        Some(path) => {
+            let check = path.clone();
+            let valid = tokio::task::spawn_blocking(move || is_worktree_patch_file(&check))
+                .await
+                .unwrap_or(false);
+            valid.then_some(path)
+        }
+        None => None,
     };
     let mut worktree: Option<EphemeralWorktree> = None;
     let mut resume_patch_warning: Option<String> = None;
@@ -886,6 +892,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                 let ws_res = Workspace::new(&wt_folders, wt_runner, true);
                 worktree = Some(wt);
                 let ws = ws_res?
+                    .with_idle_background_timeout(None)
                     .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
                     .with_read_dedup_window(runtime_profile.read_dedup_window)
                     .with_secret_env_vars(caps.secret_env_vars.clone())
@@ -1954,6 +1961,9 @@ async fn run_subagent_loop_with_capabilities_inner(
             summary
         };
         let main_ws_root = folders.first().map(|f| f.path.as_path());
+        // Stop any background processes spawned inside the worktree before diff collection and
+        // directory cleanup so no lingering process mutates files or holds open handles.
+        workspace.stop_background_processes();
         let (final_text, patch, clean_diff) =
             finalize_worktree_summary(base_summary, worktree.as_ref(), &req.id, main_ws_root).await;
         saved_patch_path = patch;
