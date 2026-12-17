@@ -152,8 +152,15 @@ pub(crate) fn handle_key_event(
     if is_ctrl_shortcut(key.modifiers) && key.code == KeyCode::Char('c') {
         if let Some(prev_overlay) = state.overlay.take() {
             match prev_overlay {
-                Overlay::Themes { original_theme, .. } => {
-                    let _ = crate::ui::set_theme_by_name(&original_theme);
+                Overlay::Themes {
+                    original_theme,
+                    original_palette,
+                    ..
+                } => {
+                    crate::ui::apply_live_theme(original_theme, original_palette);
+                }
+                Overlay::ThemeEditor(editor) => {
+                    editor.revert_live();
                 }
                 Overlay::Diff { .. } => {
                     state.diff_cache.borrow_mut().clear();
@@ -903,10 +910,35 @@ fn handle_overlay_key(
                 state.decline_workspace_trust();
                 return LoopEffect::None;
             }
-            Overlay::Themes { original_theme, .. } => {
-                let _ = crate::ui::set_theme_by_name(original_theme);
+            Overlay::Themes {
+                original_theme,
+                original_palette,
+                ..
+            } => {
+                crate::ui::apply_live_theme(original_theme.clone(), *original_palette);
                 state.overlay_scroll = 0;
                 state.screen_selection = None;
+                return LoopEffect::None;
+            }
+            Overlay::ThemeEditor(editor) => {
+                match editor.handle_key(key) {
+                    crate::ui::ThemeEditorOutcome::Continue => {
+                        state.overlay = Some(overlay);
+                    }
+                    crate::ui::ThemeEditorOutcome::Cancel { return_to_picker } => {
+                        state.overlay_scroll = 0;
+                        state.screen_selection = None;
+                        if return_to_picker {
+                            state.open_themes_overlay();
+                        }
+                    }
+                    crate::ui::ThemeEditorOutcome::Saved { slug, label } => {
+                        let _ = state.commit_theme_selection(&slug);
+                        state.set_toast(format!("Saved & applied theme `{label}` (`{slug}`)."));
+                        state.overlay_scroll = 0;
+                        state.screen_selection = None;
+                    }
+                }
                 return LoopEffect::None;
             }
             Overlay::Search { .. } => {
@@ -2265,12 +2297,33 @@ fn handle_overlay_key(
                 }
             }
         }
+        Overlay::ThemeEditor(editor) => {
+            match editor.handle_key(key) {
+                crate::ui::ThemeEditorOutcome::Continue => {}
+                crate::ui::ThemeEditorOutcome::Cancel { return_to_picker } => {
+                    state.overlay_scroll = 0;
+                    state.screen_selection = None;
+                    if return_to_picker {
+                        state.open_themes_overlay();
+                    }
+                    return LoopEffect::None;
+                }
+                crate::ui::ThemeEditorOutcome::Saved { slug, label } => {
+                    let _ = state.commit_theme_selection(&slug);
+                    state.set_toast(format!("Saved & applied theme `{label}` (`{slug}`)."));
+                    state.overlay_scroll = 0;
+                    state.screen_selection = None;
+                    return LoopEffect::None;
+                }
+            }
+        }
         Overlay::Themes {
             selected,
             original_theme,
+            original_palette,
         } => {
-            let presets = crate::ui::THEME_PRESETS;
-            let total = presets.len();
+            let entries = crate::ui::all_theme_entries();
+            let total = entries.len();
             let mut moved = false;
             if is_ctrl_shortcut(key.modifiers) {
                 match key.code {
@@ -2302,13 +2355,72 @@ fn handle_overlay_key(
                         *selected = (*selected + 1) % total;
                         moved = true;
                     }
+                    KeyCode::Char('n') if no_ctrl_alt => {
+                        let base_entry = entries
+                            .get((*selected).min(total.saturating_sub(1)))
+                            .cloned()
+                            .unwrap_or_else(|| entries[0].clone());
+                        let orig = (std::sync::Arc::from(original_theme.as_str()), *original_palette);
+                        let editor =
+                            crate::ui::ThemeEditorState::from_entry(&base_entry, false, orig, true);
+                        state.overlay = Some(Overlay::ThemeEditor(Box::new(editor)));
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('e') if no_ctrl_alt => {
+                        let base_entry = entries
+                            .get((*selected).min(total.saturating_sub(1)))
+                            .cloned()
+                            .unwrap_or_else(|| entries[0].clone());
+                        let orig = (std::sync::Arc::from(original_theme.as_str()), *original_palette);
+                        let editor = crate::ui::ThemeEditorState::from_entry(
+                            &base_entry,
+                            base_entry.is_custom,
+                            orig,
+                            true,
+                        );
+                        state.overlay = Some(Overlay::ThemeEditor(Box::new(editor)));
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('d') if no_ctrl_alt => {
+                        if let Some(entry) = entries.get((*selected).min(total.saturating_sub(1))) {
+                            if !entry.is_custom {
+                                state.set_warn_toast("Built-in presets cannot be deleted (press `e` to fork & edit).");
+                            } else {
+                                match crate::ui::delete_custom_theme(&entry.name) {
+                                    Ok(()) => {
+                                        let next_entries = crate::ui::all_theme_entries();
+                                        let next_len = next_entries.len();
+                                        if *selected >= next_len {
+                                            *selected = next_len.saturating_sub(1);
+                                        }
+                                        if original_theme.eq_ignore_ascii_case(&entry.name) {
+                                            *original_theme = "dark".into();
+                                            *original_palette = crate::ui::Theme::dark_truecolor();
+                                            let _ = state.commit_theme_selection("dark");
+                                        }
+                                        if let Some(next_sel) = next_entries.get(*selected) {
+                                            crate::ui::apply_live_theme(
+                                                next_sel.name.clone(),
+                                                next_sel.palette,
+                                            );
+                                        }
+                                        state.set_toast(format!(
+                                            "Deleted custom theme `{}`.",
+                                            entry.name
+                                        ));
+                                    }
+                                    Err(err) => state.push_notice(err, true),
+                                }
+                            }
+                        }
+                    }
                     KeyCode::Enter => {
-                        if let Some(preset) = presets.get((*selected).min(total.saturating_sub(1))) {
-                            match state.commit_theme_selection(preset.name) {
+                        if let Some(entry) = entries.get((*selected).min(total.saturating_sub(1))) {
+                            match state.commit_theme_selection(&entry.name) {
                                 Ok(applied) => {
                                     state.set_toast(format!(
                                         "Theme switched to {} (`{applied}`).",
-                                        preset.label
+                                        entry.label
                                     ));
                                 }
                                 Err(err) => state.push_notice(err, true),
@@ -2317,14 +2429,14 @@ fn handle_overlay_key(
                         return LoopEffect::None;
                     }
                     KeyCode::Char('q') if no_ctrl_alt => {
-                        let _ = crate::ui::set_theme_by_name(original_theme);
+                        crate::ui::apply_live_theme(original_theme.clone(), *original_palette);
                         return LoopEffect::None;
                     }
                     _ => {}
                 }
             }
-            if moved && let Some(preset) = presets.get(*selected) {
-                let _ = crate::ui::set_theme_by_name(preset.name);
+            if moved && let Some(entry) = entries.get(*selected) {
+                crate::ui::apply_live_theme(entry.name.clone(), entry.palette);
             }
         }
         Overlay::Copy {
@@ -2497,17 +2609,20 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 *selected = (*selected + 1).min(items.len() - 1);
             }
         }
+        Overlay::ThemeEditor(editor) => {
+            editor.handle_mouse_scroll(!up);
+        }
         Overlay::Themes { selected, .. } => {
-            let presets = crate::ui::THEME_PRESETS;
-            let total = presets.len();
+            let entries = crate::ui::all_theme_entries();
+            let total = entries.len();
             if total > 0 {
                 if up {
                     *selected = (*selected + total - 1) % total;
                 } else {
                     *selected = (*selected + 1) % total;
                 }
-                if let Some(preset) = presets.get(*selected) {
-                    let _ = crate::ui::set_theme_by_name(preset.name);
+                if let Some(entry) = entries.get(*selected) {
+                    crate::ui::apply_live_theme(entry.name.clone(), entry.palette);
                 }
             }
         }
@@ -2956,6 +3071,7 @@ pub(crate) fn handle_overlay_paste(
             spawn_session_search(state, query.clone(), tx, false);
             true
         }
+        Overlay::ThemeEditor(editor) => editor.handle_paste(&single),
         Overlay::HistorySearch { query, selected } => {
             query.push_str(&single);
             *selected = 0;
@@ -3895,10 +4011,13 @@ pub(crate) fn dispatch_action(
         }
         CommandAction::PerformUpdate(options) => {
             let tx = tx.clone();
+            let tx_prog = tx.clone();
             tokio::spawn(async move {
-                let result = entropy::perform_update(&options)
-                    .await
-                    .map_err(|e| format!("{e:#}"));
+                let result = entropy::perform_update_with_progress(&options, move |progress| {
+                    let _ = tx_prog.send(TuiEvent::UpdateProgress(progress));
+                })
+                .await
+                .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(TuiEvent::UpdateInstallFinished { result });
             });
         }

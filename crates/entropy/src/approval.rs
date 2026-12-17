@@ -384,6 +384,7 @@ impl ApprovalRules {
             }
             if self.default_allow_safe
                 && is_builtin_safe_command(trimmed, self.allow_trusted_verify)
+                && !has_dangerous_builtin_exec_flags(trimmed)
             {
                 return true;
             }
@@ -5077,14 +5078,14 @@ fn xargs_command_start(orig_tokens: &[String]) -> Option<usize> {
             break;
         }
         idx += 1;
-        let takes_val = bundled_short_flag_consumes_next(tok, b"0prtxo", b"adeEiIJlLnPRs")
+        // Note: GNU xargs `-e`, `-i`, `-l`, `--eof`, `--replace`, and `--max-lines` take
+        // `optional_argument` (value must be attached, e.g. `-i{}` or `--replace={}`), so they
+        // NEVER consume a separate following argv token — the next token is the wrapped command.
+        let takes_val = bundled_short_flag_consumes_next(tok, b"0prtxo", b"adEIJLnPRs")
             || matches!(
                 tok,
                 "--arg-file"
                     | "--delimiter"
-                    | "--eof"
-                    | "--replace"
-                    | "--max-lines"
                     | "--max-args"
                     | "--max-procs"
                     | "--max-chars"
@@ -7694,5 +7695,48 @@ mod tests {
                 "expected Ask for risky flag under session prefix: `{risky}`"
             );
         }
+    }
+
+    #[test]
+    fn xargs_optional_arg_flags_and_yarn_use_yarnrc_cannot_bypass_rules() {
+        let rules = ApprovalRules {
+            allow_trusted_verify: true,
+            ..ApprovalRules::default()
+        };
+        for cmd in [
+            "echo / | xargs -i rm -rf {}",
+            "echo / | xargs -l rm -rf",
+            "echo / | xargs -e sudo id",
+            "echo / | xargs --replace rm -rf {}",
+            "echo / | xargs --max-lines sudo id",
+            "echo / | xargs --eof sudo id",
+        ] {
+            let decision = rules.evaluate(
+                "bash",
+                &bash_args(cmd),
+                ApprovalPolicy::Never,
+                None,
+                &[],
+                &[],
+                false,
+            );
+            assert_ne!(
+                decision,
+                ApprovalDecision::Allow,
+                "xargs optional-arg flag must not hide wrapped command: `{cmd}`"
+            );
+        }
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args("yarn test --use-yarnrc ./evil-yarnrc"),
+                ApprovalPolicy::Commands,
+                None,
+                &[],
+                &[],
+                false,
+            ),
+            ApprovalDecision::Ask
+        );
     }
 }

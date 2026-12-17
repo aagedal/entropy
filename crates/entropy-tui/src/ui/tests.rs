@@ -112,6 +112,7 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
             patch_path: None,
             patch_exists: false,
             patch_status: None,
+            ..ActiveSubagent::default()
         },
     );
 
@@ -425,6 +426,7 @@ fn agents_overlay_displays_worktree_patch_and_roundtrips_diff_and_discard() {
             patch_path: Some(patch_file.clone()),
             patch_exists: true,
             patch_status: None,
+            ..ActiveSubagent::default()
         },
     );
 
@@ -688,6 +690,7 @@ fn trust_workspace_overlay_and_cached_patch_badge_render_cleanly() {
             patch_path: Some(root.join("nonexistent-on-disk.patch")),
             patch_exists: false,
             patch_status: None,
+            ..ActiveSubagent::default()
         },
     );
     state.overlay = Some(Overlay::Agents {
@@ -1270,7 +1273,7 @@ fn inline_scrollback_skips_completed_calls_diff_wrap_keeps_tail_and_code_highlig
     assert_eq!(super::set_theme_by_name("light").unwrap(), "light");
     assert!(super::theme_generation() > before_gen);
     assert_eq!(super::active_theme_name(), "light");
-    let _ = super::set_theme_by_name(prev_name);
+    let _ = super::set_theme_by_name(&prev_name);
 }
 
 #[test]
@@ -1423,7 +1426,7 @@ fn theme_picker_live_previews_reverts_on_esc_and_commits_on_enter() {
         term.draw(|f| draw(f, &state)).unwrap();
     }
 
-    let _ = super::set_theme_by_name(prev);
+    let _ = super::set_theme_by_name(&prev);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -2676,6 +2679,7 @@ fn subagent_sidebar_on_wide_screen_narrow_pill_distinct_color_and_main_agent_act
             patch_path: None,
             patch_exists: false,
             patch_status: None,
+            ..ActiveSubagent::default()
         },
     );
 
@@ -3089,7 +3093,7 @@ fn theme_only_invalidation_preserves_line_counts_and_renders_only_visible_messag
             "far-offscreen message 0 should remain unmaterialized after theme switch"
         );
     }
-    let _ = set_theme_by_name(prev_theme);
+    let _ = set_theme_by_name(&prev_theme);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -3136,5 +3140,265 @@ fn streaming_search_scans_prefix_incrementally_across_deltas() {
     let second_scanned = state.transcript_cache.borrow().search.streaming_content_prefix_scanned;
     assert!(second_scanned > first_scanned, "{second_scanned} <= {first_scanned}");
     assert_eq!(state.transcript_search_matches.borrow().len(), 2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn update_progress_strip_renders_percentage_bar_and_clears_on_finish() {
+    let root = std::env::temp_dir().join(format!("entropy-tui-update-prog-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        Connection::pending(&crate::connect::ConnectionSpec::default()),
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new("p1"),
+    );
+    state.update_in_progress = true;
+    state.apply_event(crate::state::TuiEvent::UpdateProgress(
+        entropy::UpdateProgress::Downloading {
+            tag: "v0.14.0".into(),
+            archive_name: "entropy.tar.gz".into(),
+            downloaded_bytes: 5 * 1_048_576,
+            total_bytes: Some(10 * 1_048_576),
+        },
+    ));
+    let mut term = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let buf = term.backend().buffer();
+    let screen: String = (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(screen.contains("v0.14.0"), "missing target tag: {screen}");
+    assert!(screen.contains("50%"), "missing percentage: {screen}");
+    assert!(screen.contains("Downloading"), "missing phase label: {screen}");
+
+    state.apply_event(crate::state::TuiEvent::UpdateInstallFinished {
+        result: Ok(entropy::UpdateOutcome::AlreadyUpToDate {
+            current_version: "0.14.0".into(),
+            latest_version: "0.14.0".into(),
+            latest_tag: "v0.14.0".into(),
+        }),
+    });
+    assert!(!state.update_in_progress);
+    assert!(state.update_progress.is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn subagent_detail_and_sidebar_show_context_meter_and_live_thinking() {
+    let root = std::env::temp_dir().join(format!("entropy-tui-sub-ctx-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new("p1");
+    let chat_id = chat.id.clone();
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        Connection::pending(&crate::connect::ConnectionSpec::default()),
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    state.apply_event(crate::state::TuiEvent::Subagent(
+        entropy::SubagentEvent::Started {
+            id: "sub_ctx".into(),
+            parent_chat: chat_id,
+            child_chat: None,
+            role: "Game Developer".into(),
+            title: "Build clicker game".into(),
+            prompt: "Create clicker game in game.html".into(),
+            model_label: "gemma-4-12b-it".into(),
+        },
+    ));
+    state.apply_event(crate::state::TuiEvent::Subagent(
+        entropy::SubagentEvent::Context {
+            id: "sub_ctx".into(),
+            context_tokens: 32_768,
+            context_window: 131_072,
+            estimated: true,
+            max_tokens: Some(196_608),
+            max_steps: 12,
+            turn: 1,
+            pruned_epochs: 1,
+        },
+    ));
+    state.apply_event(crate::state::TuiEvent::Subagent(
+        entropy::SubagentEvent::LiveThinking {
+            id: "sub_ctx".into(),
+            text: "Designing responsive CSS layout for the counter button".into(),
+        },
+    ));
+
+    // 1. Wide terminal sidebar shows ctx % and live thinking preview.
+    let mut wide_term = Terminal::new(TestBackend::new(130, 30)).unwrap();
+    wide_term.draw(|f| draw(f, &state)).unwrap();
+    let sidebar_screen = render_buf_text(wide_term.backend().buffer());
+    assert!(
+        sidebar_screen.contains("ctx 25%"),
+        "sidebar should show sub-agent ctx %:\n{sidebar_screen}"
+    );
+    assert!(
+        sidebar_screen.contains("✦ Designing"),
+        "sidebar should show live thinking preview:\n{sidebar_screen}"
+    );
+
+    // 2. Detail modal shows dedicated Context meter, budget, pruned count, and Thinking section.
+    state.overlay = Some(Overlay::Agents {
+        selected: 0,
+        detail: Some(crate::state::AgentDetailView {
+            index: 0,
+            scroll: 0,
+            expanded_steps: std::collections::HashSet::new(),
+            focused_step: 0,
+            expand_all: false,
+        }),
+    });
+    wide_term.draw(|f| draw(f, &state)).unwrap();
+    let detail_screen = render_buf_text(wide_term.backend().buffer());
+    assert!(
+        detail_screen.contains("Context:") && detail_screen.contains("25%"),
+        "detail modal should show context bar and percentage:\n{detail_screen}"
+    );
+    assert!(
+        detail_screen.contains("pruned ×1"),
+        "detail modal should show pruned epochs:\n{detail_screen}"
+    );
+    assert!(
+        detail_screen.contains("✦ Thinking") && detail_screen.contains("counter button"),
+        "detail modal should render live thinking instead of blank void:\n{detail_screen}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn custom_theme_toml_round_trip_and_slug_validation() {
+    use super::theme::{
+        CustomThemeSpec, Theme, ThemeToken, delete_custom_theme_in, load_custom_themes_from_dir,
+        parse_color, rgb_to_hsl, hsl_to_rgb, save_custom_theme_in, validate_custom_theme_slug,
+        wcag_contrast_ratio,
+    };
+
+    assert!(validate_custom_theme_slug("ocean-mist").is_ok());
+    assert!(validate_custom_theme_slug("dark").is_err(), "built-in names must be reserved");
+    assert!(validate_custom_theme_slug("auto").is_err());
+    assert!(validate_custom_theme_slug("../escape").is_err());
+    assert!(validate_custom_theme_slug("").is_err());
+
+    assert_eq!(parse_color("#4fd1c5"), Some(Color::Rgb(0x4f, 0xd1, 0xc5)));
+    assert_eq!(parse_color("#0f8"), Some(Color::Rgb(0x00, 0xff, 0x88)));
+    assert_eq!(parse_color("reset"), Some(Color::Reset));
+    assert_eq!(parse_color("not-a-color"), None);
+
+    let (h, s, l) = rgb_to_hsl(86, 196, 190);
+    let (r, g, b) = hsl_to_rgb(h, s, l);
+    assert!((i32::from(r) - 86).abs() <= 3);
+    assert!((i32::from(g) - 196).abs() <= 3);
+    assert!((i32::from(b) - 190).abs() <= 3);
+    assert!(wcag_contrast_ratio((255, 255, 255), (0, 0, 0)) > 20.9);
+
+    let dir = std::env::temp_dir().join(format!("entropy-custom-themes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut palette = Theme::tokyo_night();
+    palette.set(ThemeToken::Accent, Color::Rgb(0x12, 0xAB, 0xCD));
+    palette.set(ThemeToken::UserBg, Color::Reset);
+    let spec = CustomThemeSpec {
+        slug: "ocean-mist".into(),
+        label: "Ocean Mist".into(),
+        tagline: "Deep ocean teal".into(),
+        extends: "tokyo".into(),
+        palette,
+    };
+    let saved = save_custom_theme_in(&dir, &spec).unwrap();
+    assert_eq!(saved.name, "ocean-mist");
+    let loaded = load_custom_themes_from_dir(&dir);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].label, "Ocean Mist");
+    assert_eq!(loaded[0].palette.accent, Color::Rgb(0x12, 0xAB, 0xCD));
+    assert_eq!(loaded[0].palette.user_bg, Color::Reset);
+    assert_eq!(loaded[0].palette.syn_kw, Theme::tokyo_night().syn_kw);
+
+    delete_custom_theme_in(&dir, "ocean-mist").unwrap();
+    assert!(load_custom_themes_from_dir(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn theme_editor_live_previews_edits_pastes_undoes_and_reverts_on_esc() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let prev = super::active_theme_snapshot();
+    let _ = super::set_theme_by_name("dark");
+
+    let root = std::env::temp_dir().join(format!("entropy-tui-theme-ed-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        Connection::pending(&crate::connect::ConnectionSpec::default()),
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new("p1"),
+    );
+
+    // `/theme new` opens the Theme Editor starting from active theme.
+    let _ = state.handle_slash_command("/theme new");
+    assert!(matches!(state.overlay, Some(Overlay::ThemeEditor(_))));
+
+    // Render full split-pane editor modal & verify key sections appear.
+    let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let screen = render_buf_text(term.backend().buffer());
+    assert!(screen.contains("Theme Editor"), "{screen}");
+    assert!(screen.contains("Live Preview"), "{screen}");
+    assert!(screen.contains("Primary Accent"), "{screen}");
+
+    // Paste `#FF55AA` directly while browsing -> live theme updates immediately.
+    if let Some(Overlay::ThemeEditor(ref mut editor)) = state.overlay {
+        assert!(editor.handle_paste("#FF55AA"));
+        assert_eq!(super::theme().accent, Color::Rgb(0xFF, 0x55, 0xAA));
+        assert!(editor.is_dirty());
+
+        // `u` undoes back to dark preset accent.
+        let _ = editor.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(super::theme().accent, super::Theme::dark_truecolor().accent);
+
+        // `]` adjusts active channel and marks dirty; `Esc` reverts cleanly.
+        let _ = editor.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+        assert_ne!(super::theme().accent, super::Theme::dark_truecolor().accent);
+        let outcome = editor.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(
+            outcome,
+            super::ThemeEditorOutcome::Cancel {
+                return_to_picker: false
+            }
+        );
+        assert_eq!(super::active_theme_name(), "dark");
+        assert_eq!(super::theme().accent, super::Theme::dark_truecolor().accent);
+    }
+
+    super::apply_live_theme(prev.0, prev.1);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -285,3 +285,82 @@ pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::io::Result
     }
     Ok(())
 }
+
+/// Resolves `path` by canonicalizing its existing prefix and following symlinks iteratively,
+/// including dangling symlinks, so a link inside a workspace cannot point outside it.
+/// Returns `None` on symlink loops, invalid non-directory intermediates, or unresolved `..` climbs.
+pub fn resolve_real_path(path: &Path) -> Option<PathBuf> {
+    const MAX_SYMLINKS: usize = 40;
+    let mut current: PathBuf = path.components().collect();
+    if current.as_os_str().is_empty() {
+        return None;
+    }
+    let mut hops = 0usize;
+    'resolve: loop {
+        if let Ok(resolved) = std::fs::canonicalize(&current) {
+            return Some(resolved);
+        }
+        let comps: Vec<std::path::Component<'_>> = current.components().collect();
+        let mut resolved = PathBuf::new();
+        let mut in_missing_tail = false;
+        for (idx, comp) in comps.iter().enumerate() {
+            match comp {
+                std::path::Component::Prefix(p) => resolved.push(p.as_os_str()),
+                std::path::Component::RootDir => resolved.push(comp.as_os_str()),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    if in_missing_tail || !resolved.pop() {
+                        return None;
+                    }
+                    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                        resolved = canon;
+                    }
+                }
+                std::path::Component::Normal(name) => {
+                    if in_missing_tail {
+                        resolved.push(name);
+                        continue;
+                    }
+                    let candidate = resolved.join(name);
+                    match std::fs::symlink_metadata(&candidate) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            hops += 1;
+                            if hops > MAX_SYMLINKS {
+                                return None;
+                            }
+                            let target = std::fs::read_link(&candidate).ok()?;
+                            let mut next = if target.is_absolute() {
+                                target
+                            } else {
+                                resolved.join(target)
+                            };
+                            for rest in &comps[idx + 1..] {
+                                next.push(rest.as_os_str());
+                            }
+                            current = next;
+                            if current.as_os_str().is_empty() {
+                                return None;
+                            }
+                            continue 'resolve;
+                        }
+                        Ok(meta) => {
+                            if idx + 1 < comps.len() && !meta.is_dir() {
+                                return None;
+                            }
+                            resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                                resolved = canon;
+                            }
+                            resolved.push(name);
+                            in_missing_tail = true;
+                        }
+                        Err(_) => return None,
+                    }
+                }
+            }
+        }
+        return (!resolved.as_os_str().is_empty()).then_some(resolved);
+    }
+}

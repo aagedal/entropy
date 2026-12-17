@@ -7,13 +7,19 @@ pub(crate) mod format;
 mod markdown;
 mod overlays;
 pub(crate) mod theme;
+pub(crate) mod theme_editor;
 mod transcript;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub use theme::THEME_PRESETS;
 pub use theme::{
-    THEME_PRESETS, active_theme_name, blend_color, set_theme_by_name, theme, theme_generation,
+    Theme, active_theme_name, active_theme_snapshot, all_theme_entries, apply_live_theme,
+    blend_color, delete_custom_theme, reload_custom_themes, set_theme_by_name, theme,
+    theme_generation,
 };
+pub use theme_editor::{ThemeEditorOutcome, ThemeEditorState};
 #[cfg(test)]
 pub use transcript::render_message_for_scrollback;
 pub use transcript::{
@@ -184,6 +190,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     let search_bar_height = if state.transcript_search.is_some() { 1 } else { 0 };
     let has_queued_strip = state.queued_prompt.is_some() || !state.queued_turn_items.is_empty();
     let queued_height = if has_queued_strip { 1 } else { 0 };
+    let update_strip_height = if state.update_progress.is_some() { 1 } else { 0 };
     let attach_height = if state.pending_images.is_empty() { 0 } else { 1 };
     let composer_inner_w = conv_col.width.saturating_sub(2).max(1) as usize;
     state.composer_width.set(composer_inner_w);
@@ -207,6 +214,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         + tasks_strip_height
         + search_bar_height
         + queued_height
+        + update_strip_height
         + attach_height
         + composer_height
         + 1;
@@ -237,6 +245,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
             Constraint::Length(approval_height),      // Inline approval bar (0 when none)
             Constraint::Length(search_bar_height),    // In-transcript search bar (`Ctrl+F`)
             Constraint::Length(queued_height),        // Queued prompt / steer / follow-up strip
+            Constraint::Length(update_strip_height),  // Live `/update` download/install progress bar
             Constraint::Length(attach_height),        // Pending image chips (0 when none)
             Constraint::Length(composer_height),      // Multi-line composer
             Constraint::Length(1),                    // Bottom keybind footer
@@ -306,12 +315,15 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     if has_queued_strip {
         draw_queued_prompt_strip(frame, center_rect(chunks[6]), state);
     }
-    if !state.pending_images.is_empty() {
-        draw_attachments_strip(frame, center_rect(chunks[7]), state);
+    if let Some(upd) = state.update_progress.as_ref() {
+        draw_update_progress_strip(frame, center_rect(chunks[7]), upd, state.tick);
     }
-    let composer_area = center_rect(chunks[8]);
+    if !state.pending_images.is_empty() {
+        draw_attachments_strip(frame, center_rect(chunks[8]), state);
+    }
+    let composer_area = center_rect(chunks[9]);
     draw_composer(frame, composer_area, state, subagent_sidebar_active);
-    draw_footer(frame, chunks[9], state);
+    draw_footer(frame, chunks[10], state);
 
     let drew_slash = state.with_slash_suggestions(|suggestions| {
         if !suggestions.is_empty() {
@@ -763,10 +775,18 @@ fn draw_subagent_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
             ("✗", c_err())
         };
         let elapsed_s = (sub.elapsed_ms_now() as f64) / 1000.0;
-        let meta_str = if sub.tokens > 0 {
+        let ctx_pct = sub.context_percent();
+        let meta_str = if let Some(pct) = ctx_pct {
+            format!(" {elapsed_s:.0}s · ctx {pct}%")
+        } else if sub.tokens > 0 {
             format!(" {elapsed_s:.0}s · {}", fmt_tokens(sub.tokens))
         } else {
             format!(" {elapsed_s:.0}s")
+        };
+        let meta_color = match ctx_pct {
+            Some(p) if p >= 85 => c_err(),
+            Some(p) if p >= 65 => c_warn(),
+            _ => c_muted(),
         };
         let clean_role = sanitize_terminal_text(&sub.role);
         let role_budget = inner_w.saturating_sub(meta_str.width() + 4).max(6);
@@ -782,7 +802,7 @@ fn draw_subagent_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                     .fg(if sub.is_running() { c_branch() } else { c_text_fg() })
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(meta_str, Style::default().fg(c_muted())),
+            Span::styled(meta_str, Style::default().fg(meta_color)),
         ]));
 
         // Line 2: current running step if any, else the sub-agent's task title.
@@ -827,6 +847,19 @@ fn draw_subagent_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                         truncate_display(last_line.trim(), inner_w.saturating_sub(2))
                     ),
                     Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
+                )));
+            } else if sub.is_running()
+                && let Some(thinking) = sub.live_thinking.as_deref()
+                && let Some(last_line) = thinking.lines().rev().find(|l| !l.trim().is_empty())
+            {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  ✦ {}",
+                        truncate_display(last_line.trim(), inner_w.saturating_sub(4))
+                    ),
+                    Style::default()
+                        .fg(c_think_fg())
+                        .add_modifier(Modifier::ITALIC),
                 )));
             }
         }
@@ -1300,6 +1333,169 @@ fn draw_approval_bar(
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(c_warn()));
     frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
+}
+
+fn format_bytes_short(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn draw_update_progress_strip(
+    frame: &mut Frame,
+    area: Rect,
+    upd: &crate::state::UpdateProgressState,
+    tick: u64,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let spin = SPINNER[(tick as usize) % SPINNER.len()];
+    let bar_w: usize = if area.width >= 90 {
+        18
+    } else if area.width >= 60 {
+        12
+    } else {
+        0
+    };
+    let elapsed_s = upd.started_at.elapsed().as_secs_f64();
+
+    let mut spans: Vec<Span<'static>> = vec![
+        Span::raw(" "),
+        Span::styled(
+            format!("{spin} "),
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ),
+    ];
+
+    let push_shimmer_bar = |spans: &mut Vec<Span<'static>>, width: usize, tick: u64| {
+        if width == 0 {
+            return;
+        }
+        let pulse = 4usize.min(width);
+        let travel = width.saturating_sub(pulse).max(1);
+        let cycle = travel * 2;
+        let step = (tick as usize) % cycle.max(1);
+        let pos = if step <= travel { step } else { cycle - step };
+        let left = "░".repeat(pos);
+        let mid = "█".repeat(pulse);
+        let right = "░".repeat(width.saturating_sub(pos + pulse));
+        spans.push(Span::raw(" "));
+        if !left.is_empty() {
+            spans.push(Span::styled(left, Style::default().fg(c_border_subtle())));
+        }
+        spans.push(Span::styled(mid, Style::default().fg(c_accent_alt())));
+        if !right.is_empty() {
+            spans.push(Span::styled(right, Style::default().fg(c_border_subtle())));
+        }
+    };
+
+    match &upd.stage {
+        entropy::UpdateProgress::FetchingMetadata { target } => {
+            let label = match target {
+                Some(t) => format!("Update {t} · Checking release"),
+                None => format!("Update v{} · Checking GitHub Releases", entropy::CURRENT_VERSION),
+            };
+            spans.push(Span::styled(
+                label,
+                Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD),
+            ));
+            push_shimmer_bar(&mut spans, bar_w, tick);
+            spans.push(Span::styled(
+                format!(" · {elapsed_s:.1}s"),
+                Style::default().fg(c_muted()),
+            ));
+        }
+        entropy::UpdateProgress::FetchingChecksums { tag } => {
+            spans.push(Span::styled(
+                format!("Update {tag} · Fetching SHA256SUMS.txt"),
+                Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD),
+            ));
+            push_shimmer_bar(&mut spans, bar_w, tick);
+            spans.push(Span::styled(
+                format!(" · {elapsed_s:.1}s"),
+                Style::default().fg(c_muted()),
+            ));
+        }
+        entropy::UpdateProgress::Downloading {
+            tag,
+            downloaded_bytes,
+            total_bytes,
+            ..
+        } => {
+            spans.push(Span::styled(
+                format!("Update v{} → {tag}", entropy::CURRENT_VERSION),
+                Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(" · Downloading", Style::default().fg(c_accent())));
+            if let Some(total) = total_bytes.filter(|&t| t > 0) {
+                let pct = ((downloaded_bytes.saturating_mul(100)) / total).min(100);
+                if bar_w > 0 {
+                    let filled = ((pct as usize) * bar_w) / 100;
+                    spans.push(Span::raw(" "));
+                    if filled > 0 {
+                        spans.push(Span::styled("█".repeat(filled), Style::default().fg(c_accent())));
+                    }
+                    if bar_w > filled {
+                        spans.push(Span::styled(
+                            "░".repeat(bar_w - filled),
+                            Style::default().fg(c_border_subtle()),
+                        ));
+                    }
+                }
+                spans.push(Span::styled(
+                    format!(" {pct:>3}%"),
+                    Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD),
+                ));
+                let mut meta = format!(
+                    " · {} / {}",
+                    format_bytes_short(*downloaded_bytes),
+                    format_bytes_short(total)
+                );
+                if upd.bytes_per_sec > 1024.0 {
+                    meta.push_str(&format!(
+                        " · {:.1} MB/s",
+                        upd.bytes_per_sec / 1_048_576.0
+                    ));
+                    if total > *downloaded_bytes {
+                        let eta = ((total - *downloaded_bytes) as f64 / upd.bytes_per_sec).ceil() as u64;
+                        meta.push_str(&format!(" · ~{eta}s"));
+                    }
+                }
+                spans.push(Span::styled(meta, Style::default().fg(c_muted())));
+            } else {
+                push_shimmer_bar(&mut spans, bar_w, tick);
+                let mut meta = format!(" · {}", format_bytes_short(*downloaded_bytes));
+                if upd.bytes_per_sec > 1024.0 {
+                    meta.push_str(&format!(" · {:.1} MB/s", upd.bytes_per_sec / 1_048_576.0));
+                }
+                spans.push(Span::styled(meta, Style::default().fg(c_muted())));
+            }
+        }
+        entropy::UpdateProgress::VerifyingChecksum { tag } => {
+            spans.push(Span::styled(
+                format!("Update {tag} · Verifying SHA-256"),
+                Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
+            ));
+            push_shimmer_bar(&mut spans, bar_w, tick);
+        }
+        entropy::UpdateProgress::Installing { tag } => {
+            spans.push(Span::styled(
+                format!("Update {tag} · Extracting & installing"),
+                Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
+            ));
+            push_shimmer_bar(&mut spans, bar_w, tick);
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(c_surface_bg())),
+        area,
+    );
 }
 
 fn draw_composer(

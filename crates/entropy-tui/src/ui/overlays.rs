@@ -48,6 +48,10 @@ fn list_highlight_style() -> Style {
 }
 
 pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overlay) {
+    if let Overlay::ThemeEditor(editor) = overlay {
+        super::theme_editor::draw_theme_editor(frame, area, editor);
+        return;
+    }
     let split_active = area.width >= 110 && area.height >= 8;
     let popup = match overlay {
         Overlay::Diff { split_pane: true, .. } if split_active => {
@@ -740,13 +744,20 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         Overlay::Themes {
             selected,
             original_theme,
+            ..
         } => {
-            let presets = super::THEME_PRESETS;
-            let sel = (*selected).min(presets.len().saturating_sub(1));
-            let title_pos = if presets.is_empty() {
+            let entries = super::all_theme_entries();
+            let sel = (*selected).min(entries.len().saturating_sub(1));
+            let title_pos = if entries.is_empty() {
                 " Themes · Live Preview ".to_string()
             } else {
-                format!(" Themes · Live Preview ({}/{}) ", sel + 1, presets.len())
+                format!(" Themes · Live Preview ({}/{}) ", sel + 1, entries.len())
+            };
+            let selected_is_custom = entries.get(sel).is_some_and(|e| e.is_custom);
+            let bottom_hint = if selected_is_custom {
+                " ↑↓/j/k preview · Enter save · n new · e edit · d delete · Esc revert "
+            } else {
+                " ↑↓/j/k preview · Enter save · n new · e fork & edit · Esc revert "
             };
             let block = Block::default()
                 .title(Span::styled(
@@ -754,7 +765,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
                 ))
                 .title_bottom(Span::styled(
-                    " ↑↓/j/k preview live · Enter save · Esc revert ",
+                    bottom_hint,
                     Style::default().fg(c_muted()),
                 ))
                 .borders(Borders::ALL)
@@ -774,16 +785,20 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 (inner, None)
             };
             let inner_w = list_area.width.saturating_sub(4) as usize;
-            let list_items: Vec<ListItem> = presets
+            let list_items: Vec<ListItem> = entries
                 .iter()
-                .map(|preset| {
-                    let pal = (preset.palette)();
-                    let is_orig = preset.name == original_theme.as_str();
+                .map(|entry| {
+                    let pal = entry.palette;
+                    let is_orig = entry.name.eq_ignore_ascii_case(original_theme);
                     let mark = if is_orig { "● " } else { "  " };
-                    let label_col = format!("{:<17} ", preset.label);
+                    let label_text = truncate_display(&entry.label, 17);
+                    let pad = 17usize.saturating_sub(label_text.width());
+                    let label_col = format!("{label_text}{} ", " ".repeat(pad));
+                    let custom_tag = if entry.is_custom { "[custom] " } else { "" };
                     // Swatch dots rendered in each theme's own colors (accent, alt, branch, ok, warn, err).
                     let swatch_w = 12usize;
-                    let desc_budget = inner_w.saturating_sub(2 + label_col.width() + swatch_w + 2);
+                    let desc_budget = inner_w
+                        .saturating_sub(2 + label_col.width() + custom_tag.len() + swatch_w + 2);
                     let mut spans = vec![
                         Span::styled(
                             mark,
@@ -800,9 +815,15 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                         Span::styled("● ", Style::default().fg(pal.warn)),
                         Span::styled("●  ", Style::default().fg(pal.err)),
                     ];
+                    if !custom_tag.is_empty() {
+                        spans.push(Span::styled(
+                            custom_tag,
+                            Style::default().fg(c_accent_alt()),
+                        ));
+                    }
                     if desc_budget >= 8 {
                         spans.push(Span::styled(
-                            truncate_display(preset.tagline, desc_budget),
+                            truncate_display(&entry.tagline, desc_budget),
                             Style::default().fg(c_muted()),
                         ));
                     }
@@ -874,6 +895,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 frame.render_widget(Paragraph::new(preview_lines).style(surface_style()), p_area);
             }
         }
+        Overlay::ThemeEditor(_) => {}
         Overlay::Copy {
             items,
             tab,
@@ -1783,9 +1805,21 @@ fn draw_agents_list_overlay(frame: &mut Frame, popup: Rect, state: &AppState, se
             } else {
                 ("✗", c_err())
             };
-            let steps_str = format!("{} step{}", sub.steps.len(), if sub.steps.len() == 1 { "" } else { "s" });
+            let steps_str = if sub.max_steps > 0 {
+                format!("{}/{} steps", sub.steps.len(), sub.max_steps)
+            } else {
+                format!(
+                    "{} step{}",
+                    sub.steps.len(),
+                    if sub.steps.len() == 1 { "" } else { "s" }
+                )
+            };
             let elapsed = sub.elapsed_display();
-            let tok_str = if sub.tokens > 0 {
+            let ctx_str = if let Some((used, win, est)) = sub.effective_context_usage() {
+                let pct = ((used.saturating_mul(100)) / win.max(1)).min(100);
+                let tilde = if est { "~" } else { "" };
+                format!("ctx {pct}% ({tilde}{}/{})", fmt_tokens(used), fmt_tokens(win))
+            } else if sub.tokens > 0 {
                 format!("{} tok", fmt_tokens(sub.tokens))
             } else {
                 "—".into()
@@ -1795,7 +1829,7 @@ fn draw_agents_list_overlay(frame: &mut Frame, popup: Rect, state: &AppState, se
                 truncate_inline(&sub.model, 22),
                 steps_str,
                 elapsed,
-                tok_str
+                ctx_str
             );
             let (patch_badge, patch_col) = match (&sub.patch_path, sub.patch_status.as_deref()) {
                 (Some(_), Some("applied")) => (" [applied]", c_ok()),
@@ -1907,7 +1941,23 @@ fn draw_agent_detail_overlay(
             Style::default().fg(c_accent_alt()).add_modifier(Modifier::BOLD),
         ),
     ]));
-    header_lines.push(Line::from(vec![
+    let steps_label = if sub.max_steps > 0 {
+        format!("{}/{}", sub.steps.len(), sub.max_steps)
+    } else {
+        sub.steps.len().to_string()
+    };
+    let total_tokens_label = if let Some(cap) = sub.max_tokens {
+        if sub.tokens > 0 {
+            format!("{} / {}", fmt_tokens(sub.tokens), fmt_tokens(cap))
+        } else {
+            format!("0 / {}", fmt_tokens(cap))
+        }
+    } else if sub.tokens > 0 {
+        fmt_tokens(sub.tokens)
+    } else {
+        "—".into()
+    };
+    let mut status_spans = vec![
         Span::styled("Status: ", Style::default().fg(c_muted())),
         Span::styled(
             sanitize_terminal_text(&sub.status),
@@ -1916,15 +1966,59 @@ fn draw_agent_detail_overlay(
         Span::styled(" · Model: ", Style::default().fg(c_muted())),
         Span::styled(sanitize_terminal_text(&sub.model), Style::default().fg(c_surface_fg())),
         Span::styled(" · Steps: ", Style::default().fg(c_muted())),
-        Span::styled(sub.steps.len().to_string(), Style::default().fg(c_surface_fg())),
+        Span::styled(steps_label, Style::default().fg(c_surface_fg())),
         Span::styled(" · Elapsed: ", Style::default().fg(c_muted())),
         Span::styled(sub.elapsed_display(), Style::default().fg(c_surface_fg())),
-        Span::styled(" · Tokens: ", Style::default().fg(c_muted())),
-        Span::styled(
-            if sub.tokens > 0 { fmt_tokens(sub.tokens) } else { "—".into() },
-            Style::default().fg(c_surface_fg()),
-        ),
-    ]));
+        Span::styled(" · Total: ", Style::default().fg(c_muted())),
+        Span::styled(total_tokens_label, Style::default().fg(c_surface_fg())),
+    ];
+    if let Some(tps) = sub.live_tok_per_sec() {
+        status_spans.push(Span::styled(" · ", Style::default().fg(c_muted())));
+        status_spans.push(Span::styled(
+            format!("⚡{tps:.0} tok/s"),
+            Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
+        ));
+    }
+    header_lines.push(Line::from(status_spans));
+
+    // Dedicated sub-agent context window meter (each sub-agent has its own context window).
+    if let Some((used, win, est)) = sub.effective_context_usage() {
+        let pct = ((used.saturating_mul(100)) / win.max(1)).min(100) as usize;
+        let bar_color = if pct >= 85 {
+            c_err()
+        } else if pct >= 65 {
+            c_warn()
+        } else {
+            c_ok()
+        };
+        let bar = context_meter_bar(pct as u64, 10);
+        let tilde = if est { "~" } else { "" };
+        let mut ctx_spans = vec![
+            Span::styled("Context: ", Style::default().fg(c_muted())),
+            Span::styled(bar, Style::default().fg(bar_color)),
+            Span::styled(
+                format!(" {pct:>3}% "),
+                Style::default().fg(bar_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("({tilde}{} / {})", fmt_tokens(used), fmt_tokens(win)),
+                Style::default().fg(c_surface_fg()),
+            ),
+        ];
+        if sub.turn > 0 {
+            ctx_spans.push(Span::styled(
+                format!(" · Turn {}", sub.turn),
+                Style::default().fg(c_muted()),
+            ));
+        }
+        if sub.pruned_epochs > 0 {
+            ctx_spans.push(Span::styled(
+                format!(" · pruned ×{}", sub.pruned_epochs),
+                Style::default().fg(c_warn()),
+            ));
+        }
+        header_lines.push(Line::from(ctx_spans));
+    }
     if let Some(patch_path) = &sub.patch_path {
         let fname = patch_path
             .file_name()
@@ -1962,6 +2056,7 @@ fn draw_agent_detail_overlay(
         .count();
     let steps_output_bytes: usize = sub.steps.iter().map(|s| s.output.len()).sum();
     let live_text_gen = sub.live_text_gen;
+    let live_thinking_gen = sub.live_thinking_gen;
     let result_len = sub.result.as_deref().map_or(0, str::len);
     let focused_step = view.focused_step.min(sub.steps.len().saturating_sub(1));
     let mut expanded_steps: Vec<usize> = view.expanded_steps.iter().copied().collect();
@@ -1978,6 +2073,7 @@ fn draw_agent_detail_overlay(
             && cache.steps_done_or_failed == steps_done_or_failed
             && cache.steps_output_bytes == steps_output_bytes
             && cache.live_text_gen == live_text_gen
+            && cache.live_thinking_gen == live_thinking_gen
             && cache.result_len == result_len
             && cache.focused_step == focused_step
             && cache.expand_all == view.expand_all
@@ -2087,7 +2183,38 @@ fn draw_agent_detail_overlay(
                 body.push(Line::default());
             }
 
-            // Live output or final synthesis summary.
+            // Live thinking (reasoning), streaming output, or animated waiting state.
+            let has_live_thinking = sub
+                .live_thinking
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty());
+            let has_live_text = sub
+                .live_text
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty());
+            if let Some(thinking) = &sub.live_thinking
+                && !thinking.trim().is_empty()
+            {
+                body.push(Line::from(vec![
+                    Span::styled("┊ ", Style::default().fg(c_think_border())),
+                    Span::styled(
+                        "✦ Thinking",
+                        Style::default()
+                            .fg(c_think_border())
+                            .add_modifier(Modifier::BOLD | Modifier::ITALIC),
+                    ),
+                ]));
+                for l in wrap_plain(thinking, width.saturating_sub(2).max(12)) {
+                    body.push(Line::from(vec![
+                        Span::styled("┊ ", Style::default().fg(c_think_border())),
+                        Span::styled(
+                            l,
+                            Style::default().fg(c_think_fg()).add_modifier(Modifier::ITALIC),
+                        ),
+                    ]));
+                }
+                body.push(Line::default());
+            }
             if let Some(live) = &sub.live_text
                 && !live.trim().is_empty()
             {
@@ -2101,6 +2228,30 @@ fn draw_agent_detail_overlay(
                         Style::default().fg(c_surface_fg()),
                     )));
                 }
+                body.push(Line::default());
+            }
+            if sub.is_running()
+                && !has_live_thinking
+                && !has_live_text
+                && !sub.steps.iter().any(|s| s.status == "running")
+            {
+                let phase_label = if let Some((used, _, _)) = sub.effective_context_usage()
+                    && used > 0
+                {
+                    format!("Waiting on model (prefilling ~{} prompt tokens)…", fmt_tokens(used))
+                } else {
+                    "Waiting on model response…".to_string()
+                };
+                running_spinner_rows.push(body.len());
+                body.push(Line::from(vec![
+                    Span::raw(""),
+                    Span::raw(""),
+                    Span::styled(format!("{spinner_glyph} "), Style::default().fg(c_accent())),
+                    Span::styled(
+                        phase_label,
+                        Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
+                    ),
+                ]));
                 body.push(Line::default());
             }
             if let Some(result) = &sub.result
@@ -2133,6 +2284,7 @@ fn draw_agent_detail_overlay(
             cache.steps_done_or_failed = steps_done_or_failed;
             cache.steps_output_bytes = steps_output_bytes;
             cache.live_text_gen = live_text_gen;
+            cache.live_thinking_gen = live_thinking_gen;
             cache.result_len = result_len;
             cache.focused_step = focused_step;
             cache.expand_all = view.expand_all;

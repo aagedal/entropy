@@ -5033,3 +5033,20 @@ async fn complete_text_retries_transient_http_200_error() {
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     let _ = srv.await;
 }
+
+#[test]
+fn parse_http_date_rejects_negative_and_signed_time_components() {
+    assert!(parse_http_date_unix_secs("Wed, 21 Oct 2026 07:28:00 GMT").is_some());
+    assert_eq!(
+        parse_http_date_unix_secs("Wed, 21 Oct 2026 -9999999999999999:00:00 GMT"),
+        None
+    );
+    assert_eq!(
+        parse_http_date_unix_secs("Wed, 21 Oct 2026 07:-5:00 GMT"),
+        None
+    );
+    assert_eq!(
+        parse_http_date_unix_secs("Wed, +21 Oct 2026 07:28:00 GMT"),
+        None
+    );
+}

@@ -166,13 +166,16 @@ pub use tools::{
     offload_if_large, replay_policy, run_process, run_process_streaming,
     subagent_inline_output_cap,
 };
+pub use fs_util::resolve_real_path;
 pub use update::{
     ArchiveFormat, CURRENT_VERSION, DEFAULT_RELEASE_REPO, DEFAULT_UPDATE_CHECK_TTL_SECS,
     InstallMethod, ReleaseTarget, SemVer, UpdateCheckResult, UpdateEndpoints, UpdateOptions,
-    UpdateOutcome, check_for_update, check_for_update_with_endpoints, cleanup_old_binary,
-    default_update_cache_path, detect_install_method, detect_install_method_from_path,
-    is_update_check_disabled_by_env, normalize_release_tag, parse_semver, parse_sha256sums,
-    perform_update, perform_update_with_endpoints, verify_executable_magic,
+    UpdateOutcome, UpdateProgress, check_for_update, check_for_update_with_endpoints,
+    cleanup_old_binary, default_update_cache_path, detect_install_method,
+    detect_install_method_from_path, is_update_check_disabled_by_env, normalize_release_tag,
+    parse_semver, parse_sha256sums, perform_update, perform_update_with_endpoints,
+    perform_update_with_endpoints_and_progress, perform_update_with_progress,
+    verify_executable_magic,
 };
 
 /// Resolves only once `*rx` becomes `true`. Never treats a dropped sender (`RecvError`) as cancel,

@@ -118,6 +118,14 @@ pub fn collect_config_direct_secrets(cfg: &crate::config::EntropyConfig) -> Vec<
         }
     }
 
+    for server in cfg.lsp.values() {
+        for (env_name, env_val) in &server.env {
+            if is_secret_env_name(env_name) {
+                insert(Some(env_val.as_str()));
+            }
+        }
+    }
+
     secrets.into_iter().collect()
 }
 
@@ -209,7 +217,7 @@ pub fn strip_provider_env(cmd: &mut std::process::Command, extra_vars: &[String]
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct SecretNeedle {
     needle: String,
     marker: String,
@@ -228,12 +236,23 @@ impl Drop for SecretNeedle {
 /// hex encodings. Needles are compiled into a single `LeftmostLongest` Aho-Corasick automaton and
 /// applied in one O(N) left-to-right pass advancing past each emitted marker so shorter needles
 /// never match inside an emitted marker.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SecretMasker {
     needles: Vec<SecretNeedle>,
     automaton: Option<AhoCorasick>,
     min_needle_len: usize,
     max_needle_len: usize,
+}
+
+impl std::fmt::Debug for SecretMasker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretMasker")
+            .field("needle_count", &self.needles.len())
+            .field("automaton_ready", &self.automaton.is_some())
+            .field("min_needle_len", &self.min_needle_len)
+            .field("max_needle_len", &self.max_needle_len)
+            .finish()
+    }
 }
 
 impl SecretMasker {
@@ -285,10 +304,20 @@ impl SecretMasker {
                         "Aho-Corasick build for secret needles failed; falling back to shorter needles"
                     );
                     needles.retain(|n| n.needle.len() <= 512);
-                    AhoCorasick::builder()
+                    match AhoCorasick::builder()
                         .match_kind(MatchKind::LeftmostLongest)
                         .build(needles.iter().map(|n| n.needle.as_str()))
-                        .ok()
+                    {
+                        Ok(ac) => Some(ac),
+                        Err(fallback_err) => {
+                            tracing::error!(
+                                error = %fallback_err,
+                                needle_count = needles.len(),
+                                "Aho-Corasick fallback build for secret needles failed; using linear scan fallback"
+                            );
+                            None
+                        }
+                    }
                 }
             }
         };
@@ -353,12 +382,12 @@ impl SecretMasker {
     /// Masks any registered secret needles in `text`, returning `Cow::Borrowed` with zero
     /// allocations when nothing matches.
     pub fn mask<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        let Some(ac) = self.automaton.as_ref() else {
-            return Cow::Borrowed(text);
-        };
-        if text.len() < self.min_needle_len {
+        if self.needles.is_empty() || text.len() < self.min_needle_len {
             return Cow::Borrowed(text);
         }
+        let Some(ac) = self.automaton.as_ref() else {
+            return self.mask_linear(text);
+        };
         let mut matches = ac.find_iter(text);
         let Some(first) = matches.next() else {
             return Cow::Borrowed(text);
@@ -372,6 +401,47 @@ impl SecretMasker {
         }
         out.push_str(&text[cursor..]);
         Cow::Owned(out)
+    }
+
+    /// Fail-closed linear fallback used only if Aho-Corasick automaton compilation failed.
+    /// Needles are already sorted longest-first, preserving leftmost-longest matching semantics.
+    fn mask_linear<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let mut out: Option<String> = None;
+        let mut cursor = 0usize;
+        while cursor < text.len() {
+            let rest = &text[cursor..];
+            let mut best: Option<(usize, usize, &str)> = None;
+            for entry in &self.needles {
+                if let Some(rel) = rest.find(entry.needle.as_str()) {
+                    let abs = cursor + rel;
+                    let len = entry.needle.len();
+                    let replace = match best {
+                        None => true,
+                        Some((b_pos, b_len, _)) => abs < b_pos || (abs == b_pos && len > b_len),
+                    };
+                    if replace {
+                        best = Some((abs, len, entry.marker.as_str()));
+                        if rel == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some((pos, len, marker)) = best else {
+                break;
+            };
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 32));
+            buf.push_str(&text[cursor..pos]);
+            buf.push_str(marker);
+            cursor = pos + len;
+        }
+        match out {
+            Some(mut buf) => {
+                buf.push_str(&text[cursor..]);
+                Cow::Owned(buf)
+            }
+            None => Cow::Borrowed(text),
+        }
     }
 
     /// Creates a stateful streaming wrapper that masks secrets even when split across chunks.
@@ -409,10 +479,19 @@ impl SecretMasker {
 
 /// Stateful streaming secret masker that buffers up to `max_needle_len - 1` trailing bytes
 /// across chunk boundaries so secrets split across pipe reads are never emitted unmasked.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StreamingSecretMasker {
     masker: std::sync::Arc<SecretMasker>,
     pending: String,
+}
+
+impl std::fmt::Debug for StreamingSecretMasker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamingSecretMasker")
+            .field("masker", &self.masker)
+            .field("pending_len", &self.pending.len())
+            .finish()
+    }
 }
 
 impl Drop for StreamingSecretMasker {
@@ -431,9 +510,9 @@ impl StreamingSecretMasker {
 
     /// Feeds one decoded chunk and returns the prefix that is guaranteed safe to emit immediately.
     pub fn push(&mut self, chunk: &str) -> String {
-        let Some(ac) = self.masker.automaton.as_ref() else {
+        if self.masker.is_empty() {
             return chunk.to_string();
-        };
+        }
         let max_len = self.masker.max_needle_len();
         if max_len == 0 {
             return chunk.to_string();
@@ -448,6 +527,54 @@ impl StreamingSecretMasker {
         // Any match starting strictly before `cutoff` ends at or before `self.pending.len()`, so no
         // future bytes can extend or supersede it with a longer needle.
         let cutoff = self.pending.len() - max_len + 1;
+        let Some(ac) = self.masker.automaton.as_ref() else {
+            let mut safe_end = cutoff;
+            while safe_end > 0 && !self.pending.is_char_boundary(safe_end) {
+                safe_end -= 1;
+            }
+            if safe_end == 0 {
+                return String::new();
+            }
+            let mut out = String::new();
+            let mut cursor = 0usize;
+            while cursor < cutoff {
+                let rest = &self.pending[cursor..];
+                let mut best: Option<(usize, usize, &str)> = None;
+                for entry in &self.masker.needles {
+                    if let Some(rel) = rest.find(entry.needle.as_str()) {
+                        let abs = cursor + rel;
+                        if abs >= cutoff {
+                            continue;
+                        }
+                        let len = entry.needle.len();
+                        let replace = match best {
+                            None => true,
+                            Some((b_pos, b_len, _)) => abs < b_pos || (abs == b_pos && len > b_len),
+                        };
+                        if replace {
+                            best = Some((abs, len, entry.marker.as_str()));
+                            if rel == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let Some((pos, len, marker)) = best else {
+                    break;
+                };
+                out.push_str(&self.pending[cursor..pos]);
+                out.push_str(marker);
+                cursor = pos + len;
+            }
+            let emit_end = cursor.max(safe_end);
+            if emit_end > cursor {
+                out.push_str(&self.pending[cursor..emit_end]);
+            }
+            let remainder = self.pending[emit_end..].to_string();
+            self.pending.zeroize();
+            self.pending = remainder;
+            return out;
+        };
         let mut out = String::new();
         let mut cursor = 0usize;
         for m in ac.find_iter(&self.pending) {
@@ -1045,5 +1172,33 @@ mod tests {
             rebuilt.push_str(&stream.finish());
             assert_eq!(rebuilt, expected, "chunk_chars={chunk_chars}");
         }
+    }
+
+    #[test]
+    fn secret_masker_debug_redacts_secrets_and_collects_lsp_env() {
+        let raw_secret = "sk-top-secret-debug-leak-test-987654";
+        let masker = std::sync::Arc::new(SecretMasker::new([("API_KEY", raw_secret)]));
+        let debug_masker = format!("{masker:?}");
+        assert!(!debug_masker.contains(raw_secret), "{debug_masker}");
+        let mut streaming = masker.streaming();
+        let _ = streaming.push(&raw_secret[..12]);
+        let debug_stream = format!("{streaming:?}");
+        assert!(!debug_stream.contains(&raw_secret[..12]), "{debug_stream}");
+
+        let mut cfg = crate::config::EntropyConfig::default();
+        let mut lsp_env = std::collections::BTreeMap::new();
+        lsp_env.insert("LSP_AUTH_TOKEN".into(), "lsp-secret-token-abcdef".into());
+        cfg.lsp.insert(
+            "custom".into(),
+            crate::LspServerConfig {
+                command: "custom-lsp".into(),
+                args: vec![],
+                extensions: vec!["rs".into()],
+                env: lsp_env,
+                disabled: false,
+            },
+        );
+        let collected = collect_config_direct_secrets(&cfg);
+        assert!(collected.iter().any(|s| s == "lsp-secret-token-abcdef"));
     }
 }

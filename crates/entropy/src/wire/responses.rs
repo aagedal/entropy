@@ -425,6 +425,7 @@ pub struct ResponsesStreamState {
     /// Tracks `(output_index, content_index)` parts that already received refusal text via
     /// `response.refusal.delta` or `response.refusal.done`.
     received_refusal_parts: HashSet<(u64, u64)>,
+    pub(super) saw_terminal: bool,
 }
 
 pub fn consume_responses_sse(
@@ -658,6 +659,7 @@ pub fn consume_responses_sse(
                 }
             }
             ev_type @ ("response.completed" | "response.incomplete") => {
+                state.saw_terminal = true;
                 let resp = &value["response"];
                 let status = resp["status"].as_str().or(Some(if ev_type == "response.incomplete" {
                     "incomplete"

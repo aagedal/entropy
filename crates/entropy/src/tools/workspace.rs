@@ -792,6 +792,11 @@ impl Workspace {
         self
     }
 
+    /// Stops all background shell jobs managed by this workspace.
+    pub fn stop_background_processes(&self) {
+        self.background_processes.stop_all();
+    }
+
     /// Configures (or disables with `None`) automatic promotion of silent foreground `bash`
     /// commands into `background_processes` when no explicit `timeout` is supplied.
     pub fn with_idle_background_timeout(mut self, timeout: Option<Duration>) -> Self {
@@ -4952,84 +4957,7 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
 /// Dangling symlinks are followed iteratively so a link inside the project cannot point
 /// outside it; symlink loops and unresolved `..` climbs return `None`.
 fn real_path(path: &Path) -> Option<PathBuf> {
-    const MAX_SYMLINKS: usize = 40;
-    // Strip trailing path separators (e.g., `link/` -> `link`) while preserving `..` so POSIX
-    // `canonicalize` / `symlink_metadata` cannot fail with `ENOTDIR` on a symlink to a regular file.
-    let mut current: PathBuf = path.components().collect();
-    if current.as_os_str().is_empty() {
-        return None;
-    }
-    let mut hops = 0usize;
-    'resolve: loop {
-        if let Ok(resolved) = std::fs::canonicalize(&current) {
-            return Some(resolved);
-        }
-        // Walk component-by-component left-to-right, following every existing symlink BEFORE
-        // applying any subsequent `..` so dangling relative symlinks like `sub/../secret` follow
-        // an existing `sub` symlink instead of lexically collapsing it.
-        let comps: Vec<std::path::Component<'_>> = current.components().collect();
-        let mut resolved = PathBuf::new();
-        let mut in_missing_tail = false;
-        for (idx, comp) in comps.iter().enumerate() {
-            match comp {
-                std::path::Component::Prefix(p) => resolved.push(p.as_os_str()),
-                std::path::Component::RootDir => resolved.push(comp.as_os_str()),
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    if in_missing_tail || !resolved.pop() {
-                        return None;
-                    }
-                    if let Ok(canon) = std::fs::canonicalize(&resolved) {
-                        resolved = canon;
-                    }
-                }
-                std::path::Component::Normal(name) => {
-                    if in_missing_tail {
-                        resolved.push(name);
-                        continue;
-                    }
-                    let candidate = resolved.join(name);
-                    match std::fs::symlink_metadata(&candidate) {
-                        Ok(meta) if meta.file_type().is_symlink() => {
-                            hops += 1;
-                            if hops > MAX_SYMLINKS {
-                                return None;
-                            }
-                            let target = std::fs::read_link(&candidate).ok()?;
-                            let mut next = if target.is_absolute() {
-                                target
-                            } else {
-                                resolved.join(target)
-                            };
-                            for rest in &comps[idx + 1..] {
-                                next.push(rest.as_os_str());
-                            }
-                            current = next;
-                            if current.as_os_str().is_empty() {
-                                return None;
-                            }
-                            continue 'resolve;
-                        }
-                        Ok(meta) => {
-                            if idx + 1 < comps.len() && !meta.is_dir() {
-                                return None;
-                            }
-                            resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            if let Ok(canon) = std::fs::canonicalize(&resolved) {
-                                resolved = canon;
-                            }
-                            resolved.push(name);
-                            in_missing_tail = true;
-                        }
-                        Err(_) => return None,
-                    }
-                }
-            }
-        }
-        return (!resolved.as_os_str().is_empty()).then_some(resolved);
-    }
+    crate::fs_util::resolve_real_path(path)
 }
 
 #[cfg(test)]

@@ -51,6 +51,42 @@ pub(crate) const MAX_NOTICES: usize = 500;
 pub(crate) const MAX_CACHED_TRANSCRIPT_MESSAGES: usize = 2_000;
 pub(crate) const MAX_CACHED_TRANSCRIPT_LINES: usize = 100_000;
 
+/// Live progress state shown in the inline `/update` progress strip while checking, downloading,
+/// verifying, or installing a release.
+#[derive(Debug, Clone)]
+pub struct UpdateProgressState {
+    pub stage: entropy::UpdateProgress,
+    pub started_at: Instant,
+    pub download_started_at: Option<Instant>,
+    pub bytes_per_sec: f64,
+}
+
+impl UpdateProgressState {
+    pub fn new(stage: entropy::UpdateProgress) -> Self {
+        let now = Instant::now();
+        let download_started_at = matches!(stage, entropy::UpdateProgress::Downloading { .. })
+            .then_some(now);
+        Self {
+            stage,
+            started_at: now,
+            download_started_at,
+            bytes_per_sec: 0.0,
+        }
+    }
+
+    pub fn update(&mut self, stage: entropy::UpdateProgress) {
+        if let entropy::UpdateProgress::Downloading { downloaded_bytes, .. } = &stage {
+            let now = Instant::now();
+            let dl_start = *self.download_started_at.get_or_insert(now);
+            let secs = dl_start.elapsed().as_secs_f64();
+            if secs >= 0.05 && *downloaded_bytes > 0 {
+                self.bytes_per_sec = (*downloaded_bytes as f64) / secs;
+            }
+        }
+        self.stage = stage;
+    }
+}
+
 /// Visual severity for short-lived footer toasts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
@@ -473,6 +509,7 @@ pub struct AgentDetailCache {
     pub steps_done_or_failed: usize,
     pub steps_output_bytes: usize,
     pub live_text_gen: u64,
+    pub live_thinking_gen: u64,
     pub result_len: usize,
     pub focused_step: usize,
     pub expand_all: bool,
@@ -982,6 +1019,7 @@ pub enum TuiEvent {
         result: Result<entropy::UpdateCheckResult, String>,
         silent: bool,
     },
+    UpdateProgress(entropy::UpdateProgress),
     UpdateInstallFinished {
         result: Result<entropy::UpdateOutcome, String>,
     },
@@ -1531,7 +1569,7 @@ impl MainAgentActivity {
 }
 
 /// Live or persisted state of a read-only sub-agent associated with the current chat.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ActiveSubagent {
     #[allow(dead_code)]
     pub id: String,
@@ -1545,11 +1583,31 @@ pub struct ActiveSubagent {
     pub elapsed_ms: u64,
     pub tokens: u64,
     pub last_usage: TokenUsage,
+    /// Sub-agent's own model context window limit (0 if unknown / legacy persisted chat).
+    pub context_window: u64,
+    /// Latest pre-flight estimated or server-reported context window fill for the active/last step.
+    pub context_tokens: u64,
+    /// True while `context_tokens` is a pre-flight estimate before server usage arrives.
+    pub context_estimated: bool,
+    /// Optional cumulative token budget configured for this sub-agent.
+    pub max_tokens: Option<u64>,
+    /// Maximum step budget configured for this sub-agent (0 if unknown).
+    pub max_steps: usize,
+    /// Current 1-based LLM turn number inside the sub-agent loop.
+    pub turn: usize,
+    /// Stage-1/emergency pruning epochs triggered inside this sub-agent.
+    pub pruned_epochs: usize,
     pub steps: Vec<SubagentStep>,
     pub live_text: Option<String>,
     /// Monotonic generation bumped on every `LiveText`/completion/cancel/fail update so
     /// `AgentDetailCache` never freezes when `live_text` hits its 64 KiB rolling cap.
     pub live_text_gen: u64,
+    pub live_thinking: Option<String>,
+    pub live_thinking_gen: u64,
+    /// Timestamp when the current LLM step started streaming output or reasoning tokens.
+    pub live_stream_started_at: Option<Instant>,
+    /// Total streamed content + reasoning chars observed in the current LLM step (for live est. tokens & tok/s).
+    pub live_stream_chars: usize,
     pub result: Option<String>,
     pub patch_path: Option<PathBuf>,
     pub patch_exists: bool,
@@ -1563,6 +1621,45 @@ impl ActiveSubagent {
 
     pub fn is_running(&self) -> bool {
         self.status == "running" || self.status == "synthesizing"
+    }
+
+    /// Returns `(used_tokens, context_window, is_estimated)` for this sub-agent's own context window.
+    /// While streaming an active step, adds a live `~chars / 4` estimate of generated tokens on top
+    /// of the pre-flight prompt estimate so the meter moves smoothly even during Step 0.
+    pub fn effective_context_usage(&self) -> Option<(u64, u64, bool)> {
+        if self.context_window == 0 {
+            return None;
+        }
+        let live_extra = if self.is_running() && self.context_estimated {
+            (self.live_stream_chars as u64) / 4
+        } else {
+            0
+        };
+        let used = self.context_tokens.saturating_add(live_extra);
+        let estimated = self.context_estimated || live_extra > 0;
+        Some((used, self.context_window, estimated))
+    }
+
+    /// Percentage (`0..=100`) of this sub-agent's own context window currently filled.
+    pub fn context_percent(&self) -> Option<u8> {
+        let (used, win, _) = self.effective_context_usage()?;
+        if win == 0 {
+            return None;
+        }
+        Some(((used.saturating_mul(100)) / win).min(100) as u8)
+    }
+
+    /// Approximate live streaming throughput in tokens/sec for the active step, if streaming.
+    pub fn live_tok_per_sec(&self) -> Option<f64> {
+        if !self.is_running() || self.live_stream_chars < 16 {
+            return None;
+        }
+        let secs = self.live_stream_started_at?.elapsed().as_secs_f64();
+        if secs < 0.2 {
+            return None;
+        }
+        let est_tok = (self.live_stream_chars as f64) / 4.0;
+        Some(est_tok / secs)
     }
 
     pub fn elapsed_ms_now(&self) -> u64 {
@@ -1747,7 +1844,9 @@ pub enum Overlay {
     Themes {
         selected: usize,
         original_theme: String,
+        original_palette: crate::ui::Theme,
     },
+    ThemeEditor(Box<crate::ui::ThemeEditorState>),
     Copy {
         items: Vec<CopyItem>,
         tab: CopyFilterTab,
@@ -2059,6 +2158,8 @@ pub struct AppState {
     pub update_available: Option<entropy::UpdateCheckResult>,
     /// True while a `/update` check or download/install is already in progress.
     pub update_in_progress: bool,
+    /// Live phase & byte progress for an in-flight `/update` operation (rendered as an inline bar).
+    pub update_progress: Option<UpdateProgressState>,
 }
 
 impl AppState {
@@ -2251,6 +2352,7 @@ impl AppState {
             last_esc_at: None,
             update_available: None,
             update_in_progress: false,
+            update_progress: None,
         };
         if has_existing_messages {
             state.hydrate_loaded_session();
@@ -3505,12 +3607,16 @@ impl AppState {
                         cache_write_tokens: 0,
                     },
                     steps,
+                    context_window: meta.context_window.unwrap_or(0),
+                    context_tokens: meta.last_context_tokens.unwrap_or(0),
+                    context_estimated: false,
                     live_text: None,
                     live_text_gen: 0,
                     result,
                     patch_path,
                     patch_exists,
                     patch_status: prev_patch_status,
+                    ..ActiveSubagent::default()
                 },
             );
         }
@@ -4390,24 +4496,60 @@ impl AppState {
     /// Opens the live-preview interactive `/theme` palette picker, remembering the active theme so
     /// pressing `Esc` cleanly restores it.
     pub fn open_themes_overlay(&mut self) {
-        let original = crate::ui::active_theme_name().to_string();
-        let selected = crate::ui::THEME_PRESETS
+        let (orig_name, orig_pal) = crate::ui::active_theme_snapshot();
+        let entries = crate::ui::all_theme_entries();
+        let selected = entries
             .iter()
-            .position(|p| p.name == original)
+            .position(|p| p.name.eq_ignore_ascii_case(&orig_name))
             .unwrap_or(0);
         self.overlay = Some(Overlay::Themes {
             selected,
-            original_theme: original,
+            original_theme: orig_name.to_string(),
+            original_palette: orig_pal,
         });
     }
 
-    /// Applies and persists the chosen theme preset, refusing to overwrite a malformed config.toml.
-    pub fn commit_theme_selection(&mut self, name: &str) -> Result<&'static str, String> {
+    /// Opens the interactive in-TUI Theme Creator / Editor starting from `target` (or the currently
+    /// active theme when `None`).
+    pub fn open_theme_editor(
+        &mut self,
+        target: Option<&str>,
+        force_new: bool,
+        return_to_picker: bool,
+    ) -> Result<(), String> {
+        let original = crate::ui::active_theme_snapshot();
+        let entries = crate::ui::all_theme_entries();
+        let chosen = if let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(raw))
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "Unknown base theme `{raw}`. Run `/theme` to see available presets and custom themes."
+                    )
+                })?
+        } else {
+            entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(&original.0))
+                .cloned()
+                .unwrap_or_else(|| entries[0].clone())
+        };
+        let editing_existing = !force_new && chosen.is_custom;
+        let editor =
+            crate::ui::ThemeEditorState::from_entry(&chosen, editing_existing, original, return_to_picker);
+        self.overlay = Some(Overlay::ThemeEditor(Box::new(editor)));
+        Ok(())
+    }
+
+    /// Applies and persists the chosen theme preset or custom theme, refusing to overwrite a malformed config.toml.
+    pub fn commit_theme_selection(&mut self, name: &str) -> Result<String, String> {
         let applied = crate::ui::set_theme_by_name(name)?;
         let persisted_val = if name.trim().eq_ignore_ascii_case("auto") {
             None
         } else {
-            Some(applied.to_string())
+            Some(applied.clone())
         };
         self.config.theme = persisted_val.clone();
         if !cfg!(test)

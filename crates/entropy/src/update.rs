@@ -385,6 +385,26 @@ pub struct UpdateOptions {
     pub force: bool,
 }
 
+/// Live progress phase emitted by [`perform_update_with_progress`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateProgress {
+    /// Querying GitHub Releases metadata for the latest or requested tag.
+    FetchingMetadata { target: Option<String> },
+    /// Fetching and parsing `SHA256SUMS.txt` for the resolved release tag.
+    FetchingChecksums { tag: String },
+    /// Streaming the release archive while computing SHA-256 incrementally.
+    Downloading {
+        tag: String,
+        archive_name: String,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    /// Finalizing SHA-256 verification of the downloaded archive.
+    VerifyingChecksum { tag: String },
+    /// Extracting the binary in a private staging directory and replacing the executable.
+    Installing { tag: String },
+}
+
 /// Outcome of an attempted self-update.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -588,25 +608,39 @@ async fn fetch_release_metadata(
     };
     ensure_url_scheme(&url, endpoints.allow_insecure_http)?;
 
-    let mut req = client
-        .get(&url)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
-    if api_base == "https://api.github.com"
-        && let Some(token) = ["GITHUB_TOKEN", "GH_TOKEN"].into_iter().find_map(|key| {
+    let github_token = if api_base == "https://api.github.com" {
+        ["GITHUB_TOKEN", "GH_TOKEN"].into_iter().find_map(|key| {
             std::env::var(key)
                 .ok()
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         })
-    {
-        req = req.bearer_auth(token);
-    }
+    } else {
+        None
+    };
 
-    let resp = req
+    let build_req = |token: Option<&str>| {
+        let mut req = client
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        req
+    };
+
+    let mut resp = build_req(github_token.as_deref())
         .send()
         .await
         .with_context(|| format!("failed to contact GitHub Releases at {url}"))?;
+    // Public releases shouldn't break if a user has an expired/revoked GITHUB_TOKEN in their env.
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && github_token.is_some() {
+        resp = build_req(None)
+            .send()
+            .await
+            .with_context(|| format!("failed to contact GitHub Releases at {url}"))?;
+    }
     let status = resp.status();
     if !status.is_success() {
         let body = read_bounded_response(resp, 16 * 1024)
@@ -777,6 +811,18 @@ pub fn verify_executable_magic(bytes: &[u8], target_os: &str) -> bool {
 
 /// Downloads, SHA-256-verifies, extracts, and atomically installs an Entropy release.
 pub async fn perform_update(options: &UpdateOptions) -> anyhow::Result<UpdateOutcome> {
+    perform_update_with_progress(options, |_| {}).await
+}
+
+/// Same as [`perform_update`], reporting live phase and byte-level download progress via
+/// `on_progress`.
+pub async fn perform_update_with_progress<F>(
+    options: &UpdateOptions,
+    on_progress: F,
+) -> anyhow::Result<UpdateOutcome>
+where
+    F: FnMut(UpdateProgress) + Send,
+{
     let exe = std::env::current_exe().context("couldn't determine current entropy executable path")?;
     let target = ReleaseTarget::current().ok_or_else(|| {
         anyhow::anyhow!(
@@ -787,7 +833,7 @@ pub async fn perform_update(options: &UpdateOptions) -> anyhow::Result<UpdateOut
         )
     })?;
     let cache_path = default_update_cache_path();
-    perform_update_with_endpoints(
+    perform_update_with_endpoints_and_progress(
         &UpdateEndpoints::default(),
         CURRENT_VERSION,
         &exe,
@@ -795,6 +841,7 @@ pub async fn perform_update(options: &UpdateOptions) -> anyhow::Result<UpdateOut
         std::env::consts::OS,
         cache_path.as_deref(),
         options,
+        on_progress,
     )
     .await
 }
@@ -809,17 +856,54 @@ pub async fn perform_update_with_endpoints(
     cache_path: Option<&Path>,
     options: &UpdateOptions,
 ) -> anyhow::Result<UpdateOutcome> {
+    perform_update_with_endpoints_and_progress(
+        endpoints,
+        current_version,
+        exe_path,
+        target,
+        target_os,
+        cache_path,
+        options,
+        |_| {},
+    )
+    .await
+}
+
+/// Testable self-update implementation with progress reporting.
+#[allow(clippy::too_many_arguments)]
+pub async fn perform_update_with_endpoints_and_progress<F>(
+    endpoints: &UpdateEndpoints,
+    current_version: &str,
+    exe_path: &Path,
+    target: ReleaseTarget,
+    target_os: &str,
+    cache_path: Option<&Path>,
+    options: &UpdateOptions,
+    mut on_progress: F,
+) -> anyhow::Result<UpdateOutcome>
+where
+    F: FnMut(UpdateProgress) + Send,
+{
     let current_ver = parse_semver(current_version)?;
     let requested_tag = match options.target_version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => Some(normalize_release_tag(raw)?.0),
         None => None,
     };
 
+    on_progress(UpdateProgress::FetchingMetadata {
+        target: requested_tag.clone(),
+    });
     let client = build_update_client(DOWNLOAD_TIMEOUT, endpoints.allow_insecure_http)?;
     let (latest_tag, latest_ver, release_url, release_notes) =
         fetch_release_metadata(&client, endpoints, requested_tag.as_deref()).await?;
 
-    if !options.force && latest_ver <= current_ver {
+    // Allow explicit version downgrades when `target_version` is specified and differs from current.
+    let already_satisfied = if requested_tag.is_some() {
+        latest_ver == current_ver
+    } else {
+        latest_ver <= current_ver
+    };
+    if !options.force && already_satisfied {
         if requested_tag.is_none()
             && let Some(path) = cache_path
         {
@@ -842,14 +926,15 @@ pub async fn perform_update_with_endpoints(
     }
 
     let exe_owned = exe_path.to_path_buf();
-    let resolved_exe = tokio::task::spawn_blocking(move || {
-        std::fs::canonicalize(&exe_owned)
+    let (resolved_exe, install_method) = tokio::task::spawn_blocking(move || {
+        let resolved = std::fs::canonicalize(&exe_owned)
             .map(strip_windows_verbatim_path)
-            .unwrap_or(exe_owned)
+            .unwrap_or(exe_owned);
+        let method = detect_install_method_from_path(&resolved);
+        (resolved, method)
     })
     .await
     .map_err(|e| anyhow::anyhow!("executable path resolution failed: {e}"))?;
-    let install_method = detect_install_method_from_path(&resolved_exe);
     if !options.force
         && matches!(install_method, InstallMethod::Homebrew | InstallMethod::DevBuild)
     {
@@ -877,6 +962,9 @@ pub async fn perform_update_with_endpoints(
     ensure_url_scheme(&archive_url, endpoints.allow_insecure_http)?;
 
     // 1. Fetch & parse SHA256SUMS.txt first (fail closed if asset checksum is missing).
+    on_progress(UpdateProgress::FetchingChecksums {
+        tag: latest_tag.clone(),
+    });
     let checksums_resp = client
         .get(&checksums_url)
         .send()
@@ -910,11 +998,19 @@ pub async fn perform_update_with_endpoints(
             archive_resp.status()
         );
     }
-    if let Some(cl) = archive_resp.content_length()
+    let expected_total_bytes = archive_resp.content_length();
+    if let Some(cl) = expected_total_bytes
         && cl > MAX_ARCHIVE_BYTES as u64
     {
         bail!("response exceeds maximum allowed size of {MAX_ARCHIVE_BYTES} bytes");
     }
+
+    on_progress(UpdateProgress::Downloading {
+        tag: latest_tag.clone(),
+        archive_name: archive_name.clone(),
+        downloaded_bytes: 0,
+        total_bytes: expected_total_bytes,
+    });
 
     let stage_dir = tokio::task::spawn_blocking(|| create_unique_staging_dir("entropy-update"))
         .await
@@ -932,6 +1028,8 @@ pub async fn perform_update_with_endpoints(
             .context("failed to create staged archive file")?;
         let mut hasher = Sha256Hasher::new();
         let mut total_bytes = 0usize;
+        let mut last_emit_at = std::time::Instant::now();
+        let mut last_emit_bytes = 0usize;
         while let Some(chunk) = archive_resp
             .chunk()
             .await
@@ -946,11 +1044,34 @@ pub async fn perform_update_with_endpoints(
                 .write_all(&chunk)
                 .await
                 .context("failed writing downloaded archive to staging directory")?;
+            if total_bytes.saturating_sub(last_emit_bytes) >= 64 * 1024
+                || last_emit_at.elapsed() >= Duration::from_millis(60)
+            {
+                on_progress(UpdateProgress::Downloading {
+                    tag: latest_tag.clone(),
+                    archive_name: archive_name.clone(),
+                    downloaded_bytes: total_bytes as u64,
+                    total_bytes: expected_total_bytes,
+                });
+                last_emit_at = std::time::Instant::now();
+                last_emit_bytes = total_bytes;
+            }
+        }
+        if total_bytes != last_emit_bytes {
+            on_progress(UpdateProgress::Downloading {
+                tag: latest_tag.clone(),
+                archive_name: archive_name.clone(),
+                downloaded_bytes: total_bytes as u64,
+                total_bytes: expected_total_bytes.or(Some(total_bytes as u64)),
+            });
         }
         out_file
             .flush()
             .await
             .context("failed flushing staged release archive")?;
+        on_progress(UpdateProgress::VerifyingChecksum {
+            tag: latest_tag.clone(),
+        });
         hex::encode(hasher.finalize())
     };
     if actual_sha != expected_sha {
@@ -960,6 +1081,9 @@ pub async fn perform_update_with_endpoints(
     }
 
     // 3. Extract the single binary member in the private staging dir, validate, and install atomically.
+    on_progress(UpdateProgress::Installing {
+        tag: latest_tag.clone(),
+    });
     let member_path = target.archive_member_path(&latest_tag);
     let target_os_owned = target_os.to_string();
     let exe_to_replace = resolved_exe.clone();
@@ -1143,17 +1267,38 @@ fn extract_archive_member(
 ) -> anyhow::Result<()> {
     match format {
         ArchiveFormat::TarGz => {
-            let mut cmd = std::process::Command::new("tar");
-            cmd.arg("-xzf")
-                .arg(archive_file)
-                .arg("-C")
-                .arg(extract_dir);
+            let run_tar = |with_no_same_owner: bool| {
+                let mut cmd = std::process::Command::new("tar");
+                cmd.arg("-xzf")
+                    .arg(archive_file)
+                    .arg("-C")
+                    .arg(extract_dir);
+                if with_no_same_owner {
+                    cmd.arg("--no-same-owner");
+                }
+                cmd.arg(member_path);
+                cmd.output()
+                    .context("failed to spawn `tar` to extract release archive")
+            };
             #[cfg(unix)]
-            cmd.arg("--no-same-owner");
-            cmd.arg(member_path);
-            let output = cmd
-                .output()
-                .context("failed to spawn `tar` to extract release archive")?;
+            let output = {
+                let first = run_tar(true)?;
+                if !first.status.success() {
+                    let stderr_lower = String::from_utf8_lossy(&first.stderr).to_ascii_lowercase();
+                    if stderr_lower.contains("unrecognized option")
+                        || stderr_lower.contains("unknown option")
+                        || stderr_lower.contains("illegal option")
+                    {
+                        run_tar(false)?
+                    } else {
+                        first
+                    }
+                } else {
+                    first
+                }
+            };
+            #[cfg(not(unix))]
+            let output = run_tar(false)?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 bail!(
@@ -1699,8 +1844,9 @@ mod tests {
         assert!(check2.from_cache);
         assert!(check2.update_available);
 
-        // 3. Perform verified update & check atomic replacement.
-        let outcome = perform_update_with_endpoints(
+        // 3. Perform verified update with progress reporting & check atomic replacement.
+        let mut phases = Vec::new();
+        let outcome = perform_update_with_endpoints_and_progress(
             &endpoints,
             "0.12.0",
             &fake_exe,
@@ -1708,9 +1854,35 @@ mod tests {
             os,
             Some(&cache_file),
             &UpdateOptions::default(),
+            |p| phases.push(p),
         )
         .await
         .unwrap();
+        assert!(
+            phases
+                .iter()
+                .any(|p| matches!(p, UpdateProgress::FetchingMetadata { .. }))
+        );
+        assert!(
+            phases
+                .iter()
+                .any(|p| matches!(p, UpdateProgress::FetchingChecksums { tag } if tag == "v0.99.0"))
+        );
+        assert!(
+            phases
+                .iter()
+                .any(|p| matches!(p, UpdateProgress::Downloading { downloaded_bytes, .. } if *downloaded_bytes > 0))
+        );
+        assert!(
+            phases
+                .iter()
+                .any(|p| matches!(p, UpdateProgress::VerifyingChecksum { tag } if tag == "v0.99.0"))
+        );
+        assert!(
+            phases
+                .iter()
+                .any(|p| matches!(p, UpdateProgress::Installing { tag } if tag == "v0.99.0"))
+        );
         match outcome {
             UpdateOutcome::Updated {
                 from_version,

@@ -529,7 +529,22 @@ pub enum SubagentEvent {
         id: String,
         usage: TokenUsage,
     },
+    /// Per-subagent context window occupancy and budget telemetry (emitted before and after each LLM step).
+    Context {
+        id: String,
+        context_tokens: u64,
+        context_window: u64,
+        estimated: bool,
+        max_tokens: Option<u64>,
+        max_steps: usize,
+        turn: usize,
+        pruned_epochs: usize,
+    },
     LiveText {
+        id: String,
+        text: String,
+    },
+    LiveThinking {
         id: String,
         text: String,
     },
@@ -782,8 +797,14 @@ async fn run_subagent_loop_with_capabilities_inner(
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from);
     let prior_patch_path: Option<std::path::PathBuf> = match prior_patch_candidate {
-        Some(path) if tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()) => Some(path),
-        _ => None,
+        Some(path) => {
+            let check = path.clone();
+            let valid = tokio::task::spawn_blocking(move || is_worktree_patch_file(&check))
+                .await
+                .unwrap_or(false);
+            valid.then_some(path)
+        }
+        None => None,
     };
     let mut worktree: Option<EphemeralWorktree> = None;
     let mut resume_patch_warning: Option<String> = None;
@@ -886,6 +907,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                 let ws_res = Workspace::new(&wt_folders, wt_runner, true);
                 worktree = Some(wt);
                 let ws = ws_res?
+                    .with_idle_background_timeout(None)
                     .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
                     .with_read_dedup_window(runtime_profile.read_dedup_window)
                     .with_secret_env_vars(caps.secret_env_vars.clone())
@@ -1002,6 +1024,21 @@ async fn run_subagent_loop_with_capabilities_inner(
             prompt: masked_prompt.clone(),
             model_label: model_label.to_string(),
         });
+        obs.on_event(SubagentEvent::Context {
+            id: req.id.clone(),
+            context_tokens: 0,
+            context_window: endpoint.context_window,
+            estimated: true,
+            max_tokens: sub_budget.max_tokens,
+            max_steps,
+            turn: 0,
+            pruned_epochs: 0,
+        });
+    }
+    if let Some(chat) = child_chat.as_mut()
+        && let Some(meta) = chat.subagent.as_mut()
+    {
+        meta.context_window = Some(endpoint.context_window);
     }
 
     let run_started_at = started_at;
@@ -1125,6 +1162,7 @@ async fn run_subagent_loop_with_capabilities_inner(
         let mut malformed_tool_retried = false;
         let mut intent_nudged = false;
         let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
+        let mut pruned_epochs: usize = 0;
 
         for step in 0..max_steps {
             if *parent_cancel.borrow() {
@@ -1144,6 +1182,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                 last_reported_prompt_tokens,
             );
             if prune_report.epoch_triggered {
+                pruned_epochs = pruned_epochs.saturating_add(1);
                 last_reported_prompt_tokens = None;
                 workspace.clear_read_cache();
                 sync_prune_state(&mut child_chat, &prune_state);
@@ -1159,6 +1198,19 @@ async fn run_subagent_loop_with_capabilities_inner(
             let reply = {
                 let mut overflow_retried = false;
                 loop {
+                    let adjusted_est = calibrator.adjust(step_est_prompt);
+                    if let Some(obs) = observer {
+                        obs.on_event(SubagentEvent::Context {
+                            id: req.id.clone(),
+                            context_tokens: adjusted_est,
+                            context_window: active_endpoint.context_window,
+                            estimated: true,
+                            max_tokens: sub_budget.max_tokens,
+                            max_steps,
+                            turn: step + 1,
+                            pruned_epochs,
+                        });
+                    }
                     let step_res = tokio::select! {
                         biased;
                         _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
@@ -1174,7 +1226,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                             &system_text,
                             &active,
                             &tools,
-                            Some(calibrator.adjust(step_est_prompt)),
+                            Some(adjusted_est),
                             observer,
                         ) => r,
                     };
@@ -1186,6 +1238,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                             overflow_retried = true;
                             if context::emergency_prune_tool_outputs(&mut active, &mut prune_state) > 0
                             {
+                                pruned_epochs = pruned_epochs.saturating_add(1);
                                 last_reported_prompt_tokens = None;
                                 workspace.clear_read_cache();
                                 sync_prune_state(&mut child_chat, &prune_state);
@@ -1210,6 +1263,24 @@ async fn run_subagent_loop_with_capabilities_inner(
                 observer,
             );
             if let Some(u) = reply.usage {
+                let ctx_used = u.prompt_tokens.saturating_add(u.completion_tokens);
+                if let Some(chat) = child_chat.as_mut()
+                    && let Some(meta) = chat.subagent.as_mut()
+                {
+                    meta.last_context_tokens = Some(ctx_used);
+                }
+                if let Some(obs) = observer {
+                    obs.on_event(SubagentEvent::Context {
+                        id: req.id.clone(),
+                        context_tokens: ctx_used,
+                        context_window: active_endpoint.context_window,
+                        estimated: false,
+                        max_tokens: sub_budget.max_tokens,
+                        max_steps,
+                        turn: step + 1,
+                        pruned_epochs,
+                    });
+                }
                 calibrator.record(step_est_prompt, u.prompt_tokens);
                 crate::context::save_cached_calibrator(
                     &endpoint.completions_url,
@@ -1954,6 +2025,9 @@ async fn run_subagent_loop_with_capabilities_inner(
             summary
         };
         let main_ws_root = folders.first().map(|f| f.path.as_path());
+        // Stop any background processes spawned inside the worktree before diff collection and
+        // directory cleanup so no lingering process mutates files or holds open handles.
+        workspace.stop_background_processes();
         let (final_text, patch, clean_diff) =
             finalize_worktree_summary(base_summary, worktree.as_ref(), &req.id, main_ws_root).await;
         saved_patch_path = patch;
@@ -3270,14 +3344,20 @@ async fn stream_subagent_reply_with_options(
     precomputed_prompt_tokens: Option<u64>,
     observer: Option<&dyn SubagentObserver>,
 ) -> anyhow::Result<StreamReply> {
-    let mut on_delta = |content: &str, _reasoning: &str| {
-        if !content.is_empty()
-            && let Some(obs) = observer
-        {
-            obs.on_event(SubagentEvent::LiveText {
-                id: sub_id.to_string(),
-                text: content.to_string(),
-            });
+    let mut on_delta = |content: &str, reasoning: &str| {
+        if let Some(obs) = observer {
+            if !reasoning.is_empty() {
+                obs.on_event(SubagentEvent::LiveThinking {
+                    id: sub_id.to_string(),
+                    text: reasoning.to_string(),
+                });
+            }
+            if !content.is_empty() {
+                obs.on_event(SubagentEvent::LiveText {
+                    id: sub_id.to_string(),
+                    text: content.to_string(),
+                });
+            }
         }
     };
     let local = is_local_url(&endpoint.completions_url);

@@ -1,8 +1,9 @@
 //! Adaptive TUI color palette supporting curated truecolor themes (`dark`, `tokyo`, `catppuccin`,
 //! `gruvbox`, `synthwave`, `nord`, `rose-pine`, `light`), ANSI-16, and `NO_COLOR`.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use ratatui::style::Color;
 
@@ -80,7 +81,7 @@ pub const THEME_PRESETS: &[ThemePresetInfo] = &[
 ];
 
 /// Semantic palette used across all Entropy TUI views, overlays, and syntax highlighting.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     pub accent: Color,
     pub accent_alt: Color,
@@ -551,14 +552,14 @@ impl Theme {
     }
 }
 
-fn detect_theme_with_name() -> (&'static str, Theme) {
+fn detect_theme_with_name() -> (Arc<str>, Theme) {
     if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
-        return ("mono", Theme::no_color_palette());
+        return (Arc::from("mono"), Theme::no_color_palette());
     }
     if let Ok(explicit) = std::env::var("ENTROPY_THEME")
-        && let Some(resolved) = resolve_named_theme(&explicit)
+        && let Some((name, pal)) = resolve_named_or_custom_theme(&explicit)
     {
-        return resolved;
+        return (Arc::from(name), pal);
     }
     let truecolor = std::env::var("COLORTERM")
         .ok()
@@ -582,12 +583,12 @@ fn detect_theme_with_name() -> (&'static str, Theme) {
         })
         || std::env::var_os("WT_SESSION").is_some_and(|v| !v.is_empty());
     if !truecolor && !cfg!(test) {
-        return ("ansi", Theme::ansi16());
+        return (Arc::from("ansi"), Theme::ansi16());
     }
     if is_light_terminal_env() {
-        ("light", Theme::light_truecolor())
+        (Arc::from("light"), Theme::light_truecolor())
     } else {
-        ("dark", Theme::dark_truecolor())
+        (Arc::from("dark"), Theme::dark_truecolor())
     }
 }
 
@@ -608,31 +609,33 @@ fn is_light_terminal_env() -> bool {
     false
 }
 
-static THEME_STORE: OnceLock<RwLock<(&'static str, Theme)>> = OnceLock::new();
+static THEME_STORE: OnceLock<RwLock<(Arc<str>, Theme)>> = OnceLock::new();
 static THEME_GEN: AtomicU64 = AtomicU64::new(1);
+static CUSTOM_THEMES: OnceLock<RwLock<Vec<ThemeEntry>>> = OnceLock::new();
 
 thread_local! {
-    static LOCAL_THEME_CACHE: std::cell::Cell<(u64, &'static str, Theme)> =
-        const { std::cell::Cell::new((0, "dark", Theme::dark_truecolor())) };
+    /// Zero-lock Copy fast path for per-frame `theme()` palette lookups.
+    static LOCAL_THEME_PALETTE: std::cell::Cell<(u64, Theme)> =
+        const { std::cell::Cell::new((0, Theme::dark_truecolor())) };
+    /// Thread-local cache for the active theme name (supports arbitrary custom theme slugs).
+    static LOCAL_THEME_NAME: std::cell::RefCell<(u64, Arc<str>)> =
+        std::cell::RefCell::new((0, Arc::from("dark")));
 }
 
-fn theme_store() -> &'static RwLock<(&'static str, Theme)> {
+fn theme_store() -> &'static RwLock<(Arc<str>, Theme)> {
     THEME_STORE.get_or_init(|| RwLock::new(detect_theme_with_name()))
 }
 
-#[inline]
-fn cached_theme_entry() -> (&'static str, Theme) {
-    let cur_gen = THEME_GEN.load(Ordering::Acquire);
-    LOCAL_THEME_CACHE.with(|cell| {
-        let (cached_gen, cached_name, cached_theme) = cell.get();
-        if cached_gen == cur_gen {
-            return (cached_name, cached_theme);
-        }
-        let guard = theme_store().read().unwrap_or_else(|e| e.into_inner());
-        let entry = *guard;
-        drop(guard);
-        cell.set((cur_gen, entry.0, entry.1));
-        entry
+fn custom_themes_store() -> &'static RwLock<Vec<ThemeEntry>> {
+    CUSTOM_THEMES.get_or_init(|| {
+        let initial = if cfg!(test) {
+            Vec::new()
+        } else {
+            custom_themes_dir()
+                .map(|dir| load_custom_themes_from_dir(&dir))
+                .unwrap_or_default()
+        };
+        RwLock::new(initial)
     })
 }
 
@@ -663,16 +666,55 @@ pub fn blend_color(a: Color, b: Color, t: f32) -> Color {
 /// Returns the active [`Theme`] (thread-local cached, zero lock contention per frame; supports live runtime switching via `/theme`).
 #[inline]
 pub fn theme() -> Theme {
-    cached_theme_entry().1
+    let cur_gen = THEME_GEN.load(Ordering::Acquire);
+    LOCAL_THEME_PALETTE.with(|cell| {
+        let (cached_gen, cached_theme) = cell.get();
+        if cached_gen == cur_gen {
+            return cached_theme;
+        }
+        let guard = theme_store().read().unwrap_or_else(|e| e.into_inner());
+        let pal = guard.1;
+        drop(guard);
+        cell.set((cur_gen, pal));
+        pal
+    })
 }
 
-/// Returns the active theme preset name (`"dark"`, `"light"`, `"ansi"`, or `"mono"`).
+/// Returns the active theme name (`"dark"`, `"tokyo"`, custom slug, etc.).
 #[inline]
-pub fn active_theme_name() -> &'static str {
-    cached_theme_entry().0
+pub fn active_theme_name() -> String {
+    let cur_gen = THEME_GEN.load(Ordering::Acquire);
+    LOCAL_THEME_NAME.with(|cell| {
+        {
+            let borrowed = cell.borrow();
+            if borrowed.0 == cur_gen {
+                return borrowed.1.to_string();
+            }
+        }
+        let guard = theme_store().read().unwrap_or_else(|e| e.into_inner());
+        let name = Arc::clone(&guard.0);
+        drop(guard);
+        let out = name.to_string();
+        *cell.borrow_mut() = (cur_gen, name);
+        out
+    })
 }
 
-/// Monotonic counter incremented whenever `/theme` changes the palette (invalidates cached transcript lines).
+/// Captures the exact active `(name, Theme)` pair so modals and the theme editor can revert
+/// reliably even if the active theme is unsaved or later deleted.
+pub fn active_theme_snapshot() -> (Arc<str>, Theme) {
+    let guard = theme_store().read().unwrap_or_else(|e| e.into_inner());
+    (Arc::clone(&guard.0), guard.1)
+}
+
+/// Applies an arbitrary `(name, Theme)` live across the entire TUI and bumps `THEME_GEN`.
+pub fn apply_live_theme(name: impl Into<Arc<str>>, palette: Theme) {
+    let mut guard = theme_store().write().unwrap_or_else(|e| e.into_inner());
+    *guard = (name.into(), palette);
+    THEME_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// Monotonic counter incremented whenever `/theme` or the theme editor changes the palette.
 #[inline]
 pub fn theme_generation() -> u64 {
     THEME_GEN.load(Ordering::Acquire)
@@ -696,22 +738,880 @@ fn resolve_named_theme(name: &str) -> Option<(&'static str, Theme)> {
     }
 }
 
-/// Switches the active TUI theme at runtime (`dark`, `tokyo`, `catppuccin`, `gruvbox`, `synthwave`,
-/// `light`, `ansi`, `mono`, or `auto`).
-pub fn set_theme_by_name(name: &str) -> Result<&'static str, String> {
+pub fn is_builtin_theme_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "auto" | "default" | "new" | "edit")
+        || resolve_named_theme(&lower).is_some()
+}
+
+fn resolve_named_or_custom_theme(name: &str) -> Option<(String, Theme)> {
     let normalized = name.trim().to_ascii_lowercase();
-    let next = if matches!(normalized.as_str(), "auto" | "default") {
-        detect_theme_with_name()
-    } else if let Some(found) = resolve_named_theme(&normalized) {
-        found
+    if let Some((canonical, pal)) = resolve_named_theme(&normalized) {
+        return Some((canonical.to_string(), pal));
+    }
+    let guard = custom_themes_store()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(&normalized))
+        .map(|entry| (entry.name.clone(), entry.palette))
+}
+
+/// Switches the active TUI theme at runtime (built-in preset, custom theme slug, or `auto`).
+pub fn set_theme_by_name(name: &str) -> Result<String, String> {
+    let normalized = name.trim().to_ascii_lowercase();
+    let (applied_name, palette): (Arc<str>, Theme) =
+        if matches!(normalized.as_str(), "auto" | "default") {
+            detect_theme_with_name()
+        } else if let Some((found_name, found_pal)) = resolve_named_or_custom_theme(&normalized) {
+            (Arc::from(found_name), found_pal)
+        } else {
+            let names: Vec<String> = all_theme_entries()
+                .into_iter()
+                .map(|e| format!("`{}`", e.name))
+                .collect();
+            return Err(format!(
+                "Unknown theme `{}`. Available: {}, or `auto` (use `/theme new` to create one).",
+                name.trim(),
+                names.join(", ")
+            ));
+        };
+    let out = applied_name.to_string();
+    apply_live_theme(applied_name, palette);
+    Ok(out)
+}
+
+/// Unified entry representing either a built-in preset or a user-created custom theme.
+#[derive(Debug, Clone)]
+pub struct ThemeEntry {
+    pub name: String,
+    pub label: String,
+    pub tagline: String,
+    pub base_preset: Option<String>,
+    pub palette: Theme,
+    pub is_custom: bool,
+}
+
+/// Specification written to `~/.config/entropy/themes/<slug>.toml`.
+#[derive(Debug, Clone)]
+pub struct CustomThemeSpec {
+    pub slug: String,
+    pub label: String,
+    pub tagline: String,
+    pub extends: String,
+    pub palette: Theme,
+}
+
+/// Returns all selectable themes (built-ins followed by sorted user custom themes).
+pub fn all_theme_entries() -> Vec<ThemeEntry> {
+    let mut entries: Vec<ThemeEntry> = THEME_PRESETS
+        .iter()
+        .map(|p| ThemeEntry {
+            name: p.name.to_string(),
+            label: p.label.to_string(),
+            tagline: p.tagline.to_string(),
+            base_preset: None,
+            palette: (p.palette)(),
+            is_custom: false,
+        })
+        .collect();
+    let custom = custom_themes_store()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    entries.extend(custom.iter().cloned());
+    entries
+}
+
+/// Returns the user's custom themes directory (`~/.config/entropy/themes`).
+pub fn custom_themes_dir() -> Option<PathBuf> {
+    let base = directories::BaseDirs::new()?;
+    #[cfg(target_os = "macos")]
+    let cfg_dir = base.home_dir().join(".config").join("entropy");
+    #[cfg(not(target_os = "macos"))]
+    let cfg_dir = base.config_dir().join("entropy");
+    Some(cfg_dir.join("themes"))
+}
+
+/// Reloads custom themes from `~/.config/entropy/themes` into the in-memory registry.
+pub fn reload_custom_themes() {
+    if cfg!(test) {
+        return;
+    }
+    if let Some(dir) = custom_themes_dir() {
+        let loaded = load_custom_themes_from_dir(&dir);
+        let mut guard = custom_themes_store()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = loaded;
+    }
+}
+
+/// Validates a custom theme slug (`[a-z0-9][a-z0-9_-]{0,31}`, not colliding with built-ins).
+pub fn validate_custom_theme_slug(raw: &str) -> Result<String, String> {
+    let slug = raw.trim().to_ascii_lowercase();
+    if slug.is_empty() {
+        return Err("Theme ID cannot be empty.".into());
+    }
+    if slug.len() > 32 {
+        return Err("Theme ID must be 32 characters or fewer.".into());
+    }
+    let bytes = slug.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return Err("Theme ID must start with a letter or digit.".into());
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+    {
+        return Err("Theme ID may only contain lowercase letters, digits, `-`, and `_`.".into());
+    }
+    if is_builtin_theme_name(&slug) {
+        return Err(format!("`{slug}` is reserved for a built-in theme; choose a different ID."));
+    }
+    Ok(slug)
+}
+
+/// Suggests a clean custom theme slug when forking an existing theme.
+pub fn suggest_fork_slug(base_name: &str) -> String {
+    let clean: String = base_name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-' || *c == '_')
+        .take(22)
+        .collect();
+    let stem = if clean.is_empty() {
+        "custom".to_string()
+    } else if clean.ends_with("-custom") {
+        clean
     } else {
-        return Err(format!(
-            "Unknown theme `{}`. Use `dark`, `tokyo`, `catppuccin`, `gruvbox`, `synthwave`, `nord`, `rose-pine`, `light`, `ansi`, `mono`, or `auto`.",
-            name.trim()
-        ));
+        format!("{clean}-custom")
     };
-    let mut guard = theme_store().write().unwrap_or_else(|e| e.into_inner());
-    *guard = next;
-    THEME_GEN.fetch_add(1, Ordering::Release);
-    Ok(next.0)
+    let existing: Vec<String> = all_theme_entries().into_iter().map(|e| e.name).collect();
+    if !existing.iter().any(|e| e == &stem) && !is_builtin_theme_name(&stem) {
+        return stem;
+    }
+    for n in 2..=99 {
+        let candidate = format!("{stem}-{n}");
+        if candidate.len() <= 32 && !existing.iter().any(|e| e == &candidate) {
+            return candidate;
+        }
+    }
+    stem
+}
+
+/// Saves a custom theme to `~/.config/entropy/themes/<slug>.toml` and updates the live registry.
+pub fn save_custom_theme(spec: &CustomThemeSpec) -> Result<ThemeEntry, String> {
+    let dir = custom_themes_dir()
+        .ok_or_else(|| "Could not locate `~/.config/entropy/themes` directory.".to_string())?;
+    let entry = save_custom_theme_in(&dir, spec)?;
+    upsert_custom_theme_entry(entry.clone());
+    Ok(entry)
+}
+
+/// Saves a custom theme file inside `dir` (testable without touching user `$HOME`).
+pub fn save_custom_theme_in(dir: &Path, spec: &CustomThemeSpec) -> Result<ThemeEntry, String> {
+    let slug = validate_custom_theme_slug(&spec.slug)?;
+    let label = if spec.label.trim().is_empty() {
+        slug.clone()
+    } else {
+        spec.label.trim().to_string()
+    };
+    let tagline = if spec.tagline.trim().is_empty() {
+        format!("Custom theme based on {}", spec.extends)
+    } else {
+        spec.tagline.trim().to_string()
+    };
+    let normalized_spec = CustomThemeSpec {
+        slug: slug.clone(),
+        label: label.clone(),
+        tagline: tagline.clone(),
+        extends: spec.extends.clone(),
+        palette: spec.palette,
+    };
+    let content = serialize_custom_theme_toml(&normalized_spec);
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed creating themes dir `{}`: {e}", dir.display()))?;
+    let path = dir.join(format!("{slug}.toml"));
+    let tmp = dir.join(format!(".{slug}.toml.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, content.as_bytes())
+        .map_err(|e| format!("Failed writing theme `{slug}`: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Failed saving theme `{}`: {e}", path.display()));
+    }
+    Ok(ThemeEntry {
+        name: slug,
+        label,
+        tagline,
+        base_preset: Some(spec.extends.clone()),
+        palette: spec.palette,
+        is_custom: true,
+    })
+}
+
+/// Deletes a custom theme from `~/.config/entropy/themes/<slug>.toml` and removes it from registry.
+pub fn delete_custom_theme(slug: &str) -> Result<(), String> {
+    let valid = validate_custom_theme_slug(slug)?;
+    if let Some(dir) = custom_themes_dir() {
+        delete_custom_theme_in(&dir, &valid)?;
+    }
+    remove_custom_theme_entry(&valid);
+    Ok(())
+}
+
+/// Deletes a custom theme file inside `dir`.
+pub fn delete_custom_theme_in(dir: &Path, slug: &str) -> Result<(), String> {
+    let valid = validate_custom_theme_slug(slug)?;
+    let path = dir.join(format!("{valid}.toml"));
+    if path.exists() {
+        std::fs::remove_file(&path)
+            .map_err(|e| format!("Failed deleting `{}`: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+pub fn upsert_custom_theme_entry(entry: ThemeEntry) {
+    let mut guard = custom_themes_store()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.iter_mut().find(|e| e.name == entry.name) {
+        *existing = entry;
+    } else {
+        guard.push(entry);
+        guard.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+}
+
+pub fn remove_custom_theme_entry(slug: &str) {
+    let mut guard = custom_themes_store()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.retain(|e| !e.name.eq_ignore_ascii_case(slug));
+}
+
+pub fn load_custom_themes_from_dir(dir: &Path) -> Vec<ThemeEntry> {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for item in read_dir.flatten() {
+        let path = item.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("toml") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(slug) = validate_custom_theme_slug(stem) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 64 * 1024 {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(entry) = parse_custom_theme_toml(&slug, &raw) {
+            entries.push(entry);
+        }
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
+fn escape_toml_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn unquote_toml_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => out.push(other),
+                    None => break,
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        Some(out)
+    } else {
+        trimmed
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .map(str::to_string)
+    }
+}
+
+fn strip_toml_inline_comment(val: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in val.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return val[..idx].trim_end(),
+                _ => {}
+            }
+        }
+    }
+    val.trim_end()
+}
+
+/// Serializes a custom theme to a clean, human-editable TOML file storing only overrides from `extends`.
+pub fn serialize_custom_theme_toml(spec: &CustomThemeSpec) -> String {
+    let base_name = resolve_named_theme(&spec.extends)
+        .map(|(n, _)| n)
+        .unwrap_or("dark");
+    let base_palette = resolve_named_theme(base_name)
+        .map(|(_, p)| p)
+        .unwrap_or_else(Theme::dark_truecolor);
+
+    let mut out = String::new();
+    out.push_str("# Entropy custom TUI theme\n");
+    out.push_str(&format!("label = \"{}\"\n", escape_toml_str(&spec.label)));
+    out.push_str(&format!("tagline = \"{}\"\n", escape_toml_str(&spec.tagline)));
+    out.push_str(&format!("extends = \"{base_name}\"\n\n"));
+    out.push_str("[colors]\n");
+    let mut wrote_any = false;
+    for meta in THEME_TOKENS {
+        let cur = spec.palette.get(meta.token);
+        let base = base_palette.get(meta.token);
+        if cur != base {
+            out.push_str(&format!("{} = \"{}\"\n", meta.key, format_color(cur)));
+            wrote_any = true;
+        }
+    }
+    if !wrote_any {
+        out.push_str(&format!(
+            "accent = \"{}\"\n",
+            format_color(spec.palette.accent)
+        ));
+    }
+    out
+}
+
+/// Parses a custom theme TOML file (`label`, `tagline`, `extends`, and `[colors]`).
+pub fn parse_custom_theme_toml(slug: &str, raw: &str) -> Result<ThemeEntry, String> {
+    let slug = validate_custom_theme_slug(slug)?;
+    let mut label = slug.clone();
+    let mut tagline = String::new();
+    let mut extends = "dark".to_string();
+    let mut overrides: Vec<(ThemeToken, Color)> = Vec::new();
+    let mut in_colors = false;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            in_colors = section.eq_ignore_ascii_case("colors");
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val_raw = strip_toml_inline_comment(v.trim());
+        let Some(val) = unquote_toml_str(val_raw) else {
+            continue;
+        };
+        if !in_colors {
+            match key {
+                "label" if !val.trim().is_empty() => label = val.trim().to_string(),
+                "tagline" => tagline = val.trim().to_string(),
+                "extends" | "base" if resolve_named_theme(&val).is_some() => {
+                    extends = resolve_named_theme(&val).unwrap().0.to_string();
+                }
+                _ => {}
+            }
+        } else if let Some(meta) = THEME_TOKENS.iter().find(|m| m.key == key)
+            && let Some(color) = parse_color(&val)
+        {
+            overrides.push((meta.token, color));
+        }
+    }
+
+    let mut palette = resolve_named_theme(&extends)
+        .map(|(_, p)| p)
+        .unwrap_or_else(Theme::dark_truecolor);
+    for (tok, color) in overrides {
+        palette.set(tok, color);
+    }
+    if tagline.is_empty() {
+        tagline = format!("Custom theme based on {extends}");
+    }
+    Ok(ThemeEntry {
+        name: slug,
+        label,
+        tagline,
+        base_preset: Some(extends),
+        palette,
+        is_custom: true,
+    })
+}
+
+/// Logical category tabs for organizing the 37 semantic theme tokens in the Theme Editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeGroup {
+    Core,
+    Surfaces,
+    Cards,
+    Diff,
+    Syntax,
+}
+
+impl ThemeGroup {
+    pub const ALL: &'static [ThemeGroup] = &[
+        ThemeGroup::Core,
+        ThemeGroup::Surfaces,
+        ThemeGroup::Cards,
+        ThemeGroup::Diff,
+        ThemeGroup::Syntax,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            ThemeGroup::Core => "Core",
+            ThemeGroup::Surfaces => "Surfaces",
+            ThemeGroup::Cards => "Cards",
+            ThemeGroup::Diff => "Diff",
+            ThemeGroup::Syntax => "Syntax",
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            ThemeGroup::Core => 0,
+            ThemeGroup::Surfaces => 1,
+            ThemeGroup::Cards => 2,
+            ThemeGroup::Diff => 3,
+            ThemeGroup::Syntax => 4,
+        }
+    }
+
+    pub const fn from_index(i: usize) -> Self {
+        match i % 5 {
+            0 => ThemeGroup::Core,
+            1 => ThemeGroup::Surfaces,
+            2 => ThemeGroup::Cards,
+            3 => ThemeGroup::Diff,
+            _ => ThemeGroup::Syntax,
+        }
+    }
+}
+
+/// Indexed handle to each of the 37 semantic color tokens in [`Theme`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeToken {
+    Accent,
+    AccentAlt,
+    Branch,
+    Muted,
+    BorderSubtle,
+    BorderFocus,
+    Ok,
+    Warn,
+    Err,
+    BadgeFg,
+    TextFg,
+    SurfaceFg,
+    SurfaceBg,
+    UserFg,
+    UserBg,
+    UserBorder,
+    SelBg,
+    KeyBg,
+    ToolBorder,
+    ToolBg,
+    ToolAccent,
+    ThinkBorder,
+    ThinkFg,
+    ThinkBg,
+    CodeFg,
+    CodeBg,
+    DiffAddBg,
+    DiffDelBg,
+    ErrBg,
+    SynPlain,
+    SynKw,
+    SynType,
+    SynStr,
+    SynNum,
+    SynComment,
+    SynMacro,
+    SynDel,
+}
+
+/// Metadata describing one editable token in the Theme Editor.
+#[derive(Debug, Clone, Copy)]
+pub struct ThemeTokenMeta {
+    pub token: ThemeToken,
+    pub key: &'static str,
+    pub label: &'static str,
+    pub group: ThemeGroup,
+    /// True when `Color::Reset` (transparent / terminal default) is safe without tripping mono sentinels.
+    pub allows_reset: bool,
+    /// Paired background (or foreground) token for live WCAG contrast checks.
+    pub contrast_against: Option<ThemeToken>,
+}
+
+pub const THEME_TOKENS: &[ThemeTokenMeta] = &[
+    // Core & Chrome
+    ThemeTokenMeta { token: ThemeToken::Accent, key: "accent", label: "Primary Accent", group: ThemeGroup::Core, allows_reset: false, contrast_against: Some(ThemeToken::SurfaceBg) },
+    ThemeTokenMeta { token: ThemeToken::AccentAlt, key: "accent_alt", label: "Secondary Accent", group: ThemeGroup::Core, allows_reset: false, contrast_against: Some(ThemeToken::SurfaceBg) },
+    ThemeTokenMeta { token: ThemeToken::Branch, key: "branch", label: "Branch & Sub-agent", group: ThemeGroup::Core, allows_reset: false, contrast_against: Some(ThemeToken::SurfaceBg) },
+    ThemeTokenMeta { token: ThemeToken::Muted, key: "muted", label: "Muted / Secondary", group: ThemeGroup::Core, allows_reset: false, contrast_against: Some(ThemeToken::SurfaceBg) },
+    ThemeTokenMeta { token: ThemeToken::BorderSubtle, key: "border_subtle", label: "Subtle Border", group: ThemeGroup::Core, allows_reset: false, contrast_against: Some(ThemeToken::SurfaceBg) },
+    ThemeTokenMeta { token: ThemeToken::BorderFocus, key: "border_focus", label: "Focused Border", group: ThemeGroup::Core, allows_reset: false, contrast_against: Some(ThemeToken::SurfaceBg) },
+    ThemeTokenMeta { token: ThemeToken::Ok, key: "ok", label: "Success / Ok", group: ThemeGroup::Core, allows_reset: false, contrast_against: Some(ThemeToken::SurfaceBg) },
+    ThemeTokenMeta { token: ThemeToken::Warn, key: "warn", label: "Warning", group: ThemeGroup::Core, allows_reset: false, contrast_against: Some(ThemeToken::SurfaceBg) },
+    ThemeTokenMeta { token: ThemeToken::Err, key: "err", label: "Error", group: ThemeGroup::Core, allows_reset: false, contrast_against: Some(ThemeToken::SurfaceBg) },
+    ThemeTokenMeta { token: ThemeToken::BadgeFg, key: "badge_fg", label: "Badge Text", group: ThemeGroup::Core, allows_reset: false, contrast_against: Some(ThemeToken::Accent) },
+    // Surfaces & User
+    ThemeTokenMeta { token: ThemeToken::TextFg, key: "text_fg", label: "Transcript Text", group: ThemeGroup::Surfaces, allows_reset: true, contrast_against: Some(ThemeToken::SurfaceBg) },
+    ThemeTokenMeta { token: ThemeToken::SurfaceFg, key: "surface_fg", label: "Modal / Card Text", group: ThemeGroup::Surfaces, allows_reset: true, contrast_against: Some(ThemeToken::SurfaceBg) },
+    ThemeTokenMeta { token: ThemeToken::SurfaceBg, key: "surface_bg", label: "Modal Surface Bg", group: ThemeGroup::Surfaces, allows_reset: true, contrast_against: Some(ThemeToken::SurfaceFg) },
+    ThemeTokenMeta { token: ThemeToken::UserFg, key: "user_fg", label: "User Prompt Text", group: ThemeGroup::Surfaces, allows_reset: true, contrast_against: Some(ThemeToken::UserBg) },
+    ThemeTokenMeta { token: ThemeToken::UserBg, key: "user_bg", label: "User Prompt Bg", group: ThemeGroup::Surfaces, allows_reset: true, contrast_against: Some(ThemeToken::UserFg) },
+    ThemeTokenMeta { token: ThemeToken::UserBorder, key: "user_border", label: "User Prompt Rail", group: ThemeGroup::Surfaces, allows_reset: false, contrast_against: Some(ThemeToken::UserBg) },
+    ThemeTokenMeta { token: ThemeToken::SelBg, key: "sel_bg", label: "Selection Bg", group: ThemeGroup::Surfaces, allows_reset: true, contrast_against: Some(ThemeToken::SurfaceFg) },
+    ThemeTokenMeta { token: ThemeToken::KeyBg, key: "key_bg", label: "Keycap Bg", group: ThemeGroup::Surfaces, allows_reset: true, contrast_against: Some(ThemeToken::SurfaceFg) },
+    // Cards (Tools & Thinking)
+    ThemeTokenMeta { token: ThemeToken::ToolBorder, key: "tool_border", label: "Tool Card Rail", group: ThemeGroup::Cards, allows_reset: false, contrast_against: Some(ThemeToken::ToolBg) },
+    ThemeTokenMeta { token: ThemeToken::ToolBg, key: "tool_bg", label: "Tool Card Bg", group: ThemeGroup::Cards, allows_reset: true, contrast_against: Some(ThemeToken::SurfaceFg) },
+    ThemeTokenMeta { token: ThemeToken::ToolAccent, key: "tool_accent", label: "Tool Badge Accent", group: ThemeGroup::Cards, allows_reset: false, contrast_against: Some(ThemeToken::ToolBg) },
+    ThemeTokenMeta { token: ThemeToken::ThinkBorder, key: "think_border", label: "Thinking Rail", group: ThemeGroup::Cards, allows_reset: false, contrast_against: Some(ThemeToken::ThinkBg) },
+    ThemeTokenMeta { token: ThemeToken::ThinkFg, key: "think_fg", label: "Thinking Text", group: ThemeGroup::Cards, allows_reset: false, contrast_against: Some(ThemeToken::ThinkBg) },
+    ThemeTokenMeta { token: ThemeToken::ThinkBg, key: "think_bg", label: "Thinking Bg", group: ThemeGroup::Cards, allows_reset: true, contrast_against: Some(ThemeToken::ThinkFg) },
+    // Code & Diff
+    ThemeTokenMeta { token: ThemeToken::CodeFg, key: "code_fg", label: "Inline Code Text", group: ThemeGroup::Diff, allows_reset: false, contrast_against: Some(ThemeToken::CodeBg) },
+    ThemeTokenMeta { token: ThemeToken::CodeBg, key: "code_bg", label: "Code Block Bg", group: ThemeGroup::Diff, allows_reset: true, contrast_against: Some(ThemeToken::SynPlain) },
+    ThemeTokenMeta { token: ThemeToken::DiffAddBg, key: "diff_add_bg", label: "Diff Added Bg", group: ThemeGroup::Diff, allows_reset: true, contrast_against: Some(ThemeToken::Ok) },
+    ThemeTokenMeta { token: ThemeToken::DiffDelBg, key: "diff_del_bg", label: "Diff Removed Bg", group: ThemeGroup::Diff, allows_reset: true, contrast_against: Some(ThemeToken::Err) },
+    ThemeTokenMeta { token: ThemeToken::ErrBg, key: "err_bg", label: "Error Banner Bg", group: ThemeGroup::Diff, allows_reset: true, contrast_against: Some(ThemeToken::Err) },
+    // Syntax Highlighting
+    ThemeTokenMeta { token: ThemeToken::SynPlain, key: "syn_plain", label: "Plain Code", group: ThemeGroup::Syntax, allows_reset: false, contrast_against: Some(ThemeToken::CodeBg) },
+    ThemeTokenMeta { token: ThemeToken::SynKw, key: "syn_kw", label: "Keywords", group: ThemeGroup::Syntax, allows_reset: false, contrast_against: Some(ThemeToken::CodeBg) },
+    ThemeTokenMeta { token: ThemeToken::SynType, key: "syn_type", label: "Types", group: ThemeGroup::Syntax, allows_reset: false, contrast_against: Some(ThemeToken::CodeBg) },
+    ThemeTokenMeta { token: ThemeToken::SynStr, key: "syn_str", label: "Strings", group: ThemeGroup::Syntax, allows_reset: false, contrast_against: Some(ThemeToken::CodeBg) },
+    ThemeTokenMeta { token: ThemeToken::SynNum, key: "syn_num", label: "Numbers", group: ThemeGroup::Syntax, allows_reset: false, contrast_against: Some(ThemeToken::CodeBg) },
+    ThemeTokenMeta { token: ThemeToken::SynComment, key: "syn_comment", label: "Comments", group: ThemeGroup::Syntax, allows_reset: false, contrast_against: Some(ThemeToken::CodeBg) },
+    ThemeTokenMeta { token: ThemeToken::SynMacro, key: "syn_macro", label: "Macros & Attrs", group: ThemeGroup::Syntax, allows_reset: false, contrast_against: Some(ThemeToken::CodeBg) },
+    ThemeTokenMeta { token: ThemeToken::SynDel, key: "syn_del", label: "Deleted / Danger", group: ThemeGroup::Syntax, allows_reset: false, contrast_against: Some(ThemeToken::CodeBg) },
+];
+
+pub fn tokens_in_group(group: ThemeGroup) -> impl Iterator<Item = &'static ThemeTokenMeta> {
+    THEME_TOKENS.iter().filter(move |m| m.group == group)
+}
+
+impl Theme {
+    pub const fn get(&self, token: ThemeToken) -> Color {
+        match token {
+            ThemeToken::Accent => self.accent,
+            ThemeToken::AccentAlt => self.accent_alt,
+            ThemeToken::Branch => self.branch,
+            ThemeToken::Muted => self.muted,
+            ThemeToken::BorderSubtle => self.border_subtle,
+            ThemeToken::BorderFocus => self.border_focus,
+            ThemeToken::Ok => self.ok,
+            ThemeToken::Warn => self.warn,
+            ThemeToken::Err => self.err,
+            ThemeToken::CodeFg => self.code_fg,
+            ThemeToken::TextFg => self.text_fg,
+            ThemeToken::SurfaceFg => self.surface_fg,
+            ThemeToken::UserFg => self.user_fg,
+            ThemeToken::UserBg => self.user_bg,
+            ThemeToken::UserBorder => self.user_border,
+            ThemeToken::SurfaceBg => self.surface_bg,
+            ThemeToken::ToolBorder => self.tool_border,
+            ThemeToken::ToolBg => self.tool_bg,
+            ThemeToken::ToolAccent => self.tool_accent,
+            ThemeToken::ThinkBorder => self.think_border,
+            ThemeToken::ThinkFg => self.think_fg,
+            ThemeToken::ThinkBg => self.think_bg,
+            ThemeToken::SelBg => self.sel_bg,
+            ThemeToken::KeyBg => self.key_bg,
+            ThemeToken::CodeBg => self.code_bg,
+            ThemeToken::DiffAddBg => self.diff_add_bg,
+            ThemeToken::DiffDelBg => self.diff_del_bg,
+            ThemeToken::ErrBg => self.err_bg,
+            ThemeToken::BadgeFg => self.badge_fg,
+            ThemeToken::SynPlain => self.syn_plain,
+            ThemeToken::SynKw => self.syn_kw,
+            ThemeToken::SynType => self.syn_type,
+            ThemeToken::SynStr => self.syn_str,
+            ThemeToken::SynNum => self.syn_num,
+            ThemeToken::SynComment => self.syn_comment,
+            ThemeToken::SynMacro => self.syn_macro,
+            ThemeToken::SynDel => self.syn_del,
+        }
+    }
+
+    pub fn set(&mut self, token: ThemeToken, color: Color) {
+        match token {
+            ThemeToken::Accent => self.accent = color,
+            ThemeToken::AccentAlt => self.accent_alt = color,
+            ThemeToken::Branch => self.branch = color,
+            ThemeToken::Muted => self.muted = color,
+            ThemeToken::BorderSubtle => self.border_subtle = color,
+            ThemeToken::BorderFocus => self.border_focus = color,
+            ThemeToken::Ok => self.ok = color,
+            ThemeToken::Warn => self.warn = color,
+            ThemeToken::Err => self.err = color,
+            ThemeToken::CodeFg => self.code_fg = color,
+            ThemeToken::TextFg => self.text_fg = color,
+            ThemeToken::SurfaceFg => self.surface_fg = color,
+            ThemeToken::UserFg => self.user_fg = color,
+            ThemeToken::UserBg => self.user_bg = color,
+            ThemeToken::UserBorder => self.user_border = color,
+            ThemeToken::SurfaceBg => self.surface_bg = color,
+            ThemeToken::ToolBorder => self.tool_border = color,
+            ThemeToken::ToolBg => self.tool_bg = color,
+            ThemeToken::ToolAccent => self.tool_accent = color,
+            ThemeToken::ThinkBorder => self.think_border = color,
+            ThemeToken::ThinkFg => self.think_fg = color,
+            ThemeToken::ThinkBg => self.think_bg = color,
+            ThemeToken::SelBg => self.sel_bg = color,
+            ThemeToken::KeyBg => self.key_bg = color,
+            ThemeToken::CodeBg => self.code_bg = color,
+            ThemeToken::DiffAddBg => self.diff_add_bg = color,
+            ThemeToken::DiffDelBg => self.diff_del_bg = color,
+            ThemeToken::ErrBg => self.err_bg = color,
+            ThemeToken::BadgeFg => self.badge_fg = color,
+            ThemeToken::SynPlain => self.syn_plain = color,
+            ThemeToken::SynKw => self.syn_kw = color,
+            ThemeToken::SynType => self.syn_type = color,
+            ThemeToken::SynStr => self.syn_str = color,
+            ThemeToken::SynNum => self.syn_num = color,
+            ThemeToken::SynComment => self.syn_comment = color,
+            ThemeToken::SynMacro => self.syn_macro = color,
+            ThemeToken::SynDel => self.syn_del = color,
+        }
+    }
+}
+
+pub fn format_color(c: Color) -> String {
+    match c {
+        Color::Rgb(r, g, b) => format!("#{r:02X}{g:02X}{b:02X}"),
+        Color::Reset => "reset".into(),
+        Color::Black => "black".into(),
+        Color::Red => "red".into(),
+        Color::Green => "green".into(),
+        Color::Yellow => "yellow".into(),
+        Color::Blue => "blue".into(),
+        Color::Magenta => "magenta".into(),
+        Color::Cyan => "cyan".into(),
+        Color::Gray => "gray".into(),
+        Color::DarkGray => "darkgray".into(),
+        Color::LightRed => "lightred".into(),
+        Color::LightGreen => "lightgreen".into(),
+        Color::LightYellow => "lightyellow".into(),
+        Color::LightBlue => "lightblue".into(),
+        Color::LightMagenta => "lightmagenta".into(),
+        Color::LightCyan => "lightcyan".into(),
+        Color::White => "white".into(),
+        Color::Indexed(n) => format!("ansi:{n}"),
+    }
+}
+
+pub fn parse_color(raw: &str) -> Option<Color> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "reset" | "default" | "transparent" | "none" => return Some(Color::Reset),
+        "black" => return Some(Color::Black),
+        "red" => return Some(Color::Red),
+        "green" => return Some(Color::Green),
+        "yellow" => return Some(Color::Yellow),
+        "blue" => return Some(Color::Blue),
+        "magenta" => return Some(Color::Magenta),
+        "cyan" => return Some(Color::Cyan),
+        "gray" | "grey" => return Some(Color::Gray),
+        "darkgray" | "darkgrey" | "dark_gray" => return Some(Color::DarkGray),
+        "lightred" | "light_red" => return Some(Color::LightRed),
+        "lightgreen" | "light_green" => return Some(Color::LightGreen),
+        "lightyellow" | "light_yellow" => return Some(Color::LightYellow),
+        "lightblue" | "light_blue" => return Some(Color::LightBlue),
+        "lightmagenta" | "light_magenta" => return Some(Color::LightMagenta),
+        "lightcyan" | "light_cyan" => return Some(Color::LightCyan),
+        "white" => return Some(Color::White),
+        _ => {}
+    }
+    if let Some(idx) = lower.strip_prefix("ansi:") {
+        return idx.parse::<u8>().ok().map(Color::Indexed);
+    }
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some(Color::Rgb(r, g, b));
+    }
+    if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+        let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+        let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+        return Some(Color::Rgb(r, g, b));
+    }
+    None
+}
+
+pub fn color_to_rgb(c: Color) -> Option<(u8, u8, u8)> {
+    match c {
+        Color::Rgb(r, g, b) => Some((r, g, b)),
+        Color::Black => Some((0, 0, 0)),
+        Color::Red => Some((205, 49, 49)),
+        Color::Green => Some((13, 188, 121)),
+        Color::Yellow => Some((229, 229, 16)),
+        Color::Blue => Some((36, 114, 200)),
+        Color::Magenta => Some((188, 63, 188)),
+        Color::Cyan => Some((17, 168, 205)),
+        Color::Gray => Some((204, 204, 204)),
+        Color::DarkGray => Some((118, 118, 118)),
+        Color::LightRed => Some((241, 76, 76)),
+        Color::LightGreen => Some((35, 209, 139)),
+        Color::LightYellow => Some((245, 245, 67)),
+        Color::LightBlue => Some((59, 142, 234)),
+        Color::LightMagenta => Some((214, 112, 214)),
+        Color::LightCyan => Some((41, 184, 219)),
+        Color::White => Some((255, 255, 255)),
+        Color::Reset | Color::Indexed(_) => None,
+    }
+}
+
+/// Converts sRGB `(0..=255)` to `(hue 0..360, sat 0..=100, light 0..=100)`.
+pub fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
+    let rf = f32::from(r) / 255.0;
+    let gf = f32::from(g) / 255.0;
+    let bf = f32::from(b) / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d < 1e-6 {
+        return (0, 0, (l * 100.0).round().clamp(0.0, 100.0) as u8);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let mut h = if (max - rf).abs() < 1e-6 {
+        (gf - bf) / d + if gf < bf { 6.0 } else { 0.0 }
+    } else if (max - gf).abs() < 1e-6 {
+        (bf - rf) / d + 2.0
+    } else {
+        (rf - gf) / d + 4.0
+    };
+    h *= 60.0;
+    (
+        (h.round() as i32).rem_euclid(360) as u16,
+        (s * 100.0).round().clamp(0.0, 100.0) as u8,
+        (l * 100.0).round().clamp(0.0, 100.0) as u8,
+    )
+}
+
+/// Converts `(hue 0..360, sat 0..=100, light 0..=100)` back to sRGB `(0..=255)`.
+pub fn hsl_to_rgb(h: u16, s: u8, l: u8) -> (u8, u8, u8) {
+    let hf = f32::from(h % 360) / 360.0;
+    let sf = f32::from(s.min(100)) / 100.0;
+    let lf = f32::from(l.min(100)) / 100.0;
+    if sf < 1e-6 {
+        let v = (lf * 255.0).round().clamp(0.0, 255.0) as u8;
+        return (v, v, v);
+    }
+    let q = if lf < 0.5 {
+        lf * (1.0 + sf)
+    } else {
+        lf + sf - lf * sf
+    };
+    let p = 2.0 * lf - q;
+    let hue_to_rgb = |mut t: f32| -> f32 {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    let to_u8 = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+    (
+        to_u8(hue_to_rgb(hf + 1.0 / 3.0)),
+        to_u8(hue_to_rgb(hf)),
+        to_u8(hue_to_rgb(hf - 1.0 / 3.0)),
+    )
+}
+
+/// Computes WCAG 2.1 contrast ratio (`1.0..=21.0`) between two sRGB colors.
+pub fn wcag_contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f32 {
+    let lum = |(r, g, b): (u8, u8, u8)| -> f32 {
+        let lin = |c: u8| -> f32 {
+            let s = f32::from(c) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    };
+    let l1 = lum(a);
+    let l2 = lum(b);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
 }

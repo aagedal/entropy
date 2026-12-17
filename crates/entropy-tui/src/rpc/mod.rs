@@ -194,7 +194,7 @@ enum InternalEvent {
     },
     McpReady {
         generation: u64,
-        manager: Arc<McpManager>,
+        manager: Option<Arc<McpManager>>,
     },
     AsyncOpDone,
 }
@@ -500,7 +500,7 @@ where
                     }
                     InternalEvent::McpReady { generation, manager } => {
                         if mcp_sync_gen.load(Ordering::Acquire) == generation {
-                            mcp_manager = Some(manager);
+                            mcp_manager = manager;
                             mcp_pending = None;
                         }
                     }
@@ -635,6 +635,7 @@ where
                             &cfg.workspace_root,
                             &cfg.config,
                             cfg.sandbox,
+                            cfg.capabilities.bash,
                         );
                         match spawn_rpc_turn(
                             &project_name,
@@ -719,6 +720,7 @@ where
                             &cfg.workspace_root,
                             &cfg.config,
                             cfg.sandbox,
+                            cfg.capabilities.bash,
                         );
                         match spawn_rpc_turn(
                             &project_name,
@@ -1184,8 +1186,9 @@ where
                             write_err(&writer, req_id, err).await;
                             continue;
                         }
-                        redo_checkpoints.clear();
-                        persistent_runner = None;
+                        let prev_messages = chat.messages.clone();
+                        let prev_compaction = chat.compaction.clone();
+                        let prev_prune_state = chat.prune_state.clone();
                         chat.messages.truncate(target);
                         if chat
                             .compaction
@@ -1195,11 +1198,17 @@ where
                             chat.compaction = None;
                         }
                         chat.prune_state = Default::default();
-                        sessions.file_tracker().clear();
                         if let Err(e) = cfg.store.save(&mut chat) {
+                            chat.messages = prev_messages;
+                            chat.compaction = prev_compaction;
+                            chat.prune_state = prev_prune_state;
+                            let _ = cfg.store.save_checkpoints(&project_id, &chat.id, &checkpoints);
                             write_err(&writer, req_id, format!("rewind save failed: {e:#}")).await;
                             continue;
                         }
+                        redo_checkpoints.clear();
+                        persistent_runner = None;
+                        sessions.file_tracker().clear();
                         let _ = cfg.store.save_checkpoints(&project_id, &chat.id, &checkpoints);
                         write_ok(
                             &writer,
@@ -1734,8 +1743,9 @@ fn rpc_persistent_runner(
     workspace_root: &Path,
     config: &EntropyConfig,
     sandbox: SandboxMode,
+    bash_enabled: bool,
 ) -> Option<Arc<dyn entropy::CommandRunner>> {
-    if config.persistent_shell != Some(true) {
+    if !bash_enabled || config.persistent_shell != Some(true) {
         return None;
     }
     if let Some((mode, runner)) = slot
@@ -1898,15 +1908,15 @@ fn sync_rpc_mcp_manager(
         )));
         let tx = internal_tx.clone();
         tokio::spawn(async move {
-            if let Ok(mgr) = tokio::time::timeout(
+            let mgr = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
                 McpManager::connect_all(&next, &workspace_root),
             )
             .await
-                && sync_gen.load(Ordering::Acquire) == generation
-            {
-                let mgr = Arc::new(mgr);
-                let _ = mcp_watch_tx.send(Some(mgr.clone()));
+            .ok()
+            .map(Arc::new);
+            if sync_gen.load(Ordering::Acquire) == generation {
+                let _ = mcp_watch_tx.send(mgr.clone());
                 let _ = tx.send(InternalEvent::McpReady {
                     generation,
                     manager: mgr,

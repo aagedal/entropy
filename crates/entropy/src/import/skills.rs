@@ -1488,13 +1488,27 @@ pub fn filter_skill_imports(report: &mut SkillImportReport, only: &[String]) {
     if only.is_empty() {
         return;
     }
-    let wanted: Vec<String> = only
+    let raw_terms: Vec<&str> = only
         .iter()
         .flat_map(|s| s.split(','))
-        .map(slugify)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if raw_terms.is_empty() {
+        return;
+    }
+    let wanted: Vec<String> = raw_terms
+        .iter()
+        .map(|s| slugify(s))
         .filter(|s| !s.is_empty())
         .collect();
     if wanted.is_empty() {
+        report.skills.clear();
+        for term in raw_terms {
+            report.warnings.push(format!(
+                "requested skill `{term}` was not found in the scanned source(s)"
+            ));
+        }
         return;
     }
     report.skills.retain(|skill| wanted.contains(&skill.slug));
@@ -3638,5 +3652,29 @@ mod tests {
         assert_eq!(imported.slug, direct.name);
         assert_eq!(imported.description, "First Second");
         assert_eq!(direct.description, "First Second");
+    }
+
+    #[test]
+    fn filter_skill_imports_rejects_punctuation_only_filter_instead_of_importing_all() {
+        let mut report = SkillImportReport {
+            scanned_locations: vec![],
+            skills: vec![ImportedSkill {
+                slug: "deploy".into(),
+                description: "Deploy".into(),
+                instructions: "Run deploy.".into(),
+                source: "claude".into(),
+                format: ImportedSkillFormat::SkillDir,
+                origin_path: PathBuf::from("/tmp/deploy/SKILL.md"),
+                source_dir: None,
+                support_files: vec![],
+                workspace_scoped: true,
+                adaptation_hints: vec![],
+                adapted: false,
+            }],
+            warnings: vec![],
+        };
+        filter_skill_imports(&mut report, &["!!!".to_string()]);
+        assert!(report.skills.is_empty());
+        assert!(!report.warnings.is_empty());
     }
 }

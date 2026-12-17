@@ -361,7 +361,74 @@ async fn main() -> anyhow::Result<()> {
             target_version,
             force: cli.force_update,
         };
-        let outcome = entropy::perform_update(&opts).await?;
+        use std::io::IsTerminal as _;
+        let show_progress = cli.output != OutputFormat::Jsonl;
+        let stderr_tty = std::io::stderr().is_terminal();
+        let dl_started = std::sync::Mutex::new(None::<Instant>);
+        let outcome = if show_progress {
+            let res = entropy::perform_update_with_progress(&opts, |progress| {
+                use std::io::Write as _;
+                let mut err = std::io::stderr();
+                let line = match progress {
+                    entropy::UpdateProgress::FetchingMetadata { target } => match target {
+                        Some(t) => format!("[1/5] Checking release {t}..."),
+                        None => "[1/5] Checking latest GitHub release...".to_string(),
+                    },
+                    entropy::UpdateProgress::FetchingChecksums { tag } => {
+                        format!("[2/5] Fetching SHA256SUMS.txt for {tag}...")
+                    }
+                    entropy::UpdateProgress::Downloading {
+                        tag,
+                        downloaded_bytes,
+                        total_bytes,
+                        ..
+                    } => {
+                        let mut guard = dl_started.lock().unwrap_or_else(|e| e.into_inner());
+                        let start = *guard.get_or_insert_with(Instant::now);
+                        let secs = start.elapsed().as_secs_f64();
+                        let speed = if secs >= 0.05 && downloaded_bytes > 0 {
+                            format!(" · {:.1} MB/s", (downloaded_bytes as f64 / 1_048_576.0) / secs)
+                        } else {
+                            String::new()
+                        };
+                        let dl_mb = downloaded_bytes as f64 / 1_048_576.0;
+                        if let Some(total) = total_bytes.filter(|&t| t > 0) {
+                            let pct = ((downloaded_bytes.saturating_mul(100)) / total).min(100);
+                            let filled = ((pct as usize) * 20) / 100;
+                            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
+                            let tot_mb = total as f64 / 1_048_576.0;
+                            format!(
+                                "[3/5] Downloading {tag} [{bar}] {pct:>3}% ({dl_mb:.1}/{tot_mb:.1} MB{speed})"
+                            )
+                        } else {
+                            format!("[3/5] Downloading {tag} ({dl_mb:.1} MB{speed})")
+                        }
+                    }
+                    entropy::UpdateProgress::VerifyingChecksum { tag } => {
+                        format!("[4/5] Verifying SHA-256 checksum for {tag}...")
+                    }
+                    entropy::UpdateProgress::Installing { tag } => {
+                        format!("[5/5] Extracting and installing {tag}...")
+                    }
+                };
+                if stderr_tty {
+                    let _ = write!(err, "\r\x1b[2K{line}");
+                    let _ = err.flush();
+                } else {
+                    let _ = writeln!(err, "{line}");
+                }
+            })
+            .await;
+            if stderr_tty {
+                use std::io::Write as _;
+                let mut err = std::io::stderr();
+                let _ = write!(err, "\r\x1b[2K");
+                let _ = err.flush();
+            }
+            res?
+        } else {
+            entropy::perform_update(&opts).await?
+        };
         if cli.output == OutputFormat::Jsonl {
             println!("{}", serde_json::to_string(&outcome)?);
         } else {
@@ -567,7 +634,9 @@ async fn main() -> anyhow::Result<()> {
     );
     let config_warnings = loaded.warnings;
     let mut config = loaded.config;
-    // Apply persisted TUI theme choice unless overridden by `ENTROPY_THEME` or `NO_COLOR`.
+    // Load any custom themes from `~/.config/entropy/themes/` and apply persisted theme choice
+    // unless overridden by `ENTROPY_THEME` or `NO_COLOR`.
+    crate::ui::reload_custom_themes();
     if std::env::var_os("ENTROPY_THEME").is_none()
         && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
         && let Some(saved_theme) = config.theme.as_deref()
@@ -1579,7 +1648,6 @@ async fn tui_event_loop<W: io::Write>(
     welcome_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut term_signals = TermSignals::install();
     let mut resize_signal = ResizeSignal::install();
-    let mut last_screen_buffer: Option<ratatui::buffer::Buffer> = None;
     let mut ws_refresh_in_flight = false;
     let mut ws_refresh_dirty = false;
 
@@ -1731,13 +1799,7 @@ async fn tui_event_loop<W: io::Write>(
                     flush_inline_messages(terminal, &mut state)?;
                 }
                 let _ = queue!(terminal.backend_mut(), BeginSynchronizedUpdate);
-                let draw_res = terminal.draw(|f| ui::draw(f, &state)).map(|completed| {
-                    if state.overlay.is_some() && state.screen_selection.is_some() {
-                        last_screen_buffer = Some(completed.buffer.clone());
-                    } else if state.overlay.is_none() {
-                        last_screen_buffer = None;
-                    }
-                });
+                let draw_res = terminal.draw(|f| ui::draw(f, &state)).map(|_| ());
                 let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
                 draw_res?;
                 dirty = false;
@@ -1767,6 +1829,7 @@ async fn tui_event_loop<W: io::Write>(
             && last_user_interaction.elapsed() < WELCOME_IDLE_PAUSE;
         let needs_animation = state.busy
             || state.connection.connecting
+            || state.update_in_progress
             || welcome_animating
             || state.queued_prompt.is_some()
             || !state.queued_turn_items.is_empty()
@@ -1886,11 +1949,28 @@ async fn tui_event_loop<W: io::Write>(
                                     urgent_draw = true;
                                 }
                                 MouseEffect::CopyScreenSelection => {
-                                    if let Some(sel) = state.screen_selection
-                                        && let Some(buf) = last_screen_buffer.as_ref()
-                                        && let Some(text) = ui::extract_screen_selection(buf, sel)
-                                    {
-                                        copy_text_to_clipboard(&mut state, "selection", &text);
+                                    if let Some(sel) = state.screen_selection {
+                                        let mut extracted: Option<String> = None;
+                                        let _ = queue!(
+                                            terminal.backend_mut(),
+                                            BeginSynchronizedUpdate
+                                        );
+                                        let draw_res =
+                                            terminal.draw(|f| ui::draw(f, &state)).map(|completed| {
+                                                extracted = ui::extract_screen_selection(
+                                                    completed.buffer,
+                                                    sel,
+                                                );
+                                            });
+                                        let _ = execute!(
+                                            terminal.backend_mut(),
+                                            EndSynchronizedUpdate
+                                        );
+                                        draw_res?;
+                                        last_draw_at = Instant::now();
+                                        if let Some(text) = extracted {
+                                            copy_text_to_clipboard(&mut state, "selection", &text);
+                                        }
                                     }
                                     dirty = true;
                                     urgent_draw = true;
@@ -1950,7 +2030,10 @@ async fn tui_event_loop<W: io::Write>(
                                     | entropy::HarnessEvent::ToolOutput { .. },
                                 ..
                             }
-                            | TuiEvent::Subagent(entropy::SubagentEvent::LiveText { .. })
+                            | TuiEvent::Subagent(
+                                entropy::SubagentEvent::LiveText { .. }
+                                    | entropy::SubagentEvent::LiveThinking { .. },
+                            )
                     )
                 };
                 if !is_streaming_chunk(&ev) {

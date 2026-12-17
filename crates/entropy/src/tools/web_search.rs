@@ -290,11 +290,11 @@ fn select_http_client(
     allow_private: bool,
 ) -> Result<&'static reqwest::Client, String> {
     validate_url_target(url, allow_private)?;
-    Ok(if allow_private {
+    if allow_private {
         direct_http_client()
     } else {
         ssrf_safe_http_client()
-    })
+    }
 }
 
 fn format_request_error(label: &str, err: &reqwest::Error) -> String {

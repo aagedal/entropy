@@ -662,35 +662,51 @@ pub fn completions_url(base_url: &str) -> String {
 /// root (or preserves an explicit `:streamGenerateContent`/`:generateContent` URL verbatim).
 pub fn endpoint_url(base_url: &str, wire: WireProtocol) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
-    let path_part = trimmed.split('?').next().unwrap_or(trimmed).trim_end_matches('/');
+    let (raw_path, raw_query) = match trimmed.split_once('?') {
+        Some((p, q)) => (p.trim_end_matches('/'), (!q.is_empty()).then_some(q)),
+        None => (trimmed, None),
+    };
+    let append_query = |url: String| match raw_query {
+        Some(q) => format!("{url}?{q}"),
+        None => url,
+    };
     match wire {
         WireProtocol::OpenAiCompletions => {
-            if path_part.ends_with("/chat/completions") {
+            if raw_path.ends_with("/chat/completions") {
                 trimmed.to_string()
             } else {
-                format!("{}/chat/completions", strip_explicit_endpoint_root(trimmed))
+                append_query(format!(
+                    "{}/chat/completions",
+                    strip_explicit_endpoint_root(trimmed)
+                ))
             }
         }
         WireProtocol::AnthropicMessages => {
-            if path_part.ends_with("/messages") {
+            if raw_path.ends_with("/messages") {
                 trimmed.to_string()
             } else {
-                format!("{}/messages", strip_explicit_endpoint_root(trimmed))
+                append_query(format!(
+                    "{}/messages",
+                    strip_explicit_endpoint_root(trimmed)
+                ))
             }
         }
         WireProtocol::OpenAiResponses => {
-            if path_part.ends_with("/responses") {
+            if raw_path.ends_with("/responses") {
                 trimmed.to_string()
             } else {
-                format!("{}/responses", strip_explicit_endpoint_root(trimmed))
+                append_query(format!(
+                    "{}/responses",
+                    strip_explicit_endpoint_root(trimmed)
+                ))
             }
         }
         WireProtocol::GoogleGenAi => {
-            let lower = path_part.to_ascii_lowercase();
+            let lower = raw_path.to_ascii_lowercase();
             if lower.ends_with(":streamgeneratecontent") || lower.ends_with(":generatecontent") {
                 trimmed.to_string()
             } else {
-                strip_explicit_endpoint_root(trimmed)
+                append_query(strip_explicit_endpoint_root(trimmed))
             }
         }
     }
@@ -1732,6 +1748,13 @@ mod tests {
         assert_eq!(
             models_url("https://generativelanguage.googleapis.com/v1beta"),
             "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
+        );
+        assert_eq!(
+            endpoint_url(
+                "https://res.openai.azure.com/openai/deployments/gpt4?api-version=2024-06-01",
+                WireProtocol::OpenAiCompletions
+            ),
+            "https://res.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"
         );
     }
 }
