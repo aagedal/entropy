@@ -1670,6 +1670,10 @@ impl AppState {
         let mut contains_matches = Vec::new();
 
         for &(name, hint, desc, needs_arg) in BUILTIN_SLASH_COMMANDS {
+            let is_prefix = query.is_empty() || name.starts_with(&query);
+            if !is_prefix && !name.contains(&query) && !desc.to_ascii_lowercase().contains(&query) {
+                continue;
+            }
             let item = SlashSuggestion {
                 insert: if needs_arg {
                     format!("/{name} ")
@@ -1682,14 +1686,22 @@ impl AppState {
                 badge: None,
                 needs_more_input: needs_arg,
             };
-            if query.is_empty() || name.starts_with(&query) {
+            if is_prefix {
                 prefix_matches.push(item);
-            } else if name.contains(&query) || desc.to_ascii_lowercase().contains(&query) {
+            } else {
                 contains_matches.push(item);
             }
         }
 
         for skill in &self.skills {
+            let name_l = skill.name.to_ascii_lowercase();
+            let is_prefix = query.is_empty() || name_l.starts_with(&query);
+            if !is_prefix
+                && !name_l.contains(&query)
+                && !skill.description.to_ascii_lowercase().contains(&query)
+            {
+                continue;
+            }
             let item = SlashSuggestion {
                 insert: format!("/{} ", skill.name),
                 label: format!("/{}", skill.name),
@@ -1698,10 +1710,9 @@ impl AppState {
                 badge: Some(format!("Skill · {}", skill.scope.label())),
                 needs_more_input: false,
             };
-            let name_l = skill.name.to_ascii_lowercase();
-            if query.is_empty() || name_l.starts_with(&query) {
+            if is_prefix {
                 prefix_matches.push(item);
-            } else if name_l.contains(&query) || skill.description.to_ascii_lowercase().contains(&query) {
+            } else {
                 contains_matches.push(item);
             }
         }

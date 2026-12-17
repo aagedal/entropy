@@ -70,9 +70,9 @@ pub use context::{
     TokenCalibrator, parse_compaction_buffer, plan_compaction_for_budget,
 };
 pub use edit::{
-    EditMode, EditOutcome, EditSpec, HashlineEditSpec, MatchStrategy, apply_edit,
-    apply_hashline_edits, apply_multi_edit, format_hashline, line_content_hash, parse_hashline_ref,
-    unified_diff,
+    EditMode, EditOutcome, EditPreview, EditSpec, HashlineEditSpec, MAX_PREVIEW_FILE_BYTES,
+    MatchStrategy, apply_edit, apply_hashline_edits, apply_multi_edit, format_hashline,
+    line_content_hash, parse_hashline_ref, preview_edit_or_write, unified_diff,
 };
 pub use engine::{
     ApprovalPolicy, DoomLoopGuard, EventSink, GOAL_MAX_STEPS, HandoffResult, HarnessEvent,
@@ -142,7 +142,8 @@ pub use subagent::{
     DEFAULT_LOCAL_SUBAGENT_STEPS, DefaultSubagentHandler, MAX_SUBAGENT_STEPS, SubagentBudget, SubagentCapabilities,
     SubagentEvent, SubagentMode, SubagentObserver, SubagentPersistence, SubagentRequest,
     WorktreePatchInfo, build_oracle_request, build_review_request, discard_worktree_patch,
-    extract_worktree_patch_path, is_worktree_patch_file, list_worktree_patches, run_subagent_loop,
+    extract_worktree_patch_path, is_worktree_patch_file, list_worktree_patches,
+    resolve_worktree_patch, run_subagent_loop,
     run_subagent_loop_with_budget, run_subagent_loop_with_capabilities,
     run_subagent_loop_with_options,
 };
@@ -173,3 +174,17 @@ pub use update::{
     is_update_check_disabled_by_env, normalize_release_tag, parse_semver, parse_sha256sums,
     perform_update, perform_update_with_endpoints, verify_executable_magic,
 };
+
+/// Resolves only once `*rx` becomes `true`. Never treats a dropped sender (`RecvError`) as cancel,
+/// and drops any `watch::Ref` guard before awaiting so callers remain `Send`.
+pub(crate) async fn wait_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}

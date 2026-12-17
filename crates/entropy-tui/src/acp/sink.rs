@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use entropy::{
-    EditSpec, EventSink, HarnessEvent, SessionManager, TaskItem, apply_edit, apply_multi_edit,
-    extract_bash_command, suggest_command_prefix,
+    EventSink, HarnessEvent, SessionManager, TaskItem, extract_bash_command,
+    preview_edit_or_write, suggest_command_prefix,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -828,152 +828,13 @@ fn build_acp_diff_content_with_cache(
     args: &Value,
     virtual_files: Option<&mut HashMap<PathBuf, String>>,
 ) -> Option<Value> {
-    if !matches!(name, "edit" | "write") {
-        return None;
-    }
-    let raw_path = args.get("path").and_then(Value::as_str)?.trim();
-    if raw_path.is_empty() {
-        return None;
-    }
-    let resolved = {
-        let p = PathBuf::from(raw_path);
-        if p.is_absolute() { p } else { cwd.join(p) }
-    };
-    // Enforce workspace containment before reading disk so a prompt-injected tool call targeting
-    // `/etc/passwd` or `~/.ssh/id_rsa` can never exfiltrate file contents in a permission preview.
-    let ws_canon = std::fs::canonicalize(cwd).ok()?;
-    let target_inside_ws = if let Ok(canon) = std::fs::canonicalize(&resolved) {
-        canon.starts_with(&ws_canon)
-    } else {
-        // Non-existent file (e.g. `write` creating a new file): verify nearest existing ancestor
-        // stays inside `ws_canon` and there is no `..` escape.
-        let mut ancestor = resolved.clone();
-        while !ancestor.exists() {
-            if !ancestor.pop() {
-                break;
-            }
-        }
-        let has_parent_dir = Path::new(raw_path)
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir));
-        !has_parent_dir
-            && std::fs::canonicalize(&ancestor).is_ok_and(|c| c.starts_with(&ws_canon))
-    };
-    if !target_inside_ws {
-        return None;
-    }
-    let cache_key = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
-    let existing = virtual_files
-        .as_deref()
-        .and_then(|cache| cache.get(&cache_key).cloned())
-        .or_else(|| {
-            std::fs::metadata(&resolved)
-                .ok()
-                .filter(|m| m.is_file() && m.len() <= MAX_DIFF_PREVIEW_BYTES)
-                .and_then(|_| std::fs::read_to_string(&resolved).ok())
-        });
-
-    match name {
-        "write" => {
-            let new_text = args.get("content").and_then(Value::as_str)?;
-            let append = args.get("append").and_then(Value::as_bool).unwrap_or(false);
-            let final_text = if append {
-                match &existing {
-                    Some(prev) => format!("{prev}{new_text}"),
-                    None => new_text.to_string(),
-                }
-            } else {
-                new_text.to_string()
-            };
-            if let Some(cache) = virtual_files
-                && (final_text.len() as u64) <= MAX_DIFF_PREVIEW_BYTES
-            {
-                cache.insert(cache_key, final_text.clone());
-            }
-            Some(json!({
-                "type": "diff",
-                "path": resolved.display().to_string(),
-                "oldText": existing,
-                "newText": final_text
-            }))
-        }
-        "edit" => {
-            if let Some(old_file) = existing {
-                let updated = if let Some(raw_edits) = args.get("edits").filter(|v| !v.is_null()) {
-                    let is_hashline_batch = raw_edits
-                        .as_array()
-                        .and_then(|arr| arr.first())
-                        .and_then(|first| first.get("start_ref"))
-                        .is_some();
-                    if is_hashline_batch {
-                        serde_json::from_value::<Vec<entropy::HashlineEditSpec>>(raw_edits.clone())
-                            .ok()
-                            .and_then(|specs| {
-                                entropy::apply_hashline_edits(raw_path, &old_file, &specs).ok()
-                            })
-                            .map(|o| o.updated)
-                    } else {
-                        serde_json::from_value::<Vec<EditSpec>>(raw_edits.clone())
-                            .ok()
-                            .and_then(|specs| apply_multi_edit(raw_path, &old_file, &specs).ok())
-                            .map(|o| o.updated)
-                    }
-                } else if let Some(start_ref) = args.get("start_ref").and_then(Value::as_str) {
-                    let spec = entropy::HashlineEditSpec {
-                        start_ref: start_ref.to_string(),
-                        end_ref: args
-                            .get("end_ref")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        new_string: args
-                            .get("new_string")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        after: args.get("after").and_then(Value::as_bool).unwrap_or(false),
-                    };
-                    entropy::apply_hashline_edits(raw_path, &old_file, &[spec])
-                        .ok()
-                        .map(|o| o.updated)
-                } else if let (Some(old_s), Some(new_s)) = (
-                    args.get("old_string").and_then(Value::as_str),
-                    args.get("new_string").and_then(Value::as_str),
-                ) {
-                    let all = args
-                        .get("replace_all")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    apply_edit(raw_path, &old_file, old_s, new_s, all)
-                        .ok()
-                        .map(|o| o.updated)
-                } else {
-                    None
-                };
-                if let Some(new_file) = updated {
-                    if let Some(cache) = virtual_files
-                        && (new_file.len() as u64) <= MAX_DIFF_PREVIEW_BYTES
-                    {
-                        cache.insert(cache_key, new_file.clone());
-                    }
-                    return Some(json!({
-                        "type": "diff",
-                        "path": resolved.display().to_string(),
-                        "oldText": old_file,
-                        "newText": new_file
-                    }));
-                }
-            }
-            let old_s = args.get("old_string").and_then(Value::as_str)?;
-            let new_s = args.get("new_string").and_then(Value::as_str)?;
-            Some(json!({
-                "type": "diff",
-                "path": resolved.display().to_string(),
-                "oldText": old_s,
-                "newText": new_s
-            }))
-        }
-        _ => None,
-    }
+    let preview = preview_edit_or_write(cwd, name, args, MAX_DIFF_PREVIEW_BYTES, virtual_files)?;
+    Some(json!({
+        "type": "diff",
+        "path": preview.resolved_path.display().to_string(),
+        "oldText": preview.old_text,
+        "newText": preview.new_text
+    }))
 }
 
 pub(super) fn acp_tool_kind(name: &str) -> &'static str {

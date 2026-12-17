@@ -72,6 +72,31 @@ pub enum ApprovalPolicy {
 }
 
 impl ApprovalPolicy {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "commands" | "cmd" => Some(Self::Commands),
+            "everything" | "all" => Some(Self::Everything),
+            "never" | "auto" | "yolo" => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Commands => "commands",
+            Self::Everything => "everything",
+            Self::Never => "never",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Commands => "ask:cmd",
+            Self::Everything => "ask:all",
+            Self::Never => "auto",
+        }
+    }
+
     pub fn asks(self, tool: &str) -> bool {
         match self {
             Self::Never => false,
@@ -470,7 +495,7 @@ pub trait SubagentHandler: Send + Sync {
 
 /// Endpoint and credentials for one model call (OpenAI Chat Completions, Anthropic Messages,
 /// OpenAI Responses, or Google GenAI — explicit `wire` takes precedence over URL inference).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ModelEndpoint {
     /// Full request endpoint URL (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, or Gemini base).
     pub completions_url: String,
@@ -493,6 +518,30 @@ pub struct ModelEndpoint {
     pub stream_idle_timeout_secs: Option<u64>,
     /// Optional sampling parameters (`temperature`, `top_p`) and provider-specific `extra_body` fields.
     pub request_overrides: crate::models::RequestOverrides,
+}
+
+impl std::fmt::Debug for ModelEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelEndpoint")
+            .field("completions_url", &self.completions_url)
+            .field(
+                "api_key",
+                &if self.api_key.trim().is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("model", &self.model)
+            .field("context_window", &self.context_window)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("first_step_effort", &self.first_step_effort)
+            .field("reasoning_summary", &self.reasoning_summary)
+            .field("wire", &self.wire)
+            .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
+            .field("request_overrides", &self.request_overrides)
+            .finish()
+    }
 }
 
 impl ModelEndpoint {

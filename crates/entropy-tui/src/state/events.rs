@@ -34,6 +34,14 @@ impl AppState {
                             if let Some(id) = c["id"].as_str() {
                                 self.tool_started_at.entry(id.to_string()).or_insert(now);
                             }
+                            if let Some(name) = c["function"]["name"].as_str() {
+                                if name == "subagent" {
+                                    self.turn_used_subagent = true;
+                                }
+                                if entropy::kind(name) != entropy::Kind::Reads || name == "subagent" {
+                                    self.turn_may_have_mutated_files = true;
+                                }
+                            }
                         }
                     } else if role == "tool"
                         && let Some(id) = message["tool_call_id"].as_str()
@@ -154,6 +162,8 @@ impl AppState {
                     if parent_chat != self.chat.id {
                         return;
                     }
+                    self.turn_used_subagent = true;
+                    self.turn_may_have_mutated_files = true;
                     if !self.subagent_order.contains(&id) {
                         if self.subagent_order.is_empty() {
                             // Wide-terminal Sub-agents sidebar may appear and narrow the transcript.
@@ -1017,6 +1027,9 @@ impl AppState {
                     self.queued_turn_items.clear();
                     self.pending_approval = None;
                     self.approval_feedback = None;
+                    let used_subagent = std::mem::take(&mut self.turn_used_subagent);
+                    self.last_turn_may_have_mutated_files =
+                        std::mem::take(&mut self.turn_may_have_mutated_files);
                     if let Some(ckpt) = checkpoint {
                         self.checkpoints.push(ckpt);
                         if self.checkpoints.len() > MAX_PERSISTED_CHECKPOINTS {
@@ -1024,11 +1037,21 @@ impl AppState {
                             self.checkpoints.drain(..excess);
                         }
                         self.redo_checkpoints.clear();
-                        let _ = self.store.save_checkpoints(
-                            &self.project_id,
-                            &self.chat.id,
-                            &self.checkpoints,
-                        );
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            let store = self.store.clone();
+                            let project_id = self.project_id.clone();
+                            let cid = self.chat.id.clone();
+                            let ckpts = self.checkpoints.clone();
+                            handle.spawn_blocking(move || {
+                                let _ = store.save_checkpoints(&project_id, &cid, &ckpts);
+                            });
+                        } else {
+                            let _ = self.store.save_checkpoints(
+                                &self.project_id,
+                                &self.chat.id,
+                                &self.checkpoints,
+                            );
+                        }
                     }
                     let reloaded_opt = finished_chat
                         .map(|boxed| *boxed)
@@ -1046,14 +1069,24 @@ impl AppState {
                         reloaded.session_completion_tokens = self.session_metrics.completion_tokens;
                         reloaded.session_cost_usd = cost;
                         if need_save {
-                            let _ = self.store.save(&mut reloaded);
+                            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                let store = self.store.clone();
+                                let mut to_save = reloaded.clone();
+                                handle.spawn_blocking(move || {
+                                    let _ = store.save(&mut to_save);
+                                });
+                            } else {
+                                let _ = self.store.save(&mut reloaded);
+                            }
                         }
                         let prev = std::mem::replace(&mut self.chat, reloaded);
                         self.transcript_cache
                             .borrow_mut()
                             .sync_after_reload(&prev.messages, &self.chat.messages);
                     }
-                    self.load_persisted_subagents();
+                    if used_subagent {
+                        self.load_persisted_subagents();
+                    }
                     if let Some(err) = error {
                         self.push_notice(err, true);
                     }

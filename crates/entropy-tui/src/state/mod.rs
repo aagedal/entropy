@@ -280,6 +280,14 @@ pub struct TranscriptSearchCache {
     pub per_notice_matches: Vec<Option<Vec<usize>>>,
     pub per_notice_gen: u64,
     pub per_notice_count: usize,
+    /// Incremental streaming prefix match caches so `Ctrl+F` during fast streaming scans only
+    /// newly committed prefix lines (`O(delta)`) instead of rescanning from line 0 every 50ms.
+    pub streaming_content_prefix_epoch: u64,
+    pub streaming_content_prefix_scanned: usize,
+    pub streaming_content_prefix_matches: Vec<usize>,
+    pub streaming_think_prefix_epoch: u64,
+    pub streaming_think_prefix_scanned: usize,
+    pub streaming_think_prefix_matches: Vec<usize>,
 }
 
 impl TranscriptSearchCache {
@@ -303,11 +311,22 @@ impl TranscriptSearchCache {
         self.per_notice_matches.clear();
         self.per_notice_gen = 0;
         self.per_notice_count = 0;
+        self.clear_streaming_prefixes();
+    }
+
+    pub fn clear_streaming_prefixes(&mut self) {
+        self.streaming_content_prefix_epoch = 0;
+        self.streaming_content_prefix_scanned = 0;
+        self.streaming_content_prefix_matches.clear();
+        self.streaming_think_prefix_epoch = 0;
+        self.streaming_think_prefix_scanned = 0;
+        self.streaming_think_prefix_matches.clear();
     }
 
     pub fn invalidate_per_message(&mut self) {
         self.per_message_matches.clear();
         self.per_notice_matches.clear();
+        self.clear_streaming_prefixes();
     }
 }
 
@@ -758,17 +777,30 @@ impl TranscriptCache {
     }
 
     /// Ensures the cached line slots match `key` and `messages.len()`.
+    ///
+    /// When only `theme_gen` changed (e.g. live `/theme` preview), line counts and wrapping are
+    /// invariant so `cached_line_counts` and search text matches are preserved—keeping offscreen
+    /// messages lazily evicted and reducing theme-preview redraws from `O(M)` to `O(visible)`.
     pub fn prepare_layout(&mut self, key: TranscriptLayoutKey, message_count: usize) {
         if self.key != Some(key) {
+            let geometry_unchanged = self.key.is_some_and(|prev| {
+                prev.width == key.width
+                    && prev.show_thinking == key.show_thinking
+                    && prev.expand_tools == key.expand_tools
+                    && prev.raw_mode == key.raw_mode
+                    && prev.compaction_before == key.compaction_before
+            });
             self.key = Some(key);
             self.rendered_messages.clear();
-            self.cached_line_counts.clear();
             self.cached_total_lines = 0;
             self.cached_message_count = 0;
             self.dangling_cached_indices.clear();
             self.assistant_prefix_cache.clear();
             self.live_tool_bodies.clear();
-            self.search.invalidate_per_message();
+            if !geometry_unchanged {
+                self.cached_line_counts.clear();
+                self.search.invalidate_per_message();
+            }
         }
         if self.rendered_messages.len() > message_count {
             for lines in self.rendered_messages[message_count..].iter().flatten() {
@@ -1252,130 +1284,32 @@ fn compute_edit_or_write_diff(
     fallback_context_lines: usize,
     max_diff_lines: usize,
 ) -> Option<(String, String)> {
-    const MAX_PREVIEW_FILE_BYTES: u64 = 2 * 1024 * 1024;
-    if name != "edit" && name != "write" {
-        return None;
-    }
     let val = serde_json::from_str::<Value>(arguments).ok()?;
-    let rel_path = val["path"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
-    let candidate = Path::new(rel_path);
-    let full = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        workspace_root.join(candidate)
-    };
-    let ws_canon = std::fs::canonicalize(workspace_root).ok()?;
-    let existing = if let Ok(target_canon) = std::fs::canonicalize(&full) {
-        if !target_canon.starts_with(&ws_canon) {
-            return None;
-        }
-        let meta = std::fs::metadata(&target_canon).ok()?;
-        if !meta.is_file() || meta.len() > MAX_PREVIEW_FILE_BYTES {
-            return None;
-        }
-        std::fs::read_to_string(&target_canon).unwrap_or_default()
-    } else {
-        // New file (not yet on disk): verify the deepest existing ancestor is inside workspace
-        // and no `..` component exists in the unresolved tail.
-        let mut ancestor = full.clone();
-        while !ancestor.exists() {
-            if ancestor
-                .components()
-                .next_back()
-                .is_some_and(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return None;
-            }
-            if !ancestor.pop() {
-                return None;
-            }
-        }
-        if !std::fs::canonicalize(&ancestor).is_ok_and(|c| c.starts_with(&ws_canon)) {
-            return None;
-        }
-        String::new()
-    };
-
-    let diff = if name == "write" {
-        let new_content = val["content"].as_str()?;
-        let append = val.get("append").and_then(Value::as_bool).unwrap_or(false);
-        let target_content = if append {
-            format!("{existing}{new_content}")
-        } else {
-            new_content.to_string()
-        };
-        entropy::unified_diff(rel_path, &existing, &target_content, context_lines, max_diff_lines)
-    } else if let Some(edits_arr) = val.get("edits").and_then(Value::as_array) {
-        if edits_arr
-            .first()
-            .and_then(Value::as_object)
-            .is_some_and(|o| o.contains_key("start_ref"))
-        {
-            let specs: Vec<entropy::HashlineEditSpec> = edits_arr
-                .iter()
-                .filter_map(|item| serde_json::from_value(item.clone()).ok())
-                .collect();
-            if specs.is_empty() {
-                return None;
-            }
-            entropy::apply_hashline_edits(rel_path, &existing, &specs)
-                .ok()
-                .map(|o| o.diff)?
-        } else {
-            let specs: Vec<entropy::EditSpec> = edits_arr
-                .iter()
-                .filter_map(|item| {
-                    Some(entropy::EditSpec {
-                        old_string: item["old_string"].as_str()?.to_string(),
-                        new_string: item["new_string"].as_str()?.to_string(),
-                        replace_all: item["replace_all"].as_bool().unwrap_or(false),
-                    })
-                })
-                .collect();
-            if specs.is_empty() {
-                return None;
-            }
-            match entropy::apply_multi_edit(rel_path, &existing, &specs) {
-                Ok(outcome) => outcome.diff,
-                Err(_) => entropy::unified_diff(
-                    rel_path,
-                    &specs[0].old_string,
-                    &specs[0].new_string,
-                    fallback_context_lines,
-                    max_diff_lines,
-                ),
-            }
-        }
-    } else if let Some(start_ref) = val.get("start_ref").and_then(Value::as_str) {
-        let spec = entropy::HashlineEditSpec {
-            start_ref: start_ref.to_string(),
-            end_ref: val
-                .get("end_ref")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            new_string: val
-                .get("new_string")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            after: val.get("after").and_then(Value::as_bool).unwrap_or(false),
-        };
-        entropy::apply_hashline_edits(rel_path, &existing, &[spec])
-            .ok()
-            .map(|o| o.diff)?
-    } else {
-        let old = val["old_string"].as_str()?;
-        let new = val["new_string"].as_str()?;
-        let replace_all = val["replace_all"].as_bool().unwrap_or(false);
-        match entropy::apply_edit(rel_path, &existing, old, new, replace_all) {
-            Ok(outcome) => outcome.diff,
-            Err(_) => {
-                entropy::unified_diff(rel_path, old, new, fallback_context_lines, max_diff_lines)
-            }
+    let preview = entropy::preview_edit_or_write(
+        workspace_root,
+        name,
+        &val,
+        entropy::MAX_PREVIEW_FILE_BYTES,
+        None,
+    )?;
+    let diff = match preview.applied_diff {
+        Some(diff) => diff,
+        None => {
+            let ctx = if preview.is_fallback {
+                fallback_context_lines
+            } else {
+                context_lines
+            };
+            entropy::unified_diff(
+                &preview.rel_path,
+                preview.old_text.as_deref().unwrap_or(""),
+                &preview.new_text,
+                ctx,
+                max_diff_lines,
+            )
         }
     };
-
-    Some((rel_path.to_string(), diff))
+    Some((preview.rel_path, diff))
 }
 
 /// Computes a bounded unified-diff preview for pending `edit` or `write` tool approvals.
@@ -1976,6 +1910,14 @@ pub struct AppState {
     pub notices_gen: u64,
     pub busy: bool,
     pub active_turn_id: u64,
+    /// Tracks whether the active turn invoked any non-read-only tool (used to skip unnecessary
+    /// post-turn full workspace file re-indexing on pure Q&A / read-only turns).
+    pub turn_may_have_mutated_files: bool,
+    /// Snapshot of `turn_may_have_mutated_files` captured when the last turn finished.
+    pub last_turn_may_have_mutated_files: bool,
+    /// Tracks whether the active turn spawned or interacted with any subagent (used to skip
+    /// scanning the project chat directory on `TurnFinished` when no subagents ran).
+    pub turn_used_subagent: bool,
     pub max_steps: usize,
     pub turn_started_at: Option<Instant>,
     /// Start instant of the current assistant streaming step (reset on every new step so multi-step live `tok/s` stays accurate).
@@ -2205,6 +2147,9 @@ impl AppState {
             notices_gen: 0,
             busy: false,
             active_turn_id: 0,
+            turn_may_have_mutated_files: false,
+            last_turn_may_have_mutated_files: false,
+            turn_used_subagent: false,
             max_steps: entropy::MAX_STEPS,
             turn_started_at: None,
             step_started_at: None,
@@ -4924,11 +4869,7 @@ pub(crate) fn mutate_global_config_file(
 }
 
 pub fn approval_label(policy: ApprovalPolicy) -> &'static str {
-    match policy {
-        ApprovalPolicy::Commands => "ask:cmd",
-        ApprovalPolicy::Everything => "ask:all",
-        ApprovalPolicy::Never => "auto",
-    }
+    policy.short_label()
 }
 
 /// Updates a cumulative streaming buffer in O(1), bumping `rev` on any change and `epoch` only

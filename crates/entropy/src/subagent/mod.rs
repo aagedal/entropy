@@ -2589,19 +2589,7 @@ impl SubagentHandler for DefaultSubagentHandler {
     }
 }
 
-/// Resolves only once `*rx` becomes `true`. Never treats a dropped sender (`RecvError`) as cancel.
-async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow() {
-        return;
-    }
-    loop {
-        match rx.changed().await {
-            Ok(()) if *rx.borrow() => return,
-            Ok(()) => {}
-            Err(_) => std::future::pending::<()>().await,
-        }
-    }
-}
+use crate::wait_cancelled;
 
 async fn wait_deadline(deadline: Option<tokio::time::Instant>) {
     match deadline {
@@ -3153,6 +3141,30 @@ pub fn list_worktree_patches(
     }
 
     patches
+}
+
+/// Resolves a worktree patch by sub-agent ID, child chat ID, full path, or filename.
+/// When `target` is empty, prefers the most recent existing patch (falling back to the latest entry).
+pub fn resolve_worktree_patch<'a>(
+    patches: &'a [WorktreePatchInfo],
+    target: &str,
+) -> Option<&'a WorktreePatchInfo> {
+    if target.is_empty() {
+        return patches
+            .iter()
+            .rev()
+            .find(|p| p.exists)
+            .or_else(|| patches.last());
+    }
+    patches.iter().rev().find(|p| {
+        p.subagent_id == target
+            || p.child_chat_id == target
+            || p.patch_path.to_string_lossy() == target
+            || p.patch_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == target)
+    })
 }
 
 /// Safely removes an Entropy-managed worktree patch file from the system temp directory.

@@ -2340,18 +2340,7 @@ impl LspManager {
     }
 }
 
-async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow() {
-        return;
-    }
-    loop {
-        match rx.changed().await {
-            Ok(()) if *rx.borrow() => return,
-            Ok(()) => {}
-            Err(_) => std::future::pending::<()>().await,
-        }
-    }
-}
+use crate::wait_cancelled;
 
 fn lexical_normalize_path(path: &Path) -> PathBuf {
     use std::path::Component;

@@ -697,8 +697,26 @@ pub fn endpoint_url(base_url: &str, wire: WireProtocol) -> String {
 }
 
 /// Returns the `/models` endpoint URL for `base_url`.
+/// Preserves Azure `?api-version=...` query parameters and appends `pageSize=1000` for native
+/// Google Gemini `/v1beta/models` listings so newer models aren't truncated at the 50-item default.
 pub fn models_url(base_url: &str) -> String {
-    format!("{}/models", strip_explicit_endpoint_root(base_url))
+    let trimmed = base_url.trim();
+    let query = trimmed.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let root = strip_explicit_endpoint_root(trimmed);
+    let base = format!("{root}/models");
+    if is_azure_openai_url(trimmed) && !query.is_empty() {
+        format!("{base}?{query}")
+    } else if is_native_gemini_url(&base) {
+        if query.is_empty() {
+            format!("{base}?pageSize=1000")
+        } else if query.to_ascii_lowercase().contains("pagesize=") {
+            format!("{base}?{query}")
+        } else {
+            format!("{base}?{query}&pageSize=1000")
+        }
+    } else {
+        base
+    }
 }
 
 /// Queries `GET /models` on an OpenAI-compatible server with a short timeout.
@@ -712,19 +730,50 @@ pub async fn fetch_models_with_timeout(
     api_key: &str,
     timeout: Duration,
 ) -> anyhow::Result<Vec<ModelInfo>> {
-    let url = models_url(base_url);
+    fetch_models_for_wire_with_timeout(base_url, api_key, None, timeout).await
+}
+
+/// Queries `GET /models` using auth headers matching `wire` (falling back to URL heuristics when
+/// `wire` is `None`), so proxied Anthropic, Gemini, and Azure OpenAI gateways authenticate cleanly.
+pub async fn fetch_models_for_wire_with_timeout(
+    base_url: &str,
+    api_key: &str,
+    wire: Option<WireProtocol>,
+    timeout: Duration,
+) -> anyhow::Result<Vec<ModelInfo>> {
+    let mut url = models_url(base_url);
+    if wire == Some(WireProtocol::GoogleGenAi) && !url.to_ascii_lowercase().contains("pagesize=") {
+        if url.contains('?') {
+            url.push_str("&pageSize=1000");
+        } else {
+            url.push_str("?pageSize=1000");
+        }
+    }
     let client = crate::wire::http_client();
     let mut req = client.get(&url).timeout(timeout);
     let key = api_key.trim();
     if !key.is_empty() {
+        let mut sensitive_key = reqwest::header::HeaderValue::from_str(key).ok();
+        if let Some(ref mut v) = sensitive_key {
+            v.set_sensitive(true);
+        }
         // Google Gemini native `/v1beta/models` expects `x-goog-api-key` rather than Bearer auth.
-        if is_native_gemini_url(&url) {
-            req = req.header("x-goog-api-key", key);
-        } else if is_anthropic_api_url(&url) {
+        if wire == Some(WireProtocol::GoogleGenAi) || is_native_gemini_url(&url) {
+            if let Some(v) = sensitive_key {
+                req = req.header("x-goog-api-key", v);
+            }
+        } else if wire == Some(WireProtocol::AnthropicMessages) || is_anthropic_api_url(&url) {
             // Anthropic's `/v1/models` endpoint uses `x-api-key` + `anthropic-version`.
-            req = req
-                .header("x-api-key", key)
-                .header("anthropic-version", "2023-06-01");
+            if let Some(v) = sensitive_key {
+                req = req
+                    .header("x-api-key", v)
+                    .header("anthropic-version", "2023-06-01");
+            }
+        } else if is_azure_openai_url(base_url) || is_azure_openai_url(&url) {
+            // Azure OpenAI deployment endpoints require `api-key: <key>` rather than Bearer JWT.
+            if let Some(v) = sensitive_key {
+                req = req.header("api-key", v);
+            }
         } else {
             req = req.bearer_auth(key);
         }
@@ -1176,6 +1225,16 @@ fn is_native_gemini_url(url: &str) -> bool {
 
 fn is_anthropic_api_url(url: &str) -> bool {
     parsed_url_host(url).is_some_and(|(host, _)| host == "api.anthropic.com")
+}
+
+/// Returns `true` for Azure OpenAI endpoints (`*.openai.azure.com` or `*.cognitiveservices.azure.com`)
+/// that authenticate static API keys via the `api-key` header instead of `Authorization: Bearer`.
+pub(crate) fn is_azure_openai_url(url: &str) -> bool {
+    parsed_url_host(url).is_some_and(|(host, _)| {
+        host.ends_with(".openai.azure.com")
+            || host == "openai.azure.com"
+            || host.ends_with(".cognitiveservices.azure.com")
+    })
 }
 
 async fn read_bounded_response_bytes(
@@ -1659,5 +1718,20 @@ mod tests {
         }));
         assert_eq!(cfg_ctx, Some(65_536));
         assert_eq!(max_ctx, Some(262_144));
+    }
+
+    #[test]
+    fn models_url_preserves_azure_api_version_and_adds_gemini_page_size() {
+        assert!(is_azure_openai_url(
+            "https://res.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"
+        ));
+        assert_eq!(
+            models_url("https://res.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"),
+            "https://res.openai.azure.com/openai/deployments/gpt4/models?api-version=2024-06-01"
+        );
+        assert_eq!(
+            models_url("https://generativelanguage.googleapis.com/v1beta"),
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
+        );
     }
 }

@@ -135,13 +135,18 @@ impl ConnectionSpec {
                 api_key,
                 api_key_env,
                 model,
-                context_window: cli_context.or(config.context_window),
+                context_window: cli_context
+                    .or_else(|| same_configured_host.then_some(config.context_window).flatten()),
                 reasoning_effort: cli_think.or(config.reasoning_effort),
                 first_step_effort: config.first_step_effort,
                 reasoning_summary: config.reasoning_summary,
                 cache_warming: config.cache_warming,
                 stream_idle_timeout_secs: config.stream_idle_timeout_secs,
-                request_overrides: config.top_level_request_overrides(),
+                request_overrides: if same_configured_host {
+                    config.top_level_request_overrides()
+                } else {
+                    RequestOverrides::default()
+                },
             };
         }
 
@@ -280,6 +285,12 @@ impl ConnectionSpec {
                     .flatten()
                     .filter(|s| !s.trim().is_empty())
             });
+        let inherit_top_overrides = config.provider.as_deref() == Some(preset.id)
+            || (preset.is_local
+                && config
+                    .base_url
+                    .as_deref()
+                    .is_none_or(is_local_url));
         Self {
             profile: None,
             provider: Some(preset.id.to_string()),
@@ -295,7 +306,11 @@ impl ConnectionSpec {
             reasoning_summary: config.reasoning_summary,
             cache_warming: config.cache_warming,
             stream_idle_timeout_secs: config.stream_idle_timeout_secs,
-            request_overrides: config.top_level_request_overrides(),
+            request_overrides: if inherit_top_overrides {
+                config.top_level_request_overrides()
+            } else {
+                RequestOverrides::default()
+            },
         }
     }
 
@@ -372,6 +387,14 @@ impl ConnectionSpec {
                     .filter(|s| !s.trim().is_empty())
             });
         let wire = WireProtocol::explicit_from_endpoint_url(raw).or_else(|| preset.map(|p| p.wire));
+        let same_target = preset
+            .is_some_and(|p| config.provider.as_deref() == Some(p.id))
+            || config
+                .base_url
+                .as_deref()
+                .is_some_and(|u| models::normalize_base_url(u).eq_ignore_ascii_case(&base_url))
+            || (is_local_url(&base_url)
+                && config.base_url.as_deref().is_none_or(is_local_url));
         Self {
             profile: None,
             provider: preset.map(|p| p.id.to_string()),
@@ -387,7 +410,11 @@ impl ConnectionSpec {
             reasoning_summary: config.reasoning_summary,
             cache_warming: config.cache_warming,
             stream_idle_timeout_secs: config.stream_idle_timeout_secs,
-            request_overrides: config.top_level_request_overrides(),
+            request_overrides: if same_target {
+                config.top_level_request_overrides()
+            } else {
+                RequestOverrides::default()
+            },
         }
     }
 }
@@ -875,11 +902,15 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
     }
 
     // If no local server is running, check for exported mainstream cloud API keys so cloud users
-    // connect out of the box instead of landing offline.
+    // connect out of the box instead of landing offline. Prefer the first reachable provider; if
+    // all exported keys fail discovery (e.g. expired key), surface the first failure warning
+    // instead of masking it as a successful auto-connect.
+    let mut first_unreachable_cloud: Option<Connection> = None;
     for (preset_id, env_var) in [
         ("anthropic", "ANTHROPIC_API_KEY"),
         ("openai", "OPENAI_API_KEY"),
         ("gemini", "GEMINI_API_KEY"),
+        ("gemini", "GOOGLE_API_KEY"),
         ("openrouter", "OPENROUTER_API_KEY"),
     ] {
         if let Ok(key) = std::env::var(env_var)
@@ -894,7 +925,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                     .or_else(|| preset.default_model.map(str::to_string)),
                 spec.context_window,
                 preset.label.to_string(),
-                spec.profile,
+                spec.profile.clone(),
                 Some(preset.id.to_string()),
                 preset.wire,
                 spec.reasoning_effort.unwrap_or_default(),
@@ -902,19 +933,27 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 spec.reasoning_summary.unwrap_or_default(),
                 spec.cache_warming.unwrap_or_default(),
                 spec.stream_idle_timeout_secs,
-                spec.request_overrides,
+                RequestOverrides::default(),
                 Some(env_var.to_string()),
                 Duration::from_secs(5),
             )
             .await;
             conn.auto_detected = true;
-            conn.startup_warning = Some(format!(
-                "No local server found; auto-connected to {} via `{env_var}` (press {} to switch).",
-                preset.label,
-                crate::ui::ALT_P_LABEL,
-            ));
-            return conn;
+            if conn.reachable {
+                conn.startup_warning = Some(format!(
+                    "No local server found; auto-connected to {} via `{env_var}` (press {} to switch).",
+                    preset.label,
+                    crate::ui::ALT_P_LABEL,
+                ));
+                return conn;
+            }
+            if first_unreachable_cloud.is_none() {
+                first_unreachable_cloud = Some(conn);
+            }
         }
+    }
+    if let Some(conn) = first_unreachable_cloud {
+        return conn;
     }
 
     // Fallback: open cleanly even if no local server is running yet.
@@ -964,7 +1003,7 @@ async fn finalize_connection(
     api_key_env: Option<String>,
     timeout: Duration,
 ) -> Connection {
-    match models::fetch_models_with_timeout(&base_url, &api_key, timeout).await {
+    match models::fetch_models_for_wire_with_timeout(&base_url, &api_key, Some(wire), timeout).await {
         Ok(mut found) => {
             let picked = pick_model(model_arg.as_deref(), &found);
             let is_ollama =
@@ -1249,5 +1288,33 @@ mod tests {
             Connection::pending(&azure_spec).endpoint().completions_url,
             azure_url
         );
+    }
+
+    #[test]
+    fn switching_to_cloud_url_or_preset_does_not_leak_local_context_or_extra_body() {
+        let mut cfg = EntropyConfig {
+            base_url: Some("http://127.0.0.1:8080/v1".into()),
+            context_window: Some(16_384),
+            ..Default::default()
+        };
+        cfg.extra_body
+            .insert("min_p".into(), serde_json::json!(0.05));
+
+        let url_spec = ConnectionSpec::from_cli_and_config(
+            &cfg,
+            None,
+            None,
+            Some("https://api.openai.com/v1".into()),
+            Some("sk-test".into()),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(url_spec.context_window, None);
+        assert!(url_spec.request_overrides.is_empty());
+
+        let preset = entropy::find_provider_preset("anthropic").unwrap();
+        let preset_spec = ConnectionSpec::from_preset(&cfg, preset, Some("sk-ant".into()));
+        assert!(preset_spec.request_overrides.is_empty());
     }
 }

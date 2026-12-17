@@ -1265,18 +1265,7 @@ pub(super) fn decode_html_entities(input: &str) -> String {
     out
 }
 
-pub(super) async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow() {
-        return;
-    }
-    loop {
-        match rx.changed().await {
-            Ok(()) if *rx.borrow() => return,
-            Ok(()) => {}
-            Err(_) => std::future::pending::<()>().await,
-        }
-    }
-}
+pub(super) use crate::wait_cancelled;
 
 #[cfg(test)]
 mod tests {

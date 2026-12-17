@@ -28,8 +28,8 @@ pub use anthropic::{
     build_anthropic_request_with_effort, consume_anthropic_sse,
 };
 pub use gemini::{
-    build_gemini_request, build_gemini_request_for_window, build_gemini_request_with_effort,
-    consume_gemini_sse,
+    build_gemini_request, build_gemini_request_for_model_and_window,
+    build_gemini_request_for_window, build_gemini_request_with_effort, consume_gemini_sse,
 };
 #[allow(unused_imports)]
 pub(crate) use repair::find_inline_code_span_ranges;
@@ -296,6 +296,32 @@ fn local_slots_table() -> &'static Mutex<HashMap<String, (usize, Instant)>> {
 fn local_n_ctx_table() -> &'static Mutex<HashMap<String, (u64, Instant)>> {
     static TABLE: OnceLock<Mutex<HashMap<String, (u64, Instant)>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn stream_options_unsupported_table() -> &'static Mutex<HashMap<String, (bool, Instant)>> {
+    static TABLE: OnceLock<Mutex<HashMap<String, (bool, Instant)>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_stream_options_unsupported(url: &str) -> bool {
+    let mut table = stream_options_unsupported_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    get_cached_ttl(&mut table, url, Instant::now(), CAPABILITY_CACHE_TTL).unwrap_or(false)
+}
+
+fn mark_stream_options_unsupported(url: &str) {
+    let mut table = stream_options_unsupported_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    insert_cached_ttl(
+        &mut table,
+        url.to_string(),
+        true,
+        Instant::now(),
+        CAPABILITY_CACHE_MAX_ENTRIES,
+        CAPABILITY_CACHE_TTL,
+    );
 }
 
 /// Returns the cached runtime per-slot context window (`default_generation_settings.n_ctx`)
@@ -600,6 +626,14 @@ pub fn clear_endpoint_capability_caches(url: &str) {
             let entry_url = k.split('\0').next().unwrap_or(k.as_str());
             entry_url != url
                 && !(origin.is_some() && local_origin_key(entry_url) == origin)
+        });
+    }
+    {
+        let mut table = stream_options_unsupported_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        table.retain(|k, _| {
+            k != url && !(origin.is_some() && local_origin_key(k) == origin)
         });
     }
 }
@@ -993,6 +1027,7 @@ pub fn http_client() -> reqwest::Client {
             reqwest::Client::builder()
                 .connect_timeout(HTTP_CONNECT_TIMEOUT)
                 .tcp_keepalive(HTTP_TCP_KEEPALIVE)
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
         })
@@ -1008,6 +1043,7 @@ pub(crate) fn short_http_client() -> reqwest::Client {
             reqwest::Client::builder()
                 .connect_timeout(HTTP_CONNECT_TIMEOUT)
                 .tcp_keepalive(HTTP_TCP_KEEPALIVE)
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(60))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
@@ -1247,7 +1283,18 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
         obj.remove("chat_template_kwargs");
         if obj.get("reasoning_effort").and_then(Value::as_str) == Some("none") {
             obj.remove("reasoning_effort");
+        } else if obj.get("reasoning_effort").and_then(Value::as_str) == Some("xhigh")
+            && is_openai_reasoning_model(&endpoint.model)
+            && !supports_openai_xhigh_effort(&endpoint.model)
+        {
+            obj.insert("reasoning_effort".into(), json!("high"));
         }
+    }
+    if wire == WireProtocol::OpenAiCompletions
+        && is_stream_options_unsupported(&endpoint.completions_url)
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.remove("stream_options");
     }
     if wire == WireProtocol::OpenAiCompletions
         && is_deepseek_endpoint(&endpoint.completions_url, &endpoint.model)
@@ -1330,7 +1377,11 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                             saw_sse_event = true;
                             raw_non_sse.clear();
                         } else {
-                            capture_non_sse(&mut raw_non_sse, &buffer[consumed..end], MAX_NON_SSE_CAPTURE);
+                            capture_non_sse_skipping_comments(
+                                &mut raw_non_sse,
+                                &buffer[consumed..end],
+                                MAX_NON_SSE_CAPTURE,
+                            );
                         }
                     }
                     let parse_res = match wire {
@@ -1361,6 +1412,7 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                             .then(|| "transient stream error".to_string());
                         break 'attempt Err((err, retry_reason));
                     }
+                    let is_terminal = is_terminal_sse_event(wire, event);
                     consumed = end;
                     scan_from = end;
                     if let Some(abort) =
@@ -1376,6 +1428,19 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                         ) {
                             emitted_delta = true;
                         }
+                        break 'stream_loop;
+                    }
+                    if is_terminal {
+                        if emit_delta_if_changed(
+                            &mut on_delta,
+                            &reply.content,
+                            &reply.reasoning,
+                            &mut last_emitted_content_len,
+                            &mut last_emitted_reasoning_len,
+                        ) {
+                            emitted_delta = true;
+                        }
+                        buffer.drain(..consumed);
                         break 'stream_loop;
                     }
                 }
@@ -1401,7 +1466,11 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                         saw_sse_event = true;
                         raw_non_sse.clear();
                     } else {
-                        capture_non_sse(&mut raw_non_sse, &buffer, MAX_NON_SSE_CAPTURE);
+                        capture_non_sse_skipping_comments(
+                            &mut raw_non_sse,
+                            &buffer,
+                            MAX_NON_SSE_CAPTURE,
+                        );
                     }
                 }
                 let parse_res = match wire {
@@ -1595,26 +1664,128 @@ pub async fn complete_text(
     }
     apply_extra_body_overrides(&mut body, endpoint);
     let opts = StreamOptions::for_endpoint(endpoint);
-    let response =
-        send_request_with_retry(client, endpoint, wire, &body, false, opts, None)
-            .await?;
-    let payload: Value = with_optional_timeout(opts.idle_timeout, response.json())
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "timed out reading completion response after {}s ({STREAM_TIMEOUT_HINT})",
-                opts.idle_timeout.as_secs().max(1)
-            )
-        })?
-        .context("invalid JSON response from model")?;
-    if let Some(err) = extract_json_error(&payload) {
-        let msg = err["message"]
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or_else(|| err.to_string());
-        anyhow::bail!("the model server said: {msg}");
-    }
+    let payload = execute_json_completion_with_retry(client, endpoint, wire, &body, opts).await?;
     Ok(extract_text_response(wire, &payload))
+}
+
+/// Runs a non-streaming JSON completion with full retry support across HTTP headers, bounded
+/// response body reading (32 MiB cap + `idle_timeout`), and transient HTTP 200 JSON error bodies.
+async fn execute_json_completion_with_retry(
+    client: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    wire: WireProtocol,
+    body: &Value,
+    opts: StreamOptions,
+) -> anyhow::Result<Value> {
+    const MAX_JSON_COMPLETION_BYTES: usize = 32 * 1024 * 1024;
+    let mut remaining_retries = opts.max_retries;
+    loop {
+        let response = send_request_with_retry_budget(
+            client,
+            endpoint,
+            wire,
+            body,
+            false,
+            opts,
+            &mut remaining_retries,
+            None,
+        )
+        .await?;
+
+        let read_res: Result<Vec<u8>, (anyhow::Error, bool)> = async {
+            let mut buf = Vec::new();
+            let mut stream = response.bytes_stream();
+            loop {
+                let next = match with_optional_timeout(opts.idle_timeout, stream.next()).await {
+                    Ok(item) => item,
+                    Err(_) => {
+                        return Err((
+                            anyhow::anyhow!(
+                                "timed out reading completion response after {}s ({STREAM_TIMEOUT_HINT})",
+                                opts.idle_timeout.as_secs().max(1)
+                            ),
+                            true,
+                        ));
+                    }
+                };
+                let Some(chunk) = next else {
+                    break;
+                };
+                let bytes = match chunk.context("completion response was cut off") {
+                    Ok(b) => b,
+                    Err(e) => return Err((e, true)),
+                };
+                if buf.len().saturating_add(bytes.len()) > MAX_JSON_COMPLETION_BYTES {
+                    return Err((
+                        anyhow::anyhow!(
+                            "completion response exceeded {} MiB limit",
+                            MAX_JSON_COMPLETION_BYTES / (1024 * 1024)
+                        ),
+                        false,
+                    ));
+                }
+                buf.extend_from_slice(&bytes);
+            }
+            Ok(buf)
+        }
+        .await;
+
+        let raw_bytes = match read_res {
+            Ok(bytes) => bytes,
+            Err((err, true)) => {
+                let Some(retry_num) =
+                    consume_retry_budget(&mut remaining_retries, opts.max_retries)
+                else {
+                    return Err(err);
+                };
+                tokio::time::sleep(retry_backoff(opts.base_backoff, retry_num)).await;
+                continue;
+            }
+            Err((err, false)) => return Err(err),
+        };
+
+        let payload: Value =
+            serde_json::from_slice(&raw_bytes).context("invalid JSON response from model")?;
+        if let Some(err) = extract_json_error(&payload) {
+            let msg = format_structured_json_error(err);
+            let full_text = err.to_string();
+            if (is_transient_stream_error_message(&msg)
+                || is_transient_stream_error_message(&full_text))
+                && let Some(retry_num) =
+                    consume_retry_budget(&mut remaining_retries, opts.max_retries)
+            {
+                tokio::time::sleep(retry_backoff(opts.base_backoff, retry_num)).await;
+                continue;
+            }
+            anyhow::bail!("the model server said: {msg}");
+        }
+        return Ok(payload);
+    }
+}
+
+fn format_structured_json_error(err: &Value) -> String {
+    let code = err
+        .get("code")
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_i64().map(|n| format!("status {n}")))
+        })
+        .or_else(|| err.get("type").and_then(Value::as_str).map(str::to_string))
+        .or_else(|| err.get("status").and_then(Value::as_str).map(str::to_string))
+        .filter(|s| !s.trim().is_empty());
+    let msg = err
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| err.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| err.to_string());
+    match code {
+        Some(c) if !msg.to_ascii_lowercase().contains(&c.to_ascii_lowercase()) => {
+            format!("({c}) {msg}")
+        }
+        _ => msg,
+    }
 }
 
 fn extract_json_error(val: &Value) -> Option<&Value> {
@@ -1647,6 +1818,21 @@ pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
         || base.starts_with("o3-")
         || base == "o4"
         || base.starts_with("o4-")
+}
+
+/// Returns `true` when an OpenAI reasoning model accepts `reasoning.effort = "xhigh"`.
+/// `o1`/`o3`/`o4` and early `gpt-5` / `gpt-5.1` models only accept `low|medium|high` and return
+/// HTTP 400 on `"xhigh"`, whereas `gpt-5.2`+, `gpt-6`+, and `codex-max` accept `"xhigh"`.
+pub(crate) fn supports_openai_xhigh_effort(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    base.contains("codex-max")
+        || base.starts_with("gpt-6")
+        || base
+            .strip_prefix("gpt-5.")
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|minor| minor.parse::<u32>().ok())
+            .is_some_and(|minor| minor >= 2)
 }
 
 /// Builds a non-streaming text completion payload that preserves the conversation's exact
@@ -1813,24 +1999,7 @@ pub async fn complete_cached_prefix_text(
         cache_hint,
     );
     let opts = StreamOptions::for_endpoint(endpoint);
-    let response =
-        send_request_with_retry(client, endpoint, wire, &body, false, opts, None).await?;
-    let payload: Value = with_optional_timeout(opts.idle_timeout, response.json())
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "timed out reading completion response after {}s ({STREAM_TIMEOUT_HINT})",
-                opts.idle_timeout.as_secs().max(1)
-            )
-        })?
-        .context("invalid JSON response from model")?;
-    if let Some(err) = extract_json_error(&payload) {
-        let msg = err["message"]
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or_else(|| err.to_string());
-        anyhow::bail!("the model server said: {msg}");
-    }
+    let payload = execute_json_completion_with_retry(client, endpoint, wire, &body, opts).await?;
     Ok(extract_text_response(wire, &payload))
 }
 
@@ -1926,6 +2095,50 @@ fn is_transient_stream_error_message(msg: &str) -> bool {
     TRANSIENT.iter().any(|p| lower.contains(p))
 }
 
+/// Parses an RFC 9110 IMF-fixdate (`Wed, 21 Oct 2026 07:28:00 GMT`) into a UTC Unix timestamp.
+fn parse_http_date_unix_secs(raw: &str) -> Option<i64> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() != 6 || !parts[5].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    if !(1970..=9999).contains(&year) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut hms = parts[4].split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let min: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // Howard Hinnant's civil-from-date days since 1970-01-01.
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
 fn parse_retry_after_raw_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
     if let Ok(secs) = raw.parse::<u64>() {
@@ -1937,12 +2150,19 @@ fn parse_retry_after_raw_secs(headers: &reqwest::header::HeaderMap) -> Option<u6
     {
         return Some(secs_f.ceil() as u64);
     }
+    if let Some(target_unix) = parse_http_date_unix_secs(raw) {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_secs() as i64;
+        return Some(target_unix.saturating_sub(now_unix).max(0) as u64);
+    }
     None
 }
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let secs = parse_retry_after_raw_secs(headers)?;
-    Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+    Some(Duration::from_secs(secs.min(MAX_AUTO_RETRY_AFTER_SECS)))
 }
 
 fn format_duration_brief(secs: u64) -> String {
@@ -1996,8 +2216,18 @@ fn format_rate_limit_reset(headers: &reqwest::header::HeaderMap) -> Option<Strin
 }
 
 fn retry_backoff(base: Duration, attempt: usize) -> Duration {
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
     let mult = 1u32.checked_shl((attempt.saturating_sub(1)).min(4) as u32).unwrap_or(16);
-    base.saturating_mul(mult).min(MAX_RETRY_AFTER)
+    let raw = base.saturating_mul(mult).min(MAX_RETRY_AFTER);
+    // Apply bounded ±20% jitter so concurrent subagents / background compaction don't retry in lockstep.
+    let mut byte = [0u8; 1];
+    let _ = getrandom::fill(&mut byte);
+    // Scale in [0.80, 1.20] using integer millis.
+    let jitter_pct = 80u128 + (u128::from(byte[0]) * 41) / 256;
+    let ms = (raw.as_millis().saturating_mul(jitter_pct) / 100).max(1);
+    Duration::from_millis(ms.min(u64::MAX as u128) as u64).min(MAX_RETRY_AFTER)
 }
 
 /// Returns true when an error indicates the model server rejected the request because the prompt
@@ -2026,6 +2256,8 @@ pub fn is_context_overflow_message(msg: &str) -> bool {
         "exceeds the maximum number of tokens",
         "input token count",
         "token count exceeds",
+        "request_too_large",
+        "request too large",
     ];
     PATTERNS.iter().any(|p| lower.contains(p))
 }
@@ -2132,6 +2364,7 @@ async fn send_request_with_retry_budget<'a, 'b>(
     let mut outgoing: Cow<'_, Value> = Cow::Borrowed(body);
     let mut pending_downgrade: Option<LocalCacheSupport> = None;
     let mut pending_single_slot = false;
+    let mut pending_mark_stream_options_unsupported = false;
     let mut images_stripped = false;
     let mut pending_mark_text_only = false;
     let mut max_tokens_clamp_attempts = 0u8;
@@ -2145,21 +2378,33 @@ async fn send_request_with_retry_budget<'a, 'b>(
     loop {
         let mut req = client.post(&url).json(outgoing.as_ref());
         let key = endpoint.api_key.trim();
+        let mut sensitive_key = (!key.is_empty())
+            .then(|| reqwest::header::HeaderValue::from_str(key).ok())
+            .flatten();
+        if let Some(ref mut v) = sensitive_key {
+            v.set_sensitive(true);
+        }
         match wire {
             WireProtocol::AnthropicMessages => {
                 req = req.header("anthropic-version", ANTHROPIC_VERSION);
-                if !key.is_empty() {
-                    req = req.header("x-api-key", key);
+                if let Some(v) = sensitive_key {
+                    req = req.header("x-api-key", v);
                 }
             }
             WireProtocol::GoogleGenAi => {
-                if !key.is_empty() {
-                    req = req.header("x-goog-api-key", key);
+                if let Some(v) = sensitive_key {
+                    req = req.header("x-goog-api-key", v);
                 }
             }
             WireProtocol::OpenAiCompletions | WireProtocol::OpenAiResponses => {
                 if !key.is_empty() {
-                    req = req.bearer_auth(key);
+                    if crate::models::is_azure_openai_url(&url) {
+                        if let Some(v) = sensitive_key {
+                            req = req.header("api-key", v);
+                        }
+                    } else {
+                        req = req.bearer_auth(key);
+                    }
                 }
             }
         }
@@ -2173,6 +2418,9 @@ async fn send_request_with_retry_budget<'a, 'b>(
                 }
                 if pending_mark_text_only {
                     mark_endpoint_text_only(&endpoint.completions_url, &endpoint.model);
+                }
+                if pending_mark_stream_options_unsupported {
+                    mark_stream_options_unsupported(&endpoint.completions_url);
                 }
                 return Ok(response);
             }
@@ -2198,9 +2446,8 @@ async fn send_request_with_retry_budget<'a, 'b>(
                     .ok()
                     .and_then(|v| {
                         extract_json_error(&v)
-                            .and_then(|e| e["message"].as_str().or_else(|| e.as_str()))
-                            .or_else(|| v["message"].as_str())
-                            .map(str::to_string)
+                            .map(format_structured_json_error)
+                            .or_else(|| v["message"].as_str().map(str::to_string))
                     })
                     .unwrap_or(text);
                 // Gracefully strip image payloads if a text-only model/server rejects multimodal
@@ -2284,6 +2531,23 @@ async fn send_request_with_retry_budget<'a, 'b>(
                         }
                         continue;
                     }
+                    // Strict OpenAI-compatible gateways (e.g. Mistral, older Azure versions) reject
+                    // `stream_options` with HTTP 400/422 (`extra_forbidden` / `Extra inputs are not permitted`).
+                    // Check before generic local KV-cache downgrades so a specific `stream_options`
+                    // rejection never permanently disables `cache_prompt` / `id_slot`.
+                    if wire == WireProtocol::OpenAiCompletions
+                        && outgoing.get("stream_options").is_some()
+                        && (lower_msg.contains("stream_options")
+                            || (!is_local
+                                && (lower_msg.contains("extra_forbidden")
+                                    || lower_msg.contains("extra inputs are not permitted"))))
+                    {
+                        if let Some(map) = outgoing.to_mut().as_object_mut() {
+                            map.remove("stream_options");
+                        }
+                        pending_mark_stream_options_unsupported = true;
+                        continue;
+                    }
                     if wire == WireProtocol::OpenAiCompletions
                         && is_local_url(&endpoint.completions_url)
                     {
@@ -2309,6 +2573,48 @@ async fn send_request_with_retry_budget<'a, 'b>(
                     {
                         if let Some(map) = outgoing.to_mut().as_object_mut() {
                             map.remove("prompt_cache_key");
+                        }
+                        continue;
+                    }
+                    // OpenAI Responses: strip `reasoning` / `include` if the selected model rejects
+                    // reasoning parameters (e.g. non-reasoning or proxy-aliased models).
+                    if wire == WireProtocol::OpenAiResponses
+                        && (outgoing.get("reasoning").is_some() || outgoing.get("include").is_some())
+                        && (lower_msg.contains("reasoning")
+                            || lower_msg.contains("encrypted_content")
+                            || lower_msg.contains("unsupported_parameter"))
+                    {
+                        if let Some(map) = outgoing.to_mut().as_object_mut() {
+                            map.remove("reasoning");
+                            map.remove("include");
+                        }
+                        continue;
+                    }
+                    // Anthropic Messages: strip `thinking` when a non-thinking Claude model rejects it.
+                    if wire == WireProtocol::AnthropicMessages
+                        && outgoing.get("thinking").is_some()
+                        && lower_msg.contains("thinking")
+                    {
+                        if let Some(map) = outgoing.to_mut().as_object_mut() {
+                            map.remove("thinking");
+                        }
+                        continue;
+                    }
+                    // Google GenAI: strip `generationConfig.thinkingConfig` when a Gemini model rejects
+                    // an explicit thinking budget (e.g. `thinkingBudget: 0` on Pro or non-thinking models).
+                    if wire == WireProtocol::GoogleGenAi
+                        && outgoing
+                            .get("generationConfig")
+                            .and_then(|g| g.get("thinkingConfig"))
+                            .is_some()
+                        && (lower_msg.contains("thinking") || lower_msg.contains("budget"))
+                    {
+                        if let Some(gen_cfg) = outgoing
+                            .to_mut()
+                            .get_mut("generationConfig")
+                            .and_then(Value::as_object_mut)
+                        {
+                            gen_cfg.remove("thinkingConfig");
                         }
                         continue;
                     }
@@ -2349,6 +2655,9 @@ async fn send_request_with_retry_budget<'a, 'b>(
                 }
                 if let Some(reset) = rate_limit_reset {
                     bail!("the model server said {status}: {message} ({reset})");
+                }
+                if status.as_u16() == 413 && !is_context_overflow_message(&message) {
+                    bail!("the model server said {status} (request_too_large): {message}");
                 }
                 bail!("the model server said {status}: {message}");
             }
@@ -2591,7 +2900,8 @@ pub fn build_stream_request_for_window_with_summary(
             reasoning_effort,
             reasoning_summary,
         ),
-        WireProtocol::GoogleGenAi => build_gemini_request_for_window(
+        WireProtocol::GoogleGenAi => build_gemini_request_for_model_and_window(
+            model,
             system_prompt,
             messages,
             tools,
@@ -2865,11 +3175,64 @@ fn has_sse_field_line(raw: &[u8]) -> bool {
     sse_lines(&text).any(|l| l.starts_with("data:") || l.starts_with("event:"))
 }
 
-fn capture_non_sse(dst: &mut Vec<u8>, bytes: &[u8], cap: usize) {
-    let remaining = cap.saturating_sub(dst.len());
-    if remaining > 0 {
-        let take = bytes.len().min(remaining);
-        dst.extend_from_slice(&bytes[..take]);
+/// Returns `true` when an SSE event block represents a protocol-level terminal frame so the
+/// streaming loop can return immediately instead of waiting on a stalled proxy socket close.
+fn is_terminal_sse_event(wire: WireProtocol, raw: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(raw);
+    match wire {
+        WireProtocol::OpenAiCompletions => sse_lines(&text)
+            .filter_map(|l| l.strip_prefix("data:"))
+            .any(|d| d.trim() == "[DONE]"),
+        WireProtocol::AnthropicMessages => {
+            if sse_lines(&text)
+                .filter_map(|l| l.strip_prefix("event:"))
+                .any(|e| e.trim() == "message_stop")
+            {
+                return true;
+            }
+            extract_sse_json_values(raw)
+                .iter()
+                .any(|v| v["type"].as_str() == Some("message_stop"))
+        }
+        WireProtocol::OpenAiResponses => {
+            if sse_lines(&text)
+                .filter_map(|l| l.strip_prefix("event:"))
+                .any(|e| matches!(e.trim(), "response.completed" | "response.incomplete"))
+            {
+                return true;
+            }
+            extract_sse_json_values(raw).iter().any(|v| {
+                matches!(
+                    v["type"].as_str(),
+                    Some("response.completed" | "response.incomplete")
+                )
+            })
+        }
+        WireProtocol::GoogleGenAi => false,
+    }
+}
+
+/// Captures non-SSE body bytes while skipping SSE comment lines (`:` prefix, such as OpenRouter's
+/// `: OPENROUTER PROCESSING` keepalive) so an HTTP 200 JSON error body following a comment still
+/// parses cleanly.
+fn capture_non_sse_skipping_comments(dst: &mut Vec<u8>, bytes: &[u8], cap: usize) {
+    let text = String::from_utf8_lossy(bytes);
+    for line in sse_lines(&text) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            continue;
+        }
+        let line_bytes = line.as_bytes();
+        let remaining = cap.saturating_sub(dst.len());
+        if remaining == 0 {
+            break;
+        }
+        if !dst.is_empty() {
+            dst.push(b'\n');
+        }
+        let remaining = cap.saturating_sub(dst.len());
+        let take = line_bytes.len().min(remaining);
+        dst.extend_from_slice(&line_bytes[..take]);
     }
 }
 

@@ -73,42 +73,50 @@ pub fn build_responses_request_with_options(
     if let Some(max) = max_output_tokens {
         body["max_output_tokens"] = json!(max);
     }
-    match reasoning_effort {
-        ReasoningEffort::Low
-        | ReasoningEffort::Medium
-        | ReasoningEffort::High
-        | ReasoningEffort::XHigh => {
-            let mut reasoning_obj = serde_json::Map::new();
-            reasoning_obj.insert("effort".into(), json!(reasoning_effort.config_value()));
-            if reasoning_summary != ReasoningSummary::None {
-                reasoning_obj.insert("summary".into(), json!(reasoning_summary.config_value()));
-            }
-            body["reasoning"] = Value::Object(reasoning_obj);
-        }
-        ReasoningEffort::Auto => {
-            if matches!(
-                reasoning_summary,
-                ReasoningSummary::Concise | ReasoningSummary::Detailed
-            ) {
-                body["reasoning"] = json!({
-                    "summary": reasoning_summary.config_value(),
-                });
-            }
-        }
-        ReasoningEffort::Off => {
-            // GPT-5/6 models accept `reasoning.effort = "none"` to disable thinking; o1/o3/o4 reject it.
-            let lower = model.to_ascii_lowercase();
-            let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
-            if base.starts_with("gpt-5") || base.starts_with("gpt-6") {
-                body["reasoning"] = json!({ "effort": "none" });
-            }
-        }
-    }
     let is_responses_reasoning_model = super::is_openai_reasoning_model(model);
-    let reasoning_active = reasoning_effort != ReasoningEffort::Off
-        && (body.get("reasoning").is_some() || is_responses_reasoning_model);
-    if reasoning_active {
-        body["include"] = json!(["reasoning.encrypted_content"]);
+    if is_responses_reasoning_model {
+        match reasoning_effort {
+            ReasoningEffort::Low
+            | ReasoningEffort::Medium
+            | ReasoningEffort::High
+            | ReasoningEffort::XHigh => {
+                let mut reasoning_obj = serde_json::Map::new();
+                let effort_val = if reasoning_effort == ReasoningEffort::XHigh
+                    && !super::supports_openai_xhigh_effort(model)
+                {
+                    "high"
+                } else {
+                    reasoning_effort.config_value()
+                };
+                reasoning_obj.insert("effort".into(), json!(effort_val));
+                if reasoning_summary != ReasoningSummary::None {
+                    reasoning_obj
+                        .insert("summary".into(), json!(reasoning_summary.config_value()));
+                }
+                body["reasoning"] = Value::Object(reasoning_obj);
+            }
+            ReasoningEffort::Auto => {
+                if matches!(
+                    reasoning_summary,
+                    ReasoningSummary::Concise | ReasoningSummary::Detailed
+                ) {
+                    body["reasoning"] = json!({
+                        "summary": reasoning_summary.config_value(),
+                    });
+                }
+            }
+            ReasoningEffort::Off => {
+                // GPT-5/6 models accept `reasoning.effort = "none"` to disable thinking; o1/o3/o4 reject it.
+                let lower = model.to_ascii_lowercase();
+                let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+                if base.starts_with("gpt-5") || base.starts_with("gpt-6") {
+                    body["reasoning"] = json!({ "effort": "none" });
+                }
+            }
+        }
+        if reasoning_effort != ReasoningEffort::Off {
+            body["include"] = json!(["reasoning.encrypted_content"]);
+        }
     }
     let resp_tools: Vec<Value> = tools
         .iter()
