@@ -361,7 +361,74 @@ async fn main() -> anyhow::Result<()> {
             target_version,
             force: cli.force_update,
         };
-        let outcome = entropy::perform_update(&opts).await?;
+        use std::io::IsTerminal as _;
+        let show_progress = cli.output != OutputFormat::Jsonl;
+        let stderr_tty = std::io::stderr().is_terminal();
+        let dl_started = std::sync::Mutex::new(None::<Instant>);
+        let outcome = if show_progress {
+            let res = entropy::perform_update_with_progress(&opts, |progress| {
+                use std::io::Write as _;
+                let mut err = std::io::stderr();
+                let line = match progress {
+                    entropy::UpdateProgress::FetchingMetadata { target } => match target {
+                        Some(t) => format!("[1/5] Checking release {t}..."),
+                        None => "[1/5] Checking latest GitHub release...".to_string(),
+                    },
+                    entropy::UpdateProgress::FetchingChecksums { tag } => {
+                        format!("[2/5] Fetching SHA256SUMS.txt for {tag}...")
+                    }
+                    entropy::UpdateProgress::Downloading {
+                        tag,
+                        downloaded_bytes,
+                        total_bytes,
+                        ..
+                    } => {
+                        let mut guard = dl_started.lock().unwrap_or_else(|e| e.into_inner());
+                        let start = *guard.get_or_insert_with(Instant::now);
+                        let secs = start.elapsed().as_secs_f64();
+                        let speed = if secs >= 0.05 && downloaded_bytes > 0 {
+                            format!(" · {:.1} MB/s", (downloaded_bytes as f64 / 1_048_576.0) / secs)
+                        } else {
+                            String::new()
+                        };
+                        let dl_mb = downloaded_bytes as f64 / 1_048_576.0;
+                        if let Some(total) = total_bytes.filter(|&t| t > 0) {
+                            let pct = ((downloaded_bytes.saturating_mul(100)) / total).min(100);
+                            let filled = ((pct as usize) * 20) / 100;
+                            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
+                            let tot_mb = total as f64 / 1_048_576.0;
+                            format!(
+                                "[3/5] Downloading {tag} [{bar}] {pct:>3}% ({dl_mb:.1}/{tot_mb:.1} MB{speed})"
+                            )
+                        } else {
+                            format!("[3/5] Downloading {tag} ({dl_mb:.1} MB{speed})")
+                        }
+                    }
+                    entropy::UpdateProgress::VerifyingChecksum { tag } => {
+                        format!("[4/5] Verifying SHA-256 checksum for {tag}...")
+                    }
+                    entropy::UpdateProgress::Installing { tag } => {
+                        format!("[5/5] Extracting and installing {tag}...")
+                    }
+                };
+                if stderr_tty {
+                    let _ = write!(err, "\r\x1b[2K{line}");
+                    let _ = err.flush();
+                } else {
+                    let _ = writeln!(err, "{line}");
+                }
+            })
+            .await;
+            if stderr_tty {
+                use std::io::Write as _;
+                let mut err = std::io::stderr();
+                let _ = write!(err, "\r\x1b[2K");
+                let _ = err.flush();
+            }
+            res?
+        } else {
+            entropy::perform_update(&opts).await?
+        };
         if cli.output == OutputFormat::Jsonl {
             println!("{}", serde_json::to_string(&outcome)?);
         } else {
@@ -1760,6 +1827,7 @@ async fn tui_event_loop<W: io::Write>(
             && last_user_interaction.elapsed() < WELCOME_IDLE_PAUSE;
         let needs_animation = state.busy
             || state.connection.connecting
+            || state.update_in_progress
             || welcome_animating
             || state.queued_prompt.is_some()
             || !state.queued_turn_items.is_empty()

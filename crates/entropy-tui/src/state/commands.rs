@@ -2779,6 +2779,9 @@ impl AppState {
                         || tokens[0].eq_ignore_ascii_case("--check"))
                 {
                     self.update_in_progress = true;
+                    self.update_progress = Some(crate::state::UpdateProgressState::new(
+                        entropy::UpdateProgress::FetchingMetadata { target: None },
+                    ));
                     self.push_notice(
                         format!(
                             "Checking GitHub Releases for updates (current: v{})…",
@@ -2824,6 +2827,11 @@ impl AppState {
                     }
                 }
                 self.update_in_progress = true;
+                self.update_progress = Some(crate::state::UpdateProgressState::new(
+                    entropy::UpdateProgress::FetchingMetadata {
+                        target: opts.target_version.clone(),
+                    },
+                ));
                 let target_desc = opts
                     .target_version
                     .as_deref()

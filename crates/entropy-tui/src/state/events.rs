@@ -470,6 +470,7 @@ impl AppState {
             TuiEvent::UpdateCheckFinished { result, silent } => {
                 if !silent {
                     self.update_in_progress = false;
+                    self.update_progress = None;
                 }
                 match result {
                     Ok(info) => {
@@ -509,8 +510,20 @@ impl AppState {
                     }
                 }
             }
+            TuiEvent::UpdateProgress(progress) => {
+                if self.update_in_progress {
+                    match &mut self.update_progress {
+                        Some(state) => state.update(progress),
+                        None => {
+                            self.update_progress =
+                                Some(crate::state::UpdateProgressState::new(progress));
+                        }
+                    }
+                }
+            }
             TuiEvent::UpdateInstallFinished { result } => {
                 self.update_in_progress = false;
+                self.update_progress = None;
                 match result {
                     Ok(entropy::UpdateOutcome::AlreadyUpToDate {
                         current_version,

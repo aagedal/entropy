@@ -51,6 +51,42 @@ pub(crate) const MAX_NOTICES: usize = 500;
 pub(crate) const MAX_CACHED_TRANSCRIPT_MESSAGES: usize = 2_000;
 pub(crate) const MAX_CACHED_TRANSCRIPT_LINES: usize = 100_000;
 
+/// Live progress state shown in the inline `/update` progress strip while checking, downloading,
+/// verifying, or installing a release.
+#[derive(Debug, Clone)]
+pub struct UpdateProgressState {
+    pub stage: entropy::UpdateProgress,
+    pub started_at: Instant,
+    pub download_started_at: Option<Instant>,
+    pub bytes_per_sec: f64,
+}
+
+impl UpdateProgressState {
+    pub fn new(stage: entropy::UpdateProgress) -> Self {
+        let now = Instant::now();
+        let download_started_at = matches!(stage, entropy::UpdateProgress::Downloading { .. })
+            .then_some(now);
+        Self {
+            stage,
+            started_at: now,
+            download_started_at,
+            bytes_per_sec: 0.0,
+        }
+    }
+
+    pub fn update(&mut self, stage: entropy::UpdateProgress) {
+        if let entropy::UpdateProgress::Downloading { downloaded_bytes, .. } = &stage {
+            let now = Instant::now();
+            let dl_start = *self.download_started_at.get_or_insert(now);
+            let secs = dl_start.elapsed().as_secs_f64();
+            if secs >= 0.05 && *downloaded_bytes > 0 {
+                self.bytes_per_sec = (*downloaded_bytes as f64) / secs;
+            }
+        }
+        self.stage = stage;
+    }
+}
+
 /// Visual severity for short-lived footer toasts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
@@ -982,6 +1018,7 @@ pub enum TuiEvent {
         result: Result<entropy::UpdateCheckResult, String>,
         silent: bool,
     },
+    UpdateProgress(entropy::UpdateProgress),
     UpdateInstallFinished {
         result: Result<entropy::UpdateOutcome, String>,
     },
@@ -2059,6 +2096,8 @@ pub struct AppState {
     pub update_available: Option<entropy::UpdateCheckResult>,
     /// True while a `/update` check or download/install is already in progress.
     pub update_in_progress: bool,
+    /// Live phase & byte progress for an in-flight `/update` operation (rendered as an inline bar).
+    pub update_progress: Option<UpdateProgressState>,
 }
 
 impl AppState {
@@ -2251,6 +2290,7 @@ impl AppState {
             last_esc_at: None,
             update_available: None,
             update_in_progress: false,
+            update_progress: None,
         };
         if has_existing_messages {
             state.hydrate_loaded_session();

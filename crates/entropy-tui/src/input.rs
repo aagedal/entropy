@@ -3895,10 +3895,13 @@ pub(crate) fn dispatch_action(
         }
         CommandAction::PerformUpdate(options) => {
             let tx = tx.clone();
+            let tx_prog = tx.clone();
             tokio::spawn(async move {
-                let result = entropy::perform_update(&options)
-                    .await
-                    .map_err(|e| format!("{e:#}"));
+                let result = entropy::perform_update_with_progress(&options, move |progress| {
+                    let _ = tx_prog.send(TuiEvent::UpdateProgress(progress));
+                })
+                .await
+                .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(TuiEvent::UpdateInstallFinished { result });
             });
         }

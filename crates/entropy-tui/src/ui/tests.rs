@@ -3138,3 +3138,57 @@ fn streaming_search_scans_prefix_incrementally_across_deltas() {
     assert_eq!(state.transcript_search_matches.borrow().len(), 2);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn update_progress_strip_renders_percentage_bar_and_clears_on_finish() {
+    let root = std::env::temp_dir().join(format!("entropy-tui-update-prog-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        Connection::pending(&crate::connect::ConnectionSpec::default()),
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new("p1"),
+    );
+    state.update_in_progress = true;
+    state.apply_event(crate::state::TuiEvent::UpdateProgress(
+        entropy::UpdateProgress::Downloading {
+            tag: "v0.14.0".into(),
+            archive_name: "entropy.tar.gz".into(),
+            downloaded_bytes: 5 * 1_048_576,
+            total_bytes: Some(10 * 1_048_576),
+        },
+    ));
+    let mut term = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let buf = term.backend().buffer();
+    let screen: String = (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(screen.contains("v0.14.0"), "missing target tag: {screen}");
+    assert!(screen.contains("50%"), "missing percentage: {screen}");
+    assert!(screen.contains("Downloading"), "missing phase label: {screen}");
+
+    state.apply_event(crate::state::TuiEvent::UpdateInstallFinished {
+        result: Ok(entropy::UpdateOutcome::AlreadyUpToDate {
+            current_version: "0.14.0".into(),
+            latest_version: "0.14.0".into(),
+            latest_tag: "v0.14.0".into(),
+        }),
+    });
+    assert!(!state.update_in_progress);
+    assert!(state.update_progress.is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
