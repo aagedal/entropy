@@ -1273,7 +1273,7 @@ fn inline_scrollback_skips_completed_calls_diff_wrap_keeps_tail_and_code_highlig
     assert_eq!(super::set_theme_by_name("light").unwrap(), "light");
     assert!(super::theme_generation() > before_gen);
     assert_eq!(super::active_theme_name(), "light");
-    let _ = super::set_theme_by_name(prev_name);
+    let _ = super::set_theme_by_name(&prev_name);
 }
 
 #[test]
@@ -1426,7 +1426,7 @@ fn theme_picker_live_previews_reverts_on_esc_and_commits_on_enter() {
         term.draw(|f| draw(f, &state)).unwrap();
     }
 
-    let _ = super::set_theme_by_name(prev);
+    let _ = super::set_theme_by_name(&prev);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -3093,7 +3093,7 @@ fn theme_only_invalidation_preserves_line_counts_and_renders_only_visible_messag
             "far-offscreen message 0 should remain unmaterialized after theme switch"
         );
     }
-    let _ = set_theme_by_name(prev_theme);
+    let _ = set_theme_by_name(&prev_theme);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -3285,5 +3285,120 @@ fn subagent_detail_and_sidebar_show_context_meter_and_live_thinking() {
         detail_screen.contains("✦ Thinking") && detail_screen.contains("counter button"),
         "detail modal should render live thinking instead of blank void:\n{detail_screen}"
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn custom_theme_toml_round_trip_and_slug_validation() {
+    use super::theme::{
+        CustomThemeSpec, Theme, ThemeToken, delete_custom_theme_in, load_custom_themes_from_dir,
+        parse_color, rgb_to_hsl, hsl_to_rgb, save_custom_theme_in, validate_custom_theme_slug,
+        wcag_contrast_ratio,
+    };
+
+    assert!(validate_custom_theme_slug("ocean-mist").is_ok());
+    assert!(validate_custom_theme_slug("dark").is_err(), "built-in names must be reserved");
+    assert!(validate_custom_theme_slug("auto").is_err());
+    assert!(validate_custom_theme_slug("../escape").is_err());
+    assert!(validate_custom_theme_slug("").is_err());
+
+    assert_eq!(parse_color("#4fd1c5"), Some(Color::Rgb(0x4f, 0xd1, 0xc5)));
+    assert_eq!(parse_color("#0f8"), Some(Color::Rgb(0x00, 0xff, 0x88)));
+    assert_eq!(parse_color("reset"), Some(Color::Reset));
+    assert_eq!(parse_color("not-a-color"), None);
+
+    let (h, s, l) = rgb_to_hsl(86, 196, 190);
+    let (r, g, b) = hsl_to_rgb(h, s, l);
+    assert!((i32::from(r) - 86).abs() <= 3);
+    assert!((i32::from(g) - 196).abs() <= 3);
+    assert!((i32::from(b) - 190).abs() <= 3);
+    assert!(wcag_contrast_ratio((255, 255, 255), (0, 0, 0)) > 20.9);
+
+    let dir = std::env::temp_dir().join(format!("entropy-custom-themes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut palette = Theme::tokyo_night();
+    palette.set(ThemeToken::Accent, Color::Rgb(0x12, 0xAB, 0xCD));
+    palette.set(ThemeToken::UserBg, Color::Reset);
+    let spec = CustomThemeSpec {
+        slug: "ocean-mist".into(),
+        label: "Ocean Mist".into(),
+        tagline: "Deep ocean teal".into(),
+        extends: "tokyo".into(),
+        palette,
+    };
+    let saved = save_custom_theme_in(&dir, &spec).unwrap();
+    assert_eq!(saved.name, "ocean-mist");
+    let loaded = load_custom_themes_from_dir(&dir);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].label, "Ocean Mist");
+    assert_eq!(loaded[0].palette.accent, Color::Rgb(0x12, 0xAB, 0xCD));
+    assert_eq!(loaded[0].palette.user_bg, Color::Reset);
+    assert_eq!(loaded[0].palette.syn_kw, Theme::tokyo_night().syn_kw);
+
+    delete_custom_theme_in(&dir, "ocean-mist").unwrap();
+    assert!(load_custom_themes_from_dir(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn theme_editor_live_previews_edits_pastes_undoes_and_reverts_on_esc() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let prev = super::active_theme_snapshot();
+    let _ = super::set_theme_by_name("dark");
+
+    let root = std::env::temp_dir().join(format!("entropy-tui-theme-ed-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        Connection::pending(&crate::connect::ConnectionSpec::default()),
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new("p1"),
+    );
+
+    // `/theme new` opens the Theme Editor starting from active theme.
+    let _ = state.handle_slash_command("/theme new");
+    assert!(matches!(state.overlay, Some(Overlay::ThemeEditor(_))));
+
+    // Render full split-pane editor modal & verify key sections appear.
+    let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let screen = render_buf_text(term.backend().buffer());
+    assert!(screen.contains("Theme Editor"), "{screen}");
+    assert!(screen.contains("Live Preview"), "{screen}");
+    assert!(screen.contains("Primary Accent"), "{screen}");
+
+    // Paste `#FF55AA` directly while browsing -> live theme updates immediately.
+    if let Some(Overlay::ThemeEditor(ref mut editor)) = state.overlay {
+        assert!(editor.handle_paste("#FF55AA"));
+        assert_eq!(super::theme().accent, Color::Rgb(0xFF, 0x55, 0xAA));
+        assert!(editor.is_dirty());
+
+        // `u` undoes back to dark preset accent.
+        let _ = editor.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(super::theme().accent, super::Theme::dark_truecolor().accent);
+
+        // `]` adjusts active channel and marks dirty; `Esc` reverts cleanly.
+        let _ = editor.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+        assert_ne!(super::theme().accent, super::Theme::dark_truecolor().accent);
+        let outcome = editor.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(
+            outcome,
+            super::ThemeEditorOutcome::Cancel {
+                return_to_picker: false
+            }
+        );
+        assert_eq!(super::active_theme_name(), "dark");
+        assert_eq!(super::theme().accent, super::Theme::dark_truecolor().accent);
+    }
+
+    super::apply_live_theme(prev.0, prev.1);
     let _ = std::fs::remove_dir_all(&root);
 }

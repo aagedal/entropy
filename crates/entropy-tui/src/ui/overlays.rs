@@ -48,6 +48,10 @@ fn list_highlight_style() -> Style {
 }
 
 pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overlay) {
+    if let Overlay::ThemeEditor(editor) = overlay {
+        super::theme_editor::draw_theme_editor(frame, area, editor);
+        return;
+    }
     let split_active = area.width >= 110 && area.height >= 8;
     let popup = match overlay {
         Overlay::Diff { split_pane: true, .. } if split_active => {
@@ -740,13 +744,20 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         Overlay::Themes {
             selected,
             original_theme,
+            ..
         } => {
-            let presets = super::THEME_PRESETS;
-            let sel = (*selected).min(presets.len().saturating_sub(1));
-            let title_pos = if presets.is_empty() {
+            let entries = super::all_theme_entries();
+            let sel = (*selected).min(entries.len().saturating_sub(1));
+            let title_pos = if entries.is_empty() {
                 " Themes · Live Preview ".to_string()
             } else {
-                format!(" Themes · Live Preview ({}/{}) ", sel + 1, presets.len())
+                format!(" Themes · Live Preview ({}/{}) ", sel + 1, entries.len())
+            };
+            let selected_is_custom = entries.get(sel).is_some_and(|e| e.is_custom);
+            let bottom_hint = if selected_is_custom {
+                " ↑↓/j/k preview · Enter save · n new · e edit · d delete · Esc revert "
+            } else {
+                " ↑↓/j/k preview · Enter save · n new · e fork & edit · Esc revert "
             };
             let block = Block::default()
                 .title(Span::styled(
@@ -754,7 +765,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
                 ))
                 .title_bottom(Span::styled(
-                    " ↑↓/j/k preview live · Enter save · Esc revert ",
+                    bottom_hint,
                     Style::default().fg(c_muted()),
                 ))
                 .borders(Borders::ALL)
@@ -774,16 +785,20 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 (inner, None)
             };
             let inner_w = list_area.width.saturating_sub(4) as usize;
-            let list_items: Vec<ListItem> = presets
+            let list_items: Vec<ListItem> = entries
                 .iter()
-                .map(|preset| {
-                    let pal = (preset.palette)();
-                    let is_orig = preset.name == original_theme.as_str();
+                .map(|entry| {
+                    let pal = entry.palette;
+                    let is_orig = entry.name.eq_ignore_ascii_case(original_theme);
                     let mark = if is_orig { "● " } else { "  " };
-                    let label_col = format!("{:<17} ", preset.label);
+                    let label_text = truncate_display(&entry.label, 17);
+                    let pad = 17usize.saturating_sub(label_text.width());
+                    let label_col = format!("{label_text}{} ", " ".repeat(pad));
+                    let custom_tag = if entry.is_custom { "[custom] " } else { "" };
                     // Swatch dots rendered in each theme's own colors (accent, alt, branch, ok, warn, err).
                     let swatch_w = 12usize;
-                    let desc_budget = inner_w.saturating_sub(2 + label_col.width() + swatch_w + 2);
+                    let desc_budget = inner_w
+                        .saturating_sub(2 + label_col.width() + custom_tag.len() + swatch_w + 2);
                     let mut spans = vec![
                         Span::styled(
                             mark,
@@ -800,9 +815,15 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                         Span::styled("● ", Style::default().fg(pal.warn)),
                         Span::styled("●  ", Style::default().fg(pal.err)),
                     ];
+                    if !custom_tag.is_empty() {
+                        spans.push(Span::styled(
+                            custom_tag,
+                            Style::default().fg(c_accent_alt()),
+                        ));
+                    }
                     if desc_budget >= 8 {
                         spans.push(Span::styled(
-                            truncate_display(preset.tagline, desc_budget),
+                            truncate_display(&entry.tagline, desc_budget),
                             Style::default().fg(c_muted()),
                         ));
                     }
@@ -874,6 +895,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 frame.render_widget(Paragraph::new(preview_lines).style(surface_style()), p_area);
             }
         }
+        Overlay::ThemeEditor(_) => {}
         Overlay::Copy {
             items,
             tab,

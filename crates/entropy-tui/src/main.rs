@@ -634,7 +634,9 @@ async fn main() -> anyhow::Result<()> {
     );
     let config_warnings = loaded.warnings;
     let mut config = loaded.config;
-    // Apply persisted TUI theme choice unless overridden by `ENTROPY_THEME` or `NO_COLOR`.
+    // Load any custom themes from `~/.config/entropy/themes/` and apply persisted theme choice
+    // unless overridden by `ENTROPY_THEME` or `NO_COLOR`.
+    crate::ui::reload_custom_themes();
     if std::env::var_os("ENTROPY_THEME").is_none()
         && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
         && let Some(saved_theme) = config.theme.as_deref()

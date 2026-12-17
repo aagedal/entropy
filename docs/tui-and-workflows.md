@@ -10,7 +10,7 @@
 - **Minimal Context mode** (`/minimal`, `--minimal`): Opt-in single-tool (`bash`-only) mode with catastrophic and recursive `rm` safety guards intact.
 - **Autonomous Goal mode** (`/goal <objective>`): Persisted 250-step autonomous loop with completion/blocked verification nudges (`/goal status`, `/goal clear`).
 - **Reasoning effort** (`/think auto|off|low|medium|high|xhigh`, `/think first <level>`, `/think summary <mode>`): Control thinking budgets on cloud and local reasoning models.
-- **Live themes** (`/theme`): Interactive live-preview picker with `dark`, `tokyo`, `catppuccin`, `gruvbox`, `synthwave`, `nord`, `rose-pine`, `light`, `ansi`, and `mono`.
+- **Live themes & in-TUI theme creator (`/theme`, `/theme new`, `/theme edit`)**: Interactive live-preview picker with `dark`, `tokyo`, `catppuccin`, `gruvbox`, `synthwave`, `nord`, `rose-pine`, `light`, `ansi`, `mono`, plus custom themes saved to `~/.config/entropy/themes/<id>.toml`. Press `n` (new), `e` (edit/fork), or `d` (delete custom) inside `/theme` to open the split-pane Theme Editor with HSL/RGB channel sliders, `#RRGGBB` input/paste, live WCAG contrast ratios, and live preview.
 
 ---
 

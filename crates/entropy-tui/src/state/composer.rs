@@ -948,7 +948,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("skills", "[show <name>|import ...]", "Browse or read discovered SKILL.md skills, or import from other harnesses", false),
     ("think", "<level>", "Set model reasoning budget: auto | off | low | medium | high | xhigh", true),
     ("thinking", "", "Toggle reasoning visibility (Ctrl+T)", false),
-    ("theme", "[preset]", "Open live theme picker or switch palette (dark, tokyo, catppuccin, gruvbox, synthwave, nord, rose-pine, light, ansi, mono)", false),
+    ("theme", "[preset|new|edit]", "Open live theme picker, create/edit custom themes, or switch palette", false),
     ("width", "[cols|auto|off]", "Cap max conversation column width on wide terminals (default 120; /width off for full)", false),
     ("cd", "[path|-|~]", "Switch active workspace directory (resets trust, approvals, & session)", false),
     ("update", "[check|<version>|--force]", "Check for or install a new verified Entropy release", false),
@@ -994,20 +994,6 @@ const THINK_OPTIONS: &[(&str, &str)] = &[
     ("summary concise", "Responses API reasoning summary: concise"),
     ("summary detailed", "Responses API reasoning summary: detailed"),
     ("summary none", "Responses API reasoning summary: disabled"),
-];
-
-const THEME_OPTIONS: &[(&str, &str)] = &[
-    ("dark", "Default slate & teal truecolor palette"),
-    ("tokyo", "Tokyo Night — deep indigo with electric cyan & lavender"),
-    ("catppuccin", "Catppuccin Mocha — velvety slate with mauve, sky & peach"),
-    ("gruvbox", "Gruvbox Dark — retro warm charcoal with amber & aqua"),
-    ("synthwave", "Synthwave — twilight violet with neon cyan & magenta flair"),
-    ("nord", "Nord Frost — arctic polar slate with glacier frost & aurora tones"),
-    ("rose-pine", "Rosé Pine — deep pine dusk with rose, iris, foam & warm gold"),
-    ("light", "Crisp daylight palette for light terminals"),
-    ("ansi", "ANSI 16-color terminal palette"),
-    ("mono", "Monochrome NO_COLOR-compatible palette"),
-    ("auto", "Auto-detect palette from terminal environment"),
 ];
 
 const IMPORT_OPTIONS: &[(&str, &str)] = &[
@@ -1534,22 +1520,49 @@ impl AppState {
                 }
                 "theme" => {
                     let active = crate::ui::active_theme_name();
-                    return THEME_OPTIONS
-                        .iter()
-                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
-                        .map(|(opt, desc)| SlashSuggestion {
-                            insert: format!("/theme {opt}"),
-                            label: format!("/theme {opt}"),
-                            arg_hint: String::new(),
-                            description: (*desc).to_string(),
-                            badge: Some(if *opt == active {
-                                "Active".into()
+                    let mut out: Vec<SlashSuggestion> = crate::ui::all_theme_entries()
+                        .into_iter()
+                        .filter(|e| {
+                            arg_q.is_empty()
+                                || e.name.contains(&arg_q)
+                                || e.label.to_ascii_lowercase().contains(&arg_q)
+                        })
+                        .map(|e| {
+                            let is_active = e.name.eq_ignore_ascii_case(&active);
+                            let badge = if is_active {
+                                "Active"
+                            } else if e.is_custom {
+                                "Custom"
                             } else {
-                                "Theme".into()
-                            }),
-                            needs_more_input: false,
+                                "Theme"
+                            };
+                            SlashSuggestion {
+                                insert: format!("/theme {}", e.name),
+                                label: format!("/theme {}", e.name),
+                                arg_hint: String::new(),
+                                description: format!("{} — {}", e.label, e.tagline),
+                                badge: Some(badge.into()),
+                                needs_more_input: false,
+                            }
                         })
                         .collect();
+                    for (opt, desc, badge) in [
+                        ("new", "Create a new custom theme in the live TUI theme editor", "Editor"),
+                        ("edit", "Edit the active theme (or fork a built-in) in the TUI theme editor", "Editor"),
+                        ("auto", "Auto-detect palette from terminal environment", "Theme"),
+                    ] {
+                        if arg_q.is_empty() || opt.contains(&arg_q) {
+                            out.push(SlashSuggestion {
+                                insert: format!("/theme {opt}"),
+                                label: format!("/theme {opt}"),
+                                arg_hint: String::new(),
+                                description: desc.to_string(),
+                                badge: Some(badge.into()),
+                                needs_more_input: false,
+                            });
+                        }
+                    }
+                    return out;
                 }
                 "review" => {
                     return REVIEW_OPTIONS

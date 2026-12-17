@@ -1844,7 +1844,9 @@ pub enum Overlay {
     Themes {
         selected: usize,
         original_theme: String,
+        original_palette: crate::ui::Theme,
     },
+    ThemeEditor(Box<crate::ui::ThemeEditorState>),
     Copy {
         items: Vec<CopyItem>,
         tab: CopyFilterTab,
@@ -4494,24 +4496,60 @@ impl AppState {
     /// Opens the live-preview interactive `/theme` palette picker, remembering the active theme so
     /// pressing `Esc` cleanly restores it.
     pub fn open_themes_overlay(&mut self) {
-        let original = crate::ui::active_theme_name().to_string();
-        let selected = crate::ui::THEME_PRESETS
+        let (orig_name, orig_pal) = crate::ui::active_theme_snapshot();
+        let entries = crate::ui::all_theme_entries();
+        let selected = entries
             .iter()
-            .position(|p| p.name == original)
+            .position(|p| p.name.eq_ignore_ascii_case(&orig_name))
             .unwrap_or(0);
         self.overlay = Some(Overlay::Themes {
             selected,
-            original_theme: original,
+            original_theme: orig_name.to_string(),
+            original_palette: orig_pal,
         });
     }
 
-    /// Applies and persists the chosen theme preset, refusing to overwrite a malformed config.toml.
-    pub fn commit_theme_selection(&mut self, name: &str) -> Result<&'static str, String> {
+    /// Opens the interactive in-TUI Theme Creator / Editor starting from `target` (or the currently
+    /// active theme when `None`).
+    pub fn open_theme_editor(
+        &mut self,
+        target: Option<&str>,
+        force_new: bool,
+        return_to_picker: bool,
+    ) -> Result<(), String> {
+        let original = crate::ui::active_theme_snapshot();
+        let entries = crate::ui::all_theme_entries();
+        let chosen = if let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(raw))
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "Unknown base theme `{raw}`. Run `/theme` to see available presets and custom themes."
+                    )
+                })?
+        } else {
+            entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(&original.0))
+                .cloned()
+                .unwrap_or_else(|| entries[0].clone())
+        };
+        let editing_existing = !force_new && chosen.is_custom;
+        let editor =
+            crate::ui::ThemeEditorState::from_entry(&chosen, editing_existing, original, return_to_picker);
+        self.overlay = Some(Overlay::ThemeEditor(Box::new(editor)));
+        Ok(())
+    }
+
+    /// Applies and persists the chosen theme preset or custom theme, refusing to overwrite a malformed config.toml.
+    pub fn commit_theme_selection(&mut self, name: &str) -> Result<String, String> {
         let applied = crate::ui::set_theme_by_name(name)?;
         let persisted_val = if name.trim().eq_ignore_ascii_case("auto") {
             None
         } else {
-            Some(applied.to_string())
+            Some(applied.clone())
         };
         self.config.theme = persisted_val.clone();
         if !cfg!(test)

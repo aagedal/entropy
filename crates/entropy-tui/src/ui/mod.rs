@@ -7,13 +7,19 @@ pub(crate) mod format;
 mod markdown;
 mod overlays;
 pub(crate) mod theme;
+pub(crate) mod theme_editor;
 mod transcript;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub use theme::THEME_PRESETS;
 pub use theme::{
-    THEME_PRESETS, active_theme_name, blend_color, set_theme_by_name, theme, theme_generation,
+    Theme, active_theme_name, active_theme_snapshot, all_theme_entries, apply_live_theme,
+    blend_color, delete_custom_theme, reload_custom_themes, set_theme_by_name, theme,
+    theme_generation,
 };
+pub use theme_editor::{ThemeEditorOutcome, ThemeEditorState};
 #[cfg(test)]
 pub use transcript::render_message_for_scrollback;
 pub use transcript::{

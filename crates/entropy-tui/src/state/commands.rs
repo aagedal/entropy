@@ -301,6 +301,9 @@ impl AppState {
         if let Some(expand) = merged.expand_tools {
             self.expand_tools = expand;
         }
+        if !cfg!(test) {
+            crate::ui::reload_custom_themes();
+        }
         if !cfg!(test)
             && std::env::var_os("ENTROPY_THEME").is_none()
             && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
@@ -1105,15 +1108,29 @@ impl AppState {
                 CommandAction::None
             }
             "theme" => {
-                if rest.is_empty() {
+                let trimmed = rest.trim();
+                if trimmed.is_empty() {
                     self.open_themes_overlay();
                 } else {
-                    match self.commit_theme_selection(rest) {
-                        Ok(applied) => {
-                            self.set_toast(format!("Theme switched to `{applied}`."));
-                        }
-                        Err(err) => {
+                    let mut parts = trimmed.split_whitespace();
+                    let first = parts.next().unwrap_or("");
+                    let arg = parts.next();
+                    if first.eq_ignore_ascii_case("new") || first.eq_ignore_ascii_case("create") {
+                        if let Err(err) = self.open_theme_editor(arg, true, false) {
                             self.push_notice(err, true);
+                        }
+                    } else if first.eq_ignore_ascii_case("edit") {
+                        if let Err(err) = self.open_theme_editor(arg, false, false) {
+                            self.push_notice(err, true);
+                        }
+                    } else {
+                        match self.commit_theme_selection(trimmed) {
+                            Ok(applied) => {
+                                self.set_toast(format!("Theme switched to `{applied}`."));
+                            }
+                            Err(err) => {
+                                self.push_notice(err, true);
+                            }
                         }
                     }
                 }
