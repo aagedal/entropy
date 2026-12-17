@@ -620,6 +620,7 @@ fn enter_on_explicit_slash_args_does_not_overwrite_and_agents_patch_apply_is_gua
             patch_path: Some(patch_path.clone()),
             patch_exists: true,
             patch_status: None,
+            ..ActiveSubagent::default()
         },
     );
     state.overlay = Some(Overlay::Agents {

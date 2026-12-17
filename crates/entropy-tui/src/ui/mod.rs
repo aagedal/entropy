@@ -769,10 +769,18 @@ fn draw_subagent_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
             ("✗", c_err())
         };
         let elapsed_s = (sub.elapsed_ms_now() as f64) / 1000.0;
-        let meta_str = if sub.tokens > 0 {
+        let ctx_pct = sub.context_percent();
+        let meta_str = if let Some(pct) = ctx_pct {
+            format!(" {elapsed_s:.0}s · ctx {pct}%")
+        } else if sub.tokens > 0 {
             format!(" {elapsed_s:.0}s · {}", fmt_tokens(sub.tokens))
         } else {
             format!(" {elapsed_s:.0}s")
+        };
+        let meta_color = match ctx_pct {
+            Some(p) if p >= 85 => c_err(),
+            Some(p) if p >= 65 => c_warn(),
+            _ => c_muted(),
         };
         let clean_role = sanitize_terminal_text(&sub.role);
         let role_budget = inner_w.saturating_sub(meta_str.width() + 4).max(6);
@@ -788,7 +796,7 @@ fn draw_subagent_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                     .fg(if sub.is_running() { c_branch() } else { c_text_fg() })
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(meta_str, Style::default().fg(c_muted())),
+            Span::styled(meta_str, Style::default().fg(meta_color)),
         ]));
 
         // Line 2: current running step if any, else the sub-agent's task title.
@@ -833,6 +841,19 @@ fn draw_subagent_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                         truncate_display(last_line.trim(), inner_w.saturating_sub(2))
                     ),
                     Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
+                )));
+            } else if sub.is_running()
+                && let Some(thinking) = sub.live_thinking.as_deref()
+                && let Some(last_line) = thinking.lines().rev().find(|l| !l.trim().is_empty())
+            {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  ✦ {}",
+                        truncate_display(last_line.trim(), inner_w.saturating_sub(4))
+                    ),
+                    Style::default()
+                        .fg(c_think_fg())
+                        .add_modifier(Modifier::ITALIC),
                 )));
             }
         }

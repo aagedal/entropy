@@ -112,6 +112,7 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
             patch_path: None,
             patch_exists: false,
             patch_status: None,
+            ..ActiveSubagent::default()
         },
     );
 
@@ -425,6 +426,7 @@ fn agents_overlay_displays_worktree_patch_and_roundtrips_diff_and_discard() {
             patch_path: Some(patch_file.clone()),
             patch_exists: true,
             patch_status: None,
+            ..ActiveSubagent::default()
         },
     );
 
@@ -688,6 +690,7 @@ fn trust_workspace_overlay_and_cached_patch_badge_render_cleanly() {
             patch_path: Some(root.join("nonexistent-on-disk.patch")),
             patch_exists: false,
             patch_status: None,
+            ..ActiveSubagent::default()
         },
     );
     state.overlay = Some(Overlay::Agents {
@@ -2676,6 +2679,7 @@ fn subagent_sidebar_on_wide_screen_narrow_pill_distinct_color_and_main_agent_act
             patch_path: None,
             patch_exists: false,
             patch_status: None,
+            ..ActiveSubagent::default()
         },
     );
 
@@ -3190,5 +3194,96 @@ fn update_progress_strip_renders_percentage_bar_and_clears_on_finish() {
     });
     assert!(!state.update_in_progress);
     assert!(state.update_progress.is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn subagent_detail_and_sidebar_show_context_meter_and_live_thinking() {
+    let root = std::env::temp_dir().join(format!("entropy-tui-sub-ctx-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new("p1");
+    let chat_id = chat.id.clone();
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        Connection::pending(&crate::connect::ConnectionSpec::default()),
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    state.apply_event(crate::state::TuiEvent::Subagent(
+        entropy::SubagentEvent::Started {
+            id: "sub_ctx".into(),
+            parent_chat: chat_id,
+            child_chat: None,
+            role: "Game Developer".into(),
+            title: "Build clicker game".into(),
+            prompt: "Create clicker game in game.html".into(),
+            model_label: "gemma-4-12b-it".into(),
+        },
+    ));
+    state.apply_event(crate::state::TuiEvent::Subagent(
+        entropy::SubagentEvent::Context {
+            id: "sub_ctx".into(),
+            context_tokens: 32_768,
+            context_window: 131_072,
+            estimated: true,
+            max_tokens: Some(196_608),
+            max_steps: 12,
+            turn: 1,
+            pruned_epochs: 1,
+        },
+    ));
+    state.apply_event(crate::state::TuiEvent::Subagent(
+        entropy::SubagentEvent::LiveThinking {
+            id: "sub_ctx".into(),
+            text: "Designing responsive CSS layout for the counter button".into(),
+        },
+    ));
+
+    // 1. Wide terminal sidebar shows ctx % and live thinking preview.
+    let mut wide_term = Terminal::new(TestBackend::new(130, 30)).unwrap();
+    wide_term.draw(|f| draw(f, &state)).unwrap();
+    let sidebar_screen = render_buf_text(wide_term.backend().buffer());
+    assert!(
+        sidebar_screen.contains("ctx 25%"),
+        "sidebar should show sub-agent ctx %:\n{sidebar_screen}"
+    );
+    assert!(
+        sidebar_screen.contains("✦ Designing"),
+        "sidebar should show live thinking preview:\n{sidebar_screen}"
+    );
+
+    // 2. Detail modal shows dedicated Context meter, budget, pruned count, and Thinking section.
+    state.overlay = Some(Overlay::Agents {
+        selected: 0,
+        detail: Some(crate::state::AgentDetailView {
+            index: 0,
+            scroll: 0,
+            expanded_steps: std::collections::HashSet::new(),
+            focused_step: 0,
+            expand_all: false,
+        }),
+    });
+    wide_term.draw(|f| draw(f, &state)).unwrap();
+    let detail_screen = render_buf_text(wide_term.backend().buffer());
+    assert!(
+        detail_screen.contains("Context:") && detail_screen.contains("25%"),
+        "detail modal should show context bar and percentage:\n{detail_screen}"
+    );
+    assert!(
+        detail_screen.contains("pruned ×1"),
+        "detail modal should show pruned epochs:\n{detail_screen}"
+    );
+    assert!(
+        detail_screen.contains("✦ Thinking") && detail_screen.contains("counter button"),
+        "detail modal should render live thinking instead of blank void:\n{detail_screen}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }

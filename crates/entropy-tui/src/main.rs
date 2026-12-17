@@ -2028,7 +2028,10 @@ async fn tui_event_loop<W: io::Write>(
                                     | entropy::HarnessEvent::ToolOutput { .. },
                                 ..
                             }
-                            | TuiEvent::Subagent(entropy::SubagentEvent::LiveText { .. })
+                            | TuiEvent::Subagent(
+                                entropy::SubagentEvent::LiveText { .. }
+                                    | entropy::SubagentEvent::LiveThinking { .. },
+                            )
                     )
                 };
                 if !is_streaming_chunk(&ev) {

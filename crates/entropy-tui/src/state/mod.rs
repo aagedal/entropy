@@ -509,6 +509,7 @@ pub struct AgentDetailCache {
     pub steps_done_or_failed: usize,
     pub steps_output_bytes: usize,
     pub live_text_gen: u64,
+    pub live_thinking_gen: u64,
     pub result_len: usize,
     pub focused_step: usize,
     pub expand_all: bool,
@@ -1568,7 +1569,7 @@ impl MainAgentActivity {
 }
 
 /// Live or persisted state of a read-only sub-agent associated with the current chat.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ActiveSubagent {
     #[allow(dead_code)]
     pub id: String,
@@ -1582,11 +1583,31 @@ pub struct ActiveSubagent {
     pub elapsed_ms: u64,
     pub tokens: u64,
     pub last_usage: TokenUsage,
+    /// Sub-agent's own model context window limit (0 if unknown / legacy persisted chat).
+    pub context_window: u64,
+    /// Latest pre-flight estimated or server-reported context window fill for the active/last step.
+    pub context_tokens: u64,
+    /// True while `context_tokens` is a pre-flight estimate before server usage arrives.
+    pub context_estimated: bool,
+    /// Optional cumulative token budget configured for this sub-agent.
+    pub max_tokens: Option<u64>,
+    /// Maximum step budget configured for this sub-agent (0 if unknown).
+    pub max_steps: usize,
+    /// Current 1-based LLM turn number inside the sub-agent loop.
+    pub turn: usize,
+    /// Stage-1/emergency pruning epochs triggered inside this sub-agent.
+    pub pruned_epochs: usize,
     pub steps: Vec<SubagentStep>,
     pub live_text: Option<String>,
     /// Monotonic generation bumped on every `LiveText`/completion/cancel/fail update so
     /// `AgentDetailCache` never freezes when `live_text` hits its 64 KiB rolling cap.
     pub live_text_gen: u64,
+    pub live_thinking: Option<String>,
+    pub live_thinking_gen: u64,
+    /// Timestamp when the current LLM step started streaming output or reasoning tokens.
+    pub live_stream_started_at: Option<Instant>,
+    /// Total streamed content + reasoning chars observed in the current LLM step (for live est. tokens & tok/s).
+    pub live_stream_chars: usize,
     pub result: Option<String>,
     pub patch_path: Option<PathBuf>,
     pub patch_exists: bool,
@@ -1600,6 +1621,45 @@ impl ActiveSubagent {
 
     pub fn is_running(&self) -> bool {
         self.status == "running" || self.status == "synthesizing"
+    }
+
+    /// Returns `(used_tokens, context_window, is_estimated)` for this sub-agent's own context window.
+    /// While streaming an active step, adds a live `~chars / 4` estimate of generated tokens on top
+    /// of the pre-flight prompt estimate so the meter moves smoothly even during Step 0.
+    pub fn effective_context_usage(&self) -> Option<(u64, u64, bool)> {
+        if self.context_window == 0 {
+            return None;
+        }
+        let live_extra = if self.is_running() && self.context_estimated {
+            (self.live_stream_chars as u64) / 4
+        } else {
+            0
+        };
+        let used = self.context_tokens.saturating_add(live_extra);
+        let estimated = self.context_estimated || live_extra > 0;
+        Some((used, self.context_window, estimated))
+    }
+
+    /// Percentage (`0..=100`) of this sub-agent's own context window currently filled.
+    pub fn context_percent(&self) -> Option<u8> {
+        let (used, win, _) = self.effective_context_usage()?;
+        if win == 0 {
+            return None;
+        }
+        Some(((used.saturating_mul(100)) / win).min(100) as u8)
+    }
+
+    /// Approximate live streaming throughput in tokens/sec for the active step, if streaming.
+    pub fn live_tok_per_sec(&self) -> Option<f64> {
+        if !self.is_running() || self.live_stream_chars < 16 {
+            return None;
+        }
+        let secs = self.live_stream_started_at?.elapsed().as_secs_f64();
+        if secs < 0.2 {
+            return None;
+        }
+        let est_tok = (self.live_stream_chars as f64) / 4.0;
+        Some(est_tok / secs)
     }
 
     pub fn elapsed_ms_now(&self) -> u64 {
@@ -3545,12 +3605,16 @@ impl AppState {
                         cache_write_tokens: 0,
                     },
                     steps,
+                    context_window: meta.context_window.unwrap_or(0),
+                    context_tokens: meta.last_context_tokens.unwrap_or(0),
+                    context_estimated: false,
                     live_text: None,
                     live_text_gen: 0,
                     result,
                     patch_path,
                     patch_exists,
                     patch_status: prev_patch_status,
+                    ..ActiveSubagent::default()
                 },
             );
         }

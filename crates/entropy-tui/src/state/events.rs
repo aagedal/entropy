@@ -182,21 +182,18 @@ impl AppState {
                             model: model_label,
                             status: "running".into(),
                             started_at: Some(Instant::now()),
-                            elapsed_ms: 0,
-                            tokens: 0,
-                            last_usage: entropy::TokenUsage::default(),
-                            steps: Vec::new(),
-                            live_text: None,
-                            live_text_gen: 0,
-                            result: None,
-                            patch_path: None,
-                            patch_exists: false,
-                            patch_status: None,
+                            ..ActiveSubagent::default()
                         },
                     );
                 }
                 SubagentEvent::StepStarted { id, step_id, verb, subject } => {
                     if let Some(sub) = self.active_subagents.get_mut(&id) {
+                        sub.live_thinking = None;
+                        sub.live_thinking_gen = sub.live_thinking_gen.wrapping_add(1);
+                        sub.live_text = None;
+                        sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
+                        sub.live_stream_started_at = None;
+                        sub.live_stream_chars = 0;
                         sub.steps.push(SubagentStep {
                             step_id,
                             verb,
@@ -228,9 +225,45 @@ impl AppState {
                 SubagentEvent::Usage { id, usage } => {
                     self.record_subagent_usage(&id, usage);
                 }
+                SubagentEvent::Context {
+                    id,
+                    context_tokens,
+                    context_window,
+                    estimated,
+                    max_tokens,
+                    max_steps,
+                    turn,
+                    pruned_epochs,
+                } => {
+                    if let Some(sub) = self.active_subagents.get_mut(&id) {
+                        let new_turn = turn != sub.turn && estimated;
+                        sub.context_tokens = context_tokens;
+                        sub.context_window = context_window;
+                        sub.context_estimated = estimated;
+                        sub.max_tokens = max_tokens;
+                        sub.max_steps = max_steps;
+                        sub.turn = turn;
+                        sub.pruned_epochs = pruned_epochs;
+                        if new_turn {
+                            sub.live_thinking = None;
+                            sub.live_thinking_gen = sub.live_thinking_gen.wrapping_add(1);
+                            sub.live_text = None;
+                            sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
+                            sub.live_stream_started_at = None;
+                            sub.live_stream_chars = 0;
+                        }
+                    }
+                }
                 SubagentEvent::LiveText { id, text } => {
                     if let Some(sub) = self.active_subagents.get_mut(&id) {
                         const MAX_SUBAGENT_LIVE_TEXT_BYTES: usize = 64 * 1024;
+                        let content_chars = text.chars().count();
+                        let thinking_chars = sub
+                            .live_thinking
+                            .as_deref()
+                            .map_or(0, |t| t.chars().count());
+                        sub.live_stream_started_at.get_or_insert_with(Instant::now);
+                        sub.live_stream_chars = content_chars.saturating_add(thinking_chars);
                         let capped = if text.len() > MAX_SUBAGENT_LIVE_TEXT_BYTES {
                             let mut start = text.len() - MAX_SUBAGENT_LIVE_TEXT_BYTES;
                             while start < text.len() && !text.is_char_boundary(start) {
@@ -242,6 +275,29 @@ impl AppState {
                         };
                         sub.live_text = Some(capped);
                         sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
+                    }
+                }
+                SubagentEvent::LiveThinking { id, text } => {
+                    if let Some(sub) = self.active_subagents.get_mut(&id) {
+                        const MAX_SUBAGENT_LIVE_THINKING_BYTES: usize = 64 * 1024;
+                        let thinking_chars = text.chars().count();
+                        let content_chars = sub
+                            .live_text
+                            .as_deref()
+                            .map_or(0, |t| t.chars().count());
+                        sub.live_stream_started_at.get_or_insert_with(Instant::now);
+                        sub.live_stream_chars = content_chars.saturating_add(thinking_chars);
+                        let capped = if text.len() > MAX_SUBAGENT_LIVE_THINKING_BYTES {
+                            let mut start = text.len() - MAX_SUBAGENT_LIVE_THINKING_BYTES;
+                            while start < text.len() && !text.is_char_boundary(start) {
+                                start += 1;
+                            }
+                            text[start..].to_string()
+                        } else {
+                            text
+                        };
+                        sub.live_thinking = Some(capped);
+                        sub.live_thinking_gen = sub.live_thinking_gen.wrapping_add(1);
                     }
                 }
                 SubagentEvent::Completed {
@@ -257,6 +313,10 @@ impl AppState {
                         sub.status = "done".into();
                         sub.live_text = None;
                         sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
+                        sub.live_thinking = None;
+                        sub.live_thinking_gen = sub.live_thinking_gen.wrapping_add(1);
+                        sub.live_stream_started_at = None;
+                        sub.live_stream_chars = 0;
                         sub.patch_path = patch_path
                             .filter(|p| entropy::is_worktree_patch_file(p));
                         sub.refresh_patch_exists();
@@ -281,6 +341,10 @@ impl AppState {
                         sub.status = "cancelled".into();
                         sub.live_text = None;
                         sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
+                        sub.live_thinking = None;
+                        sub.live_thinking_gen = sub.live_thinking_gen.wrapping_add(1);
+                        sub.live_stream_started_at = None;
+                        sub.live_stream_chars = 0;
                         sub.result = Some(reason);
                         if child_chat.is_some() {
                             sub.child_chat_id = child_chat;
@@ -302,6 +366,10 @@ impl AppState {
                         sub.status = format!("failed: {error}");
                         sub.live_text = None;
                         sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
+                        sub.live_thinking = None;
+                        sub.live_thinking_gen = sub.live_thinking_gen.wrapping_add(1);
+                        sub.live_stream_started_at = None;
+                        sub.live_stream_chars = 0;
                         sub.result = Some(error);
                         if child_chat.is_some() {
                             sub.child_chat_id = child_chat;
