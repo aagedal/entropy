@@ -3109,6 +3109,19 @@ fn split_shell_segments_checked_for_platform(input: &str, windows_cmd: bool) -> 
     let mut out = Vec::new();
     let mut depth_exceeded = false;
     split_shell_segments_into(input, 0, windows_cmd, &mut out, &mut depth_exceeded);
+    if windows_cmd {
+        // Also merge POSIX-parsed segments so POSIX line continuations (`r\\\nm -rf /`) and
+        // Git-Bash/MSYS-style commands remain hard-denied on Windows without false-positiving on
+        // legitimate `cmd.exe` trailing-backslash paths like `echo "C:\dir\"`.
+        let mut posix_out = Vec::new();
+        let mut _posix_depth = false;
+        split_shell_segments_into(input, 0, false, &mut posix_out, &mut _posix_depth);
+        for seg in posix_out {
+            if !out.contains(&seg) {
+                out.push(seg);
+            }
+        }
+    }
     let mut extra = Vec::new();
     for seg in &out {
         if let Some(excised) = excise_non_path_param_expansions(seg)
@@ -7943,6 +7956,12 @@ mod tests {
         assert!(
             win_segs_3.iter().any(|s| s.contains("git.exe push --force")),
             "expected balanced cmd.exe split after backslash-before-quote: {win_segs_3:?}"
+        );
+        // POSIX backslash-newline line continuations must still be preserved under Windows mode.
+        let (win_cont_segs, _) = split_shell_segments_checked_for_platform("r\\\nm -rf /", true);
+        assert!(
+            win_cont_segs.iter().any(|s| s == "r\\\nm -rf /"),
+            "expected POSIX line-continuation segment retained under Windows mode: {win_cont_segs:?}"
         );
     }
 }
