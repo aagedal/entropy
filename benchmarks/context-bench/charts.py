@@ -449,6 +449,30 @@ def render_svg_report(
     )
 
 
+def _fmt_failure_breakdown_html(item: dict[str, Any]) -> str:
+    fb = item.get("failure_breakdown")
+    if not isinstance(fb, dict):
+        return "—"
+    labels = [
+        ("logic_fail", "logic"),
+        ("max_steps", "max-steps"),
+        ("context_error", "ctx-err"),
+        ("timeout", "timeout"),
+        ("harness_error", "harness-err"),
+    ]
+    to_steps = item.get("timeout_mean_steps")
+    parts: list[str] = []
+    for key, label in labels:
+        n = int(fb.get(key, 0))
+        if n <= 0:
+            continue
+        if key == "timeout" and to_steps is not None:
+            parts.append(f"{n} {label} ({float(to_steps):.0f}st)")
+        else:
+            parts.append(f"{n} {label}")
+    return ", ".join(parts) if parts else "—"
+
+
 def render_html_report(
     agg: list[dict[str, Any]],
     harness_agg: list[dict[str, Any]],
@@ -485,12 +509,20 @@ def render_html_report(
             f"<strong>{float(item['mean_peak_prompt_tokens']):,.0f}</strong> / "
             f"{int(item['max_peak_prompt_tokens']):,}"
         )
+        fail_str = html.escape(_fmt_failure_breakdown_html(item))
+        steps_str = (
+            f"{int(item['min_steps'])} / <strong>{float(item['mean_steps']):.1f}</strong> / {int(item['max_steps'])}"
+            if item.get("mean_steps") is not None
+            else "—"
+        )
         table_rows.append(
             "<tr>"
             f"<td><code>{html.escape(str(item['scenario']))}</code></td>"
             f"<td><strong>{html.escape(str(item['harness']))}</strong></td>"
             f"<td><code>{html.escape(str(item.get('model') or '—'))}</code></td>"
             f'<td class="{pass_cls}">{item["passed"]}/{item["trials"]} ({pass_pct:.0f}%)</td>'
+            f"<td>{fail_str}</td>"
+            f"<td class=\"num\">{steps_str}</td>"
             f"<td class=\"num\">{ch_str}</td>"
             f"<td class=\"num\">{el_str}</td>"
             f"<td class=\"num\">{peak_str}</td>"
@@ -523,10 +555,23 @@ def render_html_report(
                 if h.get("mean_cache_hit_pct") is not None
                 else "—"
             )
+            fail_summary = _fmt_failure_breakdown_html(h)
+            fail_line = (
+                f'<div class="kpi-sub">Fails: {html.escape(fail_summary)}</div>'
+                if fail_summary != "—"
+                else '<div class="kpi-sub">Fails: 0</div>'
+            )
+            steps_line = (
+                f'<div class="kpi-sub">Steps: {float(h["mean_steps"]):.1f} ({int(h["min_steps"])}–{int(h["max_steps"])})</div>'
+                if h.get("mean_steps") is not None
+                else ""
+            )
             cards.append(
                 '<div class="kpi">'
                 f'<div class="kpi-title">{html.escape(str(h["harness"]))}</div>'
                 f'<div class="kpi-main">{h["passed"]}/{h["trials"]} ({float(h["pass_rate"]) * 100:.1f}%)</div>'
+                f'{fail_line}'
+                f'{steps_line}'
                 f'<div class="kpi-sub">Cache: {ch}</div>'
                 f'<div class="kpi-sub">Time: {float(h["mean_elapsed_s"]):.1f}s ({float(h["min_elapsed_s"]):.1f}–{float(h["max_elapsed_s"]):.1f}s)</div>'
                 f'<div class="kpi-sub">Cum Tok: {_fmt_tok(float(h["mean_cumulative_prompt_tokens"]))} ({_fmt_tok(float(h["min_cumulative_prompt_tokens"]))}–{_fmt_tok(float(h["max_cumulative_prompt_tokens"]))})</div>'
@@ -579,6 +624,8 @@ def render_html_report(
           <th>Harness</th>
           <th>Model</th>
           <th>Pass</th>
+          <th>Fail Breakdown</th>
+          <th class="num">Steps (Min / Avg / Max)</th>
           <th class="num">Cache Hit % (Min / Avg / Max)</th>
           <th class="num">Elapsed (Min / Avg / Max)</th>
           <th class="num">Peak Tok (Min / Avg / Max)</th>

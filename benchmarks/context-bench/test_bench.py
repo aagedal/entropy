@@ -1512,6 +1512,201 @@ class ContextBenchTests(unittest.TestCase):
             self.assertEqual(cfg["context_window"], 24576)
             self.assertEqual(cfg["projects"][str(ws)], "untrusted")
 
+    def test_failure_category_breakdown_classification_and_reports(self) -> None:
+        # Direct detection from stdout/stderr/exit_code across all failure sub-categories.
+        self.assertIsNone(
+            run_bench.detect_failure_category(verified=True, verify_note="pass", exit_code=0, steps=5)
+        )
+        self.assertIsNone(
+            run_bench.detect_failure_category(verified=None, verify_note="skipped (no swift)", exit_code=0, steps=0)
+        )
+        self.assertEqual(
+            run_bench.detect_failure_category(verified=False, verify_note="tests failed", exit_code=0, steps=12),
+            "logic_fail",
+        )
+        # S5 verify_note contains the constant name MAX_STEPS — must NOT misclassify as max_steps!
+        self.assertEqual(
+            run_bench.detect_failure_category(
+                verified=False,
+                verify_note="missing/wrong: MAX_STEPS, MAX_SUBAGENT_STEPS",
+                exit_code=0,
+                steps=3,
+            ),
+            "logic_fail",
+        )
+        self.assertEqual(
+            run_bench.detect_failure_category(
+                verified=False,
+                verify_note="tests failed",
+                exit_code=1,
+                steps=40,
+                stderr_text="Error: The agent took 40 steps without finishing; send a message to let it continue.",
+            ),
+            "max_steps",
+        )
+        self.assertEqual(
+            run_bench.detect_failure_category(
+                verified=False,
+                verify_note="missing constants",
+                exit_code=1,
+                steps=4,
+                stdout_text='{"type":"result","result":"Prompt is too long"}',
+            ),
+            "context_error",
+        )
+        self.assertEqual(
+            run_bench.detect_failure_category(
+                verified=False,
+                verify_note="timeout (480s)",
+                exit_code=124,
+                steps=82,
+            ),
+            "timeout",
+        )
+        self.assertEqual(
+            run_bench.detect_failure_category(
+                verified=False,
+                verify_note="binary not found: foo",
+                exit_code=127,
+                steps=0,
+            ),
+            "harness_error",
+        )
+
+        # Aggregation + Markdown & HTML rendering surface explicit sub-category counts and timeout avg steps.
+        rec = [{"model": "qwen3.5-9b", "prompt_tokens": 1000, "completion_tokens": 100, "cached_tokens": 800, "tool_count": 4, "tools_chars": 1200, "system_chars": 800}]
+        rows = [
+            run_bench.summarize_trace(rec * 10, harness="claude", scenario="C1-rust-bug-hunt", verified=True, verify_note="pass", exit_code=0, elapsed_s=90.0, trial=1),
+            run_bench.summarize_trace(rec * 12, harness="claude", scenario="C1-rust-bug-hunt", verified=False, verify_note="assertion failed", exit_code=0, elapsed_s=110.0, trial=2),
+            run_bench.summarize_trace(rec * 80, harness="claude", scenario="C1-rust-bug-hunt", verified=False, verify_note="timeout (480s)", exit_code=124, elapsed_s=480.0, trial=3),
+            run_bench.summarize_trace(rec * 4, harness="claude", scenario="S5-compaction-retention", verified=False, verify_note="missing constants", exit_code=1, elapsed_s=5.5, trial=1, failure_category="context_error"),
+            run_bench.summarize_trace(rec * 40, harness="entropy", scenario="C1-rust-bug-hunt", verified=False, verify_note="tests failed", exit_code=1, elapsed_s=160.0, trial=1, failure_category="max_steps"),
+            run_bench.summarize_trace(rec * 20, harness="entropy", scenario="C1-rust-bug-hunt", verified=True, verify_note="pass", exit_code=0, elapsed_s=120.0, trial=2),
+        ]
+
+        # Legacy row without stored failure_category still infers timeout properly.
+        legacy_timeout = dict(rows[2])
+        legacy_timeout.pop("failure_category", None)
+        self.assertEqual(run_bench.classify_row_outcome(legacy_timeout), "timeout")
+
+        agg = run_bench.aggregate_trials(rows)
+        c1_claude = next(x for x in agg if x["harness"] == "claude" and x["scenario"] == "C1-rust-bug-hunt")
+        self.assertEqual(c1_claude["logic_failures"], 1)
+        self.assertEqual(c1_claude["timeouts"], 1)
+        self.assertEqual(c1_claude["timeout_mean_steps"], 80.0)
+
+        h_agg = run_bench.aggregate_by_harness(rows)
+        h_claude = next(x for x in h_agg if x["harness"] == "claude")
+        self.assertEqual(h_claude["logic_failures"], 1)
+        self.assertEqual(h_claude["context_errors"], 1)
+        self.assertEqual(h_claude["timeouts"], 1)
+        self.assertEqual(h_claude["timeout_mean_steps"], 80.0)
+        h_entropy = next(x for x in h_agg if x["harness"] == "entropy")
+        self.assertEqual(h_entropy["max_steps_failures"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            md = run_bench.write_report_artifacts(out_dir, rows)
+            self.assertIn("FAIL [logic]", md)
+            self.assertIn("FAIL [timeout]", md)
+            self.assertIn("FAIL [max-steps]", md)
+            self.assertIn("FAIL [ctx-err]", md)
+            self.assertIn("| Logic Fail | Max-Steps | Ctx Err | Timeout (Avg Steps) | Harness Err |", md)
+            self.assertIn("1 logic, 1 timeout (80st)", md)
+            html_doc = (out_dir / "REPORT.html").read_text(encoding="utf-8")
+            self.assertIn("<th>Fail Breakdown</th>", html_doc)
+            self.assertIn('<th class="num">Steps (Min / Avg / Max)</th>', html_doc)
+            self.assertIn("1 logic, 1 ctx-err, 1 timeout (80st)", html_doc)
+
+        # Default max_steps=None omits --max-steps so Entropy uses its built-in MAX_STEPS=100.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cmd_default, _ = run_bench.build_harness_command(
+                "entropy", "hi", "http://127.0.0.1:9999", "http://127.0.0.1:8080/v1",
+                "qwen3.5-9b", tmp_path, "entropy", max_steps=None, temp_dir=tmp_path,
+            )
+            self.assertNotIn("--max-steps", cmd_default)
+            cmd_explicit, _ = run_bench.build_harness_command(
+                "entropy", "hi", "http://127.0.0.1:9999", "http://127.0.0.1:8080/v1",
+                "qwen3.5-9b", tmp_path, "entropy", max_steps=40, temp_dir=tmp_path,
+            )
+            self.assertIn("--max-steps", cmd_explicit)
+            self.assertIn("40", cmd_explicit)
+
+    def test_sanitize_and_extract_exit_error_strips_sensitive_data(self) -> None:
+        raw = (
+            "\x1b[31mError:\x1b[0m failed reading /home/alice/project and /Users/bob/.config "
+            "with Authorization: Bearer secret_token_12345678, key sk-ant-api03-abcdef1234567890, "
+            "hf_AbCdEfGhIjKlMnOpQr, https://admin:s3cr3t@api.example.com/v1 from 192.168.1.42 "
+            "(local 127.0.0.1 ok) contact alice@example.com api_key=mysecretvalue"
+        )
+        sanitized = run_bench.sanitize_error_text(raw)
+        for leaked in (
+            "alice",
+            "bob",
+            "secret_token_12345678",
+            "sk-ant-api03-abcdef1234567890",
+            "hf_AbCdEfGhIjKlMnOpQr",
+            "admin:s3cr3t",
+            "192.168.1.42",
+            "alice@example.com",
+            "mysecretvalue",
+            "\x1b[",
+        ):
+            self.assertNotIn(leaked, sanitized)
+        self.assertIn("~/project", sanitized)
+        self.assertIn("127.0.0.1", sanitized)
+        self.assertIn("[REDACTED]", sanitized)
+        self.assertIn("[REDACTED_EMAIL]", sanitized)
+        self.assertIn("[REDACTED_IP]", sanitized)
+
+        # OpenCode headless interactive-prompt failure extracts exact error line and shows in REPORT.md.
+        oc_err = run_bench.extract_sanitized_exit_error(
+            exit_code=1,
+            stderr_text=(
+                "→ Read crates/entropy/src/engine/turn.rs [limit=100, offset=1100]\n"
+                "> plan · qwen3.5-9b\n"
+                "Error: Cancelled a request for input this run cannot answer: Web Search\n"
+            ),
+        )
+        self.assertEqual(
+            oc_err,
+            "Error: Cancelled a request for input this run cannot answer: Web Search",
+        )
+        # Benign startup warnings are skipped when an actual error line exists.
+        ent_err = run_bench.extract_sanitized_exit_error(
+            exit_code=1,
+            stderr_text=(
+                "[entropy] Warning: minimal context mode (bash-only) active\n"
+                "Error: The agent took 100 steps without finishing; send a message to let it continue.\n"
+            ),
+        )
+        self.assertIn("took 100 steps without finishing", ent_err or "")
+        # Claude JSON stdout error is captured when stderr only has unrecognized_model noise.
+        claude_err = run_bench.extract_sanitized_exit_error(
+            exit_code=1,
+            stderr_text='[claude-code:unrecognized_model] {"model":"qwen3.5-9b"}\n',
+            stdout_text='{"type":"result","result":"Prompt is too long"}\n',
+        )
+        self.assertEqual(claude_err, "Prompt is too long")
+        # Clean exit returns None.
+        self.assertIsNone(run_bench.extract_sanitized_exit_error(exit_code=0, stderr_text="warn"))
+
+        # REPORT.md surfaces sanitized exit_error when verify_note is empty.
+        rec = [{"model": "qwen3.5-9b", "prompt_tokens": 6600, "completion_tokens": 200, "cached_tokens": 0, "tool_count": 12, "tools_chars": 13000, "system_chars": 12000}]
+        row = run_bench.summarize_trace(
+            rec,
+            harness="opencode",
+            scenario="S1-cold-question",
+            exit_code=1,
+            elapsed_s=28.9,
+            failure_category="harness_error",
+            exit_error=oc_err,
+        )
+        self.assertEqual(row["exit_error"], oc_err)
+        md = run_bench.render_markdown_report([row])
+        self.assertIn("FAIL [harness-err] (Error: Cancelled a request for input this run cannot answer: Web Search)", md)
+
 
 if __name__ == "__main__":
     unittest.main()
