@@ -4147,3 +4147,66 @@ fn bash_failure_footer_detects_silent_exits_and_signals_without_stdout_spoofing(
         "simulated stderr (exit code 1)\n(exit code 0)"
     ));
 }
+
+#[tokio::test]
+async fn resolve_suggests_relative_path_hint_for_leading_slash_workspace_file() {
+    let (root, _) = workspace("entropy-rel-path-hint");
+    let app = root.join("app");
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::write(app.join("src/parser.rs"), "pub fn parse() {}\n").unwrap();
+    std::fs::write(root.join("outside.txt"), "secret\n").unwrap();
+
+    let ws = Workspace::new(
+        &[WorkspaceFolder { path: app.clone(), writable: true }],
+        None,
+        true,
+    )
+    .unwrap();
+
+    // Leading-slash path that exists relative to workspace root still errors, with actionable hint.
+    let err = run(&ws, "read", json!({"path": "/src/parser.rs"})).await;
+    assert!(err.contains("is outside the project's folders"), "{err}");
+    assert!(
+        err.contains("did you mean relative path 'src/parser.rs'?"),
+        "expected relative path hint, got: {err}"
+    );
+
+    // Non-existent leading-slash path and traversal path must not emit a bogus hint.
+    let missing = run(&ws, "read", json!({"path": "/src/does_not_exist.rs"})).await;
+    assert!(missing.contains("is outside the project's folders"), "{missing}");
+    assert!(!missing.contains("did you mean"), "{missing}");
+
+    let traversal = run(&ws, "read", json!({"path": "/src/../../outside.txt"})).await;
+    assert!(traversal.contains("Error:"), "{traversal}");
+    assert!(!traversal.contains("did you mean"), "{traversal}");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_only_auto_background_instructs_kill_pid_without_hidden_bg_param() {
+    let (root, _) = workspace("entropy-minimal-bg-hint");
+    let app = root.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(app.clone()));
+    let ws = Workspace::new(
+        &[WorkspaceFolder { path: app, writable: true }],
+        Some(runner),
+        true,
+    )
+    .unwrap()
+    .with_bash_only(true)
+    .with_idle_background_timeout(Some(Duration::from_millis(200)));
+
+    let res = run(&ws, "bash", json!({"command": "sleep 30"})).await;
+    assert!(res.contains("moved to background as `bg_1`"), "{res}");
+    assert!(res.contains("kill "), "expected kill <pid> hint, got: {res}");
+    assert!(res.contains("avoid `pkill -f`"), "{res}");
+    assert!(
+        !res.contains("bash(bg="),
+        "minimal mode must not reference hidden bg param: {res}"
+    );
+    drop(ws);
+    let _ = std::fs::remove_dir_all(root);
+}

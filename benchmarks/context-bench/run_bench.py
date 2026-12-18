@@ -611,6 +611,8 @@ def summarize_trace(
     trial: int | None = None,
     trace_path: str | None = None,
     output_path: str | None = None,
+    failure_category: str | None = None,
+    exit_error: str | None = None,
 ) -> dict[str, Any]:
     """Computes headline context-efficiency metrics from a single harness+scenario trace."""
     extra: dict[str, Any] = {}
@@ -620,6 +622,22 @@ def summarize_trace(
         extra["trace_path"] = trace_path
     if output_path is not None:
         extra["output_path"] = output_path
+    resolved_failure = (
+        failure_category
+        if failure_category in FAILURE_CATEGORIES
+        else detect_failure_category(
+            verified=verified,
+            verify_note=verify_note,
+            exit_code=exit_code,
+            steps=len(records),
+        )
+    )
+    if resolved_failure is not None:
+        extra["failure_category"] = resolved_failure
+    if exit_error:
+        cleaned_err = sanitize_error_text(exit_error)
+        if cleaned_err:
+            extra["exit_error"] = cleaned_err
 
     if not records:
         return {
@@ -709,6 +727,173 @@ def summarize_trace(
 VALID_HARNESSES: tuple[str, ...] = ("entropy", "entropy-minimal", "entropy-hashline", "claude", "codex", "opencode", "pi", "omp", "vibe", "a0lite", "freehand")
 DEFAULT_TOKEN_COST_WEIGHT = 0.005
 
+FAILURE_CATEGORIES: tuple[str, ...] = (
+    "logic_fail",
+    "max_steps",
+    "context_error",
+    "timeout",
+    "harness_error",
+)
+
+FAILURE_CATEGORY_LABELS: dict[str, str] = {
+    "logic_fail": "logic",
+    "max_steps": "max-steps",
+    "context_error": "ctx-err",
+    "timeout": "timeout",
+    "harness_error": "harness-err",
+}
+
+_CONTEXT_ERROR_PATTERNS: tuple[str, ...] = (
+    "prompt is too long",
+    "context_length_exceeded",
+    "maximum context length",
+    "compaction threshold is too small",
+    "exceeds the available context size",
+    "exceed_context_size_error",
+)
+
+_MAX_STEPS_PATTERNS: tuple[str, ...] = (
+    "without finishing; send a message",
+    "reached max steps",
+    "max steps exceeded",
+    "step limit reached",
+)
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_URL_CREDS_RE = re.compile(r"(https?://)([^/\s:@]+):([^/\s@]+)@")
+_BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}")
+_KNOWN_SECRET_RE = re.compile(
+    r"\b(?:sk-(?:ant-|proj-|or-v1-|live-|test-)?[A-Za-z0-9_-]{12,}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|hf_[A-Za-z0-9]{16,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|AKIA[0-9A-Z]{16})\b"
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|secret|password|passwd|authorization|cookie)"
+    r"(\s*[:=]\s*['\"]?)([^\s'\",;}{]{4,})"
+)
+_HOME_POSIX_RE = re.compile(r"/(?:home|Users)/[^/\s:'\",)]+")
+_HOME_WIN_RE = re.compile(r"(?i)[A-Z]:\\Users\\[^\\\s:'\",)]+")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+_NOISE_ERROR_PREFIXES: tuple[str, ...] = (
+    "[entropy] warning: minimal context mode",
+    "[entropy] withheld ",
+    "[claude-code:unrecognized_model]",
+)
+
+
+def sanitize_error_text(text: str, max_len: int = 240) -> str:
+    """Strips ANSI codes, home/user paths, emails, non-loopback IPs, and API tokens/secrets."""
+    if not text:
+        return ""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    cleaned = " ".join(cleaned.splitlines()).strip()
+    if not cleaned:
+        return ""
+    home_str = str(Path.home())
+    if home_str and home_str not in ("/", "~"):
+        cleaned = cleaned.replace(home_str, "~")
+    cleaned = _HOME_POSIX_RE.sub("~", cleaned)
+    cleaned = _HOME_WIN_RE.sub("~", cleaned)
+    cleaned = _URL_CREDS_RE.sub(r"\1[REDACTED]@", cleaned)
+    cleaned = _BEARER_RE.sub(r"\1 [REDACTED]", cleaned)
+    cleaned = _KNOWN_SECRET_RE.sub("[REDACTED]", cleaned)
+    cleaned = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", cleaned)
+    cleaned = _EMAIL_RE.sub("[REDACTED_EMAIL]", cleaned)
+    cleaned = _IPV4_RE.sub(
+        lambda m: m.group(0) if m.group(0) in ("127.0.0.1", "0.0.0.0") else "[REDACTED_IP]",
+        cleaned,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned
+
+
+def extract_sanitized_exit_error(
+    exit_code: int,
+    stderr_text: str = "",
+    stdout_text: str = "",
+    verify_note: str = "",
+) -> str | None:
+    """Extracts a concise, privacy-redacted error summary when a harness exits non-zero."""
+    if int(exit_code) == 0:
+        return None
+    if int(exit_code) == 124 and str(verify_note or "").lower().startswith("timeout"):
+        return sanitize_error_text(str(verify_note))
+
+    # Prefer explicit error lines from stderr, skipping benign startup notices.
+    stderr_lines = [
+        line.strip()
+        for line in _ANSI_ESCAPE_RE.sub("", stderr_text).splitlines()
+        if line.strip()
+    ]
+    non_noise = [
+        line
+        for line in stderr_lines
+        if not any(line.lower().startswith(pref) for pref in _NOISE_ERROR_PREFIXES)
+    ]
+    for line in reversed(non_noise):
+        low = line.lower()
+        if any(k in low for k in ("error", "exception", "panic", "fatal", "failed", "cancelled", "canceled", "too long", "without finishing")):
+            return sanitize_error_text(line)
+    if non_noise:
+        return sanitize_error_text(non_noise[-1])
+
+    # Fall back to Claude/JSON result errors in stdout (e.g. `"result":"Prompt is too long"`).
+    for line in reversed(stdout_text.splitlines()[-40:]):
+        s = line.strip()
+        if s.startswith("{") and '"result"' in s:
+            try:
+                ev = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            res = ev.get("result")
+            if isinstance(res, str) and res.strip():
+                return sanitize_error_text(res)
+    if verify_note:
+        return sanitize_error_text(str(verify_note))
+    return f"exited with code {exit_code}"
+
+
+def detect_failure_category(
+    verified: bool | None,
+    verify_note: str = "",
+    exit_code: int = 0,
+    steps: int = 0,
+    stdout_text: str = "",
+    stderr_text: str = "",
+) -> str | None:
+    """
+    Classifies a failed benchmark trial into a transparent sub-category:
+      - `timeout`: hit the uniform benchmark wall-clock limit (exit_code == 124)
+      - `context_error`: failed due to prompt/context window overflow or startup threshold error
+      - `max_steps`: stopped by a runner/harness step budget before finishing
+      - `harness_error`: non-zero exit (missing binary, crash) or 0-step collapse
+      - `logic_fail`: completed cleanly (exit_code == 0, steps > 0) but failed verification
+    Returns `None` for passed or skipped rows.
+    """
+    if verified is None and str(verify_note or "").startswith("skipped"):
+        return None
+    if verified is True or (verified is None and int(exit_code) == 0 and int(steps) > 0):
+        return None
+    note_l = str(verify_note or "").lower()
+    if int(exit_code) == 124 or note_l.startswith("timeout"):
+        return "timeout"
+    output_tail = f"{stderr_text.lower()}\n{stdout_text[-4000:].lower()}"
+    if any(pat in f"{note_l}\n{output_tail}" for pat in _CONTEXT_ERROR_PATTERNS):
+        return "context_error"
+    if any(pat in output_tail for pat in _MAX_STEPS_PATTERNS):
+        return "max_steps"
+    if int(exit_code) != 0 or int(steps) == 0:
+        return "harness_error"
+    return "logic_fail"
+
 
 def row_is_skipped(row: dict[str, Any]) -> bool:
     """Returns True when a verifiable scenario row was skipped (e.g. missing host toolchain)."""
@@ -722,6 +907,58 @@ def row_passed(row: dict[str, Any]) -> bool:
     if row.get("verified") is not None:
         return bool(row["verified"])
     return int(row.get("exit_code", 0)) == 0 and int(row.get("steps", 0)) > 0
+
+
+def classify_row_outcome(row: dict[str, Any]) -> str:
+    """Returns `"pass"`, `"skipped"`, or one of `FAILURE_CATEGORIES` for a stored trial row."""
+    if row_is_skipped(row):
+        return "skipped"
+    if row_passed(row):
+        return "pass"
+    stored = row.get("failure_category")
+    if isinstance(stored, str) and stored in FAILURE_CATEGORIES:
+        return stored
+    inferred = detect_failure_category(
+        verified=row.get("verified"),
+        verify_note=str(row.get("verify_note") or ""),
+        exit_code=int(row.get("exit_code", 0)),
+        steps=int(row.get("steps", 0)),
+    )
+    return inferred or "logic_fail"
+
+
+def count_failure_categories(rows: list[dict[str, Any]]) -> tuple[dict[str, int], float | None]:
+    """Counts failures by sub-category and computes mean steps taken across timed-out trials."""
+    counts: dict[str, int] = {cat: 0 for cat in FAILURE_CATEGORIES}
+    timeout_steps: list[int] = []
+    for r in rows:
+        outcome = classify_row_outcome(r)
+        if outcome in counts:
+            counts[outcome] += 1
+            if outcome == "timeout":
+                timeout_steps.append(int(r.get("steps", 0)))
+    mean_to_steps = (
+        round(sum(timeout_steps) / len(timeout_steps), 1) if timeout_steps else None
+    )
+    return counts, mean_to_steps
+
+
+def format_failure_breakdown(
+    counts: dict[str, int],
+    timeout_mean_steps: float | None = None,
+) -> str:
+    """Formats non-zero failure sub-category counts into a concise, honest summary string."""
+    parts: list[str] = []
+    for cat in FAILURE_CATEGORIES:
+        n = int(counts.get(cat, 0))
+        if n <= 0:
+            continue
+        label = FAILURE_CATEGORY_LABELS[cat]
+        if cat == "timeout" and timeout_mean_steps is not None:
+            parts.append(f"{n} {label} ({timeout_mean_steps:.0f}st)")
+        else:
+            parts.append(f"{n} {label}")
+    return ", ".join(parts) if parts else "—"
 
 
 def row_is_catastrophic_failure(row: dict[str, Any]) -> bool:
@@ -826,6 +1063,7 @@ def aggregate_trials(
         min_cum, mean_cum, max_cum = _stats_int(cum_prompts)
         min_ch, mean_ch, max_ch = _stats_float(cache_hits, digits=1)
         min_el, mean_el, max_el = _stats_float(elapsed, digits=2)
+        fail_counts, timeout_mean_steps = count_failure_categories(scorable)
         summary.append(
             {
                 "scenario": scenario,
@@ -836,6 +1074,13 @@ def aggregate_trials(
                 "passed": score["passed"],
                 "pass_rate": score["pass_rate"],
                 "catastrophic_failures": score["catastrophic_failures"],
+                "failure_breakdown": fail_counts,
+                "logic_failures": fail_counts["logic_fail"],
+                "max_steps_failures": fail_counts["max_steps"],
+                "context_errors": fail_counts["context_error"],
+                "timeouts": fail_counts["timeout"],
+                "harness_errors": fail_counts["harness_error"],
+                "timeout_mean_steps": timeout_mean_steps,
                 "min_steps": min_steps,
                 "mean_steps": mean_steps,
                 "max_steps": max_steps,
@@ -877,16 +1122,19 @@ def aggregate_by_harness(
         score = compute_blended_score(scorable, token_cost_weight=token_cost_weight)
         cum_prompts = [int(r.get("cumulative_prompt_tokens", 0)) for r in scorable]
         peaks = [int(r.get("peak_prompt_tokens", 0)) for r in scorable]
+        steps_list = [int(r.get("steps", 0)) for r in scorable]
         elapsed = [float(r.get("elapsed_s", 0.0)) for r in scorable]
         cache_hits = [
             float(r["cache_hit_pct"])
             for r in scorable
             if r.get("cache_hit_pct") is not None
         ]
+        min_steps, mean_steps, max_steps = _stats_int(steps_list)
         min_peak, mean_peak, max_peak = _stats_int(peaks)
         min_cum, mean_cum, max_cum = _stats_int(cum_prompts)
         min_ch, mean_ch, max_ch = _stats_float(cache_hits, digits=1)
         min_el, mean_el, max_el = _stats_float(elapsed, digits=2)
+        fail_counts, timeout_mean_steps = count_failure_categories(scorable)
         summary.append(
             {
                 "harness": harness,
@@ -897,6 +1145,16 @@ def aggregate_by_harness(
                 "passed": score["passed"],
                 "pass_rate": score["pass_rate"],
                 "catastrophic_failures": score["catastrophic_failures"],
+                "failure_breakdown": fail_counts,
+                "logic_failures": fail_counts["logic_fail"],
+                "max_steps_failures": fail_counts["max_steps"],
+                "context_errors": fail_counts["context_error"],
+                "timeouts": fail_counts["timeout"],
+                "harness_errors": fail_counts["harness_error"],
+                "timeout_mean_steps": timeout_mean_steps,
+                "min_steps": min_steps,
+                "mean_steps": mean_steps,
+                "max_steps": max_steps,
                 "min_peak_prompt_tokens": min_peak,
                 "mean_peak_prompt_tokens": mean_peak,
                 "max_peak_prompt_tokens": max_peak,
@@ -1001,6 +1259,7 @@ def render_markdown_report(
         has_verify = any(
             r.get("verified") is not None
             or str(r.get("verify_note") or "").startswith("skipped")
+            or classify_row_outcome(r) in FAILURE_CATEGORIES
             for r in scen_rows
         )
         if has_verify:
@@ -1026,13 +1285,16 @@ def render_markdown_report(
             tools_col = f"{r['tool_count']} / {tools_kb:.1f} KB" if r["tool_count"] else "—"
             cache_col = f"{r['cache_hit_pct']:.1f}%" if r["cache_hit_pct"] is not None else "—"
             if has_verify:
-                if r.get("verified") is True:
+                outcome = classify_row_outcome(r)
+                if outcome == "pass":
                     ver_col = "PASS"
-                elif r.get("verified") is False:
-                    ver_col = f"FAIL ({_md_cell(r.get('verify_note') or 'check')})"
-                elif str(r.get("verify_note") or "").startswith("skipped"):
-                    detail = _md_cell(str(r["verify_note"]).removeprefix("skipped").strip())
+                elif outcome == "skipped":
+                    detail = _md_cell(str(r.get("verify_note") or "").removeprefix("skipped").strip())
                     ver_col = f"SKIP {detail}" if detail else "SKIP"
+                elif outcome in FAILURE_CATEGORIES:
+                    tag = FAILURE_CATEGORY_LABELS[outcome]
+                    note = _md_cell(r.get("verify_note") or r.get("exit_error") or "")
+                    ver_col = f"FAIL [{tag}] ({note})" if note else f"FAIL [{tag}]"
                 else:
                     ver_col = "—"
                 lines.append(
@@ -1061,13 +1323,20 @@ def render_markdown_report(
         )
         lines.append("")
         lines.append(
-            "| Scenario | Harness | Model | Pass | Collapses | Cache Hit % (Min / Avg / Max) | Elapsed (Min / Avg / Max) | Peak Prompt Tok (Min / Avg / Max) | Cum. Prompt Tok (Min / Avg / Max) | Blended Score |"
+            "| Scenario | Harness | Model | Pass | Fail Breakdown | Steps (Min / Avg / Max) | Cache Hit % (Min / Avg / Max) | Elapsed (Min / Avg / Max) | Peak Prompt Tok (Min / Avg / Max) | Cum. Prompt Tok (Min / Avg / Max) | Blended Score |"
         )
         lines.append(
-            "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+            "| :--- | :--- | :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |"
         )
         for item in sorted(agg, key=lambda x: (x["scenario"], -x["blended_score"], x["harness"])):
             pass_col = f"{item['passed']}/{item['trials']} ({item['pass_rate'] * 100:.0f}%)"
+            fail_col = format_failure_breakdown(
+                item.get("failure_breakdown") or {},
+                item.get("timeout_mean_steps"),
+            )
+            steps_col = (
+                f"{item['min_steps']} / **{item['mean_steps']:.1f}** / {item['max_steps']}"
+            )
             ch_col = (
                 f"{item['min_cache_hit_pct']:.1f}% / **{item['mean_cache_hit_pct']:.1f}%** / {item['max_cache_hit_pct']:.1f}%"
                 if item.get("mean_cache_hit_pct") is not None
@@ -1084,7 +1353,7 @@ def render_markdown_report(
             )
             lines.append(
                 f"| {item['scenario']} | **{item['harness']}** | `{item['model'] or '—'}` | "
-                f"{pass_col} | {item['catastrophic_failures']} | {ch_col} | {time_col} | "
+                f"{pass_col} | {fail_col} | {steps_col} | {ch_col} | {time_col} | "
                 f"{peak_col} | {tok_col} | {item['blended_score']:.4f} |"
             )
         lines.append("")
@@ -1093,11 +1362,17 @@ def render_markdown_report(
             lines.append("### Overall Harness Rollup (Min / Avg / Max Across All Runs)")
             lines.append("")
             lines.append(
-                "| Harness | Model | Pass | Cache Hit % (Min / Avg / Max) | Elapsed (Min / Avg / Max) | Cum. Prompt Tok (Min / Avg / Max) | Blended Score |"
+                "| Harness | Model | Pass | Logic Fail | Max-Steps | Ctx Err | Timeout (Avg Steps) | Harness Err | Steps (Min / Avg / Max) | Cache Hit % (Min / Avg / Max) | Elapsed (Min / Avg / Max) | Cum. Prompt Tok (Min / Avg / Max) | Blended Score |"
             )
-            lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: |")
+            lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
             for h in harness_agg:
                 pass_col = f"{h['passed']}/{h['trials']} ({h['pass_rate'] * 100:.1f}%)"
+                to_cnt = int(h.get("timeouts", 0))
+                to_steps = h.get("timeout_mean_steps")
+                to_col = f"{to_cnt} ({to_steps:.1f})" if to_cnt > 0 and to_steps is not None else str(to_cnt)
+                steps_col = (
+                    f"{h['min_steps']} / **{h['mean_steps']:.1f}** / {h['max_steps']}"
+                )
                 ch_col = (
                     f"{h['min_cache_hit_pct']:.1f}% / **{h['mean_cache_hit_pct']:.1f}%** / {h['max_cache_hit_pct']:.1f}%"
                     if h.get("mean_cache_hit_pct") is not None
@@ -1110,8 +1385,10 @@ def render_markdown_report(
                     f"{h['min_cumulative_prompt_tokens']:,} / **{h['mean_cumulative_prompt_tokens']:,.0f}** / {h['max_cumulative_prompt_tokens']:,}"
                 )
                 lines.append(
-                    f"| **{h['harness']}** | `{h['model'] or '—'}` | {pass_col} | {ch_col} | "
-                    f"{time_col} | {tok_col} | {h['blended_score']:.4f} |"
+                    f"| **{h['harness']}** | `{h['model'] or '—'}` | {pass_col} | "
+                    f"{int(h.get('logic_failures', 0))} | {int(h.get('max_steps_failures', 0))} | "
+                    f"{int(h.get('context_errors', 0))} | {to_col} | {int(h.get('harness_errors', 0))} | "
+                    f"{steps_col} | {ch_col} | {time_col} | {tok_col} | {h['blended_score']:.4f} |"
                 )
             lines.append("")
 
@@ -1250,7 +1527,7 @@ def build_harness_command(
     model: str,
     repo: Path,
     entropy_bin: str,
-    max_steps: int,
+    max_steps: int | None = None,
     temp_dir: Path | None = None,
     writable: bool = False,
     context_window: int | None = None,
@@ -1297,10 +1574,10 @@ def build_harness_command(
             cmd.append("--trust-workspace")
         if not writable and harness != "entropy-minimal":
             cmd.append("--plan")
+        if max_steps is not None:
+            cmd.extend(["--max-steps", str(max_steps)])
         cmd.extend(
             [
-                "--max-steps",
-                str(max_steps),
                 "--output",
                 "jsonl",
                 "-p",
@@ -1736,7 +2013,7 @@ def run_one(
     repo: Path,
     out_dir: Path,
     entropy_bin: str,
-    max_steps: int,
+    max_steps: int | None,
     mock: bool,
     upstream_api_key: str | None = None,
     context_window: int | None = None,
@@ -1771,7 +2048,11 @@ def run_one(
     writable = bool(scen_meta.get("writable", False))
     enable_lsp = bool(scen_meta.get("enable_lsp", False))
     min_max_steps = scen_meta.get("min_max_steps")
-    effective_max_steps = max(max_steps, int(min_max_steps)) if min_max_steps else max_steps
+    effective_max_steps = (
+        (max(max_steps, int(min_max_steps)) if min_max_steps else max_steps)
+        if max_steps is not None
+        else None
+    )
     ctx_override = scen_meta.get("context_window_override")
     effective_ctx = (
         min(context_window, int(ctx_override))
@@ -1789,6 +2070,7 @@ def run_one(
     exit_code = 0
     elapsed_s = 0.0
     stdout_text = ""
+    stderr_text = ""
     t0 = time.monotonic()
     try:
         with tempfile.TemporaryDirectory(prefix=f"entropy-bench-{harness}-") as tmp:
@@ -1860,8 +2142,10 @@ def run_one(
                     verified = False
                 out_txt_dir.mkdir(parents=True, exist_ok=True)
                 partial_out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", errors="replace")
+                stdout_text = partial_out
                 out_file.write_text(partial_out, encoding="utf-8")
                 partial_err = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", errors="replace")
+                stderr_text = partial_err
                 if partial_err.strip():
                     stderr_file.write_text(partial_err, encoding="utf-8")
                 sys.stderr.write(f"[warn] {harness}/{scenario}{suffix} timed out after {elapsed_s:.1f}s\n")
@@ -1887,6 +2171,21 @@ def run_one(
         server.server_close()
         records = state.close_and_snapshot()
 
+    failure_category = detect_failure_category(
+        verified=verified,
+        verify_note=verify_note,
+        exit_code=exit_code,
+        steps=len(records),
+        stdout_text=stdout_text,
+        stderr_text=stderr_text,
+    )
+    exit_error = extract_sanitized_exit_error(
+        exit_code=exit_code,
+        stderr_text=stderr_text,
+        stdout_text=stdout_text,
+        verify_note=verify_note,
+    )
+
     return summarize_trace(
         records,
         harness=harness,
@@ -1900,6 +2199,8 @@ def run_one(
         trial=trial,
         trace_path=str(log_path.relative_to(out_dir)) if log_path.exists() else None,
         output_path=str(out_file.relative_to(out_dir)) if out_file.exists() else None,
+        failure_category=failure_category,
+        exit_error=exit_error,
     )
 
 
@@ -1973,7 +2274,12 @@ def main() -> int:
         default=shutil.which("entropy") or "target/debug/entropy",
         help="Path to the `entropy` binary",
     )
-    parser.add_argument("--max-steps", type=int, default=25, help="Max steps for Entropy runs")
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Optional explicit --max-steps override for Entropy runs (default: omitted so Entropy uses its shipping MAX_STEPS=100, matching other harnesses' out-of-the-box defaults)",
+    )
     parser.add_argument("--timeout", type=int, default=480, help="Per-harness timeout in seconds")
     parser.add_argument(
         "--trials",

@@ -56,7 +56,7 @@ python3 benchmarks/context-bench/run_bench.py \
   --out benchmarks/context-bench/out-cap
 ```
 
-Archived full-suite Qwen 4 35B-A3B results (`378` runs across 7 harnesses + `30`-run post-optimization validation) live under [`results/`](results/).
+Archived benchmark results (`378` Qwen 4 35B-A3B runs across 7 harnesses + `30`-run post-optimization validation, and `240` Qwen 3.5 9B Core+Capability runs across 5 harnesses) live under [`results/`](results/).
 
 ## Quick Start
 

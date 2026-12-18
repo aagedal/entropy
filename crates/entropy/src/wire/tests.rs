@@ -5050,3 +5050,45 @@ fn parse_http_date_rejects_negative_and_signed_time_components() {
         None
     );
 }
+
+#[test]
+fn apply_local_default_max_tokens_caps_local_openai_and_preserves_overrides() {
+    let local_ep = ModelEndpoint::new(
+        "http://127.0.0.1:8080/v1/chat/completions",
+        "",
+        "qwen4-35b-a3b",
+        131_072,
+    );
+    let mut body = json!({ "model": "qwen4-35b-a3b", "messages": [] });
+    apply_local_default_max_tokens(&mut body, &local_ep, WireProtocol::OpenAiCompletions, Some(90_000));
+    assert_eq!(body["max_tokens"], json!(LOCAL_OPENAI_DEFAULT_MAX_TOKENS));
+
+    // Tight remaining window clamps below 32k so strict local servers don't reject.
+    let mut tight = json!({ "model": "qwen3.5-9b", "messages": [] });
+    apply_local_default_max_tokens(&mut tight, &local_ep, WireProtocol::OpenAiCompletions, Some(6_400));
+    assert_eq!(tight["max_tokens"], json!(6_400));
+
+    // Tiny remaining window floors at MIN_ANSWER_HEADROOM_TOKENS (1,024).
+    let mut tiny = json!({ "model": "qwen3.5-9b", "messages": [] });
+    apply_local_default_max_tokens(&mut tiny, &local_ep, WireProtocol::OpenAiCompletions, Some(200));
+    assert_eq!(tiny["max_tokens"], json!(MIN_ANSWER_HEADROOM_TOKENS));
+
+    // Cloud OpenAI-compatible endpoints are left untouched.
+    let cloud_ep = ModelEndpoint::new(
+        "https://api.openai.com/v1/chat/completions",
+        "sk-test",
+        "gpt-4o",
+        128_000,
+    );
+    let mut cloud_body = json!({ "model": "gpt-4o", "messages": [] });
+    apply_local_default_max_tokens(&mut cloud_body, &cloud_ep, WireProtocol::OpenAiCompletions, Some(90_000));
+    assert!(cloud_body.get("max_tokens").is_none());
+
+    // Explicit user extra_body override applied afterwards still wins.
+    let mut custom_ep = local_ep.clone();
+    custom_ep.request_overrides.extra_body.insert("max_tokens".into(), json!(8_192));
+    let mut overridden = json!({ "model": "qwen4-35b-a3b", "messages": [] });
+    apply_local_default_max_tokens(&mut overridden, &custom_ep, WireProtocol::OpenAiCompletions, Some(90_000));
+    apply_endpoint_request_overrides(&mut overridden, &custom_ep, WireProtocol::OpenAiCompletions);
+    assert_eq!(overridden["max_tokens"], json!(8_192));
+}

@@ -537,22 +537,42 @@ impl PathResolver {
 
     /// `path` (relative to the main folder unless absolute) with symlinks resolved, if the
     /// project lets the agent use it so.
+    fn relative_path_hint(&self, raw_path: &str) -> Option<String> {
+        let trimmed = raw_path.trim();
+        if !trimmed.starts_with('/') {
+            return None;
+        }
+        let rel = trimmed.trim_start_matches('/');
+        if rel.is_empty() {
+            return None;
+        }
+        let candidate = self.main().join(rel);
+        let candidate_real = real_path(&candidate)?;
+        if !candidate_real.exists() {
+            return None;
+        }
+        if !self.folders.iter().any(|f| candidate_real.starts_with(&f.path)) {
+            return None;
+        }
+        Some(self.show(&candidate_real))
+    }
+
     fn resolve(&self, path: &str, access: Access) -> Result<PathBuf, String> {
-        let path = path.trim();
-        if path.is_empty() {
+        let raw_path = path.trim();
+        if raw_path.is_empty() {
             return Err("no path given".into());
         }
         let mapped = self
             .path_mapper
             .as_ref()
-            .and_then(|m| m.to_host(Path::new(path)));
+            .and_then(|m| m.to_host(Path::new(raw_path)));
         let path = match mapped {
             Some(host) => host,
-            None => path.strip_prefix("~/").map_or_else(
-                || PathBuf::from(path),
+            None => raw_path.strip_prefix("~/").map_or_else(
+                || PathBuf::from(raw_path),
                 |rest| {
                     directories::BaseDirs::new()
-                        .map_or(PathBuf::from(path), |d| d.home_dir().join(rest))
+                        .map_or(PathBuf::from(raw_path), |d| d.home_dir().join(rest))
                 },
             ),
         };
@@ -574,7 +594,13 @@ impl PathResolver {
             .iter()
             .filter(|f| real.starts_with(&f.path))
             .max_by_key(|f| f.path.as_os_str().len())
-            .ok_or_else(|| format!("{} is outside the project's folders", real.display()))?;
+            .ok_or_else(|| {
+                let mut msg = format!("{} is outside the project's folders", real.display());
+                if let Some(hint) = self.relative_path_hint(raw_path) {
+                    msg.push_str(&format!(" (did you mean relative path '{hint}'?)"));
+                }
+                msg
+            })?;
         if access == Access::Write && !folder.writable {
             return Err(format!(
                 "{} is in a read-only folder of this project",
@@ -3447,11 +3473,25 @@ impl Workspace {
                     } else {
                         format!("{}ms", idle_timeout.as_millis())
                     };
-                    let mut msg = format!(
-                        "Command emitted no output for {wait_label} and was moved to background as `{bg_id}` ({pid_note}still running).\n\
-                         If it may be hung or in an infinite loop, stop it with `bash(bg=\"stop:{bg_id}\")` and inspect the code; \
-                         if it is a legitimately slow build/test, check progress with `bash(bg=\"output:{bg_id}\")` or wait with `bash(bg=\"wait:{bg_id}\")`."
-                    );
+                    let mut msg = if self.bash_only {
+                        if let Some(p) = pid {
+                            format!(
+                                "Command emitted no output for {wait_label} and was moved to background as `{bg_id}` (pid {p}, still running).\n\
+                                 If it may be hung or in an infinite loop, stop it with `kill {p}` (avoid `pkill -f`, which can match this agent) and inspect the code."
+                            )
+                        } else {
+                            format!(
+                                "Command emitted no output for {wait_label} and was moved to background as `{bg_id}` (still running).\n\
+                                 If it may be hung or in an infinite loop, inspect the code and retry with a shorter `timeout`."
+                            )
+                        }
+                    } else {
+                        format!(
+                            "Command emitted no output for {wait_label} and was moved to background as `{bg_id}` ({pid_note}still running).\n\
+                             If it may be hung or in an infinite loop, stop it with `bash(bg=\"stop:{bg_id}\")` and inspect the code; \
+                             if it is a legitimately slow build/test, check progress with `bash(bg=\"output:{bg_id}\")` or wait with `bash(bg=\"wait:{bg_id}\")`."
+                        )
+                    };
                     if !trimmed.is_empty() {
                         msg.push_str("\n\nPartial output captured so far:\n");
                         msg.push_str(&clip(trimmed, 4_000));

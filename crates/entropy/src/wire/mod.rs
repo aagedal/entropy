@@ -62,6 +62,11 @@ use crate::models::{ReasoningEffort, ReasoningSummary, WireProtocol, is_local_ur
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 16_384;
+/// Generous default output-token ceiling applied to local OpenAI-compatible servers (`llama-server`,
+/// Ollama, LM Studio, oMLX, Agent Superviser) where omitting `max_tokens` leaves generation
+/// unbounded (`n_predict = -1`). Bounds non-verbatim reasoning spirals cleanly into
+/// `StopReason::Length` recovery without truncating normal turns on larger models.
+pub const LOCAL_OPENAI_DEFAULT_MAX_TOKENS: u32 = 32_768;
 /// Minimum tokens reserved for the final answer / tool call when passing explicit thinking budgets.
 pub const MIN_ANSWER_HEADROOM_TOKENS: u32 = 1_024;
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -928,6 +933,29 @@ pub(crate) fn apply_endpoint_request_overrides(
     apply_extra_body_overrides(body, endpoint);
 }
 
+pub(crate) fn apply_local_default_max_tokens(
+    body: &mut Value,
+    endpoint: &ModelEndpoint,
+    wire: WireProtocol,
+    remaining_window: Option<u64>,
+) {
+    if wire != WireProtocol::OpenAiCompletions
+        || !is_local_url(&endpoint.completions_url)
+        || body.get("max_tokens").is_some()
+        || body.get("max_completion_tokens").is_some()
+    {
+        return;
+    }
+    let ceiling = u64::from(LOCAL_OPENAI_DEFAULT_MAX_TOKENS);
+    let floor = u64::from(MIN_ANSWER_HEADROOM_TOKENS);
+    let max_tokens = match remaining_window {
+        Some(rem) => rem.clamp(floor, ceiling),
+        None if endpoint.context_window > 0 => endpoint.context_window.clamp(floor, ceiling),
+        None => ceiling,
+    };
+    body["max_tokens"] = json!(max_tokens);
+}
+
 pub fn apply_cache_hints(
     body: &mut Value,
     endpoint: &ModelEndpoint,
@@ -1301,6 +1329,7 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
     {
         fill_missing_reasoning_content_in_body(&mut body, true);
     }
+    apply_local_default_max_tokens(&mut body, endpoint, wire, remaining_window);
     apply_cache_hints(&mut body, endpoint, wire, cache_hint);
     apply_endpoint_request_overrides(&mut body, endpoint, wire);
 
