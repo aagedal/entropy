@@ -939,13 +939,27 @@ pub(crate) fn apply_local_default_max_tokens(
     wire: WireProtocol,
     remaining_window: Option<u64>,
 ) {
-    if wire != WireProtocol::OpenAiCompletions
-        || !is_local_url(&endpoint.completions_url)
-        || body.get("max_tokens").is_some()
-        || body.get("max_completion_tokens").is_some()
-    {
+    if !is_local_url(&endpoint.completions_url) {
         return;
     }
+    let field = match wire {
+        WireProtocol::OpenAiCompletions => {
+            if body.get("max_tokens").is_some()
+                || body.get("max_completion_tokens").is_some()
+                || body.get("n_predict").is_some()
+            {
+                return;
+            }
+            "max_tokens"
+        }
+        WireProtocol::OpenAiResponses => {
+            if body.get("max_output_tokens").is_some() || body.get("max_tokens").is_some() {
+                return;
+            }
+            "max_output_tokens"
+        }
+        WireProtocol::AnthropicMessages | WireProtocol::GoogleGenAi => return,
+    };
     let ceiling = u64::from(LOCAL_OPENAI_DEFAULT_MAX_TOKENS);
     let floor = u64::from(MIN_ANSWER_HEADROOM_TOKENS);
     let max_tokens = match remaining_window {
@@ -953,7 +967,7 @@ pub(crate) fn apply_local_default_max_tokens(
         None if endpoint.context_window > 0 => endpoint.context_window.clamp(floor, ceiling),
         None => ceiling,
     };
-    body["max_tokens"] = json!(max_tokens);
+    body[field] = json!(max_tokens);
 }
 
 pub fn apply_cache_hints(
@@ -1329,9 +1343,9 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
     {
         fill_missing_reasoning_content_in_body(&mut body, true);
     }
-    apply_local_default_max_tokens(&mut body, endpoint, wire, remaining_window);
     apply_cache_hints(&mut body, endpoint, wire, cache_hint);
     apply_endpoint_request_overrides(&mut body, endpoint, wire);
+    apply_local_default_max_tokens(&mut body, endpoint, wire, remaining_window);
 
     let mut remaining_retries = options.max_retries;
     let (mut reply, mut calls) = loop {
@@ -2414,7 +2428,7 @@ async fn send_request_with_retry_budget<'a, 'b>(
     remaining_retries: &mut usize,
     mut on_retry: Option<BorrowedRetryCallback<'a, 'b>>,
 ) -> anyhow::Result<reqwest::Response> {
-    const MAX_TOKENS_CLAMP_ATTEMPTS: u8 = 4;
+    const MAX_TOKENS_CLAMP_ATTEMPTS: u8 = 5;
     let url = resolve_request_url(endpoint, wire, streaming);
     let mut outgoing: Cow<'_, Value> = Cow::Borrowed(body);
     let mut pending_downgrade: Option<LocalCacheSupport> = None;

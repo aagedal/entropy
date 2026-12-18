@@ -4180,6 +4180,17 @@ async fn resolve_suggests_relative_path_hint_for_leading_slash_workspace_file() 
     assert!(traversal.contains("Error:"), "{traversal}");
     assert!(!traversal.contains("did you mean"), "{traversal}");
 
+    // Read-only main folder must NOT emit a relative path hint for `write`.
+    let ro_ws = Workspace::new(
+        &[WorkspaceFolder { path: app.clone(), writable: false }],
+        None,
+        true,
+    )
+    .unwrap();
+    let ro_write = run(&ro_ws, "write", json!({"path": "/src/parser.rs", "content": "x"})).await;
+    assert!(ro_write.contains("is outside the project's folders"), "{ro_write}");
+    assert!(!ro_write.contains("did you mean"), "must not hint read-only target for write: {ro_write}");
+
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -4201,7 +4212,7 @@ async fn bash_only_auto_background_instructs_kill_pid_without_hidden_bg_param() 
 
     let res = run(&ws, "bash", json!({"command": "sleep 30"})).await;
     assert!(res.contains("moved to background as `bg_1`"), "{res}");
-    assert!(res.contains("kill "), "expected kill <pid> hint, got: {res}");
+    assert!(res.contains("kill -- -"), "expected process-group kill hint, got: {res}");
     assert!(res.contains("avoid `pkill -f`"), "{res}");
     assert!(
         !res.contains("bash(bg="),

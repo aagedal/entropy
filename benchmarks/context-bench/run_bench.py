@@ -842,10 +842,8 @@ def extract_sanitized_exit_error(
         low = line.lower()
         if any(k in low for k in ("error", "exception", "panic", "fatal", "failed", "cancelled", "canceled", "too long", "without finishing")):
             return sanitize_error_text(line)
-    if non_noise:
-        return sanitize_error_text(non_noise[-1])
 
-    # Fall back to Claude/JSON result errors in stdout (e.g. `"result":"Prompt is too long"`).
+    # Check Claude/JSON result errors in stdout before falling back to generic stderr progress lines.
     for line in reversed(stdout_text.splitlines()[-40:]):
         s = line.strip()
         if s.startswith("{") and '"result"' in s:
@@ -856,6 +854,8 @@ def extract_sanitized_exit_error(
             res = ev.get("result")
             if isinstance(res, str) and res.strip():
                 return sanitize_error_text(res)
+    if non_noise:
+        return sanitize_error_text(non_noise[-1])
     if verify_note:
         return sanitize_error_text(str(verify_note))
     return f"exited with code {exit_code}"
