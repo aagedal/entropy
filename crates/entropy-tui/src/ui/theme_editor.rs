@@ -11,13 +11,15 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
+};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
 use super::format::truncate_display;
 use super::theme::{
-    CustomThemeSpec, THEME_TOKENS, Theme, ThemeEntry, ThemeGroup, ThemeTokenMeta,
+    CustomThemeSpec, THEME_TOKENS, Theme, ThemeEntry, ThemeGroup, ThemeToken, ThemeTokenMeta,
     apply_live_theme, color_to_rgb, format_color, hsl_to_rgb, parse_color, rgb_to_hsl,
     save_custom_theme, suggest_fork_slug, tokens_in_group, validate_custom_theme_slug,
     wcag_contrast_ratio,
@@ -40,6 +42,7 @@ pub enum ThemeEditorMode {
     Browse,
     HexEdit {
         buf: String,
+        orig_color: Color,
         error: Option<String>,
     },
     SavePrompt {
@@ -83,6 +86,9 @@ pub struct ThemeEditorState {
     pub channel_mode: ColorChannelMode,
     /// Active channel index (`0..=2` -> H/S/L or R/G/B).
     pub channel: u8,
+    /// Working `(H, S, L)` coordinates for the currently selected token so ±1 HSL nudging never
+    /// wedges due to 8-bit RGB round-trip quantization on dark or neutral colors.
+    working_hsl: Option<(ThemeToken, (u16, u8, u8))>,
     pub mode: ThemeEditorMode,
     pub status_hint: Option<String>,
     pub return_to_picker: bool,
@@ -95,7 +101,7 @@ impl ThemeEditorState {
         original: (Arc<str>, Theme),
         return_to_picker: bool,
     ) -> Self {
-        let base_preset = if entry.is_custom {
+        let mut base_preset = if entry.is_custom {
             entry
                 .base_preset
                 .clone()
@@ -116,9 +122,11 @@ impl ThemeEditorState {
             format!("Custom theme based on {}", entry.label)
         };
         let mut draft = entry.palette;
-        // If someone starts from ANSI/mono, seed RGB values so sliders work smoothly immediately.
-        if draft.accent == Color::Reset {
+        // If someone forks the built-in `mono` preset, seed truecolor defaults and base on `dark`
+        // so sliders work smoothly immediately without silently wiping user custom themes.
+        if !entry.is_custom && entry.name == "mono" {
             draft = Theme::dark_truecolor();
+            base_preset = "dark".to_string();
         }
         apply_live_theme(slug.clone(), draft);
         Self {
@@ -135,6 +143,7 @@ impl ThemeEditorState {
             selected_in_group: 0,
             channel_mode: ColorChannelMode::Hsl,
             channel: 0,
+            working_hsl: None,
             mode: ThemeEditorMode::Browse,
             status_hint: None,
             return_to_picker,
@@ -174,6 +183,7 @@ impl ThemeEditorState {
     }
 
     fn set_current_color(&mut self, color: Color) {
+        self.working_hsl = None;
         let meta = self.current_token_meta();
         if self.draft.get(meta.token) == color {
             return;
@@ -183,32 +193,49 @@ impl ThemeEditorState {
         self.apply_draft_live();
     }
 
+    pub fn current_hsl(&self) -> (u16, u8, u8) {
+        let tok = self.current_token_meta().token;
+        if let Some((cached_tok, hsl)) = self.working_hsl
+            && cached_tok == tok
+        {
+            return hsl;
+        }
+        let (r, g, b) = color_to_rgb(self.draft.get(tok)).unwrap_or((128, 128, 128));
+        rgb_to_hsl(r, g, b)
+    }
+
     fn nudge_channel(&mut self, delta: i32) {
         let meta = self.current_token_meta();
         let cur = self.draft.get(meta.token);
         let (r, g, b) = color_to_rgb(cur).unwrap_or((128, 128, 128));
-        let next = match self.channel_mode {
+        self.status_hint = None;
+        match self.channel_mode {
             ColorChannelMode::Rgb => {
                 let clamp_u8 = |v: u8, d: i32| (i32::from(v) + d).clamp(0, 255) as u8;
-                match self.channel {
+                let next = match self.channel {
                     0 => Color::Rgb(clamp_u8(r, delta), g, b),
                     1 => Color::Rgb(r, clamp_u8(g, delta), b),
                     _ => Color::Rgb(r, g, clamp_u8(b, delta)),
-                }
+                };
+                self.set_current_color(next);
             }
             ColorChannelMode::Hsl => {
-                let (h, s, l) = rgb_to_hsl(r, g, b);
+                let (h, s, l) = self.current_hsl();
                 let (nh, ns, nl) = match self.channel {
                     0 => ((i32::from(h) + delta).rem_euclid(360) as u16, s, l),
                     1 => (h, (i32::from(s) + delta).clamp(0, 100) as u8, l),
                     _ => (h, s, (i32::from(l) + delta).clamp(0, 100) as u8),
                 };
+                self.working_hsl = Some((meta.token, (nh, ns, nl)));
                 let (nr, ng, nb) = hsl_to_rgb(nh, ns, nl);
-                Color::Rgb(nr, ng, nb)
+                let next = Color::Rgb(nr, ng, nb);
+                if self.draft.get(meta.token) != next {
+                    self.push_undo();
+                    self.draft.set(meta.token, next);
+                    self.apply_draft_live();
+                }
             }
-        };
-        self.status_hint = None;
-        self.set_current_color(next);
+        }
     }
 
     pub fn handle_paste(&mut self, pasted: &str) -> bool {
@@ -221,9 +248,10 @@ impl ThemeEditorState {
             return false;
         }
         let meta = self.current_token_meta();
-        let mut apply_color: Option<Color> = None;
+        let mut preview_color: Option<Color> = None;
+        let mut commit_color: Option<Color> = None;
         let handled = match &mut self.mode {
-            ThemeEditorMode::HexEdit { buf, error } => {
+            ThemeEditorMode::HexEdit { buf, error, .. } => {
                 buf.clear();
                 buf.push_str(clean.trim());
                 *error = None;
@@ -231,7 +259,7 @@ impl ThemeEditorState {
                     if c == Color::Reset && !meta.allows_reset {
                         *error = Some("This token cannot be transparent (`reset`).".into());
                     } else {
-                        apply_color = Some(c);
+                        preview_color = Some(c);
                     }
                 }
                 true
@@ -267,7 +295,7 @@ impl ThemeEditorState {
                         self.status_hint =
                             Some("This token requires an explicit color (cannot be reset).".into());
                     } else {
-                        apply_color = Some(c);
+                        commit_color = Some(c);
                         self.status_hint = Some(format!(
                             "Applied pasted {} to {}",
                             format_color(c),
@@ -280,8 +308,13 @@ impl ThemeEditorState {
                 }
             }
         };
-        if let Some(c) = apply_color {
+        if let Some(c) = commit_color {
             self.set_current_color(c);
+        } else if let Some(c) = preview_color {
+            // Live-preview pasted color inside HexEdit without polluting undo until Enter commits.
+            self.working_hsl = None;
+            self.draft.set(meta.token, c);
+            self.apply_draft_live();
         }
         handled
     }
@@ -299,17 +332,20 @@ impl ThemeEditorState {
         } else {
             self.selected_in_group = (self.selected_in_group + len - 1) % len;
         }
+        self.working_hsl = None;
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> ThemeEditorOutcome {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let windows_altgr =
+            cfg!(windows) && key.modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !windows_altgr;
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let no_ctrl_alt =
-            !ctrl && !key.modifiers.contains(KeyModifiers::ALT);
+        let text_mods =
+            !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) || windows_altgr;
 
         match &self.mode {
-            ThemeEditorMode::HexEdit { .. } => self.handle_hex_edit_key(key, ctrl),
-            ThemeEditorMode::SavePrompt { .. } => self.handle_save_prompt_key(key, ctrl),
+            ThemeEditorMode::HexEdit { .. } => self.handle_hex_edit_key(key, ctrl, text_mods),
+            ThemeEditorMode::SavePrompt { .. } => self.handle_save_prompt_key(key, ctrl, text_mods),
             ThemeEditorMode::Browse => {
                 // Ctrl+S opens save prompt.
                 if ctrl && matches!(key.code, KeyCode::Char('s' | 'S')) {
@@ -326,35 +362,40 @@ impl ThemeEditorState {
                     KeyCode::Tab => {
                         self.group = ThemeGroup::from_index(self.group.index() + 1);
                         self.selected_in_group = 0;
+                        self.working_hsl = None;
                         self.status_hint = None;
                         ThemeEditorOutcome::Continue
                     }
                     KeyCode::BackTab => {
                         self.group = ThemeGroup::from_index(self.group.index() + 4);
                         self.selected_in_group = 0;
+                        self.working_hsl = None;
                         self.status_hint = None;
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Char(d @ '1'..='5') if no_ctrl_alt => {
+                    KeyCode::Char(d @ '1'..='5') if text_mods => {
                         let idx = (d as u8 - b'1') as usize;
                         self.group = ThemeGroup::from_index(idx);
                         self.selected_in_group = 0;
+                        self.working_hsl = None;
                         self.status_hint = None;
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Up | KeyCode::Char('k') if no_ctrl_alt => {
+                    KeyCode::Up | KeyCode::Char('k') if text_mods => {
                         let len = self.current_group_tokens().len();
                         if len > 0 {
                             self.selected_in_group = (self.selected_in_group + len - 1) % len;
                         }
+                        self.working_hsl = None;
                         self.status_hint = None;
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Down | KeyCode::Char('j') if no_ctrl_alt => {
+                    KeyCode::Down | KeyCode::Char('j') if text_mods => {
                         let len = self.current_group_tokens().len();
                         if len > 0 {
                             self.selected_in_group = (self.selected_in_group + 1) % len;
                         }
+                        self.working_hsl = None;
                         self.status_hint = None;
                         ThemeEditorOutcome::Continue
                     }
@@ -368,28 +409,28 @@ impl ThemeEditorState {
                         self.nudge_channel(step);
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Char('-') if no_ctrl_alt => {
+                    KeyCode::Char('-') if text_mods => {
                         self.nudge_channel(-1);
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Char('+' | '=') if no_ctrl_alt => {
+                    KeyCode::Char('+' | '=') if text_mods => {
                         self.nudge_channel(1);
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Char('[') if no_ctrl_alt => {
+                    KeyCode::Char('[') if text_mods => {
                         self.nudge_channel(-8);
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Char(']') if no_ctrl_alt => {
+                    KeyCode::Char(']') if text_mods => {
                         self.nudge_channel(8);
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Char('c') if no_ctrl_alt => {
+                    KeyCode::Char('c') if text_mods => {
                         self.channel = (self.channel + 1) % 3;
                         self.status_hint = None;
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Char('m') if no_ctrl_alt => {
+                    KeyCode::Char('m') if text_mods => {
                         self.channel_mode = match self.channel_mode {
                             ColorChannelMode::Hsl => ColorChannelMode::Rgb,
                             ColorChannelMode::Rgb => ColorChannelMode::Hsl,
@@ -397,46 +438,47 @@ impl ThemeEditorState {
                         self.status_hint = None;
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Char('h') if no_ctrl_alt => {
+                    KeyCode::Char('h') if text_mods => {
                         self.channel_mode = ColorChannelMode::Hsl;
                         self.channel = 0;
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Char('s') if no_ctrl_alt => {
+                    KeyCode::Char('s') if text_mods => {
                         self.channel_mode = ColorChannelMode::Hsl;
                         self.channel = 1;
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Char('l') if no_ctrl_alt => {
+                    KeyCode::Char('l') if text_mods => {
                         self.channel_mode = ColorChannelMode::Hsl;
                         self.channel = 2;
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Char('r') if no_ctrl_alt => {
+                    KeyCode::Char('r') if text_mods => {
                         self.channel_mode = ColorChannelMode::Rgb;
                         self.channel = 0;
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Char('g') if no_ctrl_alt => {
+                    KeyCode::Char('g') if text_mods => {
                         self.channel_mode = ColorChannelMode::Rgb;
                         self.channel = 1;
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Char('b') if no_ctrl_alt => {
+                    KeyCode::Char('b') if text_mods => {
                         self.channel_mode = ColorChannelMode::Rgb;
                         self.channel = 2;
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Enter | KeyCode::Char('#') if no_ctrl_alt => {
+                    KeyCode::Enter | KeyCode::Char('#') if text_mods => {
                         let cur = self.draft.get(self.current_token_meta().token);
                         self.mode = ThemeEditorMode::HexEdit {
                             buf: format_color(cur),
+                            orig_color: cur,
                             error: None,
                         };
                         self.status_hint = None;
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Char('t') if no_ctrl_alt => {
+                    KeyCode::Char('t') if text_mods => {
                         let meta = self.current_token_meta();
                         if !meta.allows_reset {
                             self.status_hint = Some(format!(
@@ -468,7 +510,7 @@ impl ThemeEditorState {
                         }
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Char('0') if no_ctrl_alt => {
+                    KeyCode::Char('0') if text_mods => {
                         let meta = self.current_token_meta();
                         let base = self.saved_baseline.get(meta.token);
                         self.set_current_color(base);
@@ -476,9 +518,10 @@ impl ThemeEditorState {
                             Some(format!("Reset `{}` to baseline.", meta.label));
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Char('u') if no_ctrl_alt => {
+                    KeyCode::Char('u') if text_mods => {
                         if let Some(prev) = self.undo_stack.pop() {
                             self.draft = prev;
+                            self.working_hsl = None;
                             self.apply_draft_live();
                             self.status_hint = Some("Undid last color change.".into());
                         } else {
@@ -486,7 +529,7 @@ impl ThemeEditorState {
                         }
                         ThemeEditorOutcome::Continue
                     }
-                    KeyCode::Char('w' | 'S') if no_ctrl_alt => {
+                    KeyCode::Char('w' | 'S') if text_mods => {
                         self.open_save_prompt();
                         ThemeEditorOutcome::Continue
                     }
@@ -506,16 +549,26 @@ impl ThemeEditorState {
         self.status_hint = None;
     }
 
-    fn handle_hex_edit_key(&mut self, key: KeyEvent, ctrl: bool) -> ThemeEditorOutcome {
-        let ThemeEditorMode::HexEdit { mut buf, mut error } =
-            std::mem::replace(&mut self.mode, ThemeEditorMode::Browse)
+    fn handle_hex_edit_key(
+        &mut self,
+        key: KeyEvent,
+        ctrl: bool,
+        text_mods: bool,
+    ) -> ThemeEditorOutcome {
+        let ThemeEditorMode::HexEdit {
+            mut buf,
+            orig_color,
+            mut error,
+        } = std::mem::replace(&mut self.mode, ThemeEditorMode::Browse)
         else {
             return ThemeEditorOutcome::Continue;
         };
         let meta = self.current_token_meta();
         match key.code {
             KeyCode::Esc => {
-                // Restore color if needed? Keep live tweaks or exit hex box cleanly.
+                self.working_hsl = None;
+                self.draft.set(meta.token, orig_color);
+                self.apply_draft_live();
                 self.mode = ThemeEditorMode::Browse;
                 return ThemeEditorOutcome::Continue;
             }
@@ -523,41 +576,75 @@ impl ThemeEditorState {
                 if let Some(parsed) = parse_color(&buf) {
                     if parsed == Color::Reset && !meta.allows_reset {
                         error = Some("This token cannot be transparent (`reset`).".into());
-                        self.mode = ThemeEditorMode::HexEdit { buf, error };
+                        self.mode = ThemeEditorMode::HexEdit {
+                            buf,
+                            orig_color,
+                            error,
+                        };
                     } else {
-                        self.set_current_color(parsed);
+                        self.working_hsl = None;
+                        if parsed != orig_color {
+                            // Restore `orig_color` briefly so undo records a single clean step
+                            // from the pre-edit color to `parsed`.
+                            self.draft.set(meta.token, orig_color);
+                            self.push_undo();
+                        }
+                        self.draft.set(meta.token, parsed);
+                        self.apply_draft_live();
                         self.mode = ThemeEditorMode::Browse;
                     }
                 } else {
                     error = Some("Enter `#RRGGBB`, `#RGB`, ANSI name, or `reset`.".into());
-                    self.mode = ThemeEditorMode::HexEdit { buf, error };
+                    self.mode = ThemeEditorMode::HexEdit {
+                        buf,
+                        orig_color,
+                        error,
+                    };
                 }
                 return ThemeEditorOutcome::Continue;
             }
             KeyCode::Backspace => {
                 pop_last_grapheme(&mut buf);
                 error = None;
+                if let Some(parsed) = parse_color(&buf)
+                    && (parsed != Color::Reset || meta.allows_reset)
+                {
+                    self.working_hsl = None;
+                    self.draft.set(meta.token, parsed);
+                    self.apply_draft_live();
+                }
             }
             KeyCode::Char('u') if ctrl => {
                 buf.clear();
                 error = None;
             }
-            KeyCode::Char(c) if !ctrl && !c.is_control() && buf.len() < 24 => {
+            KeyCode::Char(c) if text_mods && !c.is_control() && buf.len() < 24 => {
                 buf.push(c);
                 error = None;
                 if let Some(parsed) = parse_color(&buf)
                     && (parsed != Color::Reset || meta.allows_reset)
                 {
-                    self.set_current_color(parsed);
+                    self.working_hsl = None;
+                    self.draft.set(meta.token, parsed);
+                    self.apply_draft_live();
                 }
             }
             _ => {}
         }
-        self.mode = ThemeEditorMode::HexEdit { buf, error };
+        self.mode = ThemeEditorMode::HexEdit {
+            buf,
+            orig_color,
+            error,
+        };
         ThemeEditorOutcome::Continue
     }
 
-    fn handle_save_prompt_key(&mut self, key: KeyEvent, ctrl: bool) -> ThemeEditorOutcome {
+    fn handle_save_prompt_key(
+        &mut self,
+        key: KeyEvent,
+        ctrl: bool,
+        text_mods: bool,
+    ) -> ThemeEditorOutcome {
         let ThemeEditorMode::SavePrompt {
             mut slug,
             mut label,
@@ -629,7 +716,7 @@ impl ThemeEditorState {
                 }
                 error = None;
             }
-            KeyCode::Char(c) if !ctrl && !c.is_control() => {
+            KeyCode::Char(c) if text_mods && !c.is_control() => {
                 if active_field == 0 {
                     if slug.len() < 32
                         && (c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -910,7 +997,7 @@ fn draw_color_controls(frame: &mut Frame, area: Rect, editor: &ThemeEditorState)
     }
     lines.push(Line::from(top));
 
-    if let ThemeEditorMode::HexEdit { buf, error } = &editor.mode {
+    if let ThemeEditorMode::HexEdit { buf, error, .. } = &editor.mode {
         lines.push(Line::from(vec![
             Span::raw(" "),
             Span::styled(
@@ -941,7 +1028,7 @@ fn draw_color_controls(frame: &mut Frame, area: Rect, editor: &ThemeEditorState)
         let (r, g, b) = color_to_rgb(cur).unwrap_or((128, 128, 128));
         let channels: [(&str, u16, u16, Color, &str); 3] = match editor.channel_mode {
             ColorChannelMode::Hsl => {
-                let (h, s, l) = rgb_to_hsl(r, g, b);
+                let (h, s, l) = editor.current_hsl();
                 let pure_hue = {
                     let (hr, hg, hb) = hsl_to_rgb(h, 90, 58);
                     Color::Rgb(hr, hg, hb)
@@ -1195,22 +1282,36 @@ fn draw_save_subdialog(
     active_field: u8,
     error: Option<&str>,
 ) {
-    let w = 54u16.min(parent.width.saturating_sub(4)).max(32);
-    let h = 10u16.min(parent.height.saturating_sub(2)).max(8);
+    let desired_h = if error.is_some() { 11u16 } else { 9u16 };
+    let w = 54u16
+        .min(parent.width.saturating_sub(4))
+        .max(32)
+        .min(parent.width);
+    let h = desired_h
+        .min(parent.height.saturating_sub(2))
+        .max(8)
+        .min(parent.height);
     let rect = Rect {
         x: parent.x + parent.width.saturating_sub(w) / 2,
         y: parent.y + parent.height.saturating_sub(h) / 2,
         width: w,
         height: h,
-    };
+    }
+    .intersection(parent);
+    if rect.width < 6 || rect.height < 6 {
+        return;
+    }
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .title(Span::styled(
-            " Save Custom Theme ",
+            truncate_display(" Save Custom Theme ", rect.width.saturating_sub(2) as usize),
             Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
         ))
         .title_bottom(Span::styled(
-            " Tab switch · Enter save · Esc cancel ",
+            truncate_display(
+                " Tab switch · Enter save · Esc cancel ",
+                rect.width.saturating_sub(2) as usize,
+            ),
             Style::default().fg(c_muted()),
         ))
         .borders(Borders::ALL)
@@ -1220,17 +1321,19 @@ fn draw_save_subdialog(
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
+    let max_val_cols = inner.width.saturating_sub(15) as usize;
     let field_line = |title: &str, value: &str, active: bool| -> Line<'static> {
         let caret = if active { "▏" } else { "" };
         let bg = if active { c_user_bg() } else { c_surface_bg() };
         let fg = if active { c_user_fg() } else { c_surface_fg() };
+        let shown = truncate_display(value, max_val_cols.max(4));
         Line::from(vec![
             Span::styled(
                 format!(" {title:<10} "),
                 Style::default().fg(if active { c_accent() } else { c_muted() }),
             ),
             Span::styled(
-                format!(" {value}{caret} "),
+                format!(" {shown}{caret} "),
                 Style::default()
                     .fg(fg)
                     .bg(bg)
@@ -1245,7 +1348,10 @@ fn draw_save_subdialog(
 
     let mut lines = vec![
         Line::from(Span::styled(
-            " Saves to ~/.config/entropy/themes/<id>.toml",
+            truncate_display(
+                " Saves to ~/.config/entropy/themes/<id>.toml",
+                inner.width as usize,
+            ),
             Style::default().fg(c_muted()),
         )),
         Line::default(),
@@ -1254,14 +1360,15 @@ fn draw_save_subdialog(
         field_line("Label", label, active_field == 1),
     ];
     if let Some(err) = error {
-        lines.push(Line::default());
         lines.push(Line::from(Span::styled(
             format!(" {err}"),
             Style::default().fg(c_err()),
         )));
     }
     frame.render_widget(
-        Paragraph::new(lines).style(Style::default().fg(c_surface_fg()).bg(c_surface_bg())),
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .style(Style::default().fg(c_surface_fg()).bg(c_surface_bg())),
         inner,
     );
 }

@@ -510,6 +510,8 @@ pub struct AgentDetailCache {
     pub steps_output_bytes: usize,
     pub live_text_gen: u64,
     pub live_thinking_gen: u64,
+    pub context_tokens: u64,
+    pub context_estimated: bool,
     pub result_len: usize,
     pub focused_step: usize,
     pub expand_all: bool,
@@ -3096,6 +3098,22 @@ impl AppState {
         self.diff_overlay_seq
     }
 
+    /// Reverts any live-previewed theme from `Overlay::Themes` or `Overlay::ThemeEditor` before
+    /// replacing or dismissing `self.overlay` from an asynchronous event or workspace switch.
+    pub fn revert_active_theme_preview_if_any(&self) {
+        match self.overlay.as_ref() {
+            Some(Overlay::ThemeEditor(editor)) => editor.revert_live(),
+            Some(Overlay::Themes {
+                original_theme,
+                original_palette,
+                ..
+            }) => {
+                crate::ui::apply_live_theme(original_theme.clone(), *original_palette);
+            }
+            _ => {}
+        }
+    }
+
     /// Opens a new `Overlay::Diff` with a fresh unique ID.
     pub fn open_diff_overlay(
         &mut self,
@@ -3104,6 +3122,7 @@ impl AppState {
         split_pane: bool,
         return_to: Option<Box<Overlay>>,
     ) {
+        self.revert_active_theme_preview_if_any();
         let id = self.next_diff_overlay_id();
         self.overlay = Some(Overlay::Diff {
             id,
@@ -3508,7 +3527,15 @@ impl AppState {
         self.set_workspace_files(Vec::new());
         self.status_breakdown_cache.borrow_mut().take();
         self.slash_suggest_cache.borrow_mut().valid = false;
+        self.revert_active_theme_preview_if_any();
         self.overlay = None;
+        if !cfg!(test)
+            && std::env::var_os("ENTROPY_THEME").is_none()
+            && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+        {
+            let target = self.config.theme.as_deref().unwrap_or("auto");
+            let _ = crate::ui::set_theme_by_name(target);
+        }
         self.overlay_scroll = 0;
         self.scroll_to_bottom();
 
@@ -3569,10 +3596,17 @@ impl AppState {
             if !self.subagent_order.contains(&call_id) {
                 self.subagent_order.push(call_id.clone());
             }
-            let prev_patch_status = self
-                .active_subagents
-                .get(&call_id)
-                .and_then(|s| s.patch_status.clone());
+            let prev = self.active_subagents.get(&call_id);
+            let prev_patch_status = prev.and_then(|s| s.patch_status.clone());
+            let prev_max_tokens = prev.and_then(|s| s.max_tokens);
+            let prev_max_steps = prev.map_or(0, |s| s.max_steps);
+            let prev_turn = prev.map_or(0, |s| s.turn);
+            let prev_pruned_epochs = prev.map_or(0, |s| s.pruned_epochs);
+            let prev_cached_tokens = prev.map_or(0, |s| s.last_usage.cached_tokens);
+            let prev_cache_write_tokens = prev.map_or(0, |s| s.last_usage.cache_write_tokens);
+            let prev_context_window = prev.map_or(0, |s| s.context_window);
+            let prev_context_tokens = prev.map_or(0, |s| s.context_tokens);
+            let prev_context_estimated = prev.is_some_and(|s| s.context_estimated);
             let (prompt, steps, result) = extract_subagent_steps_from_chat(&child);
             let patch_path = meta
                 .patch_path
@@ -3586,6 +3620,11 @@ impl AppState {
                 })
                 .filter(|p| entropy::is_worktree_patch_file(p));
             let patch_exists = patch_path.as_ref().is_some_and(|p| p.is_file());
+            let (context_tokens, context_estimated) = match meta.last_context_tokens {
+                Some(toks) => (toks, false),
+                None if prev_context_tokens > 0 => (prev_context_tokens, prev_context_estimated),
+                None => (0, false),
+            };
             self.active_subagents.insert(
                 call_id.clone(),
                 ActiveSubagent {
@@ -3603,13 +3642,17 @@ impl AppState {
                         prompt_tokens: meta.prompt_tokens.unwrap_or(0),
                         completion_tokens: meta.completion_tokens.unwrap_or(0),
                         total_tokens: meta.total_tokens.unwrap_or(0),
-                        cached_tokens: 0,
-                        cache_write_tokens: 0,
+                        cached_tokens: prev_cached_tokens,
+                        cache_write_tokens: prev_cache_write_tokens,
                     },
                     steps,
-                    context_window: meta.context_window.unwrap_or(0),
-                    context_tokens: meta.last_context_tokens.unwrap_or(0),
-                    context_estimated: false,
+                    context_window: meta.context_window.unwrap_or(prev_context_window),
+                    context_tokens,
+                    context_estimated,
+                    max_tokens: prev_max_tokens,
+                    max_steps: prev_max_steps,
+                    turn: prev_turn,
+                    pruned_epochs: prev_pruned_epochs,
                     live_text: None,
                     live_text_gen: 0,
                     result,

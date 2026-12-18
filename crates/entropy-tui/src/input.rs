@@ -4000,9 +4000,28 @@ pub(crate) fn dispatch_action(
         CommandAction::CheckUpdate => {
             let tx = tx.clone();
             tokio::spawn(async move {
+                struct CheckUpdateDropGuard {
+                    tx: mpsc::UnboundedSender<TuiEvent>,
+                    done: bool,
+                }
+                impl Drop for CheckUpdateDropGuard {
+                    fn drop(&mut self) {
+                        if !self.done {
+                            let _ = self.tx.send(TuiEvent::UpdateCheckFinished {
+                                result: Err("internal error: update check task panicked".into()),
+                                silent: false,
+                            });
+                        }
+                    }
+                }
+                let mut guard = CheckUpdateDropGuard {
+                    tx: tx.clone(),
+                    done: false,
+                };
                 let result = entropy::check_for_update(true)
                     .await
                     .map_err(|e| format!("{e:#}"));
+                guard.done = true;
                 let _ = tx.send(TuiEvent::UpdateCheckFinished {
                     result,
                     silent: false,
@@ -4013,11 +4032,29 @@ pub(crate) fn dispatch_action(
             let tx = tx.clone();
             let tx_prog = tx.clone();
             tokio::spawn(async move {
+                struct PerformUpdateDropGuard {
+                    tx: mpsc::UnboundedSender<TuiEvent>,
+                    done: bool,
+                }
+                impl Drop for PerformUpdateDropGuard {
+                    fn drop(&mut self) {
+                        if !self.done {
+                            let _ = self.tx.send(TuiEvent::UpdateInstallFinished {
+                                result: Err("internal error: update install task panicked".into()),
+                            });
+                        }
+                    }
+                }
+                let mut guard = PerformUpdateDropGuard {
+                    tx: tx.clone(),
+                    done: false,
+                };
                 let result = entropy::perform_update_with_progress(&options, move |progress| {
                     let _ = tx_prog.send(TuiEvent::UpdateProgress(progress));
                 })
                 .await
                 .map_err(|e| format!("{e:#}"));
+                guard.done = true;
                 let _ = tx.send(TuiEvent::UpdateInstallFinished { result });
             });
         }

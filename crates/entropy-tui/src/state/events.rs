@@ -235,8 +235,9 @@ impl AppState {
                     turn,
                     pruned_epochs,
                 } => {
-                    if let Some(sub) = self.active_subagents.get_mut(&id) {
-                        let new_turn = turn != sub.turn && estimated;
+                    if let Some(sub) = self.active_subagents.get_mut(&id)
+                        && sub.is_running()
+                    {
                         sub.context_tokens = context_tokens;
                         sub.context_window = context_window;
                         sub.context_estimated = estimated;
@@ -244,7 +245,10 @@ impl AppState {
                         sub.max_steps = max_steps;
                         sub.turn = turn;
                         sub.pruned_epochs = pruned_epochs;
-                        if new_turn {
+                        // Every pre-flight estimated context event marks the start of a fresh LLM
+                        // request (new turn, overflow retry, or synthesis attempt), so clear any
+                        // previous attempt's live output/thinking buffers.
+                        if estimated {
                             sub.live_thinking = None;
                             sub.live_thinking_gen = sub.live_thinking_gen.wrapping_add(1);
                             sub.live_text = None;
@@ -255,48 +259,72 @@ impl AppState {
                     }
                 }
                 SubagentEvent::LiveText { id, text } => {
-                    if let Some(sub) = self.active_subagents.get_mut(&id) {
+                    if let Some(sub) = self.active_subagents.get_mut(&id)
+                        && sub.is_running()
+                    {
                         const MAX_SUBAGENT_LIVE_TEXT_BYTES: usize = 64 * 1024;
-                        let content_chars = text.chars().count();
-                        let thinking_chars = sub
-                            .live_thinking
-                            .as_deref()
-                            .map_or(0, |t| t.chars().count());
-                        sub.live_stream_started_at.get_or_insert_with(Instant::now);
-                        sub.live_stream_chars = content_chars.saturating_add(thinking_chars);
-                        let capped = if text.len() > MAX_SUBAGENT_LIVE_TEXT_BYTES {
-                            let mut start = text.len() - MAX_SUBAGENT_LIVE_TEXT_BYTES;
-                            while start < text.len() && !text.is_char_boundary(start) {
-                                start += 1;
-                            }
-                            text[start..].to_string()
+                        if text.is_empty() {
+                            sub.live_text = None;
                         } else {
-                            text
-                        };
-                        sub.live_text = Some(capped);
-                        sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
-                    }
-                }
-                SubagentEvent::LiveThinking { id, text } => {
-                    if let Some(sub) = self.active_subagents.get_mut(&id) {
-                        const MAX_SUBAGENT_LIVE_THINKING_BYTES: usize = 64 * 1024;
-                        let thinking_chars = text.chars().count();
+                            let capped = if text.len() > MAX_SUBAGENT_LIVE_TEXT_BYTES {
+                                let mut start = text.len() - MAX_SUBAGENT_LIVE_TEXT_BYTES;
+                                while start < text.len() && !text.is_char_boundary(start) {
+                                    start += 1;
+                                }
+                                text[start..].to_string()
+                            } else {
+                                text
+                            };
+                            sub.live_text = Some(capped);
+                            sub.live_stream_started_at.get_or_insert_with(Instant::now);
+                        }
                         let content_chars = sub
                             .live_text
                             .as_deref()
                             .map_or(0, |t| t.chars().count());
-                        sub.live_stream_started_at.get_or_insert_with(Instant::now);
+                        let thinking_chars = sub
+                            .live_thinking
+                            .as_deref()
+                            .map_or(0, |t| t.chars().count());
                         sub.live_stream_chars = content_chars.saturating_add(thinking_chars);
-                        let capped = if text.len() > MAX_SUBAGENT_LIVE_THINKING_BYTES {
-                            let mut start = text.len() - MAX_SUBAGENT_LIVE_THINKING_BYTES;
-                            while start < text.len() && !text.is_char_boundary(start) {
-                                start += 1;
-                            }
-                            text[start..].to_string()
+                        if sub.live_stream_chars == 0 {
+                            sub.live_stream_started_at = None;
+                        }
+                        sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
+                    }
+                }
+                SubagentEvent::LiveThinking { id, text } => {
+                    if let Some(sub) = self.active_subagents.get_mut(&id)
+                        && sub.is_running()
+                    {
+                        const MAX_SUBAGENT_LIVE_THINKING_BYTES: usize = 64 * 1024;
+                        if text.is_empty() {
+                            sub.live_thinking = None;
                         } else {
-                            text
-                        };
-                        sub.live_thinking = Some(capped);
+                            let capped = if text.len() > MAX_SUBAGENT_LIVE_THINKING_BYTES {
+                                let mut start = text.len() - MAX_SUBAGENT_LIVE_THINKING_BYTES;
+                                while start < text.len() && !text.is_char_boundary(start) {
+                                    start += 1;
+                                }
+                                text[start..].to_string()
+                            } else {
+                                text
+                            };
+                            sub.live_thinking = Some(capped);
+                            sub.live_stream_started_at.get_or_insert_with(Instant::now);
+                        }
+                        let thinking_chars = sub
+                            .live_thinking
+                            .as_deref()
+                            .map_or(0, |t| t.chars().count());
+                        let content_chars = sub
+                            .live_text
+                            .as_deref()
+                            .map_or(0, |t| t.chars().count());
+                        sub.live_stream_chars = content_chars.saturating_add(thinking_chars);
+                        if sub.live_stream_chars == 0 {
+                            sub.live_stream_started_at = None;
+                        }
                         sub.live_thinking_gen = sub.live_thinking_gen.wrapping_add(1);
                     }
                 }

@@ -2074,6 +2074,8 @@ fn draw_agent_detail_overlay(
             && cache.steps_output_bytes == steps_output_bytes
             && cache.live_text_gen == live_text_gen
             && cache.live_thinking_gen == live_thinking_gen
+            && cache.context_tokens == sub.context_tokens
+            && cache.context_estimated == sub.context_estimated
             && cache.result_len == result_len
             && cache.focused_step == focused_step
             && cache.expand_all == view.expand_all
@@ -2285,6 +2287,8 @@ fn draw_agent_detail_overlay(
             cache.steps_output_bytes = steps_output_bytes;
             cache.live_text_gen = live_text_gen;
             cache.live_thinking_gen = live_thinking_gen;
+            cache.context_tokens = sub.context_tokens;
+            cache.context_estimated = sub.context_estimated;
             cache.result_len = result_len;
             cache.focused_step = focused_step;
             cache.expand_all = view.expand_all;
