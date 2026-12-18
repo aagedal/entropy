@@ -740,8 +740,36 @@ fn resolve_named_theme(name: &str) -> Option<(&'static str, Theme)> {
 
 pub fn is_builtin_theme_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
-    matches!(lower.as_str(), "auto" | "default" | "new" | "edit")
+    matches!(lower.as_str(), "auto" | "default" | "new" | "create" | "edit")
         || resolve_named_theme(&lower).is_some()
+}
+
+fn is_windows_reserved_device_name(slug: &str) -> bool {
+    matches!(
+        slug,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
 }
 
 fn resolve_named_or_custom_theme(name: &str) -> Option<(String, Theme)> {
@@ -823,14 +851,11 @@ pub fn all_theme_entries() -> Vec<ThemeEntry> {
     entries
 }
 
-/// Returns the user's custom themes directory (`~/.config/entropy/themes`).
+/// Returns the user's custom themes directory (`~/.config/entropy/themes`), matching
+/// `EntropyConfig::global_path()` across all platforms.
 pub fn custom_themes_dir() -> Option<PathBuf> {
     let base = directories::BaseDirs::new()?;
-    #[cfg(target_os = "macos")]
-    let cfg_dir = base.home_dir().join(".config").join("entropy");
-    #[cfg(not(target_os = "macos"))]
-    let cfg_dir = base.config_dir().join("entropy");
-    Some(cfg_dir.join("themes"))
+    Some(base.home_dir().join(".config").join("entropy").join("themes"))
 }
 
 /// Reloads custom themes from `~/.config/entropy/themes` into the in-memory registry.
@@ -844,6 +869,7 @@ pub fn reload_custom_themes() {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         *guard = loaded;
+        THEME_GEN.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -868,6 +894,9 @@ pub fn validate_custom_theme_slug(raw: &str) -> Result<String, String> {
     }
     if is_builtin_theme_name(&slug) {
         return Err(format!("`{slug}` is reserved for a built-in theme; choose a different ID."));
+    }
+    if is_windows_reserved_device_name(&slug) {
+        return Err(format!("`{slug}` is a reserved operating system filename; choose a different ID."));
     }
     Ok(slug)
 }
@@ -982,6 +1011,7 @@ pub fn upsert_custom_theme_entry(entry: ThemeEntry) {
         guard.push(entry);
         guard.sort_by(|a, b| a.name.cmp(&b.name));
     }
+    THEME_GEN.fetch_add(1, Ordering::Release);
 }
 
 pub fn remove_custom_theme_entry(slug: &str) {
@@ -989,6 +1019,7 @@ pub fn remove_custom_theme_entry(slug: &str) {
         .write()
         .unwrap_or_else(|e| e.into_inner());
     guard.retain(|e| !e.name.eq_ignore_ascii_case(slug));
+    THEME_GEN.fetch_add(1, Ordering::Release);
 }
 
 pub fn load_custom_themes_from_dir(dir: &Path) -> Vec<ThemeEntry> {
@@ -1007,6 +1038,11 @@ pub fn load_custom_themes_from_dir(dir: &Path) -> Vec<ThemeEntry> {
         let Ok(slug) = validate_custom_theme_slug(stem) else {
             continue;
         };
+        // Require canonical lowercase filename matching `save_custom_theme_in`/`delete_custom_theme_in`
+        // so case-sensitive filesystems never produce duplicate or undeletable zombie entries.
+        if stem != slug {
+            continue;
+        }
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
@@ -1021,6 +1057,7 @@ pub fn load_custom_themes_from_dir(dir: &Path) -> Vec<ThemeEntry> {
         }
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries.dedup_by(|a, b| a.name == b.name);
     entries
 }
 
@@ -1133,21 +1170,33 @@ pub fn serialize_custom_theme_toml(spec: &CustomThemeSpec) -> String {
 
 /// Parses a custom theme TOML file (`label`, `tagline`, `extends`, and `[colors]`).
 pub fn parse_custom_theme_toml(slug: &str, raw: &str) -> Result<ThemeEntry, String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Root,
+        Colors,
+        Other,
+    }
+
     let slug = validate_custom_theme_slug(slug)?;
     let mut label = slug.clone();
     let mut tagline = String::new();
     let mut extends = "dark".to_string();
     let mut overrides: Vec<(ThemeToken, Color)> = Vec::new();
-    let mut in_colors = false;
+    let mut section = Section::Root;
 
     for raw_line in raw.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let section = line[1..line.len() - 1].trim();
-            in_colors = section.eq_ignore_ascii_case("colors");
+        let header = strip_toml_inline_comment(line);
+        if header.starts_with('[') && header.ends_with(']') {
+            let name = header[1..header.len() - 1].trim();
+            section = if name.eq_ignore_ascii_case("colors") {
+                Section::Colors
+            } else {
+                Section::Other
+            };
             continue;
         }
         let Some((k, v)) = line.split_once('=') else {
@@ -1158,19 +1207,37 @@ pub fn parse_custom_theme_toml(slug: &str, raw: &str) -> Result<ThemeEntry, Stri
         let Some(val) = unquote_toml_str(val_raw) else {
             continue;
         };
-        if !in_colors {
-            match key {
-                "label" if !val.trim().is_empty() => label = val.trim().to_string(),
-                "tagline" => tagline = val.trim().to_string(),
-                "extends" | "base" if resolve_named_theme(&val).is_some() => {
-                    extends = resolve_named_theme(&val).unwrap().0.to_string();
+        match section {
+            Section::Root => match key {
+                "label" => {
+                    let clean = super::format::sanitize_terminal_text(&val)
+                        .trim()
+                        .to_string();
+                    if !clean.is_empty() {
+                        label = clean;
+                    }
+                }
+                "tagline" => {
+                    tagline = super::format::sanitize_terminal_text(&val)
+                        .trim()
+                        .to_string();
+                }
+                "extends" | "base" => {
+                    if let Some((canonical, _)) = resolve_named_theme(&val) {
+                        extends = canonical.to_string();
+                    }
                 }
                 _ => {}
+            },
+            Section::Colors => {
+                if let Some(meta) = THEME_TOKENS.iter().find(|m| m.key == key)
+                    && let Some(color) = parse_color(&val)
+                    && (color != Color::Reset || meta.allows_reset)
+                {
+                    overrides.push((meta.token, color));
+                }
             }
-        } else if let Some(meta) = THEME_TOKENS.iter().find(|m| m.key == key)
-            && let Some(color) = parse_color(&val)
-        {
-            overrides.push((meta.token, color));
+            Section::Other => {}
         }
     }
 

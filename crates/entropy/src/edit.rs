@@ -1985,9 +1985,13 @@ pub fn preview_edit_or_write(
             } else {
                 new_content.to_string()
             };
-            if let Some(cache) = virtual_files
-                && (final_text.len() as u64) <= max_file_bytes
-            {
+            if (final_text.len() as u64) > max_file_bytes {
+                if let Some(cache) = virtual_files {
+                    cache.remove(&cache_key);
+                }
+                return None;
+            }
+            if let Some(cache) = virtual_files {
                 cache.insert(cache_key, final_text.clone());
             }
             Some(EditPreview {
@@ -2001,7 +2005,19 @@ pub fn preview_edit_or_write(
         }
         "edit" => {
             let base_text = existing.as_deref().unwrap_or("");
-            if let Some(edits_arr) = args.get("edits").and_then(Value::as_array) {
+            let has_single_old = args
+                .get("old_string")
+                .and_then(Value::as_str)
+                .is_some();
+            let has_single_start_ref = args
+                .get("start_ref")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if let Some(edits_arr) = args
+                .get("edits")
+                .and_then(Value::as_array)
+                .filter(|arr| !((has_single_old || has_single_start_ref) && arr.is_empty()))
+            {
                 let is_hashline_batch = edits_arr
                     .first()
                     .and_then(Value::as_object)
@@ -2015,9 +2031,13 @@ pub fn preview_edit_or_write(
                         return None;
                     }
                     let outcome = apply_hashline_edits(rel_path, base_text, &specs).ok()?;
-                    if let Some(cache) = virtual_files
-                        && (outcome.updated.len() as u64) <= max_file_bytes
-                    {
+                    if (outcome.updated.len() as u64) > max_file_bytes {
+                        if let Some(cache) = virtual_files {
+                            cache.remove(&cache_key);
+                        }
+                        return None;
+                    }
+                    if let Some(cache) = virtual_files {
                         cache.insert(cache_key, outcome.updated.clone());
                     }
                     return Some(EditPreview {
@@ -2046,9 +2066,13 @@ pub fn preview_edit_or_write(
                     return None;
                 }
                 if let Ok(outcome) = apply_multi_edit(rel_path, base_text, &specs) {
-                    if let Some(cache) = virtual_files
-                        && (outcome.updated.len() as u64) <= max_file_bytes
-                    {
+                    if (outcome.updated.len() as u64) > max_file_bytes {
+                        if let Some(cache) = virtual_files {
+                            cache.remove(&cache_key);
+                        }
+                        return None;
+                    }
+                    if let Some(cache) = virtual_files {
                         cache.insert(cache_key, outcome.updated.clone());
                     }
                     return Some(EditPreview {
@@ -2070,7 +2094,9 @@ pub fn preview_edit_or_write(
                 });
             }
 
-            if let Some(start_ref) = args.get("start_ref").and_then(Value::as_str) {
+            if has_single_start_ref
+                && let Some(start_ref) = args.get("start_ref").and_then(Value::as_str)
+            {
                 let spec = HashlineEditSpec {
                     start_ref: start_ref.to_string(),
                     end_ref: args
@@ -2085,9 +2111,13 @@ pub fn preview_edit_or_write(
                     after: args.get("after").and_then(Value::as_bool).unwrap_or(false),
                 };
                 let outcome = apply_hashline_edits(rel_path, base_text, &[spec]).ok()?;
-                if let Some(cache) = virtual_files
-                    && (outcome.updated.len() as u64) <= max_file_bytes
-                {
+                if (outcome.updated.len() as u64) > max_file_bytes {
+                    if let Some(cache) = virtual_files {
+                        cache.remove(&cache_key);
+                    }
+                    return None;
+                }
+                if let Some(cache) = virtual_files {
                     cache.insert(cache_key, outcome.updated.clone());
                 }
                 return Some(EditPreview {
@@ -2107,9 +2137,13 @@ pub fn preview_edit_or_write(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if let Ok(outcome) = apply_edit(rel_path, base_text, old_s, new_s, replace_all) {
-                if let Some(cache) = virtual_files
-                    && (outcome.updated.len() as u64) <= max_file_bytes
-                {
+                if (outcome.updated.len() as u64) > max_file_bytes {
+                    if let Some(cache) = virtual_files {
+                        cache.remove(&cache_key);
+                    }
+                    return None;
+                }
+                if let Some(cache) = virtual_files {
                     cache.insert(cache_key, outcome.updated.clone());
                 }
                 Some(EditPreview {
@@ -2820,6 +2854,36 @@ mod tests {
         .unwrap();
         assert_eq!(p2.old_text.as_deref(), Some("hi\n"));
         assert_eq!(p2.new_text, "hey\n");
+
+        // Empty `edits: []` + blank `start_ref: ""` falls through to `old_string`/`new_string`, matching `Workspace::edit`.
+        let p3 = preview_edit_or_write(
+            &ws,
+            "edit",
+            &serde_json::json!({
+                "path": "a.txt",
+                "edits": [],
+                "start_ref": "  ",
+                "old_string": "hey",
+                "new_string": "yo"
+            }),
+            MAX_PREVIEW_FILE_BYTES,
+            Some(&mut virtual_files),
+        )
+        .unwrap();
+        assert_eq!(p3.new_text, "yo\n");
+
+        // Growing a cached virtual file past `max_file_bytes` fails closed and evicts the stale cache entry.
+        assert!(
+            preview_edit_or_write(
+                &ws,
+                "write",
+                &serde_json::json!({ "path": "a.txt", "content": "0123456789abcdef" }),
+                8,
+                Some(&mut virtual_files),
+            )
+            .is_none()
+        );
+        assert!(virtual_files.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
     }

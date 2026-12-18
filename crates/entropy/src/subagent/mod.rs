@@ -1163,8 +1163,10 @@ async fn run_subagent_loop_with_capabilities_inner(
         let mut intent_nudged = false;
         let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
         let mut pruned_epochs: usize = 0;
+        let mut last_turn: usize = 0;
 
         for step in 0..max_steps {
+            last_turn = step + 1;
             if *parent_cancel.borrow() {
                 return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
             }
@@ -1263,7 +1265,10 @@ async fn run_subagent_loop_with_capabilities_inner(
                 observer,
             );
             if let Some(u) = reply.usage {
-                let ctx_used = u.prompt_tokens.saturating_add(u.completion_tokens);
+                let ctx_used = u
+                    .prompt_tokens
+                    .saturating_add(u.completion_tokens)
+                    .max(u.total_tokens);
                 if let Some(chat) = child_chat.as_mut()
                     && let Some(meta) = chat.subagent.as_mut()
                 {
@@ -1867,7 +1872,7 @@ async fn run_subagent_loop_with_capabilities_inner(
         )
         .await;
 
-        let _ = context::apply_pruning_epoch_with_observed(
+        let (synth_prune_report, mut synth_est_prompt) = context::apply_pruning_epoch_with_observed(
             &system,
             &mut active,
             &tools,
@@ -1876,15 +1881,33 @@ async fn run_subagent_loop_with_capabilities_inner(
             Some(&calibrator),
             last_reported_prompt_tokens,
         );
+        if synth_prune_report.epoch_triggered {
+            pruned_epochs = pruned_epochs.saturating_add(1);
+            workspace.clear_read_cache();
+        }
         sync_prune_state(&mut child_chat, &prune_state);
         let synthesis_timeout = subagent_synthesis_timeout_for_endpoint(endpoint);
         let synth_deadline = synthesis_timeout.map(|d| tokio::time::Instant::now() + d);
+        let synth_turn = last_turn.saturating_add(1);
         let mut synth_tools: &[Value] = &tools;
         let mut disable_tool_calls = false;
         let synth_reply = {
             let mut overflow_retried = false;
             let mut no_tools_fallback_used = false;
             loop {
+                let adjusted_est = calibrator.adjust(synth_est_prompt);
+                if let Some(obs) = observer {
+                    obs.on_event(SubagentEvent::Context {
+                        id: req.id.clone(),
+                        context_tokens: adjusted_est,
+                        context_window: endpoint.context_window,
+                        estimated: true,
+                        max_tokens: sub_budget.max_tokens,
+                        max_steps,
+                        turn: synth_turn,
+                        pruned_epochs,
+                    });
+                }
                 let synth_res = tokio::select! {
                     biased;
                     _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
@@ -1906,7 +1929,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                         &active,
                         synth_tools,
                         disable_tool_calls,
-                        None,
+                        Some(adjusted_est),
                         observer,
                     ) => r,
                 };
@@ -1940,6 +1963,8 @@ async fn run_subagent_loop_with_capabilities_inner(
                                 disable_tool_calls = true;
                             } else {
                                 synth_tools = &[];
+                                synth_est_prompt =
+                                    context::estimate_request_tokens(&system, &active, synth_tools);
                             }
                             continue;
                         }
@@ -1950,7 +1975,11 @@ async fn run_subagent_loop_with_capabilities_inner(
                     {
                         overflow_retried = true;
                         if context::emergency_prune_tool_outputs(&mut active, &mut prune_state) > 0 {
+                            pruned_epochs = pruned_epochs.saturating_add(1);
+                            workspace.clear_read_cache();
                             sync_prune_state(&mut child_chat, &prune_state);
+                            synth_est_prompt =
+                                context::estimate_request_tokens(&system, &active, synth_tools);
                             continue;
                         }
                         if let Some((salvaged, patch, clean_diff)) =
@@ -2004,6 +2033,29 @@ async fn run_subagent_loop_with_capabilities_inner(
             &mut has_usage,
             observer,
         );
+        if let Some(u) = synth_reply.usage {
+            let ctx_used = u
+                .prompt_tokens
+                .saturating_add(u.completion_tokens)
+                .max(u.total_tokens);
+            if let Some(chat) = child_chat.as_mut()
+                && let Some(meta) = chat.subagent.as_mut()
+            {
+                meta.last_context_tokens = Some(ctx_used);
+            }
+            if let Some(obs) = observer {
+                obs.on_event(SubagentEvent::Context {
+                    id: req.id.clone(),
+                    context_tokens: ctx_used,
+                    context_window: endpoint.context_window,
+                    estimated: false,
+                    max_tokens: sub_budget.max_tokens,
+                    max_steps,
+                    turn: synth_turn,
+                    pruned_epochs,
+                });
+            }
+        }
         // Synthesis does not execute tool calls; omit any tool_calls so resuming this child
         // chat never starts after an unanswered assistant tool-call message.
         let mut synth_msg = build_assistant_message(&synth_reply, wire, false);
@@ -3344,18 +3396,36 @@ async fn stream_subagent_reply_with_options(
     precomputed_prompt_tokens: Option<u64>,
     observer: Option<&dyn SubagentObserver>,
 ) -> anyhow::Result<StreamReply> {
+    const MAX_SUBAGENT_LIVE_BYTES: usize = 64 * 1024;
+    fn tail_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+        if s.len() <= max_bytes {
+            return s;
+        }
+        let mut start = s.len() - max_bytes;
+        while start < s.len() && !s.is_char_boundary(start) {
+            start += 1;
+        }
+        &s[start..]
+    }
+
+    let mut last_content_len = 0usize;
+    let mut last_reasoning_len = 0usize;
     let mut on_delta = |content: &str, reasoning: &str| {
         if let Some(obs) = observer {
-            if !reasoning.is_empty() {
+            // Only emit the channel that actually changed (including a reset back to empty on
+            // stream retry) and cap to the trailing 64 KiB before cloning into the event channel.
+            if reasoning.len() != last_reasoning_len {
+                last_reasoning_len = reasoning.len();
                 obs.on_event(SubagentEvent::LiveThinking {
                     id: sub_id.to_string(),
-                    text: reasoning.to_string(),
+                    text: tail_utf8_bytes(reasoning, MAX_SUBAGENT_LIVE_BYTES).to_string(),
                 });
             }
-            if !content.is_empty() {
+            if content.len() != last_content_len {
+                last_content_len = content.len();
                 obs.on_event(SubagentEvent::LiveText {
                     id: sub_id.to_string(),
-                    text: content.to_string(),
+                    text: tail_utf8_bytes(content, MAX_SUBAGENT_LIVE_BYTES).to_string(),
                 });
             }
         }

@@ -365,10 +365,12 @@ async fn main() -> anyhow::Result<()> {
         let show_progress = cli.output != OutputFormat::Jsonl;
         let stderr_tty = std::io::stderr().is_terminal();
         let dl_started = std::sync::Mutex::new(None::<Instant>);
+        let last_non_tty_milestone = std::sync::Mutex::new((None::<u64>, None::<Instant>));
         let outcome = if show_progress {
             let res = entropy::perform_update_with_progress(&opts, |progress| {
                 use std::io::Write as _;
                 let mut err = std::io::stderr();
+                let mut should_print_non_tty = true;
                 let line = match progress {
                     entropy::UpdateProgress::FetchingMetadata { target } => match target {
                         Some(t) => format!("[1/5] Checking release {t}..."),
@@ -394,6 +396,17 @@ async fn main() -> anyhow::Result<()> {
                         let dl_mb = downloaded_bytes as f64 / 1_048_576.0;
                         if let Some(total) = total_bytes.filter(|&t| t > 0) {
                             let pct = ((downloaded_bytes.saturating_mul(100)) / total).min(100);
+                            if !stderr_tty {
+                                let bucket = pct / 25;
+                                let mut m = last_non_tty_milestone
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if m.0 == Some(bucket) {
+                                    should_print_non_tty = false;
+                                } else {
+                                    m.0 = Some(bucket);
+                                }
+                            }
                             let filled = ((pct as usize) * 20) / 100;
                             let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
                             let tot_mb = total as f64 / 1_048_576.0;
@@ -401,6 +414,19 @@ async fn main() -> anyhow::Result<()> {
                                 "[3/5] Downloading {tag} [{bar}] {pct:>3}% ({dl_mb:.1}/{tot_mb:.1} MB{speed})"
                             )
                         } else {
+                            if !stderr_tty {
+                                let mut m = last_non_tty_milestone
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let now = Instant::now();
+                                if m.1.is_some_and(|prev| now.duration_since(prev) < Duration::from_secs(2))
+                                    && downloaded_bytes > 0
+                                {
+                                    should_print_non_tty = false;
+                                } else {
+                                    m.1 = Some(now);
+                                }
+                            }
                             format!("[3/5] Downloading {tag} ({dl_mb:.1} MB{speed})")
                         }
                     }
@@ -412,9 +438,15 @@ async fn main() -> anyhow::Result<()> {
                     }
                 };
                 if stderr_tty {
-                    let _ = write!(err, "\r\x1b[2K{line}");
+                    let rendered = crossterm::terminal::size()
+                        .ok()
+                        .map(|(w, _)| w.saturating_sub(1) as usize)
+                        .filter(|&max_cols| max_cols > 0)
+                        .map(|max_cols| ui::format::truncate_display(&line, max_cols))
+                        .unwrap_or(line);
+                    let _ = write!(err, "\r\x1b[2K{rendered}");
                     let _ = err.flush();
-                } else {
+                } else if should_print_non_tty {
                     let _ = writeln!(err, "{line}");
                 }
             })
@@ -2034,6 +2066,7 @@ async fn tui_event_loop<W: io::Write>(
                                 entropy::SubagentEvent::LiveText { .. }
                                     | entropy::SubagentEvent::LiveThinking { .. },
                             )
+                            | TuiEvent::UpdateProgress(entropy::UpdateProgress::Downloading { .. })
                     )
                 };
                 if !is_streaming_chunk(&ev) {

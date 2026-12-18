@@ -537,12 +537,21 @@ impl PathResolver {
 
     /// `path` (relative to the main folder unless absolute) with symlinks resolved, if the
     /// project lets the agent use it so.
-    fn relative_path_hint(&self, raw_path: &str) -> Option<String> {
+    fn relative_path_hint(&self, raw_path: &str, access: Access) -> Option<String> {
         let trimmed = raw_path.trim();
-        if !trimmed.starts_with('/') {
+        let has_leading_sep = if cfg!(windows) {
+            trimmed.starts_with('/') || (trimmed.starts_with('\\') && !trimmed.starts_with(r"\\"))
+        } else {
+            trimmed.starts_with('/')
+        };
+        if !has_leading_sep {
             return None;
         }
-        let rel = trimmed.trim_start_matches('/');
+        let rel = if cfg!(windows) {
+            trimmed.trim_start_matches(['/', '\\'])
+        } else {
+            trimmed.trim_start_matches('/')
+        };
         if rel.is_empty() {
             return None;
         }
@@ -551,7 +560,15 @@ impl PathResolver {
         if !candidate_real.exists() {
             return None;
         }
-        if !self.folders.iter().any(|f| candidate_real.starts_with(&f.path)) {
+        let folder = self
+            .folders
+            .iter()
+            .filter(|f| candidate_real.starts_with(&f.path))
+            .max_by_key(|f| f.path.as_os_str().len())?;
+        if access == Access::Write && !folder.writable {
+            return None;
+        }
+        if !candidate_real.starts_with(self.main()) {
             return None;
         }
         Some(self.show(&candidate_real))
@@ -596,7 +613,7 @@ impl PathResolver {
             .max_by_key(|f| f.path.as_os_str().len())
             .ok_or_else(|| {
                 let mut msg = format!("{} is outside the project's folders", real.display());
-                if let Some(hint) = self.relative_path_hint(raw_path) {
+                if let Some(hint) = self.relative_path_hint(raw_path, access) {
                     msg.push_str(&format!(" (did you mean relative path '{hint}'?)"));
                 }
                 msg
@@ -3474,14 +3491,22 @@ impl Workspace {
                         format!("{}ms", idle_timeout.as_millis())
                     };
                     let mut msg = if self.bash_only {
-                        if let Some(p) = pid {
+                        if !runner.is_sandboxed()
+                            && let Some(p) = pid
+                        {
+                            #[cfg(windows)]
+                            let kill_hint = format!("`taskkill /T /F /PID {p}`");
+                            #[cfg(not(windows))]
+                            let kill_hint = format!(
+                                "`kill -- -{p}` (avoid `pkill -f`, which can match this agent)"
+                            );
                             format!(
                                 "Command emitted no output for {wait_label} and was moved to background as `{bg_id}` (pid {p}, still running).\n\
-                                 If it may be hung or in an infinite loop, stop it with `kill {p}` (avoid `pkill -f`, which can match this agent) and inspect the code."
+                                 If it may be hung or in an infinite loop, stop it with {kill_hint} and inspect the code."
                             )
                         } else {
                             format!(
-                                "Command emitted no output for {wait_label} and was moved to background as `{bg_id}` (still running).\n\
+                                "Command emitted no output for {wait_label} and was moved to background as `{bg_id}` ({pid_note}still running).\n\
                                  If it may be hung or in an infinite loop, inspect the code and retry with a shorter `timeout`."
                             )
                         }

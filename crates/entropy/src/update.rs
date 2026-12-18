@@ -814,6 +814,38 @@ pub async fn perform_update(options: &UpdateOptions) -> anyhow::Result<UpdateOut
     perform_update_with_progress(options, |_| {}).await
 }
 
+/// Resolves the running executable path while protecting against Linux `/proc/self/exe` returning
+/// `"<path> (deleted)"` after an in-process atomic replacement (e.g. running `/update` twice in the
+/// same TUI session without restarting).
+fn resolve_live_executable_path(raw: PathBuf) -> anyhow::Result<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(&raw) {
+        return Ok(strip_windows_verbatim_path(canon));
+    }
+    if let Some(s) = raw.to_str()
+        && let Some(stripped) = s.strip_suffix(" (deleted)")
+    {
+        let candidate = PathBuf::from(stripped);
+        if let Ok(canon) = std::fs::canonicalize(&candidate) {
+            return Ok(strip_windows_verbatim_path(canon));
+        }
+        bail!(
+            "current executable path `{s}` points to an unlinked binary and `{stripped}` no longer exists; restart entropy before updating again"
+        );
+    }
+    Ok(strip_windows_verbatim_path(raw))
+}
+
+fn current_executable_path() -> anyhow::Result<PathBuf> {
+    static CACHED_STARTUP_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(cached) = CACHED_STARTUP_EXE.get() {
+        return resolve_live_executable_path(cached.clone());
+    }
+    let raw = std::env::current_exe().context("couldn't determine current entropy executable path")?;
+    let resolved = resolve_live_executable_path(raw)?;
+    let _ = CACHED_STARTUP_EXE.set(resolved.clone());
+    Ok(resolved)
+}
+
 /// Same as [`perform_update`], reporting live phase and byte-level download progress via
 /// `on_progress`.
 pub async fn perform_update_with_progress<F>(
@@ -823,7 +855,7 @@ pub async fn perform_update_with_progress<F>(
 where
     F: FnMut(UpdateProgress) + Send,
 {
-    let exe = std::env::current_exe().context("couldn't determine current entropy executable path")?;
+    let exe = current_executable_path()?;
     let target = ReleaseTarget::current().ok_or_else(|| {
         anyhow::anyhow!(
             "no prebuilt release binary is published for {}/{}; update with: {}",
@@ -927,14 +959,12 @@ where
 
     let exe_owned = exe_path.to_path_buf();
     let (resolved_exe, install_method) = tokio::task::spawn_blocking(move || {
-        let resolved = std::fs::canonicalize(&exe_owned)
-            .map(strip_windows_verbatim_path)
-            .unwrap_or(exe_owned);
+        let resolved = resolve_live_executable_path(exe_owned)?;
         let method = detect_install_method_from_path(&resolved);
-        (resolved, method)
+        Ok::<_, anyhow::Error>((resolved, method))
     })
     .await
-    .map_err(|e| anyhow::anyhow!("executable path resolution failed: {e}"))?;
+    .map_err(|e| anyhow::anyhow!("executable path resolution failed: {e}"))??;
     if !options.force
         && matches!(install_method, InstallMethod::Homebrew | InstallMethod::DevBuild)
     {
@@ -1044,9 +1074,7 @@ where
                 .write_all(&chunk)
                 .await
                 .context("failed writing downloaded archive to staging directory")?;
-            if total_bytes.saturating_sub(last_emit_bytes) >= 64 * 1024
-                || last_emit_at.elapsed() >= Duration::from_millis(60)
-            {
+            if last_emit_at.elapsed() >= Duration::from_millis(60) {
                 on_progress(UpdateProgress::Downloading {
                     tag: latest_tag.clone(),
                     archive_name: archive_name.clone(),
@@ -1091,6 +1119,9 @@ where
     let stage_dir_for_extract = stage_dir.clone();
 
     let extract_res = tokio::task::spawn_blocking(move || {
+        // Move `stage_guard` into the blocking thread so cancelling the async caller never
+        // races to delete the staging directory while extraction is still reading/writing it.
+        let _stage_guard = stage_guard;
         extract_and_replace_binary(
             &stage_dir_for_extract,
             &archive_file,
@@ -1102,7 +1133,6 @@ where
     })
     .await
     .context("updater extraction task panicked")?;
-    drop(stage_guard);
     extract_res?;
 
     // Best-effort silent `--version` warm-up on the newly installed executable so OS-level
@@ -2069,5 +2099,20 @@ mod tests {
             warmup_installed_binary(&script).await;
             assert_eq!(std::fs::read_to_string(&marker).unwrap(), "--version");
         }
+    }
+
+    #[test]
+    fn resolve_live_executable_path_handles_linux_deleted_suffix() {
+        let tmp = create_unique_staging_dir("entropy-deleted-exe-test").unwrap();
+        let _guard = StagingDirGuard(tmp.clone());
+        let real_exe = tmp.join("entropy");
+        std::fs::write(&real_exe, b"bin").unwrap();
+
+        let deleted_view = PathBuf::from(format!("{} (deleted)", real_exe.display()));
+        let resolved = resolve_live_executable_path(deleted_view).unwrap();
+        assert_eq!(resolved, strip_windows_verbatim_path(std::fs::canonicalize(&real_exe).unwrap()));
+
+        let missing_deleted = PathBuf::from(format!("{} (deleted)", tmp.join("gone").display()));
+        assert!(resolve_live_executable_path(missing_deleted).is_err());
     }
 }

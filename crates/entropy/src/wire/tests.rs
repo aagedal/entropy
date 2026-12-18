@@ -5084,11 +5084,34 @@ fn apply_local_default_max_tokens_caps_local_openai_and_preserves_overrides() {
     apply_local_default_max_tokens(&mut cloud_body, &cloud_ep, WireProtocol::OpenAiCompletions, Some(90_000));
     assert!(cloud_body.get("max_tokens").is_none());
 
-    // Explicit user extra_body override applied afterwards still wins.
+    // Explicit user extra_body override applied BEFORE local default prevents dual-field conflicts.
     let mut custom_ep = local_ep.clone();
     custom_ep.request_overrides.extra_body.insert("max_tokens".into(), json!(8_192));
     let mut overridden = json!({ "model": "qwen4-35b-a3b", "messages": [] });
-    apply_local_default_max_tokens(&mut overridden, &custom_ep, WireProtocol::OpenAiCompletions, Some(90_000));
     apply_endpoint_request_overrides(&mut overridden, &custom_ep, WireProtocol::OpenAiCompletions);
+    apply_local_default_max_tokens(&mut overridden, &custom_ep, WireProtocol::OpenAiCompletions, Some(90_000));
     assert_eq!(overridden["max_tokens"], json!(8_192));
+
+    // User `max_completion_tokens` or `n_predict` must NOT get a conflicting `max_tokens` injected.
+    let mut mct_ep = local_ep.clone();
+    mct_ep.request_overrides.extra_body.insert("max_completion_tokens".into(), json!(4_096));
+    let mut mct_body = json!({ "model": "qwen4-35b-a3b", "messages": [] });
+    apply_endpoint_request_overrides(&mut mct_body, &mct_ep, WireProtocol::OpenAiCompletions);
+    apply_local_default_max_tokens(&mut mct_body, &mct_ep, WireProtocol::OpenAiCompletions, Some(90_000));
+    assert_eq!(mct_body["max_completion_tokens"], json!(4_096));
+    assert!(mct_body.get("max_tokens").is_none());
+
+    let mut np_ep = local_ep.clone();
+    np_ep.request_overrides.extra_body.insert("n_predict".into(), json!(4_096));
+    let mut np_body = json!({ "model": "qwen4-35b-a3b", "messages": [] });
+    apply_endpoint_request_overrides(&mut np_body, &np_ep, WireProtocol::OpenAiCompletions);
+    apply_local_default_max_tokens(&mut np_body, &np_ep, WireProtocol::OpenAiCompletions, Some(90_000));
+    assert_eq!(np_body["n_predict"], json!(4_096));
+    assert!(np_body.get("max_tokens").is_none());
+
+    // Local OpenAI Responses servers also receive a bounded default `max_output_tokens`.
+    let mut resp_body = json!({ "model": "qwen4-35b-a3b", "input": [] });
+    apply_local_default_max_tokens(&mut resp_body, &local_ep, WireProtocol::OpenAiResponses, Some(90_000));
+    assert_eq!(resp_body["max_output_tokens"], json!(LOCAL_OPENAI_DEFAULT_MAX_TOKENS));
+    assert!(resp_body.get("max_tokens").is_none());
 }

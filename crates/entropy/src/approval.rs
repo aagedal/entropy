@@ -3014,7 +3014,12 @@ fn is_readonly_git_branch_args(branch_args: &[String]) -> bool {
 /// `npx --no-install <tool>`) so the underlying tool's flag/path guards apply identically.
 fn unwrap_builtin_verify_wrapper(tokens: &[String]) -> Option<(&str, &[String])> {
     let first = tokens.first()?.as_str();
-    match (first, tokens.get(1).map(String::as_str), tokens.get(2).map(String::as_str)) {
+    let first_base = normalize_cmd_basename(first);
+    match (
+        first_base.as_str(),
+        tokens.get(1).map(String::as_str),
+        tokens.get(2).map(String::as_str),
+    ) {
         ("python3", Some("-m"), Some(tool))
         | ("uv", Some("run"), Some(tool))
         | ("npx", Some("--no-install"), Some(tool)) => Some((tool, &tokens[3..])),
@@ -3097,10 +3102,115 @@ fn has_external_or_traversal_arg(command: &str, args: &[String]) -> bool {
 }
 
 fn split_shell_segments_checked(input: &str) -> (Vec<String>, bool) {
+    split_shell_segments_checked_for_platform(input, cfg!(windows))
+}
+
+fn split_shell_segments_checked_for_platform(input: &str, windows_cmd: bool) -> (Vec<String>, bool) {
     let mut out = Vec::new();
     let mut depth_exceeded = false;
-    split_shell_segments_into(input, 0, &mut out, &mut depth_exceeded);
+    split_shell_segments_into(input, 0, windows_cmd, &mut out, &mut depth_exceeded);
+    if windows_cmd {
+        // Also merge POSIX-parsed segments so POSIX line continuations (`r\\\nm -rf /`) and
+        // Git-Bash/MSYS-style commands remain hard-denied on Windows without false-positiving on
+        // legitimate `cmd.exe` trailing-backslash paths like `echo "C:\dir\"`.
+        let mut posix_out = Vec::new();
+        let mut _posix_depth = false;
+        split_shell_segments_into(input, 0, false, &mut posix_out, &mut _posix_depth);
+        for seg in posix_out {
+            if !out.contains(&seg) {
+                out.push(seg);
+            }
+        }
+    }
+    let mut extra = Vec::new();
+    for seg in &out {
+        if let Some(excised) = excise_non_path_param_expansions(seg)
+            && excised != *seg
+        {
+            extra.push(excised);
+        }
+    }
+    out.extend(extra);
     (out, depth_exceeded)
+}
+
+/// Returns a copy of `seg` with unquoted/double-quoted `${...}` parameter expansions excised when
+/// they do not start a path prefix like `${TMPDIR}/...`. Prevents unset parameter expansions
+/// (`r${x}m -rf /`, `su${x}do id`, `rm -${x}rf /`, `rm -rf /${x}`) from defeating hard-deny rules
+/// without flagging safe `${TMPDIR}/var` paths.
+fn excise_non_path_param_expansions(seg: &str) -> Option<String> {
+    if !seg.contains("${") {
+        return None;
+    }
+    let bytes = seg.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut changed = false;
+
+    while i < len {
+        let b = bytes[i];
+        if escaped {
+            let ch = seg[i..].chars().next()?;
+            out.push(ch);
+            escaped = false;
+            i += ch.len_utf8();
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            let ch = seg[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            out.push('\\');
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = true;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = !in_double;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'$'
+            && i + 1 < len
+            && bytes[i + 1] == b'{'
+            && let ScanParenResult::Closed(end_j) =
+                scan_dollar_brace_end(seg, i + 2, 0, in_double, None)
+        {
+            let at_token_start = i == 0
+                || bytes[i - 1].is_ascii_whitespace()
+                || (in_double
+                    && i >= 1
+                    && bytes[i - 1] == b'"'
+                    && (i == 1 || bytes[i - 2].is_ascii_whitespace()));
+            let followed_by_slash = end_j < len && bytes[end_j] == b'/';
+            if !(at_token_start && followed_by_slash) {
+                changed = true;
+                i = end_j;
+                continue;
+            }
+        }
+        let ch = seg[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    changed.then_some(out)
 }
 
 /// Applies POSIX 2.6.3 backtick backslash-unescaping (`\$`, `` \` ``, `\\`, and inside double
@@ -3864,6 +3974,7 @@ fn scan_dollar_paren_end(input: &str, inner_start: usize, depth: usize) -> ScanP
 fn split_shell_segments_into(
     input: &str,
     depth: usize,
+    windows_cmd: bool,
     out: &mut Vec<String>,
     depth_exceeded: &mut bool,
 ) {
@@ -3936,7 +4047,7 @@ fn split_shell_segments_into(
             continue;
         }
         if in_double {
-            if b == b'\\' {
+            if b == b'\\' && !windows_cmd {
                 escaped = true;
                 i += 1;
                 continue;
@@ -3944,6 +4055,14 @@ fn split_shell_segments_into(
             if b == b'"' {
                 in_double = false;
                 i += 1;
+                continue;
+            }
+            if windows_cmd && matches!(b, b'\n' | b'\r') {
+                // `cmd.exe` terminates command lines on CR/LF even inside quotes.
+                in_double = false;
+                flush_segment(seg_start, i, &mut seg_buf, out);
+                i += 1;
+                seg_start = i;
                 continue;
             }
             // Track nested `${...}` parameter expansions inside double quotes so inner `"..."`
@@ -4118,7 +4237,9 @@ fn split_shell_segments_into(
 
         match b {
             b'\\' => {
-                escaped = true;
+                if !windows_cmd {
+                    escaped = true;
+                }
                 i += 1;
             }
             b'\'' => {
@@ -4330,7 +4451,7 @@ fn split_shell_segments_into(
         *depth_exceeded = true;
     }
     for sub in &embedded {
-        split_shell_segments_into(sub, depth + 1, out, depth_exceeded);
+        split_shell_segments_into(sub, depth + 1, windows_cmd, out, depth_exceeded);
     }
 }
 
@@ -4691,7 +4812,7 @@ fn is_critical_system_target_single(raw: &str) -> bool {
         match parts.as_slice() {
             [] => true,
             [top] => {
-                top.starts_with(['*', '?', '['])
+                top.starts_with(['*', '?', '[', '$'])
                     || CRITICAL_TOP_LEVEL_DIRS
                         .iter()
                         .any(|d| top.eq_ignore_ascii_case(d))
@@ -5081,7 +5202,7 @@ fn xargs_command_start(orig_tokens: &[String]) -> Option<usize> {
         // Note: GNU xargs `-e`, `-i`, `-l`, `--eof`, `--replace`, and `--max-lines` take
         // `optional_argument` (value must be attached, e.g. `-i{}` or `--replace={}`), so they
         // NEVER consume a separate following argv token — the next token is the wrapped command.
-        let takes_val = bundled_short_flag_consumes_next(tok, b"0prtxo", b"adEIJLnPRs")
+        let takes_val = bundled_short_flag_consumes_next(tok, b"0prtxo", b"adEIJLnPRsS")
             || matches!(
                 tok,
                 "--arg-file"
@@ -7737,6 +7858,110 @@ mod tests {
                 false,
             ),
             ApprovalDecision::Ask
+        );
+    }
+
+    #[test]
+    fn hardens_xargs_bsd_s_verify_wrapper_paths_windows_cmd_backslashes_and_param_splicing() {
+        let rules = ApprovalRules {
+            allow_trusted_verify: true,
+            ..ApprovalRules::default()
+        };
+
+        // macOS/BSD `xargs -S <replsize>` must consume its argument and catch wrapped commands.
+        for cmd in [
+            "echo / | xargs -S 1024 rm -rf",
+            "echo x | xargs -S 255 sudo id",
+            "r${x}m -rf /",
+            "su${x}do id",
+            "rm -${x}rf /",
+            "rm -rf /$x",
+            "rm -rf /${x}",
+        ] {
+            let decision = rules.evaluate(
+                "bash",
+                &bash_args(cmd),
+                ApprovalPolicy::Never,
+                None,
+                &[],
+                &[],
+                false,
+            );
+            assert!(
+                matches!(decision, ApprovalDecision::Deny { .. }),
+                "expected hard deny for `{cmd}`, got {decision:?}"
+            );
+        }
+
+        // Legitimate `${TMPDIR}/var` path must NOT be falsely hard-denied.
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args("rm -rf ${TMPDIR}/var"),
+                ApprovalPolicy::Never,
+                None,
+                &[],
+                &[],
+                false,
+            ),
+            ApprovalDecision::Allow
+        );
+
+        // Verify wrappers with `.exe` or full paths must still enforce underlying flag guards.
+        let session_allow = vec![
+            "uv.exe run pytest".to_string(),
+            "/opt/homebrew/bin/uv run ruff".to_string(),
+        ];
+        for risky in [
+            "uv.exe run pytest -c evil.ini",
+            "/opt/homebrew/bin/uv run ruff check --config evil.toml .",
+        ] {
+            assert_eq!(
+                rules.evaluate(
+                    "bash",
+                    &bash_args(risky),
+                    ApprovalPolicy::Commands,
+                    None,
+                    &session_allow,
+                    &[],
+                    false,
+                ),
+                ApprovalDecision::Ask,
+                "expected Ask for wrapped verify binary with risky flag: `{risky}`"
+            );
+        }
+
+        // Windows `cmd.exe` does NOT treat `\` as escaping `"` or `&`.
+        let (win_segs_1, win_depth_1) =
+            split_shell_segments_checked_for_platform(r"echo C:\dir\& git.exe push --force", true);
+        assert!(!win_depth_1);
+        assert!(
+            win_segs_1.iter().any(|s| s.contains("git.exe push --force")),
+            "expected cmd.exe split after trailing backslash before &: {win_segs_1:?}"
+        );
+        let (win_segs_2, win_depth_2) = split_shell_segments_checked_for_platform(
+            r#"echo "C:\dir\" & git.exe push --force & echo ""#,
+            true,
+        );
+        assert!(win_depth_2, "trailing unmatched quote should also fail closed");
+        assert!(
+            win_segs_2.iter().any(|s| s.contains("git.exe push --force")),
+            "expected cmd.exe split after backslash-before-quote: {win_segs_2:?}"
+        );
+        let (win_segs_3, win_depth_3) = split_shell_segments_checked_for_platform(
+            r#"echo "C:\dir\" & git.exe push --force & echo """#,
+            true,
+        );
+        assert!(!win_depth_3);
+        assert!(
+            win_segs_3.iter().any(|s| s.contains("git.exe push --force")),
+            "expected balanced cmd.exe split after backslash-before-quote: {win_segs_3:?}"
+        );
+        // POSIX backslash-newline line continuations must still be preserved under Windows mode.
+        let (win_cont_segs, _) = split_shell_segments_checked_for_platform("r\\\nm -rf /", true);
+        assert!(
+            win_cont_segs.iter().any(|s| s == "r\\\nm -rf /"),
+            "expected POSIX line-continuation segment retained under Windows mode: {win_cont_segs:?}"
         );
     }
 }

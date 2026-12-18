@@ -1682,10 +1682,10 @@ class ContextBenchTests(unittest.TestCase):
             ),
         )
         self.assertIn("took 100 steps without finishing", ent_err or "")
-        # Claude JSON stdout error is captured when stderr only has unrecognized_model noise.
+        # Claude JSON stdout error is captured even when stderr has non-error progress lines.
         claude_err = run_bench.extract_sanitized_exit_error(
             exit_code=1,
-            stderr_text='[claude-code:unrecognized_model] {"model":"qwen3.5-9b"}\n',
+            stderr_text='[claude-code:unrecognized_model] {"model":"qwen3.5-9b"}\n→ Read src/main.rs\n',
             stdout_text='{"type":"result","result":"Prompt is too long"}\n',
         )
         self.assertEqual(claude_err, "Prompt is too long")

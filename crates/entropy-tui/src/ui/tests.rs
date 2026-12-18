@@ -1268,6 +1268,7 @@ fn inline_scrollback_skips_completed_calls_diff_wrap_keeps_tail_and_code_highlig
     );
 
     // 4. Runtime `/theme` switcher bumps theme generation and restores cleanly.
+    let _theme_guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let before_gen = super::theme_generation();
     let prev_name = super::active_theme_name();
     assert_eq!(super::set_theme_by_name("light").unwrap(), "light");
@@ -1381,6 +1382,7 @@ fn theme_picker_live_previews_reverts_on_esc_and_commits_on_enter() {
         chat,
     );
 
+    let _theme_guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev = super::active_theme_name();
     let _ = super::set_theme_by_name("dark");
     let (tx, _rx) = mpsc::unbounded_channel();
@@ -3073,6 +3075,7 @@ fn theme_only_invalidation_preserves_line_counts_and_renders_only_visible_messag
 
     // Switching theme bumps `theme_gen` without changing geometry: offscreen messages must stay
     // lazily evicted while only the bottom visible viewport messages are re-rendered.
+    let _theme_guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev_theme = active_theme_name();
     let other_theme = if prev_theme == "nord" { "catppuccin" } else { "nord" };
     assert!(set_theme_by_name(other_theme).is_ok());
@@ -3340,9 +3343,12 @@ fn custom_theme_toml_round_trip_and_slug_validation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn theme_editor_live_previews_edits_pastes_undoes_and_reverts_on_esc() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let _theme_guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev = super::active_theme_snapshot();
     let _ = super::set_theme_by_name("dark");
 
@@ -3398,6 +3404,221 @@ fn theme_editor_live_previews_edits_pastes_undoes_and_reverts_on_esc() {
         assert_eq!(super::active_theme_name(), "dark");
         assert_eq!(super::theme().accent, super::Theme::dark_truecolor().accent);
     }
+
+    super::apply_live_theme(prev.0, prev.1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn theme_editor_and_parser_review_regressions() {
+    use super::theme::{load_custom_themes_from_dir, parse_custom_theme_toml, validate_custom_theme_slug};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let _theme_guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = super::active_theme_snapshot();
+    let _ = super::set_theme_by_name("dark");
+
+    // 1. Validation rejects reserved `/theme create` subcommand & Windows reserved device names.
+    assert!(validate_custom_theme_slug("create").is_err());
+    assert!(validate_custom_theme_slug("con").is_err());
+    assert!(validate_custom_theme_slug("nul").is_err());
+
+    // 2. TOML parser handles `[colors] # comment`, ignores `[metadata]` keys, sanitizes ANSI
+    // escapes in `label`/`tagline`, and enforces `allows_reset` on non-resettable tokens.
+    let parsed = parse_custom_theme_toml(
+        "neon-test",
+        concat!(
+            "label = \"Neon\\u{001b}[31mLab\"\n",
+            "tagline = \"Clean\\nLine\"\n",
+            "extends = \"dark\"\n",
+            "[colors] # inline comment on section header\n",
+            "accent = \"#112233\"\n",
+            "user_bg = \"reset\"\n",
+            "ok = \"reset\"\n",
+            "[metadata]\n",
+            "label = \"SHOULD NOT OVERWRITE\"\n",
+        ),
+    )
+    .unwrap();
+    assert!(!parsed.label.contains('\x1b'));
+    assert!(!parsed.label.contains("SHOULD NOT OVERWRITE"));
+    assert_eq!(parsed.palette.accent, Color::Rgb(0x11, 0x22, 0x33));
+    assert_eq!(parsed.palette.user_bg, Color::Reset);
+    assert_ne!(parsed.palette.ok, Color::Reset);
+
+    // 3. Non-canonical filenames (e.g. `MyTheme.toml`) are ignored by `load_custom_themes_from_dir`.
+    let dir = std::env::temp_dir().join(format!("entropy-theme-canon-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("MyTheme.toml"), "label = \"Upper\"\n[colors]\naccent = \"#ABCDEF\"\n").unwrap();
+    assert!(load_custom_themes_from_dir(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 4. Narrow terminal (28x14) SavePrompt renders cleanly without panicking.
+    let root = std::env::temp_dir().join(format!("entropy-tui-theme-reg-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        Connection::pending(&crate::connect::ConnectionSpec::default()),
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new("p1"),
+    );
+    let _ = state.handle_slash_command("/theme new");
+    if let Some(Overlay::ThemeEditor(ref mut editor)) = state.overlay {
+        // 5. HSL ±1 nudging on dark token `#181C24` (Surfaces -> Modal Surface Bg) does not wedge.
+        let _ = editor.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        let start_hsl = editor.current_hsl();
+        for _ in 0..10 {
+            let _ = editor.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        }
+        assert_eq!(editor.current_hsl().0, (start_hsl.0 + 10) % 360);
+
+        // 6. HexEdit Esc reverts live draft; Enter records a single undo step even across intermediate valid prefixes.
+        let _ = editor.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        let before = editor.draft.accent;
+        let _ = editor.handle_key(KeyEvent::new(KeyCode::Char('#'), KeyModifiers::NONE));
+        let _ = editor.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in "#F00".chars() {
+            let _ = editor.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(editor.draft.accent, Color::Rgb(0xFF, 0x00, 0x00));
+        let _ = editor.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(editor.draft.accent, before);
+
+        let _ = editor.handle_key(KeyEvent::new(KeyCode::Char('#'), KeyModifiers::NONE));
+        let _ = editor.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in "#123456".chars() {
+            let _ = editor.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let _ = editor.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(editor.draft.accent, Color::Rgb(0x12, 0x34, 0x56));
+        let _ = editor.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(editor.draft.accent, before);
+
+        // Open SavePrompt and trigger validation error on narrow 28x14 terminal.
+        let _ = editor.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let _ = editor.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        let _ = editor.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    }
+    let mut narrow = Terminal::new(TestBackend::new(28, 14)).unwrap();
+    narrow.draw(|f| draw(f, &state)).unwrap();
+
+    // 7. Async `open_diff_overlay` reverts active ThemeEditor live preview instead of leaking it.
+    if let Some(Overlay::ThemeEditor(ref mut editor)) = state.overlay {
+        let _ = editor.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(editor.handle_paste("#AA11CC"));
+        assert_eq!(super::theme().accent, Color::Rgb(0xAA, 0x11, 0xCC));
+    }
+    state.open_diff_overlay("Diff".into(), vec!["+hi".into()], false, None);
+    assert_eq!(super::active_theme_name(), "dark");
+    assert_eq!(super::theme().accent, super::Theme::dark_truecolor().accent);
+
+    // 8. Sub-agent retry clears live buffers on estimated Context (same turn) and empty delta,
+    // and `load_persisted_subagents` preserves completed sub-agent budget/turn/pruned telemetry.
+    let parent_chat_id = state.chat.id.clone();
+    state.apply_event(crate::state::TuiEvent::Subagent(
+        entropy::SubagentEvent::Started {
+            id: "sub_reg".into(),
+            parent_chat: parent_chat_id.clone(),
+            child_chat: None,
+            role: "explorer".into(),
+            title: "Inspect repo".into(),
+            prompt: "inspect".into(),
+            model_label: "local".into(),
+        },
+    ));
+    state.apply_event(crate::state::TuiEvent::Subagent(
+        entropy::SubagentEvent::Context {
+            id: "sub_reg".into(),
+            context_tokens: 12_000,
+            context_window: 32_768,
+            estimated: true,
+            max_tokens: Some(80_000),
+            max_steps: 20,
+            turn: 1,
+            pruned_epochs: 1,
+        },
+    ));
+    state.apply_event(crate::state::TuiEvent::Subagent(
+        entropy::SubagentEvent::LiveThinking {
+            id: "sub_reg".into(),
+            text: "analyzing...".into(),
+        },
+    ));
+    assert!(state.active_subagents["sub_reg"].live_thinking.is_some());
+
+    // Empty delta (wire retry reset) clears live thinking and stream timer.
+    state.apply_event(crate::state::TuiEvent::Subagent(
+        entropy::SubagentEvent::LiveThinking {
+            id: "sub_reg".into(),
+            text: String::new(),
+        },
+    ));
+    assert!(state.active_subagents["sub_reg"].live_thinking.is_none());
+    assert_eq!(state.active_subagents["sub_reg"].live_stream_chars, 0);
+
+    // Overflow retry on the SAME turn (`turn: 1`, `estimated: true`) also clears live buffers.
+    state.apply_event(crate::state::TuiEvent::Subagent(
+        entropy::SubagentEvent::LiveText {
+            id: "sub_reg".into(),
+            text: "partial".into(),
+        },
+    ));
+    state.apply_event(crate::state::TuiEvent::Subagent(
+        entropy::SubagentEvent::Context {
+            id: "sub_reg".into(),
+            context_tokens: 8_000,
+            context_window: 32_768,
+            estimated: true,
+            max_tokens: Some(80_000),
+            max_steps: 20,
+            turn: 1,
+            pruned_epochs: 2,
+        },
+    ));
+    assert!(state.active_subagents["sub_reg"].live_text.is_none());
+    assert_eq!(state.active_subagents["sub_reg"].pruned_epochs, 2);
+
+    // Persisted child reload must preserve in-memory budget/step/turn/prune telemetry after completion.
+    let mut child = Chat::new("p1");
+    child.subagent = Some(entropy::SubagentMeta {
+        parent_chat: parent_chat_id,
+        call_id: "sub_reg".into(),
+        role: "explorer".into(),
+        mode: Some("read_only".into()),
+        model: "local".into(),
+        status: Some("done".into()),
+        elapsed_ms: Some(1500),
+        prompt_tokens: Some(9_000),
+        completion_tokens: Some(500),
+        total_tokens: Some(9_500),
+        context_window: Some(32_768),
+        last_context_tokens: Some(9_500),
+        patch_path: None,
+    });
+    state.store.save(&mut child).unwrap();
+    state.apply_event(crate::state::TuiEvent::Subagent(
+        entropy::SubagentEvent::Completed {
+            id: "sub_reg".into(),
+            result: "done".into(),
+            usage: None,
+            child_chat: None,
+            patch_path: None,
+        },
+    ));
+    state.load_persisted_subagents();
+    let reloaded = &state.active_subagents["sub_reg"];
+    assert_eq!(reloaded.max_tokens, Some(80_000));
+    assert_eq!(reloaded.max_steps, 20);
+    assert_eq!(reloaded.turn, 1);
+    assert_eq!(reloaded.pruned_epochs, 2);
 
     super::apply_live_theme(prev.0, prev.1);
     let _ = std::fs::remove_dir_all(&root);

@@ -303,13 +303,16 @@ impl AppState {
         }
         if !cfg!(test) {
             crate::ui::reload_custom_themes();
-        }
-        if !cfg!(test)
-            && std::env::var_os("ENTROPY_THEME").is_none()
-            && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
-            && let Some(theme_name) = merged.theme.as_deref()
-        {
-            let _ = crate::ui::set_theme_by_name(theme_name);
+            if std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()) {
+                if let Ok(env_theme) = std::env::var("ENTROPY_THEME")
+                    && !env_theme.trim().is_empty()
+                {
+                    let _ = crate::ui::set_theme_by_name(&env_theme);
+                } else {
+                    let target = merged.theme.as_deref().unwrap_or("auto");
+                    let _ = crate::ui::set_theme_by_name(target);
+                }
+            }
         }
 
         let next_post_edit = merged

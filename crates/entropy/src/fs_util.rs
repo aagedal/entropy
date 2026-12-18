@@ -291,12 +291,18 @@ pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::io::Result
 /// Returns `None` on symlink loops, invalid non-directory intermediates, or unresolved `..` climbs.
 pub fn resolve_real_path(path: &Path) -> Option<PathBuf> {
     const MAX_SYMLINKS: usize = 40;
-    let mut current: PathBuf = path.components().collect();
+    let mut current: PathBuf = strip_windows_verbatim_prefix(path.to_path_buf())
+        .components()
+        .collect();
     if current.as_os_str().is_empty() {
         return None;
     }
     let mut hops = 0usize;
     'resolve: loop {
+        // Strip Windows `\\?\` verbatim prefixes before inspecting `components()` so `/` is still
+        // treated as a path separator and `..` is normalized as `Component::ParentDir` instead of
+        // `Component::Normal("..")` (which would bypass containment checks on non-existent tails).
+        current = strip_windows_verbatim_prefix(current);
         if let Ok(resolved) = std::fs::canonicalize(&current) {
             return Some(resolved);
         }
