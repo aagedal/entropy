@@ -481,11 +481,20 @@ pub fn infer_context_window(model_id: &str) -> Option<u64> {
         }
         return Some(200_000);
     }
-    if m.contains("gpt-5") || m.contains("gpt-6") {
+    if m.contains("gpt-6") {
+        return Some(500_000);
+    }
+    if m.contains("gpt-5") {
         return Some(400_000);
     }
     if m.contains("gpt-4.1") {
         return Some(1_047_576);
+    }
+    if m.contains("inkling2") || m.contains("inkling-2") || m.contains("inkling_2") {
+        return Some(1_048_576);
+    }
+    if m.contains("nemochonk") {
+        return Some(262_144);
     }
     let bare = m.rsplit('/').next().unwrap_or(&m);
     if bare == "o1"
@@ -1059,6 +1068,15 @@ fn parse_models_response_with_flags(body: &Value) -> Vec<(ModelInfo, bool)> {
             continue;
         };
         let id = raw_id.strip_prefix("models/").unwrap_or(raw_id);
+        let load_status = item["status"]["value"]
+            .as_str()
+            .or_else(|| item["status"].as_str())
+            .and_then(ModelLoadStatus::parse);
+        // Filter out non-chat auxiliary GGUFs/models (multimodal projectors, embeddings,
+        // rerankers, Whisper/TTS audio models) unless the user explicitly has one loaded.
+        if load_status != Some(ModelLoadStatus::Loaded) && is_non_chat_model_id(id) {
+            continue;
+        }
         let positive = |v: &Value| v.as_u64().filter(|&n| n > 0);
         let runtime_ctx = positive(&item["context_window"])
             .or_else(|| positive(&item["context_length"]))
@@ -1072,10 +1090,6 @@ fn parse_models_response_with_flags(body: &Value) -> Vec<(ModelInfo, bool)> {
             .or(runtime_ctx)
             .or(inferred)
             .map(|m| context_window.map_or(m, |c| m.max(c)));
-        let load_status = item["status"]["value"]
-            .as_str()
-            .or_else(|| item["status"].as_str())
-            .and_then(ModelLoadStatus::parse);
         let label = infer_model_label(item);
         let rank = item["rank"]
             .as_u64()
@@ -1102,6 +1116,28 @@ fn parse_models_response_with_flags(body: &Value) -> Vec<(ModelInfo, bool)> {
         out.sort_by_key(|(m, _)| m.effective_rank());
     }
     out
+}
+
+/// Returns `true` for non-chat auxiliary model IDs (multimodal projectors, embeddings,
+/// rerankers, speech/TTS/image-gen models) that should not clutter `/model` pickers.
+pub fn is_non_chat_model_id(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    lower.contains("mmproj")
+        || lower.contains("embed")
+        || lower.contains("rerank")
+        || lower.contains("bge-m3")
+        || lower.contains("bge-large")
+        || lower.contains("bge-small")
+        || lower.contains("whisper")
+        || lower.contains("kokoro")
+        || lower.contains("parakeet")
+        || lower.contains("tts-")
+        || lower.ends_with("-tts")
+        || lower.contains("dall-e")
+        || lower.contains("imagen-")
 }
 
 /// Extracts or infers a concise origin/role badge for `/model` pickers (`preset`, `hf cache`,
@@ -1756,5 +1792,25 @@ mod tests {
             ),
             "https://res.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"
         );
+    }
+
+    #[test]
+    fn parse_models_filters_non_chat_ggufs_unless_loaded() {
+        let body = serde_json::json!({
+            "data": [
+                { "id": "qwen4-35b-a3b-q4_k_m" },
+                { "id": "mmproj-model-f16.gguf" },
+                { "id": "nomic-embed-text-v1.5" },
+                { "id": "bge-reranker-v2-m3" },
+                { "id": "whisper-large-v3", "status": "loaded" }
+            ]
+        });
+        let parsed = parse_models_response(&body);
+        let ids: Vec<&str> = parsed.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&"qwen4-35b-a3b-q4_k_m"), "{ids:?}");
+        assert!(!ids.contains(&"mmproj-model-f16.gguf"), "{ids:?}");
+        assert!(!ids.contains(&"nomic-embed-text-v1.5"), "{ids:?}");
+        assert!(!ids.contains(&"bge-reranker-v2-m3"), "{ids:?}");
+        assert!(ids.contains(&"whisper-large-v3"), "explicitly loaded model stays visible: {ids:?}");
     }
 }

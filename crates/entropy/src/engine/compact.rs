@@ -7,6 +7,110 @@ use crate::chat::{Chat, ChatStore};
 use crate::context::{self, CompactionPlan, ContextBudget};
 use super::ModelEndpoint;
 
+/// Normalizes side-chat history into strictly alternating `("user", ...)` / `("assistant", ...)`
+/// pairs ending on `"assistant"` (up to `max_messages` messages, rounded down to an even pair
+/// count), so appending the next `"user"` question never violates strict Jinja chat templates.
+pub fn normalize_side_chat_history<'a>(
+    history: &'a [(String, String)],
+    max_messages: usize,
+) -> Vec<(&'static str, &'a str)> {
+    let mut pairs: Vec<(&'a str, &'a str)> = Vec::new();
+    let mut pending_user: Option<&'a str> = None;
+    for (role, text) in history {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match role.as_str() {
+            "user" => pending_user = Some(trimmed),
+            "assistant" => {
+                if let Some(u) = pending_user.take() {
+                    pairs.push((u, trimmed));
+                }
+            }
+            _ => {}
+        }
+    }
+    let max_pairs = max_messages / 2;
+    let start = pairs.len().saturating_sub(max_pairs);
+    let mut out = Vec::with_capacity((pairs.len() - start) * 2);
+    for (u, a) in &pairs[start..] {
+        out.push(("user", *u));
+        out.push(("assistant", *a));
+    }
+    out
+}
+
+/// Answers a quick, tool-free `/btw` side-chat question seeded with a bounded excerpt of `chat`
+/// across any of Entropy's 4 wire adapters without mutating `chat.messages` or invalidating the
+/// main session's KV-cache prefix.
+pub async fn side_chat_reply(
+    endpoint: &ModelEndpoint,
+    chat: &Chat,
+    history: &[(String, String)],
+    question: &str,
+) -> anyhow::Result<String> {
+    let q = question.trim();
+    anyhow::ensure!(!q.is_empty(), "Enter a question after `/btw`.");
+
+    let mut excerpt = String::new();
+    if let Some(comp) = &chat.compaction {
+        excerpt.push_str("[Earlier summary]\n");
+        excerpt.push_str(&crate::tools::clip(&comp.summary, 1_200));
+        excerpt.push_str("\n\n");
+    }
+    let start = chat.messages.len().saturating_sub(14);
+    for msg in &chat.messages[start..] {
+        let role = msg["role"].as_str().unwrap_or("");
+        if !matches!(role, "user" | "assistant") {
+            continue;
+        }
+        let text = match &msg["content"] {
+            Value::String(s) => s.trim().to_string(),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        if text.is_empty() {
+            continue;
+        }
+        excerpt.push_str(&format!("[{role}]\n{}\n\n", crate::tools::clip(&text, 600)));
+    }
+    let excerpt = crate::tools::clip(excerpt.trim(), 5_500);
+
+    let system = if excerpt.is_empty() {
+        "You are a concise side-chat assistant (/btw). Answer quick tangential questions directly without running tools or modifying files.".to_string()
+    } else {
+        format!(
+            "You are a concise side-chat assistant (/btw) helping the user with a quick tangential question about their main thread without polluting it. Answer directly and briefly without running tools or modifying files.\n\nMain thread context:\n{excerpt}"
+        )
+    };
+
+    let mut user_prompt = String::new();
+    let norm = normalize_side_chat_history(history, 10);
+    if !norm.is_empty() {
+        user_prompt.push_str("Prior side-chat exchange:\n");
+        for (role, text) in norm {
+            user_prompt.push_str(&format!("[{role}] {text}\n"));
+        }
+        user_prompt.push('\n');
+    }
+    user_prompt.push_str(q);
+
+    let client = crate::wire::short_http_client_for_endpoint(endpoint);
+    let reply =
+        crate::wire::complete_text(&client, endpoint, &system, &user_prompt, 1_024, Some(0.3))
+            .await?;
+    let trimmed = reply.trim().to_string();
+    anyhow::ensure!(!trimmed.is_empty(), "Model returned an empty `/btw` reply.");
+    Ok(trimmed)
+}
+
 /// Optional warm-turn context enabling KV/prompt-cache-reusing compaction calls.
 pub(super) struct CompactionCacheContext<'a> {
     pub system_prompt: &'a str,

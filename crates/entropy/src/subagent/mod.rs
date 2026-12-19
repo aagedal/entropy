@@ -320,6 +320,16 @@ pub struct SubagentCapabilities {
     pub secret_env_vars: Vec<String>,
     /// Literal secret values from `config.toml` to mask in sub-agent prompts, outputs, and errors.
     pub direct_secrets: Vec<String>,
+    /// Maximum sub-agent nesting depth (`0` or `1` = no nested sub-agents; `2` = depth-1
+    /// sub-agents may fan out focused read-only child sub-agents). Clamped to `1..=2`.
+    pub max_depth: u8,
+}
+
+impl SubagentCapabilities {
+    /// Returns the effective nesting depth clamped to `1..=2`.
+    pub fn effective_max_depth(&self) -> u8 {
+        self.max_depth.clamp(1, 2)
+    }
 }
 
 /// Parsed fields from a `subagent` tool call.
@@ -392,6 +402,56 @@ impl SubagentRequest {
     }
 }
 
+/// Extracts only the originating user's requests and active `/goal` from `chat`, explicitly
+/// stripping all assistant prose, reasoning, and tool traces so an isolated code reviewer
+/// evaluates changes against actual user intent without author confirmation bias.
+pub fn extract_user_only_intent(chat: &Chat) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(goal) = chat
+        .goal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("Active goal: {}", clip(goal, 600)));
+    }
+    let clear_start = chat
+        .clear_before_index
+        .unwrap_or(0)
+        .min(chat.messages.len());
+    let user_msgs: Vec<String> = chat.messages[clear_start..]
+        .iter()
+        .filter(|m| m["role"].as_str() == Some("user"))
+        .filter_map(|m| match &m["content"] {
+            Value::String(s) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }
+            Value::Array(items) => {
+                let joined: Vec<&str> = items
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                (!joined.is_empty()).then(|| joined.join("\n"))
+            }
+            _ => None,
+        })
+        .collect();
+    if !user_msgs.is_empty() {
+        let start = user_msgs.len().saturating_sub(6);
+        for (i, msg) in user_msgs[start..].iter().enumerate() {
+            parts.push(format!("- Request {}: {}", start + i + 1, clip(msg, 500)));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(clip(&parts.join("\n"), 2_400))
+    }
+}
+
 /// Builds an isolated read-only [`SubagentRequest`] for reviewing a collected [`crate::git::ReviewDiff`].
 ///
 /// Keeps base prompt and tool schemas completely untouched while letting the reviewer use `read`,
@@ -400,6 +460,19 @@ pub fn build_review_request(
     call_id: impl Into<String>,
     review: &crate::git::ReviewDiff,
     focus: Option<&str>,
+    max_diff_chars: usize,
+) -> SubagentRequest {
+    build_review_request_with_intent(call_id, review, focus, None, max_diff_chars)
+}
+
+/// Variant of [`build_review_request`] that optionally includes `user_intent` (extracted via
+/// [`extract_user_only_intent`] with all author assistant prose/reasoning stripped) so the
+/// reviewer verifies requirements without confirmation bias.
+pub fn build_review_request_with_intent(
+    call_id: impl Into<String>,
+    review: &crate::git::ReviewDiff,
+    focus: Option<&str>,
+    user_intent: Option<&str>,
     max_diff_chars: usize,
 ) -> SubagentRequest {
     let mut prompt = format!(
@@ -412,6 +485,12 @@ pub fn build_review_request(
 
     if let Some(f) = focus.map(str::trim).filter(|s| !s.is_empty()) {
         prompt.push_str(&format!("\nFocus area requested by user: {f}\n"));
+    }
+
+    if let Some(intent) = user_intent.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str("\n## User Request (author prose stripped)\n");
+        prompt.push_str(intent);
+        prompt.push('\n');
     }
 
     if !review.stat.trim().is_empty() {
@@ -812,6 +891,7 @@ async fn run_subagent_loop_with_capabilities_inner(
         match req.mode {
             SubagentMode::ReadOnly => {
                 let ws = Workspace::new(folders, None, false)?
+                    .with_path_rules(caps.rules.path_boundary_rules())
                     .with_secret_env_vars(caps.secret_env_vars.clone())
                     .with_direct_secrets(caps.direct_secrets.clone());
                 // Keep `req.role` out of the system prompt prefix so sibling sub-agents share an
@@ -832,6 +912,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                 // Avoid sharing mutable session `PersistentShellRunner` state across parallel sub-agents.
                 let verify_runner = runner.stateless_inner().unwrap_or(runner);
                 let ws = Workspace::new(folders, Some(verify_runner), false)?
+                    .with_path_rules(caps.rules.path_boundary_rules())
                     .with_idle_background_timeout(None)
                     .with_secret_env_vars(caps.secret_env_vars.clone())
                     .with_direct_secrets(caps.direct_secrets.clone());
@@ -893,7 +974,8 @@ async fn run_subagent_loop_with_capabilities_inner(
                             Arc::new(
                                 SandboxedShellRunner::new(&wt.workspace_path, caps.sandbox)
                                     .with_extra_writable_paths(caps.sandbox_writable_paths.clone())
-                                    .with_stripped_env(caps.secret_env_vars.clone()),
+                                    .with_stripped_env(caps.secret_env_vars.clone())
+                                    .with_path_rules(caps.rules.path_boundary_rules()),
                             ) as Arc<dyn CommandRunner>
                         } else {
                             wt_r
@@ -907,6 +989,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                 let ws_res = Workspace::new(&wt_folders, wt_runner, true);
                 worktree = Some(wt);
                 let ws = ws_res?
+                    .with_path_rules(caps.rules.path_boundary_rules())
                     .with_idle_background_timeout(None)
                     .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
                     .with_read_dedup_window(runtime_profile.read_dedup_window)
@@ -1121,7 +1204,27 @@ async fn run_subagent_loop_with_capabilities_inner(
                 system_text.push_str(&extra_sections);
             }
         }
-        let tools = workspace.definitions();
+        let mut tools = workspace.definitions();
+        let allow_nested_subagent = caps.effective_max_depth() >= 2;
+        if allow_nested_subagent {
+            tools.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "subagent",
+                    "description": "Delegate a focused read-only research task to a nested child sub-agent.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "role": { "type": "string" },
+                            "description": { "type": "string" },
+                            "prompt": { "type": "string" },
+                            "max_steps": { "type": "integer" }
+                        },
+                        "required": ["prompt"]
+                    }
+                }
+            }));
+        }
         let client = crate::wire::http_client();
         let wire = endpoint.wire_protocol();
         let budget = ContextBudget::for_subagent(endpoint.context_window);
@@ -1664,6 +1767,91 @@ async fn run_subagent_loop_with_capabilities_inner(
                         )
                     } else if crate::engine::sse::is_truncated_tool_call(&reply, sub_call) {
                         (false, truncated_tool_call_error(&sub_call.name))
+                    } else if allow_nested_subagent && sub_call.name == "subagent" {
+                        match SubagentRequest::from_call(sub_call) {
+                            Err(err_msg) => (false, err_msg),
+                            Ok(mut child_req) => {
+                                // Nested children are always read-only and depth-capped at 1.
+                                child_req.mode = SubagentMode::ReadOnly;
+                                child_req.resume = None;
+                                let child_caps = SubagentCapabilities {
+                                    runner: None,
+                                    sandbox: caps.sandbox,
+                                    sandbox_writable_paths: Vec::new(),
+                                    allow_worktree: false,
+                                    rules: caps.rules.clone(),
+                                    secret_env_vars: caps.secret_env_vars.clone(),
+                                    direct_secrets: caps.direct_secrets.clone(),
+                                    max_depth: 1,
+                                };
+                                let child_budget = SubagentBudget {
+                                    max_steps: sub_budget.max_steps.min(8),
+                                    max_tokens: sub_budget.max_tokens.map(|t| t / 2),
+                                    max_duration: sub_budget.max_duration.map(|d| d / 2),
+                                };
+                                let child_fut = Box::pin(run_subagent_loop_with_capabilities(
+                                    project_name,
+                                    parent_chat_id,
+                                    folders,
+                                    endpoint,
+                                    model_label,
+                                    &child_req,
+                                    tool_cancel_rx.clone(),
+                                    subagent_cancel.clone(),
+                                    observer,
+                                    persistence,
+                                    child_budget,
+                                    None,
+                                    child_caps,
+                                ));
+                                match run_tool_future_with_grace(
+                                    child_fut,
+                                    &mut parent_cancel,
+                                    &mut subagent_cancel,
+                                    deadline,
+                                    &tool_cancel_tx,
+                                    TOOL_CANCEL_GRACE,
+                                )
+                                .await
+                                {
+                                    ToolWaitOutcome::Completed(r) => (true, r),
+                                    ToolWaitOutcome::ParentCancelled => {
+                                        record_cancelled_tool_batch(
+                                            &req.id,
+                                            &reply.calls,
+                                            &seq_out,
+                                            NOT_RUN,
+                                            call_idx..(call_idx + 1),
+                                            observer,
+                                            &mut child_chat,
+                                            &secret_masker,
+                                        );
+                                        return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
+                                    }
+                                    ToolWaitOutcome::SubagentCancelled => {
+                                        let reason = "Stopped by user.";
+                                        record_cancelled_tool_batch(
+                                            &req.id,
+                                            &reply.calls,
+                                            &seq_out,
+                                            reason,
+                                            call_idx..(call_idx + 1),
+                                            observer,
+                                            &mut child_chat,
+                                            &secret_masker,
+                                        );
+                                        return Ok(SubagentOutcome::Cancelled(reason.to_string()));
+                                    }
+                                    ToolWaitOutcome::DeadlineExceeded => {
+                                        stop_reason = BudgetStopReason::TimeBudget;
+                                        (
+                                            false,
+                                            "Error: Sub-agent wall-clock budget reached.".to_string(),
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         match prepare_subagent_tool_args(sub_call, &tools, req.mode, &caps.rules) {
                             Err(err_msg) => (false, err_msg),

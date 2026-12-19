@@ -36,6 +36,7 @@ pub(crate) use repair::find_inline_code_span_ranges;
 pub use repair::{
     coerce_value_with_schema, extract_text_tool_calls, find_tool_parameters_schema,
     parse_tool_args_object, repair_tool_arguments, repair_tool_arguments_with_schema,
+    visible_stream_prefix,
 };
 pub use repetition::{
     RepetitionAbort, RepetitionChannel, RepetitionDetector, RepetitionKind, StreamRepetitionGuard,
@@ -1873,6 +1874,20 @@ pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
         || base.starts_with("o4-")
 }
 
+/// Returns `true` when an OpenAI reasoning model accepts `reasoning.effort = "none"` /
+/// `reasoning_effort = "none"` to disable thinking.
+///
+/// `o1`/`o3`/`o4` and active-reasoning-only models such as `gpt-6.3-astra` reject `"none"` with
+/// HTTP 400, whereas `gpt-5*` and earlier `gpt-6` / `gpt-6.1` / `gpt-6.2` accept `"none"`.
+pub(crate) fn supports_openai_none_effort(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    if base.starts_with("gpt-6.3") || base.contains("astra") {
+        return false;
+    }
+    base.starts_with("gpt-5") || base.starts_with("gpt-6")
+}
+
 /// Returns `true` when an OpenAI reasoning model accepts `reasoning.effort = "xhigh"`.
 /// `o1`/`o3`/`o4` and early `gpt-5` / `gpt-5.1` models only accept `low|medium|high` and return
 /// HTTP 400 on `"xhigh"`, whereas `gpt-5.2`+, `gpt-6`+, and `codex-max` accept `"xhigh"`.
@@ -2933,7 +2948,9 @@ pub fn build_stream_request_for_window_with_summary(
             match effective_effort {
                 ReasoningEffort::Auto => {}
                 ReasoningEffort::Off => {
-                    body["reasoning_effort"] = json!("none");
+                    if !is_openai_reasoning_model(model) || supports_openai_none_effort(model) {
+                        body["reasoning_effort"] = json!("none");
+                    }
                     body["chat_template_kwargs"] = json!({ "enable_thinking": false });
                 }
                 ReasoningEffort::Low

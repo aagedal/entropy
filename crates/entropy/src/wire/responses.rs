@@ -106,10 +106,9 @@ pub fn build_responses_request_with_options(
                 }
             }
             ReasoningEffort::Off => {
-                // GPT-5/6 models accept `reasoning.effort = "none"` to disable thinking; o1/o3/o4 reject it.
-                let lower = model.to_ascii_lowercase();
-                let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
-                if base.starts_with("gpt-5") || base.starts_with("gpt-6") {
+                // GPT-5 and earlier GPT-6 models accept `reasoning.effort = "none"` to disable
+                // thinking; `o1`/`o3`/`o4` and `gpt-6.3-astra` enforce active reasoning and reject it.
+                if super::supports_openai_none_effort(model) {
                     body["reasoning"] = json!({ "effort": "none" });
                 }
             }

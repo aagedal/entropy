@@ -3103,7 +3103,9 @@ async fn idle_bash_orphaned_grandchild_reaps_cleanly_after_exited_shell() {
             assert_eq!(out.exit_summary, "exit code 0");
             assert!(out.output.contains("direct-done"), "{}", out.output);
         }
-        process::ForegroundOutcome::AutoBackgrounded { bg_id, .. } => {
+        process::ForegroundOutcome::AutoBackgrounded { bg_id, .. }
+        | process::ForegroundOutcome::AutoBackgroundedOnTimeout { bg_id, .. }
+        | process::ForegroundOutcome::UserBackgrounded { bg_id, .. } => {
             panic!("exited direct shell should complete instead of auto-backgrounding as {bg_id}");
         }
     }
@@ -4219,5 +4221,245 @@ async fn bash_only_auto_background_instructs_kill_pid_without_hidden_bg_param() 
         "minimal mode must not reference hidden bg param: {res}"
     );
     drop(ws);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_process_manager_snapshots_report_live_output_and_exit_status() {
+    let (root, _) = workspace("entropy-bg-snapshots");
+    let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(root.clone()));
+    let mgr = crate::tools::BackgroundProcessManager::new();
+    assert!(!mgr.has_running());
+    assert!(mgr.snapshots(4096).is_empty());
+
+    let started = mgr
+        .start(runner.as_ref(), "echo line_one; echo line_two; sleep 10")
+        .await
+        .expect("background command should start");
+    assert!(started.contains("bg_1"), "{started}");
+    assert!(mgr.has_running());
+
+    let snaps = mgr.snapshots(4096);
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].id, "bg_1");
+    assert!(snaps[0].running);
+    assert!(snaps[0].command.contains("echo line_one"));
+    assert!(
+        snaps[0].output_tail.contains("line_one") && snaps[0].output_tail.contains("line_two"),
+        "expected captured tail output, got: {:?}",
+        snaps[0].output_tail
+    );
+
+    let stopped = mgr.stop("bg_1").await.expect("stop should succeed");
+    assert!(stopped.contains("Stopped `bg_1`"), "{stopped}");
+    assert!(!mgr.has_running());
+
+    let after = mgr.snapshots(4096);
+    assert_eq!(after.len(), 1);
+    assert!(!after[0].running);
+    assert!(after[0].exit_summary.is_some());
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn active_command_hitting_timeout_auto_backgrounds_instead_of_killing() {
+    let (root, _) = workspace("entropy-timeout-autobg");
+    let runner = LocalShellRunner::new(root.clone());
+    let bg = crate::tools::BackgroundProcessManager::new();
+    let (_tx, cancel) = tokio::sync::watch::channel(false);
+    // Prints every 100ms (never idle) so idle_timeout never fires, then hits 400ms foreground timeout.
+    let outcome = runner
+        .run_streaming_or_background(
+            "i=0; while [ $i -lt 30 ]; do echo tick_$i; i=$((i+1)); sleep 0.1; done",
+            Duration::from_millis(400),
+            Duration::from_secs(5),
+            cancel,
+            None,
+            &bg,
+        )
+        .await
+        .expect("should auto-background cleanly on timeout");
+    match outcome {
+        process::ForegroundOutcome::AutoBackgroundedOnTimeout {
+            bg_id,
+            partial_output,
+            ..
+        } => {
+            assert!(bg_id.starts_with("bg_"), "{bg_id}");
+            assert!(partial_output.contains("tick_0"), "{partial_output}");
+            assert!(bg.has_running(), "migrated process should still be running");
+            let _ = bg.stop(&bg_id).await;
+        }
+        other => panic!("expected AutoBackgroundedOnTimeout, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn workspace_path_boundary_rules_block_hidden_across_read_glob_grep_and_protect_writes() {
+    let (root, _) = workspace("entropy-path-boundaries");
+    std::fs::write(root.join(".env"), "API_SECRET=super_secret_token\n").unwrap();
+    std::fs::create_dir_all(root.join("secrets")).unwrap();
+    std::fs::write(root.join("secrets/prod.key"), "PRIVATE_KEY_DATA\n").unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("tests/unit.rs"), "pub fn check() {}\n").unwrap();
+    std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+
+    let rules = crate::path_rules::PathBoundaryRules::new(
+        vec![".env".into(), "secrets/".into()],
+        vec!["tests/".into()],
+    );
+    let ws = Workspace::new(
+        &[WorkspaceFolder { path: root.clone(), writable: true }],
+        None,
+        true,
+    )
+    .unwrap()
+    .with_path_rules(rules);
+
+    // 1. `read` refuses hidden files, allows write-protected files.
+    let read_env = run(&ws, "read", json!({"path": ".env"})).await;
+    assert!(read_env.contains("hidden path rule"), "{read_env}");
+    let read_secret = run(&ws, "read", json!({"path": "secrets/prod.key"})).await;
+    assert!(read_secret.contains("hidden path rule"), "{read_secret}");
+    let read_test = run(&ws, "read", json!({"path": "tests/unit.rs"})).await;
+    assert!(read_test.contains("pub fn check()"), "{read_test}");
+
+    // 2. `glob`, `grep`, and directory listing never reveal hidden files or their contents.
+    let glob_all = run(&ws, "glob", json!({"pattern": "**/*"})).await;
+    assert!(!glob_all.contains(".env"), "{glob_all}");
+    assert!(!glob_all.contains("prod.key"), "{glob_all}");
+    assert!(glob_all.contains("main.rs"), "{glob_all}");
+
+    let grep_secret = run(&ws, "grep", json!({"pattern": "super_secret_token"})).await;
+    assert!(grep_secret.starts_with("No matches"), "{grep_secret}");
+    assert!(!grep_secret.contains("API_SECRET"), "{grep_secret}");
+    let grep_files = run(
+        &ws,
+        "grep",
+        json!({"pattern": "PRIVATE_KEY_DATA", "files_only": true}),
+    )
+    .await;
+    assert!(!grep_files.contains("prod.key"), "{grep_files}");
+
+    let dir_list = run(&ws, "read", json!({"path": "."})).await;
+    assert!(!dir_list.contains(".env"), "{dir_list}");
+    assert!(!dir_list.contains("secrets/"), "{dir_list}");
+
+    // 3. `write` and `edit` refuse write-protected paths (`tests/`) and hidden paths, allow normal files.
+    let write_protected = run(
+        &ws,
+        "write",
+        json!({"path": "tests/unit.rs", "content": "// tampered\n"}),
+    )
+    .await;
+    assert!(write_protected.contains("write-protected path rule"), "{write_protected}");
+    let edit_protected = run(
+        &ws,
+        "edit",
+        json!({"path": "tests/unit.rs", "old_string": "pub fn check() {}", "new_string": "pub fn check() { panic!(); }"}),
+    )
+    .await;
+    assert!(edit_protected.contains("write-protected path rule"), "{edit_protected}");
+
+    let write_normal = run(&ws, "write", json!({"path": "main.rs", "content": "fn main() { println!(\"ok\"); }\n"})).await;
+    assert!(!write_normal.starts_with("Error:"), "{write_normal}");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn user_background_request_promotes_foreground_and_allows_parallel_bg_commands() {
+    let root = std::env::temp_dir().join(format!(
+        "entropy-user-bg-parallel-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let mgr = Arc::new(process::BackgroundProcessManager::new());
+    let runner: Arc<dyn process::CommandRunner> = Arc::new(LocalShellRunner::new(&root));
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: root.clone(),
+            writable: true,
+        }],
+        Some(Arc::clone(&runner)),
+        true,
+    )
+    .unwrap()
+    .with_background_processes(Arc::clone(&mgr));
+
+    // 1. User triggers background promotion of an active foreground command without killing it.
+    let mgr_trigger = Arc::clone(&mgr);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        mgr_trigger.request_background_foreground();
+    });
+    let fg_cmd = if cfg!(windows) {
+        "echo fg-started & ping -n 4 127.0.0.1 >nul & echo fg-done"
+    } else {
+        "echo fg-started; sleep 2; echo fg-done"
+    };
+    let fg_res = ws
+        .run(
+            "bash",
+            &json!({"command": fg_cmd}).to_string(),
+            watch::channel(false).1,
+        )
+        .await;
+    assert!(
+        fg_res.contains("The user moved this command to the background as `bg_"),
+        "expected user background promotion, got:\n{fg_res}"
+    );
+
+    // 2. Agent can simultaneously launch multiple parallel background commands and inspect each.
+    let c1 = if cfg!(windows) {
+        "echo worker-one-live & ping -n 4 127.0.0.1 >nul"
+    } else {
+        "echo worker-one-live; sleep 2"
+    };
+    let c2 = if cfg!(windows) {
+        "echo worker-two-live & ping -n 4 127.0.0.1 >nul"
+    } else {
+        "echo worker-two-live; sleep 2"
+    };
+    let r1 = ws
+        .run(
+            "bash",
+            &json!({"command": c1, "background": true}).to_string(),
+            watch::channel(false).1,
+        )
+        .await;
+    let r2 = ws
+        .run(
+            "bash",
+            &json!({"command": c2, "background": true}).to_string(),
+            watch::channel(false).1,
+        )
+        .await;
+    assert!(r1.contains("bg_"), "{r1}");
+    assert!(r2.contains("bg_"), "{r2}");
+
+    let snaps = mgr.snapshots(4_096);
+    assert!(
+        snaps.len() >= 3,
+        "expected promoted foreground + 2 parallel bg commands, got {}",
+        snaps.len()
+    );
+    assert!(
+        snaps.iter().any(|s| s.output_tail.contains("worker-one-live")),
+        "missing worker-one output: {snaps:?}"
+    );
+    assert!(
+        snaps.iter().any(|s| s.output_tail.contains("worker-two-live")),
+        "missing worker-two output: {snaps:?}"
+    );
+
+    mgr.stop_all();
     let _ = std::fs::remove_dir_all(root);
 }

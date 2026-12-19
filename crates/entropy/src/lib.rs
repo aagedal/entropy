@@ -18,9 +18,11 @@ pub mod chat;
 pub mod checkpoint;
 pub mod config;
 pub mod context;
+pub mod doctor;
 pub mod edit;
 pub mod engine;
 pub mod events;
+pub mod explain;
 pub mod files;
 pub(crate) mod fs_util;
 pub mod git;
@@ -28,7 +30,9 @@ pub mod hooks;
 pub mod import;
 pub mod lsp;
 pub mod mcp;
+pub mod mentions;
 pub mod models;
+pub mod path_rules;
 pub mod profile;
 pub mod prompt;
 pub mod sandbox;
@@ -44,9 +48,9 @@ pub use agents::{
     discover_agents, discover_agents_in, format_agent_index, parse_agent_markdown,
 };
 pub use approval::{
-    ApprovalDecision, ApprovalRules, PolicyCheckReport, extract_bash_command,
-    has_shell_metacharacters, matches_command_prefix, session_tool_approval_key,
-    suggest_command_prefix,
+    ApprovalDecision, ApprovalOrigin, ApprovalRules, PolicyCheckReport, extract_bash_command,
+    has_shell_metacharacters, is_destructive_infra_or_sql_command, matches_command_prefix,
+    session_tool_approval_key, suggest_command_prefix,
 };
 pub use attachments::{
     ImageAttachment, MAX_IMAGES_PER_MESSAGE, build_tool_message, build_user_message,
@@ -57,7 +61,10 @@ pub use chat::{
     SubagentMeta, TaskItem, TaskStatus, format_task_list, interrupted_tool_receipt,
     project_id_for_path, user_message_title_source,
 };
-pub use checkpoint::{CheckpointRecorder, RestoreReport, TurnCheckpoint};
+pub use checkpoint::{
+    CheckpointRecorder, RestoreReport, TurnCheckpoint, capture_git_tree_snapshot, diff_git_trees,
+    restore_git_tree_snapshot,
+};
 pub use config::{
     CompactionConfig, CustomToolConfig, DEFAULT_MAX_CONVERSATION_WIDTH, EntropyConfig, LoadedConfig, McpOAuthConfig,
     McpServerConfig, ModesConfig, OracleConfig, ProfileConfig, ProjectConfigSplit,
@@ -66,22 +73,25 @@ pub use config::{
     config_sha256_hex,
 };
 pub use context::{
-    COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget, PruneReport, PruneState,
-    TokenCalibrator, parse_compaction_buffer, plan_compaction_for_budget,
+    ANTHROPIC_1M_SOFT_COMPACT_TOKENS, COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget,
+    PruneReport, PruneState, TokenCalibrator, parse_compaction_buffer, plan_compaction_for_budget,
 };
+pub use doctor::{AuditFinding, AuditSeverity, AuditSourceSummary, DoctorReport, audit_workspace};
 pub use edit::{
     EditMode, EditOutcome, EditPreview, EditSpec, HashlineEditSpec, MAX_PREVIEW_FILE_BYTES,
     MatchStrategy, apply_edit, apply_hashline_edits, apply_multi_edit, format_hashline,
-    line_content_hash, parse_hashline_ref, preview_edit_or_write, unified_diff,
+    line_content_hash, parse_hashline_ref, preview_edit_or_write, preview_edit_or_write_with_rules,
+    unified_diff,
 };
 pub use engine::{
     ApprovalPolicy, DoomLoopGuard, EventSink, GOAL_MAX_STEPS, HandoffResult, HarnessEvent,
     MAX_STEPS, ModelEndpoint, SessionManager, StopReason, StreamReply, SubagentHandler, TokenUsage,
     ToolCall, TurnConfig, TurnMetrics, compact_chat, compact_chat_with_focus,
     contains_unparsed_tool_call, handoff_chat, is_short_intent_without_action,
-    normalize_inline_thinking, run_turn,
+    normalize_inline_thinking, normalize_side_chat_history, run_turn, side_chat_reply,
 };
 pub use events::{DEFAULT_EVENT_LOG_CAPACITY, EventLog, SequencedEvent};
+pub use explain::{CommandExplanation, CommandRisk, explain_shell_command};
 pub use git::{
     CommitResult, EphemeralWorktree, GitSummary, PrDraft, PullRequestInfo, PushResult, ReviewDiff,
     ReviewTarget, SessionWorktreeInfo, WorktreeChanges, create_or_attach_session_worktree,
@@ -109,12 +119,13 @@ pub use lsp::{
     path_to_file_uri, resolve_symbol_position, select_code_action,
 };
 pub use mcp::{
-    LAZY_MCP_THRESHOLD, MCP_STATELESS_PROTOCOL_VERSION, McpAuthOutcome, McpManager,
+    LAZY_MCP_THRESHOLD, MCP_STATELESS_PROTOCOL_VERSION, McpAuthOutcome, McpHttpPool, McpManager,
     McpOAuthTokenRecord, McpPromptArgument, McpPromptInfo, McpPromptMessage, McpResourceInfo,
     McpServerStatus, McpTokenStore, McpToolInfo, OAuthMetadata, PendingMcpProvider, PkcePair,
     RegisteredClient, authorize_mcp_oauth, discover_oauth_metadata, generate_pkce_pair,
     load_or_refresh_stored_token, refresh_oauth_token, register_oauth_client,
 };
+pub use mentions::{expand_special_at_mentions, has_special_at_mentions, is_safe_git_ref};
 pub use models::{
     BUILTIN_PROVIDERS, CacheWarmingMode, ModelInfo, ModelLoadStatus, ModelPricing, ProviderPreset,
     ReasoningEffort, ReasoningSummary, RequestOverrides, WireProtocol, completions_url,
@@ -122,30 +133,36 @@ pub use models::{
     fetch_models, find_provider_by_url, find_provider_preset, format_usd, infer_context_window,
     is_local_url, normalize_base_url,
 };
+pub use path_rules::{
+    PathBoundaryRules, SUGGESTED_HIDDEN_PATHS, SUGGESTED_WRITE_PROTECTED_PATHS, glob_match_ci,
+    normalize_path_rule, path_matches_rule,
+};
 pub use profile::{HostMemorySnapshot, RuntimeProfile, RuntimeTier, probe_host_memory};
 pub use prompt::{
-    LearnMemoryResult, MAX_MEMORY_CHARS, PROJECT_MEMORY_FILE, PromptBreakdown, PromptConfig,
-    append_project_memory, append_project_memory_bullets_capped, clear_project_memory,
-    distill_project_memory, load_project_memory, parse_learned_memory_bullets, project_memory_path,
+    LearnMemoryResult, MAX_GLOBAL_MEMORY_CHARS, MAX_MEMORY_CHARS, PROJECT_MEMORY_FILE,
+    PromptBreakdown, PromptConfig, append_project_memory, append_project_memory_bullets_capped,
+    clear_project_memory, distill_project_memory, global_memory_path, load_global_memory,
+    load_project_memory, parse_learned_memory_bullets, parse_memory_notes, project_memory_path,
+    remove_project_memory_note_at, save_raw_project_memory, update_project_memory_note_at,
 };
 pub use sandbox::{
     LandlockPolicy, LinuxSandboxBackend, SandboxMode, SandboxedShellRunner,
-    build_linux_landlock_policy, expand_sandbox_path,
+    build_linux_landlock_policy, expand_sandbox_path, is_sandbox_denial_output,
 };
 pub use secrets::{
     MIN_MASKABLE_SECRET_LEN, PROVIDER_SECRET_ENV_VARS, SecretMasker, StreamingSecretMasker,
     collect_config_direct_secrets, collect_config_secret_env_vars, strip_provider_env,
 };
-pub use skills::{Skill, SkillScope, format_skill_index};
+pub use skills::{Skill, SkillScope, format_skill_index, save_edited_skill_in};
 pub use subagent::{
     DEFAULT_CLOUD_SUBAGENT_DURATION_SECS, DEFAULT_LOCAL_SUBAGENT_DURATION_SECS,
-    DEFAULT_LOCAL_SUBAGENT_STEPS, DefaultSubagentHandler, MAX_SUBAGENT_STEPS, SubagentBudget, SubagentCapabilities,
-    SubagentEvent, SubagentMode, SubagentObserver, SubagentPersistence, SubagentRequest,
-    WorktreePatchInfo, build_oracle_request, build_review_request, discard_worktree_patch,
+    DEFAULT_LOCAL_SUBAGENT_STEPS, DefaultSubagentHandler, MAX_SUBAGENT_STEPS, SubagentBudget,
+    SubagentCapabilities, SubagentEvent, SubagentMode, SubagentObserver, SubagentPersistence,
+    SubagentRequest, WorktreePatchInfo, build_oracle_request, build_review_request,
+    build_review_request_with_intent, discard_worktree_patch, extract_user_only_intent,
     extract_worktree_patch_path, is_worktree_patch_file, list_worktree_patches,
-    resolve_worktree_patch, run_subagent_loop,
-    run_subagent_loop_with_budget, run_subagent_loop_with_capabilities,
-    run_subagent_loop_with_options,
+    resolve_worktree_patch, run_subagent_loop, run_subagent_loop_with_budget,
+    run_subagent_loop_with_capabilities, run_subagent_loop_with_options,
 };
 pub use wire::{
     CacheHint, DEFAULT_STREAM_IDLE_TIMEOUT, MAIN_CACHE_SLOT, MIN_ANSWER_HEADROOM_TOKENS,
@@ -154,17 +171,18 @@ pub use wire::{
     cached_local_thinking_levels, clear_endpoint_capability_caches, compute_thinking_budget,
     find_tool_parameters_schema, http_client, is_context_overflow_error,
     parse_llama_props_thinking_levels, repair_tool_arguments, repair_tool_arguments_with_schema,
-    stream_chat_with_cache, warm_prompt_cache,
+    stream_chat_with_cache, visible_stream_prefix, warm_prompt_cache,
 };
 pub use tools::{
-    BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry,
-    DEFAULT_WEB_FETCH_MAX_CHARS, DEFAULT_WEB_SEARCH_MAX_CHARS, FileReadTracker,
-    HARD_WEB_FETCH_MAX_CHARS, HostFileSystem, Kind, LocalShellRunner, OutputCallback, PathMapper,
-    PersistentShellRunner, PostEditChecker, ReplayPolicy, SearchHit, ToolProvider,
-    WebFetchProvider, WebSearchProvider, Workspace, WorkspaceFolder, clean_ansi_and_cr, clip,
-    clip_inline, compact_command_output, html_to_markdown, inline_output_cap, is_blocked_ip, kind,
-    offload_if_large, replay_policy, run_process, run_process_streaming,
-    subagent_inline_output_cap,
+    BackgroundProcessManager, BackgroundProcessSnapshot, CommandOutput, CommandRunner,
+    CustomToolRegistry, DEFAULT_FOREGROUND_BACKGROUND_SECS, DEFAULT_IDLE_BACKGROUND_SECS,
+    DEFAULT_WEB_FETCH_MAX_CHARS, DEFAULT_WEB_SEARCH_MAX_CHARS,
+    FileReadTracker, HARD_WEB_FETCH_MAX_CHARS, HostFileSystem, Kind, LocalShellRunner,
+    OutputCallback, PathMapper, PersistentShellRunner, PostEditChecker, ReplayPolicy, SearchHit,
+    ToolProvider, WebFetchProvider, WebSearchProvider, Workspace, WorkspaceFolder,
+    clean_ansi_and_cr, clip, clip_inline, compact_command_output, html_to_markdown,
+    inline_output_cap, is_blocked_ip, kind, offload_if_large, replay_policy, run_process,
+    run_process_streaming, subagent_inline_output_cap,
 };
 pub use fs_util::resolve_real_path;
 pub use update::{
@@ -177,6 +195,11 @@ pub use update::{
     perform_update_with_endpoints_and_progress, perform_update_with_progress,
     verify_executable_magic,
 };
+
+/// Synthetic approval tool name used exclusively for one-shot *"Retry outside sandbox"*
+/// approvals after an OS sandbox blocks a `bash` command. Never exposed in tool schemas and
+/// strictly ineligible for prefix/session auto-allow inheritance.
+pub const SANDBOX_RETRY_TOOL_NAME: &str = "bash:unsandboxed";
 
 /// Resolves only once `*rx` becomes `true`. Never treats a dropped sender (`RecvError`) as cancel,
 /// and drops any `watch::Ref` guard before awaiting so callers remain `Send`.

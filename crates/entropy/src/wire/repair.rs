@@ -622,6 +622,69 @@ fn parse_json_tool_call_value(
     Some((name.to_string(), args))
 }
 
+/// Returns the visible prefix of a streaming assistant `content` buffer, holding back any
+/// inline text-embedded tool-call opener (`<tool_call`, `<function=`,
+/// `<|content_invoke_tool_json`, `[TOOL_CALLS]`) or trailing partial opener outside Markdown
+/// code spans so raw tool markup never flashes into the transcript while streaming.
+///
+/// If the completed message turns out not to contain a valid tool call, the finalized
+/// `HarnessEvent::Message` delivers the full text.
+pub fn visible_stream_prefix(content: &str) -> &str {
+    const OPENERS: &[&str] = &[
+        "<tool_call",
+        "<function=",
+        "<|content_invoke_tool_json",
+        "[TOOL_CALLS]",
+    ];
+    if content.is_empty() || (!content.contains('<') && !content.contains('[')) {
+        return content;
+    }
+    let fenced_ranges = find_markdown_fence_ranges(content);
+    let inline_code_ranges = find_inline_code_span_ranges(content, &fenced_ranges);
+    let in_code = |pos: usize| {
+        fenced_ranges
+            .iter()
+            .chain(inline_code_ranges.iter())
+            .any(|&(s, e)| pos >= s && pos < e)
+    };
+
+    let mut cut = content.len();
+    for opener in OPENERS {
+        let mut search_from = 0usize;
+        while let Some(rel) = content[search_from..].find(opener) {
+            let abs = search_from + rel;
+            if !in_code(abs) {
+                cut = cut.min(abs);
+                break;
+            }
+            search_from = abs + opener.len();
+        }
+    }
+
+    // Also hold back a trailing partial opener at the very end of the visible slice
+    // (e.g. `<tool_c`, `<|content_inv`, `[TOOL_CA`) so it doesn't flicker before completing.
+    let prefix = &content[..cut];
+    let max_opener_len = OPENERS.iter().map(|o| o.len()).max().unwrap_or(0);
+    let scan_start = prefix.len().saturating_sub(max_opener_len);
+    let mut partial_cut = cut;
+    for (rel_idx, ch) in prefix[scan_start..].char_indices() {
+        if ch != '<' && ch != '[' {
+            continue;
+        }
+        let abs = scan_start + rel_idx;
+        if in_code(abs) {
+            continue;
+        }
+        let tail = &prefix[abs..];
+        if OPENERS.iter().any(|o| o.starts_with(tail) && tail.len() < o.len()) {
+            partial_cut = partial_cut.min(abs);
+            break;
+        }
+    }
+
+    &content[..partial_cut]
+}
+
 /// Extracts fallback text-embedded tool calls (`<tool_call>{...}</tool_call>`, Qwen3 XML
 /// `<function=name><parameter=k>v</parameter></function>`, and Mistral `[TOOL_CALLS][...]`)
 /// from assistant text when a local server fails to parse tool calls natively.
@@ -823,6 +886,80 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
         }
     }
 
+    // 4. Inkling 2 `<|content_invoke_tool_json|>{...}<|content_invoke_tool_json_end|>` blocks.
+    if content.contains("<|content_invoke_tool_json|>") {
+        const OPEN_INK: &str = "<|content_invoke_tool_json|>";
+        const CLOSE_INK: &str = "<|content_invoke_tool_json_end|>";
+        cleaned.clear();
+        cursor = 0;
+        while let Some(rel_start) = content[cursor..].find(OPEN_INK) {
+            let start = cursor + rel_start;
+            if in_code(start) {
+                let after = start + OPEN_INK.len();
+                cleaned.push_str(&content[cursor..after]);
+                cursor = after;
+                continue;
+            }
+            let body_start = start + OPEN_INK.len();
+            let (raw_inner, end_pos) = if let Some(rel_end) = content[body_start..].find(CLOSE_INK)
+            {
+                (
+                    content[body_start..body_start + rel_end].trim(),
+                    body_start + rel_end + CLOSE_INK.len(),
+                )
+            } else {
+                // Fallback when closing sentinel was omitted: parse a single JSON object.
+                let rest = &content[body_start..];
+                let ws_skip = rest.len() - rest.trim_start().len();
+                let abs_json_start = body_start + ws_skip;
+                let mut de = serde_json::Deserializer::from_str(&content[abs_json_start..])
+                    .into_iter::<Value>();
+                match de.next() {
+                    Some(Ok(val @ Value::Object(_))) => {
+                        let end = abs_json_start + de.byte_offset();
+                        if let Some((name, arguments)) =
+                            parse_json_tool_call_value(&val, &allowed_names, allowed_tools)
+                        {
+                            cleaned.push_str(&content[cursor..start]);
+                            calls.push(ToolCall {
+                                id: super::next_synthetic_call_id("call_text"),
+                                name,
+                                arguments,
+                            });
+                            cursor = end;
+                            continue;
+                        }
+                        let after = start + OPEN_INK.len();
+                        cleaned.push_str(&content[cursor..after]);
+                        cursor = after;
+                        continue;
+                    }
+                    _ => break,
+                }
+            };
+            let repaired_inner = repair_tool_arguments(raw_inner);
+            let parsed_call = serde_json::from_str::<Value>(&repaired_inner)
+                .ok()
+                .and_then(|v| parse_json_tool_call_value(&v, &allowed_names, allowed_tools));
+            if let Some((name, arguments)) = parsed_call {
+                cleaned.push_str(&content[cursor..start]);
+                calls.push(ToolCall {
+                    id: super::next_synthetic_call_id("call_text"),
+                    name,
+                    arguments,
+                });
+                cursor = end_pos;
+            } else {
+                cleaned.push_str(&content[cursor..end_pos]);
+                cursor = end_pos;
+            }
+        }
+        if !calls.is_empty() {
+            cleaned.push_str(&content[cursor..]);
+            return (cleaned.trim().to_string(), calls);
+        }
+    }
+
     (content.to_string(), Vec::new())
 }
 
@@ -932,4 +1069,29 @@ fn find_markdown_fence_ranges(content: &str) -> Vec<(usize, usize)> {
         ranges.push((start, content.len()));
     }
     ranges
+}
+
+#[cfg(test)]
+mod stream_holdback_tests {
+    use super::*;
+
+    #[test]
+    fn visible_stream_prefix_holds_back_tool_openers_outside_code_spans() {
+        assert_eq!(visible_stream_prefix("Checking files now."), "Checking files now.");
+        assert_eq!(
+            visible_stream_prefix("Checking files <tool_call>{\"name\":\"read\"}"),
+            "Checking files "
+        );
+        assert_eq!(
+            visible_stream_prefix("Checking <tool_ca"),
+            "Checking "
+        );
+        assert_eq!(
+            visible_stream_prefix("Checking <|content_invoke_tool_json|>{\"name\":\"read\"}"),
+            "Checking "
+        );
+        // Inside inline code spans, tool opener examples remain visible.
+        let code = "Example: `<tool_call>` syntax";
+        assert_eq!(visible_stream_prefix(code), code);
+    }
 }

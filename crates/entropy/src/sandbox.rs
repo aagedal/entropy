@@ -124,6 +124,7 @@ pub struct SandboxedShellRunner {
     mode: SandboxMode,
     extra_writable_paths: Vec<PathBuf>,
     extra_stripped_env: Vec<String>,
+    path_rules: crate::path_rules::PathBoundaryRules,
     home_dir: Option<PathBuf>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     session_temp_dir: PathBuf,
@@ -220,6 +221,7 @@ impl SandboxedShellRunner {
             mode,
             extra_writable_paths: Vec::new(),
             extra_stripped_env: Vec::new(),
+            path_rules: crate::path_rules::PathBoundaryRules::default(),
             home_dir,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             session_temp_dir,
@@ -299,6 +301,7 @@ impl SandboxedShellRunner {
                 self.mode.allows_network(),
                 &self.extra_writable_paths,
                 self.sensitive_targets_cached(),
+                &self.path_rules,
             );
             (tmpdir.to_path_buf(), profile)
         });
@@ -312,6 +315,7 @@ impl SandboxedShellRunner {
                 self.mode.allows_network(),
                 &self.extra_writable_paths,
                 self.sensitive_targets_cached(),
+                &self.path_rules,
             ))
         }
     }
@@ -393,6 +397,17 @@ impl SandboxedShellRunner {
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = changed;
+        self
+    }
+
+    /// Configures workspace path boundaries (`hidden_paths` and `write_protected_paths`) enforced
+    /// inside the OS sandbox (Seatbelt SBPL on macOS).
+    pub fn with_path_rules(mut self, rules: crate::path_rules::PathBoundaryRules) -> Self {
+        self.path_rules = rules;
+        #[cfg(target_os = "macos")]
+        {
+            self.cached_sbpl_profile = std::sync::OnceLock::new();
+        }
         self
     }
 
@@ -492,7 +507,8 @@ impl CommandRunner for SandboxedShellRunner {
         Some(std::sync::Arc::new(
             SandboxedShellRunner::new(worktree_root, self.mode)
                 .with_extra_writable_paths(self.extra_writable_paths.clone())
-                .with_stripped_env(self.extra_stripped_env.clone()),
+                .with_stripped_env(self.extra_stripped_env.clone())
+                .with_path_rules(self.path_rules.clone()),
         ))
     }
 
@@ -580,6 +596,7 @@ impl CommandRunner for SandboxedShellRunner {
                         &self.extra_writable_paths,
                         self.sensitive_targets_cached(),
                         self.home_sensitive_ctx_cached(),
+                        &self.path_rules,
                     );
                     let bwrap_bin = cached_bwrap_path();
                     let mut c = std::process::Command::new(bwrap_bin);
@@ -1283,6 +1300,7 @@ pub fn build_macos_seatbelt_profile_with_extras(
         allow_network,
         extra_writable,
         &targets,
+        &crate::path_rules::PathBoundaryRules::default(),
     )
 }
 
@@ -1293,6 +1311,7 @@ fn build_macos_seatbelt_profile_inner(
     allow_network: bool,
     extra_writable: &[PathBuf],
     sensitive: &[PathBuf],
+    path_rules: &crate::path_rules::PathBoundaryRules,
 ) -> String {
     let ws = sbpl_escape(&resolve_best_effort(workspace_root));
     let mut tmp_rules = String::new();
@@ -1338,8 +1357,12 @@ fn build_macos_seatbelt_profile_inner(
     // Restrict file writes strictly to the workspace, isolated session temp dir, configured caches, and /dev/null.
     let mut extra_rules = String::new();
     for path in extra_writable {
-        if !is_sensitive_path(path, home_dir) {
-            let resolved = resolve_best_effort(path);
+        let resolved = resolve_best_effort(path);
+        if !is_sensitive_path(path, home_dir)
+            && !is_sensitive_path(&resolved, home_dir)
+            && !is_system_denylisted_path(path, &resolved)
+            && !has_symlink_pointing_to_sensitive(path, home_dir)
+        {
             let esc = sbpl_escape(&resolved);
             extra_rules.push_str(&format!("  (subpath \"{esc}\")\n"));
         }
@@ -1363,6 +1386,24 @@ fn build_macos_seatbelt_profile_inner(
             "(deny file-read* (subpath \"{esc}\") (literal \"{esc}\"))\n\
              (deny file-write* (subpath \"{esc}\") (literal \"{esc}\"))\n"
         ));
+    }
+    if !path_rules.is_empty() {
+        let ws_resolved = resolve_best_effort(workspace_root);
+        let ws_posix = ws_resolved.to_string_lossy().replace('\\', "/");
+        for rule in &path_rules.hidden_paths {
+            if let Some(re) = crate::path_rules::seatbelt_regex_for_rule(&ws_posix, rule) {
+                let esc_re = sbpl_escape(Path::new(&re));
+                rules.push_str(&format!(
+                    "(deny file-read* file-write* (regex #\"{esc_re}\"))\n"
+                ));
+            }
+        }
+        for rule in &path_rules.write_protected_paths {
+            if let Some(re) = crate::path_rules::seatbelt_regex_for_rule(&ws_posix, rule) {
+                let esc_re = sbpl_escape(Path::new(&re));
+                rules.push_str(&format!("(deny file-write* (regex #\"{esc_re}\"))\n"));
+            }
+        }
     }
 
     if allow_network {
@@ -1467,6 +1508,7 @@ fn build_linux_bwrap_args_with_temp(
         extra_writable,
         &targets,
         None,
+        &crate::path_rules::PathBoundaryRules::default(),
     )
 }
 
@@ -1481,6 +1523,7 @@ fn build_linux_bwrap_args_inner(
     extra_writable: &[PathBuf],
     sensitive: &[PathBuf],
     home_ctx: Option<&HomeSensitiveContext>,
+    path_rules: &crate::path_rules::PathBoundaryRules,
 ) -> Vec<String> {
     let ws = resolve_best_effort(workspace_root).display().to_string();
     let mut args: Vec<String> = vec![
@@ -1533,7 +1576,8 @@ fn build_linux_bwrap_args_inner(
         }
     }
 
-    // Bind-mount any configured extra writable cache dirs (when existing and non-sensitive).
+    // Bind-mount any configured extra writable cache dirs (when existing, non-sensitive, and not
+    // traversing an intermediate symlink into a sensitive/system location).
     for path in extra_writable {
         if !path.exists() {
             continue;
@@ -1541,9 +1585,12 @@ fn build_linux_bwrap_args_inner(
         let canon = resolve_best_effort(path);
         let sensitive_hit = match home_ctx {
             Some(ctx) => ctx.is_sensitive(path, &canon) || ctx.is_cache_credential(path, &canon),
-            None => is_sensitive_path(path, home_dir),
+            None => is_sensitive_path(path, home_dir) || is_sensitive_path(&canon, home_dir),
         };
-        if !sensitive_hit {
+        if !sensitive_hit
+            && !is_system_denylisted_path(path, &canon)
+            && !has_symlink_pointing_to_sensitive(path, home_dir)
+        {
             let s = canon.display().to_string();
             args.push("--bind".into());
             args.push(s.clone());
@@ -1579,6 +1626,31 @@ fn build_linux_bwrap_args_inner(
         }
     }
 
+    // Enforce workspace `path_rules` inside Bubblewrap (applied AFTER `--bind ws ws`):
+    // - `write_protected_paths` existing under workspace are re-bound read-only (`--ro-bind`)
+    // - `hidden_paths` existing under workspace are masked (`--tmpfs` for dirs, `/dev/null` for files)
+    if !path_rules.is_empty() {
+        let ws_root = resolve_best_effort(workspace_root);
+        let (hidden_hits, ro_hits) = collect_bwrap_path_rule_targets(&ws_root, path_rules, 256);
+        for ro_path in ro_hits {
+            let s = ro_path.display().to_string();
+            args.push("--ro-bind".into());
+            args.push(s.clone());
+            args.push(s);
+        }
+        for (h_path, is_dir) in hidden_hits {
+            let s = h_path.display().to_string();
+            if is_dir {
+                args.push("--tmpfs".into());
+                args.push(s);
+            } else {
+                args.push("--ro-bind".into());
+                args.push("/dev/null".into());
+                args.push(s);
+            }
+        }
+    }
+
     if !allow_network {
         args.push("--unshare-net".into());
     }
@@ -1588,6 +1660,101 @@ fn build_linux_bwrap_args_inner(
     args.push("-c".into());
     args.push(command.to_string());
     args
+}
+
+/// Checks every ancestor prefix of `path` to ensure no intermediate symlink resolves into a
+/// sensitive credential directory (ignoring standard OS symlinks like macOS `/var` -> `/private/var`).
+fn has_symlink_pointing_to_sensitive(path: &Path, home_dir: Option<&Path>) -> bool {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            let target = resolve_best_effort(&cur);
+            // Ignore macOS's standard root-level `/var -> /private/var` and `/tmp -> /private/tmp`
+            // symlinks which are ancestors of every temp/user path on macOS.
+            if (cur == Path::new("/var") && target == Path::new("/private/var"))
+                || (cur == Path::new("/tmp") && target == Path::new("/private/tmp"))
+            {
+                continue;
+            }
+            if is_sensitive_path(&target, home_dir) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Bounded walk of `ws_root` returning existing `(hidden_files_and_dirs, write_protected_paths)`
+/// matching `rules` for Bubblewrap mount enforcement.
+fn collect_bwrap_path_rule_targets(
+    ws_root: &Path,
+    rules: &crate::path_rules::PathBoundaryRules,
+    limit: usize,
+) -> (Vec<(PathBuf, bool)>, Vec<PathBuf>) {
+    let mut hidden = Vec::new();
+    let mut ro = Vec::new();
+    let roots = [ws_root.to_path_buf()];
+    let mut stack: Vec<(PathBuf, usize)> = vec![(ws_root.to_path_buf(), 0)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 4 || visited >= limit * 4 {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            visited += 1;
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(rel) = p.strip_prefix(ws_root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str == ".git" || rel_str == "target" || rel_str == "node_modules" {
+                continue;
+            }
+            let is_dir = meta.is_dir();
+            if rules.is_hidden(&p, &roots) {
+                if hidden.len() < limit {
+                    hidden.push((p, is_dir));
+                }
+                continue;
+            }
+            if rules.matching_write_protected_rule(&p, &roots).is_some() {
+                if ro.len() < limit {
+                    ro.push(p);
+                }
+                continue;
+            }
+            if is_dir && depth < 4 {
+                stack.push((p, depth + 1));
+            }
+        }
+    }
+    (hidden, ro)
+}
+
+/// Returns `true` when command output indicates an OS sandbox denial (macOS Seatbelt,
+/// Linux Bubblewrap, or Landlock), so callers can offer an explicit one-shot unsandboxed retry
+/// without inheriting session-prefix auto-allows.
+pub fn is_sandbox_denial_output(output: &str) -> bool {
+    if output.is_empty() {
+        return false;
+    }
+    let lower = output.to_ascii_lowercase();
+    lower.contains("operation not permitted")
+        || lower.contains("read-only file system")
+        || lower.contains("sandbox: deny")
+        || (lower.contains("permission denied") && lower.contains("exit code"))
 }
 
 /// Builds a Linux Landlock allow-list policy confining writes to `workspace_root`, temp space,

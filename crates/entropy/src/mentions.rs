@@ -1,0 +1,248 @@
+//! Special `@` context mention expansion (`@diff`, `@staged`, `@problems`, `@git:<ref>`).
+//!
+//! Shared between the standalone Entropy TUI, ACP, RPC, headless mode, and host embedders
+//! (such as Agent Superviser) so every frontend uses identical git-ref sanitization, hardened
+//! git flags, bounded stdout reads, and LSP diagnostic formatting.
+
+use std::collections::HashSet;
+use std::io::Read as _;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use crate::lsp::LspManager;
+use crate::tools::clip;
+
+const MAX_AT_MENTION_BLOCK_CHARS: usize = 10_000;
+const MAX_AT_MENTION_TOTAL_CHARS: usize = 16_000;
+const MAX_AT_MENTION_GIT_STDOUT_BYTES: u64 = 512 * 1024;
+const AT_MENTION_GIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Validates a user-supplied `@git:<ref>` revision string against git option injection.
+pub fn is_safe_git_ref(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && !raw.starts_with('-')
+        && !raw.contains("..")
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'.' | b'_' | b'/' | b'~' | b'^' | b'@' | b'-')
+        })
+}
+
+fn run_bounded_git_cmd(workspace_root: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    #[cfg(windows)]
+    let hooks_null = "NUL";
+    #[cfg(not(windows))]
+    let hooks_null = "/dev/null";
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        &format!("core.hooksPath={hooks_null}"),
+        "-c",
+        "protocol.ext.allow=never",
+    ])
+    .args(args)
+    .current_dir(workspace_root)
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || -> (Vec<u8>, bool) {
+        let mut buf = Vec::new();
+        let _ = stdout
+            .take(MAX_AT_MENTION_GIT_STDOUT_BYTES.saturating_add(1))
+            .read_to_end(&mut buf);
+        let truncated = (buf.len() as u64) > MAX_AT_MENTION_GIT_STDOUT_BYTES;
+        if truncated {
+            buf.truncate(MAX_AT_MENTION_GIT_STDOUT_BYTES as usize);
+        }
+        (buf, truncated)
+    });
+    let deadline = Instant::now() + AT_MENTION_GIT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(
+                    Duration::from_millis(15).min(deadline.saturating_duration_since(now)),
+                );
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let (bytes, truncated) = reader.join().ok()?;
+    if !truncated && !status.is_some_and(|st| st.success()) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Some("(empty)".to_string());
+    }
+    Some(clip(trimmed, MAX_AT_MENTION_BLOCK_CHARS))
+}
+
+/// Fast zero-subprocess check for whether `text` contains any special context mention
+/// (`@diff`, `@staged`, `@problems`, `@git:<ref>`).
+pub fn has_special_at_mentions(text: &str) -> bool {
+    if !text.contains('@') {
+        return false;
+    }
+    for raw_tok in text.split_whitespace() {
+        let tok = raw_tok.trim_end_matches(['.', ',', ';', ':', ')', ']', '?', '!']);
+        let Some(rest) = tok.strip_prefix('@') else {
+            continue;
+        };
+        let lower = rest.to_ascii_lowercase();
+        if matches!(lower.as_str(), "diff" | "staged" | "problems") {
+            return true;
+        }
+        if let Some(git_ref) = rest.strip_prefix("git:").or_else(|| rest.strip_prefix("GIT:"))
+            && is_safe_git_ref(git_ref)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Expands special `@` context mentions (`@diff`, `@staged`, `@problems`, `@git:<ref>`) in a
+/// submitted user prompt into bounded `<context source="...">` blocks. Returns `text` unchanged
+/// with zero subprocesses when no special mentions are present.
+pub fn expand_special_at_mentions(
+    text: &str,
+    workspace_root: &Path,
+    lsp: Option<&LspManager>,
+) -> String {
+    if !has_special_at_mentions(text) {
+        return text.to_string();
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    let mut total_chars = 0usize;
+
+    for raw_tok in text.split_whitespace() {
+        let tok = raw_tok.trim_end_matches(['.', ',', ';', ':', ')', ']', '?', '!']);
+        let Some(rest) = tok.strip_prefix('@') else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let lower = rest.to_ascii_lowercase();
+        let entry: Option<(String, String)> = if lower == "diff" {
+            if !seen.insert("diff".into()) {
+                continue;
+            }
+            let body = run_bounded_git_cmd(
+                workspace_root,
+                &["diff", "--no-ext-diff", "--no-textconv", "--no-color"],
+            )
+            .unwrap_or_else(|| "(git diff unavailable)".into());
+            Some(("@diff (git diff)".into(), body))
+        } else if lower == "staged" {
+            if !seen.insert("staged".into()) {
+                continue;
+            }
+            let body = run_bounded_git_cmd(
+                workspace_root,
+                &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"],
+            )
+            .unwrap_or_else(|| "(git diff --cached unavailable)".into());
+            Some(("@staged (git diff --cached)".into(), body))
+        } else if lower == "problems" {
+            if !seen.insert("problems".into()) {
+                continue;
+            }
+            let body = lsp
+                .and_then(|mgr| mgr.cached_diagnostics_summary())
+                .unwrap_or_else(|| "(no cached LSP errors/warnings)".into());
+            Some((
+                "@problems (LSP diagnostics)".into(),
+                clip(&body, MAX_AT_MENTION_BLOCK_CHARS),
+            ))
+        } else if let Some(git_ref) = rest.strip_prefix("git:").or_else(|| rest.strip_prefix("GIT:")) {
+            if !is_safe_git_ref(git_ref) {
+                continue;
+            }
+            let key = format!("git:{git_ref}");
+            if !seen.insert(key) {
+                continue;
+            }
+            let body = run_bounded_git_cmd(
+                workspace_root,
+                &[
+                    "show",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--stat",
+                    "--patch",
+                    git_ref,
+                ],
+            )
+            .unwrap_or_else(|| format!("(git show {git_ref} unavailable)"));
+            Some((format!("@git:{git_ref}"), body))
+        } else {
+            None
+        };
+
+        if let Some((label, body)) = entry {
+            let rem = MAX_AT_MENTION_TOTAL_CHARS.saturating_sub(total_chars);
+            if rem < 128 {
+                break;
+            }
+            let clipped = clip(&body, rem);
+            total_chars = total_chars.saturating_add(clipped.len());
+            blocks.push((label, clipped));
+        }
+    }
+
+    if blocks.is_empty() {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for (label, body) in blocks {
+        out.push_str(&format!(
+            "\n\n<context source=\"{label}\">\n{body}\n</context>"
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_git_option_injection_and_expands_problems() {
+        assert!(!is_safe_git_ref("--exec=id"));
+        assert!(!is_safe_git_ref("HEAD..main"));
+        assert!(is_safe_git_ref("HEAD~1"));
+        assert!(is_safe_git_ref("main"));
+        assert!(!has_special_at_mentions("Inspect @git:--exec=id"));
+        assert!(has_special_at_mentions("Review @diff and @staged."));
+
+        let dir = std::env::temp_dir();
+        assert_eq!(
+            expand_special_at_mentions("Inspect @git:--exec=id", &dir, None),
+            "Inspect @git:--exec=id"
+        );
+        let expanded = expand_special_at_mentions("Fix @problems please", &dir, None);
+        assert!(expanded.contains("<context source=\"@problems (LSP diagnostics)\">"));
+    }
+}

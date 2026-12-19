@@ -36,6 +36,7 @@ fn fake_manager(count: usize) -> McpManager {
         server_configs: HashMap::new(),
         cwd: PathBuf::from("."),
         tools,
+        recovered_tools: RwLock::new(Vec::new()),
         resources: Vec::new(),
         prompts: Vec::new(),
         statuses: vec![McpServerStatus {
@@ -647,6 +648,7 @@ fn validates_mcp_http_urls_and_bounds_definitions_and_list_outputs() {
             read_only_hint: None,
             destructive_hint: None,
         }],
+        recovered_tools: RwLock::new(Vec::new()),
         resources: (0..40)
             .map(|i| McpResourceInfo {
                 server: "srv".into(),
@@ -2564,6 +2566,7 @@ done
         server_configs,
         cwd: dir.clone(),
         tools: Vec::new(),
+        recovered_tools: RwLock::new(Vec::new()),
         resources: Vec::new(),
         prompts: Vec::new(),
         statuses: Vec::new(),
@@ -2630,4 +2633,37 @@ async fn pending_mcp_provider_exposes_connecting_namespaces_and_waits_for_manage
     // handled so calls advertised at turn start never fail with "no tool called mcp_discover".
     assert!(provider.handles("mcp_discover"));
     assert!(provider.handles("mcp_call"));
+}
+
+#[test]
+fn case_tolerant_tool_resolution_fuzzy_discover_and_pending_handles() {
+    let mgr = fake_manager(3);
+    // Exact, case-insensitive, and separator variants all resolve cleanly.
+    assert_eq!(
+        mgr.resolve_tool("MCP__SRV__TOOL_1").map(|t| t.qualified_name),
+        Some("mcp__srv__tool_1".into())
+    );
+    assert_eq!(
+        mgr.resolve_tool("srv__tool_2").map(|t| t.qualified_name),
+        Some("mcp__srv__tool_2".into())
+    );
+    assert_eq!(
+        mgr.resolve_tool("srv:TOOL_0").map(|t| t.qualified_name),
+        Some("mcp__srv__tool_0".into())
+    );
+    assert!(mgr.handles("MCP__Srv__Tool_1"));
+    assert!(mgr.handles("srv__tool_2"));
+    assert!(!mgr.handles("read"));
+
+    // Multi-token and subsequence fuzzy search in `mcp_discover`.
+    let fuzzy = mgr.discover_tools(&json!({"query": "srv 2"}));
+    assert!(fuzzy.contains("mcp__srv__tool_2"), "{fuzzy}");
+
+    // PendingMcpProvider routes deferred server-scoped tool names while connecting.
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let pending = PendingMcpProvider::new(vec!["github".into()], rx);
+    assert!(pending.handles("mcp__github__list_issues"));
+    assert!(pending.handles("GitHub__list_issues"));
+    assert!(pending.handles("github:list_issues"));
+    assert!(!pending.handles("bash"));
 }

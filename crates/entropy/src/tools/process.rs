@@ -23,7 +23,11 @@ pub const MAX_TIMEOUT: u64 = 600;
 pub const MAX_CONFIGURABLE_TIMEOUT: u64 = 3600;
 /// Default silent-output duration (seconds) before a foreground `bash` command without an explicit
 /// `timeout` is automatically promoted to [`BackgroundProcessManager`] instead of blocking.
-pub const DEFAULT_IDLE_BACKGROUND_SECS: u64 = 45;
+pub const DEFAULT_IDLE_BACKGROUND_SECS: u64 = 15;
+/// Default active foreground duration (seconds) before a long-running `bash` command without an
+/// explicit `timeout` is automatically promoted to [`BackgroundProcessManager`] so the user can
+/// keep chatting with the agent while the command runs live in the background.
+pub const DEFAULT_FOREGROUND_BACKGROUND_SECS: u64 = 30;
 /// Rolling byte buffer retained per managed background process.
 const BG_OUTPUT_CAP: usize = 128 << 10;
 /// Brief startup settle window when spawning a background process to capture early logs / immediate crashes.
@@ -132,6 +136,21 @@ pub enum ForegroundOutcome {
         bg_id: String,
         pid: Option<u32>,
         idle_secs: u64,
+        partial_output: String,
+    },
+    /// The command remained active past the foreground timeout and was handed off alive to
+    /// [`BackgroundProcessManager`] instead of being killed.
+    AutoBackgroundedOnTimeout {
+        bg_id: String,
+        pid: Option<u32>,
+        timeout_secs: u64,
+        partial_output: String,
+    },
+    /// The user explicitly asked to move the running foreground command to the background (`b` in
+    /// the Commands inspector) so they can immediately continue chatting with the agent.
+    UserBackgrounded {
+        bg_id: String,
+        pid: Option<u32>,
         partial_output: String,
     },
 }
@@ -273,6 +292,19 @@ pub trait ToolProvider: Send + Sync {
         cancel: watch::Receiver<bool>,
         on_output: Option<OutputCallback>,
     ) -> Pin<Box<dyn Future<Output = String> + Send + '_>>;
+
+    /// Executes the tool call with tamper-proof [`crate::approval::ApprovalOrigin`] provenance
+    /// (`ExplicitUser` vs `SessionRule` vs `AutoPolicy`). Defaults to calling [`Self::run`].
+    fn run_with_origin(
+        &self,
+        name: &str,
+        arguments: &str,
+        _origin: crate::approval::ApprovalOrigin,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+    ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+        self.run(name, arguments, cancel, on_output)
+    }
 }
 
 /// Registry of user-defined custom command tools declared in `config.toml` (`[[tools]]`).
@@ -1807,10 +1839,23 @@ impl Drop for GroupGuard {
 struct BgProcessState {
     command: String,
     started_at: Instant,
+    finished_at: Option<Instant>,
     output: VecDeque<u8>,
     total_bytes: usize,
     read_offset: usize,
     exit_summary: Option<String>,
+}
+
+/// Read-only point-in-time snapshot of a managed background shell process (for UI inspection).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundProcessSnapshot {
+    pub id: String,
+    pub command: String,
+    pub running: bool,
+    pub elapsed_ms: u64,
+    pub exit_summary: Option<String>,
+    pub output_tail: String,
+    pub total_bytes: usize,
 }
 
 struct BgEntry {
@@ -1843,10 +1888,16 @@ impl Drop for BgSlotReservation<'_> {
 
 /// Manages background shell processes started via `bash(background: true)` across turns,
 /// retaining rolling output buffers and guaranteeing process-group cleanup on drop.
-#[derive(Default)]
 pub struct BackgroundProcessManager {
     next_id: AtomicU64,
     table: Mutex<BgTable>,
+    bg_promote_tx: watch::Sender<u64>,
+}
+
+impl Default for BackgroundProcessManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 const MAX_RUNNING_BG: usize = 16;
@@ -1854,7 +1905,23 @@ const MAX_RETAINED_BG: usize = 32;
 
 impl BackgroundProcessManager {
     pub fn new() -> Self {
-        Self::default()
+        let (bg_promote_tx, _) = watch::channel(0u64);
+        Self {
+            next_id: AtomicU64::new(0),
+            table: Mutex::new(BgTable::default()),
+            bg_promote_tx,
+        }
+    }
+
+    /// Signals any active foreground `bash` command managed by this session to migrate immediately
+    /// into the background without killing it so the agent & user can continue talking right away.
+    pub fn request_background_foreground(&self) {
+        self.bg_promote_tx.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Subscribes to user-triggered foreground-to-background migration requests.
+    pub fn subscribe_background_request(&self) -> watch::Receiver<u64> {
+        self.bg_promote_tx.subscribe()
     }
 
     /// Returns `true` if `id` has exited or is no longer tracked by this manager.
@@ -1927,6 +1994,7 @@ impl BackgroundProcessManager {
         let state = Arc::new(Mutex::new(BgProcessState {
             command,
             started_at,
+            finished_at: None,
             output,
             total_bytes,
             read_offset,
@@ -2056,6 +2124,7 @@ impl BackgroundProcessManager {
                 let mut g = state_task.lock().unwrap_or_else(|e| e.into_inner());
                 if g.exit_summary.is_none() {
                     g.exit_summary = Some(summary);
+                    g.finished_at = Some(Instant::now());
                 }
             }
             let _ = exited_tx.send(true);
@@ -2271,6 +2340,7 @@ impl BackgroundProcessManager {
             let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
             if g.exit_summary.is_none() {
                 g.exit_summary = Some("stopped".into());
+                g.finished_at = Some(Instant::now());
             }
             let summary = g.exit_summary.clone().unwrap_or_else(|| "stopped".into());
             let skip = g.output.len().saturating_sub(4_000);
@@ -2291,6 +2361,73 @@ impl BackgroundProcessManager {
         } else {
             Ok(format!("Stopped `{id}` ({summary}).\n\nTrailing output:\n{text}"))
         }
+    }
+
+    /// Returns `true` if at least one managed background process is currently running.
+    pub fn has_running(&self) -> bool {
+        let Ok(table) = self.table.lock() else {
+            return false;
+        };
+        table.entries.values().any(|entry| {
+            entry
+                .state
+                .lock()
+                .map(|g| g.exit_summary.is_none())
+                .unwrap_or(false)
+        })
+    }
+
+    /// Returns point-in-time snapshots of all tracked background processes (oldest-to-newest
+    /// creation order), capturing up to `max_tail_bytes` of each process's rolling output buffer.
+    pub fn snapshots(&self, max_tail_bytes: usize) -> Vec<BackgroundProcessSnapshot> {
+        let entries: Vec<(String, Arc<Mutex<BgProcessState>>)> = {
+            let Ok(table) = self.table.lock() else {
+                return Vec::new();
+            };
+            table
+                .order
+                .iter()
+                .filter_map(|id| {
+                    table
+                        .entries
+                        .get(id)
+                        .map(|e| (id.clone(), e.state.clone()))
+                })
+                .collect()
+        };
+        let mut out = Vec::with_capacity(entries.len());
+        for (id, state) in entries {
+            let g = state.lock().unwrap_or_else(|e| e.into_inner());
+            let running = g.exit_summary.is_none();
+            let elapsed_ms = g
+                .finished_at
+                .map(|end| end.saturating_duration_since(g.started_at))
+                .unwrap_or_else(|| g.started_at.elapsed())
+                .as_millis() as u64;
+            let output_tail = if max_tail_bytes == 0 || g.output.is_empty() {
+                String::new()
+            } else {
+                let skip = g.output.len().saturating_sub(max_tail_bytes);
+                let tail: Vec<u8> = g.output.iter().skip(skip).copied().collect();
+                let trim_prefix = skip > 0 || g.total_bytes > g.output.len();
+                let start = if trim_prefix {
+                    trim_utf8_continuation_prefix(&tail)
+                } else {
+                    0
+                };
+                super::clean_ansi_and_cr(&String::from_utf8_lossy(&tail[start..]))
+            };
+            out.push(BackgroundProcessSnapshot {
+                id,
+                command: g.command.clone(),
+                running,
+                elapsed_ms,
+                exit_summary: g.exit_summary.clone(),
+                output_tail,
+                total_bytes: g.total_bytes,
+            });
+        }
+        out
     }
 
     /// Lists all tracked background processes and their current status.
@@ -2744,6 +2881,7 @@ async fn run_process_or_background(
     let idle_deadline = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle_deadline);
     let mut idle_armed = !idle_timeout.is_zero() && idle_timeout < timeout;
+    let mut bg_req_rx = bg_manager.subscribe_background_request();
     let mut reaped_status: Option<std::process::ExitStatus> = None;
 
     while !(out_done && err_done) {
@@ -2847,11 +2985,94 @@ async fn run_process_or_background(
                 idle_armed = false;
             },
             _ = &mut deadline => {
+                // If the process is still running and we have a free background slot, migrate it
+                // cleanly into `BackgroundProcessManager` instead of killing active builds/tests.
+                #[cfg(unix)]
+                let child_exited = child_has_exited_unreaped(group_guard.0);
+                #[cfg(not(unix))]
+                let child_exited = if let Ok(Some(status)) = child.try_wait() {
+                    reaped_status = Some(status);
+                    group_guard.0 = None;
+                    true
+                } else {
+                    false
+                };
+                if !child_exited && let Ok(slot) = bg_manager.reserve_slot() {
+                    capture.flush_stream(&on_output);
+                    let seed = capture.seed_bytes();
+                    let total = capture.total;
+                    let partial_output = capture.format_output();
+                    group_guard.0 = None;
+                    if let Some(flag) = disarm_on_background {
+                        flag.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                    let (bg_id, bg_pid, _) = bg_manager.register_and_monitor(
+                        slot,
+                        command_label,
+                        child,
+                        stdout,
+                        stderr,
+                        out_done,
+                        err_done,
+                        seed,
+                        total,
+                        total,
+                        started_at,
+                        cleanup_guard.take(),
+                    );
+                    return Ok(ForegroundOutcome::AutoBackgroundedOnTimeout {
+                        bg_id,
+                        pid: bg_pid,
+                        timeout_secs: timeout.as_secs(),
+                        partial_output,
+                    });
+                }
                 capture.flush_stream(&on_output);
                 kill_process_group_async(group_guard.0.take()).await;
                 let _ = child.start_kill();
                 let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
                 return Err(capture.format_timeout_err(timeout));
+            }
+            _ = bg_req_rx.changed() => {
+                #[cfg(unix)]
+                let child_exited = child_has_exited_unreaped(group_guard.0);
+                #[cfg(not(unix))]
+                let child_exited = if let Ok(Some(status)) = child.try_wait() {
+                    reaped_status = Some(status);
+                    group_guard.0 = None;
+                    true
+                } else {
+                    false
+                };
+                if !child_exited && let Ok(slot) = bg_manager.reserve_slot() {
+                    capture.flush_stream(&on_output);
+                    let seed = capture.seed_bytes();
+                    let total = capture.total;
+                    let partial_output = capture.format_output();
+                    group_guard.0 = None;
+                    if let Some(flag) = disarm_on_background {
+                        flag.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                    let (bg_id, bg_pid, _) = bg_manager.register_and_monitor(
+                        slot,
+                        command_label,
+                        child,
+                        stdout,
+                        stderr,
+                        out_done,
+                        err_done,
+                        seed,
+                        total,
+                        total,
+                        started_at,
+                        cleanup_guard.take(),
+                    );
+                    return Ok(ForegroundOutcome::UserBackgrounded {
+                        bg_id,
+                        pid: bg_pid,
+                        partial_output,
+                    });
+                }
             }
             _ = wait_cancelled(&mut cancel) => {
                 capture.flush_stream(&on_output);
@@ -2867,6 +3088,7 @@ async fn run_process_or_background(
     enum WaitOrIdle {
         Exited(std::io::Result<std::process::ExitStatus>),
         Idle,
+        UserRequested,
         TimedOut,
         Cancelled,
     }
@@ -2885,12 +3107,14 @@ async fn run_process_or_background(
                 WaitOrIdle::Exited(status)
             }
             _ = &mut idle_deadline, if idle_armed => WaitOrIdle::Idle,
+            _ = bg_req_rx.changed() => WaitOrIdle::UserRequested,
             _ = &mut deadline => WaitOrIdle::TimedOut,
             _ = wait_cancelled(&mut cancel) => WaitOrIdle::Cancelled,
         };
         match first {
             WaitOrIdle::Exited(status) => status,
-            WaitOrIdle::Idle => {
+            WaitOrIdle::Idle | WaitOrIdle::UserRequested => {
+                let user_requested = matches!(first, WaitOrIdle::UserRequested);
                 if let Ok(Some(status)) = child.try_wait() {
                     group_guard.0 = None;
                     Ok(status)
@@ -2916,6 +3140,13 @@ async fn run_process_or_background(
                         started_at,
                         cleanup_guard.take(),
                     );
+                    if user_requested {
+                        return Ok(ForegroundOutcome::UserBackgrounded {
+                            bg_id,
+                            pid: bg_pid,
+                            partial_output,
+                        });
+                    }
                     return Ok(ForegroundOutcome::AutoBackgrounded {
                         bg_id,
                         pid: bg_pid,

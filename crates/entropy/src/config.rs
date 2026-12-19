@@ -208,6 +208,10 @@ pub struct CompactionConfig {
     /// Reserved headroom buffer before automatic compaction (e.g. `"20%"`, `"15%"`, `"32k"`, `"16384"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buffer: Option<String>,
+    /// Optional explicit token ceiling for automatic compaction (e.g. `367000` on 1M cloud
+    /// windows to prevent steep API cost cliffs; `0` disables provider soft ceilings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
     /// When `true` (default), proactively pre-computes compaction summaries asynchronously in the
     /// background before hitting the hard compaction threshold so turns don't stall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -216,7 +220,7 @@ pub struct CompactionConfig {
 
 impl CompactionConfig {
     pub fn is_empty(&self) -> bool {
-        self.buffer.is_none() && self.background.is_none()
+        self.buffer.is_none() && self.max_tokens.is_none() && self.background.is_none()
     }
 
     /// Returns `true` when background pre-compaction is enabled (defaults to `true`).
@@ -227,6 +231,9 @@ impl CompactionConfig {
     pub fn merge(&mut self, other: Self) {
         if let Some(buf) = other.buffer.filter(|s| !s.trim().is_empty()) {
             self.buffer = Some(buf);
+        }
+        if other.max_tokens.is_some() {
+            self.max_tokens = other.max_tokens;
         }
         if other.background.is_some() {
             self.background = other.background;
@@ -319,6 +326,10 @@ pub struct SubagentConfig {
     /// Optional wall-clock research duration limit in seconds before forcing synthesis (`0` disables).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_duration_secs: Option<u64>,
+    /// Optional sub-agent nesting depth (`1` default; set `2` to let a sub-agent fan out focused
+    /// parallel read-only child sub-agents). Clamped to `1..=2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u8>,
 }
 
 impl SubagentConfig {
@@ -335,6 +346,7 @@ impl SubagentConfig {
             && self.max_steps.is_none()
             && self.max_tokens.is_none()
             && self.max_duration_secs.is_none()
+            && self.max_depth.is_none()
     }
 
     pub fn merge(&mut self, other: Self) {
@@ -397,6 +409,9 @@ impl SubagentConfig {
         }
         if other.max_duration_secs.is_some() {
             self.max_duration_secs = other.max_duration_secs;
+        }
+        if other.max_depth.is_some() {
+            self.max_depth = other.max_depth.map(|d| d.clamp(1, 2));
         }
     }
 }
@@ -866,6 +881,15 @@ pub struct EntropyConfig {
     /// Maximum explicit `timeout` (seconds) accepted by the `bash` tool (`600` by default, clamped `1..=3600`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bash_timeout_secs: Option<u64>,
+    /// Silent-output threshold (seconds) before a foreground `bash` command without an explicit
+    /// `timeout` is promoted to the background (`15` by default; `0` disables silent auto-bg).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_background_secs: Option<u64>,
+    /// Active foreground window (seconds) before a `bash` command without an explicit `timeout`
+    /// is promoted to the background so the user can keep chatting or run parallel jobs
+    /// (`30` by default; `0` disables early promotion and uses the full default timeout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_background_secs: Option<u64>,
     /// Opt-in file editing protocol (`"replace"` default = 0 extra tokens; `"hashline"` tags `read`
     /// lines with compact content hashes for hash-anchored `edit` calls).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -913,6 +937,11 @@ pub struct EntropyConfig {
     /// startup (cached for 12 hours; defaults to `true`; also disabled by `ENTROPY_NO_UPDATE_CHECK=1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_update_check: Option<bool>,
+    /// Opt-in automatic injection of discovered `SKILL.md` skills into the system prompt index so
+    /// the agent can proactively discover and load skills on its own (`false`/unset by default:
+    /// skills are loaded on demand via `/<skill>` slash commands with 0 base prompt tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_load_skills: Option<bool>,
     /// Optional shell command run after `edit`/`write` to append diagnostics on non-zero exit
     /// (e.g. `"cargo check --message-format=short"` or `"tsc --noEmit"`). Supports `{{path}}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -920,6 +949,11 @@ pub struct EntropyConfig {
     /// Timeout in seconds for `post_edit_check` (defaults to 15s when unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_edit_check_timeout_secs: Option<u64>,
+    /// Optional blocking `Stop` verification command run before an agent turn finishes
+    /// (`"auto"` detects a fast project checker, `"off"` disables, or a custom shell command).
+    /// Trust-gated in project `.entropy/config.toml` identically to `post_edit_check`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_check: Option<String>,
     /// Opt-in built-in `web_fetch` tool (`false`/unset by default = 0 schema tokens; disabled when offline).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_fetch: Option<bool>,
@@ -1027,6 +1061,8 @@ impl std::fmt::Debug for EntropyConfig {
             minimal_context,
             resource_meter,
             max_bash_timeout_secs,
+            idle_background_secs,
+            foreground_background_secs,
             edit_mode,
             modes,
             oracle,
@@ -1041,8 +1077,10 @@ impl std::fmt::Debug for EntropyConfig {
             max_conversation_width,
             macos_option_shortcuts,
             auto_update_check,
+            auto_load_skills,
             post_edit_check,
             post_edit_check_timeout_secs,
+            done_check,
             web_fetch,
             web_search,
             profiles,
@@ -1073,6 +1111,8 @@ impl std::fmt::Debug for EntropyConfig {
             .field("minimal_context", minimal_context)
             .field("resource_meter", resource_meter)
             .field("max_bash_timeout_secs", max_bash_timeout_secs)
+            .field("idle_background_secs", idle_background_secs)
+            .field("foreground_background_secs", foreground_background_secs)
             .field("edit_mode", edit_mode)
             .field("modes", modes)
             .field("oracle", oracle)
@@ -1087,8 +1127,10 @@ impl std::fmt::Debug for EntropyConfig {
             .field("max_conversation_width", max_conversation_width)
             .field("macos_option_shortcuts", macos_option_shortcuts)
             .field("auto_update_check", auto_update_check)
+            .field("auto_load_skills", auto_load_skills)
             .field("post_edit_check", post_edit_check)
             .field("post_edit_check_timeout_secs", post_edit_check_timeout_secs)
+            .field("done_check", done_check)
             .field("web_fetch", web_fetch)
             .field("web_search", web_search)
             .field("profiles", profiles)
@@ -1625,8 +1667,14 @@ impl EntropyConfig {
                 ));
             }
         }
+        // `idle_background_secs` and `foreground_background_secs` only control when already-approved
+        // foreground commands move into the background manager (never bypassing timeout caps).
+        safe.idle_background_secs = self.idle_background_secs;
+        safe.foreground_background_secs = self.foreground_background_secs;
         // `edit_mode` only affects local file read/edit formatting (no endpoint/exec escalation).
         safe.edit_mode = self.edit_mode;
+        // `auto_load_skills` only exposes already trust-gated skills in the prompt index.
+        safe.auto_load_skills = self.auto_load_skills;
         if !self.modes.is_empty() {
             sensitive.push("[modes] (pins Plan/Build model profiles)".into());
         }
@@ -1781,6 +1829,20 @@ impl EntropyConfig {
                 safe.post_edit_check = Some(check.to_string());
             } else {
                 sensitive.push(format!("post_edit_check = \"{check}\""));
+            }
+        }
+
+        // Blocking Stop verification gate (`done_check = "auto" | "<cmd>"`).
+        if let Some(check) = self
+            .done_check
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if matches!(check.to_ascii_lowercase().as_str(), "off" | "none" | "false") {
+                safe.done_check = Some(check.to_string());
+            } else {
+                sensitive.push(format!("done_check = \"{check}\""));
             }
         }
 
@@ -2168,6 +2230,7 @@ impl EntropyConfig {
         let other_approvals = non_empty(other.approvals);
         let other_sandbox = non_empty(other.sandbox);
         let other_post_edit_check = non_empty(other.post_edit_check);
+        let other_done_check = non_empty(other.done_check);
 
         // Switching profile, provider, or base_url in a project config resets inherited global
         // endpoint fields so a global `model`, `profile`, or `api_key` cannot leak into or
@@ -2253,6 +2316,12 @@ impl EntropyConfig {
         if other.max_bash_timeout_secs.is_some() {
             self.max_bash_timeout_secs = other.max_bash_timeout_secs;
         }
+        if other.idle_background_secs.is_some() {
+            self.idle_background_secs = other.idle_background_secs;
+        }
+        if other.foreground_background_secs.is_some() {
+            self.foreground_background_secs = other.foreground_background_secs;
+        }
         if other.edit_mode.is_some() {
             self.edit_mode = other.edit_mode;
         }
@@ -2289,11 +2358,17 @@ impl EntropyConfig {
         if other.auto_update_check.is_some() {
             self.auto_update_check = other.auto_update_check;
         }
+        if other.auto_load_skills.is_some() {
+            self.auto_load_skills = other.auto_load_skills;
+        }
         if other_post_edit_check.is_some() {
             self.post_edit_check = other_post_edit_check;
         }
         if other.post_edit_check_timeout_secs.is_some() {
             self.post_edit_check_timeout_secs = other.post_edit_check_timeout_secs;
+        }
+        if other_done_check.is_some() {
+            self.done_check = other_done_check;
         }
         if other.web_fetch.is_some() {
             self.web_fetch = other.web_fetch;
@@ -2465,6 +2540,32 @@ impl EntropyConfig {
             .clamp(1, crate::tools::MAX_CONFIGURABLE_TIMEOUT)
     }
 
+    /// Effective silent-output auto-background timeout (`15s` default; `None` when set to `0`).
+    pub fn effective_idle_background_timeout(&self) -> Option<std::time::Duration> {
+        match self.idle_background_secs {
+            Some(0) => None,
+            Some(secs) => Some(std::time::Duration::from_secs(
+                secs.clamp(1, crate::tools::MAX_CONFIGURABLE_TIMEOUT),
+            )),
+            None => Some(std::time::Duration::from_secs(
+                crate::tools::DEFAULT_IDLE_BACKGROUND_SECS,
+            )),
+        }
+    }
+
+    /// Effective active foreground auto-background window (`30s` default; `None` when set to `0`).
+    pub fn effective_foreground_background_timeout(&self) -> Option<std::time::Duration> {
+        match self.foreground_background_secs {
+            Some(0) => None,
+            Some(secs) => Some(std::time::Duration::from_secs(
+                secs.clamp(1, crate::tools::MAX_CONFIGURABLE_TIMEOUT),
+            )),
+            None => Some(std::time::Duration::from_secs(
+                crate::tools::DEFAULT_FOREGROUND_BACKGROUND_SECS,
+            )),
+        }
+    }
+
     /// Whether the append-only model-visible resource meter is enabled (`true` by default).
     pub fn resource_meter_enabled(&self) -> bool {
         self.resource_meter.unwrap_or(true)
@@ -2509,6 +2610,12 @@ impl EntropyConfig {
     /// `auto_update_check = false` or `ENTROPY_NO_UPDATE_CHECK=1`).
     pub fn auto_update_check_enabled(&self) -> bool {
         self.auto_update_check.unwrap_or(true) && !crate::update::is_update_check_disabled_by_env()
+    }
+
+    /// Returns whether discovered `SKILL.md` skills are automatically injected into the system
+    /// prompt index (`false` by default — skills load on demand via `/<skill>` at 0 base tokens).
+    pub fn auto_load_skills_enabled(&self) -> bool {
+        self.auto_load_skills == Some(true)
     }
 
     /// Resolves a dedicated [`ModelEndpoint`] for read-only sub-agents from `[subagent]`,

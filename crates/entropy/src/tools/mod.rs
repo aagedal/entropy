@@ -25,11 +25,11 @@ pub(crate) use process::{
     spawn_tokio_command,
 };
 pub use process::{
-    BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry,
-    DEFAULT_IDLE_BACKGROUND_SECS, DEFAULT_TIMEOUT, ForegroundOutcome, LocalShellRunner,
-    MAX_CONFIGURABLE_TIMEOUT, MAX_TIMEOUT, OUTPUT_HEAD, OUTPUT_TAIL, OutputCallback,
-    PersistentShellRunner, ToolProvider,
-    run_process, run_process_streaming,
+    BackgroundProcessManager, BackgroundProcessSnapshot, CommandOutput, CommandRunner,
+    CustomToolRegistry, DEFAULT_FOREGROUND_BACKGROUND_SECS, DEFAULT_IDLE_BACKGROUND_SECS,
+    DEFAULT_TIMEOUT, ForegroundOutcome, LocalShellRunner, MAX_CONFIGURABLE_TIMEOUT, MAX_TIMEOUT,
+    OUTPUT_HEAD, OUTPUT_TAIL, OutputCallback, PersistentShellRunner, ToolProvider, run_process,
+    run_process_streaming,
 };
 pub use web::{
     DEFAULT_WEB_FETCH_MAX_CHARS, HARD_WEB_FETCH_MAX_CHARS, WebFetchProvider, html_to_markdown,

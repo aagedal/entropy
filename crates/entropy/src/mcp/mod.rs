@@ -2509,6 +2509,65 @@ impl McpToolCache {
     }
 }
 
+/// Process-wide or host-owned shared pool for remote Streamable-HTTP MCP clients so multi-workspace
+/// hosts (ACP, RPC, Agent Superviser) reuse live HTTP MCP connections across workspaces without
+/// repeating OAuth/session handshakes.
+#[derive(Default)]
+pub struct McpHttpPool {
+    clients: Mutex<HashMap<String, Arc<McpTransportClient>>>,
+}
+
+impl std::fmt::Debug for McpHttpPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpHttpPool").finish_non_exhaustive()
+    }
+}
+
+impl McpHttpPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn key(name: &str, cfg: &McpServerConfig) -> Option<String> {
+        let url = cfg.url.as_deref()?.trim().trim_end_matches('/');
+        if url.is_empty() {
+            return None;
+        }
+        let mut h = format!("{name}::{url}");
+        if let Some(proto) = cfg.protocol.as_deref() {
+            h.push_str("::p=");
+            h.push_str(proto.trim());
+        }
+        if let Some(env) = cfg.bearer_token_env.as_deref() {
+            h.push_str("::env=");
+            h.push_str(env.trim());
+        }
+        for (k, v) in &cfg.headers {
+            h.push_str("::h=");
+            h.push_str(k);
+            h.push('=');
+            h.push_str(&format!("{:x}", v.len()));
+        }
+        Some(h)
+    }
+
+    async fn get(&self, name: &str, cfg: &McpServerConfig) -> Option<Arc<McpTransportClient>> {
+        let k = Self::key(name, cfg)?;
+        self.clients.lock().await.get(&k).cloned()
+    }
+
+    async fn insert(&self, name: &str, cfg: &McpServerConfig, client: Arc<McpTransportClient>) {
+        if let Some(k) = Self::key(name, cfg) {
+            self.clients.lock().await.insert(k, client);
+        }
+    }
+
+    /// Drops all cached HTTP MCP clients (e.g. after explicit `/mcp reconnect`).
+    pub async fn clear(&self) {
+        self.clients.lock().await.clear();
+    }
+}
+
 /// Manages a set of connected stdio and Streamable HTTP MCP servers and exposes their tools,
 /// resources, and prompts via [`ToolProvider`] and direct API methods.
 pub struct McpManager {
@@ -2517,6 +2576,9 @@ pub struct McpManager {
     server_configs: HashMap<String, McpServerConfig>,
     cwd: PathBuf,
     tools: Vec<McpToolInfo>,
+    /// Dynamically recovered tools from HTTP MCP servers that failed transiently at startup
+    /// and succeeded on a subsequent `mcp_discover` / `mcp_call` retry.
+    recovered_tools: RwLock<Vec<McpToolInfo>>,
     resources: Vec<McpResourceInfo>,
     prompts: Vec<McpPromptInfo>,
     statuses: Vec<McpServerStatus>,
@@ -2541,6 +2603,22 @@ impl McpManager {
         Self::connect_all_with_cache(servers, cwd, McpToolCache::default_path().as_deref()).await
     }
 
+    /// Connects to all enabled MCP servers in parallel while reusing remote Streamable-HTTP
+    /// clients from `pool` across workspaces/sessions.
+    pub async fn connect_all_with_pool(
+        servers: &BTreeMap<String, McpServerConfig>,
+        cwd: &Path,
+        pool: &McpHttpPool,
+    ) -> Self {
+        Self::connect_all_inner(
+            servers,
+            cwd,
+            McpToolCache::default_path().as_deref(),
+            Some(pool),
+        )
+        .await
+    }
+
     /// Connects to all enabled MCP servers in parallel, reading/updating an optional remote HTTP
     /// tool manifest cache so offline remote servers keep their last-known tools registered and
     /// reconnect lazily on the next tool call.
@@ -2548,6 +2626,15 @@ impl McpManager {
         servers: &BTreeMap<String, McpServerConfig>,
         cwd: &Path,
         cache_path: Option<&Path>,
+    ) -> Self {
+        Self::connect_all_inner(servers, cwd, cache_path, None).await
+    }
+
+    async fn connect_all_inner(
+        servers: &BTreeMap<String, McpServerConfig>,
+        cwd: &Path,
+        cache_path: Option<&Path>,
+        http_pool: Option<&McpHttpPool>,
     ) -> Self {
         let mut tool_cache = match cache_path.map(Path::to_path_buf) {
             Some(p) => tokio::task::spawn_blocking(move || McpToolCache::load(&p))
@@ -2594,7 +2681,26 @@ impl McpManager {
                     },
                 );
             }
-            match McpTransportClient::connect(&name, &cfg, cwd).await {
+            let connect_res = if let Some(pool) = http_pool
+                && cfg.is_http()
+                && let Some(pooled) = pool.get(&name, &cfg).await
+            {
+                Ok(pooled)
+            } else {
+                match McpTransportClient::connect(&name, &cfg, cwd).await {
+                    Ok(c) => {
+                        let arc = Arc::new(c);
+                        if let Some(pool) = http_pool
+                            && cfg.is_http()
+                        {
+                            pool.insert(&name, &cfg, Arc::clone(&arc)).await;
+                        }
+                        Ok(arc)
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            match connect_res {
                 Ok(client) => {
                     let caps = client.capabilities().await;
                     let tools_fut = async {
@@ -2640,7 +2746,7 @@ impl McpManager {
                             (
                                 name,
                                 remote_url,
-                                Some(Arc::new(client)),
+                                Some(client),
                                 server_tools,
                                 server_resources,
                                 server_prompts,
@@ -2740,6 +2846,7 @@ impl McpManager {
             server_configs,
             cwd: cwd.to_path_buf(),
             tools,
+            recovered_tools: RwLock::new(Vec::new()),
             resources,
             prompts,
             statuses,
@@ -2959,7 +3066,53 @@ impl McpManager {
         self.tools.len() > LAZY_MCP_THRESHOLD
     }
 
+    #[cfg(test)]
     fn discover_tools(&self, args: &Value) -> String {
+        let extra = self
+            .recovered_tools
+            .try_read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        self.discover_tools_with_extra(args, &extra)
+    }
+
+    /// Retries any remote HTTP MCP servers that failed transiently during initial startup and
+    /// caches their newly discovered tools into `self.recovered_tools`.
+    async fn retry_failed_http_servers(&self) {
+        let missing_http: Vec<(String, McpServerConfig)> = {
+            let clients = self.clients.read().await;
+            self.server_configs
+                .iter()
+                .filter(|(name, cfg)| {
+                    cfg.is_http() && !clients.contains_key(name.as_str())
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        if missing_http.is_empty() {
+            return;
+        }
+        let mut newly_discovered = Vec::new();
+        for (name, _cfg) in missing_http {
+            if let Ok(client) = self.ensure_client(&name).await
+                && let Ok(list) = client.list_tools(&name).await
+            {
+                newly_discovered.extend(list);
+            }
+        }
+        if !newly_discovered.is_empty() {
+            let mut guard = self.recovered_tools.write().await;
+            for tool in newly_discovered {
+                if !self.tools.iter().any(|t| t.qualified_name == tool.qualified_name)
+                    && !guard.iter().any(|t| t.qualified_name == tool.qualified_name)
+                {
+                    guard.push(tool);
+                }
+            }
+        }
+    }
+
+    fn discover_tools_with_extra(&self, args: &Value, extra_tools: &[McpToolInfo]) -> String {
         let query = args
             .get("query")
             .and_then(Value::as_str)
@@ -2971,46 +3124,70 @@ impl McpManager {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
-        let matched: Vec<&McpToolInfo> = self
-            .tools
-            .iter()
-            .filter(|t| {
+        let all_tools: Vec<&McpToolInfo> = self.tools.iter().chain(extra_tools.iter()).collect();
+        let total_configured = all_tools.len();
+
+        let mut scored: Vec<(u8, &McpToolInfo)> = all_tools
+            .into_iter()
+            .filter_map(|t| {
                 if let Some(sf) = &server_filter
                     && !t.server.to_ascii_lowercase().contains(sf)
                 {
-                    return false;
+                    return None;
                 }
-                if let Some(q) = &query {
-                    let hay = format!(
-                        "{} {} {} {}",
-                        t.qualified_name, t.server, t.remote_name, t.description
-                    )
-                    .to_ascii_lowercase();
-                    return hay.contains(q);
+                let Some(q) = &query else {
+                    return Some((0u8, t));
+                };
+                let name_l = t.remote_name.to_ascii_lowercase();
+                let qual_l = t.qualified_name.to_ascii_lowercase();
+                let hay = format!(
+                    "{} {} {} {}",
+                    qual_l,
+                    t.server.to_ascii_lowercase(),
+                    name_l,
+                    t.description.to_ascii_lowercase()
+                );
+                if name_l == *q || qual_l == *q {
+                    Some((0, t))
+                } else if name_l.starts_with(q) || qual_l.contains(q) {
+                    Some((1, t))
+                } else if hay.contains(q) {
+                    Some((2, t))
+                } else {
+                    // Multi-token + fuzzy subsequence fallback for smaller local models.
+                    let tokens: Vec<&str> = q
+                        .split(|c: char| c.is_whitespace() || matches!(c, '_' | '-' | ':' | '/'))
+                        .filter(|tok| !tok.is_empty())
+                        .collect();
+                    if !tokens.is_empty() && tokens.iter().all(|tok| hay.contains(tok)) {
+                        Some((3, t))
+                    } else if mcp_fuzzy_subsequence(q, &qual_l) || mcp_fuzzy_subsequence(q, &name_l) {
+                        Some((4, t))
+                    } else {
+                        None
+                    }
                 }
-                true
             })
             .collect();
+        scored.sort_by_key(|(rank, _)| *rank);
+        let matched: Vec<&McpToolInfo> = scored.into_iter().map(|(_, t)| t).collect();
 
         if matched.is_empty() {
             return format!(
-                "No MCP tools matched (total configured: {}). Call `mcp_discover` with no query to list all.",
-                self.tools.len()
+                "No MCP tools matched (total configured: {total_configured}). Call `mcp_discover` with no query to list all."
             );
         }
 
         let compact_catalog = query.as_deref().is_none_or(str::is_empty) && matched.len() > 5;
         let mut out = if compact_catalog {
             format!(
-                "Found {} of {} MCP tool(s) (pass `query` to inspect full parameter schemas, then invoke with `mcp_call`):\n",
-                matched.len(),
-                self.tools.len()
+                "Found {} of {total_configured} MCP tool(s) (pass `query` to inspect full parameter schemas, then invoke with `mcp_call`):\n",
+                matched.len()
             )
         } else {
             format!(
-                "Found {} of {} MCP tool(s) (invoke with `mcp_call`):\n",
-                matched.len(),
-                self.tools.len()
+                "Found {} of {total_configured} MCP tool(s) (invoke with `mcp_call`):\n",
+                matched.len()
             )
         };
         for t in matched.iter().take(40) {
@@ -3058,20 +3235,88 @@ impl McpManager {
 
     fn resolve_tool(&self, requested: &str) -> Option<McpToolInfo> {
         let req = requested.trim();
+        if req.is_empty() {
+            return None;
+        }
+        // 1. Exact qualified name (`mcp__<server>__<tool>`).
         if let Some(t) = self.tools.iter().find(|t| t.qualified_name == req) {
             return Some(t.clone());
         }
-        if let Some((srv, tool)) = req.split_once(':').or_else(|| req.split_once('/'))
-            && let Some(t) = self
-                .tools
-                .iter()
-                .find(|t| t.server == srv && t.remote_name == tool)
+        // 2. Case-insensitive qualified name (e.g. `MCP__Github__GetIssue`).
+        if let Some(t) = self
+            .tools
+            .iter()
+            .find(|t| t.qualified_name.eq_ignore_ascii_case(req))
         {
             return Some(t.clone());
         }
-        let by_remote: Vec<&McpToolInfo> = self.tools.iter().filter(|t| t.remote_name == req).collect();
+        // 3. Explicit server/tool separators: `server:tool`, `server/tool`, `server__tool`,
+        //    or `mcp__server__tool` with alternate casing/punctuation.
+        let split_pair = req
+            .strip_prefix("mcp__")
+            .or_else(|| req.strip_prefix("MCP__"))
+            .and_then(|rest| rest.split_once("__"))
+            .or_else(|| req.split_once(':'))
+            .or_else(|| req.split_once('/'))
+            .or_else(|| req.split_once("__"));
+        if let Some((srv, tool)) = split_pair {
+            let srv = srv.trim();
+            let tool = tool.trim();
+            if !srv.is_empty() && !tool.is_empty() {
+                if let Some(t) = self
+                    .tools
+                    .iter()
+                    .find(|t| t.server == srv && t.remote_name == tool)
+                {
+                    return Some(t.clone());
+                }
+                let normalized_qual = qualify_tool_name(srv, tool);
+                if let Some(t) = self.tools.iter().find(|t| {
+                    t.qualified_name.eq_ignore_ascii_case(&normalized_qual)
+                        || (t.server.eq_ignore_ascii_case(srv)
+                            && t.remote_name.eq_ignore_ascii_case(tool))
+                }) {
+                    return Some(t.clone());
+                }
+            }
+        }
+        // 4. Unique `remote_name` match (exact first, then case-insensitive).
+        let by_remote: Vec<&McpToolInfo> = self
+            .tools
+            .iter()
+            .filter(|t| t.remote_name == req)
+            .collect();
         if by_remote.len() == 1 {
             return Some(by_remote[0].clone());
+        }
+        let by_remote_ci: Vec<&McpToolInfo> = self
+            .tools
+            .iter()
+            .filter(|t| t.remote_name.eq_ignore_ascii_case(req))
+            .collect();
+        if by_remote_ci.len() == 1 {
+            return Some(by_remote_ci[0].clone());
+        }
+        None
+    }
+
+    /// Resolves a direct (non-`mcp_call`) tool invocation name safely without colliding with
+    /// built-in tools like `read`/`edit`/`bash` (requires `mcp__` prefix or an explicit
+    /// `<server>` separator when not an exact registered `qualified_name`).
+    fn resolve_direct_tool(&self, name: &str) -> Option<McpToolInfo> {
+        let req = name.trim();
+        if req.is_empty() {
+            return None;
+        }
+        if let Some(t) = self
+            .tools
+            .iter()
+            .find(|t| t.qualified_name.eq_ignore_ascii_case(req))
+        {
+            return Some(t.clone());
+        }
+        if req.contains("__") || req.contains(':') || req.contains('/') {
+            return self.resolve_tool(req);
         }
         None
     }
@@ -3201,7 +3446,7 @@ impl ToolProvider for McpManager {
         (self.is_lazy() && matches!(name, "mcp_discover" | "mcp_call"))
             || (!self.resources.is_empty() && name == "mcp_resource")
             || (!self.prompts.is_empty() && name == "mcp_prompt")
-            || self.tools.iter().any(|t| t.qualified_name == name)
+            || self.resolve_direct_tool(name).is_some()
     }
 
     fn needs_approval(&self, name: &str, policy: ApprovalPolicy) -> bool {
@@ -3211,7 +3456,7 @@ impl ToolProvider for McpManager {
         if matches!(name, "mcp_resource" | "mcp_prompt") {
             return policy == ApprovalPolicy::Everything;
         }
-        if let Some(info) = self.tools.iter().find(|t| t.qualified_name == name)
+        if let Some(info) = self.resolve_direct_tool(name)
             && info.read_only_hint == Some(true)
             && info.destructive_hint != Some(true)
         {
@@ -3236,7 +3481,7 @@ impl ToolProvider for McpManager {
         if matches!(name, "mcp_discover" | "mcp_resource" | "mcp_prompt") {
             return crate::tools::ReplayPolicy::Safe;
         }
-        if let Some(info) = self.tools.iter().find(|t| t.qualified_name == name)
+        if let Some(info) = self.resolve_direct_tool(name)
             && info.read_only_hint == Some(true)
             && info.destructive_hint != Some(true)
         {
@@ -3283,7 +3528,9 @@ impl ToolProvider for McpManager {
             };
 
             if name == "mcp_discover" {
-                return self.discover_tools(&parsed_args);
+                self.retry_failed_http_servers().await;
+                let extra = self.recovered_tools.read().await.clone();
+                return self.discover_tools_with_extra(&parsed_args, &extra);
             }
 
             if name == "mcp_resource" {
@@ -3401,7 +3648,41 @@ impl ToolProvider for McpManager {
                 (name.clone(), parsed_args)
             };
 
-            let Some(info) = self.resolve_tool(&target_name) else {
+            let resolved = self.resolve_tool(&target_name).or_else(|| {
+                let extra = self.recovered_tools.try_read().ok()?;
+                resolve_tool_in_slice(&extra, &target_name)
+            });
+            let Some(info) = resolved else {
+                // One-shot retry for transiently offline HTTP MCP servers before failing.
+                self.retry_failed_http_servers().await;
+                let extra = self.recovered_tools.read().await;
+                if let Some(info) = resolve_tool_in_slice(&extra, &target_name) {
+                    drop(extra);
+                    let mut call_args = call_args;
+                    if call_args.is_object() {
+                        crate::wire::coerce_value_with_schema(&mut call_args, &info.input_schema);
+                    }
+                    if *cancel.borrow() {
+                        return "Not run: the user stopped the agent.".into();
+                    }
+                    return tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&mut cancel) => "Not run: the user stopped the agent.".into(),
+                        res = async {
+                            let client = self.ensure_client(&info.server).await?;
+                            client.call_tool(&info.remote_name, call_args).await
+                        } => match res {
+                            Ok(out) => {
+                                if crate::attachments::is_encoded_tool_image(&out) {
+                                    out
+                                } else {
+                                    clip(&out, MCP_MAX_TOOL_OUTPUT_CHARS)
+                                }
+                            }
+                            Err(e) => format!("Error: {e:#}"),
+                        },
+                    };
+                }
                 return format!(
                     "Error: unknown MCP tool `{target_name}`. Use `mcp_discover` to inspect available tools."
                 );
@@ -3516,7 +3797,28 @@ impl ToolProvider for PendingMcpProvider {
         if !self.server_names.is_empty() && matches!(name, "mcp_discover" | "mcp_call") {
             return true;
         }
-        self.ready_manager().is_some_and(|mgr| mgr.handles(name))
+        if let Some(mgr) = self.ready_manager() {
+            return mgr.handles(name);
+        }
+        if self.server_names.is_empty() {
+            return false;
+        }
+        if matches!(name, "mcp_resource" | "mcp_prompt") {
+            return true;
+        }
+        // Also route deferred direct calls (`mcp__<server>__<tool>` or `<server>__<tool>` /
+        // `<server>:<tool>`) for any configured connecting server so calls wait cleanly instead
+        // of failing as unknown tools during startup.
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.starts_with("mcp__") {
+            return true;
+        }
+        self.server_names.iter().any(|srv| {
+            let srv_clean = srv.to_ascii_lowercase();
+            lower
+                .strip_prefix(&srv_clean)
+                .is_some_and(|rest| rest.starts_with("__") || rest.starts_with(':') || rest.starts_with('/'))
+        })
     }
 
     fn needs_approval(&self, name: &str, policy: ApprovalPolicy) -> bool {
@@ -3597,6 +3899,67 @@ impl ToolProvider for PendingMcpProvider {
 }
 
 use crate::wait_cancelled;
+
+fn mcp_fuzzy_subsequence(needle: &str, haystack: &str) -> bool {
+    if needle.len() < 2 {
+        return false;
+    }
+    let mut hay_chars = haystack.chars();
+    for nc in needle.chars() {
+        if nc.is_whitespace() {
+            continue;
+        }
+        if !hay_chars.any(|hc| hc == nc) {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_tool_in_slice(tools: &[McpToolInfo], requested: &str) -> Option<McpToolInfo> {
+    let req = requested.trim();
+    if req.is_empty() {
+        return None;
+    }
+    if let Some(t) = tools.iter().find(|t| t.qualified_name == req) {
+        return Some(t.clone());
+    }
+    if let Some(t) = tools
+        .iter()
+        .find(|t| t.qualified_name.eq_ignore_ascii_case(req))
+    {
+        return Some(t.clone());
+    }
+    let split_pair = req
+        .strip_prefix("mcp__")
+        .or_else(|| req.strip_prefix("MCP__"))
+        .and_then(|rest| rest.split_once("__"))
+        .or_else(|| req.split_once(':'))
+        .or_else(|| req.split_once('/'))
+        .or_else(|| req.split_once("__"));
+    if let Some((srv, tool)) = split_pair {
+        let srv = srv.trim();
+        let tool = tool.trim();
+        if !srv.is_empty() && !tool.is_empty() {
+            let normalized_qual = qualify_tool_name(srv, tool);
+            if let Some(t) = tools.iter().find(|t| {
+                t.qualified_name.eq_ignore_ascii_case(&normalized_qual)
+                    || (t.server.eq_ignore_ascii_case(srv)
+                        && t.remote_name.eq_ignore_ascii_case(tool))
+            }) {
+                return Some(t.clone());
+            }
+        }
+    }
+    let by_remote_ci: Vec<&McpToolInfo> = tools
+        .iter()
+        .filter(|t| t.remote_name.eq_ignore_ascii_case(req))
+        .collect();
+    if by_remote_ci.len() == 1 {
+        return Some(by_remote_ci[0].clone());
+    }
+    None
+}
 
 fn qualify_tool_name(server: &str, tool: &str) -> String {
     let clean = |s: &str| -> String {

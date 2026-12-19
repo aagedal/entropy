@@ -16,6 +16,19 @@ use serde_json::Value;
 use crate::engine::ApprovalPolicy;
 use crate::tools::{Kind, kind};
 
+/// Provenance of a tool call's authorization decision, passed to [`crate::tools::ToolProvider::run_with_origin`]
+/// so host embedders can distinguish an explicit human "Allow" click from policy or session rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalOrigin {
+    /// Allowed automatically by the active [`ApprovalPolicy`] or built-in/configured rules.
+    AutoPolicy,
+    /// Allowed by a session-scoped rule (`[p]` prefix/tool allow or `[a]` auto-allow session).
+    SessionRule,
+    /// Explicitly approved by the user for this specific tool call (`[y]`).
+    ExplicitUser,
+}
+
 /// Decision returned by [`ApprovalRules::evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalDecision {
@@ -52,6 +65,14 @@ pub struct ApprovalRules {
     /// Command substrings/prefixes always blocked (even under `ApprovalPolicy::Never`).
     #[serde(default, alias = "deny", skip_serializing_if = "Vec::is_empty")]
     pub deny_commands: Vec<String>,
+    /// Workspace-relative paths or globs completely hidden from reads, searches, and writes
+    /// (e.g. `.env`, `.env.*`, `*.pem`, `secrets/`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_paths: Vec<String>,
+    /// Workspace-relative paths or globs kept read-only (e.g. `tests/`, `.github/workflows/`,
+    /// `CODEOWNERS`, lockfiles).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_protected_paths: Vec<String>,
     /// Auto-allow built-in read-only/verification commands (e.g. `git status`, `cargo test`, `ls`, `rg`).
     #[serde(default = "default_true")]
     pub default_allow_safe: bool,
@@ -79,6 +100,8 @@ impl Default for ApprovalRules {
         Self {
             allow_commands: Vec::new(),
             deny_commands: Vec::new(),
+            hidden_paths: Vec::new(),
+            write_protected_paths: Vec::new(),
             default_allow_safe: true,
             default_deny_dangerous: true,
             allow_trusted_verify: false,
@@ -91,8 +114,19 @@ impl ApprovalRules {
     pub fn is_default(&self) -> bool {
         self.allow_commands.is_empty()
             && self.deny_commands.is_empty()
+            && self.hidden_paths.is_empty()
+            && self.write_protected_paths.is_empty()
             && self.default_allow_safe
             && self.default_deny_dangerous
+    }
+
+    /// Builds normalized [`crate::path_rules::PathBoundaryRules`] from `hidden_paths` and
+    /// `write_protected_paths`.
+    pub fn path_boundary_rules(&self) -> crate::path_rules::PathBoundaryRules {
+        crate::path_rules::PathBoundaryRules::new(
+            self.hidden_paths.clone(),
+            self.write_protected_paths.clone(),
+        )
     }
 
     /// Merges higher-precedence (project) rules onto `self`.
@@ -105,6 +139,20 @@ impl ApprovalRules {
         for p in other.deny_commands {
             if !self.deny_commands.contains(&p) {
                 self.deny_commands.push(p);
+            }
+        }
+        for p in other.hidden_paths {
+            if let Some(norm) = crate::path_rules::normalize_path_rule(&p)
+                && !self.hidden_paths.contains(&norm)
+            {
+                self.hidden_paths.push(norm);
+            }
+        }
+        for p in other.write_protected_paths {
+            if let Some(norm) = crate::path_rules::normalize_path_rule(&p)
+                && !self.write_protected_paths.contains(&norm)
+            {
+                self.write_protected_paths.push(norm);
             }
         }
         if !other.default_allow_safe {
@@ -197,6 +245,11 @@ impl ApprovalRules {
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let trimmed = cmd.trim();
+            if self.default_deny_dangerous
+                && is_destructive_infra_or_sql_command(trimmed).is_some()
+            {
+                return ApprovalDecision::Ask;
+            }
             if trimmed.is_empty()
                 && policy != ApprovalPolicy::Everything
                 && is_bg_job_management_parsed(&parsed)
@@ -281,6 +334,10 @@ impl ApprovalRules {
             ApprovalDecision::Ask => {
                 let reason = if self.ask_on_recursive_rm && contains_non_tmp_recursive_rm(trimmed) {
                     "requires confirmation: recursive `rm` outside `/tmp` in minimal mode".into()
+                } else if self.default_deny_dangerous
+                    && let Some(kind) = is_destructive_infra_or_sql_command(trimmed)
+                {
+                    format!("requires confirmation: destructive command ({kind})")
                 } else if policy == ApprovalPolicy::Everything {
                     "requires confirmation: approval policy is `everything`".into()
                 } else if trimmed.is_empty() {
@@ -985,6 +1042,70 @@ pub fn extract_bash_command(raw_args: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Returns a descriptive reason if `command` invokes a high-impact destructive infrastructure
+/// or SQL operation (`terraform destroy`, `kubectl delete`, `helm uninstall`/`delete`, or SQL
+/// `DROP TABLE` / `DROP DATABASE` / `TRUNCATE TABLE`) that should always require explicit human
+/// confirmation rather than being auto-allowed by prefix or safe-pipeline rules.
+pub fn is_destructive_infra_or_sql_command(command: &str) -> Option<&'static str> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = normalize_whitespace(&trimmed.to_ascii_lowercase());
+    if lower.contains("drop table ")
+        || lower.ends_with("drop table")
+        || lower.contains("drop database ")
+        || lower.ends_with("drop database")
+        || lower.contains("truncate table ")
+        || lower.ends_with("truncate table")
+    {
+        return Some("destructive SQL (`DROP`/`TRUNCATE`)");
+    }
+    for seg in split_shell_segments_simple(trimmed) {
+        let mut tokens = seg.split_whitespace().peekable();
+        // Skip env assignments and `sudo`.
+        while let Some(&t) = tokens.peek() {
+            if t.contains('=') && !t.starts_with('-') {
+                tokens.next();
+            } else if normalize_cmd_basename(t) == "sudo" {
+                tokens.next();
+                while let Some(&flag) = tokens.peek() {
+                    if flag.starts_with('-') {
+                        tokens.next();
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        let Some(raw_bin) = tokens.next() else {
+            continue;
+        };
+        let bin = normalize_cmd_basename(raw_bin);
+        // Find first non-flag subcommand token.
+        let sub = tokens
+            .find(|t| !t.starts_with('-'))
+            .map(str::to_ascii_lowercase);
+        match (bin.as_str(), sub.as_deref()) {
+            ("terraform" | "tofu", Some("destroy")) => return Some("`terraform destroy`"),
+            ("kubectl", Some("delete")) => return Some("`kubectl delete`"),
+            ("helm", Some("uninstall" | "delete")) => return Some("`helm uninstall/delete`"),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_shell_segments_simple(cmd: &str) -> Vec<&str> {
+    cmd.split([';', '\n', '|'])
+        .flat_map(|part| part.split("&&"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 fn is_bg_job_management_parsed(val: &Value) -> bool {
     let Some(bg) = val.get("bg").and_then(Value::as_str).map(str::trim) else {
         return false;
@@ -1151,8 +1272,10 @@ pub fn suggest_command_prefix(command: &str) -> Option<String> {
             }
             if matches!(
                 (first_base.as_str(), second_lower.as_str()),
-                ("docker", "run" | "exec")
-                    | ("kubectl", "exec" | "run")
+                ("docker", "run" | "exec" | "rm" | "rmi")
+                    | ("kubectl", "exec" | "run" | "delete" | "apply")
+                    | ("terraform", "destroy" | "apply")
+                    | ("helm", "uninstall" | "delete")
                     | ("cargo", "run")
             ) {
                 return None;
