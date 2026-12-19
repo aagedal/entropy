@@ -188,6 +188,9 @@ impl AppState {
         to_save.web_fetch = self.config.web_fetch;
         to_save.web_search = self.config.web_search.clone();
         to_save.persistent_shell = Some(self.persistent_shell);
+        if self.config.auto_load_skills.is_some() {
+            to_save.auto_load_skills = self.config.auto_load_skills;
+        }
         match to_save.save_file(path) {
             Ok(()) => self.push_notice(format!("Saved defaults to {}.", path.display()), false),
             Err(e) => self.push_notice(format!("Couldn't save config: {e:#}"), true),
@@ -240,6 +243,9 @@ impl AppState {
             for prof in merged.profiles.values_mut() {
                 prof.minimal_context = None;
             }
+        }
+        if self.cli_overrides.auto_load_skills {
+            merged.auto_load_skills = Some(true);
         }
         if let Some(edit_mode) = self.cli_overrides.edit_mode {
             merged.edit_mode = Some(edit_mode);
@@ -681,7 +687,11 @@ impl AppState {
         prompt_cfg.commands = self.capabilities.bash;
         prompt_cfg.subagents = self.capabilities.subagents && !minimal;
         prompt_cfg.trust_project_prompts = self.is_workspace_trusted();
-        prompt_cfg.skills = if minimal { Vec::new() } else { self.skills.clone() };
+        prompt_cfg.skills = if minimal || !self.config.auto_load_skills_enabled() {
+            Vec::new()
+        } else {
+            self.skills.clone()
+        };
         prompt_cfg.goal = self.chat.goal.clone();
         prompt_cfg.model =
             (!self.connection.model.is_empty()).then(|| self.connection.model.clone());
@@ -750,6 +760,7 @@ impl AppState {
                         rules: self.config.permissions.clone(),
                         secret_env_vars: Vec::new(),
                         direct_secrets: Vec::new(),
+                        max_depth: self.config.subagent.max_depth.unwrap_or(1),
                     },
                 };
                 tool_defs.push(sub.tool_definition());
@@ -1662,9 +1673,40 @@ impl AppState {
                 self.open_agents_overlay();
                 CommandAction::None
             }
+            "commands" | "bash" | "bg" => {
+                self.open_commands_overlay();
+                CommandAction::None
+            }
             "diff" => {
                 let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
                 CommandAction::GitDiff { args }
+            }
+            "doctor" | "audit" => {
+                let report = entropy::audit_workspace(
+                    &self.project_name,
+                    &self.workspace_root,
+                    self.connection.context_window,
+                    &self.config,
+                    &self.workspace_trust,
+                );
+                self.push_notice(report.to_markdown(), false);
+                CommandAction::None
+            }
+            "btw" | "side" => {
+                if !self.connection.is_ready() {
+                    self.push_notice("No model selected. Run `/model` or `/provider` first.", true);
+                    return CommandAction::None;
+                }
+                let question = rest.trim().to_string();
+                if question.is_empty() {
+                    self.push_notice(
+                        "Usage: `/btw <question>` — ask a quick tool-free side question without adding to chat history.",
+                        true,
+                    );
+                    return CommandAction::None;
+                }
+                self.push_notice(format!("[btw] Asking: {question}…"), false);
+                CommandAction::SideChat { question }
             }
             "review" => {
                 if !self.connection.is_ready() {
@@ -1929,7 +1971,7 @@ impl AppState {
                 CommandAction::None
             }
             "quit" | "exit" | "q" => CommandAction::Quit,
-            "new" | "clear" => {
+            "new" => {
                 self.start_new_chat();
                 CommandAction::None
             }
@@ -2164,6 +2206,23 @@ impl AppState {
                     return CommandAction::None;
                 }
                 CommandAction::ContinueTurn
+            }
+            "clear" => {
+                if self.busy {
+                    self.push_notice("Wait for the current turn to finish before clearing context.", true);
+                    return CommandAction::None;
+                }
+                if self.chat.messages.is_empty() {
+                    self.push_notice("Context is already empty.", false);
+                    return CommandAction::None;
+                }
+                self.chat.clear_context();
+                self.usage_used = 0;
+                self.usage_cached = 0;
+                self.usage_cache_write = 0;
+                let _ = self.store.save(&mut self.chat);
+                self.set_toast("Model context cleared (scrollback preserved).");
+                CommandAction::None
             }
             "fork" | "branch" => {
                 if self.busy {
@@ -2550,15 +2609,120 @@ impl AppState {
                 CommandAction::None
             }
             "tools" => {
-                self.expand_tools = !self.expand_tools;
-                self.push_notice(
-                    if self.expand_tools {
-                        "Tool output cards: expanded (full output)."
+                let arg = rest.trim();
+                if arg.is_empty() {
+                    self.expand_tools = !self.expand_tools;
+                    self.push_notice(
+                        if self.expand_tools {
+                            format!(
+                                "Tool output cards: expanded (visibility: {}). Use `/tools all|errors|none|zen` to filter.",
+                                self.tool_visibility.label()
+                            )
+                        } else {
+                            format!(
+                                "Tool output cards: compact (visibility: {}). Use `/tools all|errors|none|zen` to filter.",
+                                self.tool_visibility.label()
+                            )
+                        },
+                        false,
+                    );
+                } else if let Some(vis) = super::ToolVisibility::parse(arg) {
+                    self.tool_visibility = vis;
+                    self.set_toast(format!("Tool visibility: {}", vis.label()));
+                } else if let Some(call_id) = arg.strip_prefix("expand ").map(str::trim).filter(|s| !s.is_empty()) {
+                    let expanded = self.toggle_tool_call_expanded(call_id);
+                    self.set_toast(if expanded {
+                        format!("Expanded tool `{call_id}`.")
                     } else {
-                        "Tool output cards: compact."
-                    },
-                    false,
+                        format!("Collapsed tool `{call_id}`.")
+                    });
+                } else {
+                    self.push_notice(
+                        "Usage: `/tools [all | errors | none | zen | expand <call_id>]` (no arg toggles compact/expanded).",
+                        true,
+                    );
+                }
+                CommandAction::None
+            }
+            "fold" => {
+                let arg = rest.trim().to_ascii_lowercase();
+                match arg.as_str() {
+                    "" => {
+                        let (folded, count) = self.toggle_all_turns_folded(None);
+                        if folded && count == 0 {
+                            self.set_info_toast("No completed multi-step turns to fold yet.");
+                        } else if folded {
+                            self.set_toast(format!(
+                                "Folded {count} completed multi-step turn{} (click banner or `/fold` to expand).",
+                                if count == 1 { "" } else { "s" }
+                            ));
+                        } else {
+                            self.set_toast("Expanded all folded turns.");
+                        }
+                    }
+                    "all" | "on" => {
+                        let (_, count) = self.toggle_all_turns_folded(Some(true));
+                        if count == 0 {
+                            self.set_info_toast("No completed multi-step turns to fold yet.");
+                        } else {
+                            self.set_toast(format!(
+                                "Folded {count} completed multi-step turn{}.",
+                                if count == 1 { "" } else { "s" }
+                            ));
+                        }
+                    }
+                    "none" | "off" | "expand" => {
+                        self.toggle_all_turns_folded(Some(false));
+                        self.set_toast("Expanded all folded turns.");
+                    }
+                    num => {
+                        let spans = self.foldable_turn_spans();
+                        if let Ok(n) = num.parse::<usize>()
+                            && n >= 1
+                            && let Some(&(turn_idx, _, _, _)) = spans.get(n - 1)
+                        {
+                            let folded = self.toggle_turn_fold(turn_idx);
+                            self.set_toast(if folded {
+                                format!("Folded turn #{n}.")
+                            } else {
+                                format!("Expanded turn #{n}.")
+                            });
+                        } else {
+                            self.push_notice(
+                                format!(
+                                    "Usage: `/fold [all | none | 1..={}]`.",
+                                    spans.len().max(1)
+                                ),
+                                true,
+                            );
+                        }
+                    }
+                }
+                CommandAction::None
+            }
+            "stash" => {
+                let force_pop = matches!(
+                    rest.trim().to_ascii_lowercase().as_str(),
+                    "pop" | "apply" | "restore"
                 );
+                self.stash_or_pop_composer(force_pop);
+                CommandAction::None
+            }
+            "sidebar" => {
+                match rest.trim().to_ascii_lowercase().as_str() {
+                    "show" | "on" => self.sidebar_hidden = false,
+                    "hide" | "off" => self.sidebar_hidden = true,
+                    "" | "toggle" => self.sidebar_hidden = !self.sidebar_hidden,
+                    _ => {
+                        self.push_notice("Usage: `/sidebar [show | hide | toggle]` (or press `F7`).", true);
+                        return CommandAction::None;
+                    }
+                }
+                self.set_toast(if self.sidebar_hidden {
+                    "Docked right-hand sidebars hidden (F7 to restore)."
+                } else {
+                    "Docked right-hand sidebars visible."
+                });
                 CommandAction::None
             }
             "attach" => {
@@ -2775,6 +2939,50 @@ impl AppState {
                     Some((a, b)) => (a.trim(), b.trim()),
                     None => (rest.trim(), ""),
                 };
+                if sub.eq_ignore_ascii_case("auto") {
+                    let arg = sub_rest.trim().to_ascii_lowercase();
+                    match arg.as_str() {
+                        "" | "status" => {
+                            let state_lbl = if self.config.auto_load_skills_enabled() {
+                                "on (discovered skills are listed in the system prompt so the agent can use them proactively)"
+                            } else {
+                                "off (on-demand via `/<skill>` slash command only — 0 base prompt tokens)"
+                            };
+                            self.push_notice(
+                                format!(
+                                    "Skills auto-load: {state_lbl}. Use `/skills auto on` or `/skills auto off` to toggle."
+                                ),
+                                false,
+                            );
+                        }
+                        "on" | "true" | "enable" => {
+                            self.config.auto_load_skills = Some(true);
+                            if !cfg!(test)
+                                && let Some(path) = EntropyConfig::global_path()
+                            {
+                                let _ = super::mutate_global_config_file(&path, |global| {
+                                    global.auto_load_skills = Some(true);
+                                });
+                            }
+                            self.set_toast("Skills auto-load enabled (agent can discover skills in context).");
+                        }
+                        "off" | "false" | "disable" => {
+                            self.config.auto_load_skills = Some(false);
+                            if !cfg!(test)
+                                && let Some(path) = EntropyConfig::global_path()
+                            {
+                                let _ = super::mutate_global_config_file(&path, |global| {
+                                    global.auto_load_skills = Some(false);
+                                });
+                            }
+                            self.set_toast("Skills auto-load disabled (on-demand `/<skill>` only, 0 base tokens).");
+                        }
+                        _ => {
+                            self.push_notice("Usage: `/skills auto [on | off | status]`.", true);
+                        }
+                    }
+                    return CommandAction::None;
+                }
                 if sub.eq_ignore_ascii_case("import") {
                     return self.handle_import_skills(sub_rest);
                 }
@@ -2863,6 +3071,28 @@ impl AppState {
                 CommandAction::PerformUpdate(opts)
             }
             other => {
+                // Check connected MCP prompts (`/<server>:<prompt> [args]`) before skills.
+                if let Some((srv_raw, prompt_raw)) = other.split_once(':')
+                    && let Some((server, name)) = self.mcp_manager.as_ref().and_then(|mcp| {
+                        mcp.prompts()
+                            .iter()
+                            .find(|p| {
+                                p.server.eq_ignore_ascii_case(srv_raw)
+                                    && p.name.eq_ignore_ascii_case(prompt_raw)
+                            })
+                            .map(|p| (p.server.clone(), p.name.clone()))
+                    })
+                {
+                    self.push_notice(
+                        format!("Fetching MCP prompt `/{server}:{name}`…"),
+                        false,
+                    );
+                    return CommandAction::RunMcpPrompt {
+                        server,
+                        name,
+                        raw_args: rest.trim().to_string(),
+                    };
+                }
                 self.refresh_skills();
                 let slug = skills::slugify(other);
                 if let Some(skill) = self.skills.iter().find(|s| s.name == slug).cloned() {

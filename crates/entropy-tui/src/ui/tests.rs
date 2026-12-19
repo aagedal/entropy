@@ -3623,3 +3623,597 @@ fn theme_editor_and_parser_review_regressions() {
     super::apply_live_theme(prev.0, prev.1);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn commands_sidebar_on_wide_screen_narrow_pill_stacked_and_expanded_overlay() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "entropy-tui-cmd-panel-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = entropy::ChatStore::at(&tmp);
+    let chat = Chat::new("proj");
+    let conn = Connection {
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        api_key: String::new(),
+        model: "gemma-4".into(),
+        context_window: 32_768,
+        available_models: vec![ModelInfo::new("gemma-4", Some(32_768))],
+        source_label: "local".into(),
+        profile: None,
+        provider: None,
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        first_step_effort: None,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        auto_detected: false,
+        startup_warning: None,
+    };
+    let mut state = AppState::new(
+        tmp.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities { edits: true, bash: true, subagents: true },
+        chat,
+    );
+    let chat_id = state.chat.id.clone();
+    state.busy = true;
+
+    let full_cmd = "cargo test --workspace \\\n  --all-targets -- --nocapture";
+    let bash_args = json!({
+        "command": full_cmd,
+        "description": "Run workspace test suite",
+        "cwd": "crates/entropy"
+    })
+    .to_string();
+
+    // Emit assistant bash tool call.
+    state.apply_event(crate::state::TuiEvent::Harness {
+        turn_id: 0,
+        event: entropy::HarnessEvent::Message {
+            chat: chat_id.clone(),
+            message: json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_bash_1",
+                    "type": "function",
+                    "function": {
+                        "name": "bash",
+                        "arguments": bash_args
+                    }
+                }]
+            }),
+        },
+    });
+    assert!(state.has_running_bash_commands());
+
+    // While waiting for approval on this call, it must not show as actively running.
+    state.apply_event(crate::state::TuiEvent::ApprovalPending {
+        turn_id: 0,
+        chat: chat_id.clone(),
+        call: "call_bash_1".into(),
+        name: "bash".into(),
+        arguments: bash_args.clone(),
+    });
+    assert!(!state.has_running_bash_commands());
+    state.pending_approval = None;
+    assert!(state.has_running_bash_commands());
+
+    // Stream live output chunks.
+    state.apply_event(crate::state::TuiEvent::Harness {
+        turn_id: 0,
+        event: entropy::HarnessEvent::ToolOutput {
+            chat: chat_id.clone(),
+            call: "call_bash_1".into(),
+            chunk: "Compiling entropy v0.14.1\nrunning 42 tests\ntest alpha ... ok\ntest beta ... ok\n".into(),
+        },
+    });
+
+    // 1. Wide terminal (>= 110 cols): docks Commands sidebar on the right and hides bottom pill.
+    let mut wide_term = Terminal::new(TestBackend::new(130, 30)).unwrap();
+    wide_term.draw(|f| draw(f, &state)).unwrap();
+    let wide_buf = wide_term.backend().buffer().clone();
+    let wide_screen: String = (0..wide_buf.area.height)
+        .map(|y| (0..wide_buf.area.width).map(|x| wide_buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        wide_screen.contains("Commands (1 running)"),
+        "expected docked Commands sidebar on wide terminal:\n{wide_screen}"
+    );
+    assert!(
+        wide_screen.contains("Ctrl+B") && wide_screen.contains("cargo test --workspace"),
+        "expected shortcut hint and command preview in sidebar:\n{wide_screen}"
+    );
+    assert!(
+        wide_screen.contains("test beta ... ok"),
+        "expected latest output tail in sidebar:\n{wide_screen}"
+    );
+    assert!(state.command_sidebar_rect.get().width >= 32);
+    assert_eq!(state.command_pill_rect.get().width, 0);
+
+    // 2. Clicking the docked Commands sidebar row opens expanded detail view directly.
+    let (y0, _, clicked_id) = state.command_sidebar_rows.borrow()[0].clone();
+    assert_eq!(clicked_id, "call_bash_1");
+    let sb = state.command_sidebar_rect.get();
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sb.x + 2,
+        row: y0,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(matches!(
+        crate::input::handle_mouse_event(&mut state, click),
+        crate::input::MouseEffect::Redraw
+    ));
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Commands {
+            detail: Some(crate::state::CommandDetailView { ref id, follow: true, .. }),
+            ..
+        }) if id == "call_bash_1"
+    ));
+
+    // Render expanded detail modal and verify full multi-line command + latest output.
+    wide_term.draw(|f| draw(f, &state)).unwrap();
+    let modal_buf = wide_term.backend().buffer().clone();
+    let modal_screen: String = (0..modal_buf.area.height)
+        .map(|y| (0..modal_buf.area.width).map(|x| modal_buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        modal_screen.contains("--all-targets -- --nocapture")
+            && modal_screen.contains("Run workspace test suite")
+            && modal_screen.contains("following live output")
+            && modal_screen.contains("test beta ... ok"),
+        "expected full command + live output in expanded modal:\n{modal_screen}"
+    );
+
+    // Pressing `c` copies the full untruncated command; `Ctrl+B` toggles overlay closed.
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let copy_eff = crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(
+        copy_eff,
+        crate::input::LoopEffect::CopyText { ref text, .. } if text == full_cmd
+    ));
+    let _ = crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    assert!(state.overlay.is_none(), "Ctrl+B inside Commands overlay should close it");
+
+    // Pressing `F6` also opens expanded detail directly when 1 command is running.
+    let _ = crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Commands { detail: Some(_), .. })
+    ));
+    state.overlay = None;
+
+    // 3. When BOTH sub-agents and ongoing commands are active on wide screen, they stack cleanly.
+    state.subagent_order.push("sub_1".into());
+    state.active_subagents.insert(
+        "sub_1".into(),
+        ActiveSubagent {
+            id: "sub_1".into(),
+            role: "Explorer".into(),
+            title: "Read codebase".into(),
+            status: "running".into(),
+            started_at: Some(std::time::Instant::now()),
+            ..ActiveSubagent::default()
+        },
+    );
+    wide_term.draw(|f| draw(f, &state)).unwrap();
+    let sub_rect = state.subagent_sidebar_rect.get();
+    let cmd_rect = state.command_sidebar_rect.get();
+    assert!(sub_rect.width >= 32 && cmd_rect.width >= 32);
+    assert!(
+        sub_rect.y + sub_rect.height <= cmd_rect.y,
+        "expected Sub-agents above Commands without overlap: sub={sub_rect:?} cmd={cmd_rect:?}"
+    );
+    state.subagent_order.clear();
+    state.active_subagents.clear();
+
+    // 4. Narrow terminal (< 110 cols): shows compact clickable pill instead of sidebar.
+    let mut narrow_term = Terminal::new(TestBackend::new(96, 30)).unwrap();
+    narrow_term.draw(|f| draw(f, &state)).unwrap();
+    let narrow_buf = narrow_term.backend().buffer().clone();
+    let narrow_screen: String = (0..narrow_buf.area.height)
+        .map(|y| (0..narrow_buf.area.width).map(|x| narrow_buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        narrow_screen.contains("1 command") && narrow_screen.contains("Ctrl+B /commands"),
+        "expected narrow-screen Commands pill:\n{narrow_screen}"
+    );
+    assert_eq!(state.command_sidebar_rect.get().width, 0);
+    assert_eq!(state.command_pill_rect.get().height, 1);
+
+    // 5. Completing the bash tool call hides the ongoing sidebar while retaining history in `/commands`.
+    state.apply_event(crate::state::TuiEvent::Harness {
+        turn_id: 0,
+        event: entropy::HarnessEvent::Message {
+            chat: chat_id,
+            message: json!({
+                "role": "tool",
+                "tool_call_id": "call_bash_1",
+                "content": "test beta ... ok\n(exit code 0)"
+            }),
+        },
+    });
+    assert!(!state.has_running_bash_commands());
+    wide_term.draw(|f| draw(f, &state)).unwrap();
+    assert_eq!(state.command_sidebar_rect.get().width, 0);
+    let _ = crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Commands { detail: None, .. })
+    ));
+    let items = state.command_items();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].status, crate::state::BashCommandStatus::Done);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn doctor_clear_tools_visibility_stash_sidebar_esc_to_edit_and_approval_explain() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let tmp = std::env::temp_dir().join(format!(
+        "entropy-tui-harness-upgrades-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join(".env"), "API_KEY=secret\n").unwrap();
+    let store = entropy::ChatStore::at(tmp.join("chats"));
+    let mut chat = entropy::Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "Fix parser bug"}));
+    chat.messages.push(json!({"role": "assistant", "content": "Checking..."}));
+    let mut state = AppState::new(
+        tmp.clone(),
+        store,
+        crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default()),
+        entropy::EntropyConfig::default(),
+        entropy::ApprovalPolicy::Commands,
+        crate::WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. `/doctor` reports unprotected `.env` file.
+    let act = state.handle_slash_command("/doctor");
+    assert!(matches!(act, crate::state::CommandAction::None));
+    assert!(
+        state
+            .notices
+            .last()
+            .is_some_and(|n| n.text.contains("Unprotected env file")),
+        "expected /doctor finding: {:?}",
+        state.notices.last()
+    );
+
+    // 2. `/clear` sets `clear_before_index` without deleting scrollback messages.
+    let _ = state.handle_slash_command("/clear");
+    assert_eq!(state.chat.messages.len(), 2);
+    assert_eq!(state.chat.clear_before_index, Some(2));
+    assert!(
+        entropy::context::active_messages_for_wire(&state.chat, entropy::WireProtocol::OpenAiCompletions)
+            .is_empty()
+    );
+
+    // 3. `/tools errors` & `/tools zen` update tool visibility.
+    let _ = state.handle_slash_command("/tools errors");
+    assert_eq!(state.tool_visibility, crate::state::ToolVisibility::HideSuccessful);
+    let _ = state.handle_slash_command("/tools zen");
+    assert_eq!(state.tool_visibility, crate::state::ToolVisibility::Zen);
+
+    // 4. `/stash` saves and restores composer draft.
+    state.composer.insert_str("draft question");
+    let _ = state.handle_slash_command("/stash");
+    assert!(state.composer.text.is_empty());
+    let _ = state.handle_slash_command("/stash");
+    assert_eq!(state.composer.text, "draft question");
+    state.composer.clear();
+
+    // 5. `F7` toggles docked sidebars hidden/visible.
+    assert!(!state.sidebar_hidden);
+    let _ = crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE), &tx);
+    assert!(state.sidebar_hidden);
+    let _ = crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE), &tx);
+    assert!(!state.sidebar_hidden);
+
+    // 6. `Esc` while busy with empty composer and no file mutations restores last user prompt.
+    state.busy = true;
+    state.turn_may_have_mutated_files = false;
+    let _ = crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert_eq!(state.composer.text, "Fix parser bug");
+    state.busy = false;
+    state.composer.clear();
+
+    // 7. `[?]` during pending `bash` approval opens plain-English Command Explanation modal.
+    state.pending_approval = Some(crate::state::PendingApproval::new(
+        state.chat.id.clone(),
+        "c1".into(),
+        "bash".into(),
+        r#"{"command":"git reset --hard HEAD~1"}"#.into(),
+        Vec::new(),
+    ));
+    let _ = crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE), &tx);
+    match &state.overlay {
+        Some(Overlay::Diff { title, lines, .. }) => {
+            assert_eq!(title, "Command Explanation");
+            assert!(lines.iter().any(|l| l.contains("HIGH")), "{lines:?}");
+        }
+        other => panic!("expected Command Explanation overlay, got {other:?}"),
+    }
+
+    // 8. MCP prompt CLI arg parsing (`key=value`, JSON object, positional).
+    let pinfo = entropy::McpPromptInfo {
+        server: "docs".into(),
+        name: "summarize".into(),
+        description: "Summarize a topic".into(),
+        arguments: vec![entropy::McpPromptArgument {
+            name: "topic".into(),
+            description: String::new(),
+            required: true,
+        }],
+    };
+    assert_eq!(
+        crate::input::parse_mcp_prompt_cli_args("topic=async", Some(&pinfo)),
+        json!({"topic": "async"})
+    );
+    assert_eq!(
+        crate::input::parse_mcp_prompt_cli_args("rust lifetimes", Some(&pinfo)),
+        json!({"topic": "rust lifetimes"})
+    );
+
+    // 9. Skills default to on-demand slash-only (0 context tokens) until `/skills auto on`.
+    let skill_dir = tmp.join(".entropy/skills/release-check");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: release-check\ndescription: Verify release readiness\n---\nRun cargo test and check changelog.\n",
+    )
+    .unwrap();
+    state.refresh_skills();
+    assert!(!state.config.auto_load_skills_enabled());
+    assert_eq!(state.compute_context_breakdown().skills_tokens, 0);
+    // Invoking `/release-check` still works on demand when auto-load is off!
+    match state.handle_slash_command("/release-check now") {
+        crate::state::CommandAction::SendPrompt(p) => {
+            assert!(p.contains("Run cargo test and check changelog."), "{p}");
+            assert!(p.contains("now"), "{p}");
+        }
+        other => panic!("expected on-demand skill SendPrompt, got {other:?}"),
+    }
+    let _ = state.handle_slash_command("/skills auto on");
+    assert!(state.config.auto_load_skills_enabled());
+    assert!(state.compute_context_breakdown().skills_tokens > 0);
+    let _ = state.handle_slash_command("/skills auto off");
+    assert!(!state.config.auto_load_skills_enabled());
+    assert_eq!(state.compute_context_breakdown().skills_tokens, 0);
+
+    // 10. Multi-command switcher (Tab / 1-9) renders distinct outputs & `b` moves foreground to bg.
+    let started = std::time::Instant::now();
+    for (seq, id, cmd_str, desc, out) in [
+        (1u64, "fg_1", "sleep 30 && echo fg-job", "foreground build", "foreground-output-line"),
+        (2u64, "fg_2", "cargo test --workspace", "alpha tests", "running alpha-worker-tests"),
+        (3u64, "fg_3", "npm run dev", "beta dev server", "beta-dev-server listening on :3000"),
+    ] {
+        state.bash_command_order.push(id.into());
+        state.bash_commands.insert(
+            id.into(),
+            crate::state::TrackedBashCommand {
+                id: id.into(),
+                command: cmd_str.into(),
+                description: Some(desc.into()),
+                cwd: None,
+                status: crate::state::BashCommandStatus::Running,
+                exit_summary: None,
+                started_at: started,
+                elapsed_ms: 0,
+                output: out.into(),
+                seq,
+            },
+        );
+    }
+    state.open_command_detail("fg_3".into(), false);
+    let mut term = Terminal::new(TestBackend::new(110, 26)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let s1 = render_buf_text(term.backend().buffer());
+    assert!(
+        s1.contains("1:") && s1.contains("2:") && s1.contains("3:"),
+        "missing multi-command tab bar:\n{s1}"
+    );
+    assert!(
+        s1.contains("beta-dev-server listening on :3000")
+            && s1.contains("b bg")
+            && s1.contains("alpha tests")
+            && s1.contains("beta dev server"),
+        "expected fg_3 detail view with named tabs and `b bg` footer:\n{s1}"
+    );
+
+    // Press `b` on ongoing foreground command -> emits BackgroundForegroundCommand.
+    let eff = crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(eff, crate::input::LoopEffect::BackgroundForegroundCommand));
+
+    // Press `Tab` -> switches to next command (`fg_2`) and shows its output.
+    let _ = crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    term.draw(|f| draw(f, &state)).unwrap();
+    let s2 = render_buf_text(term.backend().buffer());
+    assert!(s2.contains("running alpha-worker-tests"), "expected fg_2 output:\n{s2}");
+
+    // Press `3` -> jumps directly to 3rd command (`fg_1`) and shows its output.
+    let _ = crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE), &tx);
+    term.draw(|f| draw(f, &state)).unwrap();
+    let s3 = render_buf_text(term.backend().buffer());
+    assert!(s3.contains("foreground-output-line"), "expected fg_1 output:\n{s3}");
+    state.overlay = None;
+    state.bash_commands.clear();
+    state.bash_command_order.clear();
+
+    // 11. One-shot Sandbox Retry approval bar hides [p]/[a], ignores `a`/`p`, and allows `y`.
+    state.pending_approval = Some(crate::state::PendingApproval::new(
+        state.chat.id.clone(),
+        "c_sb:unsandboxed".into(),
+        entropy::SANDBOX_RETRY_TOOL_NAME.into(),
+        r#"{"command":"cargo publish --dry-run"}"#.into(),
+        Vec::new(),
+    ));
+    assert!(state.pending_approval.as_ref().unwrap().is_sandbox_retry());
+    assert!(state.pending_approval.as_ref().unwrap().suggested_prefix().is_none());
+    term.draw(|f| draw(f, &state)).unwrap();
+    let sb_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        sb_screen.contains("One-Shot Retry Outside Sandbox?")
+            && sb_screen.contains("Retry outside sandbox (once)")
+            && !sb_screen.contains("[a] Auto-all")
+            && !sb_screen.contains("[p] Session"),
+        "expected sandbox retry bar without auto-allow/prefix options:\n{sb_screen}"
+    );
+    // Pressing `a` or `p` must NOT dismiss or approve a sandbox retry!
+    let _ = crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), &tx);
+    let _ = crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE), &tx);
+    assert!(state.pending_approval.is_some(), "`a`/`p` must be ignored on sandbox retry");
+    let _ = crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    assert!(state.pending_approval.is_none());
+
+    // 12. Whole-turn folding (`/fold`) + clicking individual stacked read-only tool rows.
+    state.chat = entropy::Chat::new("p_fold");
+    state.tool_visibility = crate::state::ToolVisibility::ShowAll;
+    state.expand_tools = false;
+    state.chat.messages = vec![
+        json!({"role": "user", "content": "Inspect alpha and beta"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "r1", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"alpha.rs"}"#}},
+                {"id": "r2", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"beta.rs"}"#}},
+            ]
+        }),
+        json!({"role": "tool", "tool_call_id": "r1", "content": "   1 | fn alpha_unique_marker() {}\n   2 | fn a2() {}"}),
+        json!({"role": "tool", "tool_call_id": "r2", "content": "   1 | fn beta_unique_marker() {}\n   2 | fn b2() {}"}),
+        json!({"role": "assistant", "content": "Both files look clean."}),
+    ];
+    state.invalidate_transcript_cache();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let compact_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        !compact_screen.contains("alpha_unique_marker")
+            && !compact_screen.contains("beta_unique_marker"),
+        "expected both stacked read-only cards compact initially:\n{compact_screen}"
+    );
+    // Find clickable row for `r1` and simulate a single click -> expands ONLY `r1`!
+    let r1_row = state
+        .transcript_hit_rows
+        .borrow()
+        .iter()
+        .find_map(|(row, act)| {
+            (*act == crate::state::TranscriptRowAction::ToggleToolExpand("r1".into()))
+                .then_some(*row)
+        })
+        .expect("expected clickable hit row for r1");
+    let click_down = crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: 6,
+        row: r1_row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let click_up = crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+        column: 6,
+        row: r1_row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let _ = crate::input::handle_mouse_event(&mut state, click_down);
+    let _ = crate::input::handle_mouse_event(&mut state, click_up);
+    term.draw(|f| draw(f, &state)).unwrap();
+    let single_exp = render_buf_text(term.backend().buffer());
+    assert!(
+        single_exp.contains("alpha_unique_marker") && !single_exp.contains("beta_unique_marker"),
+        "expected only r1 expanded inside stacked read-only group:\n{single_exp}"
+    );
+
+    // `/fold` collapses the completed multi-step turn while keeping user prompt + final reply visible.
+    let _ = state.handle_slash_command("/fold");
+    term.draw(|f| draw(f, &state)).unwrap();
+    let folded_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        folded_screen.contains("Inspect alpha and beta")
+            && folded_screen.contains("Folded 2 tool calls · 1 step")
+            && folded_screen.contains("Both files look clean.")
+            && !folded_screen.contains("alpha_unique_marker"),
+        "expected folded turn summary preserving prompt & final reply:\n{folded_screen}"
+    );
+    // Clicking the fold banner unfolds the turn again.
+    let fold_row = state
+        .transcript_hit_rows
+        .borrow()
+        .iter()
+        .find_map(|(row, act)| {
+            (*act == crate::state::TranscriptRowAction::ToggleTurnFold(0)).then_some(*row)
+        })
+        .expect("expected clickable hit row for folded turn banner");
+    let _ = crate::input::handle_mouse_event(
+        &mut state,
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 6,
+            row: fold_row,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    let _ = crate::input::handle_mouse_event(
+        &mut state,
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            column: 6,
+            row: fold_row,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    assert!(state.folded_turns.is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

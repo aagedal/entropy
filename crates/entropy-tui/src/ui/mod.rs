@@ -151,18 +151,31 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         Some(crate::state::Overlay::Diff { split_pane: true, .. })
     ) && area.width >= 110
         && area.height >= 8;
-    // On wide terminals, dock sub-agents into a dedicated right-hand sidebar (styled in purple)
-    // instead of a strip directly above the composer so typing clearly targets the main agent.
+    // On wide terminals, dock sub-agents (violet) and/or ongoing bash commands (tool accent)
+    // into a dedicated right-hand sidebar column so chat reflows cleanly beside active work.
     let subagent_sidebar_active = !state.subagent_order.is_empty()
+        && !state.sidebar_hidden
         && !state.inline_mode
         && !split_diff_active
         && area.width >= 110
         && area.height >= 10;
+    let ongoing_commands = if state.has_running_bash_commands() {
+        state.ongoing_command_items()
+    } else {
+        Vec::new()
+    };
+    let command_sidebar_active = !ongoing_commands.is_empty()
+        && !state.sidebar_hidden
+        && !state.inline_mode
+        && !split_diff_active
+        && area.width >= 110
+        && area.height >= 10;
+    let any_sidebar_active = subagent_sidebar_active || command_sidebar_active;
     // Center the conversation column (transcript + warning/error banners + composer + inline
     // strips) on wide terminals (defaults to 120 cols; `/width off` or `max_conversation_width = 0`
     // uses the full terminal width) while keeping header/footer full-width.
     let conv_col = if !split_diff_active
-        && !subagent_sidebar_active
+        && !any_sidebar_active
         && !state.inline_mode
         && let Some(cap) = state.config.effective_max_conversation_width()
     {
@@ -182,6 +195,11 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         ..r
     };
     let subagent_pill_height = if state.subagent_order.is_empty() || subagent_sidebar_active {
+        0
+    } else {
+        1
+    };
+    let command_pill_height = if ongoing_commands.is_empty() || command_sidebar_active {
         0
     } else {
         1
@@ -211,6 +229,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     let fixed_chrome = 1u16
         + 3
         + subagent_pill_height
+        + command_pill_height
         + tasks_strip_height
         + search_bar_height
         + queued_height
@@ -241,6 +260,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
             Constraint::Length(1),                    // Top status bar
             Constraint::Min(3),                       // Chat transcript viewport
             Constraint::Length(subagent_pill_height), // Compact sub-agent status pill (0 when none)
+            Constraint::Length(command_pill_height),  // Compact ongoing-commands pill (0 when none)
             Constraint::Length(tasks_strip_height),   // Compact task checklist bar (0 when none)
             Constraint::Length(approval_height),      // Inline approval bar (0 when none)
             Constraint::Length(search_bar_height),    // In-transcript search bar (`Ctrl+F`)
@@ -258,20 +278,22 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         None
     };
     draw_header(frame, chunks[0], state, main_activity.as_ref());
-    // When side-by-side split-pane `/diff` or the docked Sub-agents sidebar is active on a wide
-    // terminal, narrow the transcript viewport to the left side so chat reflows cleanly beside it.
+    // When side-by-side split-pane `/diff` or a docked right-hand sidebar (Sub-agents and/or
+    // Commands) is active on a wide terminal, narrow the transcript viewport to the left side.
     let transcript_area = if split_diff_active {
         let split_w = (area.width / 2).max(52).min(area.width);
         let left_w = area.width.saturating_sub(split_w).max(20);
         state.subagent_sidebar_rect.set(Rect::default());
         state.subagent_sidebar_rows.borrow_mut().clear();
+        state.command_sidebar_rect.set(Rect::default());
+        state.command_sidebar_rows.borrow_mut().clear();
         Rect {
             width: left_w,
             ..chunks[1]
         }
-    } else if subagent_sidebar_active {
+    } else if any_sidebar_active {
         let sidebar_w = (area.width / 3)
-            .clamp(32, 42)
+            .clamp(32, 44)
             .min(area.width.saturating_sub(44));
         let left_w = area.width.saturating_sub(sidebar_w).max(20);
         let sidebar_area = Rect {
@@ -280,7 +302,22 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
             width: sidebar_w,
             height: chunks[1].height,
         };
-        draw_subagent_sidebar(frame, sidebar_area, state);
+        if subagent_sidebar_active && command_sidebar_active {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(sidebar_area);
+            draw_subagent_sidebar(frame, split[0], state);
+            draw_commands_sidebar(frame, split[1], state, &ongoing_commands);
+        } else if subagent_sidebar_active {
+            state.command_sidebar_rect.set(Rect::default());
+            state.command_sidebar_rows.borrow_mut().clear();
+            draw_subagent_sidebar(frame, sidebar_area, state);
+        } else {
+            state.subagent_sidebar_rect.set(Rect::default());
+            state.subagent_sidebar_rows.borrow_mut().clear();
+            draw_commands_sidebar(frame, sidebar_area, state, &ongoing_commands);
+        }
         Rect {
             width: left_w,
             ..chunks[1]
@@ -288,6 +325,8 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     } else {
         state.subagent_sidebar_rect.set(Rect::default());
         state.subagent_sidebar_rows.borrow_mut().clear();
+        state.command_sidebar_rect.set(Rect::default());
+        state.command_sidebar_rows.borrow_mut().clear();
         center_rect(chunks[1])
     };
     draw_transcript(frame, transcript_area, state, main_activity.as_ref());
@@ -298,32 +337,39 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     } else {
         state.subagent_pill_rect.set(Rect::default());
     }
+    if command_pill_height > 0 {
+        let pill_rect = center_rect(chunks[3]);
+        state.command_pill_rect.set(pill_rect);
+        draw_commands_pill(frame, pill_rect, state, &ongoing_commands);
+    } else {
+        state.command_pill_rect.set(Rect::default());
+    }
     if !state.chat.tasks.is_empty() {
-        draw_tasks_strip(frame, center_rect(chunks[3]), state);
+        draw_tasks_strip(frame, center_rect(chunks[4]), state);
     }
     if let Some(pending) = &state.pending_approval {
         draw_approval_bar(
             frame,
-            center_rect(chunks[4]),
+            center_rect(chunks[5]),
             pending,
             state.approval_feedback.as_deref(),
         );
     }
     if state.transcript_search.is_some() {
-        draw_transcript_search_bar(frame, center_rect(chunks[5]), state);
+        draw_transcript_search_bar(frame, center_rect(chunks[6]), state);
     }
     if has_queued_strip {
-        draw_queued_prompt_strip(frame, center_rect(chunks[6]), state);
+        draw_queued_prompt_strip(frame, center_rect(chunks[7]), state);
     }
     if let Some(upd) = state.update_progress.as_ref() {
-        draw_update_progress_strip(frame, center_rect(chunks[7]), upd, state.tick);
+        draw_update_progress_strip(frame, center_rect(chunks[8]), upd, state.tick);
     }
     if !state.pending_images.is_empty() {
-        draw_attachments_strip(frame, center_rect(chunks[8]), state);
+        draw_attachments_strip(frame, center_rect(chunks[9]), state);
     }
-    let composer_area = center_rect(chunks[9]);
+    let composer_area = center_rect(chunks[10]);
     draw_composer(frame, composer_area, state, subagent_sidebar_active);
-    draw_footer(frame, chunks[10], state);
+    draw_footer(frame, chunks[11], state, !ongoing_commands.is_empty());
 
     let drew_slash = state.with_slash_suggestions(|suggestions| {
         if !suggestions.is_empty() {
@@ -896,6 +942,263 @@ fn draw_subagent_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Compact 1-row clickable pill rendered on narrow terminals (`width < 110`) or `--inline`
+/// whenever foreground or background `bash` commands are currently running.
+fn draw_commands_pill(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    ongoing: &[crate::state::CommandViewItem],
+) {
+    if ongoing.is_empty() || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let count = ongoing.len();
+    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+    let primary = &ongoing[0];
+    let cmd_preview = sanitize_terminal_text(
+        &primary
+            .command
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ; "),
+    );
+    let mut spans = vec![
+        Span::raw(" "),
+        Span::styled(
+            format!(
+                " {spin} {count} command{} ",
+                if count == 1 { "" } else { "s" }
+            ),
+            Style::default()
+                .fg(c_badge_fg())
+                .bg(c_tool_accent())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {} ", primary.elapsed_display()),
+            Style::default().fg(c_muted()),
+        ),
+    ];
+    let reserved = 36usize;
+    let cmd_budget = (area.width as usize).saturating_sub(reserved).max(10);
+    spans.push(Span::styled(
+        format!("$ {}", truncate_display(&cmd_preview, cmd_budget)),
+        Style::default().fg(c_text_fg()),
+    ));
+    spans.push(Span::styled(
+        "  (Ctrl+B /commands)",
+        Style::default().fg(c_tool_accent()),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// Docked right-hand Commands sidebar rendered on wide terminals (`width >= 110`) whenever one or
+/// more foreground or background `bash` commands are running.
+fn draw_commands_sidebar(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    ongoing: &[crate::state::CommandViewItem],
+) {
+    state.command_sidebar_rect.set(area);
+    let mut hit_rows = state.command_sidebar_rows.borrow_mut();
+    hit_rows.clear();
+
+    if area.width < 12 || area.height < 4 || ongoing.is_empty() {
+        return;
+    }
+
+    let total = ongoing.len();
+    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+    let title = format!(" {spin} Commands ({total} running) ");
+
+    let block = Block::default()
+        .title_top(Line::from(Span::styled(
+            title,
+            Style::default()
+                .fg(c_tool_accent())
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_top(
+            Line::from(Span::styled(" Ctrl+B ", Style::default().fg(c_muted()))).right_aligned(),
+        )
+        .title_bottom(
+            Line::from(Span::styled(
+                " click · Ctrl+B expand ",
+                Style::default().fg(c_muted()),
+            ))
+            .right_aligned(),
+        )
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_tool_accent()));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let inner_w = inner.width as usize;
+    let max_rows = inner.height as usize;
+    let single = total == 1;
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut rendered = 0usize;
+
+    for item in ongoing {
+        let remaining = max_rows.saturating_sub(lines.len());
+        if remaining < 2 {
+            break;
+        }
+        let y_start = inner.y + (lines.len() as u16);
+
+        // Header line: spinner + label (`bash` or `bg_1`) + optional [bg] + elapsed
+        let elapsed_str = format!(" {}", item.elapsed_display());
+        let bg_tag = if item.bg_id.is_some() { " [bg]" } else { "" };
+        let desc_suffix = item
+            .description
+            .as_deref()
+            .map(sanitize_terminal_text)
+            .filter(|s| !s.is_empty());
+        let mut hdr_spans = vec![
+            Span::styled(
+                format!("{spin} "),
+                Style::default()
+                    .fg(c_tool_accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                item.label(),
+                Style::default()
+                    .fg(c_tool_accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if !bg_tag.is_empty() {
+            hdr_spans.push(Span::styled(
+                bg_tag,
+                Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+            ));
+        }
+        hdr_spans.push(Span::styled(elapsed_str.clone(), Style::default().fg(c_muted())));
+        if let Some(desc) = desc_suffix {
+            let used = 2 + item.label().width() + bg_tag.width() + elapsed_str.width() + 3;
+            let budget = inner_w.saturating_sub(used);
+            if budget >= 6 {
+                hdr_spans.push(Span::styled(
+                    format!(" · {}", truncate_display(&desc, budget)),
+                    Style::default().fg(c_muted()),
+                ));
+            }
+        }
+        lines.push(Line::from(hdr_spans));
+
+        // Command preview lines (up to 4 wrapped lines when single, 2 when multiple).
+        let cmd_clean = format::sanitize_terminal_multiline(&item.command);
+        let cmd_wrapped = format::wrap_plain(&cmd_clean, inner_w.saturating_sub(4).max(8));
+        let max_cmd_lines = if single {
+            4.min(max_rows.saturating_sub(lines.len()).saturating_sub(1).max(1))
+        } else {
+            2.min(max_rows.saturating_sub(lines.len()))
+        };
+        let cmd_shown = cmd_wrapped.len().min(max_cmd_lines);
+        for (ci, cline) in cmd_wrapped.iter().take(cmd_shown).enumerate() {
+            let prefix = if ci == 0 { "  $ " } else { "    " };
+            lines.push(Line::from(vec![
+                Span::styled(prefix, Style::default().fg(c_tool_accent())),
+                Span::styled(
+                    cline.clone(),
+                    Style::default().fg(c_code_fg()).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
+        if cmd_wrapped.len() > cmd_shown && lines.len() < max_rows {
+            let more_cmd = cmd_wrapped.len() - cmd_shown;
+            lines.push(Line::from(Span::styled(
+                format!("    … +{more_cmd} line{} (Ctrl+B)", if more_cmd == 1 { "" } else { "s" }),
+                Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
+            )));
+        }
+
+        // Latest live output tail lines.
+        let left_after = max_rows.saturating_sub(lines.len());
+        if left_after >= 1 {
+            let out_clean = format::sanitize_terminal_multiline(&item.output);
+            let non_empty: Vec<&str> = out_clean
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            if non_empty.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  waiting for output…",
+                    Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
+                )));
+            } else {
+                let tail_budget = if single {
+                    // Use remaining panel height (minus 1 optional label row) for live output tail.
+                    if left_after >= 3 {
+                        lines.push(Line::from(Span::styled(
+                            "  Latest output:",
+                            Style::default().fg(c_muted()),
+                        )));
+                        max_rows.saturating_sub(lines.len())
+                    } else {
+                        left_after
+                    }
+                } else {
+                    left_after.min(2)
+                };
+                let tail_w = inner_w.saturating_sub(2).max(8);
+                let start = non_empty.len().saturating_sub(tail_budget);
+                for ol in &non_empty[start..] {
+                    if lines.len() >= max_rows {
+                        break;
+                    }
+                    lines.push(Line::from(Span::styled(
+                        format!("  {}", truncate_display(ol, tail_w)),
+                        Style::default().fg(c_surface_fg()),
+                    )));
+                }
+            }
+        }
+
+        let y_end = inner.y + (lines.len() as u16);
+        hit_rows.push((y_start, y_end, item.id.clone()));
+        rendered += 1;
+
+        if !single && lines.len() < max_rows {
+            lines.push(Line::default());
+        }
+    }
+
+    if rendered < total && max_rows > 0 {
+        let more = total - rendered;
+        let more_line = Line::from(Span::styled(
+            format!("  +{more} more (Ctrl+B)"),
+            Style::default().fg(c_tool_accent()),
+        ));
+        if lines.len() >= max_rows {
+            let reserved_rows = max_rows.saturating_sub(1);
+            lines.truncate(reserved_rows);
+            let max_hit_y = inner.y + reserved_rows as u16;
+            hit_rows.retain_mut(|(y_start, y_end, _)| {
+                if *y_end > max_hit_y {
+                    *y_end = max_hit_y;
+                }
+                *y_start < *y_end
+            });
+        }
+        lines.push(more_line);
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn draw_header(
     frame: &mut Frame,
     area: Rect,
@@ -1227,11 +1530,14 @@ pub(super) fn context_meter_bar(pct: u64, slots: usize) -> String {
 fn approval_action_rows(pending: &PendingApproval, has_feedback: bool, inner_w: usize) -> usize {
     if has_feedback {
         2
+    } else if pending.is_sandbox_retry() {
+        74usize.div_ceil(inner_w.max(20)).max(1)
     } else if pending.suggested_prefix_cached().is_some() {
-        let est_cols: usize = if pending.name == "bash" { 96 } else { 84 };
+        let est_cols: usize = if pending.name == "bash" { 108 } else { 84 };
         est_cols.div_ceil(inner_w.max(20)).max(1)
     } else {
-        54usize.div_ceil(inner_w.max(20)).max(1)
+        let est_cols: usize = if pending.name == "bash" { 66 } else { 54 };
+        est_cols.div_ceil(inner_w.max(20)).max(1)
     }
 }
 
@@ -1253,6 +1559,17 @@ fn draw_approval_bar(
                 Style::default().fg(c_text_fg()),
             ),
             Span::styled("  (Enter send · Esc cancel)", Style::default().fg(c_muted())),
+        ]
+    } else if pending.is_sandbox_retry() {
+        vec![
+            Span::styled("[y]", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
+            Span::raw(" Retry outside sandbox (once)  "),
+            Span::styled("[v]", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)),
+            Span::raw(" Full  "),
+            Span::styled("[n]", Style::default().fg(c_err()).add_modifier(Modifier::BOLD)),
+            Span::raw(" Keep sandboxed  "),
+            Span::styled("[?]", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)),
+            Span::raw(" Explain"),
         ]
     } else {
         let mut spans = vec![
@@ -1284,11 +1601,22 @@ fn draw_approval_bar(
             Span::styled("[f]", Style::default().fg(c_muted()).add_modifier(Modifier::BOLD)),
             Span::raw(" Feedback"),
         ]);
+        if pending.name == "bash" {
+            spans.extend([
+                Span::raw("  "),
+                Span::styled("[?]", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)),
+                Span::raw(" Explain"),
+            ]);
+        }
         spans
     };
 
     let inner_w = area.width.saturating_sub(4) as usize;
-    let clean_name = format::sanitize_terminal_text(&pending.name);
+    let clean_name = if pending.is_sandbox_retry() {
+        "bash (outside sandbox)".to_string()
+    } else {
+        format::sanitize_terminal_text(&pending.name)
+    };
     let summary_budget = area
         .width
         .saturating_sub((clean_name.width() + 6).min(area.width as usize) as u16)
@@ -1327,8 +1655,13 @@ fn draw_approval_bar(
     }
 
     lines.push(Line::from(action_spans));
+    let title = if pending.is_sandbox_retry() {
+        " Sandbox Blocked — One-Shot Retry Outside Sandbox? "
+    } else {
+        " Tool Approval Required "
+    };
     let block = Block::default()
-        .title(" Tool Approval Required ")
+        .title(title)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(c_warn()));
@@ -1997,7 +2330,7 @@ fn draw_at_popup(
     frame.render_widget(List::new(list_items).block(block), popup_area);
 }
 
-fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
+fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState, has_ongoing_commands: bool) {
     let max_scroll = state.max_scroll.get();
     let clamped = if state.auto_follow || max_scroll == 0 {
         0
@@ -2048,6 +2381,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     } else if state.busy {
         push_hint(&mut left, "Enter", "steer");
         push_hint(&mut left, ALT_ENTER_LABEL, "follow-up");
+        if has_ongoing_commands {
+            push_hint(&mut left, "Ctrl+B", "commands");
+        }
         push_hint(&mut left, "Esc", "stop");
     } else if state.queued_prompt.is_some() {
         push_hint(&mut left, "Esc", "cancel queued");

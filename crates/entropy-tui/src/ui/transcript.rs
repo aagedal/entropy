@@ -56,6 +56,11 @@ enum TranscriptSegment {
     StreamingContentPrefix(usize),
     /// Slice of `cache.streaming.tail_lines[..end]` (omitting the last row when it carries the live cursor).
     StreamingContentTail(usize),
+    /// Clickable collapsed-turn summary banner for a folded multi-step turn.
+    FoldBanner {
+        turn_idx: usize,
+        lines: Vec<Line<'static>>,
+    },
     Owned(Vec<Line<'static>>),
 }
 
@@ -79,6 +84,7 @@ fn seg_len(seg: &TranscriptSegment, cache: &crate::state::TranscriptCache) -> us
         TranscriptSegment::StreamingThinkTail => cache.streaming_thinking.tail_lines.len(),
         TranscriptSegment::StreamingContentPrefix(end) => *end,
         TranscriptSegment::StreamingContentTail(end) => *end,
+        TranscriptSegment::FoldBanner { lines, .. } => lines.len(),
         TranscriptSegment::Owned(v) => v.len(),
     }
 }
@@ -106,6 +112,7 @@ fn seg_slice<'a>(
         TranscriptSegment::StreamingThinkTail => cache.streaming_thinking.tail_lines.as_slice(),
         TranscriptSegment::StreamingContentPrefix(end) => &cache.streaming.prefix_lines[..*end],
         TranscriptSegment::StreamingContentTail(end) => &cache.streaming.tail_lines[..*end],
+        TranscriptSegment::FoldBanner { lines, .. } => lines.as_slice(),
         TranscriptSegment::Owned(v) => v.as_slice(),
     }
 }
@@ -154,8 +161,10 @@ fn build_transcript_segments(
 ) -> (Vec<TranscriptSegment>, Vec<usize>, usize, TranscriptLayoutKey) {
     let layout_key = TranscriptLayoutKey {
         width,
-        show_thinking: state.show_thinking,
+        show_thinking: state.show_thinking && state.tool_visibility != crate::state::ToolVisibility::Zen,
         expand_tools: state.expand_tools,
+        tool_visibility: state.tool_visibility,
+        fold_state_gen: state.fold_state_gen,
         raw_mode: state.raw_mode,
         compaction_before: state.chat.compaction.as_ref().map(|c| c.before_index),
         theme_gen,
@@ -269,7 +278,26 @@ fn build_transcript_segments(
         notice_cursor += 1;
     }
 
+    // Build lookup of active whole-turn folds (only when the user has folded >= 1 turn).
+    let active_folds: HashMap<usize, (usize, usize, usize)> = if state.folded_turns.is_empty() {
+        HashMap::new()
+    } else {
+        state
+            .foldable_turn_spans()
+            .into_iter()
+            .filter(|(start, _, _, _)| state.folded_turns.contains(start))
+            .map(|(start, final_asst, tools, steps)| (start, (final_asst, tools, steps)))
+            .collect()
+    };
+    let mut skip_until_idx: Option<usize> = None;
+
     for (idx, msg) in state.chat.messages.iter().enumerate().skip(start_idx) {
+        if let Some(until) = skip_until_idx {
+            if idx < until {
+                continue;
+            }
+            skip_until_idx = None;
+        }
         if let Some(cached) = cache.rendered_messages[idx].as_ref() {
             let len = cached.len();
             push_seg(
@@ -417,6 +445,51 @@ fn build_transcript_segments(
             } else {
                 push_owned(&mut segments, &mut seg_starts, &mut total_lines, msg_lines);
             }
+        }
+        if state.chat.clear_before_index == Some(idx + 1) {
+            let mut div = Vec::with_capacity(2);
+            push_centered_divider(
+                &mut div,
+                "context cleared · fresh model context below",
+                width,
+                c_muted(),
+            );
+            div.push(Line::default());
+            push_owned(&mut segments, &mut seg_starts, &mut total_lines, div);
+        }
+        if let Some(&(final_asst, tool_count, step_count)) = active_folds.get(&idx) {
+            let tool_lbl = if tool_count == 1 { "tool call" } else { "tool calls" };
+            let step_lbl = if step_count == 1 { "step" } else { "steps" };
+            let banner_lines = vec![
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        "▸ ",
+                        Style::default().fg(c_tool_accent()).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("Folded {tool_count} {tool_lbl} · {step_count} {step_lbl}"),
+                        Style::default().fg(c_muted()).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "  (click or /fold to expand)",
+                        Style::default().fg(c_muted()),
+                    ),
+                ]),
+                Line::default(),
+            ];
+            let len = banner_lines.len();
+            push_seg(
+                &mut segments,
+                &mut seg_starts,
+                &mut total_lines,
+                TranscriptSegment::FoldBanner {
+                    turn_idx: idx,
+                    lines: banner_lines,
+                },
+                len,
+            );
+            skip_until_idx = Some(final_asst);
         }
         while notice_cursor < notice_bucket_count
             && cache.rendered_notices[notice_cursor].0 == idx + 1
@@ -683,6 +756,8 @@ pub(super) fn draw_transcript(
                 prev.width != layout_key.width
                     || prev.show_thinking != layout_key.show_thinking
                     || prev.expand_tools != layout_key.expand_tools
+                    || prev.tool_visibility != layout_key.tool_visibility
+                    || prev.fold_state_gen != layout_key.fold_state_gen
                     || prev.raw_mode != layout_key.raw_mode
                     || prev.compaction_before != layout_key.compaction_before
             });
@@ -948,6 +1023,7 @@ pub(super) fn draw_transcript(
 
     // Jump directly to the first visible segment via binary search and clone ONLY `scroll_top..end`.
     let mut visible_lines: Vec<Line<'static>> = Vec::with_capacity(end.saturating_sub(scroll_top));
+    let mut hit_rows: Vec<(u16, crate::state::TranscriptRowAction)> = Vec::new();
     let mut vis_msg_min = usize::MAX;
     let mut vis_msg_max = 0usize;
     let first_seg = seg_starts
@@ -966,11 +1042,34 @@ pub(super) fn draw_transcript(
                 vis_msg_min = vis_msg_min.min(msg_idx);
                 vis_msg_max = vis_msg_max.max(msg_idx);
             }
+            let seg_action: Option<crate::state::TranscriptRowAction> = match &segments[seg_idx] {
+                TranscriptSegment::FoldBanner { turn_idx, .. } => {
+                    Some(crate::state::TranscriptRowAction::ToggleTurnFold(*turn_idx))
+                }
+                TranscriptSegment::Cached(msg_idx) => {
+                    state.chat.messages.get(*msg_idx).and_then(|m| {
+                        (m["role"].as_str() == Some("tool"))
+                            .then(|| m["tool_call_id"].as_str().unwrap_or(""))
+                            .filter(|id| !id.is_empty())
+                            .map(|id| {
+                                crate::state::TranscriptRowAction::ToggleToolExpand(id.to_string())
+                            })
+                    })
+                }
+                _ => None,
+            };
             let slice = seg_slice(&segments[seg_idx], &cache);
             let local_start = scroll_top.saturating_sub(cursor);
             let local_end = end.min(seg_end).saturating_sub(cursor).min(slice.len());
             for (off, raw_line) in slice[local_start..local_end].iter().enumerate() {
                 let abs_line = cursor + local_start + off;
+                if let Some(ref action) = seg_action {
+                    let is_header_row = local_start + off == 0;
+                    if is_header_row {
+                        let screen_y = inner.y.saturating_add(visible_lines.len() as u16);
+                        hit_rows.push((screen_y, action.clone()));
+                    }
+                }
                 let mut line = raw_line.clone();
                 if let Some(ref needle) = search_needle
                     && cache.search.match_lines.binary_search(&abs_line).is_ok()
@@ -1004,6 +1103,7 @@ pub(super) fn draw_transcript(
         cache.evict_offscreen_if_needed(vis_msg_min, vis_msg_max);
     }
     drop(cache);
+    *state.transcript_hit_rows.borrow_mut() = hit_rows;
 
     let paragraph = Paragraph::new(visible_lines);
     frame.render_widget(paragraph, inner);
@@ -2488,13 +2588,31 @@ fn render_message_lines(
                 .map(|(n, a)| (n.as_str(), a.as_str()))
                 .unwrap_or(("tool", ""));
             let content = tool_display_text(msg);
+            match state.tool_visibility {
+                crate::state::ToolVisibility::HideAll | crate::state::ToolVisibility::Zen => {
+                    return (out, is_finalized, has_dangling);
+                }
+                crate::state::ToolVisibility::HideSuccessful => {
+                    let t = content.trim();
+                    let is_err = t.starts_with("Error:")
+                        || t.starts_with("Not run:")
+                        || t.starts_with("The user declined")
+                        || (tool_name == "bash" && t.contains("exit code ") && !t.ends_with("(exit code 0)") && !t.ends_with("(no output, exit code 0)"));
+                    if !is_err {
+                        return (out, is_finalized, has_dangling);
+                    }
+                }
+                crate::state::ToolVisibility::ShowAll => {}
+            }
             let duration_ms = state.tool_durations_ms.get(call_id).copied();
+            let expand_this =
+                state.expand_tools || (!call_id.is_empty() && state.expanded_tool_calls.contains(call_id));
             let compact_ro = render_tool_card(
                 &mut out,
                 tool_name,
                 tool_args,
                 &content,
-                state.expand_tools,
+                expand_this,
                 duration_ms,
                 width,
             );

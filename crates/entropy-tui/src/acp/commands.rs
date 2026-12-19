@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use anyhow::Context;
 use base64::Engine as _;
 use entropy::{
-    ContextBudget, ImageAttachment, Skill, SubagentBudget, SubagentPersistence, WorkspaceFolder, build_review_request, compact_chat_with_focus, context,
+    ContextBudget, ImageAttachment, Skill, SubagentBudget, SubagentPersistence, WorkspaceFolder, compact_chat_with_focus, context,
     discard_worktree_patch, git, list_worktree_patches, run_subagent_loop_with_budget,
 };
 use serde_json::{Value, json};
@@ -27,6 +27,9 @@ pub(super) async fn emit_available_commands(
 ) {
     let mut commands = vec![
         json!({ "name": "review", "description": "Run isolated read-only code review on git diff ([staged|base] [focus])" }),
+        json!({ "name": "doctor", "description": "Audit prompt, memory, secrets, path boundaries, and verification setup" }),
+        json!({ "name": "btw", "description": "Ask a quick tool-free side question without polluting chat history (<question>)" }),
+        json!({ "name": "clear", "description": "Reset model context in-thread while keeping scrollback history" }),
         json!({ "name": "compact", "description": "Compact earlier turns into a summary checkpoint ([focus])" }),
         json!({ "name": "context", "description": "Inspect estimated context window usage and budget breakdown" }),
         json!({ "name": "undo", "description": "Restore file edits from the latest turn checkpoint" }),
@@ -110,6 +113,75 @@ pub(super) async fn try_handle_acp_slash_command(
         None => (without.trim(), ""),
     };
     match cmd {
+        "doctor" | "audit" => {
+            let project_name = sess
+                .cwd
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("workspace");
+            let trust = if cfg.workspace_trusted {
+                entropy::WorkspaceTrustStatus::Trusted {
+                    config_path: entropy::EntropyConfig::project_path(&sess.cwd),
+                    config_sha256: entropy::WORKSPACE_GENERAL_TRUST_DIGEST.to_string(),
+                }
+            } else {
+                entropy::WorkspaceTrustStatus::NoProjectConfig
+            };
+            let report = entropy::audit_workspace(
+                project_name,
+                &sess.cwd,
+                sess.connection.context_window,
+                &cfg.config,
+                &trust,
+            );
+            emit_text_chunk(writer, session_id, "agent_message_chunk", &report.to_markdown()).await;
+            write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
+            true
+        }
+        "btw" | "side" => {
+            let question = rest.trim();
+            if question.is_empty() {
+                emit_text_chunk(
+                    writer,
+                    session_id,
+                    "agent_message_chunk",
+                    "Usage: `/btw <question>` — ask a quick tool-free side question without mutating chat history.",
+                )
+                .await;
+                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
+                return true;
+            }
+            let endpoint = sess.connection.endpoint();
+            match entropy::side_chat_reply(&endpoint, &sess.chat, &[], question).await {
+                Ok(answer) => {
+                    emit_text_chunk(writer, session_id, "agent_message_chunk", &answer).await;
+                    write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
+                }
+                Err(e) => {
+                    write_rpc_error(
+                        writer,
+                        Some(req_id),
+                        JSONRPC_INTERNAL_ERROR,
+                        &format!("/btw failed: {e:#}"),
+                    )
+                    .await;
+                }
+            }
+            true
+        }
+        "clear" => {
+            sess.chat.clear_context();
+            let _ = cfg.store.save(&mut sess.chat);
+            emit_text_chunk(
+                writer,
+                session_id,
+                "agent_message_chunk",
+                "Model context cleared in-thread (scrollback history preserved).",
+            )
+            .await;
+            write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
+            true
+        }
         "plan" | "build" => {
             if !apply_session_mode(sess, cmd) {
                 write_rpc_error(
@@ -512,7 +584,14 @@ pub(super) async fn try_handle_acp_slash_command(
                 let seq = REVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
                 let call_id = format!("acp_review_{}_{seq}", std::process::id());
                 let max_diff = (endpoint.context_window.saturating_mul(2)).clamp(12_000, 32_000) as usize;
-                let req = build_review_request(&call_id, &review_diff, focus.as_deref(), max_diff);
+                let user_intent = entropy::extract_user_only_intent(&chat_clone);
+                let req = entropy::build_review_request_with_intent(
+                    &call_id,
+                    &review_diff,
+                    focus.as_deref(),
+                    user_intent.as_deref(),
+                    max_diff,
+                );
                 let sub_cancel = sessions_mgr.register_subagent_cancel(&req.id);
                 panic_guard.registered_sub_id = Some(req.id.clone());
                 let persistence = SubagentPersistence {
@@ -709,7 +788,7 @@ fn format_acp_context_breakdown(sess: &AcpSession) -> String {
     } else {
         sess.capabilities.subagents
     };
-    prompt_cfg.skills = if minimal_context {
+    prompt_cfg.skills = if minimal_context || !sess.config.auto_load_skills_enabled() {
         Vec::new()
     } else {
         sess.skills.clone()

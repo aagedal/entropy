@@ -106,6 +106,12 @@ enum RpcCommand {
         session: String,
     },
     New,
+    ClearContext,
+    SideChat {
+        question: String,
+        #[serde(default)]
+        history: Vec<(String, String)>,
+    },
     Fork {
         #[serde(default)]
         at: Option<usize>,
@@ -868,7 +874,11 @@ where
                         } else {
                             cfg.capabilities.subagents
                         };
-                        prompt_cfg.skills = discovered_skills;
+                        prompt_cfg.skills = if minimal_context || !cfg.config.auto_load_skills_enabled() {
+                            Vec::new()
+                        } else {
+                            discovered_skills
+                        };
                         prompt_cfg.minimal_context = minimal_context;
                         prompt_cfg.goal = chat.goal.clone();
                         prompt_cfg.trust_project_prompts = cfg.workspace_trusted;
@@ -992,6 +1002,68 @@ where
                         *metrics_state.lock().unwrap_or_else(|e| e.into_inner()) =
                             (chat.id.clone(), None, TurnMetrics::default());
                         write_ok(&writer, req_id, json!({"chat": chat.id})).await;
+                    }
+
+                    RpcCommand::ClearContext => {
+                        if active_turn {
+                            write_err(&writer, req_id, "stop the active turn before clearing context").await;
+                            continue;
+                        }
+                        chat.clear_context();
+                        let _ = cfg.store.save(&mut chat);
+                        sessions.file_tracker().clear();
+                        write_ok(
+                            &writer,
+                            req_id,
+                            json!({
+                                "chat": chat.id,
+                                "cleared": true,
+                                "clear_before_index": chat.clear_before_index,
+                                "total_messages": chat.messages.len(),
+                            }),
+                        )
+                        .await;
+                    }
+
+                    RpcCommand::SideChat { question, history } => {
+                        let q = question.trim().to_string();
+                        if q.is_empty() {
+                            write_err(&writer, req_id, "`question` cannot be empty").await;
+                            continue;
+                        }
+                        if cfg.connection.missing_required_key() || !cfg.connection.is_ready() {
+                            write_err(&writer, req_id, "model connection is not ready").await;
+                            continue;
+                        }
+                        let endpoint = cfg.connection.endpoint();
+                        let chat_snapshot = chat.clone();
+                        let writer_side = writer.clone();
+                        let chat_id = chat.id.clone();
+                        tokio::spawn(async move {
+                            match entropy::side_chat_reply(&endpoint, &chat_snapshot, &history, &q)
+                                .await
+                            {
+                                Ok(answer) => {
+                                    write_ok(
+                                        &writer_side,
+                                        req_id,
+                                        json!({
+                                            "chat": chat_id,
+                                            "answer": answer,
+                                        }),
+                                    )
+                                    .await;
+                                }
+                                Err(err) => {
+                                    write_err(
+                                        &writer_side,
+                                        req_id,
+                                        format!("side_chat failed: {err:#}"),
+                                    )
+                                    .await;
+                                }
+                            }
+                        });
                     }
 
                     RpcCommand::Fork { at } => {
@@ -1776,7 +1848,11 @@ fn spawn_rpc_turn(
     host_runner: Option<Arc<dyn entropy::CommandRunner>>,
 ) -> anyhow::Result<()> {
     let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, project_id)?;
-    let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, checkpoint_label));
+    let checkpoint = Arc::new(CheckpointRecorder::new_in_workspace(
+        turn_message_index,
+        checkpoint_label,
+        &cfg.workspace_root,
+    ));
     let minimal_context = cfg
         .config
         .effective_minimal_context_for_active_profile(cfg.connection.profile.as_deref())

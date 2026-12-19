@@ -443,6 +443,19 @@ async fn rpc_parity_commands_cover_mode_model_fork_rewind_context_and_mcp() {
     let r = wait_for_event(&out_buf, |v| v["id"] == "mcp").await;
     assert_eq!(r["tool_count"], 0);
 
+    // `clear_context` sets `clear_before_index` without discarding scrollback messages, and
+    // `side_chat` rejects empty questions cleanly.
+    send(&mut client_tx, r#"{"id":"clr","cmd":"clear_context"}"#).await;
+    let r = wait_for_event(&out_buf, |v| v["id"] == "clr").await;
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["cleared"], true);
+    assert_eq!(r["clear_before_index"], 4);
+    assert_eq!(r["total_messages"], 4);
+
+    send(&mut client_tx, r#"{"id":"sc0","cmd":"side_chat","question":"   "}"#).await;
+    let r = wait_for_event(&out_buf, |v| v["id"] == "sc0").await;
+    assert_eq!(r["ok"], false);
+
     // `fork` at message 2 -> switches to forked session -> `rewind` to 1 -> `delete_session` on original
     send(&mut client_tx, r#"{"id":"fk","cmd":"fork","at":2}"#).await;
     let r = wait_for_event(&out_buf, |v| v["id"] == "fk").await;

@@ -13,8 +13,9 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::connect::{ConnectionSpec, resolve_connection_spec};
 use crate::state::{
-    AgentDetailView, AppState, CommandAction, Overlay, ScreenSelection, SelectionMode,
-    SelectionPoint, TranscriptSelection, TuiEvent, filtered_models, filtered_providers,
+    AgentDetailView, AppState, CommandAction, CommandDetailView, Overlay, ScreenSelection,
+    SelectionMode, SelectionPoint, TranscriptSelection, TuiEvent, filtered_models,
+    filtered_providers,
 };
 use crate::{
     resume_interrupted_turn, spawn_git_probe, spawn_model_refresh, spawn_quick_shell,
@@ -31,6 +32,8 @@ pub(crate) enum LoopEffect {
     RawScrollback,
     CopyLastResponse,
     CopyText { label: String, text: String },
+    StopBackgroundProcess(String),
+    BackgroundForegroundCommand,
 }
 
 
@@ -275,20 +278,27 @@ pub(crate) fn handle_key_event(
             return LoopEffect::None;
         }
         if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            let is_sandbox_retry = state
+                .pending_approval
+                .as_ref()
+                .is_some_and(crate::state::PendingApproval::is_sandbox_retry);
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     state.answer_approval(true, false);
                 }
-                KeyCode::Char('p') => {
+                KeyCode::Char('p') if !is_sandbox_retry => {
                     state.answer_approval_allow_prefix();
                 }
-                KeyCode::Char('P') => {
+                KeyCode::Char('P') if !is_sandbox_retry => {
                     state.answer_approval_allow_prefix_persist();
                 }
                 KeyCode::Char('v') | KeyCode::Char('V') => {
                     state.open_approval_full_view();
                 }
-                KeyCode::Char('a') | KeyCode::Char('A') => {
+                KeyCode::Char('?') => {
+                    state.open_approval_explain();
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') if !is_sandbox_retry => {
                     state.answer_approval(true, true);
                 }
                 KeyCode::Char('f') | KeyCode::Char('F') => {
@@ -436,6 +446,10 @@ pub(crate) fn handle_key_event(
                 } else {
                     state.composer.move_home();
                 }
+                return LoopEffect::None;
+            }
+            KeyCode::Char('b') => {
+                state.open_commands_overlay();
                 return LoopEffect::None;
             }
             KeyCode::Char('f') => {
@@ -603,7 +617,24 @@ pub(crate) fn handle_key_event(
                 state.last_esc_at = None;
             } else if state.busy {
                 state.sessions.stop(&state.chat.id);
-                state.push_notice("Stopping current turn…", false);
+                let restored = if state.composer.text.is_empty()
+                    && !state.turn_may_have_mutated_files
+                {
+                    extract_last_user_prompt_text(&state.chat).inspect(|prompt| {
+                        state.composer.insert_str(prompt);
+                        state.on_composer_edited();
+                    }).is_some()
+                } else {
+                    false
+                };
+                if restored {
+                    state.push_notice(
+                        "Stopping current turn & restored your last prompt to the composer for editing.",
+                        false,
+                    );
+                } else {
+                    state.push_notice("Stopping current turn…", false);
+                }
                 state.last_esc_at = None;
             } else if !state.composer.text.is_empty() {
                 state.composer.clear();
@@ -783,6 +814,8 @@ pub(crate) fn handle_key_event(
                 }
             } else if has_at_suggestions {
                 state.move_at_selection(-1);
+            } else if key.modifiers.contains(KeyModifiers::ALT) && state.pop_queued_into_composer() {
+                // Popped queued prompt into composer for editing.
             } else if key.modifiers.contains(KeyModifiers::SHIFT) {
                 state.scroll_up(3);
             } else if state.composer.history_idx.is_some()
@@ -810,6 +843,17 @@ pub(crate) fn handle_key_event(
         }
         KeyCode::F(1) => {
             state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+        }
+        KeyCode::F(6) => {
+            state.open_commands_overlay();
+        }
+        KeyCode::F(7) => {
+            state.sidebar_hidden = !state.sidebar_hidden;
+            state.set_toast(if state.sidebar_hidden {
+                "Docked sidebars hidden (F7 to restore)."
+            } else {
+                "Docked sidebars visible."
+            });
         }
         KeyCode::Char('?')
             if state.composer.text.is_empty()
@@ -856,6 +900,19 @@ fn handle_overlay_key(
             Overlay::Agents { selected, detail } if detail.is_some() => {
                 if let Some(view) = detail.take() {
                     *selected = view.index.min(state.subagent_order.len().saturating_sub(1));
+                }
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
+            Overlay::Commands { selected, detail }
+                if detail.as_ref().is_some_and(|v| v.return_to_list) =>
+            {
+                if let Some(view) = detail.take() {
+                    let items = state.command_items();
+                    *selected = items
+                        .iter()
+                        .position(|i| i.id == view.id)
+                        .unwrap_or(0);
                 }
                 state.overlay = Some(overlay);
                 return LoopEffect::None;
@@ -1145,6 +1202,254 @@ fn handle_overlay_key(
                     return LoopEffect::None;
                 }
                 _ => {}
+            }
+        }
+        Overlay::Commands { selected, detail } => {
+            // `Ctrl+B` or `F6` cleanly toggles the Commands overlay closed.
+            if (is_ctrl_shortcut(key.modifiers) && key.code == KeyCode::Char('b'))
+                || key.code == KeyCode::F(6)
+            {
+                return LoopEffect::None;
+            }
+            let items = state.command_items();
+            let total = items.len();
+            let no_ctrl_alt = !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            if let Some(view) = detail.as_mut() {
+                if total == 0 {
+                    *detail = None;
+                    state.overlay = Some(overlay);
+                    return LoopEffect::None;
+                }
+                let idx = items
+                    .iter()
+                    .position(|i| i.id == view.id)
+                    .unwrap_or(0);
+                let max_scroll = state.overlay_max_scroll.get();
+                let cur_scroll = if view.follow {
+                    max_scroll
+                } else {
+                    view.scroll.min(max_scroll)
+                };
+                let macos_opt_chars = state.config.macos_option_shortcuts_enabled();
+                if matches!(
+                    match_alt_shortcut_with(key, macos_opt_chars),
+                    Some(AltShortcut::WordLeft)
+                ) || matches!(key.code, KeyCode::Char('[') | KeyCode::Left | KeyCode::BackTab)
+                {
+                    if total > 1 {
+                        let next_idx = if idx == 0 { total - 1 } else { idx - 1 };
+                        view.id = items[next_idx].id.clone();
+                        view.scroll = 0;
+                        view.follow = true;
+                        view.unified_scroll = false;
+                        *selected = next_idx;
+                    }
+                } else if matches!(
+                    match_alt_shortcut_with(key, macos_opt_chars),
+                    Some(AltShortcut::WordRight)
+                ) || matches!(key.code, KeyCode::Char(']') | KeyCode::Right | KeyCode::Tab)
+                {
+                    if total > 1 {
+                        let next_idx = (idx + 1) % total;
+                        view.id = items[next_idx].id.clone();
+                        view.scroll = 0;
+                        view.follow = true;
+                        view.unified_scroll = false;
+                        *selected = next_idx;
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Char(c @ '1'..='9') if no_ctrl_alt => {
+                            let target = (c as usize) - ('1' as usize);
+                            if target < total && target != idx {
+                                view.id = items[target].id.clone();
+                                view.scroll = 0;
+                                view.follow = true;
+                                view.unified_scroll = false;
+                                *selected = target;
+                            }
+                        }
+                        KeyCode::Up => {
+                            view.follow = false;
+                            view.scroll = cur_scroll.saturating_sub(1);
+                        }
+                        KeyCode::Char('k') if no_ctrl_alt => {
+                            view.follow = false;
+                            view.scroll = cur_scroll.saturating_sub(1);
+                        }
+                        KeyCode::Down => {
+                            let next = cur_scroll.saturating_add(1).min(max_scroll);
+                            view.scroll = next;
+                            if next >= max_scroll {
+                                view.follow = true;
+                            }
+                        }
+                        KeyCode::Char('j') if no_ctrl_alt => {
+                            let next = cur_scroll.saturating_add(1).min(max_scroll);
+                            view.scroll = next;
+                            if next >= max_scroll {
+                                view.follow = true;
+                            }
+                        }
+                        KeyCode::PageUp => {
+                            view.follow = false;
+                            view.scroll = cur_scroll.saturating_sub(12);
+                        }
+                        KeyCode::PageDown => {
+                            let next = cur_scroll.saturating_add(12).min(max_scroll);
+                            view.scroll = next;
+                            if next >= max_scroll {
+                                view.follow = true;
+                            }
+                        }
+                        KeyCode::Home => {
+                            view.follow = false;
+                            view.scroll = 0;
+                        }
+                        KeyCode::Char('g') if no_ctrl_alt => {
+                            view.follow = false;
+                            view.scroll = 0;
+                        }
+                        KeyCode::End => {
+                            view.follow = true;
+                            view.scroll = max_scroll;
+                        }
+                        KeyCode::Char('G') if no_ctrl_alt => {
+                            view.follow = true;
+                            view.scroll = max_scroll;
+                        }
+                        KeyCode::Char('f') if no_ctrl_alt => {
+                            view.unified_scroll = !view.unified_scroll;
+                            view.scroll = 0;
+                            view.follow = !view.unified_scroll;
+                        }
+                        KeyCode::Backspace => {
+                            *selected = idx;
+                            *detail = None;
+                        }
+                        KeyCode::Char('l') if no_ctrl_alt => {
+                            *selected = idx;
+                            *detail = None;
+                        }
+                        KeyCode::Char('c') if no_ctrl_alt => {
+                            let text = items[idx].command.clone();
+                            state.overlay = Some(overlay);
+                            return LoopEffect::CopyText {
+                                label: "command".into(),
+                                text,
+                            };
+                        }
+                        KeyCode::Char('C') if no_ctrl_alt => {
+                            let text = items[idx].output.clone();
+                            state.overlay = Some(overlay);
+                            if text.trim().is_empty() {
+                                state.set_toast("No command output to copy yet.");
+                                return LoopEffect::None;
+                            }
+                            return LoopEffect::CopyText {
+                                label: "command output".into(),
+                                text,
+                            };
+                        }
+                        KeyCode::Char('b') if no_ctrl_alt => {
+                            if items[idx].bg_id.is_none() && items[idx].is_ongoing() {
+                                state.overlay = Some(overlay);
+                                return LoopEffect::BackgroundForegroundCommand;
+                            }
+                        }
+                        KeyCode::Char('x') if no_ctrl_alt => {
+                            if let Some(bg_id) = items[idx].bg_id.clone()
+                                && items[idx].is_ongoing()
+                            {
+                                state.overlay = Some(overlay);
+                                return LoopEffect::StopBackgroundProcess(bg_id);
+                            }
+                        }
+                        KeyCode::Char('q') if no_ctrl_alt => {
+                            return LoopEffect::None;
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                match key.code {
+                    KeyCode::Up => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('k') if no_ctrl_alt => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down if total > 0 => {
+                        *selected = (*selected + 1).min(total - 1);
+                    }
+                    KeyCode::Char('j') if no_ctrl_alt && total > 0 => {
+                        *selected = (*selected + 1).min(total - 1);
+                    }
+                    KeyCode::Enter | KeyCode::Right if total > 0 => {
+                        let idx = (*selected).min(total - 1);
+                        *detail = Some(CommandDetailView {
+                            id: items[idx].id.clone(),
+                            scroll: 0,
+                            follow: true,
+                            unified_scroll: false,
+                            return_to_list: true,
+                        });
+                    }
+                    KeyCode::Char(' ') if no_ctrl_alt && total > 0 => {
+                        let idx = (*selected).min(total - 1);
+                        *detail = Some(CommandDetailView {
+                            id: items[idx].id.clone(),
+                            scroll: 0,
+                            follow: true,
+                            unified_scroll: false,
+                            return_to_list: true,
+                        });
+                    }
+                    KeyCode::Char('c') if no_ctrl_alt && total > 0 => {
+                        let idx = (*selected).min(total - 1);
+                        let text = items[idx].command.clone();
+                        state.overlay = Some(overlay);
+                        return LoopEffect::CopyText {
+                            label: "command".into(),
+                            text,
+                        };
+                    }
+                    KeyCode::Char('C') if no_ctrl_alt && total > 0 => {
+                        let idx = (*selected).min(total - 1);
+                        let text = items[idx].output.clone();
+                        state.overlay = Some(overlay);
+                        if text.trim().is_empty() {
+                            state.set_toast("No command output to copy yet.");
+                            return LoopEffect::None;
+                        }
+                        return LoopEffect::CopyText {
+                            label: "command output".into(),
+                            text,
+                        };
+                    }
+                    KeyCode::Char('b') if no_ctrl_alt && total > 0 => {
+                        let idx = (*selected).min(total - 1);
+                        if items[idx].bg_id.is_none() && items[idx].is_ongoing() {
+                            state.overlay = Some(overlay);
+                            return LoopEffect::BackgroundForegroundCommand;
+                        }
+                    }
+                    KeyCode::Char('x') if no_ctrl_alt && total > 0 => {
+                        let idx = (*selected).min(total - 1);
+                        if let Some(bg_id) = items[idx].bg_id.clone()
+                            && items[idx].is_ongoing()
+                        {
+                            state.overlay = Some(overlay);
+                            return LoopEffect::StopBackgroundProcess(bg_id);
+                        }
+                    }
+                    KeyCode::Char('q') if no_ctrl_alt => {
+                        return LoopEffect::None;
+                    }
+                    _ => {}
+                }
             }
         }
         Overlay::Agents { selected, detail } => {
@@ -2546,6 +2851,11 @@ fn handle_overlay_key(
 /// Routes mouse-wheel scrolling to the active modal overlay instead of the background transcript.
 pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
     let max_scroll = state.overlay_max_scroll.get();
+    let command_total = if matches!(state.overlay, Some(Overlay::Commands { detail: None, .. })) {
+        state.command_items().len()
+    } else {
+        0
+    };
     let Some(overlay) = state.overlay.as_mut() else {
         return;
     };
@@ -2578,6 +2888,32 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 }
             } else {
                 let total = state.subagent_order.len();
+                if up {
+                    *selected = selected.saturating_sub(1);
+                } else if total > 0 {
+                    *selected = (*selected + 1).min(total - 1);
+                }
+            }
+        }
+        Overlay::Commands { selected, detail } => {
+            if let Some(view) = detail.as_mut() {
+                let cur = if view.follow {
+                    max_scroll
+                } else {
+                    view.scroll.min(max_scroll)
+                };
+                if up {
+                    view.follow = false;
+                    view.scroll = cur.saturating_sub(step);
+                } else {
+                    let next = cur.saturating_add(step).min(max_scroll);
+                    view.scroll = next;
+                    if next >= max_scroll {
+                        view.follow = true;
+                    }
+                }
+            } else {
+                let total = command_total;
                 if up {
                     *selected = selected.saturating_sub(1);
                 } else if total > 0 {
@@ -2863,6 +3199,43 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                 state.open_agents_overlay();
                 return MouseEffect::Redraw;
             }
+            // Clicking inside the docked right-hand Commands sidebar opens the clicked command's
+            // expanded detail view (or `/commands` on empty sidebar space).
+            let cmd_sb = state.command_sidebar_rect.get();
+            if cmd_sb.width > 0
+                && cmd_sb.height > 0
+                && mouse.column >= cmd_sb.x
+                && mouse.column < cmd_sb.x.saturating_add(cmd_sb.width)
+                && mouse.row >= cmd_sb.y
+                && mouse.row < cmd_sb.y.saturating_add(cmd_sb.height)
+            {
+                state.transcript_selection = None;
+                let clicked_id = state
+                    .command_sidebar_rows
+                    .borrow()
+                    .iter()
+                    .find(|(y0, y1, _)| mouse.row >= *y0 && mouse.row < *y1)
+                    .map(|(_, _, id)| id.clone());
+                if let Some(id) = clicked_id {
+                    state.open_command_detail(id, false);
+                } else {
+                    state.open_commands_overlay();
+                }
+                return MouseEffect::Redraw;
+            }
+            // Clicking the narrow-screen compact ongoing-commands pill opens `/commands`.
+            let cmd_pill = state.command_pill_rect.get();
+            if cmd_pill.width > 0
+                && cmd_pill.height > 0
+                && mouse.column >= cmd_pill.x
+                && mouse.column < cmd_pill.x.saturating_add(cmd_pill.width)
+                && mouse.row >= cmd_pill.y
+                && mouse.row < cmd_pill.y.saturating_add(cmd_pill.height)
+            {
+                state.transcript_selection = None;
+                state.open_commands_overlay();
+                return MouseEffect::Redraw;
+            }
             let vp = state.transcript_viewport.get();
             let inside_transcript = mouse.column >= vp.x
                 && mouse.column < vp.x.saturating_add(state.transcript_text_width.get())
@@ -2976,6 +3349,22 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                 sel.dragging = false;
                 if sel.is_empty() {
                     state.transcript_selection = None;
+                    let hit = state
+                        .transcript_hit_rows
+                        .borrow()
+                        .iter()
+                        .find(|(row, _)| *row == mouse.row)
+                        .map(|(_, action)| action.clone());
+                    if let Some(action) = hit {
+                        match action {
+                            crate::state::TranscriptRowAction::ToggleTurnFold(turn_idx) => {
+                                state.toggle_turn_fold(turn_idx);
+                            }
+                            crate::state::TranscriptRowAction::ToggleToolExpand(call_id) => {
+                                state.toggle_tool_call_expanded(&call_id);
+                            }
+                        }
+                    }
                     return MouseEffect::Redraw;
                 }
                 state.transcript_selection = Some(sel);
@@ -3156,6 +3545,7 @@ pub(crate) fn dispatch_action(
             let store = state.store.clone();
             let endpoint = state.connection.endpoint();
             let sessions = state.sessions.clone();
+            let user_intent = entropy::extract_user_only_intent(&state.chat);
             let lsp = if state.capabilities.bash && !state.sandbox.is_enabled() {
                 state.lsp_manager.clone()
             } else {
@@ -3190,7 +3580,13 @@ pub(crate) fn dispatch_action(
                         .map_or(0, |d| d.as_millis())
                 );
                 let max_diff_chars = (endpoint.context_window.saturating_mul(2)).clamp(12_000, 32_000) as usize;
-                let req = entropy::build_review_request(&call_id, &review_diff, focus.as_deref(), max_diff_chars);
+                let req = entropy::build_review_request_with_intent(
+                    &call_id,
+                    &review_diff,
+                    focus.as_deref(),
+                    user_intent.as_deref(),
+                    max_diff_chars,
+                );
                 let (_parent_tx, parent_cancel) = tokio::sync::watch::channel(false);
                 let sub_cancel = sessions.register_subagent_cancel(&req.id);
                 struct ReviewTaskGuard {
@@ -3251,6 +3647,74 @@ pub(crate) fn dispatch_action(
                     chat_id,
                     label,
                     result,
+                });
+            });
+        }
+        CommandAction::SideChat { question } => {
+            let endpoint = state.connection.endpoint();
+            let chat_snapshot = state.chat.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let res = entropy::side_chat_reply(&endpoint, &chat_snapshot, &[], &question).await;
+                match res {
+                    Ok(answer) => {
+                        let _ = tx.send(TuiEvent::Notice {
+                            message: format!("[btw] {question}\n\n{answer}"),
+                            is_error: false,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(TuiEvent::Notice {
+                            message: format!("[btw] Failed: {e:#}"),
+                            is_error: true,
+                        });
+                    }
+                }
+            });
+        }
+        CommandAction::RunMcpPrompt {
+            server,
+            name,
+            raw_args,
+        } => {
+            let Some(mcp) = state.mcp_manager.clone() else {
+                state.push_notice(
+                    format!("MCP server `{server}` is not connected."),
+                    true,
+                );
+                return LoopEffect::None;
+            };
+            let prompt_info = mcp
+                .prompts()
+                .iter()
+                .find(|p| p.server == server && p.name == name)
+                .cloned();
+            let parsed_args = parse_mcp_prompt_cli_args(&raw_args, prompt_info.as_ref());
+            let label = format!("{server}:{name}");
+            let mcp_seq = state.mcp_seq;
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let res = mcp
+                    .get_prompt(Some(&server), &name, parsed_args)
+                    .await
+                    .map(|msgs| {
+                        msgs.into_iter()
+                            .filter(|m| !m.content.trim().is_empty())
+                            .map(|m| {
+                                if m.role.eq_ignore_ascii_case("user") {
+                                    m.content
+                                } else {
+                                    format!("[{}]\n{}", m.role, m.content)
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n\n")
+                    })
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(TuiEvent::McpPromptResolved {
+                    seq: mcp_seq,
+                    label,
+                    result: res,
                 });
             });
         }
@@ -3411,7 +3875,8 @@ pub(crate) fn dispatch_action(
                         Some(std::sync::Arc::new(
                             entropy::SandboxedShellRunner::new(&root, state.sandbox)
                                 .with_extra_writable_paths(extra_paths)
-                                .with_stripped_env(secret_vars),
+                                .with_stripped_env(secret_vars)
+                                .with_path_rules(state.config.permissions.path_boundary_rules()),
                         ))
                     } else {
                         Some(std::sync::Arc::new(
@@ -3440,6 +3905,7 @@ pub(crate) fn dispatch_action(
                 rules: sub_rules,
                 secret_env_vars,
                 direct_secrets,
+                max_depth: state.config.subagent.max_depth.unwrap_or(1),
             };
             let profile = entropy::RuntimeProfile::detect(&endpoint);
             let sub_budget = entropy::SubagentBudget::for_profile(&profile, agent.mode)
@@ -4106,5 +4572,100 @@ fn spawn_session_search(
             }
         });
     }
+}
+
+/// Extracts the most recent non-empty user message text from `chat` for `Esc`-to-edit recovery
+/// when interrupting a turn that has not yet mutated files.
+fn extract_last_user_prompt_text(chat: &entropy::Chat) -> Option<String> {
+    for msg in chat.messages.iter().rev() {
+        if msg["role"].as_str() != Some("user") {
+            continue;
+        }
+        let text = match &msg["content"] {
+            serde_json::Value::String(s) => s.trim().to_string(),
+            serde_json::Value::Array(parts) => parts
+                .iter()
+                .filter_map(|p| {
+                    (p["type"].as_str() == Some("text"))
+                        .then(|| p["text"].as_str())
+                        .flatten()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_string(),
+            _ => String::new(),
+        };
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
+/// Parses CLI arguments passed to `/<server>:<prompt> [args]` into a JSON object matching the
+/// prompt's declared arguments (`key=value` pairs, JSON object, or positional mapping to the first
+/// declared argument).
+pub(crate) fn parse_mcp_prompt_cli_args(
+    raw: &str,
+    info: Option<&entropy::McpPromptInfo>,
+) -> serde_json::Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return serde_json::json!({});
+    }
+    if trimmed.starts_with('{')
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && v.is_object()
+    {
+        return v;
+    }
+    let mut map = serde_json::Map::new();
+    let mut positional: Vec<String> = Vec::new();
+    let mut all_kv = true;
+    for tok in trimmed.split_whitespace() {
+        if let Some((k, v)) = tok.split_once('=')
+            && !k.is_empty()
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            let cleaned = v
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(v);
+            map.insert(k.to_string(), serde_json::Value::String(cleaned.to_string()));
+        } else {
+            all_kv = false;
+            positional.push(tok.to_string());
+        }
+    }
+    if all_kv && !map.is_empty() {
+        return serde_json::Value::Object(map);
+    }
+    if let Some(info) = info
+        && !info.arguments.is_empty()
+    {
+        if map.is_empty() {
+            // Single positional string goes to the first declared argument (or first required).
+            let target = info
+                .arguments
+                .iter()
+                .find(|a| a.required)
+                .unwrap_or(&info.arguments[0]);
+            map.insert(
+                target.name.clone(),
+                serde_json::Value::String(trimmed.to_string()),
+            );
+        } else if !positional.is_empty()
+            && let Some(target) = info.arguments.iter().find(|a| !map.contains_key(&a.name))
+        {
+            map.insert(
+                target.name.clone(),
+                serde_json::Value::String(positional.join(" ")),
+            );
+        }
+    }
+    serde_json::Value::Object(map)
 }
 
