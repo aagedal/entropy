@@ -713,6 +713,17 @@ fn build_needles(val: &str) -> Vec<String> {
     // 1. Standalone full encodings so isolated base64 secrets do not leave trailing chars.
     let bytes = val.as_bytes();
     let mut std_full = base64::engine::general_purpose::STANDARD.encode(bytes);
+    if std_full.len() > 76 {
+        // GNU `base64` wraps output at 76 columns by default; register each 76-char line
+        // chunk (and any trailing chunk >= 16 chars) so wrapped dumps of long API keys are masked.
+        for chunk in std_full.as_bytes().chunks(76) {
+            if chunk.len() >= 16
+                && let Ok(s) = std::str::from_utf8(chunk)
+            {
+                push_unique(s.to_string());
+            }
+        }
+    }
     if std_full.len() >= 10 {
         push_unique(std_full);
     } else {
@@ -776,8 +787,22 @@ fn build_needles(val: &str) -> Vec<String> {
 
     // Lowercase and uppercase hex encodings (for `xxd -p`, `od`, or hex-dumped credentials).
     if bytes.len() >= MIN_MASKABLE_SECRET_LEN {
-        push_unique(hex::encode(bytes));
-        push_unique(hex::encode_upper(bytes));
+        let hex_lower = hex::encode(bytes);
+        let hex_upper = hex::encode_upper(bytes);
+        // `xxd -p` wraps at 60 hex characters by default; register wrapped chunks >= 16 chars.
+        for encoded in [&hex_lower, &hex_upper] {
+            if encoded.len() > 60 {
+                for chunk in encoded.as_bytes().chunks(60) {
+                    if chunk.len() >= 16
+                        && let Ok(s) = std::str::from_utf8(chunk)
+                    {
+                        push_unique(s.to_string());
+                    }
+                }
+            }
+        }
+        push_unique(hex_lower);
+        push_unique(hex_upper);
     }
 
     out
@@ -1207,5 +1232,37 @@ mod tests {
         );
         let collected = collect_config_direct_secrets(&cfg);
         assert!(collected.iter().any(|s| s == "lsp-secret-token-abcdef"));
+    }
+
+    #[test]
+    fn secret_masker_masks_gnu_base64_and_xxd_wrapped_long_api_keys() {
+        let long_key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghij";
+        let masker = SecretMasker::new([("ANTHROPIC_API_KEY", long_key)]);
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(long_key.as_bytes());
+        let wrapped_b64 = b64
+            .as_bytes()
+            .chunks(76)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let masked_b64 = masker.mask(&wrapped_b64);
+        assert!(
+            !masked_b64.contains(&b64[..76]),
+            "76-col wrapped base64 line leaked: {masked_b64}"
+        );
+
+        let hex_str = hex::encode(long_key.as_bytes());
+        let wrapped_hex = hex_str
+            .as_bytes()
+            .chunks(60)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let masked_hex = masker.mask(&wrapped_hex);
+        assert!(
+            !masked_hex.contains(&hex_str[..60]),
+            "60-col wrapped hex line leaked: {masked_hex}"
+        );
     }
 }

@@ -88,7 +88,7 @@ pub use edit::{
 pub use engine::{
     ApprovalPolicy, DoomLoopGuard, EventSink, GOAL_MAX_STEPS, HandoffResult, HarnessEvent,
     MAX_STEPS, ModelEndpoint, SessionManager, StopReason, StreamReply, SubagentHandler, TokenUsage,
-    ToolCall, TurnConfig, TurnMetrics, compact_chat, compact_chat_with_focus,
+    ToolCall, TurnConfig, TurnGuard, TurnMetrics, compact_chat, compact_chat_with_focus,
     contains_unparsed_tool_call, handoff_chat, is_short_intent_without_action,
     normalize_inline_thinking, normalize_side_chat_history, run_turn, side_chat_reply,
 };

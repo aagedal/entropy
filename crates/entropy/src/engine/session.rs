@@ -139,6 +139,32 @@ impl SessionManager {
             .retain(|k, _| !k.starts_with(&sub_prefix));
     }
 
+    /// Starts a turn like [`Self::begin_turn`] and returns an RAII [`TurnGuard`] that
+    /// automatically calls [`Self::end_turn`] on drop (preventing leaked active-turn locks on
+    /// early `?` returns, cancellations, or panics).
+    #[allow(clippy::type_complexity)]
+    pub fn begin_turn_guard<'a>(
+        &'a self,
+        chat_id: &str,
+        project: &str,
+    ) -> anyhow::Result<(
+        TurnGuard<'a>,
+        watch::Receiver<bool>,
+        mpsc::UnboundedReceiver<Value>,
+        mpsc::UnboundedReceiver<Value>,
+    )> {
+        let (stopped, steer_rx, follow_up_rx) = self.begin_turn(chat_id, project)?;
+        Ok((
+            TurnGuard {
+                sessions: self,
+                chat_id: chat_id.to_string(),
+            },
+            stopped,
+            steer_rx,
+            follow_up_rx,
+        ))
+    }
+
     /// Queues a steering user message into an already-running turn (Pi-style steering).
     /// Steering messages are checked between tool calls in a batch and skip remaining unexecuted calls.
     /// Returns `true` if the chat was running and accepted the steering message.
@@ -483,6 +509,35 @@ impl SessionManager {
             answer = answered => answer.unwrap_or(false),
             _ = stopped.wait_for(|s| *s) => false,
         }
+    }
+}
+
+/// RAII guard returned by [`SessionManager::begin_turn_guard`] that automatically calls
+/// [`SessionManager::end_turn`] when dropped.
+pub struct TurnGuard<'a> {
+    sessions: &'a SessionManager,
+    chat_id: String,
+}
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        self.sessions.end_turn(&self.chat_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_guard_automatically_releases_active_turn_on_drop() {
+        let sessions = SessionManager::new();
+        {
+            let (_guard, _stopped, _steer, _follow) =
+                sessions.begin_turn_guard("chat-1", "proj").unwrap();
+            assert!(sessions.begin_turn_guard("chat-1", "proj").is_err());
+        }
+        assert!(sessions.begin_turn_guard("chat-1", "proj").is_ok());
     }
 }
 

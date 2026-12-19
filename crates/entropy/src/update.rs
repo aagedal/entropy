@@ -518,9 +518,10 @@ fn summarize_release_notes(body: Option<&str>) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
+    let cleaned = strip_ansi_and_control(raw);
     let mut out = String::new();
     let mut chars = 0usize;
-    for line in raw.lines() {
+    for line in cleaned.lines() {
         let l = line.trim();
         if l.is_empty() {
             continue;
@@ -539,6 +540,46 @@ fn summarize_release_notes(body: Option<&str>) -> Option<String> {
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// Strips ANSI CSI/OSC escape sequences and non-newline control characters from untrusted
+/// remote release notes before displaying or caching them.
+fn strip_ansi_and_control(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    let mut prev_esc = false;
+                    for c in chars.by_ref() {
+                        if c == '\x07' || (prev_esc && c == '\\') {
+                            break;
+                        }
+                        prev_esc = c == '\x1b';
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn build_update_client(timeout: Duration, allow_insecure_http: bool) -> anyhow::Result<reqwest::Client> {
@@ -663,14 +704,18 @@ async fn fetch_release_metadata(
         serde_json::from_slice(&bytes).context("invalid GitHub release JSON response")?;
     let (norm_tag, ver) = normalize_release_tag(&parsed.tag_name)
         .with_context(|| format!("release returned invalid tag `{}`", parsed.tag_name))?;
-    let release_url = if parsed.html_url.trim().is_empty() {
+    let trimmed_html_url = parsed.html_url.trim();
+    let html_url_valid = !trimmed_html_url.is_empty()
+        && !trimmed_html_url.chars().any(char::is_control)
+        && ensure_url_scheme(trimmed_html_url, endpoints.allow_insecure_http).is_ok();
+    let release_url = if html_url_valid {
+        trimmed_html_url.to_string()
+    } else {
         format!(
             "{}/{}/releases/tag/{norm_tag}",
             endpoints.download_base.trim_end_matches('/'),
             endpoints.repo
         )
-    } else {
-        parsed.html_url
     };
     let notes = summarize_release_notes(parsed.body.as_deref());
     Ok((norm_tag, ver, release_url, notes))
@@ -1437,7 +1482,8 @@ fn replace_executable_atomically_from_reader(
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o755);
+            // Stage with owner-only `0o600` while writing; promote to executable right before rename.
+            opts.mode(0o600);
         }
         match opts.open(&candidate) {
             Ok(file) => {
@@ -1471,14 +1517,17 @@ fn replace_executable_atomically_from_reader(
         if copied > max_rest {
             bail!("extracted binary exceeds maximum allowed size of {MAX_BINARY_BYTES} bytes");
         }
+        file.sync_all()
+            .context("failed syncing new entropy binary to disk")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            file.set_permissions(std::fs::Permissions::from_mode(0o755))
+            let target_mode = std::fs::metadata(target_exe)
+                .map(|m| (m.permissions().mode() & 0o777) | 0o700)
+                .unwrap_or(0o755);
+            file.set_permissions(std::fs::Permissions::from_mode(target_mode))
                 .context("failed setting executable permissions on updated binary")?;
         }
-        file.sync_all()
-            .context("failed syncing new entropy binary to disk")?;
         Ok(())
     })();
     drop(file);
@@ -2114,5 +2163,12 @@ mod tests {
 
         let missing_deleted = PathBuf::from(format!("{} (deleted)", tmp.join("gone").display()));
         assert!(resolve_live_executable_path(missing_deleted).is_err());
+    }
+
+    #[test]
+    fn summarize_release_notes_strips_ansi_and_control_escapes() {
+        let dirty = "\x1b[31mRed Title\x1b[0m\n\x1b]0;evil-window-title\x07Clean note\x00!";
+        let summary = summarize_release_notes(Some(dirty)).unwrap();
+        assert_eq!(summary, "Red Title\nClean note!");
     }
 }

@@ -3985,9 +3985,18 @@ async fn git_porcelain_paths(
     git_root: &Path,
     canon_workspace: &Path,
 ) -> Option<(HashSet<String>, HashSet<String>)> {
+    use tokio::io::AsyncReadExt as _;
+    const MAX_PORCELAIN_STDOUT_BYTES: u64 = 8 * 1024 * 1024;
     let scope_rel = canon_workspace.strip_prefix(git_root).ok()?;
     let mut cmd = tokio::process::Command::new("git");
-    cmd.args(["status", "--porcelain=v1", "-z", "-uall"]);
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "-uall",
+    ]);
     if !scope_rel.as_os_str().is_empty() {
         cmd.arg("--").arg(scope_rel);
     }
@@ -3997,17 +4006,24 @@ async fn git_porcelain_paths(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let child = crate::tools::spawn_tokio_command(&mut cmd).ok()?;
-    let out = tokio::time::timeout(Duration::from_secs(3), child.wait_with_output())
+    let mut child = crate::tools::spawn_tokio_command(&mut cmd).ok()?;
+    let stdout_pipe = child.stdout.take()?;
+    let read_fut = async {
+        let mut buf = Vec::new();
+        let mut limited = stdout_pipe.take(MAX_PORCELAIN_STDOUT_BYTES.saturating_add(1));
+        limited.read_to_end(&mut buf).await.ok()?;
+        let status = child.wait().await.ok()?;
+        Some((status, buf))
+    };
+    let (status, stdout) = tokio::time::timeout(Duration::from_secs(3), read_fut)
         .await
-        .ok()?
-        .ok()?;
-    if !out.status.success() {
+        .ok()??;
+    if !status.success() || stdout.len() as u64 > MAX_PORCELAIN_STDOUT_BYTES {
         return None;
     }
     let mut dirty = HashSet::new();
     let mut untracked = HashSet::new();
-    let mut entries = out.stdout.split(|&b| b == 0).peekable();
+    let mut entries = stdout.split(|&b| b == 0).peekable();
     while let Some(rec) = entries.next() {
         if rec.len() < 4 {
             continue;
@@ -4068,32 +4084,45 @@ async fn read_git_head_blobs_bounded_batch(
         return Vec::new();
     }
 
-    let mut ls_cmd = tokio::process::Command::new("git");
-    ls_cmd
-        .args(["--literal-pathspecs", "ls-tree", "-z", "-l", "HEAD", "--"])
-        .args(rel_paths)
-        .current_dir(git_root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let Ok(ls_child) = crate::tools::spawn_tokio_command(&mut ls_cmd) else {
-        return Vec::new();
-    };
-    let Ok(Ok(ls_out)) =
-        tokio::time::timeout(Duration::from_secs(5), ls_child.wait_with_output()).await
-    else {
-        return Vec::new();
-    };
-    if !ls_out.status.success() {
-        // Unborn `HEAD` or git error: fail safe instead of marking files for deletion.
-        return Vec::new();
+    let mut ls_stdout_bytes: Vec<u8> = Vec::new();
+    for chunk in rel_paths.chunks(64) {
+        let mut ls_cmd = tokio::process::Command::new("git");
+        ls_cmd
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                "-l",
+                "HEAD",
+                "--",
+            ])
+            .args(chunk)
+            .current_dir(git_root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let Ok(ls_child) = crate::tools::spawn_tokio_command(&mut ls_cmd) else {
+            return Vec::new();
+        };
+        let Ok(Ok(ls_out)) =
+            tokio::time::timeout(Duration::from_secs(5), ls_child.wait_with_output()).await
+        else {
+            return Vec::new();
+        };
+        if !ls_out.status.success() {
+            // Unborn `HEAD` or git error: fail safe instead of marking files for deletion.
+            return Vec::new();
+        }
+        ls_stdout_bytes.extend_from_slice(&ls_out.stdout);
     }
 
     // Parse `<mode> <type> <oid> <size>\t<path>\0` entries from `git ls-tree -z -l`.
-    let ls_stdout = String::from_utf8_lossy(&ls_out.stdout);
+    let ls_stdout = String::from_utf8_lossy(&ls_stdout_bytes);
     let mut ls_entries: HashMap<&str, (&str, &str, &str)> = HashMap::with_capacity(rel_paths.len());
     for rec in ls_stdout.split('\0') {
         if rec.is_empty() {

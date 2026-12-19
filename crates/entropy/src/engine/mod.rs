@@ -12,7 +12,7 @@ pub use compact::{
     HandoffResult, compact_chat, compact_chat_with_focus, handoff_chat,
     normalize_side_chat_history, side_chat_reply,
 };
-pub use session::SessionManager;
+pub use session::{SessionManager, TurnGuard};
 pub use sse::{
     StopReason, StreamReply, TokenUsage, consume_sse_event, find_sse_event_end,
     normalize_inline_thinking, read_delta,

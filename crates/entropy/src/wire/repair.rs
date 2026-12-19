@@ -639,6 +639,30 @@ pub fn visible_stream_prefix(content: &str) -> &str {
     if content.is_empty() || (!content.contains('<') && !content.contains('[')) {
         return content;
     }
+
+    // Fast path: avoid O(N) markdown fence / inline-backtick scanning on every 50ms streaming tick
+    // when neither a full opener nor a trailing partial opener appears anywhere in `content`.
+    let max_opener_len = OPENERS.iter().map(|o| o.len()).max().unwrap_or(0);
+    let has_full_opener = OPENERS.iter().any(|o| content.contains(o));
+    let has_partial_tail = if has_full_opener {
+        true
+    } else {
+        let mut tail_start = content.len().saturating_sub(max_opener_len);
+        while tail_start > 0 && !content.is_char_boundary(tail_start) {
+            tail_start -= 1;
+        }
+        content[tail_start..].char_indices().any(|(rel, ch)| {
+            if ch != '<' && ch != '[' {
+                return false;
+            }
+            let tail = &content[tail_start + rel..];
+            OPENERS.iter().any(|o| o.starts_with(tail) && tail.len() < o.len())
+        })
+    };
+    if !has_full_opener && !has_partial_tail {
+        return content;
+    }
+
     let fenced_ranges = find_markdown_fence_ranges(content);
     let inline_code_ranges = find_inline_code_span_ranges(content, &fenced_ranges);
     let in_code = |pos: usize| {
@@ -664,7 +688,6 @@ pub fn visible_stream_prefix(content: &str) -> &str {
     // Also hold back a trailing partial opener at the very end of the visible slice
     // (e.g. `<tool_c`, `<|content_inv`, `[TOOL_CA`) so it doesn't flicker before completing.
     let prefix = &content[..cut];
-    let max_opener_len = OPENERS.iter().map(|o| o.len()).max().unwrap_or(0);
     let mut scan_start = prefix.len().saturating_sub(max_opener_len);
     while scan_start > 0 && !prefix.is_char_boundary(scan_start) {
         scan_start -= 1;
