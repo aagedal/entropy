@@ -371,10 +371,42 @@ enum GoalMarker {
 }
 
 fn detect_goal_marker(text: &str) -> GoalMarker {
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("<goal_blocked>") || lower.contains("[goal_blocked]") {
-        GoalMarker::Blocked
-    } else if lower.contains("<goal_complete>") || lower.contains("[goal_complete]") {
+    let mut in_fence = false;
+    let mut fence_char = '\0';
+    let mut fence_len = 0usize;
+    let mut found_complete = false;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim_start();
+        if let Some(ch) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') {
+            let run = trimmed.chars().take_while(|&c| c == ch).count();
+            if run >= 3 {
+                if !in_fence {
+                    in_fence = true;
+                    fence_char = ch;
+                    fence_len = run;
+                    continue;
+                } else if ch == fence_char
+                    && run >= fence_len
+                    && trimmed[run..].trim().is_empty()
+                {
+                    in_fence = false;
+                    continue;
+                }
+            }
+        }
+        if in_fence {
+            continue;
+        }
+        let stripped = super::strip_inline_backticks(raw_line);
+        let lower = stripped.to_ascii_lowercase();
+        if lower.contains("<goal_blocked>") || lower.contains("[goal_blocked]") {
+            return GoalMarker::Blocked;
+        }
+        if lower.contains("<goal_complete>") || lower.contains("[goal_complete]") {
+            found_complete = true;
+        }
+    }
+    if found_complete {
         GoalMarker::Complete
     } else {
         GoalMarker::None
@@ -865,12 +897,18 @@ async fn run_turn_inner(
                 });
             }
         }
+        // Only invoke `UserPrompt` hooks when the trailing active message is a newly submitted
+        // user message; `/continue` and crash-resume turns end on assistant/tool messages and
+        // must not re-run hooks against or mutate historical user prompts.
+        let trailing_is_active_user = {
+            let active_start = chat.active_start_index();
+            chat.messages[active_start..]
+                .last()
+                .is_some_and(|m| m["role"].as_str() == Some("user"))
+        };
         if hooks.has_event(HookEvent::UserPrompt)
-            && let Some(last_user) = chat
-                .messages
-                .iter()
-                .rev()
-                .find(|m| m["role"].as_str() == Some("user"))
+            && trailing_is_active_user
+            && let Some(last_user) = chat.messages.last()
         {
             let prompt_text =
                 crate::chat::user_message_title_source(&last_user["content"]).unwrap_or_default();
@@ -910,11 +948,7 @@ async fn run_turn_inner(
                 }
                 crate::hooks::UserPromptHookOutcome::Allow { extra_context } => {
                     if let Some(extra) = extra_context
-                        && let Some(last_user_mut) = chat
-                            .messages
-                            .iter_mut()
-                            .rev()
-                            .find(|m| m["role"].as_str() == Some("user"))
+                        && let Some(last_user_mut) = chat.messages.last_mut()
                     {
                         let masked_extra = secret_masker.mask(&extra);
                         if let Some(s) = last_user_mut["content"].as_str() {
@@ -2594,6 +2628,7 @@ async fn run_turn_inner(
                 executed = true;
                 super::run_tasks_tool(chat, &call.arguments, sink.as_ref())
             } else if call.name == "subagent"
+                && cfg.subagents.is_some()
                 && let Some(raw_patch) = extract_subagent_apply_patch_path(&call.arguments)
             {
                 if !cfg.workspace.allows_edits() {

@@ -931,13 +931,14 @@ impl Chat {
         modified_files: Vec<String>,
     ) {
         let clamped = before_index.min(self.messages.len());
-        let pinned_user_prompt = extract_pinned_user_prompt(
-            &self.messages,
-            clamped,
-            self.compaction
-                .as_ref()
-                .and_then(|c| c.pinned_user_prompt.as_deref()),
-        );
+        let clear_start = self.clear_before_index.unwrap_or(0).min(clamped);
+        let prev_pinned = self
+            .compaction
+            .as_ref()
+            .filter(|c| self.clear_before_index.is_none() || c.before_index > clear_start)
+            .and_then(|c| c.pinned_user_prompt.as_deref());
+        let pinned_user_prompt =
+            extract_pinned_user_prompt(&self.messages, clear_start, clamped, prev_pinned);
         self.compaction = Some(Compaction {
             before_index: clamped,
             summary,
@@ -1456,10 +1457,12 @@ fn is_synthetic_harness_user_message(text: &str) -> bool {
 ///   to any previously pinned prompt).
 fn extract_pinned_user_prompt(
     messages: &[Value],
+    clear_start: usize,
     clamped: usize,
     previous_pinned: Option<&str>,
 ) -> Option<String> {
     let end = clamped.min(messages.len());
+    let start = clear_start.min(end);
     let is_split_turn = end < messages.len() && messages[end]["role"].as_str() != Some("user");
     let extract_text = |msg: &Value| -> Option<String> {
         if msg["role"].as_str() != Some("user") {
@@ -1488,9 +1491,9 @@ fn extract_pinned_user_prompt(
     };
 
     let found = if is_split_turn {
-        messages[..end].iter().rev().find_map(extract_text)
+        messages[start..end].iter().rev().find_map(extract_text)
     } else {
-        messages[..end].iter().find_map(extract_text)
+        messages[start..end].iter().find_map(extract_text)
     };
     found.or_else(|| {
         previous_pinned
@@ -2293,5 +2296,24 @@ mod tests {
         assert!(is_synthetic_harness_user_message(
             "Goal mode is active — do not stop early. Keep working."
         ));
+    }
+
+    #[test]
+    fn compaction_after_clear_does_not_leak_pre_clear_user_prompt() {
+        let mut chat = Chat::new("Clear isolation");
+        chat.messages.push(json!({"role": "user", "content": "Secret pre-clear prompt"}));
+        chat.messages.push(json!({"role": "assistant", "content": "Old answer"}));
+        chat.clear_context();
+        chat.messages.push(json!({"role": "user", "content": "Fresh post-clear prompt"}));
+        chat.messages.push(json!({"role": "assistant", "content": "Fresh answer"}));
+        chat.messages.push(json!({"role": "user", "content": "Follow-up"}));
+
+        chat.set_compaction_with_files(4, "Summary".into(), vec![], vec![]);
+        assert_eq!(
+            chat.compaction
+                .as_ref()
+                .and_then(|c| c.pinned_user_prompt.as_deref()),
+            Some("Fresh post-clear prompt")
+        );
     }
 }

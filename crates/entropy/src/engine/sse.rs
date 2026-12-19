@@ -318,8 +318,22 @@ pub(crate) fn consume_sse_event_with_state(
         }
         let mut usage_recorded = false;
         if let Some(usage) = value.get("usage").and_then(Value::as_object) {
-            let prompt_tokens = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-            let completion_tokens = usage.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let prev = reply.usage;
+            let raw_prompt = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let raw_completion = usage
+                .get("completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let prompt_tokens = if raw_prompt > 0 {
+                raw_prompt
+            } else {
+                prev.map_or(0, |u| u.prompt_tokens)
+            };
+            let completion_tokens = if raw_completion > 0 {
+                raw_completion
+            } else {
+                prev.map_or(0, |u| u.completion_tokens)
+            };
             let cached_tokens = usage
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
@@ -331,7 +345,7 @@ pub(crate) fn consume_sse_event_with_state(
                         .and_then(|t| t.get("cache_n"))
                         .and_then(Value::as_u64)
                 })
-                .unwrap_or_else(|| reply.usage.map_or(0, |u| u.cached_tokens));
+                .unwrap_or_else(|| prev.map_or(0, |u| u.cached_tokens));
             if let Some(rt) = usage
                 .get("completion_tokens_details")
                 .and_then(|d| d.get("reasoning_tokens"))
@@ -345,6 +359,7 @@ pub(crate) fn consume_sse_event_with_state(
                 .get("total_tokens")
                 .and_then(Value::as_u64)
                 .filter(|&n| n > 0)
+                .map(|n| n.max(computed_total))
                 .unwrap_or(computed_total);
             if total_tokens > 0 {
                 reply.usage = Some(TokenUsage {
@@ -599,6 +614,22 @@ mod tests {
         assert_eq!(calls[0].arguments, r#"{"path":"a.rs"}"#);
         assert_eq!(calls[1].name, "grep");
         assert_eq!(calls[1].arguments, r#"{"pattern":"foo"}"#);
+    }
+
+    #[test]
+    fn partial_followup_usage_chunks_preserve_prior_prompt_tokens() {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        let ev1 = br#"data: {"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":0,"total_tokens":1200,"prompt_tokens_details":{"cached_tokens":400}}}"#;
+        let ev2 = br#"data: {"choices":[],"usage":{"completion_tokens":85,"total_tokens":85}}"#;
+        consume_sse_event(ev1, &mut reply, &mut calls).unwrap();
+        consume_sse_event(ev2, &mut reply, &mut calls).unwrap();
+
+        let usage = reply.usage.expect("usage recorded");
+        assert_eq!(usage.prompt_tokens, 1200);
+        assert_eq!(usage.completion_tokens, 85);
+        assert_eq!(usage.total_tokens, 1285);
+        assert_eq!(usage.cached_tokens, 400);
     }
 }
 
