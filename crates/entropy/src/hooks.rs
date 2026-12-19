@@ -569,29 +569,23 @@ impl HookRunner {
         timeout: Duration,
         cancel: watch::Receiver<bool>,
     ) -> Result<crate::tools::CommandOutput, String> {
-        #[cfg(unix)]
-        {
-            let cmd = render_hook_command(hook, tool_name, path, raw_args);
-            self.runner.run(&cmd, timeout, cancel).await
-        }
-        #[cfg(not(unix))]
-        {
-            let tool = strip_nul(tool_name.unwrap_or(""));
-            let path_str = strip_nul(path.unwrap_or(""));
-            let args_owned = truncate_hook_args(raw_args);
-            let body = interpolate_hook_template(&hook.command, &tool, &path_str, &args_owned);
-            match self.runner.build_command(&body) {
-                Ok(mut cmd) => {
-                    cmd.env("ENTROPY_HOOK_EVENT", hook.event.label());
-                    cmd.env("ENTROPY_TOOL_NAME", tool.as_ref());
-                    cmd.env("ENTROPY_TOOL_PATH", path_str.as_ref());
-                    cmd.env("ENTROPY_TOOL_ARGS", &args_owned);
-                    crate::tools::run_process(cmd, timeout, cancel).await
-                }
-                Err(_) => {
-                    let rendered = render_hook_command(hook, tool_name, path, raw_args);
-                    self.runner.run(&rendered, timeout, cancel).await
-                }
+        let tool = strip_nul(tool_name.unwrap_or(""));
+        let path_str = strip_nul(path.unwrap_or(""));
+        let args_owned = truncate_hook_args(raw_args);
+        let body = interpolate_hook_template(&hook.command, &tool, &path_str, &args_owned);
+        match self.runner.build_command(&body) {
+            Ok(mut cmd) => {
+                // Pass hook metadata via process environment rather than shell `-c` argv so
+                // prompts and edit payloads are not exposed in `ps` / `/proc/<pid>/cmdline`.
+                cmd.env("ENTROPY_HOOK_EVENT", hook.event.label());
+                cmd.env("ENTROPY_TOOL_NAME", tool.as_ref());
+                cmd.env("ENTROPY_TOOL_PATH", path_str.as_ref());
+                cmd.env("ENTROPY_TOOL_ARGS", &args_owned);
+                crate::tools::run_process(cmd, timeout, cancel).await
+            }
+            Err(_) => {
+                let rendered = render_hook_command(hook, tool_name, path, raw_args);
+                self.runner.run(&rendered, timeout, cancel).await
             }
         }
     }
@@ -1290,6 +1284,57 @@ mod tests {
             runner,
         );
         assert!(start_hr.run_session_start(rx).await.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_hooks_pass_tool_args_via_env_without_leaking_into_shell_argv() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-hook-env-argv-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&dir));
+        let (_tx, rx) = watch::channel(false);
+
+        let secret_payload = "can't_expose_PROMPT_SENTINEL_991\nline2_é";
+        let hr = HookRunner::new(
+            vec![HookConfig {
+                event: HookEvent::UserPrompt,
+                // Echo env vars and (on Linux) inspect parent shell cmdline to ensure the payload
+                // never appears in argv.
+                command: r#"printf 'EV=%s|ARGS=%s\n' "$ENTROPY_HOOK_EVENT" "$ENTROPY_TOOL_ARGS"; if [ -r /proc/$$/cmdline ]; then tr '\0' ' ' < /proc/$$/cmdline; fi"#.into(),
+                tools: Vec::new(),
+                timeout_secs: Some(5),
+                enabled: true,
+            }],
+            runner,
+        );
+        match hr.run_user_prompt(secret_payload, rx).await {
+            UserPromptHookOutcome::Allow {
+                extra_context: Some(out),
+            } => {
+                assert!(
+                    out.contains("EV=user-prompt|ARGS=can't_expose_PROMPT_SENTINEL_991\nline2_é"),
+                    "hook env vars missing or mangled: {out:?}"
+                );
+                let after_args = out
+                    .split_once("line2_é")
+                    .map(|(_, rest)| rest)
+                    .unwrap_or("");
+                assert!(
+                    !after_args.contains("PROMPT_SENTINEL_991"),
+                    "ENTROPY_TOOL_ARGS leaked into shell argv: {after_args:?}"
+                );
+            }
+            other => panic!("expected Allow with extra_context, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
