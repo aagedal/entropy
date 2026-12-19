@@ -513,6 +513,7 @@ fn spawn_bg_compaction(
     tools: &[Value],
     budget: ContextBudget,
     hooks: Option<crate::hooks::HookRunner>,
+    secret_masker: Arc<crate::secrets::SecretMasker>,
     stopped: watch::Receiver<bool>,
 ) -> PendingBackgroundCompaction {
     let wire = endpoint.wire_protocol();
@@ -530,7 +531,10 @@ fn spawn_bg_compaction(
         let pre_compact_focus = if let Some(hooks) = hooks.as_ref()
             && hooks.has_event(HookEvent::PreCompact)
         {
-            hooks.run_pre_compact(None, stopped).await
+            hooks
+                .run_pre_compact(None, stopped)
+                .await
+                .map(|raw| secret_masker.mask(&raw).into_owned())
         } else {
             None
         };
@@ -592,6 +596,7 @@ async fn execute_stage2_compaction(
     cfg: &TurnConfig,
     client: &reqwest::Client,
     wire: crate::WireProtocol,
+    secret_masker: &crate::secrets::SecretMasker,
     chat: &mut Chat,
     plan: context::CompactionPlan,
     cache_inputs: Option<(&[Value], ContextBudget)>,
@@ -606,7 +611,10 @@ async fn execute_stage2_compaction(
     let pre_compact_focus = if let Some(hooks) = cfg.hooks.as_ref()
         && hooks.has_event(HookEvent::PreCompact)
     {
-        hooks.run_pre_compact(None, stopped.clone()).await
+        hooks
+            .run_pre_compact(None, stopped.clone())
+            .await
+            .map(|raw| secret_masker.mask(&raw).into_owned())
     } else {
         None
     };
@@ -1307,6 +1315,7 @@ async fn run_turn_inner(
                     &cfg,
                     &client,
                     wire,
+                    &secret_masker,
                     chat,
                     plan,
                     Some((&tools, budget)),
@@ -1368,6 +1377,7 @@ async fn run_turn_inner(
                 &tools,
                 budget,
                 cfg.hooks.clone(),
+                secret_masker.clone(),
                 stopped.clone(),
             ));
         }
@@ -1514,6 +1524,7 @@ async fn run_turn_inner(
                                     &cfg,
                                     &client,
                                     wire,
+                                    &secret_masker,
                                     chat,
                                     plan,
                                     None,
@@ -1864,6 +1875,7 @@ async fn run_turn_inner(
                                     &cfg,
                                     &client,
                                     wire,
+                                    &secret_masker,
                                     chat,
                                     plan,
                                     None,
@@ -2229,6 +2241,7 @@ async fn run_turn_inner(
                 &tools,
                 budget,
                 cfg.hooks.clone(),
+                secret_masker.clone(),
                 stopped.clone(),
             ));
         }

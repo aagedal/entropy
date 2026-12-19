@@ -1004,6 +1004,7 @@ impl std::fmt::Debug for SubagentConfig {
             .field("max_steps", &self.max_steps)
             .field("max_tokens", &self.max_tokens)
             .field("max_duration_secs", &self.max_duration_secs)
+            .field("max_depth", &self.max_depth)
             .finish()
     }
 }
@@ -1599,6 +1600,15 @@ impl EntropyConfig {
         {
             sensitive.push(format!("compaction.buffer = \"{buf}\""));
         }
+        if let Some(max_tokens) = self.compaction.max_tokens {
+            if max_tokens == 0 {
+                sensitive.push(
+                    "compaction.max_tokens = 0 (disables provider compaction ceiling)".into(),
+                );
+            } else {
+                sensitive.push(format!("compaction.max_tokens = {max_tokens}"));
+            }
+        }
         if let Some(secs) = self.stream_idle_timeout_secs {
             if (30..=600).contains(&secs) {
                 safe.stream_idle_timeout_secs = Some(secs);
@@ -1817,6 +1827,8 @@ impl EntropyConfig {
         // Strictly restrictive permission rules are always safe to merge; permissive ones require trust.
         safe.permissions.deny_commands = self.permissions.deny_commands.clone();
         safe.permissions.default_allow_safe = self.permissions.default_allow_safe;
+        safe.permissions.hidden_paths = self.permissions.hidden_paths.clone();
+        safe.permissions.write_protected_paths = self.permissions.write_protected_paths.clone();
         if !self.permissions.allow_commands.is_empty() {
             sensitive.push(format!(
                 "permissions.allow_commands = [{}]",
@@ -2021,6 +2033,14 @@ impl EntropyConfig {
                 ));
             }
             other => safe.subagent.max_duration_secs = other,
+        }
+        match sub.max_depth {
+            Some(depth) if depth > 1 => {
+                sensitive.push(format!(
+                    "subagent.max_depth = {depth} (enables nested sub-agent fan-out)"
+                ));
+            }
+            other => safe.subagent.max_depth = other,
         }
         if sub_overrides_endpoint {
             let mut details = Vec::new();
@@ -4377,5 +4397,42 @@ disabled = true
         // `git_checkpoints` is safe in untrusted project configs and merges cleanly.
         let split = cfg.split_safe_and_sensitive();
         assert_eq!(split.safe.git_checkpoints, Some(true));
+    }
+
+    #[test]
+    fn split_safe_and_sensitive_preserves_path_boundaries_and_gates_depth_and_compaction_cap() {
+        let mut proj = EntropyConfig::default();
+        proj.permissions.hidden_paths = vec![".env".into(), "secrets/".into()];
+        proj.permissions.write_protected_paths = vec!["tests/".into()];
+        proj.subagent.max_depth = Some(1);
+
+        let safe_split = proj.split_safe_and_sensitive();
+        assert!(!safe_split.has_sensitive());
+        assert_eq!(
+            safe_split.safe.permissions.hidden_paths,
+            vec![".env".to_string(), "secrets/".to_string()]
+        );
+        assert_eq!(
+            safe_split.safe.permissions.write_protected_paths,
+            vec!["tests/".to_string()]
+        );
+        assert_eq!(safe_split.safe.subagent.max_depth, Some(1));
+
+        let mut sensitive_proj = EntropyConfig::default();
+        sensitive_proj.compaction.max_tokens = Some(0);
+        sensitive_proj.subagent.max_depth = Some(2);
+        let sens_split = sensitive_proj.split_safe_and_sensitive();
+        assert!(sens_split.has_sensitive());
+        assert!(sens_split.safe.compaction.max_tokens.is_none());
+        assert!(sens_split.safe.subagent.max_depth.is_none());
+        assert!(sens_split
+            .sensitive_items
+            .iter()
+            .any(|s| s.contains("compaction.max_tokens")));
+        assert!(sens_split
+            .sensitive_items
+            .iter()
+            .any(|s| s.contains("subagent.max_depth")));
+        assert!(format!("{:?}", sensitive_proj.subagent).contains("max_depth: Some(2)"));
     }
 }

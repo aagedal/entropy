@@ -1418,26 +1418,7 @@ impl Workspace {
                     let cap = super::effective_tool_inline_cap(name, cap);
                     if !call_id.is_empty() {
                         if !crate::attachments::is_encoded_tool_image(&text) {
-                            if let Some(masker) = secret_masker {
-                                if let std::borrow::Cow::Owned(masked) = masker.mask(&text) {
-                                    text = masked;
-                                }
-                            } else {
-                                let fallback = self.fallback_secret_masker.get_or_init(|| {
-                                    let extra: Vec<(&str, &str)> = self
-                                        .direct_secrets
-                                        .iter()
-                                        .map(|s| ("CONFIG_SECRET", s.as_str()))
-                                        .collect();
-                                    crate::secrets::SecretMasker::from_provider_env(
-                                        &self.secret_env_vars,
-                                        &extra,
-                                    )
-                                });
-                                if let std::borrow::Cow::Owned(masked) = fallback.mask(&text) {
-                                    text = masked;
-                                }
-                            }
+                            self.mask_text_for_offload(&mut text, secret_masker);
                         }
                         offload_if_large_for_workspace_with_head_pct_async(
                             text,
@@ -1465,6 +1446,30 @@ impl Workspace {
                 }
             }
             Err(e) => format!("Error: {e}"),
+        }
+    }
+
+    fn mask_text_for_offload(
+        &self,
+        text: &mut String,
+        secret_masker: Option<&crate::secrets::SecretMasker>,
+    ) {
+        if let Some(masker) = secret_masker {
+            if let std::borrow::Cow::Owned(masked) = masker.mask(text) {
+                *text = masked;
+            }
+        } else {
+            let fallback = self.fallback_secret_masker.get_or_init(|| {
+                let extra: Vec<(&str, &str)> = self
+                    .direct_secrets
+                    .iter()
+                    .map(|s| ("CONFIG_SECRET", s.as_str()))
+                    .collect();
+                crate::secrets::SecretMasker::from_provider_env(&self.secret_env_vars, &extra)
+            });
+            if let std::borrow::Cow::Owned(masked) = fallback.mask(text) {
+                *text = masked;
+            }
         }
     }
 
@@ -1496,11 +1501,8 @@ impl Workspace {
                 if let Some(cap) = max_inline_chars {
                     let cap = super::effective_tool_inline_cap("bash", cap);
                     if !call_id.is_empty() {
-                        if !crate::attachments::is_encoded_tool_image(&text)
-                            && let Some(masker) = secret_masker
-                            && let std::borrow::Cow::Owned(masked) = masker.mask(&text)
-                        {
-                            text = masked;
+                        if !crate::attachments::is_encoded_tool_image(&text) {
+                            self.mask_text_for_offload(&mut text, secret_masker);
                         }
                         offload_if_large_for_workspace_with_head_pct_async(
                             text,

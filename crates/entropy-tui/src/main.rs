@@ -1115,7 +1115,8 @@ pub(crate) fn build_turn_config_with_host(
         let sb = Arc::new(
             SandboxedShellRunner::new(workspace_root, sandbox)
                 .with_extra_writable_paths(extra_sandbox_paths.clone())
-                .with_stripped_env(config_secret_env_vars.clone()),
+                .with_stripped_env(config_secret_env_vars.clone())
+                .with_path_rules(config.permissions.path_boundary_rules()),
         );
         let runner: Arc<dyn CommandRunner> = if config.persistent_shell == Some(true) {
             Arc::new(entropy::PersistentShellRunner::new(sb, workspace_root))
@@ -2626,12 +2627,14 @@ pub(crate) fn spawn_mcp_connect_with_pending(
 }
 
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_quick_shell(
     workspace_root: &std::path::Path,
     ws_seq: u64,
     sandbox: SandboxMode,
     sandbox_writable_paths: Vec<String>,
     stripped_env: Vec<String>,
+    path_rules: entropy::PathBoundaryRules,
     command: String,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
@@ -2647,6 +2650,7 @@ pub(crate) fn spawn_quick_shell(
             SandboxedShellRunner::new(&root, sandbox)
                 .with_extra_writable_paths(extra)
                 .with_stripped_env(stripped_env)
+                .with_path_rules(path_rules)
                 .run(&command, Duration::from_secs(60), cancel_rx)
                 .await
         } else {

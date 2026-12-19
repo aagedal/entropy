@@ -1318,6 +1318,7 @@ pub fn suggest_command_prefix(command: &str) -> Option<String> {
         "noglob",
         "nocorrect",
         "caffeinate",
+        "uvx",
     ];
     const SUBCOMMAND_BINS: &[&str] = &[
         "git", "cargo", "npm", "pnpm", "yarn", "uv", "pip", "pip3", "docker", "kubectl", "gh",
@@ -1359,9 +1360,18 @@ pub fn suggest_command_prefix(command: &str) -> Option<String> {
                 }
                 return Some(format!("{first} {second} {third}"));
             }
+            if first_base == "npx" {
+                let second_base = normalize_cmd_basename(second);
+                if UNSAFE_PREFIX_BINS.contains(&second_base.as_str())
+                    || is_versioned_interpreter_base(&second_base)
+                {
+                    return None;
+                }
+            }
             if matches!(
                 (first_base.as_str(), second_lower.as_str()),
-                ("docker", "run" | "exec" | "rm" | "rmi")
+                ("docker", "run" | "exec" | "rm" | "rmi" | "compose")
+                    | ("npm" | "pnpm" | "yarn", "exec" | "dlx")
                     | ("kubectl", "exec" | "run" | "delete" | "apply")
                     | ("terraform", "destroy" | "apply")
                     | ("helm", "uninstall" | "delete")
@@ -2345,6 +2355,7 @@ fn has_dangerous_builtin_exec_flags(command: &str) -> bool {
                             | "--exec-path"
                             | "--namespace"
                             | "--super-prefix"
+                            | "--attr-source"
                     ) {
                         skip_next = true;
                     }
@@ -2655,6 +2666,13 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
                                     || "--ignore-revs-file".starts_with(flag)))
                             || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('S'))
                     }))
+            {
+                return false;
+            }
+            // `git diff` implicitly activates `--no-index` when a path argument points outside the
+            // working tree (e.g. `git diff /dev/null /etc/passwd`), allowing arbitrary file reads.
+            if args.first().map(String::as_str) == Some("diff")
+                && has_git_diff_external_or_traversal_arg(command, args)
             {
                 return false;
             }
@@ -3250,6 +3268,46 @@ fn is_external_or_traversal_path(t: &str) -> bool {
         || t.starts_with('~')
         || t.contains("..")
         || has_drive_prefix
+}
+
+/// Like [`is_external_or_traversal_path`], but allows Git revision ranges such as
+/// `HEAD~1..HEAD` or `origin/main..HEAD` while rejecting `..` path traversal components
+/// (`..`, `../secret`, `a/../b`) and external/absolute/home/drive paths that trigger
+/// `git diff`'s implicit `--no-index` mode.
+fn is_git_diff_external_or_traversal_path(t: &str) -> bool {
+    let bytes = t.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes.get(2) != Some(&b':');
+    t.starts_with('/')
+        || t.starts_with('\\')
+        || t.starts_with('~')
+        || has_drive_prefix
+        || t.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn has_git_diff_external_or_traversal_arg(command: &str, args: &[String]) -> bool {
+    if command.split_whitespace().skip(1).any(|raw| {
+        let stripped = raw.trim_matches(['"', '\'']);
+        if is_git_diff_external_or_traversal_path(stripped) {
+            return true;
+        }
+        if let Some((_, val)) = stripped.split_once('=') {
+            return is_git_diff_external_or_traversal_path(val.trim_matches(['"', '\'']));
+        }
+        false
+    }) {
+        return true;
+    }
+    args.iter().any(|t| {
+        if let Some((_, val)) = t.split_once('=')
+            && t.starts_with('-')
+        {
+            return is_git_diff_external_or_traversal_path(val);
+        }
+        !t.starts_with('-') && is_git_diff_external_or_traversal_path(t)
+    })
 }
 
 /// Returns `true` if a single-dash short option token attaches an external or traversal path
@@ -5592,15 +5650,20 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
             if let Some(reason) = match_builtin_dangerous_depth(&inner, depth + 1) {
                 return Some(reason);
             }
-            // `echo / | xargs rm -rf` has target on stdin, so catch `xargs rm -rf` directly.
-            let inner_base = normalize_cmd_basename(&tokens[idx]);
-            if inner_base == "rm"
-                && tokens[idx + 1..].iter().any(|t| {
-                    t == "--recursive"
-                        || (t.starts_with('-') && !t.starts_with("--") && t.contains('r'))
-                })
-            {
-                return Some("destructive recursive delete via `xargs rm -r`");
+            // `echo / | xargs rm -rf` has target on stdin, so catch `xargs rm -rf` directly
+            // (including wrapper-prefixed `xargs env rm -rf` and GNU `--rec` abbreviation).
+            let inner_stripped = strip_env_and_wrappers(&orig_tokens[idx..]);
+            if let Some(inner_first) = inner_stripped.first() {
+                let inner_base = normalize_cmd_basename(&inner_first.to_ascii_lowercase());
+                if inner_base == "rm"
+                    && inner_stripped[1..].iter().any(|orig_t| {
+                        let t = orig_t.to_ascii_lowercase();
+                        (t.starts_with("--") && t.len() >= 3 && "--recursive".starts_with(&t))
+                            || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('r'))
+                    })
+                {
+                    return Some("destructive recursive delete via `xargs rm -r`");
+                }
             }
         }
 
@@ -5653,17 +5716,20 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
             let mut idx = 1;
             while idx < tokens.len() && tokens[idx].starts_with('-') {
                 let flag = tokens[idx].as_str();
+                let orig_flag = orig_tokens[idx].as_str();
                 idx += 1;
-                if matches!(
-                    flag,
-                    "-c" | "-C"
-                        | "--config-env"
-                        | "--git-dir"
-                        | "--work-tree"
-                        | "--exec-path"
-                        | "--namespace"
-                        | "--super-prefix"
-                ) && idx < tokens.len()
+                if (matches!(orig_flag, "-c" | "-C")
+                    || matches!(
+                        flag,
+                        "--config-env"
+                            | "--git-dir"
+                            | "--work-tree"
+                            | "--exec-path"
+                            | "--namespace"
+                            | "--super-prefix"
+                            | "--attr-source"
+                    ))
+                    && idx < tokens.len()
                 {
                     idx += 1;
                 }
@@ -8239,5 +8305,77 @@ mod tests {
         assert!(is_destructive_infra_or_sql_command("terraform -chdir infra plan").is_none());
         assert!(is_destructive_infra_or_sql_command("helm -n prod list").is_none());
         assert!(is_destructive_infra_or_sql_command("truncate -s 0 app.log").is_none());
+    }
+
+    #[test]
+    fn git_diff_external_args_attr_source_xargs_wrappers_and_prefix_hardening() {
+        let rules = ApprovalRules::default();
+
+        // Implicit `git diff --no-index` via external/traversal paths must require approval,
+        // while revision ranges like `HEAD~1..HEAD` and `origin/main..HEAD` remain auto-allowed.
+        for external_cmd in [
+            "git diff /dev/null /etc/passwd",
+            "git diff /dev/null ~/.ssh/id_rsa",
+            "git diff ../secret.txt ./a.txt",
+            "git diff -- /etc/passwd",
+        ] {
+            let args = serde_json::json!({ "command": external_cmd }).to_string();
+            assert_eq!(
+                rules.evaluate("bash", &args, ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected Ask for implicit external git diff: {external_cmd}"
+            );
+        }
+        for safe_cmd in [
+            "git diff",
+            "git diff HEAD~1..HEAD",
+            "git diff origin/main..HEAD -- src/lib.rs",
+            "git diff main...feature",
+        ] {
+            let args = serde_json::json!({ "command": safe_cmd }).to_string();
+            assert_eq!(
+                rules.evaluate("bash", &args, ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Allow,
+                "expected Allow for repo-local git diff: {safe_cmd}"
+            );
+        }
+
+        // `git --attr-source HEAD <dangerous>` must still be hard-denied even under `Never`.
+        for cmd in [
+            "git --attr-source HEAD push --force origin main",
+            "git --attr-source HEAD reset --hard HEAD~1",
+            "echo / | xargs env rm -rf",
+            "echo / | xargs rm --rec",
+        ] {
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &args, ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected hard Deny for `{cmd}`"
+            );
+        }
+
+        // Overbroad execution prefixes must not be suggested.
+        for cmd in [
+            "uvx ruff check",
+            "npm exec -- sh -c id",
+            "pnpm dlx tsx script.ts",
+            "yarn dlx prettier --write .",
+            "docker compose exec app sh",
+            "npx bash -c id",
+            "npx sh",
+        ] {
+            assert_eq!(
+                suggest_command_prefix(cmd),
+                None,
+                "expected None prefix suggestion for `{cmd}`"
+            );
+        }
+        assert_eq!(
+            suggest_command_prefix("npx prettier --check .").as_deref(),
+            Some("npx prettier")
+        );
     }
 }
