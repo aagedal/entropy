@@ -1052,26 +1052,41 @@ pub fn is_destructive_infra_or_sql_command(command: &str) -> Option<&'static str
         return None;
     }
     let lower = normalize_whitespace(&trimmed.to_ascii_lowercase());
-    if lower.contains("drop table ")
-        || lower.ends_with("drop table")
-        || lower.contains("drop database ")
-        || lower.ends_with("drop database")
-        || lower.contains("truncate table ")
-        || lower.ends_with("truncate table")
+    if contains_sql_phrase(&lower, "drop table")
+        || contains_sql_phrase(&lower, "drop database")
+        || contains_sql_phrase(&lower, "truncate table")
     {
         return Some("destructive SQL (`DROP`/`TRUNCATE`)");
     }
     for seg in split_shell_segments_simple(trimmed) {
-        let mut tokens = seg.split_whitespace().peekable();
-        // Skip env assignments and `sudo`.
+        let mut tokens = seg
+            .split_whitespace()
+            .map(|t| t.trim_start_matches(['(', '{', '!']).trim_end_matches([')', '}']))
+            .filter(|t| !t.is_empty())
+            .peekable();
+        // Skip env assignments and `sudo` (including value-taking sudo flags like `-u root`).
         while let Some(&t) = tokens.peek() {
             if t.contains('=') && !t.starts_with('-') {
                 tokens.next();
             } else if normalize_cmd_basename(t) == "sudo" {
                 tokens.next();
                 while let Some(&flag) = tokens.peek() {
-                    if flag.starts_with('-') {
+                    if flag == "--" {
                         tokens.next();
+                        break;
+                    }
+                    if flag.starts_with('-') {
+                        let takes_val = !flag.contains('=')
+                            && matches!(
+                                flag,
+                                "-u" | "-g" | "-h" | "-p" | "-C" | "-D" | "-R" | "-T" | "-U"
+                                    | "--user" | "--group" | "--host" | "--prompt" | "--chdir"
+                                    | "--chroot" | "--command-timeout" | "--other-user"
+                            );
+                        tokens.next();
+                        if takes_val {
+                            tokens.next();
+                        }
                     } else {
                         break;
                     }
@@ -1084,10 +1099,26 @@ pub fn is_destructive_infra_or_sql_command(command: &str) -> Option<&'static str
             continue;
         };
         let bin = normalize_cmd_basename(raw_bin);
-        // Find first non-flag subcommand token.
-        let sub = tokens
-            .find(|t| !t.starts_with('-'))
-            .map(str::to_ascii_lowercase);
+        if !matches!(bin.as_str(), "terraform" | "tofu" | "kubectl" | "helm") {
+            continue;
+        }
+        // Skip global options (including two-token `--flag value` options such as `-n prod` or
+        // `-chdir infra`) to locate the true subcommand.
+        let mut sub: Option<String> = None;
+        while let Some(tok) = tokens.next() {
+            if tok == "--" {
+                sub = tokens.next().map(str::to_ascii_lowercase);
+                break;
+            }
+            if tok.starts_with('-') {
+                if !tok.contains('=') && infra_flag_takes_value(bin.as_str(), tok) {
+                    tokens.next();
+                }
+                continue;
+            }
+            sub = Some(tok.to_ascii_lowercase());
+            break;
+        }
         match (bin.as_str(), sub.as_deref()) {
             ("terraform" | "tofu", Some("destroy")) => return Some("`terraform destroy`"),
             ("kubectl", Some("delete")) => return Some("`kubectl delete`"),
@@ -1096,6 +1127,64 @@ pub fn is_destructive_infra_or_sql_command(command: &str) -> Option<&'static str
         }
     }
     None
+}
+
+fn contains_sql_phrase(lower: &str, phrase: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find(phrase) {
+        let start = from + rel;
+        let end = start + phrase.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_';
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_';
+        if left_ok && right_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+fn infra_flag_takes_value(bin: &str, flag: &str) -> bool {
+    match bin {
+        "terraform" | "tofu" => matches!(flag, "-chdir"),
+        "kubectl" => matches!(
+            flag,
+            "-n" | "--namespace"
+                | "--context"
+                | "--cluster"
+                | "--user"
+                | "--kubeconfig"
+                | "-s"
+                | "--server"
+                | "--token"
+                | "--as"
+                | "--as-group"
+                | "--as-uid"
+                | "--certificate-authority"
+                | "--client-certificate"
+                | "--client-key"
+                | "--cache-dir"
+                | "--request-timeout"
+                | "-v"
+                | "--v"
+        ),
+        "helm" => matches!(
+            flag,
+            "-n" | "--namespace"
+                | "--kube-context"
+                | "--kubeconfig"
+                | "--kube-apiserver"
+                | "--kube-as-user"
+                | "--kube-as-group"
+                | "--kube-ca-file"
+                | "--kube-token"
+                | "--registry-config"
+                | "--repository-cache"
+                | "--repository-config"
+        ),
+        _ => false,
+    }
 }
 
 fn split_shell_segments_simple(cmd: &str) -> Vec<&str> {
@@ -8086,5 +8175,69 @@ mod tests {
             win_cont_segs.iter().any(|s| s == "r\\\nm -rf /"),
             "expected POSIX line-continuation segment retained under Windows mode: {win_cont_segs:?}"
         );
+    }
+
+    #[test]
+    fn destructive_infra_and_sql_handles_value_flags_subshells_and_punctuation() {
+        let rules = ApprovalRules::default();
+        let destructive_cases = [
+            "kubectl -n prod delete deployment api",
+            "kubectl --namespace prod delete pod web",
+            "kubectl --context staging delete svc db",
+            "helm -n prod uninstall release",
+            "helm --namespace prod delete release",
+            "terraform -chdir infra destroy -auto-approve",
+            "tofu -chdir=infra destroy",
+            "(kubectl delete pod foo)",
+            "psql -c \"DROP TABLE;\"",
+            "psql -c \"TRUNCATE TABLE;\"",
+            "sqlite3 app.db 'DROP DATABASE prod;'",
+        ];
+        for cmd in destructive_cases {
+            assert!(
+                is_destructive_infra_or_sql_command(cmd).is_some(),
+                "expected destructive detection for `{cmd}`"
+            );
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            assert_eq!(
+                rules.evaluate(
+                    "bash",
+                    &args,
+                    ApprovalPolicy::Commands,
+                    None,
+                    &[
+                        "kubectl".into(),
+                        "helm".into(),
+                        "terraform".into(),
+                        "tofu".into(),
+                        "psql".into(),
+                        "sqlite3".into(),
+                    ],
+                    &[],
+                    false,
+                ),
+                ApprovalDecision::Ask,
+                "expected Ask even with matching session prefix for `{cmd}`"
+            );
+        }
+        assert!(is_destructive_infra_or_sql_command("sudo -u admin terraform destroy").is_some());
+        assert!(matches!(
+            rules.evaluate(
+                "bash",
+                r#"{"command":"sudo -u admin terraform destroy"}"#,
+                ApprovalPolicy::Commands,
+                None,
+                &[],
+                &[],
+                false,
+            ),
+            ApprovalDecision::Deny { .. }
+        ));
+
+        // Safe read-only infra subcommands should NOT trigger destructive detection.
+        assert!(is_destructive_infra_or_sql_command("kubectl -n prod get pods").is_none());
+        assert!(is_destructive_infra_or_sql_command("terraform -chdir infra plan").is_none());
+        assert!(is_destructive_infra_or_sql_command("helm -n prod list").is_none());
+        assert!(is_destructive_infra_or_sql_command("truncate -s 0 app.log").is_none());
     }
 }

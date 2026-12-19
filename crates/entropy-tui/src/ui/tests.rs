@@ -1438,6 +1438,8 @@ fn transcript_search_auto_jumps_to_first_match_and_highlights_substring_only() {
     use ratatui::style::Color;
     use tokio::sync::mpsc;
 
+    let _theme_guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     // 1. Substring highlighter preserves surrounding span styling while popping only the match.
     let styled_line = Line::from(vec![
         Span::styled("fn ", Style::default().fg(Color::Magenta)),
@@ -4214,6 +4216,170 @@ fn doctor_clear_tools_visibility_stash_sidebar_esc_to_edit_and_approval_explain(
         },
     );
     assert!(state.folded_turns.is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn review_regression_approval_full_preview_user_bg_fold_notices_and_clear_rewind() {
+    let tmp = std::env::temp_dir().join(format!(
+        "entropy-review-reg-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join(".env"), "TOP_SECRET=hunter2\n").unwrap();
+
+    // 1. `[v]` full approval preview respects `hidden_paths` and formats `bash:unsandboxed`.
+    let rules = entropy::PathBoundaryRules::new(vec![".env".into()], Vec::new());
+    let (title, lines) = crate::state::compute_approval_full_preview_with_rules(
+        &tmp,
+        "edit",
+        r#"{"path":".env","old_string":"TOP_SECRET=hunter2","new_string":"TOP_SECRET=x"}"#,
+        Some(&rules),
+    );
+    assert!(
+        !title.starts_with("Approval diff:"),
+        "hidden file must not render diff preview: {title}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.starts_with("-TOP_SECRET")),
+        "hidden file contents must not leak via diff lines: {lines:?}"
+    );
+    let (sb_title, sb_lines) = crate::state::compute_approval_full_preview_with_rules(
+        &tmp,
+        entropy::SANDBOX_RETRY_TOOL_NAME,
+        r#"{"command":"cargo build --release","cwd":"app"}"#,
+        Some(&rules),
+    );
+    assert!(sb_title.contains("outside sandbox"), "{sb_title}");
+    assert!(sb_lines.iter().any(|l| l == "cargo build --release"), "{sb_lines:?}");
+
+    // 2. `UserBackgrounded` tool output classifies tracked foreground bash as Backgrounded so
+    //    `command_items()` does not show a duplicate completed row alongside the live bg job.
+    let store = entropy::ChatStore::at(tmp.join("chats"));
+    let chat = entropy::Chat::new("p1");
+    let mut state = AppState::new(
+        tmp.clone(),
+        store,
+        crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default()),
+        entropy::EntropyConfig::default(),
+        entropy::ApprovalPolicy::Commands,
+        crate::WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    state.apply_event(crate::state::TuiEvent::Harness {
+        turn_id: state.active_turn_id,
+        event: entropy::HarnessEvent::Message {
+            chat: state.chat.id.clone(),
+            message: serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_user_bg",
+                    "type": "function",
+                    "function": {
+                        "name": "bash",
+                        "arguments": r#"{"command":"sleep 30"}"#
+                    }
+                }]
+            }),
+        },
+    });
+    state.apply_event(crate::state::TuiEvent::Harness {
+        turn_id: state.active_turn_id,
+        event: entropy::HarnessEvent::Message {
+            chat: state.chat.id.clone(),
+            message: serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "call_user_bg",
+                "content": "The user moved this command to the background as `bg_1` (pid 1234, still running)."
+            }),
+        },
+    });
+    assert_eq!(
+        state.bash_commands.get("call_user_bg").map(|c| c.status),
+        Some(crate::state::BashCommandStatus::Backgrounded),
+        "user-backgrounded command must classify as Backgrounded"
+    );
+
+    // 3. `/clear` clears `FileReadTracker`, and `compute_context_breakdown` honors `max_tokens`.
+    state
+        .sessions
+        .file_tracker()
+        .record(&tmp.join("a.rs"), b"fn a() {}\n");
+    assert!(!state.sessions.file_tracker().is_empty());
+    state.chat.messages = vec![
+        serde_json::json!({"role": "user", "content": "first"}),
+        serde_json::json!({"role": "assistant", "content": "done"}),
+    ];
+    let _ = state.handle_slash_command("/clear");
+    assert!(
+        state.sessions.file_tracker().is_empty(),
+        "`/clear` must clear FileReadTracker"
+    );
+    state.connection.wire = entropy::WireProtocol::AnthropicMessages;
+    state.connection.context_window = 1_000_000;
+    state.config.compaction.max_tokens = Some(600_000);
+    let bd = state.compute_context_breakdown();
+    assert!(
+        (595_000..=605_000).contains(&bd.compact_threshold),
+        "expected /context breakdown to reflect compaction.max_tokens=600k, got {}",
+        bd.compact_threshold
+    );
+
+    // 4. Folding a turn with an intermediate notice must NOT push later notices to the bottom.
+    state.chat.clear_before_index = None;
+    state.chat.messages = vec![
+        serde_json::json!({"role": "user", "content": "Turn 1 prompt"}),
+        serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_f1",
+                "type": "function",
+                "function": { "name": "read", "arguments": r#"{"path":"a.rs"}"# }
+            }]
+        }),
+        serde_json::json!({"role": "tool", "tool_call_id": "call_f1", "content": "ok"}),
+        serde_json::json!({"role": "assistant", "content": "Turn 1 final reply"}),
+        serde_json::json!({"role": "user", "content": "Turn 2 prompt"}),
+        serde_json::json!({"role": "assistant", "content": "Turn 2 final reply"}),
+    ];
+    state.notices.clear();
+    state.notices.push(crate::state::NoticeEntry {
+        after_message: 2,
+        text: "MID_TURN_NOTICE".into(),
+        is_error: false,
+    });
+    state.notices.push(crate::state::NoticeEntry {
+        after_message: 4,
+        text: "AFTER_TURN_1_NOTICE".into(),
+        is_error: false,
+    });
+    state.notices_gen = state.notices_gen.wrapping_add(1);
+    let (folded, _) = state.toggle_all_turns_folded(Some(true));
+    assert!(folded);
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let rendered = render_buf_text(term.backend().buffer());
+    let pos_notice = rendered
+        .find("AFTER_TURN_1_NOTICE")
+        .expect("expected later notice to remain visible");
+    let pos_turn2 = rendered
+        .find("Turn 2 prompt")
+        .expect("expected Turn 2 prompt");
+    assert!(
+        pos_notice < pos_turn2,
+        "later notice must stay anchored before Turn 2 rather than dumped at bottom:\n{rendered}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

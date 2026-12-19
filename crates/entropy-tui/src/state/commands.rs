@@ -646,6 +646,9 @@ impl AppState {
             edit_mode: self.config.edit_mode,
             workspace_trusted: self.is_workspace_trusted(),
             compaction_buffer: self.config.compaction.buffer.clone(),
+            compaction_max_tokens: self.config.compaction.max_tokens,
+            clear_before: self.chat.clear_before_index,
+            auto_load_skills: self.config.auto_load_skills_enabled(),
         };
         if let Some((cached_key, cached_bd)) = self.status_breakdown_cache.borrow().as_ref()
             && *cached_key == key
@@ -663,7 +666,7 @@ impl AppState {
             self.connection.context_window,
             self.connection.wire,
         )
-        .with_compaction_buffer(self.config.compaction.buffer.as_deref());
+        .with_compaction_config(&self.config.compaction);
 
         let minimal = self.minimal_context && self.capabilities.bash && self.capabilities.edits;
         let mut prompt_cfg = entropy::PromptConfig::local(
@@ -2217,6 +2220,7 @@ impl AppState {
                     return CommandAction::None;
                 }
                 self.chat.clear_context();
+                self.sessions.file_tracker().clear();
                 self.usage_used = 0;
                 self.usage_cached = 0;
                 self.usage_cache_write = 0;

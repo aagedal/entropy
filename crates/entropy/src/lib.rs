@@ -176,13 +176,13 @@ pub use wire::{
 pub use tools::{
     BackgroundProcessManager, BackgroundProcessSnapshot, CommandOutput, CommandRunner,
     CustomToolRegistry, DEFAULT_FOREGROUND_BACKGROUND_SECS, DEFAULT_IDLE_BACKGROUND_SECS,
-    DEFAULT_WEB_FETCH_MAX_CHARS, DEFAULT_WEB_SEARCH_MAX_CHARS,
-    FileReadTracker, HARD_WEB_FETCH_MAX_CHARS, HostFileSystem, Kind, LocalShellRunner,
-    OutputCallback, PathMapper, PersistentShellRunner, PostEditChecker, ReplayPolicy, SearchHit,
-    ToolProvider, WebFetchProvider, WebSearchProvider, Workspace, WorkspaceFolder,
-    clean_ansi_and_cr, clip, clip_inline, compact_command_output, html_to_markdown,
-    inline_output_cap, is_blocked_ip, kind, offload_if_large, replay_policy, run_process,
-    run_process_streaming, subagent_inline_output_cap,
+    DEFAULT_WEB_FETCH_MAX_CHARS, DEFAULT_WEB_SEARCH_MAX_CHARS, FileReadTracker,
+    HARD_WEB_FETCH_MAX_CHARS, HEADLESS_IDLE_BACKGROUND_SECS, HostFileSystem, Kind,
+    LocalShellRunner, OutputCallback, PathMapper, PersistentShellRunner, PostEditChecker,
+    ReplayPolicy, SearchHit, ToolProvider, WebFetchProvider, WebSearchProvider, Workspace,
+    WorkspaceFolder, clean_ansi_and_cr, clip, clip_inline, compact_command_output,
+    html_to_markdown, inline_output_cap, is_blocked_ip, kind, offload_if_large, replay_policy,
+    run_process, run_process_streaming, subagent_inline_output_cap,
 };
 pub use fs_util::resolve_real_path;
 pub use update::{

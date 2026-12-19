@@ -1712,14 +1712,20 @@ fn collect_bwrap_path_rule_targets(
             let Ok(meta) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
             let Ok(rel) = p.strip_prefix(ws_root) else {
                 continue;
             };
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             if rel_str == ".git" || rel_str == "target" || rel_str == "node_modules" {
+                continue;
+            }
+            if meta.file_type().is_symlink() {
+                if rules.is_hidden(&p, &roots)
+                    && let Ok(target_meta) = std::fs::metadata(&p)
+                    && hidden.len() < limit
+                {
+                    hidden.push((p, target_meta.is_dir()));
+                }
                 continue;
             }
             let is_dir = meta.is_dir();
@@ -1729,13 +1735,16 @@ fn collect_bwrap_path_rule_targets(
                 }
                 continue;
             }
-            if rules.matching_write_protected_rule(&p, &roots).is_some() {
-                if ro.len() < limit {
-                    ro.push(p);
-                }
-                continue;
+            let is_write_protected = rules.matching_write_protected_rule(&p, &roots).is_some();
+            if is_write_protected && ro.len() < limit {
+                ro.push(p.clone());
             }
-            if is_dir && depth < 4 {
+            // Still recurse into write-protected directories when `hidden_paths` are configured
+            // so nested hidden files (e.g. `tests/.env`) are masked on top of `--ro-bind`.
+            if is_dir
+                && depth < 4
+                && (!is_write_protected || !rules.hidden_paths.is_empty())
+            {
                 stack.push((p, depth + 1));
             }
         }
@@ -3475,6 +3484,44 @@ mod tests {
         assert!(
             p2.contains(&canon_extra.display().to_string()),
             "expected invalidated SBPL profile to include newly added extra writable path"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bwrap_path_rule_collector_masks_hidden_files_inside_write_protected_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-bwrap-nested-hidden-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(base.join("tests/secrets")).unwrap();
+        std::fs::write(base.join("tests/unit.rs"), "fn t() {}\n").unwrap();
+        std::fs::write(base.join("tests/.env"), "API_KEY=secret\n").unwrap();
+        std::fs::write(base.join("tests/secrets/key.pem"), "PEM\n").unwrap();
+
+        let rules = crate::path_rules::PathBoundaryRules::new(
+            vec![".env".into(), "secrets/".into()],
+            vec!["tests/".into()],
+        );
+        let (hidden, ro) = collect_bwrap_path_rule_targets(&base, &rules, 64);
+        assert!(
+            ro.contains(&base.join("tests")),
+            "expected tests/ to be read-only bound: {ro:?}"
+        );
+        assert!(
+            hidden.iter().any(|(p, is_dir)| p == &base.join("tests/.env") && !*is_dir),
+            "expected hidden file inside write-protected dir to be masked: {hidden:?}"
+        );
+        assert!(
+            hidden
+                .iter()
+                .any(|(p, is_dir)| p == &base.join("tests/secrets") && *is_dir),
+            "expected hidden dir inside write-protected dir to be masked: {hidden:?}"
         );
 
         let _ = std::fs::remove_dir_all(&base);

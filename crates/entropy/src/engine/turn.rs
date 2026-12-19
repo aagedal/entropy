@@ -442,11 +442,7 @@ pub(super) fn build_bg_compaction_chat(
     plan: &context::CompactionPlan,
     wire: crate::WireProtocol,
 ) -> (Chat, context::CompactionPlan) {
-    let start = chat
-        .compaction
-        .as_ref()
-        .map_or(0, |c| c.before_index)
-        .min(chat.messages.len());
+    let start = chat.active_start_index();
     let end = if wire == crate::WireProtocol::AnthropicMessages {
         // `spawn_bg_compaction` is launched right after appending the new assistant `tool_calls`
         // message and BEFORE those calls execute. Exclude that unanswered trailing assistant
@@ -467,7 +463,14 @@ pub(super) fn build_bg_compaction_chat(
     } else {
         plan.split_index.min(chat.messages.len()).max(start)
     };
-    let mut bg_compaction = chat.compaction.clone();
+    let clear_start = chat
+        .clear_before_index
+        .unwrap_or(0)
+        .min(chat.messages.len());
+    let mut bg_compaction = chat
+        .compaction
+        .clone()
+        .filter(|c| chat.clear_before_index.is_none() || c.before_index > clear_start);
     if let Some(c) = bg_compaction.as_mut() {
         c.before_index = 0;
     }
@@ -515,11 +518,7 @@ fn spawn_bg_compaction(
     let wire = endpoint.wire_protocol();
     let bg_client = client.clone();
     let bg_endpoint = endpoint.clone();
-    let start = chat
-        .compaction
-        .as_ref()
-        .map_or(0, |c| c.before_index)
-        .min(chat.messages.len());
+    let start = chat.active_start_index();
     let orig_last_user_pos = chat.messages[start..]
         .iter()
         .rposition(|m| m["role"].as_str() == Some("user"));
@@ -709,8 +708,7 @@ async fn run_turn_inner(
         &direct_keys,
     ));
     let budget = ContextBudget::for_window_and_wire(cfg.endpoint.context_window, wire)
-        .with_compaction_buffer(cfg.compaction.buffer.as_deref())
-        .with_compaction_max_tokens(cfg.compaction.max_tokens);
+        .with_compaction_config(&cfg.compaction);
     let bg_compact_enabled = cfg.compaction.background_enabled();
     let mut bg_compact: Option<PendingBackgroundCompaction> = None;
     let mut bg_compact_backoff_until_step: usize = 0;
@@ -2720,8 +2718,7 @@ async fn run_turn_inner(
                             )
                         {
                             let cmd = crate::approval::extract_bash_command(&call.arguments);
-                            let is_bg_ctrl = serde_json::from_str::<Value>(&call.arguments)
-                                .ok()
+                            let is_bg_ctrl = crate::wire::parse_tool_args_object(&call.arguments)
                                 .and_then(|v| v["bg"].as_str().map(str::trim).map(str::to_string))
                                 .is_some_and(|s| !s.is_empty());
                             let is_denied = matches!(

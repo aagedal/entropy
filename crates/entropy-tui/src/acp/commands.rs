@@ -125,7 +125,12 @@ pub(super) async fn try_handle_acp_slash_command(
                     config_sha256: entropy::WORKSPACE_GENERAL_TRUST_DIGEST.to_string(),
                 }
             } else {
-                entropy::WorkspaceTrustStatus::NoProjectConfig
+                entropy::EntropyConfig::load_with_trust(
+                    Some(&sess.cwd),
+                    entropy::WorkspaceTrustStore::default_path().as_deref(),
+                    false,
+                )
+                .trust
             };
             let report = entropy::audit_workspace(
                 project_name,
@@ -171,6 +176,7 @@ pub(super) async fn try_handle_acp_slash_command(
         }
         "clear" => {
             sess.chat.clear_context();
+            sess.sessions.file_tracker().clear();
             let _ = cfg.store.save(&mut sess.chat);
             emit_text_chunk(
                 writer,
@@ -768,7 +774,7 @@ fn format_acp_context_breakdown(sess: &AcpSession) -> String {
         sess.connection.context_window,
         sess.connection.wire,
     )
-    .with_compaction_buffer(sess.config.compaction.buffer.as_deref());
+    .with_compaction_config(&sess.config.compaction);
     let mut active = context::active_messages(&sess.chat);
     context::reapply_existing_pruning_stubs(&mut active, &budget, &sess.chat.prune_state);
     let minimal_context = sess

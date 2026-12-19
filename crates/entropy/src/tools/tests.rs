@@ -4463,3 +4463,86 @@ async fn user_background_request_promotes_foreground_and_allows_parallel_bg_comm
     mgr.stop_all();
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn path_boundary_rules_block_lexical_hidden_symlinks_and_explicit_timeout_sandbox_footer() {
+    use std::os::unix::fs::symlink;
+
+    let (root, _) = workspace("path-boundary-symlink-lexical");
+    std::fs::create_dir_all(root.join("secrets")).unwrap();
+    std::fs::write(root.join("public.txt"), "public-data\n").unwrap();
+    symlink(root.join("public.txt"), root.join("secrets/alias.txt")).unwrap();
+
+    let rules = crate::path_rules::PathBoundaryRules::new(vec!["secrets/".into()], Vec::new());
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: root.clone(),
+            writable: true,
+        }],
+        None,
+        true,
+    )
+    .unwrap()
+    .with_path_rules(rules.clone());
+
+    let read_res = ws
+        .run(
+            "read",
+            &json!({"path": "secrets/alias.txt"}).to_string(),
+            watch::channel(false).1,
+        )
+        .await;
+    assert!(
+        read_res.contains("matches hidden path rule"),
+        "expected hidden path rule to block lexical symlink path inside secrets/: {read_res}"
+    );
+    assert!(
+        crate::edit::preview_edit_or_write_with_rules(
+            &root,
+            "write",
+            &json!({"path": "secrets/alias.txt", "content": "x"}),
+            crate::edit::MAX_PREVIEW_FILE_BYTES,
+            None,
+            Some(&rules),
+        )
+        .is_none(),
+        "expected edit preview to reject lexical symlink path inside secrets/"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn promote_on_timeout_false_kills_hung_command_instead_of_backgrounding() {
+    let (root, _) = workspace("entropy-no-promote-on-timeout");
+    let runner = LocalShellRunner::new(&root);
+    let bg = BackgroundProcessManager::new();
+    let (_tx, cancel) = watch::channel(false);
+    let sleep_cmd = if cfg!(windows) {
+        "ping -n 6 127.0.0.1 >nul"
+    } else {
+        "sleep 5"
+    };
+    let err = runner
+        .run_streaming_or_background_with_policy(
+            sleep_cmd,
+            Duration::from_millis(200),
+            Duration::ZERO,
+            false,
+            cancel,
+            None,
+            &bg,
+        )
+        .await
+        .expect_err("expected hard timeout error when promote_on_timeout is false");
+    assert!(
+        err.contains("stopped after"),
+        "expected timeout error, got: {err}"
+    );
+    assert!(
+        !bg.has_running(),
+        "hung command must not be left running in BackgroundProcessManager"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

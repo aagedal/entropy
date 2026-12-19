@@ -1981,8 +1981,12 @@ pub fn preview_edit_or_write_with_rules(
     if let Some(rules) = path_rules
         && !rules.is_empty()
     {
-        let roots = std::slice::from_ref(&ws_canon);
-        if rules.matching_write_protected_rule(&real_target, roots).is_some() {
+        let lexical_target = crate::path_rules::lexical_normalize(&resolved);
+        let lexical_root = crate::path_rules::lexical_normalize(workspace_root);
+        let roots = [ws_canon.clone(), lexical_root];
+        if rules.matching_write_protected_rule(&real_target, &roots).is_some()
+            || rules.matching_write_protected_rule(&lexical_target, &roots).is_some()
+        {
             return None;
         }
     }
