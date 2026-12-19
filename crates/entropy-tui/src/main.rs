@@ -3054,11 +3054,13 @@ fn launch_turn_task(
                 {
                     let ws_root = workspace_root.clone();
                     let lsp_opt = lsp_for_at_expand.clone();
+                    let path_rules = cfg.workspace.path_rules().clone();
                     tokio::task::spawn_blocking(move || {
-                        crate::state::expand_special_at_mentions(
+                        entropy::expand_special_at_mentions_with_rules(
                             &raw_text,
                             &ws_root,
                             lsp_opt.as_deref(),
+                            &path_rules,
                         )
                     })
                     .await

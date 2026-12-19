@@ -2059,6 +2059,7 @@ pub(crate) fn has_special_at_mentions(text: &str) -> bool {
 /// Expands special `@` context mentions (`@diff`, `@staged`, `@problems`, `@git:<ref>`) in a
 /// submitted user prompt into bounded context attachments. Returns `text` unchanged with zero
 /// subprocesses when no special mentions are present.
+#[cfg(test)]
 pub(crate) fn expand_special_at_mentions(
     text: &str,
     workspace_root: &std::path::Path,

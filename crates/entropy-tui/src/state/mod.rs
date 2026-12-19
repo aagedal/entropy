@@ -10,7 +10,7 @@ mod tests;
 
 pub use commands::ContextBreakdown;
 pub use composer::Composer;
-pub(crate) use composer::{expand_special_at_mentions, has_special_at_mentions};
+pub(crate) use composer::has_special_at_mentions;
 pub use copy::{
     CopyFilterTab, CopyItem, CopyItemKind, default_copy_tab, filtered_copy_indices,
     filtered_copy_items,
@@ -1437,6 +1437,7 @@ fn compute_edit_or_write_diff(
 }
 
 /// Computes a bounded unified-diff preview for pending `edit` or `write` tool approvals.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compute_approval_diff_preview(
     workspace_root: &std::path::Path,
     name: &str,

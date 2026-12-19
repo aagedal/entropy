@@ -264,7 +264,13 @@ impl ApprovalRules {
                 }
                 Some(_) => true,
             };
-            if !trimmed.is_empty() && !unsafe_cwd {
+            if !trimmed.is_empty()
+                && !unsafe_cwd
+                && !self.bash_command_touches_hidden_path(
+                    trimmed,
+                    parsed.get("cwd").and_then(Value::as_str),
+                )
+            {
                 if !has_shell_metacharacters(trimmed) {
                     if self.is_simple_command_allowed(trimmed, policy, session_prefixes) {
                         return ApprovalDecision::Allow;
@@ -1016,6 +1022,7 @@ fn session_tool_approval_key_parsed(tool_name: &str, parsed: Option<&Value>) -> 
                 "lsp:read".to_string()
             }
         }
+        crate::SANDBOX_RETRY_TOOL_NAME => String::new(),
         other => other.to_string(),
     }
 }
@@ -1043,10 +1050,18 @@ pub fn extract_bash_command(raw_args: &str) -> String {
 }
 
 /// Returns a descriptive reason if `command` invokes a high-impact destructive infrastructure
-/// or SQL operation (`terraform destroy`, `kubectl delete`, `helm uninstall`/`delete`, or SQL
-/// `DROP TABLE` / `DROP DATABASE` / `TRUNCATE TABLE`) that should always require explicit human
-/// confirmation rather than being auto-allowed by prefix or safe-pipeline rules.
+/// or SQL operation (`terraform destroy`, `terraform apply -destroy`, `kubectl delete`,
+/// `helm uninstall`/`delete`, or SQL `DROP TABLE` / `DROP DATABASE` / `TRUNCATE TABLE`) that
+/// should always require explicit human confirmation rather than being auto-allowed by prefix or
+/// safe-pipeline rules.
 pub fn is_destructive_infra_or_sql_command(command: &str) -> Option<&'static str> {
+    is_destructive_infra_or_sql_inner(command, 0)
+}
+
+fn is_destructive_infra_or_sql_inner(command: &str, depth: usize) -> Option<&'static str> {
+    if depth > 3 {
+        return None;
+    }
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return None;
@@ -1058,44 +1073,54 @@ pub fn is_destructive_infra_or_sql_command(command: &str) -> Option<&'static str
     {
         return Some("destructive SQL (`DROP`/`TRUNCATE`)");
     }
-    for seg in split_shell_segments_simple(trimmed) {
-        let mut tokens = seg
-            .split_whitespace()
-            .map(|t| t.trim_start_matches(['(', '{', '!']).trim_end_matches([')', '}']))
-            .filter(|t| !t.is_empty())
-            .peekable();
-        // Skip env assignments and `sudo` (including value-taking sudo flags like `-u root`).
-        while let Some(&t) = tokens.peek() {
-            if t.contains('=') && !t.starts_with('-') {
-                tokens.next();
-            } else if normalize_cmd_basename(t) == "sudo" {
-                tokens.next();
-                while let Some(&flag) = tokens.peek() {
-                    if flag == "--" {
-                        tokens.next();
-                        break;
-                    }
-                    if flag.starts_with('-') {
-                        let takes_val = !flag.contains('=')
-                            && matches!(
-                                flag,
-                                "-u" | "-g" | "-h" | "-p" | "-C" | "-D" | "-R" | "-T" | "-U"
-                                    | "--user" | "--group" | "--host" | "--prompt" | "--chdir"
-                                    | "--chroot" | "--command-timeout" | "--other-user"
-                            );
-                        tokens.next();
-                        if takes_val {
-                            tokens.next();
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            } else {
-                break;
+
+    let (segments, _) = split_shell_segments_checked(trimmed);
+    for seg in segments {
+        let (tokens, herestrings) = shell_split_unquote_for_deny_with_herestrings(&seg);
+        if !tokens.is_empty() {
+            // Also check SQL phrases after shell unquoting (catches `"DR""OP TABLE users"`).
+            let unquoted_lower = normalize_whitespace(&tokens.join(" ").to_ascii_lowercase());
+            if contains_sql_phrase(&unquoted_lower, "drop table")
+                || contains_sql_phrase(&unquoted_lower, "drop database")
+                || contains_sql_phrase(&unquoted_lower, "truncate table")
+            {
+                return Some("destructive SQL (`DROP`/`TRUNCATE`)");
             }
         }
-        let Some(raw_bin) = tokens.next() else {
+        // Inspect embedded shell payloads (`bash -c 'terraform destroy'`, `xargs`, here-strings).
+        for embedded in extract_embedded_shell_commands(&tokens, &herestrings) {
+            if let Some(reason) = is_destructive_infra_or_sql_inner(&embedded, depth + 1) {
+                return Some(reason);
+            }
+        }
+        // Inspect inline command substitutions `$(...)` and backticks inside the segment.
+        for sub_cmd in extract_inline_command_substitutions(&seg) {
+            if let Some(reason) = is_destructive_infra_or_sql_inner(&sub_cmd, depth + 1) {
+                return Some(reason);
+            }
+        }
+
+        let cleaned: Vec<String> = tokens
+            .iter()
+            .map(|t| {
+                t.trim_start_matches(['(', '{', '!'])
+                    .trim_end_matches([')', '}'])
+                    .to_string()
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        let mut slice: &[String] = &cleaned;
+        loop {
+            let next = strip_env_and_wrappers(slice);
+            let after_priv = strip_sudo_or_doas(next);
+            if after_priv.len() == slice.len() {
+                slice = after_priv;
+                break;
+            }
+            slice = after_priv;
+        }
+
+        let Some(raw_bin) = slice.first() else {
             continue;
         };
         let bin = normalize_cmd_basename(raw_bin);
@@ -1104,29 +1129,237 @@ pub fn is_destructive_infra_or_sql_command(command: &str) -> Option<&'static str
         }
         // Skip global options (including two-token `--flag value` options such as `-n prod` or
         // `-chdir infra`) to locate the true subcommand.
+        let mut idx = 1usize;
         let mut sub: Option<String> = None;
-        while let Some(tok) = tokens.next() {
+        while idx < slice.len() {
+            let tok = slice[idx].as_str();
+            idx += 1;
             if tok == "--" {
-                sub = tokens.next().map(str::to_ascii_lowercase);
+                sub = slice.get(idx).map(|s| s.to_ascii_lowercase());
+                idx = idx.saturating_add(1);
                 break;
             }
             if tok.starts_with('-') {
-                if !tok.contains('=') && infra_flag_takes_value(bin.as_str(), tok) {
-                    tokens.next();
+                if !tok.contains('=') && infra_flag_takes_value(bin.as_str(), tok) && idx < slice.len() {
+                    idx += 1;
                 }
                 continue;
             }
             sub = Some(tok.to_ascii_lowercase());
             break;
         }
+        let rest = slice.get(idx..).unwrap_or(&[]);
         match (bin.as_str(), sub.as_deref()) {
             ("terraform" | "tofu", Some("destroy")) => return Some("`terraform destroy`"),
+            ("terraform" | "tofu", Some("apply"))
+                if rest.iter().any(|a| {
+                    let al = a.to_ascii_lowercase();
+                    al == "-destroy" || al == "--destroy"
+                }) =>
+            {
+                return Some("`terraform apply -destroy`");
+            }
             ("kubectl", Some("delete")) => return Some("`kubectl delete`"),
             ("helm", Some("uninstall" | "delete")) => return Some("`helm uninstall/delete`"),
             _ => {}
         }
     }
     None
+}
+
+fn strip_sudo_or_doas(tokens: &[String]) -> &[String] {
+    let Some(first) = tokens.first() else {
+        return tokens;
+    };
+    let bin = normalize_cmd_basename(first);
+    if bin != "sudo" && bin != "doas" {
+        return tokens;
+    }
+    let mut idx = 1usize;
+    while idx < tokens.len() {
+        let flag = tokens[idx].as_str();
+        if flag == "--" {
+            idx += 1;
+            break;
+        }
+        if flag.starts_with('-') {
+            let takes_val = !flag.contains('=')
+                && if bin == "sudo" {
+                    matches!(
+                        flag,
+                        "-u" | "-g"
+                            | "-h"
+                            | "-p"
+                            | "-C"
+                            | "-D"
+                            | "-R"
+                            | "-T"
+                            | "-U"
+                            | "--user"
+                            | "--group"
+                            | "--host"
+                            | "--prompt"
+                            | "--chdir"
+                            | "--chroot"
+                            | "--command-timeout"
+                            | "--other-user"
+                    )
+                } else {
+                    matches!(flag, "-u" | "-C")
+                };
+            idx += 1;
+            if takes_val && idx < tokens.len() {
+                idx += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    &tokens[idx..]
+}
+
+pub(crate) fn extract_inline_command_substitutions(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            let start = i + 2;
+            let mut j = start;
+            let mut depth = 1usize;
+            let mut inner_single = false;
+            let mut inner_double = false;
+            while j < bytes.len() && depth > 0 {
+                let c = bytes[j];
+                if inner_single {
+                    if c == b'\'' {
+                        inner_single = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if c == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if inner_double {
+                    if c == b'"' {
+                        inner_double = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                match c {
+                    b'\'' => inner_single = true,
+                    b'"' => inner_double = true,
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0 && j > start {
+                let body = input[start..j - 1].trim();
+                if !body.is_empty() {
+                    out.push(body.to_string());
+                }
+            }
+            i = j;
+            continue;
+        }
+        if b == b'`' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'`' {
+                    let body = input[start..j].trim();
+                    if !body.is_empty() {
+                        out.push(body.to_string());
+                    }
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+impl ApprovalRules {
+    /// Returns `true` when `command` (or its explicit `cwd`) references any path matching
+    /// `self.hidden_paths`, preventing auto-allow of read-only `bash` commands (e.g. `rg . .env`,
+    /// `ls secrets/`, `diff Cargo.toml .env`) without explicit user approval.
+    fn bash_command_touches_hidden_path(&self, command: &str, cwd: Option<&str>) -> bool {
+        if self.hidden_paths.is_empty() {
+            return false;
+        }
+        let matches_hidden = |candidate: &str| -> bool {
+            let cleaned = candidate
+                .trim()
+                .trim_matches(['"', '\'', '`', '(', ')', '{', '}', ',', ';']);
+            if cleaned.is_empty() {
+                return false;
+            }
+            let rel = cleaned.trim_start_matches("./").trim_start_matches(".\\");
+            if rel.is_empty() {
+                return false;
+            }
+            self.hidden_paths
+                .iter()
+                .any(|rule| crate::path_rules::path_matches_rule(rel, rule))
+        };
+        if let Some(dir) = cwd
+            && matches_hidden(dir)
+        {
+            return true;
+        }
+        let (segments, _) = split_shell_segments_checked(command);
+        for seg in segments {
+            let tokens = shell_split_unquote_for_deny(&seg);
+            for tok in tokens {
+                if matches_hidden(&tok) {
+                    return true;
+                }
+                if let Some((_, rhs)) = tok.split_once('=')
+                    && matches_hidden(rhs)
+                {
+                    return true;
+                }
+                // Check `@path` syntax (e.g. `curl -d @.env`) and leading redirections (`<.env`).
+                let stripped = tok.trim_start_matches(['@', '<', '>']);
+                if stripped.len() < tok.len() && matches_hidden(stripped) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 fn contains_sql_phrase(lower: &str, phrase: &str) -> bool {
@@ -1185,14 +1418,6 @@ fn infra_flag_takes_value(bin: &str, flag: &str) -> bool {
         ),
         _ => false,
     }
-}
-
-fn split_shell_segments_simple(cmd: &str) -> Vec<&str> {
-    cmd.split([';', '\n', '|'])
-        .flat_map(|part| part.split("&&"))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect()
 }
 
 fn is_bg_job_management_parsed(val: &Value) -> bool {
@@ -8377,5 +8602,46 @@ mod tests {
             suggest_command_prefix("npx prettier --check .").as_deref(),
             Some("npx prettier")
         );
+    }
+
+    #[test]
+    fn destructive_infra_sql_handles_quoting_wrappers_apply_destroy_and_hidden_bash() {
+        for cmd in [
+            "kubectl 'delete' pod api",
+            "env kubectl delete pod api",
+            "timeout 60 helm uninstall prod",
+            "terraform apply -destroy -auto-approve",
+            "tofu apply --destroy",
+            "bash -c 'terraform destroy'",
+            "echo $(kubectl delete svc foo)",
+            "psql -c \"DR\"\"OP TABLE users\"",
+        ] {
+            assert!(
+                is_destructive_infra_or_sql_command(cmd).is_some(),
+                "expected destructive infra/SQL detection for `{cmd}`"
+            );
+        }
+
+        // `bash:unsandboxed` must never produce a session-approval key.
+        assert_eq!(
+            session_tool_approval_key(crate::SANDBOX_RETRY_TOOL_NAME, r#"{"command":"ls"}"#),
+            ""
+        );
+
+        // Read-only bash commands targeting `hidden_paths` must prompt (`Ask`) rather than auto-allow.
+        let rules = ApprovalRules {
+            hidden_paths: vec![".env".into(), "secrets/".into()],
+            ..Default::default()
+        };
+        for cmd in ["rg . .env", "diff Cargo.toml .env", "ls secrets/"] {
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &args, ApprovalPolicy::Commands, None, &[], &[], false),
+                    ApprovalDecision::Ask
+                ),
+                "expected Ask when hidden path is referenced by `{cmd}`"
+            );
+        }
     }
 }

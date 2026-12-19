@@ -1373,7 +1373,7 @@ pub(super) async fn spawn_acp_turn(
         next_client_req_id.clone(),
         cancelled.clone(),
     );
-    let sink = Arc::new(sink);
+    let sink = Arc::new(sink.with_path_rules(sess.config.permissions.path_boundary_rules()));
 
     let mut chat_clone = sess.chat.clone();
     let sid = session_id.to_string();

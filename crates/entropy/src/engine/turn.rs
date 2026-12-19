@@ -2756,14 +2756,13 @@ async fn run_turn_inner(
                         // One-shot "Retry outside sandbox" approval when OS sandbox restrictions
                         // blocked a `bash` command in an interactive session. Never inherits
                         // `ApprovalPolicy::Never`, session auto-allow, or prefix allowlists.
-                        if call.name == "bash"
+                        let sandbox_denied = call.name == "bash"
+                            && cfg.workspace.take_sandbox_denied_for_call(&call.id);
+                        if sandbox_denied
                             && !cfg.non_interactive
                             && !*stopped.borrow()
                             && cfg.workspace.is_bash_sandboxed()
                             && cfg.workspace.can_retry_bash_unsandboxed()
-                            && out.contains(
-                                "\n[sandbox] Command failed due to OS sandbox restrictions",
-                            )
                         {
                             let cmd = crate::approval::extract_bash_command(&call.arguments);
                             let is_bg_ctrl = crate::wire::parse_tool_args_object(&call.arguments)
@@ -3510,6 +3509,26 @@ async fn apply_subagent_worktree_patch(
                 escaped.join(", ")
             ),
         ));
+    }
+    let path_rules = cfg.workspace.path_rules();
+    if !path_rules.is_empty() && !touched.is_empty() {
+        let roots = [ws_canon.clone()];
+        let mut blocked_rules: Vec<String> = Vec::new();
+        for rel in &touched {
+            let target = ws_canon.join(rel);
+            if let Some(rule) = path_rules.matching_write_protected_rule(&target, &roots) {
+                blocked_rules.push(format!("{rel} (`{rule}`)"));
+            }
+        }
+        if !blocked_rules.is_empty() {
+            return Ok((
+                cfg,
+                format!(
+                    "Error: refusing to apply worktree patch `{raw_patch}` because it modifies protected/hidden path(s): {}.",
+                    blocked_rules.join(", ")
+                ),
+            ));
+        }
     }
     if !touched.is_empty() {
         let touched_for_ckpt = touched.clone();

@@ -127,7 +127,10 @@ pub use mcp::{
     RegisteredClient, authorize_mcp_oauth, discover_oauth_metadata, generate_pkce_pair,
     load_or_refresh_stored_token, refresh_oauth_token, register_oauth_client,
 };
-pub use mentions::{expand_special_at_mentions, has_special_at_mentions, is_safe_git_ref};
+pub use mentions::{
+    expand_special_at_mentions, expand_special_at_mentions_with_rules, has_special_at_mentions,
+    is_safe_git_ref,
+};
 pub use models::{
     BUILTIN_PROVIDERS, CacheWarmingMode, ModelInfo, ModelLoadStatus, ModelPricing, ProviderPreset,
     ReasoningEffort, ReasoningSummary, RequestOverrides, WireProtocol, completions_url,
@@ -149,7 +152,8 @@ pub use prompt::{
 };
 pub use sandbox::{
     LandlockPolicy, LinuxSandboxBackend, SandboxMode, SandboxedShellRunner,
-    build_linux_landlock_policy, expand_sandbox_path, is_sandbox_denial_output,
+    build_linux_landlock_policy, build_linux_landlock_policy_with_rules, expand_sandbox_path,
+    is_sandbox_denial_output,
 };
 pub use secrets::{
     MIN_MASKABLE_SECRET_LEN, PROVIDER_SECRET_ENV_VARS, SecretMasker, StreamingSecretMasker,

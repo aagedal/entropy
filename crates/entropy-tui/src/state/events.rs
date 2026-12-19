@@ -8,7 +8,7 @@ use serde_json::json;
 use super::{
     ActiveSubagent, AppState, BashCommandStatus, MAX_PERSISTED_CHECKPOINTS,
     MAX_SUBAGENT_STEP_OUTPUT_BYTES, Overlay, PendingApproval, SubagentStep, TrackedBashCommand,
-    TuiEvent, compute_approval_diff_preview, filtered_models, truncate_inline,
+    TuiEvent, compute_approval_diff_preview_with_rules, filtered_models, truncate_inline,
 };
 
 /// Maximum rolling live/retained output retained per tracked foreground bash command (64 KiB).
@@ -243,8 +243,13 @@ impl AppState {
                     }
                 }
                 HarnessEvent::Approval { chat, call, name, arguments } if chat == self.chat.id => {
-                    let diff_preview =
-                        compute_approval_diff_preview(&self.workspace_root, &name, &arguments);
+                    let path_rules = self.config.permissions.path_boundary_rules();
+                    let diff_preview = compute_approval_diff_preview_with_rules(
+                        &self.workspace_root,
+                        &name,
+                        &arguments,
+                        Some(&path_rules),
+                    );
                     self.pending_approval = Some(PendingApproval::new(
                         chat,
                         call,

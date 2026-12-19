@@ -239,6 +239,9 @@ impl Drop for SecretNeedle {
 #[derive(Clone, Default)]
 pub struct SecretMasker {
     needles: Vec<SecretNeedle>,
+    /// Long needles (> 512 bytes) retained for linear fallback when Aho-Corasick retries with
+    /// shorter needles, so oversized single-line secrets (e.g. JWTs) are never silently dropped.
+    overflow_needles: Vec<SecretNeedle>,
     automaton: Option<AhoCorasick>,
     min_needle_len: usize,
     max_needle_len: usize,
@@ -248,6 +251,7 @@ impl std::fmt::Debug for SecretMasker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SecretMasker")
             .field("needle_count", &self.needles.len())
+            .field("overflow_needle_count", &self.overflow_needles.len())
             .field("automaton_ready", &self.automaton.is_some())
             .field("min_needle_len", &self.min_needle_len)
             .field("max_needle_len", &self.max_needle_len)
@@ -289,6 +293,7 @@ impl SecretMasker {
                 .then_with(|| a.marker.cmp(&b.marker))
         });
         needles.dedup_by(|a, b| a.needle == b.needle);
+        let mut overflow_needles: Vec<SecretNeedle> = Vec::new();
         let automaton = if needles.is_empty() {
             None
         } else {
@@ -303,17 +308,15 @@ impl SecretMasker {
                         needle_count = needles.len(),
                         "Aho-Corasick build for secret needles failed; retrying with shorter needles"
                     );
-                    let short_needles: Vec<SecretNeedle> = needles
-                        .iter()
-                        .filter(|n| n.needle.len() <= 512)
-                        .cloned()
-                        .collect();
+                    let (short_needles, long_needles): (Vec<SecretNeedle>, Vec<SecretNeedle>) =
+                        needles.iter().cloned().partition(|n| n.needle.len() <= 512);
                     match AhoCorasick::builder()
                         .match_kind(MatchKind::LeftmostLongest)
                         .build(short_needles.iter().map(|n| n.needle.as_str()))
                     {
                         Ok(ac) => {
                             needles = short_needles;
+                            overflow_needles = long_needles;
                             Some(ac)
                         }
                         Err(fallback_err) => {
@@ -328,10 +331,21 @@ impl SecretMasker {
                 }
             }
         };
-        let min_needle_len = needles.iter().map(|n| n.needle.len()).min().unwrap_or(0);
-        let max_needle_len = needles.first().map_or(0, |n| n.needle.len());
+        let min_needle_len = needles
+            .iter()
+            .chain(overflow_needles.iter())
+            .map(|n| n.needle.len())
+            .min()
+            .unwrap_or(0);
+        let max_needle_len = needles
+            .iter()
+            .chain(overflow_needles.iter())
+            .map(|n| n.needle.len())
+            .max()
+            .unwrap_or(0);
         Self {
             needles,
+            overflow_needles,
             automaton,
             min_needle_len,
             max_needle_len,
@@ -378,7 +392,7 @@ impl SecretMasker {
 
     /// Returns `true` when no maskable secrets are registered (zero-overhead fast path).
     pub fn is_empty(&self) -> bool {
-        self.needles.is_empty()
+        self.needles.is_empty() && self.overflow_needles.is_empty()
     }
 
     /// Maximum byte length among all registered needles (0 when empty).
@@ -389,36 +403,45 @@ impl SecretMasker {
     /// Masks any registered secret needles in `text`, returning `Cow::Borrowed` with zero
     /// allocations when nothing matches.
     pub fn mask<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        if self.needles.is_empty() || text.len() < self.min_needle_len {
+        if self.is_empty() || text.len() < self.min_needle_len {
             return Cow::Borrowed(text);
         }
         let Some(ac) = self.automaton.as_ref() else {
-            return self.mask_linear(text);
+            return Self::mask_linear_with(&self.needles, text);
         };
-        let mut matches = ac.find_iter(text);
+        // Apply overflow (> 512 B) linear needles first so longer needles still win over shorter
+        // substrings in the automaton.
+        let stage1: Cow<'a, str> = if self.overflow_needles.is_empty() {
+            Cow::Borrowed(text)
+        } else {
+            Self::mask_linear_with(&self.overflow_needles, text)
+        };
+        let mut matches = ac.find_iter(stage1.as_ref());
         let Some(first) = matches.next() else {
-            return Cow::Borrowed(text);
+            return stage1;
         };
-        let mut out = String::with_capacity(text.len() + 32);
+        let src = stage1.as_ref();
+        let mut out = String::with_capacity(src.len() + 32);
         let mut cursor = 0usize;
         for m in std::iter::once(first).chain(matches) {
-            out.push_str(&text[cursor..m.start()]);
+            out.push_str(&src[cursor..m.start()]);
             out.push_str(&self.needles[m.pattern().as_usize()].marker);
             cursor = m.end();
         }
-        out.push_str(&text[cursor..]);
+        out.push_str(&src[cursor..]);
         Cow::Owned(out)
     }
 
-    /// Fail-closed linear fallback used only if Aho-Corasick automaton compilation failed.
-    /// Needles are already sorted longest-first, preserving leftmost-longest matching semantics.
-    fn mask_linear<'a>(&self, text: &'a str) -> Cow<'a, str> {
+    /// Fail-closed linear fallback used when Aho-Corasick automaton compilation failed or for
+    /// overflow (> 512 B) needles. Needles are sorted longest-first, preserving leftmost-longest
+    /// matching semantics.
+    fn mask_linear_with<'a>(needles: &[SecretNeedle], text: &'a str) -> Cow<'a, str> {
         let mut out: Option<String> = None;
         let mut cursor = 0usize;
         while cursor < text.len() {
             let rest = &text[cursor..];
             let mut best: Option<(usize, usize, &str)> = None;
-            for entry in &self.needles {
+            for entry in needles {
                 if let Some(rel) = rest.find(entry.needle.as_str()) {
                     let abs = cursor + rel;
                     let len = entry.needle.len();

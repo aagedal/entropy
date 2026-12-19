@@ -754,6 +754,9 @@ pub struct Workspace {
     /// Lazily cached tool schemas so every tool call can reuse parameter schemas without
     /// rebuilding the full OpenAI tool definitions JSON array.
     cached_defs: OnceLock<Vec<Value>>,
+    /// Call IDs of sandboxed `bash` runs that failed due to OS sandbox restrictions, tracked
+    /// structurally so stdout cannot spoof one-shot `bash:unsandboxed` retry prompts.
+    sandbox_denied_calls: Mutex<HashSet<String>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -810,6 +813,7 @@ impl Workspace {
             bash_only: false,
             max_bash_timeout: MAX_TIMEOUT,
             cached_defs: OnceLock::new(),
+            sandbox_denied_calls: Mutex::new(HashSet::new()),
         })
     }
 
@@ -943,6 +947,23 @@ impl Workspace {
     /// Returns `true` when an unsandboxed fallback runner is configured for explicit one-shot retry.
     pub fn can_retry_bash_unsandboxed(&self) -> bool {
         self.unsandboxed_runner.is_some()
+    }
+
+    /// Consumes and returns whether the sandboxed `bash` execution for `call_id` failed due to OS
+    /// sandbox restrictions. Tracked structurally rather than by scanning stdout text.
+    pub(crate) fn take_sandbox_denied_for_call(&self, call_id: &str) -> bool {
+        if call_id.is_empty() {
+            return false;
+        }
+        self.sandbox_denied_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(call_id)
+    }
+
+    /// Returns the workspace's configured [`crate::path_rules::PathBoundaryRules`].
+    pub fn path_rules(&self) -> &crate::path_rules::PathBoundaryRules {
+        &self.resolver.path_rules
     }
 
     /// Grants strictly read-only `read` access to specific files outside the workspace folders
@@ -1387,7 +1408,10 @@ impl Workspace {
             }
             "write" if self.edits => self.write(&args).await,
             "edit" if self.edits => self.edit(&args).await,
-            "bash" if self.runner.is_some() => self.bash(&args, cancel.clone(), on_output).await,
+            "bash" if self.runner.is_some() => {
+                self.bash_for_call(call_id, &args, cancel.clone(), on_output)
+                    .await
+            }
             _ => Err(format!("there is no tool called `{name}` here")),
         };
         match result {
@@ -1496,7 +1520,10 @@ impl Workspace {
             Ok(Value::Object(map)) => Value::Object(map),
             _ => return format!("Error: the arguments aren't a JSON object: {}", clip(arguments, 200)),
         };
-        match self.bash_with_runner(runner, &args, cancel, on_output).await {
+        match self
+            .bash_with_runner(None, runner, &args, cancel, on_output)
+            .await
+        {
             Ok(mut text) => {
                 if let Some(cap) = max_inline_chars {
                     let cap = super::effective_tool_inline_cap("bash", cap);
@@ -3512,8 +3539,9 @@ impl Workspace {
         Ok(summary)
     }
 
-    async fn bash(
+    async fn bash_for_call(
         &self,
+        call_id: &str,
         args: &Value,
         cancel: watch::Receiver<bool>,
         on_output: Option<OutputCallback>,
@@ -3522,11 +3550,20 @@ impl Workspace {
             .runner
             .as_ref()
             .ok_or("commands are turned off for this project")?;
-        self.bash_with_runner(runner, args, cancel, on_output).await
+        let tracked_id = (!call_id.is_empty()).then_some(call_id);
+        if let Some(id) = tracked_id {
+            self.sandbox_denied_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+        }
+        self.bash_with_runner(tracked_id, runner, args, cancel, on_output)
+            .await
     }
 
     async fn bash_with_runner(
         &self,
+        call_id: Option<&str>,
         runner: &Arc<dyn CommandRunner>,
         args: &Value,
         cancel: watch::Receiver<bool>,
@@ -3671,6 +3708,12 @@ impl Workspace {
                         && super::bash_output_has_failure_footer(&formatted)
                         && crate::sandbox::is_sandbox_denial_output(&formatted)
                     {
+                        if let Some(id) = call_id {
+                            self.sandbox_denied_calls
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(id.to_string());
+                        }
                         formatted.push_str(
                             "\n[sandbox] Command failed due to OS sandbox restrictions (writes are limited to workspace/temp and sensitive/hidden paths are blocked). Do not retry the same command in a loop; explain what outside access is needed so the user can explicitly grant or run it outside the sandbox.",
                         );
@@ -3829,6 +3872,12 @@ impl Workspace {
             && super::bash_output_has_failure_footer(&formatted)
             && crate::sandbox::is_sandbox_denial_output(&formatted)
         {
+            if let Some(id) = call_id {
+                self.sandbox_denied_calls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.to_string());
+            }
             formatted.push_str(
                 "\n[sandbox] Command failed due to OS sandbox restrictions (writes are limited to workspace/temp and sensitive/hidden paths are blocked). Do not retry the same command in a loop; explain what outside access is needed so the user can explicitly grant or run it outside the sandbox.",
             );

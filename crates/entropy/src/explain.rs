@@ -61,6 +61,10 @@ impl CommandExplanation {
 
 /// Produces a deterministic plain-English explanation of `command`.
 pub fn explain_shell_command(command: &str) -> CommandExplanation {
+    explain_shell_command_inner(command, 0)
+}
+
+fn explain_shell_command_inner(command: &str, depth: usize) -> CommandExplanation {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return CommandExplanation {
@@ -85,7 +89,8 @@ pub fn explain_shell_command(command: &str) -> CommandExplanation {
         let prefix = match op {
             Some("&&") => "Then (if previous succeeds): ",
             Some("||") => "Otherwise (if previous fails): ",
-            Some("|") => "Pipe output into: ",
+            Some("|") | Some("|&") => "Pipe output into: ",
+            Some("&") => "In background / concurrently: ",
             Some(";") => "Next: ",
             _ => "",
         };
@@ -102,12 +107,46 @@ pub fn explain_shell_command(command: &str) -> CommandExplanation {
         steps.push(format!("{prefix}{desc}"));
     }
 
-    if trimmed.contains("$( ") || trimmed.contains("$(") || trimmed.contains('`') {
-        warnings.push("Contains command substitution (`$(...)` or backticks).".into());
+    if let Some(reason) = crate::approval::is_destructive_infra_or_sql_command(trimmed) {
+        risk = CommandRisk::High;
+        let w = format!("Contains destructive operation ({reason}).");
+        if !warnings.iter().any(|existing| {
+            existing.contains("DROP")
+                || existing.contains("destroy")
+                || existing.contains("delete")
+                || existing.contains("uninstall")
+        }) && !warnings.contains(&w)
+        {
+            warnings.push(w);
+        }
+    }
+
+    let sub_cmds = crate::approval::extract_inline_command_substitutions(trimmed);
+    if !sub_cmds.is_empty() || trimmed.contains("$(") || trimmed.contains('`') {
+        let w = "Contains command substitution (`$(...)` or backticks).".to_string();
+        if !warnings.contains(&w) {
+            warnings.push(w);
+        }
         risk = risk.max(CommandRisk::Medium);
+        if depth < 2 {
+            for sub in sub_cmds {
+                let inner = explain_shell_command_inner(&sub, depth + 1);
+                if inner.risk > risk {
+                    risk = inner.risk;
+                }
+                for iw in inner.warnings {
+                    if !warnings.contains(&iw) {
+                        warnings.push(iw);
+                    }
+                }
+            }
+        }
     }
     if piped_to_shell {
-        warnings.push("Pipes remote or generated output directly into a shell interpreter.".into());
+        let w = "Pipes remote or generated output directly into a shell interpreter.".to_string();
+        if !warnings.contains(&w) {
+            warnings.push(w);
+        }
         risk = CommandRisk::High;
     }
 
@@ -130,30 +169,223 @@ pub fn explain_shell_command(command: &str) -> CommandExplanation {
     }
 }
 
-fn has_pipe_to_shell(segments: &[(Option<&'static str>, String)]) -> bool {
-    for (op, seg) in segments {
-        if *op != Some("|") {
+/// Tokenizes a single shell segment respecting quotes and escapes, returning `(value, was_quoted)`
+/// so unquoted redirection operators (`>`, `>>`, `1>file`, `&>out`) are distinguished from quoted
+/// literal arguments like `echo "a > b"`.
+fn tokenize_segment_quote_aware(seg: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_quoted = false;
+    let mut has_token = false;
+    let bytes = seg.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            let ch = seg[i..].chars().next().unwrap();
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            i += ch.len_utf8();
             continue;
         }
-        let mut iter = seg
-            .split_whitespace()
-            .skip_while(|t| t.contains('=') && !t.starts_with('-'));
-        let Some(first) = iter.next() else {
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                let next_ch = seg[i + 1..].chars().next().unwrap();
+                cur.push(next_ch);
+                i += 1 + next_ch.len_utf8();
+                continue;
+            }
+            let ch = seg[i..].chars().next().unwrap();
+            if ch == '"' {
+                in_double = false;
+            } else {
+                cur.push(ch);
+            }
+            i += ch.len_utf8();
             continue;
-        };
-        let mut head = first.rsplit('/').next().unwrap_or(first).to_ascii_lowercase();
-        if head == "env" {
-            for tok in iter {
-                if tok.starts_with('-') || tok.contains('=') {
-                    continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                cur_quoted = true;
+                has_token = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                cur_quoted = true;
+                has_token = true;
+                i += 1;
+            }
+            b'\\' if i + 1 < bytes.len() => {
+                let next_ch = seg[i + 1..].chars().next().unwrap();
+                cur.push(next_ch);
+                has_token = true;
+                i += 1 + next_ch.len_utf8();
+            }
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                if has_token {
+                    out.push((std::mem::take(&mut cur), cur_quoted));
+                    cur_quoted = false;
+                    has_token = false;
                 }
-                head = tok.rsplit('/').next().unwrap_or(tok).to_ascii_lowercase();
-                break;
+                i += 1;
+            }
+            _ => {
+                let ch = seg[i..].chars().next().unwrap();
+                cur.push(ch);
+                has_token = true;
+                i += ch.len_utf8();
             }
         }
+    }
+    if has_token {
+        out.push((cur, cur_quoted));
+    }
+    out
+}
+
+fn strip_leading_wrappers_for_explain<'a>(
+    tokens: &'a [String],
+    via_priv: &mut Option<&'static str>,
+) -> &'a [String] {
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        // Skip env assignments `KEY=VALUE`.
+        if let Some((k, _)) = tok.split_once('=')
+            && !k.is_empty()
+            && !tok.starts_with('-')
+            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !k.as_bytes()[0].is_ascii_digit()
+        {
+            idx += 1;
+            continue;
+        }
+        let base = tok.rsplit('/').next().unwrap_or(tok).to_ascii_lowercase();
+        match base.as_str() {
+            "sudo" | "doas" => {
+                *via_priv = Some(if base == "doas" { "doas" } else { "sudo" });
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let flag = tokens[idx].as_str();
+                    idx += 1;
+                    if flag == "--" {
+                        break;
+                    }
+                    let takes_val = !flag.contains('=')
+                        && if base == "sudo" {
+                            matches!(
+                                flag,
+                                "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-T" | "-D"
+                                    | "-R" | "-U" | "--user" | "--group" | "--host" | "--prompt"
+                                    | "--chdir" | "--chroot"
+                            )
+                        } else {
+                            matches!(flag, "-u" | "-C")
+                        };
+                    if takes_val && idx < tokens.len() {
+                        idx += 1;
+                    }
+                }
+            }
+            "env" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let t = tokens[idx].as_str();
+                    if t == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if t.starts_with('-') {
+                        let takes_val = !t.contains('=')
+                            && matches!(
+                                t,
+                                "-u" | "-C" | "-S" | "-P" | "--unset" | "--chdir" | "--split-string"
+                            );
+                        idx += 1;
+                        if takes_val && idx < tokens.len() {
+                            idx += 1;
+                        }
+                    } else if t.contains('=') {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "command" | "nohup" | "time" | "exec" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let f = tokens[idx].as_str();
+                    idx += 1;
+                    if f == "--" {
+                        break;
+                    }
+                }
+            }
+            "nice" | "timeout" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let f = tokens[idx].as_str();
+                    idx += 1;
+                    if f == "--" {
+                        break;
+                    }
+                    if !f.contains('=') && matches!(f, "-n" | "-k" | "-s" | "--signal" | "--kill-after") && idx < tokens.len() {
+                        idx += 1;
+                    }
+                }
+                // `timeout` takes a positional duration argument before the command.
+                if base == "timeout" && idx < tokens.len() {
+                    idx += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    &tokens[idx..]
+}
+
+fn has_pipe_to_shell(segments: &[(Option<&'static str>, String)]) -> bool {
+    for (op, seg) in segments {
+        if !matches!(*op, Some("|") | Some("|&")) {
+            continue;
+        }
+        let cleaned: Vec<String> = tokenize_segment_quote_aware(seg)
+            .into_iter()
+            .map(|(t, _)| {
+                t.trim_start_matches(['(', '{', '!'])
+                    .trim_end_matches([')', '}'])
+                    .to_string()
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        let mut via_priv = None;
+        let unwrapped = strip_leading_wrappers_for_explain(&cleaned, &mut via_priv);
+        if via_priv.is_some() {
+            // Piped into `sudo`/`doas` running a shell or command.
+            if let Some(first) = unwrapped.first() {
+                let head = first.rsplit('/').next().unwrap_or(first).to_ascii_lowercase();
+                if matches!(head.as_str(), "sh" | "bash" | "zsh" | "fish" | "dash") {
+                    return true;
+                }
+            }
+            return true;
+        }
+        let Some(first) = unwrapped.first() else {
+            continue;
+        };
+        let head = first.rsplit('/').next().unwrap_or(first).to_ascii_lowercase();
         if matches!(
             head.as_str(),
-            "sh" | "bash" | "zsh" | "fish" | "dash" | "sudo"
+            "sh" | "bash" | "zsh" | "fish" | "dash" | "sudo" | "doas"
         ) {
             return true;
         }
@@ -161,7 +393,8 @@ fn has_pipe_to_shell(segments: &[(Option<&'static str>, String)]) -> bool {
     false
 }
 
-/// Splits a shell command on top-level `&&`, `||`, `|`, `;`, and newlines while respecting quotes.
+/// Splits a shell command on top-level `&&`, `||`, `|&`, `|`, `&`, `;`, and newlines while
+/// respecting quotes and keeping fd redirections (`2>&1`, `&>file`, `<&0`) intact.
 fn split_shell_segments(cmd: &str) -> Vec<(Option<&'static str>, String)> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -220,9 +453,28 @@ fn split_shell_segments(cmd: &str) -> Vec<(Option<&'static str>, String)> {
                 pending_op = Some("&&");
                 i += 2;
             }
+            b'&' => {
+                // Keep fd duplications (`2>&1`, `<&0`) and combined redirects (`&>file`, `&>>file`)
+                // attached to the current segment; split standalone background `&`.
+                let is_redirect_amp = cur.ends_with('>')
+                    || cur.ends_with('<')
+                    || (i + 1 < bytes.len() && bytes[i + 1] == b'>');
+                if is_redirect_amp {
+                    cur.push('&');
+                } else {
+                    out.push((pending_op, std::mem::take(&mut cur)));
+                    pending_op = Some("&");
+                }
+                i += 1;
+            }
             b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => {
                 out.push((pending_op, std::mem::take(&mut cur)));
                 pending_op = Some("||");
+                i += 2;
+            }
+            b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
+                out.push((pending_op, std::mem::take(&mut cur)));
+                pending_op = Some("|&");
                 i += 2;
             }
             b'|' => {
@@ -249,74 +501,118 @@ fn split_shell_segments(cmd: &str) -> Vec<(Option<&'static str>, String)> {
     out
 }
 
+/// Parses an unquoted output redirection operator (`>`, `>>`, `1>`, `2>>`, `&>`, `&>>`, `>|`)
+/// with optional attached target (`>/etc/crontab`, `>>.env`).
+fn parse_output_redirect(tok: &str) -> Option<(&'static str, Option<&str>)> {
+    let rest = if let Some(r) = tok.strip_prefix("&>") {
+        return Some(if let Some(r2) = r.strip_prefix('>') {
+            ("appending to", (!r2.is_empty()).then_some(r2))
+        } else {
+            ("overwriting", (!r.is_empty()).then_some(r))
+        });
+    } else {
+        tok.trim_start_matches(|c: char| c.is_ascii_digit())
+    };
+    if let Some(after) = rest.strip_prefix(">>") {
+        Some(("appending to", (!after.is_empty()).then_some(after)))
+    } else if let Some(after) = rest.strip_prefix(">|") {
+        Some(("overwriting", (!after.is_empty()).then_some(after)))
+    } else if let Some(after) = rest.strip_prefix('>') {
+        // Ignore fd duplication like `2>&1` / `>&2`.
+        if after.starts_with('&') {
+            None
+        } else {
+            Some(("overwriting", (!after.is_empty()).then_some(after)))
+        }
+    } else {
+        None
+    }
+}
+
 fn explain_single_segment(seg: &str) -> (String, CommandRisk, Vec<String>) {
     let mut warnings = Vec::new();
     let mut risk = CommandRisk::Low;
-    let tokens: Vec<&str> = seg.split_whitespace().collect();
-    if tokens.is_empty() {
+    let raw_tokens = tokenize_segment_quote_aware(seg);
+    if raw_tokens.is_empty() {
         return ("No-op".into(), CommandRisk::Low, warnings);
     }
 
-    // Check output redirection (`>`, `>>`) outside quotes.
+    // Extract unquoted output redirections (`>`, `>>`, `1>file`, `>/etc/crontab`, `&>out`)
+    // without false-positiving on quoted strings like `echo "a > b"`.
     let mut redirect_note = String::new();
-    for (idx, tok) in tokens.iter().enumerate() {
-        if (*tok == ">" || *tok == ">>") && idx + 1 < tokens.len() {
-            let target = tokens[idx + 1];
-            let mode = if *tok == ">>" { "appending to" } else { "overwriting" };
-            redirect_note = format!(" ({mode} `{target}`)");
-            if !target.starts_with("/dev/null") {
-                risk = risk.max(CommandRisk::Medium);
+    let mut cmd_tokens: Vec<String> = Vec::with_capacity(raw_tokens.len());
+    let mut i = 0usize;
+    while i < raw_tokens.len() {
+        let (ref tok, quoted) = raw_tokens[i];
+        if !quoted
+            && let Some((mode, attached_target)) = parse_output_redirect(tok)
+        {
+            let target = if let Some(t) = attached_target {
+                Some(t)
+            } else if i + 1 < raw_tokens.len() {
+                i += 1;
+                Some(raw_tokens[i].0.as_str())
+            } else {
+                None
+            };
+            if let Some(target) = target {
+                redirect_note = format!(" ({mode} `{target}`)");
+                if !target.starts_with("/dev/null") {
+                    risk = risk.max(CommandRisk::Medium);
+                }
             }
+            i += 1;
+            continue;
         }
+        let cleaned = if quoted {
+            tok.clone()
+        } else {
+            tok.trim_start_matches(['(', '{', '!'])
+                .trim_end_matches([')', '}'])
+                .to_string()
+        };
+        if !cleaned.is_empty() {
+            cmd_tokens.push(cleaned);
+        }
+        i += 1;
     }
 
-    // Skip leading env assignments (`FOO=bar`) and note `sudo`.
-    let mut idx = 0usize;
-    let mut env_count = 0usize;
-    while idx < tokens.len()
-        && tokens[idx].contains('=')
-        && !tokens[idx].starts_with('-')
-        && tokens[idx].split_once('=').is_some_and(|(k, _)| {
-            !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    if cmd_tokens.is_empty() {
+        return ("No-op".into(), risk, warnings);
+    }
+
+    let env_count = cmd_tokens
+        .iter()
+        .take_while(|t| {
+            t.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty()
+                    && !t.starts_with('-')
+                    && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && !k.as_bytes()[0].is_ascii_digit()
+            })
         })
-    {
-        env_count += 1;
-        idx += 1;
-    }
+        .count();
 
-    let mut via_sudo = false;
-    if idx < tokens.len() && tokens[idx] == "sudo" {
-        via_sudo = true;
+    let mut via_priv: Option<&'static str> = None;
+    let unwrapped = strip_leading_wrappers_for_explain(&cmd_tokens, &mut via_priv);
+    if let Some(priv_tool) = via_priv {
         risk = CommandRisk::High;
-        warnings.push("Runs with elevated privileges (`sudo`).".into());
-        idx += 1;
-        while idx < tokens.len() && tokens[idx].starts_with('-') {
-            let flag = tokens[idx];
-            idx += 1;
-            if flag == "--" {
-                break;
-            }
-            if matches!(flag, "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-T" | "-D")
-                && idx < tokens.len()
-            {
-                idx += 1;
-            }
-        }
+        warnings.push(format!("Runs with elevated privileges (`{priv_tool}`)."));
     }
 
-    if idx >= tokens.len() {
+    if unwrapped.is_empty() {
         return (
             format!("Set {env_count} shell environment variable(s)"),
-            CommandRisk::Low,
+            risk,
             warnings,
         );
     }
 
-    let raw_bin = tokens[idx];
+    let raw_bin = unwrapped[0].as_str();
     let bin = raw_bin.rsplit('/').next().unwrap_or(raw_bin);
-    let args = &tokens[idx + 1..];
+    let args: Vec<&str> = unwrapped[1..].iter().map(String::as_str).collect();
     let rest_str = args.join(" ");
-    let lower_seg = seg.to_ascii_lowercase();
+    let lower_seg = cmd_tokens.join(" ").to_ascii_lowercase();
 
     if lower_seg.contains("drop table")
         || lower_seg.contains("drop database")
@@ -332,15 +628,20 @@ fn explain_single_segment(seg: &str) -> (String, CommandRisk, Vec<String>) {
         "cat" | "head" | "tail" | "less" | "bat" => format!("Display file contents with `{bin}` ({rest_str})"),
         "grep" | "rg" | "ag" | "ack" => format!("Search text with `{bin}` ({rest_str})"),
         "find" | "fd" => {
-            if args.iter().any(|a| *a == "-delete" || *a == "-exec") {
+            if args.iter().any(|a| matches!(*a, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir")) {
                 risk = risk.max(CommandRisk::High);
                 warnings.push("`find` runs `-delete` or `-exec` across matching paths.".into());
             }
             format!("Find files matching criteria ({rest_str})")
         }
         "rm" => {
-            let recursive = args.iter().any(|a| a.starts_with('-') && (a.contains('r') || a.contains('R')));
-            let forced = args.iter().any(|a| a.starts_with('-') && a.contains('f'));
+            let recursive = args.iter().any(|a| {
+                (a.starts_with('-') && !a.starts_with("--") && (a.contains('r') || a.contains('R')))
+                    || *a == "--recursive"
+            });
+            let forced = args.iter().any(|a| {
+                (a.starts_with('-') && !a.starts_with("--") && a.contains('f')) || *a == "--force"
+            });
             risk = if recursive || forced { CommandRisk::High } else { CommandRisk::Medium };
             if recursive {
                 warnings.push("Recursively deletes files and directories (`rm -r`).".into());
@@ -366,8 +667,8 @@ fn explain_single_segment(seg: &str) -> (String, CommandRisk, Vec<String>) {
             warnings.push(format!("Changes file permissions/ownership (`{bin}`)."));
             format!("Change permissions/ownership: `{bin} {rest_str}`")
         }
-        "git" => explain_git(args, &mut risk, &mut warnings),
-        "cargo" => explain_cargo(args, &mut risk, &mut warnings),
+        "git" => explain_git(&args, &mut risk, &mut warnings),
+        "cargo" => explain_cargo(&args, &mut risk, &mut warnings),
         "npm" | "pnpm" | "yarn" | "bun" => {
             let sub = args.first().copied().unwrap_or("");
             if matches!(sub, "install" | "i" | "add" | "remove" | "uninstall" | "publish") {
@@ -391,15 +692,24 @@ fn explain_single_segment(seg: &str) -> (String, CommandRisk, Vec<String>) {
             risk = risk.max(CommandRisk::Medium);
             let mutating_http = args.iter().any(|a| {
                 matches!(*a, "-X" | "--request" | "-d" | "--data" | "--data-raw" | "-F" | "--form")
+                    || a.starts_with("-d")
+                    || a.starts_with("--data=")
             });
             if mutating_http {
                 warnings.push(format!("Sends HTTP data/mutation request via `{bin}`."));
             }
             format!("Make network HTTP request with `{bin}` ({rest_str})")
         }
-        "kubectl" | "helm" | "terraform" | "docker" => {
-            let sub = args.first().copied().unwrap_or("");
-            if matches!(sub, "delete" | "destroy" | "apply" | "uninstall" | "rm" | "rmi" | "prune") {
+        "kubectl" | "helm" | "terraform" | "tofu" | "docker" => {
+            let (sub, sub_rest) = find_infra_subcommand(bin, &args);
+            let is_tf_apply_destroy = matches!(bin, "terraform" | "tofu")
+                && sub == "apply"
+                && sub_rest
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case("-destroy") || a.eq_ignore_ascii_case("--destroy"));
+            if is_tf_apply_destroy
+                || matches!(sub, "delete" | "destroy" | "apply" | "uninstall" | "rm" | "rmi" | "prune")
+            {
                 risk = CommandRisk::High;
                 warnings.push(format!("Mutates or destroys infrastructure state (`{bin} {sub}`)."));
             } else if matches!(sub, "exec" | "run") {
@@ -408,7 +718,7 @@ fn explain_single_segment(seg: &str) -> (String, CommandRisk, Vec<String>) {
             format!("Run infrastructure command `{bin} {rest_str}`")
         }
         "sed" | "perl" => {
-            if args.iter().any(|a| a.starts_with("-i")) {
+            if args.iter().any(|a| a.starts_with("-i") || a.starts_with("--in-place")) {
                 risk = risk.max(CommandRisk::Medium);
                 warnings.push(format!("Edits files in place (`{bin} -i`)."));
             }
@@ -424,8 +734,8 @@ fn explain_single_segment(seg: &str) -> (String, CommandRisk, Vec<String>) {
         _ => format!("Run `{bin}`{}", if rest_str.is_empty() { String::new() } else { format!(" ({rest_str})") }),
     };
 
-    if via_sudo {
-        desc = format!("As root (`sudo`): {desc}");
+    if let Some(priv_tool) = via_priv {
+        desc = format!("As root (`{priv_tool}`): {desc}");
     }
     if !redirect_note.is_empty() {
         desc.push_str(&redirect_note);
@@ -433,23 +743,81 @@ fn explain_single_segment(seg: &str) -> (String, CommandRisk, Vec<String>) {
     (desc, risk, warnings)
 }
 
+fn find_infra_subcommand<'a>(bin: &str, args: &'a [&'a str]) -> (&'a str, &'a [&'a str]) {
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i];
+        i += 1;
+        if tok == "--" {
+            return match args.get(i) {
+                Some(&sub) => (sub, &args[i + 1..]),
+                None => ("", &[]),
+            };
+        }
+        if tok.starts_with('-') {
+            let takes_val = !tok.contains('=')
+                && match bin {
+                    "terraform" | "tofu" => tok == "-chdir",
+                    "kubectl" => matches!(
+                        tok,
+                        "-n" | "--namespace" | "--context" | "--cluster" | "--user"
+                            | "--kubeconfig" | "-s" | "--server" | "--token" | "--as"
+                            | "--as-group" | "--as-uid" | "-v" | "--v"
+                    ),
+                    "helm" => matches!(
+                        tok,
+                        "-n" | "--namespace" | "--kube-context" | "--kubeconfig"
+                            | "--kube-apiserver"
+                    ),
+                    "docker" => matches!(tok, "-H" | "--host" | "-c" | "--context" | "--config"),
+                    _ => false,
+                };
+            if takes_val && i < args.len() {
+                i += 1;
+            }
+            continue;
+        }
+        return (tok, &args[i..]);
+    }
+    ("", &[])
+}
+
 fn explain_git(args: &[&str], risk: &mut CommandRisk, warnings: &mut Vec<String>) -> String {
-    let sub = args.first().copied().unwrap_or("");
-    let rest = if args.len() > 1 { args[1..].join(" ") } else { String::new() };
+    // Skip Git global options (`-C <dir>`, `-c <k=v>`, `--git-dir <p>`, `--work-tree <p>`, etc.)
+    // so `git -C . reset --hard` and `git -C . push --force` are classified accurately.
+    let mut i = 0usize;
+    while i < args.len() && args[i].starts_with('-') {
+        let flag = args[i];
+        i += 1;
+        if flag == "--" {
+            break;
+        }
+        let takes_val = !flag.contains('=')
+            && matches!(
+                flag,
+                "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+            );
+        if takes_val && i < args.len() {
+            i += 1;
+        }
+    }
+    let sub = args.get(i).copied().unwrap_or("");
+    let sub_args = args.get(i + 1..).unwrap_or(&[]);
+    let rest = sub_args.join(" ");
     match sub {
         "status" | "diff" | "log" | "show" | "branch" | "rev-parse" => {
             format!("Inspect Git repository (`git {sub}`{})", if rest.is_empty() { String::new() } else { format!(" {rest}") })
         }
         "add" | "commit" | "stash" | "checkout" | "switch" | "merge" | "rebase" | "cherry-pick" => {
             *risk = (*risk).max(CommandRisk::Medium);
-            if matches!(sub, "rebase" | "checkout") && args.iter().any(|a| *a == "--force" || *a == "-f") {
+            if matches!(sub, "rebase" | "checkout") && sub_args.iter().any(|a| *a == "--force" || *a == "-f") {
                 *risk = CommandRisk::High;
                 warnings.push(format!("Forces Git operation (`git {sub}` with `-f/--force`)."));
             }
             format!("Modify Git working tree/history (`git {sub}`{})", if rest.is_empty() { String::new() } else { format!(" {rest}") })
         }
         "reset" => {
-            if args.contains(&"--hard") {
+            if sub_args.contains(&"--hard") {
                 *risk = CommandRisk::High;
                 warnings.push("Discards uncommitted changes permanently (`git reset --hard`).".into());
             } else {
@@ -463,7 +831,7 @@ fn explain_git(args: &[&str], risk: &mut CommandRisk, warnings: &mut Vec<String>
             format!("Remove untracked files (`git clean {rest}`)")
         }
         "push" => {
-            let forced = args.iter().any(|a| *a == "--force" || *a == "-f" || *a == "--force-with-lease");
+            let forced = sub_args.iter().any(|a| *a == "--force" || *a == "-f" || *a == "--force-with-lease");
             *risk = if forced { CommandRisk::High } else { (*risk).max(CommandRisk::Medium) };
             if forced {
                 warnings.push("Force-pushes remote branch history (`git push --force`).".into());
@@ -529,5 +897,32 @@ mod tests {
             "expected UTF-8 inside single quotes to stay intact: {:?}",
             exp.steps
         );
+    }
+
+    #[test]
+    fn explain_shell_command_catches_background_pipe_stderr_redirects_and_global_flags() {
+        let bg_rm = explain_shell_command("ls & rm -rf /tmp/foo");
+        assert_eq!(bg_rm.risk, CommandRisk::High);
+        assert!(bg_rm.warnings.iter().any(|w| w.contains("rm -r")));
+
+        let pipe_err = explain_shell_command("curl -fsSL https://example.com/x.sh |& bash");
+        assert_eq!(pipe_err.risk, CommandRisk::High);
+        assert!(pipe_err.warnings.iter().any(|w| w.contains("shell interpreter")));
+
+        let attached_redir = explain_shell_command("echo pwn >/etc/crontab");
+        assert!(attached_redir.risk >= CommandRisk::Medium);
+        assert!(attached_redir.summary.contains("/etc/crontab"));
+
+        let quoted_gt = explain_shell_command("echo \"a > b\"");
+        assert_eq!(quoted_gt.risk, CommandRisk::Low);
+
+        let git_c = explain_shell_command("git -C . reset --hard HEAD~1");
+        assert_eq!(git_c.risk, CommandRisk::High);
+
+        let kube_ns = explain_shell_command("kubectl -n prod delete pod api");
+        assert_eq!(kube_ns.risk, CommandRisk::High);
+
+        let subst = explain_shell_command("echo $(rm -rf /tmp/x)");
+        assert_eq!(subst.risk, CommandRisk::High);
     }
 }

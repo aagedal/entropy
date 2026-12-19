@@ -3560,9 +3560,11 @@ pub(crate) fn dispatch_action(
                         state.config.subagent.max_tokens,
                         state.config.subagent.max_duration_secs,
                     );
+            let path_rules = state.config.permissions.path_boundary_rules();
             let tx = tx.clone();
             tokio::spawn(async move {
-                let (review_diff, focus) = match git::collect_review_diff(&root, &args).await {
+                let (review_diff, focus) =
+                    match git::collect_review_diff_with_rules(&root, &args, &path_rules).await {
                     Ok(pair) => pair,
                     Err(e) => {
                         let _ = tx.send(TuiEvent::ReviewFinished {

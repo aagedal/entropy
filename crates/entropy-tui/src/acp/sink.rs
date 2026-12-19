@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use entropy::{
-    EventSink, HarnessEvent, SessionManager, TaskItem, extract_bash_command,
-    preview_edit_or_write, suggest_command_prefix,
+    EventSink, HarnessEvent, PathBoundaryRules, SessionManager, TaskItem, extract_bash_command,
+    preview_edit_or_write_with_rules, suggest_command_prefix,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -182,6 +182,7 @@ pub(super) struct AcpEventSink {
     cancelled: Arc<AtomicBool>,
     cursor: Mutex<DeltaCursor>,
     pending_diffs: Mutex<HashMap<String, Value>>,
+    path_rules: PathBoundaryRules,
 }
 
 impl AcpEventSink {
@@ -234,9 +235,15 @@ impl AcpEventSink {
                     last_size: 0,
                 }),
                 pending_diffs: Mutex::new(HashMap::new()),
+                path_rules: PathBoundaryRules::default(),
             },
             flusher,
         )
+    }
+
+    pub(super) fn with_path_rules(mut self, rules: PathBoundaryRules) -> Self {
+        self.path_rules = rules;
+        self
     }
 
     fn enqueue_durable(&self, update: Value) {
@@ -367,6 +374,7 @@ impl EventSink for AcpEventSink {
                                         name,
                                         &parsed_input,
                                         Some(&mut virtual_files),
+                                        &self.path_rules,
                                     )
                                 {
                                     self.pending_diffs
@@ -488,8 +496,14 @@ impl EventSink for AcpEventSink {
                 let raw_input: Value =
                     serde_json::from_str(&arguments).unwrap_or_else(|_| json!({ "raw": arguments }));
                 let locations = extract_tool_locations(&self.cwd, &name, &raw_input);
-                let diff_block = build_acp_diff_content(&self.cwd, &name, &raw_input);
+                let diff_block = build_acp_diff_content_with_rules(
+                    &self.cwd,
+                    &name,
+                    &raw_input,
+                    &self.path_rules,
+                );
                 let title = format_permission_title_value(&name, &raw_input);
+                let is_unsandboxed_retry = name == entropy::SANDBOX_RETRY_TOOL_NAME;
                 let mut tool_call_obj = json!({
                     "toolCallId": call,
                     "title": title,
@@ -503,6 +517,18 @@ impl EventSink for AcpEventSink {
                 if let Some(diff) = diff_block {
                     tool_call_obj["content"] = json!([diff]);
                 }
+                let options = if is_unsandboxed_retry {
+                    json!([
+                        { "optionId": "allow_once", "name": "Retry outside sandbox once", "kind": "allow_once" },
+                        { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+                    ])
+                } else {
+                    json!([
+                        { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                        { "optionId": "allow_always", "name": "Allow for session", "kind": "allow_always" },
+                        { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+                    ])
+                };
                 let perm_req = json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -510,11 +536,7 @@ impl EventSink for AcpEventSink {
                     "params": {
                         "sessionId": self.session_id,
                         "toolCall": tool_call_obj,
-                        "options": [
-                            { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
-                            { "optionId": "allow_always", "name": "Allow for session", "kind": "allow_always" },
-                            { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
-                        ]
+                        "options": options
                     }
                 });
                 let writer = self.writer.clone();
@@ -574,7 +596,7 @@ impl EventSink for AcpEventSink {
                         _ => (false, false),
                     };
                     if !cancelled.load(Ordering::SeqCst) {
-                        if persist_allow {
+                        if persist_allow && !is_unsandboxed_retry {
                             if name == "bash" {
                                 let cmd = extract_bash_command(&arguments);
                                 if let Some(prefix) = suggest_command_prefix(&cmd) {
@@ -818,8 +840,18 @@ pub(super) fn extract_tool_locations(cwd: &Path, name: &str, args: &Value) -> Ve
 /// Builds an ACP v1 `diff` content block (`{ type: "diff", path, oldText, newText }`) for
 /// `edit` and `write` tool calls so host editors can render rich inline diff previews during
 /// `session/request_permission` and `tool_call_update`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn build_acp_diff_content(cwd: &Path, name: &str, args: &Value) -> Option<Value> {
-    build_acp_diff_content_with_cache(cwd, name, args, None)
+    build_acp_diff_content_with_cache(cwd, name, args, None, &PathBoundaryRules::default())
+}
+
+pub(super) fn build_acp_diff_content_with_rules(
+    cwd: &Path,
+    name: &str,
+    args: &Value,
+    path_rules: &PathBoundaryRules,
+) -> Option<Value> {
+    build_acp_diff_content_with_cache(cwd, name, args, None, path_rules)
 }
 
 fn build_acp_diff_content_with_cache(
@@ -827,8 +859,16 @@ fn build_acp_diff_content_with_cache(
     name: &str,
     args: &Value,
     virtual_files: Option<&mut HashMap<PathBuf, String>>,
+    path_rules: &PathBoundaryRules,
 ) -> Option<Value> {
-    let preview = preview_edit_or_write(cwd, name, args, MAX_DIFF_PREVIEW_BYTES, virtual_files)?;
+    let preview = preview_edit_or_write_with_rules(
+        cwd,
+        name,
+        args,
+        MAX_DIFF_PREVIEW_BYTES,
+        virtual_files,
+        Some(path_rules),
+    )?;
     Some(json!({
         "type": "diff",
         "path": preview.resolved_path.display().to_string(),
@@ -842,7 +882,7 @@ pub(super) fn acp_tool_kind(name: &str) -> &'static str {
         "read" => "read",
         "edit" | "write" => "edit",
         "glob" | "grep" | "lsp" | "web_search" => "search",
-        "bash" => "execute",
+        "bash" | entropy::SANDBOX_RETRY_TOOL_NAME => "execute",
         "subagent" => "think",
         "web_fetch" => "fetch",
         _ => "other",
@@ -869,8 +909,10 @@ pub(super) fn format_tool_title(name: &str, raw_args: &str) -> String {
 /// For `bash`, always shows the actual command (never the model-supplied `description`) so a
 /// misleading description cannot hide the shell command being approved.
 fn format_permission_title_value(name: &str, args: &Value) -> String {
-    if name == "bash" {
-        if let Some(bg) = args["bg"].as_str().filter(|s| !s.trim().is_empty()) {
+    if name == "bash" || name == entropy::SANDBOX_RETRY_TOOL_NAME {
+        if name == "bash"
+            && let Some(bg) = args["bg"].as_str().filter(|s| !s.trim().is_empty())
+        {
             return format!("Background job `{bg}`");
         }
         let cmd = args["command"]
@@ -884,6 +926,9 @@ fn format_permission_title_value(name: &str, args: &Value) -> String {
             .filter(|s| !s.is_empty())
             .map(|c| format!("[in {c}] "))
             .unwrap_or_default();
+        if name == entropy::SANDBOX_RETRY_TOOL_NAME {
+            return format!("Retry unsandboxed {cwd_prefix}`{short}`");
+        }
         if args["background"].as_bool().unwrap_or(false) {
             return format!("Run background {cwd_prefix}`{short}`");
         }

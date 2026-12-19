@@ -1775,9 +1775,24 @@ impl LspManager {
     /// Returns a non-blocking snapshot of all cached LSP errors/warnings across currently running
     /// language servers (used by `@problems` context mentions without blocking the TUI).
     pub fn cached_diagnostics_summary(&self) -> Option<String> {
+        self.cached_diagnostics_summary_with_rules(&crate::path_rules::PathBoundaryRules::default())
+    }
+
+    /// Variant of [`Self::cached_diagnostics_summary`] that excludes files matching
+    /// `path_rules.hidden_paths`.
+    pub fn cached_diagnostics_summary_with_rules(
+        &self,
+        path_rules: &crate::path_rules::PathBoundaryRules,
+    ) -> Option<String> {
         let Ok(clients_guard) = self.clients.try_lock() else {
             return None;
         };
+        let mut roots = vec![self.canonical_workspace_root.clone()];
+        if let Some(raw) = &self.raw_workspace_root
+            && raw != &self.canonical_workspace_root
+        {
+            roots.push(raw.clone());
+        }
         let mut collected: Vec<(String, LspDiagnostic)> = Vec::new();
         for client in clients_guard.values() {
             let Ok(diag_guard) = client.shared.diagnostics.lock() else {
@@ -1790,6 +1805,15 @@ impl LspManager {
                     self.raw_workspace_root.as_deref(),
                     &path,
                 );
+                if !path_rules.hidden_paths.is_empty()
+                    && (path_rules.is_hidden(&path, &roots)
+                        || path_rules
+                            .hidden_paths
+                            .iter()
+                            .any(|r| crate::path_rules::path_matches_rule(&rel, r)))
+                {
+                    continue;
+                }
                 for diag in &entry.items {
                     if diag.severity <= 2 {
                         collected.push((rel.clone(), diag.clone()));

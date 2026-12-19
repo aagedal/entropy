@@ -512,6 +512,7 @@ pub(super) async fn try_handle_acp_slash_command(
                         sess.config.subagent.max_duration_secs,
                     );
             let args = rest.to_string();
+            let path_rules = sess.config.permissions.path_boundary_rules();
             let sid = session_id.to_string();
             let writer = writer.clone();
             let sessions_mgr = sess.sessions.clone();
@@ -550,7 +551,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 };
                 let mut diff_cancel = parent_cancel.clone();
                 let diff_res = tokio::select! {
-                    r = git::collect_review_diff(&root, &args) => Some(r),
+                    r = git::collect_review_diff_with_rules(&root, &args, &path_rules) => Some(r),
                     _ = async {
                         while !*diff_cancel.borrow() {
                             if diff_cancel.changed().await.is_err() {

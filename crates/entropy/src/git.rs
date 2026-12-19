@@ -1719,11 +1719,83 @@ async fn is_valid_git_ref(dir: &Path, candidate: &str) -> bool {
     .is_ok_and(|o| o.status.success())
 }
 
+/// Strips any `diff --git a/<p1> b/<p2>` sections targeting paths matched by `rules.hidden_paths`.
+pub(crate) fn filter_git_diff_hidden_paths(
+    diff: &str,
+    rules: &crate::path_rules::PathBoundaryRules,
+) -> String {
+    if rules.hidden_paths.is_empty() || diff.is_empty() {
+        return diff.to_string();
+    }
+    let is_hidden_rel = |rel: &str| {
+        let cleaned = rel
+            .trim()
+            .trim_matches('"')
+            .trim_start_matches("a/")
+            .trim_start_matches("b/")
+            .trim_start_matches("./");
+        !cleaned.is_empty()
+            && rules
+                .hidden_paths
+                .iter()
+                .any(|r| crate::path_rules::path_matches_rule(cleaned, r))
+    };
+    let mut out = String::with_capacity(diff.len());
+    let mut skipping = false;
+    let mut suppressed = 0usize;
+    for line in diff.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let trimmed = rest.trim();
+            let mut hidden = false;
+            if let Some((left, right)) = trimmed.split_once(" b/") {
+                if is_hidden_rel(left) || is_hidden_rel(right) {
+                    hidden = true;
+                }
+            } else {
+                for part in trimmed.split_whitespace() {
+                    if is_hidden_rel(part) {
+                        hidden = true;
+                        break;
+                    }
+                }
+            }
+            skipping = hidden;
+            if skipping {
+                suppressed += 1;
+                continue;
+            }
+        }
+        if !skipping {
+            out.push_str(line);
+        }
+    }
+    if suppressed > 0 && !out.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "[omitted {suppressed} diff section(s) matching hidden_paths]\n"
+        ));
+    }
+    out
+}
+
 /// Parses `/review` arguments (`[staged|base] [focus]`) and collects the matching diff, `--stat`,
 /// and untracked files.
 pub async fn collect_review_diff(
     dir: &Path,
     raw_args: &str,
+) -> anyhow::Result<(ReviewDiff, Option<String>)> {
+    collect_review_diff_with_rules(dir, raw_args, &crate::path_rules::PathBoundaryRules::default())
+        .await
+}
+
+/// Variant of [`collect_review_diff`] that filters out files matching `path_rules.hidden_paths`
+/// from diffs and untracked file listings.
+pub async fn collect_review_diff_with_rules(
+    dir: &Path,
+    raw_args: &str,
+    path_rules: &crate::path_rules::PathBoundaryRules,
 ) -> anyhow::Result<(ReviewDiff, Option<String>)> {
     let trimmed = raw_args.trim();
     let (target, focus) = if trimmed.is_empty() {
@@ -1865,6 +1937,25 @@ pub async fn collect_review_diff(
                 .unwrap_or_default();
             (used_range, stat, diff, Vec::new())
         }
+    };
+
+    let (diff, untracked) = if path_rules.hidden_paths.is_empty() {
+        (diff, untracked)
+    } else {
+        let filtered_diff = filter_git_diff_hidden_paths(&diff, path_rules);
+        let filtered_untracked: Vec<String> = untracked
+            .into_iter()
+            .filter(|rel| {
+                !path_rules
+                    .hidden_paths
+                    .iter()
+                    .any(|r| crate::path_rules::path_matches_rule(rel, r))
+            })
+            .collect();
+        if filtered_diff.trim().is_empty() && filtered_untracked.is_empty() {
+            bail!("No non-hidden changes to review (all changes matched `[permissions].hidden_paths`).");
+        }
+        (filtered_diff, filtered_untracked)
     };
 
     Ok((
@@ -2552,7 +2643,13 @@ async fn patch_touches_existing_symlink(root: &Path, patch_bytes: &[u8]) -> anyh
         return Ok(false);
     }
 
-    let root_owned = root.to_path_buf();
+    // `git apply --numstat -z` emits paths relative to the Git repository toplevel, not a
+    // subdirectory workspace root; resolve the toplevel so both filesystem and index symlink checks
+    // inspect the exact paths `git apply` will touch.
+    let base_root = repo_root_for(root)
+        .await
+        .unwrap_or_else(|| root.to_path_buf());
+    let root_owned = base_root.clone();
     let check_paths = paths.clone();
     let has_worktree_symlink = tokio::task::spawn_blocking(move || {
         for rel in &check_paths {
@@ -2588,7 +2685,7 @@ async fn patch_touches_existing_symlink(root: &Path, patch_bytes: &[u8]) -> anyh
         for p in chunk {
             ls_args.push(p.as_str());
         }
-        let ls = run_cmd("git", &ls_args, root, Duration::from_secs(10))
+        let ls = run_cmd("git", &ls_args, &base_root, Duration::from_secs(10))
             .await
             .context("failed to inspect git index for symlink validation")?;
         if !ls.status.success() {

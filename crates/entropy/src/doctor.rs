@@ -135,11 +135,7 @@ fn approx_tokens(text: &str) -> u64 {
 }
 
 fn read_regular_text_bounded(path: &Path) -> Option<String> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_AUDIT_FILE_BYTES {
-        return None;
-    }
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = crate::fs_util::read_bounded_utf8(path, MAX_AUDIT_FILE_BYTES as usize, false).ok()?;
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
@@ -367,34 +363,64 @@ pub fn audit_workspace(
             detail: "Workspace `.env*` files are readable by `read`/`grep`/`bash` unless hidden via `[permissions].hidden_paths`.".into(),
             suggestion: Some("Set `hidden_paths = [\".env\", \".env.*\"]` under `[permissions]` in config.toml.".into()),
         });
+    } else if !path_rules.hidden_paths.is_empty()
+        && config
+            .sandbox
+            .as_deref()
+            .and_then(crate::sandbox::SandboxMode::parse)
+            .unwrap_or(crate::sandbox::SandboxMode::Off)
+            == crate::sandbox::SandboxMode::Off
+    {
+        findings.push(AuditFinding {
+            severity: AuditSeverity::Tip,
+            category: "Boundaries",
+            title: "`hidden_paths` configured without OS shell sandboxing".into(),
+            detail: "`read`/`glob`/`grep`/`lsp` block hidden paths deterministically, but unsandboxed `bash` commands can still access them if approved.".into(),
+            suggestion: Some("Enable `sandbox = \"workspace\"` (or `--sandbox workspace`) to enforce path boundaries inside `bash`.".into()),
+        });
     }
 
-    // 4. Memory budget & duplicate check.
-    if let Some(ref mem) = project_mem {
-        let chars = mem.chars().count();
-        if chars >= (MAX_MEMORY_CHARS * 85) / 100 {
-            findings.push(AuditFinding {
-                severity: AuditSeverity::Tip,
-                category: "Memory",
-                title: format!("Project memory near cap ({chars}/{MAX_MEMORY_CHARS} chars)"),
-                detail: "Older or verbose bullets may prevent new `/learn` lessons from fitting.".into(),
-                suggestion: Some("Trim stale notes with `/memory edit`.".into()),
-            });
-        }
-        let notes = parse_memory_notes(mem);
-        let mut seen = HashSet::new();
-        let dupes = notes
-            .iter()
-            .filter(|n| !seen.insert(n.to_ascii_lowercase()))
-            .count();
-        if dupes > 0 {
-            findings.push(AuditFinding {
-                severity: AuditSeverity::Tip,
-                category: "Memory",
-                title: format!("{dupes} duplicate bullet(s) in `.entropy/MEMORY.md`"),
-                detail: "Duplicate memory bullets waste prompt tokens on every step.".into(),
-                suggestion: Some("Deduplicate `.entropy/MEMORY.md` with `/memory edit`.".into()),
-            });
+    // 4. Memory budget & duplicate check (both project and global memory).
+    for (mem_opt, label, cap, edit_hint) in [
+        (
+            &project_mem,
+            "Project memory (`.entropy/MEMORY.md`)",
+            MAX_MEMORY_CHARS,
+            "Trim or deduplicate `.entropy/MEMORY.md` with `/memory edit`.",
+        ),
+        (
+            &global_mem,
+            "Global memory (`~/.config/entropy/MEMORY.md`)",
+            crate::prompt::MAX_GLOBAL_MEMORY_CHARS,
+            "Trim or deduplicate `~/.config/entropy/MEMORY.md`.",
+        ),
+    ] {
+        if let Some(mem) = mem_opt {
+            let chars = mem.chars().count();
+            if chars >= (cap * 85) / 100 {
+                findings.push(AuditFinding {
+                    severity: AuditSeverity::Tip,
+                    category: "Memory",
+                    title: format!("{label} near cap ({chars}/{cap} chars)"),
+                    detail: "Older or verbose bullets may prevent new `/learn` lessons from fitting.".into(),
+                    suggestion: Some(edit_hint.into()),
+                });
+            }
+            let notes = parse_memory_notes(mem);
+            let mut seen = HashSet::new();
+            let dupes = notes
+                .iter()
+                .filter(|n| !seen.insert(n.to_ascii_lowercase()))
+                .count();
+            if dupes > 0 {
+                findings.push(AuditFinding {
+                    severity: AuditSeverity::Tip,
+                    category: "Memory",
+                    title: format!("{dupes} duplicate bullet(s) in {label}"),
+                    detail: "Duplicate memory bullets waste prompt tokens on every step.".into(),
+                    suggestion: Some(edit_hint.into()),
+                });
+            }
         }
     }
 
