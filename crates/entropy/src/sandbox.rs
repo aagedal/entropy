@@ -267,12 +267,13 @@ impl SandboxedShellRunner {
         {
             return Ok(std::sync::Arc::clone(cached));
         }
-        let policy = build_linux_landlock_policy(
+        let policy = build_linux_landlock_policy_with_path_rules(
             &self.cwd,
             self.home_dir.as_deref(),
             tmpdir,
             self.mode.allows_network(),
             &self.extra_writable_paths,
+            &self.path_rules,
         );
         let mut required_paths = vec![tmpdir.to_path_buf()];
         if policy.read_write_paths.contains(&self.cwd) {
@@ -401,12 +402,16 @@ impl SandboxedShellRunner {
     }
 
     /// Configures workspace path boundaries (`hidden_paths` and `write_protected_paths`) enforced
-    /// inside the OS sandbox (Seatbelt SBPL on macOS).
+    /// inside the OS sandbox (Seatbelt SBPL on macOS, Bubblewrap & Landlock on Linux).
     pub fn with_path_rules(mut self, rules: crate::path_rules::PathBoundaryRules) -> Self {
         self.path_rules = rules;
         #[cfg(target_os = "macos")]
         {
             self.cached_sbpl_profile = std::sync::OnceLock::new();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.cached_landlock = std::sync::OnceLock::new();
         }
         self
     }
@@ -1687,28 +1692,104 @@ fn has_symlink_pointing_to_sensitive(path: &Path, home_dir: Option<&Path>) -> bo
     false
 }
 
-/// Bounded walk of `ws_root` returning existing `(hidden_files_and_dirs, write_protected_paths)`
-/// matching `rules` for Bubblewrap mount enforcement.
+fn rules_mention_dir(rules: &crate::path_rules::PathBoundaryRules, dir_name: &str) -> bool {
+    let needle = dir_name.to_ascii_lowercase();
+    rules
+        .hidden_paths
+        .iter()
+        .chain(rules.write_protected_paths.iter())
+        .any(|r| {
+            let low = r.to_ascii_lowercase();
+            low.split('/').any(|seg| seg == needle || seg.contains(&needle))
+        })
+}
+
+/// Bounded, deterministic walk of `ws_root` returning existing
+/// `(hidden_files_and_dirs, write_protected_paths)` matching `rules` for Linux sandbox enforcement.
 fn collect_bwrap_path_rule_targets(
     ws_root: &Path,
     rules: &crate::path_rules::PathBoundaryRules,
     limit: usize,
 ) -> (Vec<(PathBuf, bool)>, Vec<PathBuf>) {
-    let mut hidden = Vec::new();
-    let mut ro = Vec::new();
+    use std::collections::HashSet;
+
+    let mut hidden: Vec<(PathBuf, bool)> = Vec::new();
+    let mut hidden_seen: HashSet<PathBuf> = HashSet::new();
+    let mut ro: Vec<PathBuf> = Vec::new();
+    let mut ro_seen: HashSet<PathBuf> = HashSet::new();
     let roots = [ws_root.to_path_buf()];
+
+    let mut push_hidden = |p: PathBuf, is_dir: bool| {
+        if hidden.len() < limit && hidden_seen.insert(p.clone()) {
+            hidden.push((p, is_dir));
+        }
+    };
+    let mut push_ro = |p: PathBuf| {
+        if ro.len() < limit && ro_seen.insert(p.clone()) {
+            ro.push(p);
+        }
+    };
+
+    // 1. Direct probe for literal (non-wildcard) rules under `ws_root` so anchored targets such as
+    // `.env`, `.github/workflows/`, or `.git/hooks/` are always found even in very large repos.
+    for rule in rules.hidden_paths.iter().chain(rules.write_protected_paths.iter()) {
+        if rule.contains('*') || rule.contains('?') {
+            continue;
+        }
+        let trimmed = rule.trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = ws_root.join(trimmed);
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            if rules.is_hidden(&candidate, &roots)
+                && let Ok(canon) = std::fs::canonicalize(&candidate)
+                && let Ok(tmeta) = std::fs::metadata(&canon)
+            {
+                push_hidden(canon, tmeta.is_dir());
+            }
+            continue;
+        }
+        if rules.is_hidden(&candidate, &roots) {
+            push_hidden(candidate, meta.is_dir());
+        } else if rules.matching_write_protected_rule(&candidate, &roots).is_some() {
+            push_ro(candidate);
+        }
+    }
+
+    // 2. Deterministic bounded walk (sorted entries, skipping heavy build/VCS dirs unless
+    // explicitly referenced by a rule).
+    let skip_git = !rules_mention_dir(rules, ".git");
+    let skip_target = !rules_mention_dir(rules, "target");
+    let skip_node_modules = !rules_mention_dir(rules, "node_modules");
+    const MAX_WALK_DEPTH: usize = 8;
+    let max_visited = (limit.saturating_mul(64)).max(16_384);
     let mut stack: Vec<(PathBuf, usize)> = vec![(ws_root.to_path_buf(), 0)];
     let mut visited = 0usize;
+    let mut truncated = false;
+
     while let Some((dir, depth)) = stack.pop() {
-        if depth > 4 || visited >= limit * 4 {
+        if depth > MAX_WALK_DEPTH {
             continue;
+        }
+        if visited >= max_visited {
+            truncated = true;
+            break;
         }
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
-        for entry in rd.flatten() {
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
             visited += 1;
-            let p = entry.path();
+            if visited >= max_visited {
+                truncated = true;
+                break;
+            }
             let Ok(meta) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
@@ -1716,38 +1797,49 @@ fn collect_bwrap_path_rule_targets(
                 continue;
             };
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if rel_str == ".git" || rel_str == "target" || rel_str == "node_modules" {
+            if (skip_git && rel_str == ".git")
+                || (skip_target && rel_str == "target")
+                || (skip_node_modules && rel_str == "node_modules")
+            {
                 continue;
             }
             if meta.file_type().is_symlink() {
                 if rules.is_hidden(&p, &roots)
-                    && let Ok(target_meta) = std::fs::metadata(&p)
-                    && hidden.len() < limit
+                    && let Ok(canon) = std::fs::canonicalize(&p)
+                    && let Ok(tmeta) = std::fs::metadata(&canon)
                 {
-                    hidden.push((p, target_meta.is_dir()));
+                    push_hidden(canon, tmeta.is_dir());
                 }
                 continue;
             }
             let is_dir = meta.is_dir();
             if rules.is_hidden(&p, &roots) {
-                if hidden.len() < limit {
-                    hidden.push((p, is_dir));
-                }
+                push_hidden(p, is_dir);
                 continue;
             }
             let is_write_protected = rules.matching_write_protected_rule(&p, &roots).is_some();
-            if is_write_protected && ro.len() < limit {
-                ro.push(p.clone());
+            if is_write_protected {
+                push_ro(p.clone());
             }
             // Still recurse into write-protected directories when `hidden_paths` are configured
             // so nested hidden files (e.g. `tests/.env`) are masked on top of `--ro-bind`.
             if is_dir
-                && depth < 4
+                && depth < MAX_WALK_DEPTH
                 && (!is_write_protected || !rules.hidden_paths.is_empty())
             {
                 stack.push((p, depth + 1));
             }
         }
+    }
+    if truncated || hidden.len() >= limit || ro.len() >= limit {
+        tracing::warn!(
+            workspace = %ws_root.display(),
+            visited,
+            hidden_count = hidden.len(),
+            ro_count = ro.len(),
+            limit,
+            "Linux sandbox path_rules scan reached cap; some deeply nested matching paths may not be individually mounted"
+        );
     }
     (hidden, ro)
 }
@@ -1775,6 +1867,26 @@ pub fn build_linux_landlock_policy(
     temp_dir: &Path,
     allow_network: bool,
     extra_writable: &[PathBuf],
+) -> LandlockPolicy {
+    build_linux_landlock_policy_with_path_rules(
+        workspace_root,
+        home_dir,
+        temp_dir,
+        allow_network,
+        extra_writable,
+        &crate::path_rules::PathBoundaryRules::default(),
+    )
+}
+
+/// Variant of [`build_linux_landlock_policy`] that also enforces workspace `path_rules`
+/// (`hidden_paths` withheld completely, `write_protected_paths` restricted to read-only).
+pub fn build_linux_landlock_policy_with_path_rules(
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    temp_dir: &Path,
+    allow_network: bool,
+    extra_writable: &[PathBuf],
+    path_rules: &crate::path_rules::PathBoundaryRules,
 ) -> LandlockPolicy {
     let mut read_only_paths: Vec<PathBuf> = Vec::new();
     let mut read_write_paths: Vec<PathBuf> = Vec::new();
@@ -1856,6 +1968,14 @@ pub fn build_linux_landlock_policy(
         if let Some(ctx) = home_ctx.as_ref() {
             collect_nonsensitive_home_entries(&ws, ctx, &mut read_write_paths, false);
         }
+    } else if !path_rules.is_empty() {
+        apply_landlock_workspace_path_rules(
+            &ws,
+            path_rules,
+            home_ctx.as_ref(),
+            &mut read_only_paths,
+            &mut read_write_paths,
+        );
     } else {
         push_unique(&mut read_write_paths, ws);
     }
@@ -1901,6 +2021,207 @@ pub fn build_linux_landlock_policy(
         read_only_paths,
         read_write_paths,
         block_tcp_network: !allow_network,
+    }
+}
+
+/// Applies workspace `path_rules` to a Linux Landlock policy by descending only through
+/// workspace directories that contain existing hidden or write-protected targets (keeping
+/// unaffected subtrees as single coarse rules). When `hidden_paths` exist inside `ws`, also
+/// splits any `read_only_paths` ancestor of `ws` (e.g. a `$HOME` subtree) down to `ws` so
+/// additive Landlock RO rules on an ancestor cannot unmask hidden files inside `ws`.
+fn apply_landlock_workspace_path_rules(
+    ws: &Path,
+    path_rules: &crate::path_rules::PathBoundaryRules,
+    home_ctx: Option<&HomeSensitiveContext>,
+    read_only_paths: &mut Vec<PathBuf>,
+    read_write_paths: &mut Vec<PathBuf>,
+) {
+    use std::collections::HashSet;
+
+    let (hidden_hits, ro_hits) = collect_bwrap_path_rule_targets(ws, path_rules, 256);
+    if hidden_hits.is_empty() && ro_hits.is_empty() {
+        if !read_write_paths.contains(&ws.to_path_buf()) {
+            read_write_paths.push(ws.to_path_buf());
+        }
+        return;
+    }
+
+    let hidden_set: HashSet<PathBuf> = hidden_hits
+        .into_iter()
+        .map(|(p, _)| p)
+        .filter(|p| p.starts_with(ws))
+        .collect();
+    let ro_set: HashSet<PathBuf> = ro_hits
+        .into_iter()
+        .filter(|p| p.starts_with(ws) && !hidden_set.contains(p))
+        .collect();
+
+    if hidden_set.is_empty() && ro_set.is_empty() {
+        if !read_write_paths.contains(&ws.to_path_buf()) {
+            read_write_paths.push(ws.to_path_buf());
+        }
+        return;
+    }
+
+    // Because Landlock permissions are strictly additive, any existing `read_only_paths` ancestor
+    // of `ws` (e.g. `~/projects` added from `$HOME`) would grant read access to `ws/.env`. Split
+    // those ancestors down to `ws`, keeping all non-sensitive siblings read-only.
+    if !hidden_set.is_empty() {
+        let mut to_split = Vec::new();
+        read_only_paths.retain(|p| {
+            if ws.starts_with(p) {
+                to_split.push(p.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for anc in to_split {
+            if anc == ws {
+                continue;
+            }
+            let Ok(rel) = ws.strip_prefix(&anc) else {
+                continue;
+            };
+            let mut cur = anc;
+            for comp in rel.components() {
+                let next_step = cur.join(comp);
+                if let Ok(rd) = std::fs::read_dir(&cur) {
+                    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                    entries.sort();
+                    for sib in entries {
+                        if sib == next_step {
+                            continue;
+                        }
+                        let Ok(meta) = std::fs::symlink_metadata(&sib) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink() {
+                            continue;
+                        }
+                        let resolved = resolve_best_effort(&sib);
+                        let is_sens = home_ctx.map_or_else(
+                            || is_system_denylisted_path(&sib, &resolved),
+                            |ctx| {
+                                ctx.is_sensitive(&sib, &resolved)
+                                    || ctx.is_cache_credential(&sib, &resolved)
+                            },
+                        );
+                        if !is_sens && !read_only_paths.contains(&resolved) {
+                            read_only_paths.push(resolved);
+                        }
+                    }
+                }
+                cur = next_step;
+            }
+        }
+    }
+
+    let mut ancestors_with_hidden: HashSet<PathBuf> = HashSet::new();
+    for h in &hidden_set {
+        let mut cur = h.parent();
+        while let Some(dir) = cur {
+            if !dir.starts_with(ws) {
+                break;
+            }
+            ancestors_with_hidden.insert(dir.to_path_buf());
+            if dir == ws {
+                break;
+            }
+            cur = dir.parent();
+        }
+    }
+    let mut ancestors_with_ro: HashSet<PathBuf> = HashSet::new();
+    for r in &ro_set {
+        let mut cur = r.parent();
+        while let Some(dir) = cur {
+            if !dir.starts_with(ws) {
+                break;
+            }
+            ancestors_with_ro.insert(dir.to_path_buf());
+            if dir == ws {
+                break;
+            }
+            cur = dir.parent();
+        }
+    }
+
+    collect_landlock_workspace_entries(
+        ws,
+        &hidden_set,
+        &ro_set,
+        &ancestors_with_hidden,
+        &ancestors_with_ro,
+        false,
+        read_only_paths,
+        read_write_paths,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_landlock_workspace_entries(
+    dir: &Path,
+    hidden_set: &std::collections::HashSet<PathBuf>,
+    ro_set: &std::collections::HashSet<PathBuf>,
+    ancestors_with_hidden: &std::collections::HashSet<PathBuf>,
+    ancestors_with_ro: &std::collections::HashSet<PathBuf>,
+    force_ro: bool,
+    read_only_paths: &mut Vec<PathBuf>,
+    read_write_paths: &mut Vec<PathBuf>,
+) {
+    if hidden_set.contains(dir) {
+        return;
+    }
+    let is_ro = force_ro || ro_set.contains(dir);
+    if is_ro {
+        if !ancestors_with_hidden.contains(dir) {
+            let owned = dir.to_path_buf();
+            if !read_only_paths.contains(&owned) {
+                read_only_paths.push(owned);
+            }
+            return;
+        }
+    } else if !ancestors_with_hidden.contains(dir) && !ancestors_with_ro.contains(dir) {
+        let owned = dir.to_path_buf();
+        if !read_write_paths.contains(&owned) {
+            read_write_paths.push(owned);
+        }
+        return;
+    }
+
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for entry in entries {
+        if hidden_set.contains(&entry) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&entry) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_landlock_workspace_entries(
+                &entry,
+                hidden_set,
+                ro_set,
+                ancestors_with_hidden,
+                ancestors_with_ro,
+                is_ro,
+                read_only_paths,
+                read_write_paths,
+            );
+        } else if is_ro || ro_set.contains(&entry) {
+            if !read_only_paths.contains(&entry) {
+                read_only_paths.push(entry);
+            }
+        } else if !read_write_paths.contains(&entry) {
+            read_write_paths.push(entry);
+        }
     }
 }
 
@@ -3523,6 +3844,146 @@ mod tests {
                 .any(|(p, is_dir)| p == &base.join("tests/secrets") && *is_dir),
             "expected hidden dir inside write-protected dir to be masked: {hidden:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bwrap_path_rule_collector_handles_large_repos_git_rules_and_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-bwrap-large-repo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(base.join("many")).unwrap();
+        for i in 0..1200 {
+            std::fs::write(base.join(format!("many/f_{i:04}.txt")), "ok").unwrap();
+        }
+        std::fs::create_dir_all(base.join(".git/hooks")).unwrap();
+        std::fs::write(base.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        std::fs::write(base.join("zzz_late.env"), "SECRET=1\n").unwrap();
+        std::fs::write(base.join(".env"), "ROOT_SECRET=1\n").unwrap();
+
+        let rules = crate::path_rules::PathBoundaryRules::new(
+            vec![".env".into(), "*.env".into()],
+            vec![".git/hooks/".into()],
+        );
+        let (hidden, ro) = collect_bwrap_path_rule_targets(&base, &rules, 64);
+        assert!(
+            hidden.iter().any(|(p, is_dir)| p == &base.join(".env") && !*is_dir),
+            "expected root .env to be masked: {hidden:?}"
+        );
+        assert!(
+            hidden
+                .iter()
+                .any(|(p, is_dir)| p == &base.join("zzz_late.env") && !*is_dir),
+            "expected late *.env past 1,024 entries to be masked: {hidden:?}"
+        );
+        assert!(
+            ro.contains(&base.join(".git/hooks")),
+            "expected .git/hooks to be write-protected when referenced by rule: {ro:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn landlock_policy_enforces_hidden_and_write_protected_paths_even_inside_home() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-landlock-path-rules-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = base.join("home");
+        let ws = home.join("projects/repo");
+        let sibling_repo = home.join("projects/other");
+        let tmp = base.join("tmp");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join("tests")).unwrap();
+        std::fs::create_dir_all(&sibling_repo).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(ws.join(".env"), "TOP_SECRET=42\n").unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(ws.join("tests/unit.rs"), "fn t() {}\n").unwrap();
+        std::fs::write(ws.join("tests/.env"), "TEST_SECRET=99\n").unwrap();
+
+        let rules = crate::path_rules::PathBoundaryRules::new(
+            vec![".env".into()],
+            vec!["tests/".into()],
+        );
+        let pol = build_linux_landlock_policy_with_path_rules(&ws, Some(&home), &tmp, false, &[], &rules);
+        let canon_ws = resolve_best_effort(&ws);
+        let canon_src = resolve_best_effort(&ws.join("src"));
+        let canon_env = resolve_best_effort(&ws.join(".env"));
+        let canon_test_unit = resolve_best_effort(&ws.join("tests/unit.rs"));
+        let canon_test_env = resolve_best_effort(&ws.join("tests/.env"));
+        let canon_sibling = resolve_best_effort(&sibling_repo);
+
+        // `src/` stays RW as a single coarse rule; `tests/unit.rs` stays RO; `.env` & `tests/.env` are absent.
+        assert!(pol.read_write_paths.contains(&canon_src), "{pol:?}");
+        assert!(pol.read_only_paths.contains(&canon_test_unit), "{pol:?}");
+        assert!(pol.read_only_paths.contains(&canon_sibling), "{pol:?}");
+        for p in pol.read_only_paths.iter().chain(pol.read_write_paths.iter()) {
+            assert_ne!(p, &canon_ws, "workspace root must not be added wholesale when .env is hidden");
+            assert!(
+                !canon_env.starts_with(p),
+                "ancestor/path {p:?} would expose hidden .env in Landlock"
+            );
+            assert!(
+                !canon_test_env.starts_with(p),
+                "ancestor/path {p:?} would expose hidden tests/.env in Landlock"
+            );
+        }
+
+        // Live kernel enforcement test on Linux when Landlock ABI is available.
+        #[cfg(target_os = "linux")]
+        if let Some(abi) = landlock::probe_abi_version() {
+            let prepared = std::sync::Arc::new(landlock::PreparedLandlock::from_policy(&pol, abi));
+            let run_ll = |shell_cmd: &str| {
+                let p = std::sync::Arc::clone(&prepared);
+                let mut cmd = std::process::Command::new("/bin/sh");
+                cmd.args(["-c", shell_cmd]).current_dir(&ws);
+                use std::os::unix::process::CommandExt as _;
+                unsafe {
+                    cmd.pre_exec(move || p.apply_in_child());
+                }
+                cmd.output().unwrap()
+            };
+            let out_env = run_ll("cat .env");
+            assert!(
+                !out_env.status.success(),
+                "Landlock must block reading hidden .env: {}",
+                String::from_utf8_lossy(&out_env.stdout)
+            );
+            let out_test_env = run_ll("cat tests/.env");
+            assert!(
+                !out_test_env.status.success(),
+                "Landlock must block reading hidden tests/.env"
+            );
+            let out_ro = run_ll("echo hi >> tests/unit.rs");
+            assert!(
+                !out_ro.status.success(),
+                "Landlock must block writing write-protected tests/unit.rs"
+            );
+            let out_ro_read = run_ll("cat tests/unit.rs");
+            assert!(
+                out_ro_read.status.success(),
+                "Landlock must allow reading write-protected tests/unit.rs: {}",
+                String::from_utf8_lossy(&out_ro_read.stderr)
+            );
+            let out_rw = run_ll("echo '// ok' >> src/lib.rs");
+            assert!(
+                out_rw.status.success(),
+                "Landlock must allow writing normal src/lib.rs: {}",
+                String::from_utf8_lossy(&out_rw.stderr)
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

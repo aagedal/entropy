@@ -149,7 +149,8 @@ pub use prompt::{
 };
 pub use sandbox::{
     LandlockPolicy, LinuxSandboxBackend, SandboxMode, SandboxedShellRunner,
-    build_linux_landlock_policy, expand_sandbox_path, is_sandbox_denial_output,
+    build_linux_landlock_policy, build_linux_landlock_policy_with_path_rules, expand_sandbox_path,
+    is_sandbox_denial_output,
 };
 pub use secrets::{
     MIN_MASKABLE_SECRET_LEN, PROVIDER_SECRET_ENV_VARS, SecretMasker, StreamingSecretMasker,
