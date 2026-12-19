@@ -194,6 +194,9 @@ pub struct StatusBreakdownKey {
     pub edit_mode: Option<entropy::EditMode>,
     pub workspace_trusted: bool,
     pub compaction_buffer: Option<String>,
+    pub compaction_max_tokens: Option<u64>,
+    pub clear_before: Option<usize>,
+    pub auto_load_skills: bool,
 }
 
 /// Controls how completed tool-call cards appear in the transcript (`/tools [all|errors|none|zen]`).
@@ -1469,13 +1472,25 @@ pub fn compute_approval_diff_preview_with_rules(
 }
 
 /// Computes the full untruncated command, arguments, or unified diff for `[v]` on the approval bar.
+#[cfg(test)]
 pub fn compute_approval_full_preview(
     workspace_root: &std::path::Path,
     name: &str,
     arguments: &str,
 ) -> (String, Vec<String>) {
+    compute_approval_full_preview_with_rules(workspace_root, name, arguments, None)
+}
+
+/// Variant of [`compute_approval_full_preview`] enforcing workspace [`entropy::PathBoundaryRules`]
+/// so hidden or write-protected file contents never leak into full `[v]` approval previews.
+pub fn compute_approval_full_preview_with_rules(
+    workspace_root: &std::path::Path,
+    name: &str,
+    arguments: &str,
+    path_rules: Option<&entropy::PathBoundaryRules>,
+) -> (String, Vec<String>) {
     const MAX_FULL_DIFF_LINES: usize = 800;
-    if name == "bash" {
+    if name == "bash" || name == entropy::SANDBOX_RETRY_TOOL_NAME {
         let cmd = entropy::extract_bash_command(arguments);
         let mut lines = Vec::new();
         if let Ok(val) = serde_json::from_str::<Value>(arguments) {
@@ -1510,11 +1525,22 @@ pub fn compute_approval_full_preview(
         } else {
             lines.extend(cmd.lines().map(str::to_string));
         }
-        return ("Approval preview: bash".into(), lines);
+        let title = if name == entropy::SANDBOX_RETRY_TOOL_NAME {
+            "Approval preview: bash (outside sandbox)".into()
+        } else {
+            "Approval preview: bash".into()
+        };
+        return (title, lines);
     }
-    if let Some((rel_path, diff)) =
-        compute_edit_or_write_diff(workspace_root, name, arguments, 3, 3, MAX_FULL_DIFF_LINES, None)
-        && !diff.trim().is_empty()
+    if let Some((rel_path, diff)) = compute_edit_or_write_diff(
+        workspace_root,
+        name,
+        arguments,
+        3,
+        3,
+        MAX_FULL_DIFF_LINES,
+        path_rules,
+    ) && !diff.trim().is_empty()
     {
         return (
             format!("Approval diff: {name} {rel_path}"),
@@ -4467,6 +4493,13 @@ impl AppState {
                 && comp.before_index > msg_idx
             {
                 self.chat.compaction = None;
+            }
+            if self
+                .chat
+                .clear_before_index
+                .is_some_and(|c| c > msg_idx || msg_idx == 0)
+            {
+                self.chat.clear_before_index = None;
             }
             let _ = self.store.save(&mut self.chat);
             let _ = self

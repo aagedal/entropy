@@ -294,6 +294,11 @@ fn build_transcript_segments(
     for (idx, msg) in state.chat.messages.iter().enumerate().skip(start_idx) {
         if let Some(until) = skip_until_idx {
             if idx < until {
+                while notice_cursor < notice_bucket_count
+                    && cache.rendered_notices[notice_cursor].0 <= idx + 1
+                {
+                    notice_cursor += 1;
+                }
                 continue;
             }
             skip_until_idx = None;
@@ -2624,6 +2629,9 @@ fn render_message_lines(
                         return false;
                     }
                     let next_id = next_msg["tool_call_id"].as_str().unwrap_or("");
+                    if !next_id.is_empty() && state.expanded_tool_calls.contains(next_id) {
+                        return false;
+                    }
                     let next_ro = call_meta
                         .get(next_id)
                         .is_some_and(|(n, _)| matches!(n.as_str(), "read" | "glob" | "grep"));

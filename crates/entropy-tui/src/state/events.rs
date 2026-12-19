@@ -31,6 +31,7 @@ fn classify_bash_tool_result(text: &str) -> (BashCommandStatus, Option<String>) 
     let trimmed = text.trim();
     if trimmed.starts_with("Started background process ")
         || trimmed.contains("moved to background as `")
+        || trimmed.contains("to the background as `")
         || trimmed.contains("promoted to background")
         || trimmed.contains("running in background as `")
     {
@@ -1569,8 +1570,13 @@ impl AppState {
         let Some(pending) = self.pending_approval.as_ref() else {
             return;
         };
-        let (title, lines) =
-            super::compute_approval_full_preview(&self.workspace_root, &pending.name, &pending.arguments);
+        let path_rules = self.config.permissions.path_boundary_rules();
+        let (title, lines) = super::compute_approval_full_preview_with_rules(
+            &self.workspace_root,
+            &pending.name,
+            &pending.arguments,
+            Some(&path_rules),
+        );
         self.open_diff_overlay(title, lines, false, None);
     }
 

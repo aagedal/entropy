@@ -839,7 +839,7 @@ where
                             cfg.connection.context_window,
                             cfg.connection.wire,
                         )
-                        .with_compaction_buffer(cfg.config.compaction.buffer.as_deref());
+                        .with_compaction_config(&cfg.config.compaction);
                         let mut active = context::active_messages(&chat);
                         context::reapply_existing_pruning_stubs(
                             &mut active,
@@ -1260,6 +1260,7 @@ where
                         }
                         let prev_messages = chat.messages.clone();
                         let prev_compaction = chat.compaction.clone();
+                        let prev_clear_before = chat.clear_before_index;
                         let prev_prune_state = chat.prune_state.clone();
                         chat.messages.truncate(target);
                         if chat
@@ -1269,10 +1270,17 @@ where
                         {
                             chat.compaction = None;
                         }
+                        if chat
+                            .clear_before_index
+                            .is_some_and(|c| c > target || target == 0)
+                        {
+                            chat.clear_before_index = None;
+                        }
                         chat.prune_state = Default::default();
                         if let Err(e) = cfg.store.save(&mut chat) {
                             chat.messages = prev_messages;
                             chat.compaction = prev_compaction;
+                            chat.clear_before_index = prev_clear_before;
                             chat.prune_state = prev_prune_state;
                             let _ = cfg.store.save_checkpoints(&project_id, &chat.id, &checkpoints);
                             write_err(&writer, req_id, format!("rewind save failed: {e:#}")).await;

@@ -1181,7 +1181,8 @@ pub(crate) fn build_turn_config_with_host(
         .with_bash_only(minimal_context);
     if sandbox.is_enabled() && capabilities.bash && !has_host_runner {
         workspace = workspace.with_unsandboxed_retry_runner(Arc::new(
-            LocalShellRunner::new(workspace_root),
+            LocalShellRunner::new(workspace_root)
+                .with_stripped_env(config_secret_env_vars.clone()),
         ));
     }
     if let Some(host_fs) = host.host_fs {
@@ -2361,7 +2362,7 @@ async fn tui_event_loop<W: io::Write>(
                             ep.context_window,
                             entropy::WireProtocol::AnthropicMessages,
                         )
-                        .with_compaction_buffer(state.config.compaction.buffer.as_deref());
+                        .with_compaction_config(&state.config.compaction);
                         let _ = entropy::context::reapply_existing_pruning_stubs(
                             &mut active,
                             &warm_budget,
