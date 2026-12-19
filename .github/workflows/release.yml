@@ -52,13 +52,18 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
+          set -euo pipefail
+          CARGO_VER="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             TAG="${GITHUB_REF_NAME}"
+            if [[ "${TAG}" != "v${CARGO_VER}" ]]; then
+              echo "Error: release tag ${TAG} does not match Cargo.toml workspace version v${CARGO_VER}" >&2
+              exit 1
+            fi
           elif [[ -n "${INPUT_TAG}" ]]; then
             TAG="${INPUT_TAG}"
           else
-            VER="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-            TAG="v${VER}"
+            TAG="v${CARGO_VER}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
       - name: Build release binary

@@ -1684,7 +1684,8 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
         && !tools.is_empty()
         && (reply.content.contains("<tool_call>")
             || reply.content.contains("<function=")
-            || reply.content.contains("[TOOL_CALLS]"))
+            || reply.content.contains("[TOOL_CALLS]")
+            || reply.content.contains("<|content_invoke_tool_json|>"))
     {
         let (cleaned, extracted) = extract_text_tool_calls(&reply.content, tools);
         if !extracted.is_empty() {

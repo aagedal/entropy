@@ -797,6 +797,7 @@ pub async fn run_subagent_loop_with_capabilities(
         caps,
     ))
     .await
+    .0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -814,7 +815,7 @@ async fn run_subagent_loop_with_capabilities_inner(
     sub_budget: SubagentBudget,
     lsp: Option<Arc<LspManager>>,
     caps: SubagentCapabilities,
-) -> String {
+) -> (String, Option<TokenUsage>) {
     let started_at = Instant::now();
     let max_steps = sub_budget.max_steps.max(1);
     let mut prior_messages: Vec<Value> = Vec::new();
@@ -822,8 +823,11 @@ async fn run_subagent_loop_with_capabilities_inner(
         match acquire_subagent_resume_lock(parent_chat_id, resume_id) {
             Some(guard) => Some(guard),
             None => {
-                return format!(
-                    "Sub-agent error: `{resume_id}` is already running concurrently and cannot be resumed in parallel."
+                return (
+                    format!(
+                        "Sub-agent error: `{resume_id}` is already running concurrently and cannot be resumed in parallel."
+                    ),
+                    None,
                 );
             }
         }
@@ -832,7 +836,10 @@ async fn run_subagent_loop_with_capabilities_inner(
     };
     let mut loaded_resume_chat = if let Some(resume_id) = req.resume.as_deref() {
         let Some(p) = persistence else {
-            return "Sub-agent error: `resume` requires sub-agent transcript persistence.".into();
+            return (
+                "Sub-agent error: `resume` requires sub-agent transcript persistence.".into(),
+                None,
+            );
         };
         let store = p.store.clone();
         let project_id = p.project_id.clone();
@@ -849,15 +856,21 @@ async fn run_subagent_loop_with_capabilities_inner(
                     .as_ref()
                     .is_some_and(|m| m.parent_chat == parent_chat_id);
                 if !belongs_to_parent {
-                    return format!(
-                        "Sub-agent error: `{resume_id}` is not a sub-agent belonging to this chat."
+                    return (
+                        format!(
+                            "Sub-agent error: `{resume_id}` is not a sub-agent belonging to this chat."
+                        ),
+                        None,
                     );
                 }
                 Some(loaded)
             }
             Err(e) => {
-                return format!(
-                    "Sub-agent error: couldn't load sub-agent `{resume_id}` to resume: {e:#}"
+                return (
+                    format!(
+                        "Sub-agent error: couldn't load sub-agent `{resume_id}` to resume: {e:#}"
+                    ),
+                    None,
                 );
             }
         }
@@ -1013,13 +1026,13 @@ async fn run_subagent_loop_with_capabilities_inner(
             if let Some(wt) = worktree.take() {
                 wt.cleanup().await;
             }
-            return cancel_msg;
+            return (cancel_msg, None);
         }
         Err(err) => {
             if let Some(wt) = worktree.take() {
                 wt.cleanup().await;
             }
-            return format!("Sub-agent error: {err:#}");
+            return (format!("Sub-agent error: {err:#}"), None);
         }
     };
 
@@ -1501,6 +1514,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                             abort.summary()
                         )
                     };
+                    workspace.stop_background_processes();
                     let (final_text, patch, clean_diff) =
                         finalize_worktree_summary(base, worktree.as_ref(), &req.id, main_ws_root).await;
                     saved_patch_path = patch;
@@ -1538,6 +1552,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                         continue;
                     }
                     let base = "Sub-agent response was truncated at the token limit before producing a final summary.".to_string();
+                    workspace.stop_background_processes();
                     let (final_text, patch, clean_diff) =
                         finalize_worktree_summary(base, worktree.as_ref(), &req.id, main_ws_root).await;
                     saved_patch_path = patch;
@@ -1608,6 +1623,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                 } else {
                     trimmed.to_string()
                 };
+                workspace.stop_background_processes();
                 let (final_text, patch, clean_diff) =
                     finalize_worktree_summary(base, worktree.as_ref(), &req.id, main_ws_root).await;
                 saved_patch_path = patch;
@@ -1786,26 +1802,42 @@ async fn run_subagent_loop_with_capabilities_inner(
                                     direct_secrets: caps.direct_secrets.clone(),
                                     max_depth: 1,
                                 };
+                                let max_steps_ceiling = sub_budget.max_steps.clamp(1, 8);
                                 let child_budget = SubagentBudget {
-                                    max_steps: sub_budget.max_steps.min(8),
+                                    max_steps: child_req
+                                        .max_steps
+                                        .map(|s| s.clamp(1, max_steps_ceiling))
+                                        .unwrap_or(max_steps_ceiling),
                                     max_tokens: sub_budget.max_tokens.map(|t| t / 2),
                                     max_duration: sub_budget.max_duration.map(|d| d / 2),
                                 };
-                                let child_fut = Box::pin(run_subagent_loop_with_capabilities(
-                                    project_name,
-                                    parent_chat_id,
-                                    folders,
-                                    endpoint,
-                                    model_label,
-                                    &child_req,
-                                    tool_cancel_rx.clone(),
-                                    subagent_cancel.clone(),
-                                    observer,
-                                    persistence,
-                                    child_budget,
-                                    None,
-                                    child_caps,
-                                ));
+                                let child_folders_storage: Vec<WorkspaceFolder>;
+                                let child_folders: &[WorkspaceFolder] =
+                                    if let Some(wt) = worktree.as_ref() {
+                                        child_folders_storage = vec![WorkspaceFolder {
+                                            path: wt.workspace_path.clone(),
+                                            writable: false,
+                                        }];
+                                        &child_folders_storage
+                                    } else {
+                                        folders
+                                    };
+                                let child_fut =
+                                    Box::pin(run_subagent_loop_with_capabilities_inner(
+                                        project_name,
+                                        parent_chat_id,
+                                        child_folders,
+                                        endpoint,
+                                        model_label,
+                                        &child_req,
+                                        tool_cancel_rx.clone(),
+                                        subagent_cancel.clone(),
+                                        observer,
+                                        persistence,
+                                        child_budget,
+                                        None,
+                                        child_caps,
+                                    ));
                                 match run_tool_future_with_grace(
                                     child_fut,
                                     &mut parent_cancel,
@@ -1816,7 +1848,29 @@ async fn run_subagent_loop_with_capabilities_inner(
                                 )
                                 .await
                                 {
-                                    ToolWaitOutcome::Completed(r) => (true, r),
+                                    ToolWaitOutcome::Completed((r, child_usage)) => {
+                                        if let Some(u) = child_usage {
+                                            has_usage = true;
+                                            cumulative_usage.prompt_tokens = cumulative_usage
+                                                .prompt_tokens
+                                                .saturating_add(u.prompt_tokens);
+                                            cumulative_usage.completion_tokens = cumulative_usage
+                                                .completion_tokens
+                                                .saturating_add(u.completion_tokens);
+                                            cumulative_usage.total_tokens = cumulative_usage
+                                                .total_tokens
+                                                .saturating_add(u.total_tokens);
+                                            cumulative_usage.cached_tokens = cumulative_usage
+                                                .cached_tokens
+                                                .saturating_add(u.cached_tokens);
+                                            cumulative_usage.cache_write_tokens = cumulative_usage
+                                                .cache_write_tokens
+                                                .saturating_add(u.cache_write_tokens);
+                                            est_cumulative_tokens = est_cumulative_tokens
+                                                .saturating_add(u.total_tokens);
+                                        }
+                                        (true, r)
+                                    }
                                     ToolWaitOutcome::ParentCancelled => {
                                         record_cancelled_tool_batch(
                                             &req.id,
@@ -2172,6 +2226,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                                 context::estimate_request_tokens(&system, &active, synth_tools);
                             continue;
                         }
+                        workspace.stop_background_processes();
                         if let Some((salvaged, patch, clean_diff)) =
                             try_salvage_worktree_on_synthesis_error(
                                 &err,
@@ -2193,6 +2248,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                         return Err(err);
                     }
                     Err(err) => {
+                        workspace.stop_background_processes();
                         if let Some((salvaged, patch, clean_diff)) =
                             try_salvage_worktree_on_synthesis_error(
                                 &err,
@@ -2318,7 +2374,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                     "\n\n[subagent_id: {cid} — pass resume=\"{cid}\" to continue with this sub-agent's context]"
                 ));
             }
-            text
+            (text, final_usage)
         }
         Ok(SubagentOutcome::Cancelled(msg)) => {
             finalize_child_meta(
@@ -2337,7 +2393,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                     child_chat: child_chat_id,
                 });
             }
-            msg
+            (msg, final_usage)
         }
         Err(e) => {
             let masked_detail = secret_masker.mask(&format!("{e:#}")).into_owned();
@@ -2358,7 +2414,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                     child_chat: child_chat_id,
                 });
             }
-            err
+            (err, final_usage)
         }
     }
 }

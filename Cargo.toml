@@ -5,14 +5,16 @@ members = ["crates/entropy", "crates/entropy-tui"]
 [workspace.package]
 version = "0.15.0"
 edition = "2024"
+rust-version = "1.90"
 license = "MIT"
 repository = "https://github.com/aagedal/entropy"
 
 [workspace.dependencies]
-entropy = { path = "crates/entropy" }
+entropy = { version = "0.15.0", path = "crates/entropy" }
 aho-corasick = "1"
 anyhow = "1"
 base64 = "0.22"
+directories = "6"
 futures-util = "0.3"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }

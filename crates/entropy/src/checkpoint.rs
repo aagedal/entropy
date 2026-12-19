@@ -499,7 +499,16 @@ pub fn restore_git_tree_snapshot(repo_root: &Path, tree_oid: &str) -> anyhow::Re
         let status = String::from_utf8_lossy(parts[i]);
         let rel = String::from_utf8_lossy(parts[i + 1]).into_owned();
         i += 2;
-        if rel.is_empty() || rel.contains("..") {
+        if rel.is_empty()
+            || Path::new(&rel).components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
             continue;
         }
         if status.starts_with('A') {
@@ -528,6 +537,35 @@ pub fn restore_git_tree_snapshot(repo_root: &Path, tree_oid: &str) -> anyhow::Re
         }
     }
     let _guard = TmpIdxGuard(tmp_index.clone());
+
+    // Remove newly added files (and prune any newly empty directories blocking restored files)
+    // BEFORE `git checkout-index` so file-to-directory replacements restore cleanly.
+    for path in to_remove {
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            #[cfg(windows)]
+            if meta.permissions().readonly() {
+                let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&path, perms);
+            }
+            #[cfg(not(windows))]
+            let _ = meta;
+            if std::fs::remove_file(&path).is_ok() {
+                report.removed.push(path.clone());
+                let mut parent = path.parent();
+                while let Some(dir) = parent {
+                    if dir == repo_root || !dir.starts_with(repo_root) {
+                        break;
+                    }
+                    if std::fs::remove_dir(dir).is_err() {
+                        break;
+                    }
+                    parent = dir.parent();
+                }
+            }
+        }
+    }
 
     if !to_restore_rel.is_empty() {
         let rt = hardened_git_cmd(repo_root)
@@ -558,13 +596,22 @@ pub fn restore_git_tree_snapshot(repo_root: &Path, tree_oid: &str) -> anyhow::Re
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            for rel in &to_restore_rel {
-                stdin.write_all(rel.as_bytes())?;
-                stdin.write_all(&[0])?;
-            }
-        }
+        let writer = child.stdin.take().map(|mut stdin| {
+            let paths = to_restore_rel;
+            std::thread::spawn(move || {
+                for rel in paths {
+                    if stdin.write_all(rel.as_bytes()).is_err()
+                        || stdin.write_all(&[0]).is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
         let co = child.wait_with_output()?;
+        if let Some(handle) = writer {
+            let _ = handle.join();
+        }
         if !co.status.success() {
             anyhow::bail!(
                 "git checkout-index failed: {}",
@@ -572,13 +619,6 @@ pub fn restore_git_tree_snapshot(repo_root: &Path, tree_oid: &str) -> anyhow::Re
             );
         }
         report.restored = to_restore;
-    }
-
-    for path in to_remove {
-        if std::fs::symlink_metadata(&path).is_ok() {
-            let _ = std::fs::remove_file(&path);
-            report.removed.push(path);
-        }
     }
     Ok(report)
 }
@@ -625,13 +665,21 @@ fn retain_git_ignored_files(
     else {
         return files;
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        for (rel, _) in &rel_to_orig {
-            let _ = stdin.write_all(rel.as_bytes());
-            let _ = stdin.write_all(&[0]);
-        }
+    let writer = child.stdin.take().map(|mut stdin| {
+        let rels: Vec<String> = rel_to_orig.iter().map(|(rel, _)| rel.clone()).collect();
+        std::thread::spawn(move || {
+            for rel in rels {
+                if stdin.write_all(rel.as_bytes()).is_err() || stdin.write_all(&[0]).is_err() {
+                    break;
+                }
+            }
+        })
+    });
+    let out_res = child.wait_with_output();
+    if let Some(handle) = writer {
+        let _ = handle.join();
     }
-    let Ok(out) = child.wait_with_output() else {
+    let Ok(out) = out_res else {
         return files;
     };
     // `git check-ignore` exits 0 when at least one path is ignored, 1 when none are ignored.
@@ -1050,10 +1098,13 @@ impl CheckpointRecorder {
     /// Moves the recorded snapshots out into a [`TurnCheckpoint`] without cloning file buffers,
     /// or returns `None` if no files changed. Clears the recorder's internal maps.
     pub fn take_finish(&self) -> Option<TurnCheckpoint> {
-        let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
-        let mut skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
-        let files = std::mem::take(&mut *guard);
-        skipped.clear();
+        let files = {
+            let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
+            let mut skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
+            let files = std::mem::take(&mut *guard);
+            skipped.clear();
+            files
+        };
         self.build_checkpoint(files)
     }
 

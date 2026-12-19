@@ -11,8 +11,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::config::{EntropyConfig, WorkspaceTrustStatus};
-use crate::hooks::detect_post_edit_check;
-use crate::path_rules::PathBoundaryRules;
+use crate::hooks::{detect_post_edit_check, resolve_post_edit_check_with_trust};
 use crate::prompt::{MAX_MEMORY_CHARS, load_global_memory, load_project_memory, parse_memory_notes};
 
 const MAX_AUDIT_FILE_BYTES: u64 = 256 * 1024;
@@ -239,7 +238,13 @@ pub fn audit_workspace(
     let mut sources = Vec::new();
     let mut instruction_texts: Vec<(String, String)> = Vec::new();
 
+    let workspace_trusted = matches!(trust, WorkspaceTrustStatus::Trusted { .. });
     for rel in INSTRUCTION_CANDIDATES {
+        if !workspace_trusted
+            && matches!(*rel, ".entropy/SYSTEM.md" | ".entropy/APPEND_SYSTEM.md")
+        {
+            continue;
+        }
         let p = workspace_root.join(rel);
         if let Some(text) = read_regular_text_bounded(&p) {
             sources.push(AuditSourceSummary {
@@ -394,13 +399,16 @@ pub fn audit_workspace(
     }
 
     // 5. Verification / Stop gate & workspace trust.
-    let has_stop_hook = config.done_check.as_deref().is_some_and(|s| {
-        let t = s.trim();
-        !t.is_empty() && !t.eq_ignore_ascii_case("off")
-    }) || config
-        .hooks
-        .iter()
-        .any(|h| h.enabled && h.event == crate::hooks::HookEvent::Stop);
+    let has_stop_hook = resolve_post_edit_check_with_trust(
+        config.done_check.as_deref(),
+        workspace_root,
+        workspace_trusted,
+    )
+    .is_some()
+        || config
+            .hooks
+            .iter()
+            .any(|h| h.enabled && h.event == crate::hooks::HookEvent::Stop);
     if !has_stop_hook
         && let Some(detected) = detect_post_edit_check(workspace_root)
     {
@@ -422,7 +430,6 @@ pub fn audit_workspace(
         });
     }
 
-    let _ = PathBoundaryRules::default();
     DoctorReport {
         project_name,
         context_window,

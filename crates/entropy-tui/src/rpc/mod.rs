@@ -1035,11 +1035,20 @@ where
                             write_err(&writer, req_id, "model connection is not ready").await;
                             continue;
                         }
+                        pending_async_ops += 1;
                         let endpoint = cfg.connection.endpoint();
                         let chat_snapshot = chat.clone();
                         let writer_side = writer.clone();
+                        let done_tx = internal_tx.clone();
                         let chat_id = chat.id.clone();
                         tokio::spawn(async move {
+                            struct AsyncOpGuard(mpsc::UnboundedSender<InternalEvent>);
+                            impl Drop for AsyncOpGuard {
+                                fn drop(&mut self) {
+                                    let _ = self.0.send(InternalEvent::AsyncOpDone);
+                                }
+                            }
+                            let _guard = AsyncOpGuard(done_tx);
                             match entropy::side_chat_reply(&endpoint, &chat_snapshot, &history, &q)
                                 .await
                             {

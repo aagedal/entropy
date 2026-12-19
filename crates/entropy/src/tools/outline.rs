@@ -14,44 +14,6 @@ const MAX_RANK_BYTES_PER_FILE: usize = 64 * 1024;
 /// Symbols defined in more than this many files are treated as generic and excluded from ranking.
 const MAX_SYMBOL_FILE_FREQ: usize = 8;
 
-/// Extracts notable defined identifier names (structs, classes, traits, interfaces, functions,
-/// constants) from a source file for lightweight cross-file reference ranking.
-#[cfg(test)]
-fn extract_defined_identifiers(path: &Path, text: &str) -> Vec<String> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let (pub_syms, other_syms) = match ext.as_str() {
-        "rs" => compact_rust_symbols(text),
-        "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => compact_js_ts_symbols(text),
-        "py" | "pyi" => compact_python_symbols(text),
-        "go" => compact_go_symbols(text),
-        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => compact_c_cpp_symbols(text),
-        _ => return Vec::new(),
-    };
-    let is_c_cpp = matches!(ext.as_str(), "c" | "cc" | "cpp" | "cxx" | "h" | "hpp");
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for sym in pub_syms.into_iter().chain(other_syms) {
-        // Entries look like `"struct Engine"`, `"fn run_turn"`, `"class Worker"`, `"type Foo"`,
-        // or full signatures for C/C++ (e.g. `"int compute_score(int a, int b)"`, `"struct Node : Base"`).
-        let name = if is_c_cpp {
-            extract_c_cpp_declared_ident(&sym).unwrap_or("")
-        } else {
-            sym.split_whitespace().last().unwrap_or("").trim()
-        };
-        if name.len() < 4 || is_generic_rank_ident(name) {
-            continue;
-        }
-        if seen.insert(name.to_string()) {
-            out.push(name.to_string());
-        }
-    }
-    out
-}
-
 fn extract_c_cpp_declared_ident(sig: &str) -> Option<&str> {
     let trimmed = sig.trim();
     for kw in ["struct ", "class ", "enum class ", "enum ", "namespace ", "union "] {
@@ -121,37 +83,6 @@ fn is_generic_rank_ident(ident: &str) -> bool {
 }
 
 /// Tokenizes unique ASCII identifier tokens (`[A-Za-z_][A-Za-z0-9_]*`, length >= 4) in `text`
-/// up to `MAX_RANK_BYTES_PER_FILE`.
-#[cfg(test)]
-fn collect_unique_identifiers(text: &str) -> HashSet<&str> {
-    let limit = text.len().min(MAX_RANK_BYTES_PER_FILE);
-    let mut end = limit;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let slice = &text[..end];
-    let bytes = slice.as_bytes();
-    let mut idents = HashSet::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            if i - start >= 4 {
-                idents.insert(&slice[start..i]);
-            }
-        } else {
-            i += 1;
-        }
-    }
-    idents
-}
-
-/// Tokenizes unique ASCII identifier tokens (`[A-Za-z_][A-Za-z0-9_]*`, length >= 4) in `text`
 /// directly into FNV-1a 64-bit hashes in a single pass (avoiding an intermediate `HashSet<&str>`).
 fn collect_unique_identifier_hashes(text: &str) -> HashSet<u64> {
     let limit = text.len().min(MAX_RANK_BYTES_PER_FILE);
@@ -190,86 +121,12 @@ fn collect_unique_identifier_hashes(text: &str) -> HashSet<u64> {
 /// preserved verbatim.
 #[cfg(test)]
 pub(super) fn rank_directory_files(files: &[(&Path, &str)]) -> (Vec<usize>, Vec<usize>) {
-    let n = files.len();
-    if n <= 1 {
-        return ((0..n).collect(), vec![0; n]);
-    }
-
-    // 1. Build symbol -> defining file indices.
-    let mut sym_defs: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, (path, text)) in files.iter().enumerate() {
-        for ident in extract_defined_identifiers(path, text) {
-            sym_defs.entry(ident).or_default().push(idx);
-        }
-    }
-    sym_defs.retain(|_, defs| !defs.is_empty() && defs.len() <= MAX_SYMBOL_FILE_FREQ);
-
-    if sym_defs.is_empty() {
-        return ((0..n).collect(), vec![0; n]);
-    }
-
-    // 2. Count directed cross-file edges (file `src` references symbols defined in `dst`).
-    let mut edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
-    let mut in_refs: Vec<usize> = vec![0; n];
-    for (src, (_, text)) in files.iter().enumerate() {
-        let tokens = collect_unique_identifiers(text);
-        let mut target_counts: HashMap<usize, usize> = HashMap::new();
-        for tok in tokens {
-            if let Some(defs) = sym_defs.get(tok) {
-                for &dst in defs {
-                    if dst != src {
-                        *target_counts.entry(dst).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-        for (dst, weight) in target_counts {
-            in_refs[dst] = in_refs[dst].saturating_add(weight);
-            edges[src].push((dst, weight));
-        }
-    }
-
-    if in_refs.iter().all(|&r| r == 0) {
-        return ((0..n).collect(), in_refs);
-    }
-
-    // 3. Lightweight 2-iteration damped centrality propagation (PageRank-style) so core files
-    //    referenced by other central files rank highest.
-    let mut scores: Vec<f64> = vec![1.0 / (n as f64); n];
-    let damping = 0.85_f64;
-    for _ in 0..3 {
-        let mut next = vec![(1.0 - damping) / (n as f64); n];
-        for (src, out_edges) in edges.iter().enumerate() {
-            let total_w: usize = out_edges.iter().map(|(_, w)| *w).sum();
-            if total_w == 0 {
-                continue;
-            }
-            let share = damping * scores[src] / (total_w as f64);
-            for &(dst, w) in out_edges {
-                next[dst] += share * (w as f64);
-            }
-        }
-        scores = next;
-    }
-
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| {
-        // Primary: files with >0 incoming references ahead of 0-ref files;
-        // Secondary: PageRank centrality score (quantized to avoid float-noise ties);
-        // Tertiary: raw incoming ref count; Final: original alphabetical index.
-        let has_ref_a = in_refs[a] > 0;
-        let has_ref_b = in_refs[b] > 0;
-        has_ref_b
-            .cmp(&has_ref_a)
-            .then_with(|| {
-                let sa = (scores[a] * 1_000_000.0).round() as i64;
-                let sb = (scores[b] * 1_000_000.0).round() as i64;
-                sb.cmp(&sa)
-            })
-            .then_with(|| in_refs[b].cmp(&in_refs[a]))
-            .then_with(|| a.cmp(&b))
-    });
-    (order, in_refs)
+    let preextracted: Vec<PreextractedOutlineFile> = files
+        .iter()
+        .map(|(path, text)| preextract_for_directory_outline(path, text, 8))
+        .collect();
+    let refs: Vec<&PreextractedOutlineFile> = preextracted.iter().collect();
+    rank_preextracted_files(&refs)
 }
 
 /// Returns `true` when `path` has a file extension supported by [`heuristic_outline`].
@@ -1258,10 +1115,24 @@ fn helper_one() {}
     #[test]
     fn extract_defined_identifiers_parses_c_cpp_declarations_accurately() {
         let cpp = "struct LedgerNode : public BaseNode {\n    int value;\n};\n\nint compute_score(int a, int b) {\n    return a + b;\n}\n";
-        let idents = extract_defined_identifiers(Path::new("engine.cpp"), cpp);
-        assert!(idents.contains(&"LedgerNode".to_string()), "got {idents:?}");
-        assert!(idents.contains(&"compute_score".to_string()), "got {idents:?}");
-        assert!(!idents.iter().any(|s| s.contains(')')), "got {idents:?}");
-        assert!(!idents.contains(&"BaseNode".to_string()), "got {idents:?}");
+        let pre = preextract_for_directory_outline(Path::new("engine.cpp"), cpp, 8);
+        assert!(
+            pre.defined_ident_hashes
+                .contains(&fnv1a_ident_hash("LedgerNode")),
+            "expected LedgerNode hash in {:?}",
+            pre.defined_ident_hashes
+        );
+        assert!(
+            pre.defined_ident_hashes
+                .contains(&fnv1a_ident_hash("compute_score")),
+            "expected compute_score hash in {:?}",
+            pre.defined_ident_hashes
+        );
+        assert!(
+            !pre.defined_ident_hashes
+                .contains(&fnv1a_ident_hash("BaseNode")),
+            "unexpected BaseNode hash in {:?}",
+            pre.defined_ident_hashes
+        );
     }
 }

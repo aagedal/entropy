@@ -1444,6 +1444,7 @@ pub fn contains_unparsed_tool_call(content: &str, tool_names: &[&str]) -> bool {
             "<|tool_call|>",
             "<|tool_calls_section_begin|>",
             "<|call|>",
+            "<|content_invoke_tool_json|>",
             "[tool_calls]",
         ];
         if MARKUP_PREFIXES.iter().any(|p| l.starts_with(p)) {
@@ -1528,7 +1529,7 @@ pub fn contains_unparsed_tool_call(content: &str, tool_names: &[&str]) -> bool {
 /// Removes CommonMark inline backtick code spans (single and multi-backtick, e.g.
 /// `` `<tool_call>` `` or `` `` `<tool_call>` `` ``) from a single line so prose discussing
 /// tag names does not trigger leaked-markup detection.
-fn strip_inline_backticks(line: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn strip_inline_backticks(line: &str) -> std::borrow::Cow<'_, str> {
     let bytes = line.as_bytes();
     if !bytes.contains(&b'`') {
         return std::borrow::Cow::Borrowed(line);

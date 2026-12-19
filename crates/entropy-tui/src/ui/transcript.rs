@@ -346,7 +346,7 @@ fn build_transcript_segments(
             let prefix_len = cache
                 .assistant_prefix_cache
                 .entry(idx)
-                .or_insert_with(|| render_assistant_prefix_lines(msg, state.show_thinking, width))
+                .or_insert_with(|| render_assistant_prefix_lines(msg, layout_key.show_thinking, width))
                 .len();
             if prefix_len > 0 {
                 push_seg(
@@ -531,11 +531,11 @@ fn build_transcript_segments(
                 &state.streaming_reasoning,
                 state.streaming_reasoning_gen,
                 state.streaming_reasoning_epoch,
-                state.show_thinking,
+                layout_key.show_thinking,
                 width,
                 theme_gen,
             );
-            if !state.show_thinking {
+            if !layout_key.show_thinking {
                 let mut collapsed = Vec::with_capacity(2);
                 push_collapsed_thinking_line(
                     &mut collapsed,
@@ -1064,8 +1064,8 @@ pub(super) fn draw_transcript(
                 _ => None,
             };
             let slice = seg_slice(&segments[seg_idx], &cache);
-            let local_start = scroll_top.saturating_sub(cursor);
             let local_end = end.min(seg_end).saturating_sub(cursor).min(slice.len());
+            let local_start = scroll_top.saturating_sub(cursor).min(local_end);
             for (off, raw_line) in slice[local_start..local_end].iter().enumerate() {
                 let abs_line = cursor + local_start + off;
                 if let Some(ref action) = seg_action {
@@ -1433,8 +1433,8 @@ pub fn extract_transcript_selection(
         if seg_end > start.line {
             ensure_segment_materialized(&mut segments[seg_idx], state, &mut cache, width);
             let slice = seg_slice(&segments[seg_idx], &cache);
-            let local_start = start.line.saturating_sub(cursor);
             let local_end = (last_line + 1).min(seg_end).saturating_sub(cursor).min(slice.len());
+            let local_start = start.line.saturating_sub(cursor).min(local_end);
             for (off, line) in slice[local_start..local_end].iter().enumerate() {
                 let abs_line = cursor + local_start + off;
                 let plain = line_content_text(line);
@@ -2545,7 +2545,9 @@ fn render_message_lines(
             out.push(Line::default());
         }
         "assistant" => {
-            out.extend(render_assistant_prefix_lines(msg, state.show_thinking, width));
+            let show_thinking =
+                state.show_thinking && state.tool_visibility != crate::state::ToolVisibility::Zen;
+            out.extend(render_assistant_prefix_lines(msg, show_thinking, width));
 
             if let Some(calls) = msg["tool_calls"].as_array() {
                 for call in calls {
@@ -3243,7 +3245,7 @@ pub fn render_message_for_scrollback(
     )
 }
 
-/// Like [`render_message_for_scrollback`], skipping `tool_calls` whose results are already in
+/// Like `render_message_for_scrollback`, skipping `tool_calls` whose results are already in
 /// `completed_calls` so `--inline` scrollback does not duplicate tool calls above their tool card.
 #[allow(clippy::too_many_arguments)]
 pub fn render_message_for_scrollback_with_completed(

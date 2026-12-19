@@ -1,15 +1,17 @@
-//! **Entropy** — a lean, standalone coding agent harness tuned for local models.
+//! **Entropy** — a lean, standalone, UI-agnostic coding agent harness tuned for local models.
 //!
-//! Zero dependencies on UI frameworks, model servers, or OS-specific sandboxes:
-//! - [`prompt`]: ~250-token system prompt with `AGENTS.md` / `CLAUDE.md` and `.entropy/SYSTEM.md` overrides.
-//! - [`tools`] & [`edit`]: 7 focused tools (`read`, `glob`, `grep`, `write`, `edit`, `bash`,
-//!   plus isolated `subagent` delegation) with forgiving multi-strategy edit matching, atomic
-//!   multi-hunk edits, closest-snippet hints, concise unified diffs, and pluggable
-//!   [`tools::CommandRunner`] execution.
-//! - [`context`]: Live token estimation, stale tool-output pruning, and structured conversation compaction.
-//! - [`chat`]: Persistent JSON transcripts with non-destructive compaction checkpoints and chat branching (`fork`).
-//! - [`engine`]: Streaming OpenAI-compatible turn loop with mid-turn steering (`steer`),
-//!   interactive tool approvals, and pluggable read-only sub-agents.
+//! Embeddable in host applications without pulling in terminal or GUI frameworks:
+//! - [`prompt`]: Lean system prompt with `AGENTS.md` / `CLAUDE.md`, project memory, and trusted
+//!   `.entropy/SYSTEM.md` overrides.
+//! - [`tools`] & [`edit`]: 7 core tools (`read`, `glob`, `grep`, `write`, `edit`, `bash`, and
+//!   isolated `subagent` delegation) plus zero-idle-cost optional tools (`lsp`, `web_fetch`,
+//!   `web_search`, MCP, and custom tools), with forgiving multi-strategy edits, opt-in `hashline`
+//!   mode, and pluggable [`tools::CommandRunner`] / [`sandbox`] execution.
+//! - [`wire`] & [`engine`]: Native OpenAI Completions, OpenAI Responses, Anthropic Messages, and
+//!   Google Gemini streaming adapters with mid-turn steering, follow-up queues, approvals, hooks,
+//!   and sub-agents.
+//! - [`context`] & [`chat`]: Live token estimation, epoch-scoped pruning, two-stage compaction,
+//!   and persistent JSON transcripts with checkpoints and chat branching (`fork`).
 
 pub mod agents;
 pub mod approval;

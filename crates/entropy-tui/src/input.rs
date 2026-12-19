@@ -782,6 +782,7 @@ pub(crate) fn handle_key_event(
                         state.sandbox,
                         state.config.sandbox_writable_paths.clone(),
                         entropy::collect_config_secret_env_vars(&state.config),
+                        state.config.permissions.path_boundary_rules(),
                         cmd,
                         tx,
                     );

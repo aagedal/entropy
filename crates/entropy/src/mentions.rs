@@ -98,12 +98,27 @@ fn run_bounded_git_cmd(workspace_root: &Path, args: &[&str]) -> Option<String> {
 
 /// Fast zero-subprocess check for whether `text` contains any special context mention
 /// (`@diff`, `@staged`, `@problems`, `@git:<ref>`).
+fn trim_mention_token(raw_tok: &str) -> &str {
+    raw_tok
+        .trim_start_matches(['(', '[', '"', '\'', '`'])
+        .trim_end_matches(['.', ',', ';', ':', ')', ']', '?', '!', '"', '\'', '`'])
+}
+
+fn strip_git_mention_prefix(rest: &str) -> Option<&str> {
+    let (prefix, suffix) = rest.split_once(':')?;
+    if prefix.eq_ignore_ascii_case("git") {
+        Some(suffix)
+    } else {
+        None
+    }
+}
+
 pub fn has_special_at_mentions(text: &str) -> bool {
     if !text.contains('@') {
         return false;
     }
     for raw_tok in text.split_whitespace() {
-        let tok = raw_tok.trim_end_matches(['.', ',', ';', ':', ')', ']', '?', '!']);
+        let tok = trim_mention_token(raw_tok);
         let Some(rest) = tok.strip_prefix('@') else {
             continue;
         };
@@ -111,7 +126,7 @@ pub fn has_special_at_mentions(text: &str) -> bool {
         if matches!(lower.as_str(), "diff" | "staged" | "problems") {
             return true;
         }
-        if let Some(git_ref) = rest.strip_prefix("git:").or_else(|| rest.strip_prefix("GIT:"))
+        if let Some(git_ref) = strip_git_mention_prefix(rest)
             && is_safe_git_ref(git_ref)
         {
             return true;
@@ -136,7 +151,7 @@ pub fn expand_special_at_mentions(
     let mut total_chars = 0usize;
 
     for raw_tok in text.split_whitespace() {
-        let tok = raw_tok.trim_end_matches(['.', ',', ';', ':', ')', ']', '?', '!']);
+        let tok = trim_mention_token(raw_tok);
         let Some(rest) = tok.strip_prefix('@') else {
             continue;
         };
@@ -175,7 +190,7 @@ pub fn expand_special_at_mentions(
                 "@problems (LSP diagnostics)".into(),
                 clip(&body, MAX_AT_MENTION_BLOCK_CHARS),
             ))
-        } else if let Some(git_ref) = rest.strip_prefix("git:").or_else(|| rest.strip_prefix("GIT:")) {
+        } else if let Some(git_ref) = strip_git_mention_prefix(rest) {
             if !is_safe_git_ref(git_ref) {
                 continue;
             }
@@ -207,7 +222,7 @@ pub fn expand_special_at_mentions(
                 break;
             }
             let clipped = clip(&body, rem);
-            total_chars = total_chars.saturating_add(clipped.len());
+            total_chars = total_chars.saturating_add(clipped.chars().count());
             blocks.push((label, clipped));
         }
     }

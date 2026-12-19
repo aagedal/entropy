@@ -301,19 +301,26 @@ impl SecretMasker {
                     tracing::warn!(
                         error = %err,
                         needle_count = needles.len(),
-                        "Aho-Corasick build for secret needles failed; falling back to shorter needles"
+                        "Aho-Corasick build for secret needles failed; retrying with shorter needles"
                     );
-                    needles.retain(|n| n.needle.len() <= 512);
+                    let short_needles: Vec<SecretNeedle> = needles
+                        .iter()
+                        .filter(|n| n.needle.len() <= 512)
+                        .cloned()
+                        .collect();
                     match AhoCorasick::builder()
                         .match_kind(MatchKind::LeftmostLongest)
-                        .build(needles.iter().map(|n| n.needle.as_str()))
+                        .build(short_needles.iter().map(|n| n.needle.as_str()))
                     {
-                        Ok(ac) => Some(ac),
+                        Ok(ac) => {
+                            needles = short_needles;
+                            Some(ac)
+                        }
                         Err(fallback_err) => {
                             tracing::error!(
                                 error = %fallback_err,
                                 needle_count = needles.len(),
-                                "Aho-Corasick fallback build for secret needles failed; using linear scan fallback"
+                                "Aho-Corasick fallback build for secret needles failed; using linear scan fallback with all needles"
                             );
                             None
                         }

@@ -2870,6 +2870,49 @@ pub async fn run_process_streaming(
 /// chunk. If the command produces zero output for `idle_timeout` while still running (and
 /// `bg_manager` has capacity), hands ownership of the live child process and pipes to `bg_manager`
 /// and returns [`ForegroundOutcome::AutoBackgrounded`] with all partial output captured so far.
+/// Drains any remaining buffered bytes from an already-exited direct child's pipes for up to
+/// 50ms, kills any orphaned grandchildren keeping stdout/stderr open, and reaps the zombie.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(unix), allow(unused_variables))]
+async fn drain_and_reap_exited_child(
+    child: &mut tokio::process::Child,
+    stdout: &mut tokio::process::ChildStdout,
+    stderr: &mut tokio::process::ChildStderr,
+    out_buf: &mut [u8],
+    err_buf: &mut [u8],
+    out_done: &mut bool,
+    err_done: &mut bool,
+    capture: &mut HeadTailBuffer,
+    on_output: &Option<OutputCallback>,
+    group_guard: &mut GroupGuard,
+    reaped_status: &mut Option<std::process::ExitStatus>,
+) {
+    let drain_deadline = tokio::time::sleep(Duration::from_millis(50));
+    tokio::pin!(drain_deadline);
+    while !(*out_done && *err_done) {
+        tokio::select! {
+            res = stdout.read(out_buf), if !*out_done => match res {
+                Ok(0) | Err(_) => *out_done = true,
+                Ok(n) => capture.push_stream(OutputStream::Stdout, &out_buf[..n], on_output),
+            },
+            res = stderr.read(err_buf), if !*err_done => match res {
+                Ok(0) | Err(_) => *err_done = true,
+                Ok(n) => capture.push_stream(OutputStream::Stderr, &err_buf[..n], on_output),
+            },
+            _ = &mut drain_deadline => break,
+        }
+    }
+    if !(*out_done && *err_done) {
+        kill_process_group_async(group_guard.0.take()).await;
+    } else {
+        group_guard.0 = None;
+    }
+    #[cfg(unix)]
+    if let Ok(Some(status)) = child.try_wait() {
+        *reaped_status = Some(status);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_process_or_background(
     mut std_command: std::process::Command,
@@ -2954,37 +2997,23 @@ async fn run_process_or_background(
                     false
                 };
                 if child_exited {
-                    // Direct child already exited while stdout/stderr stayed open and silent for
-                    // `idle_timeout` (e.g. an orphaned background grandchild kept the pipes open).
-                    // On Unix `child_has_exited_unreaped` left the child as an unreaped zombie so
-                    // its PID/PGID stay pinned during the brief drain and `kill_process_group`.
-                    let drain_deadline = tokio::time::sleep(Duration::from_millis(50));
-                    tokio::pin!(drain_deadline);
-                    while !(out_done && err_done) {
-                        tokio::select! {
-                            res = stdout.read(&mut out_buf), if !out_done => match res {
-                                Ok(0) | Err(_) => out_done = true,
-                                Ok(n) => capture.push_stream(OutputStream::Stdout, &out_buf[..n], &on_output),
-                            },
-                            res = stderr.read(&mut err_buf), if !err_done => match res {
-                                Ok(0) | Err(_) => err_done = true,
-                                Ok(n) => capture.push_stream(OutputStream::Stderr, &err_buf[..n], &on_output),
-                            },
-                            _ = &mut drain_deadline => break,
-                        }
-                    }
-                    if !(out_done && err_done) {
-                        kill_process_group_async(group_guard.0.take()).await;
-                    } else {
-                        group_guard.0 = None;
-                    }
-                    #[cfg(unix)]
-                    if let Ok(Some(status)) = child.try_wait() {
-                        reaped_status = Some(status);
-                    }
+                    drain_and_reap_exited_child(
+                        &mut child,
+                        &mut stdout,
+                        &mut stderr,
+                        &mut out_buf,
+                        &mut err_buf,
+                        &mut out_done,
+                        &mut err_done,
+                        &mut capture,
+                        &on_output,
+                        &mut group_guard,
+                        &mut reaped_status,
+                    )
+                    .await;
                     break;
                 }
-                if promote_on_timeout && let Ok(slot) = bg_manager.reserve_slot() {
+                if let Ok(slot) = bg_manager.reserve_slot() {
                     capture.flush_stream(&on_output);
                     let seed = capture.seed_bytes();
                     let total = capture.total;
@@ -3034,6 +3063,20 @@ async fn run_process_or_background(
                     false
                 };
                 if child_exited {
+                    drain_and_reap_exited_child(
+                        &mut child,
+                        &mut stdout,
+                        &mut stderr,
+                        &mut out_buf,
+                        &mut err_buf,
+                        &mut out_done,
+                        &mut err_done,
+                        &mut capture,
+                        &on_output,
+                        &mut group_guard,
+                        &mut reaped_status,
+                    )
+                    .await;
                     break;
                 }
                 if promote_on_timeout && let Ok(slot) = bg_manager.reserve_slot() {
@@ -3084,9 +3127,23 @@ async fn run_process_or_background(
                     false
                 };
                 if child_exited {
+                    drain_and_reap_exited_child(
+                        &mut child,
+                        &mut stdout,
+                        &mut stderr,
+                        &mut out_buf,
+                        &mut err_buf,
+                        &mut out_done,
+                        &mut err_done,
+                        &mut capture,
+                        &on_output,
+                        &mut group_guard,
+                        &mut reaped_status,
+                    )
+                    .await;
                     break;
                 }
-                if promote_on_timeout && let Ok(slot) = bg_manager.reserve_slot() {
+                if let Ok(slot) = bg_manager.reserve_slot() {
                     capture.flush_stream(&on_output);
                     let seed = capture.seed_bytes();
                     let total = capture.total;

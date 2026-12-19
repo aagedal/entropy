@@ -3,6 +3,7 @@ name = "entropy-tui"
 description = "Entropy TUI — terminal interface for the Entropy local-model-first coding harness"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../../README.md"
@@ -21,7 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 futures-util.workspace = true
-directories = "6"
+directories.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = { version = "0.28", features = ["event-stream"] }
 ratatui = "0.29"

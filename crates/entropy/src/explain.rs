@@ -76,6 +76,7 @@ pub fn explain_shell_command(command: &str) -> CommandExplanation {
     let mut risk = CommandRisk::Low;
 
     let segments = split_shell_segments(trimmed);
+    let piped_to_shell = has_pipe_to_shell(&segments);
     for (op, seg) in segments {
         let seg = seg.trim();
         if seg.is_empty() {
@@ -105,7 +106,7 @@ pub fn explain_shell_command(command: &str) -> CommandExplanation {
         warnings.push("Contains command substitution (`$(...)` or backticks).".into());
         risk = risk.max(CommandRisk::Medium);
     }
-    if has_pipe_to_shell(trimmed) {
+    if piped_to_shell {
         warnings.push("Pipes remote or generated output directly into a shell interpreter.".into());
         risk = CommandRisk::High;
     }
@@ -129,14 +130,31 @@ pub fn explain_shell_command(command: &str) -> CommandExplanation {
     }
 }
 
-fn has_pipe_to_shell(cmd: &str) -> bool {
-    let lower = cmd.to_ascii_lowercase();
-    for part in lower.split('|').skip(1) {
-        let head = part
+fn has_pipe_to_shell(segments: &[(Option<&'static str>, String)]) -> bool {
+    for (op, seg) in segments {
+        if *op != Some("|") {
+            continue;
+        }
+        let mut iter = seg
             .split_whitespace()
-            .find(|t| !t.contains('='))
-            .unwrap_or("");
-        if matches!(head, "sh" | "bash" | "zsh" | "fish" | "dash" | "sudo") {
+            .skip_while(|t| t.contains('=') && !t.starts_with('-'));
+        let Some(first) = iter.next() else {
+            continue;
+        };
+        let mut head = first.rsplit('/').next().unwrap_or(first).to_ascii_lowercase();
+        if head == "env" {
+            for tok in iter {
+                if tok.starts_with('-') || tok.contains('=') {
+                    continue;
+                }
+                head = tok.rsplit('/').next().unwrap_or(tok).to_ascii_lowercase();
+                break;
+            }
+        }
+        if matches!(
+            head.as_str(),
+            "sh" | "bash" | "zsh" | "fish" | "dash" | "sudo"
+        ) {
             return true;
         }
     }
@@ -273,7 +291,16 @@ fn explain_single_segment(seg: &str) -> (String, CommandRisk, Vec<String>) {
         warnings.push("Runs with elevated privileges (`sudo`).".into());
         idx += 1;
         while idx < tokens.len() && tokens[idx].starts_with('-') {
+            let flag = tokens[idx];
             idx += 1;
+            if flag == "--" {
+                break;
+            }
+            if matches!(flag, "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-T" | "-D")
+                && idx < tokens.len()
+            {
+                idx += 1;
+            }
         }
     }
 

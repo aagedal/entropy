@@ -1481,7 +1481,7 @@ pub fn compute_approval_full_preview(
     compute_approval_full_preview_with_rules(workspace_root, name, arguments, None)
 }
 
-/// Variant of [`compute_approval_full_preview`] enforcing workspace [`entropy::PathBoundaryRules`]
+/// Variant of `compute_approval_full_preview` enforcing workspace [`entropy::PathBoundaryRules`]
 /// so hidden or write-protected file contents never leak into full `[v]` approval previews.
 pub fn compute_approval_full_preview_with_rules(
     workspace_root: &std::path::Path,
@@ -3642,6 +3642,9 @@ impl AppState {
         self.redo_checkpoints.clear();
         self.sessions.file_tracker().clear();
         self.sessions.clear_session_approvals();
+        self.persistent_runner = None;
+        self.cache_warm_in_flight = false;
+        self.warm_seq = self.warm_seq.wrapping_add(1);
         self.invalidate_transcript_cache();
         self.usage_used = 0;
         self.usage_cached = 0;
@@ -4246,12 +4249,66 @@ impl AppState {
     }
 
     /// Returns only actively executing foreground & background `bash` commands (for the docked
-    /// sidebar panel and narrow-screen pill).
+    /// sidebar panel and narrow-screen pill) without cloning completed command buffers.
     pub fn ongoing_command_items(&self) -> Vec<CommandViewItem> {
-        self.command_items()
-            .into_iter()
-            .filter(CommandViewItem::is_ongoing)
-            .collect()
+        const MAX_SIDEBAR_TAIL_BYTES: usize = 8 * 1024;
+        let bg_snaps = self
+            .sessions
+            .background_processes()
+            .snapshots(MAX_SIDEBAR_TAIL_BYTES);
+        let pending_call = self.pending_approval.as_ref().map(|p| p.call.as_str());
+        let mut items = Vec::new();
+        let base_bg_seq = self.bash_command_seq.saturating_add(1);
+        for (idx, snap) in bg_snaps.iter().enumerate() {
+            if !snap.running {
+                continue;
+            }
+            items.push(CommandViewItem {
+                id: format!("bg:{}", snap.id),
+                bg_id: Some(snap.id.clone()),
+                command: snap.command.clone(),
+                cwd: None,
+                description: None,
+                status: BashCommandStatus::Running,
+                awaiting_approval: false,
+                elapsed_ms: snap.elapsed_ms,
+                output: snap.output_tail.clone(),
+                exit_summary: snap.exit_summary.clone(),
+                sort_seq: base_bg_seq.saturating_add(idx as u64),
+            });
+        }
+        for id in &self.bash_command_order {
+            let Some(cmd) = self.bash_commands.get(id) else {
+                continue;
+            };
+            if cmd.status != BashCommandStatus::Running || pending_call == Some(cmd.id.as_str()) {
+                continue;
+            }
+            let tail = if cmd.output.len() > MAX_SIDEBAR_TAIL_BYTES {
+                let mut start = cmd.output.len() - MAX_SIDEBAR_TAIL_BYTES;
+                while start < cmd.output.len() && !cmd.output.is_char_boundary(start) {
+                    start += 1;
+                }
+                cmd.output[start..].to_string()
+            } else {
+                cmd.output.clone()
+            };
+            items.push(CommandViewItem {
+                id: cmd.id.clone(),
+                bg_id: None,
+                command: cmd.command.clone(),
+                cwd: cmd.cwd.clone(),
+                description: cmd.description.clone(),
+                status: cmd.status,
+                awaiting_approval: false,
+                elapsed_ms: cmd.elapsed_ms_now(),
+                output: tail,
+                exit_summary: cmd.exit_summary.clone(),
+                sort_seq: cmd.seq,
+            });
+        }
+        items.sort_by_key(|item| std::cmp::Reverse(item.sort_seq));
+        items
     }
 
     /// Opens the Commands inspector (`Ctrl+B` / `F6` / `/commands`).

@@ -164,7 +164,7 @@ struct Cli {
     #[arg(long, env = "ENTROPY_PROVIDER")]
     provider: Option<String>,
 
-    /// OpenAI-compatible API base URL (e.g. http://127.0.0.1:8787/v1 or https://openrouter.ai/api/v1).
+    /// OpenAI-compatible API base URL (e.g. `http://127.0.0.1:8787/v1` or `https://openrouter.ai/api/v1`).
     #[arg(long, env = "ENTROPY_BASE_URL")]
     url: Option<String>,
 
@@ -1115,7 +1115,8 @@ pub(crate) fn build_turn_config_with_host(
         let sb = Arc::new(
             SandboxedShellRunner::new(workspace_root, sandbox)
                 .with_extra_writable_paths(extra_sandbox_paths.clone())
-                .with_stripped_env(config_secret_env_vars.clone()),
+                .with_stripped_env(config_secret_env_vars.clone())
+                .with_path_rules(config.permissions.path_boundary_rules()),
         );
         let runner: Arc<dyn CommandRunner> = if config.persistent_shell == Some(true) {
             Arc::new(entropy::PersistentShellRunner::new(sb, workspace_root))
@@ -1535,13 +1536,38 @@ async fn run_tui(
         }
     }
 
-    // Install a panic hook so terminal raw mode / alternate screen is restored only when the
-    // TUI thread itself panics (background Tokio worker panics must not corrupt the active screen).
-    let tui_thread = std::thread::current().id();
+    // Track whether the current OS thread is actively polling `tui_event_loop` (even as Tokio's
+    // multi-threaded runtime migrates the task across worker threads) so the panic hook restores
+    // raw mode / alternate screen on TUI panics without letting background worker panics corrupt
+    // an active screen.
+    thread_local! {
+        static ON_TUI_LOOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    struct TuiLoopScopeGuard(bool);
+    impl Drop for TuiLoopScopeGuard {
+        fn drop(&mut self) {
+            ON_TUI_LOOP.with(|flag| flag.set(self.0));
+        }
+    }
+    struct TuiScopedFuture<F>(F);
+    impl<F: std::future::Future> std::future::Future for TuiScopedFuture<F> {
+        type Output = F::Output;
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            let prev = ON_TUI_LOOP.with(|flag| flag.replace(true));
+            let _guard = TuiLoopScopeGuard(prev);
+            // SAFETY: structural projection of pinned `TuiScopedFuture<F>` to its single field.
+            let inner = unsafe { self.map_unchecked_mut(|s| &mut s.0) };
+            inner.poll(cx)
+        }
+    }
+
     let hook_restored = Arc::clone(&term_restored);
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if std::thread::current().id() == tui_thread {
+        if ON_TUI_LOOP.with(std::cell::Cell::get) {
             TerminalGuard::restore_raw(inline_mode, !inline_mode, true, &hook_restored);
         }
         prev_hook(info);
@@ -1652,7 +1678,9 @@ async fn run_tui(
     }
 
     // Ensure terminal is always restored even on error or panic.
-    let result = tui_event_loop(&mut terminal, app_state, initial_spec, custom_chats_dir).await;
+    let result =
+        TuiScopedFuture(tui_event_loop(&mut terminal, app_state, initial_spec, custom_chats_dir))
+            .await;
 
     // Best-effort restore every terminal mode without short-circuiting so a failure in
     // `disable_raw_mode()` never skips leaving the alternate screen or showing the cursor.
@@ -2626,12 +2654,14 @@ pub(crate) fn spawn_mcp_connect_with_pending(
 }
 
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_quick_shell(
     workspace_root: &std::path::Path,
     ws_seq: u64,
     sandbox: SandboxMode,
     sandbox_writable_paths: Vec<String>,
     stripped_env: Vec<String>,
+    path_rules: entropy::PathBoundaryRules,
     command: String,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
@@ -2647,6 +2677,7 @@ pub(crate) fn spawn_quick_shell(
             SandboxedShellRunner::new(&root, sandbox)
                 .with_extra_writable_paths(extra)
                 .with_stripped_env(stripped_env)
+                .with_path_rules(path_rules)
                 .run(&command, Duration::from_secs(60), cancel_rx)
                 .await
         } else {

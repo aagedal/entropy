@@ -201,17 +201,20 @@ impl ModelLoadStatus {
 
 /// Wire protocol used to talk to a model server or cloud API.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum WireProtocol {
     /// Standard OpenAI `/v1/chat/completions` (default for local servers & OpenAI-compat gateways).
     #[default]
+    #[serde(rename = "openai-completions", alias = "open-ai-completions")]
     OpenAiCompletions,
     /// Native Anthropic `/v1/messages` API (prompt caching, native tool_use/tool_result, thinking).
+    #[serde(rename = "anthropic-messages")]
     AnthropicMessages,
     /// Native OpenAI `/v1/responses` API (Responses streaming, reasoning summaries, function_call).
+    #[serde(rename = "openai-responses", alias = "open-ai-responses")]
     OpenAiResponses,
     /// Native Google Gemini `/v1beta/models/{model}:streamGenerateContent` API (native thoughts,
     /// thought signatures, functionCall/functionResponse, inline multimodal, and cache telemetry).
+    #[serde(rename = "google-genai", alias = "google-gen-ai")]
     GoogleGenAi,
 }
 
@@ -1812,5 +1815,34 @@ mod tests {
         assert!(!ids.contains(&"nomic-embed-text-v1.5"), "{ids:?}");
         assert!(!ids.contains(&"bge-reranker-v2-m3"), "{ids:?}");
         assert!(ids.contains(&"whisper-large-v3"), "explicitly loaded model stays visible: {ids:?}");
+    }
+
+    #[test]
+    fn wire_protocol_serde_matches_documented_names_and_legacy_aliases() {
+        for (expected, wire) in [
+            ("openai-completions", WireProtocol::OpenAiCompletions),
+            ("anthropic-messages", WireProtocol::AnthropicMessages),
+            ("openai-responses", WireProtocol::OpenAiResponses),
+            ("google-genai", WireProtocol::GoogleGenAi),
+        ] {
+            let serialized = serde_json::to_string(&wire).unwrap();
+            assert_eq!(serialized, format!("\"{expected}\""));
+            let parsed: WireProtocol = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(parsed, wire);
+            assert_eq!(WireProtocol::parse(expected), Some(wire));
+        }
+        // Legacy kebab-case aliases remain accepted for backwards compatibility.
+        assert_eq!(
+            serde_json::from_str::<WireProtocol>("\"open-ai-completions\"").unwrap(),
+            WireProtocol::OpenAiCompletions
+        );
+        assert_eq!(
+            serde_json::from_str::<WireProtocol>("\"open-ai-responses\"").unwrap(),
+            WireProtocol::OpenAiResponses
+        );
+        assert_eq!(
+            serde_json::from_str::<WireProtocol>("\"google-gen-ai\"").unwrap(),
+            WireProtocol::GoogleGenAi
+        );
     }
 }

@@ -22,6 +22,7 @@ pub(crate) use process::interpolate_shell_template;
 pub(crate) use process::shell_single_quote;
 pub(crate) use process::{
     bash_output_has_failure_footer, is_bash_failure_status_line, kill_process_group,
+    kill_process_group_async,
     spawn_tokio_command,
 };
 pub use process::{

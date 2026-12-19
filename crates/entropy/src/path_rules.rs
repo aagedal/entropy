@@ -168,12 +168,15 @@ pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
     let pn = p.len();
     // DP over pattern positions: `dp[pi]` = whether `p[..pi]` matches `t[..ti]`.
     let mut dp = vec![false; pn + 1];
+    let mut entered = vec![false; pn + 1];
     dp[0] = true;
+    entered[0] = true;
     // Propagate zero-width wildcard transitions at `ti = 0`.
-    propagate_zero_width(&p, &mut dp);
+    propagate_zero_width(&p, &mut dp, &mut entered);
 
     for &tc in &t {
         let mut next = vec![false; pn + 1];
+        let mut next_entered = vec![false; pn + 1];
         for pi in 0..pn {
             if !dp[pi] {
                 continue;
@@ -181,6 +184,8 @@ pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
             if p[pi] == '*' {
                 if pi + 1 < pn && p[pi + 1] == '*' {
                     // `**` consumes any char (including `/`) and stays at `pi`.
+                    // Do not mark `next_entered[pi]`: once `**` consumes characters, `**/`
+                    // must match an actual `/` rather than skipping `/` mid-filename.
                     next[pi] = true;
                 } else if tc != '/' {
                     // Single `*` consumes any non-`/` char and stays at `pi`.
@@ -188,16 +193,17 @@ pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
                 }
             } else if (p[pi] == '?' && tc != '/') || p[pi] == tc {
                 next[pi + 1] = true;
+                next_entered[pi + 1] = true;
             }
         }
-        propagate_zero_width(&p, &mut next);
+        propagate_zero_width(&p, &mut next, &mut next_entered);
         dp = next;
     }
 
     dp[pn]
 }
 
-fn propagate_zero_width(p: &[char], dp: &mut [bool]) {
+fn propagate_zero_width(p: &[char], dp: &mut [bool], entered: &mut [bool]) {
     let pn = p.len();
     for pi in 0..pn {
         if !dp[pi] {
@@ -210,12 +216,21 @@ fn propagate_zero_width(p: &[char], dp: &mut [bool]) {
                     after += 1;
                 }
                 dp[after] = true;
-                // `**/` can match zero directory segments.
-                if after < pn && p[after] == '/' {
+                // `**/` can match zero directory segments only at a segment boundary
+                // (`pi == 0` or preceded by `/`) when freshly entered (before `**` consumes chars).
+                if entered[pi]
+                    && (pi == 0 || p[pi - 1] == '/')
+                    && after < pn
+                    && p[after] == '/'
+                {
                     dp[after + 1] = true;
+                    entered[after + 1] = true;
                 }
             } else {
                 dp[pi + 1] = true;
+                if entered[pi] {
+                    entered[pi + 1] = true;
+                }
             }
         }
     }
@@ -402,6 +417,14 @@ mod tests {
         assert!(!glob_match_ci(&pattern, &text));
         assert!(glob_match_ci("a/**/b/*.rs", "a/b/main.rs"));
         assert!(glob_match_ci("a/**/b/*.rs", "a/x/y/b/main.rs"));
+        assert!(glob_match_ci("**/secrets", "secrets"));
+        assert!(glob_match_ci("**/secrets", "nested/secrets"));
+        assert!(!glob_match_ci("**/secrets", "mysecrets"));
+        assert!(!glob_match_ci("a/**/b", "a/xb"));
+        assert!(!glob_match_ci("**/.env", "src/not.env"));
+        assert!(!glob_match_ci("**/tests/**", "src/mytests/foo.rs"));
+        assert!(glob_match_ci("a/**/**/b", "a/b"));
+        assert!(glob_match_ci("a/**/**/b", "a/x/b"));
     }
 
     #[test]

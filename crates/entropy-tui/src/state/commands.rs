@@ -364,10 +364,13 @@ impl AppState {
                 self.sessions.set_auto_allow_session(false);
             }
         }
+        let next_persistent_shell = merged.persistent_shell.unwrap_or(false);
         let sandbox_changed = self.sandbox != sandbox_applied
-            || prev_sandbox_paths != merged.sandbox_writable_paths;
+            || prev_sandbox_paths != merged.sandbox_writable_paths
+            || self.persistent_shell != next_persistent_shell
+            || self.config.permissions != merged.permissions;
         self.sandbox = sandbox_applied;
-        self.persistent_shell = merged.persistent_shell.unwrap_or(false);
+        self.persistent_shell = next_persistent_shell;
         if sandbox_changed {
             self.persistent_runner = None;
         }
