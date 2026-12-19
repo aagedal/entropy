@@ -3188,10 +3188,43 @@ async fn run_process_or_background(
                 }
             }
             WaitOrIdle::TimedOut => {
-                kill_process_group_async(group_guard.0.take()).await;
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
-                return Err(capture.format_timeout_err(timeout));
+                if let Ok(Some(status)) = child.try_wait() {
+                    group_guard.0 = None;
+                    Ok(status)
+                } else if let Ok(slot) = bg_manager.reserve_slot() {
+                    let seed = capture.seed_bytes();
+                    let total = capture.total;
+                    let partial_output = capture.format_output();
+                    group_guard.0 = None;
+                    if let Some(flag) = disarm_on_background {
+                        flag.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                    let (bg_id, bg_pid, _) = bg_manager.register_and_monitor(
+                        slot,
+                        command_label,
+                        child,
+                        stdout,
+                        stderr,
+                        true,
+                        true,
+                        seed,
+                        total,
+                        total,
+                        started_at,
+                        cleanup_guard.take(),
+                    );
+                    return Ok(ForegroundOutcome::AutoBackgroundedOnTimeout {
+                        bg_id,
+                        pid: bg_pid,
+                        timeout_secs: timeout.as_secs(),
+                        partial_output,
+                    });
+                } else {
+                    kill_process_group_async(group_guard.0.take()).await;
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+                    return Err(capture.format_timeout_err(timeout));
+                }
             }
             WaitOrIdle::Cancelled => {
                 kill_process_group_async(group_guard.0.take()).await;

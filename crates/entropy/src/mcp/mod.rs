@@ -2533,22 +2533,44 @@ impl McpHttpPool {
         if url.is_empty() {
             return None;
         }
-        let mut h = format!("{name}::{url}");
+        // Hash all connection-identifying fields (including header values, bearer token, and OAuth
+        // settings) with SHA-256 so credentials never collide across workspaces and raw secrets are
+        // never stored in map keys.
+        let mut hasher = oauth::Sha256Hasher::new();
+        let feed = |h: &mut oauth::Sha256Hasher, tag: &str, val: &str| {
+            h.update(tag.as_bytes());
+            h.update(&[0]);
+            h.update(&(val.len() as u64).to_le_bytes());
+            h.update(val.as_bytes());
+            h.update(&[0]);
+        };
+        feed(&mut hasher, "name", name);
+        feed(&mut hasher, "url", url);
         if let Some(proto) = cfg.protocol.as_deref() {
-            h.push_str("::p=");
-            h.push_str(proto.trim());
+            feed(&mut hasher, "protocol", proto.trim());
         }
         if let Some(env) = cfg.bearer_token_env.as_deref() {
-            h.push_str("::env=");
-            h.push_str(env.trim());
+            feed(&mut hasher, "bearer_token_env", env.trim());
+        }
+        if let Some(tok) = cfg.bearer_token.as_deref() {
+            feed(&mut hasher, "bearer_token", tok);
         }
         for (k, v) in &cfg.headers {
-            h.push_str("::h=");
-            h.push_str(k);
-            h.push('=');
-            h.push_str(&format!("{:x}", v.len()));
+            feed(&mut hasher, "header_key", k);
+            feed(&mut hasher, "header_val", v);
         }
-        Some(h)
+        if let Some(oauth_cfg) = &cfg.oauth
+            && let Ok(serialized) = serde_json::to_string(oauth_cfg)
+        {
+            feed(&mut hasher, "oauth", &serialized);
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Some(hex)
     }
 
     async fn get(&self, name: &str, cfg: &McpServerConfig) -> Option<Arc<McpTransportClient>> {
@@ -3297,6 +3319,9 @@ impl McpManager {
         if by_remote_ci.len() == 1 {
             return Some(by_remote_ci[0].clone());
         }
+        if let Ok(extra) = self.recovered_tools.try_read() {
+            return resolve_tool_in_slice(&extra, req);
+        }
         None
     }
 
@@ -3312,6 +3337,13 @@ impl McpManager {
             .tools
             .iter()
             .find(|t| t.qualified_name.eq_ignore_ascii_case(req))
+        {
+            return Some(t.clone());
+        }
+        if let Ok(extra) = self.recovered_tools.try_read()
+            && let Some(t) = extra
+                .iter()
+                .find(|t| t.qualified_name.eq_ignore_ascii_case(req))
         {
             return Some(t.clone());
         }

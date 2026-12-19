@@ -2667,3 +2667,64 @@ fn case_tolerant_tool_resolution_fuzzy_discover_and_pending_handles() {
     assert!(pending.handles("github:list_issues"));
     assert!(!pending.handles("bash"));
 }
+
+#[test]
+fn http_pool_key_distinguishes_same_length_headers_bearer_tokens_and_oauth() {
+    let mut cfg_a = crate::config::McpServerConfig {
+        url: Some("https://mcp.example.com/mcp".into()),
+        ..Default::default()
+    };
+    cfg_a
+        .headers
+        .insert("Authorization".into(), "Bearer token_aaaa".into());
+
+    let mut cfg_b = crate::config::McpServerConfig {
+        url: Some("https://mcp.example.com/mcp".into()),
+        ..Default::default()
+    };
+    cfg_b
+        .headers
+        .insert("Authorization".into(), "Bearer token_bbbb".into());
+
+    let key_a = McpHttpPool::key("api", &cfg_a).expect("key a");
+    let key_b = McpHttpPool::key("api", &cfg_b).expect("key b");
+    assert_ne!(
+        key_a, key_b,
+        "equal-length header values must never collide in McpHttpPool"
+    );
+    assert!(
+        !key_a.contains("token_aaaa"),
+        "pool key must not embed raw secrets: {key_a}"
+    );
+
+    let mut cfg_tok1 = crate::config::McpServerConfig {
+        url: Some("https://mcp.example.com/mcp".into()),
+        bearer_token: Some("secret_1111".into()),
+        ..Default::default()
+    };
+    let cfg_tok2 = crate::config::McpServerConfig {
+        url: Some("https://mcp.example.com/mcp".into()),
+        bearer_token: Some("secret_2222".into()),
+        ..Default::default()
+    };
+    assert_ne!(
+        McpHttpPool::key("api", &cfg_tok1),
+        McpHttpPool::key("api", &cfg_tok2),
+        "distinct bearer_token values must not share pooled HTTP clients"
+    );
+
+    cfg_tok1.oauth = Some(crate::config::McpOAuthConfig {
+        client_id: Some("client-a".into()),
+        ..Default::default()
+    });
+    let mut cfg_oauth_b = cfg_tok1.clone();
+    cfg_oauth_b.oauth = Some(crate::config::McpOAuthConfig {
+        client_id: Some("client-b".into()),
+        ..Default::default()
+    });
+    assert_ne!(
+        McpHttpPool::key("api", &cfg_tok1),
+        McpHttpPool::key("api", &cfg_oauth_b),
+        "distinct OAuth configs must not share pooled HTTP clients"
+    );
+}

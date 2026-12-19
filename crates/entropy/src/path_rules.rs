@@ -112,6 +112,27 @@ impl PathBoundaryRules {
     }
 }
 
+/// Lexically normalizes `.` and `..` components without following symlinks, so path-boundary
+/// checks can inspect both the symlink path itself and its canonical resolved target.
+pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Normalizes a workspace-relative path or glob rule (e.g. `.env.*`, `tests/`, `.github/workflows/`).
 /// Rejects empty rules, control characters, and parent-directory (`..`) traversal segments.
 pub fn normalize_path_rule(raw: &str) -> Option<String> {

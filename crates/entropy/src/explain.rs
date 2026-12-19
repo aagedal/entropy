@@ -156,25 +156,28 @@ fn split_shell_segments(cmd: &str) -> Vec<(Option<&'static str>, String)> {
     while i < bytes.len() {
         let b = bytes[i];
         if in_single {
-            cur.push(b as char);
-            if b == b'\'' {
+            let ch = cmd[i..].chars().next().unwrap();
+            cur.push(ch);
+            if ch == '\'' {
                 in_single = false;
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
         if in_double {
             if b == b'\\' && i + 1 < bytes.len() {
-                cur.push(b as char);
-                cur.push(bytes[i + 1] as char);
-                i += 2;
+                cur.push('\\');
+                let next_ch = cmd[i + 1..].chars().next().unwrap();
+                cur.push(next_ch);
+                i += 1 + next_ch.len_utf8();
                 continue;
             }
-            cur.push(b as char);
-            if b == b'"' {
+            let ch = cmd[i..].chars().next().unwrap();
+            cur.push(ch);
+            if ch == '"' {
                 in_double = false;
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
         match b {
@@ -190,8 +193,9 @@ fn split_shell_segments(cmd: &str) -> Vec<(Option<&'static str>, String)> {
             }
             b'\\' if i + 1 < bytes.len() => {
                 cur.push('\\');
-                cur.push(bytes[i + 1] as char);
-                i += 2;
+                let next_ch = cmd[i + 1..].chars().next().unwrap();
+                cur.push(next_ch);
+                i += 1 + next_ch.len_utf8();
             }
             b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
                 out.push((pending_op, std::mem::take(&mut cur)));
@@ -483,5 +487,20 @@ mod tests {
         let infra = explain_shell_command("terraform destroy -auto-approve");
         assert_eq!(infra.risk, CommandRisk::High);
         assert!(infra.warnings.iter().any(|w| w.contains("terraform destroy")));
+    }
+
+    #[test]
+    fn explain_shell_command_preserves_multibyte_utf8_inside_quotes() {
+        let exp = explain_shell_command("git commit -m \"fix — café 🚀\" && echo '日本語'");
+        assert!(
+            exp.steps.iter().any(|s| s.contains("fix — café 🚀")),
+            "expected UTF-8 inside double quotes to stay intact: {:?}",
+            exp.steps
+        );
+        assert!(
+            exp.steps.iter().any(|s| s.contains("日本語")),
+            "expected UTF-8 inside single quotes to stay intact: {:?}",
+            exp.steps
+        );
     }
 }

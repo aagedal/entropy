@@ -665,7 +665,10 @@ pub fn visible_stream_prefix(content: &str) -> &str {
     // (e.g. `<tool_c`, `<|content_inv`, `[TOOL_CA`) so it doesn't flicker before completing.
     let prefix = &content[..cut];
     let max_opener_len = OPENERS.iter().map(|o| o.len()).max().unwrap_or(0);
-    let scan_start = prefix.len().saturating_sub(max_opener_len);
+    let mut scan_start = prefix.len().saturating_sub(max_opener_len);
+    while scan_start > 0 && !prefix.is_char_boundary(scan_start) {
+        scan_start -= 1;
+    }
     let mut partial_cut = cut;
     for (rel_idx, ch) in prefix[scan_start..].char_indices() {
         if ch != '<' && ch != '[' {
@@ -1093,5 +1096,18 @@ mod stream_holdback_tests {
         // Inside inline code spans, tool opener examples remain visible.
         let code = "Example: `<tool_call>` syntax";
         assert_eq!(visible_stream_prefix(code), code);
+    }
+
+    #[test]
+    fn visible_stream_prefix_handles_multibyte_utf8_near_tail_without_panicking() {
+        // Construct strings whose byte length minus max_opener_len (26) lands strictly inside
+        // multi-byte UTF-8 characters (`—`, `🚀`, CJK) while containing `<` or `[`.
+        for pad in 0..8 {
+            let prefix = format!("{}[note] {}—🚀日本語", "a".repeat(pad), "—".repeat(4));
+            let s1 = format!("{prefix} tail text");
+            assert_eq!(visible_stream_prefix(&s1), s1);
+            let s2 = format!("{prefix} <tool_ca");
+            assert_eq!(visible_stream_prefix(&s2), format!("{prefix} "));
+        }
     }
 }
