@@ -580,6 +580,29 @@ impl AgentDetailCache {
     }
 }
 
+/// Cached wrapped output lines for the `Overlay::Commands` detail view so 80ms ticks don't
+/// re-sanitize and re-wrap 64 KiB of command output every frame.
+#[derive(Debug, Default)]
+pub struct CommandDetailCache {
+    pub valid: bool,
+    pub id: String,
+    pub output_len: usize,
+    pub output_hash: u64,
+    pub wrap_w: usize,
+    pub theme_gen: u64,
+    pub awaiting_approval: bool,
+    pub is_ongoing: bool,
+    pub lines: Vec<Line<'static>>,
+}
+
+impl CommandDetailCache {
+    pub fn clear(&mut self) {
+        self.valid = false;
+        self.id.clear();
+        self.lines.clear();
+    }
+}
+
 /// Cached wrapped Markdown lines for the `/skills` detail reader overlay so scrolling and idle
 /// animation ticks are O(visible_height) instead of re-parsing/highlighting Markdown every frame.
 #[derive(Debug, Default)]
@@ -2390,6 +2413,7 @@ pub struct AppState {
     pub transcript_cache: RefCell<TranscriptCache>,
     pub diff_cache: RefCell<DiffOverlayCache>,
     pub agent_detail_cache: RefCell<AgentDetailCache>,
+    pub command_detail_cache: RefCell<CommandDetailCache>,
     pub skill_detail_cache: RefCell<SkillDetailCache>,
     pub diff_overlay_seq: u64,
     pub at_suggest_cache: RefCell<AtSuggestCache>,
@@ -2618,6 +2642,7 @@ impl AppState {
             transcript_cache: RefCell::new(TranscriptCache::default()),
             diff_cache: RefCell::new(DiffOverlayCache::default()),
             agent_detail_cache: RefCell::new(AgentDetailCache::default()),
+            command_detail_cache: RefCell::new(CommandDetailCache::default()),
             skill_detail_cache: RefCell::new(SkillDetailCache::default()),
             diff_overlay_seq: 0,
             at_suggest_cache: RefCell::new(AtSuggestCache::default()),
@@ -3653,6 +3678,7 @@ impl AppState {
         self.live_tool_output_gen = self.live_tool_output_gen.wrapping_add(1);
         self.diff_cache.borrow_mut().clear();
         self.agent_detail_cache.borrow_mut().clear();
+        self.command_detail_cache.borrow_mut().clear();
         self.tool_started_at.clear();
         self.tool_durations_ms.clear();
         self.turn_started_at = None;
@@ -4185,11 +4211,45 @@ impl AppState {
     /// Collects all tracked foreground `bash` calls and managed background processes into a
     /// unified list ordered with ongoing commands first (newest first), then recent completed ones.
     pub fn command_items(&self) -> Vec<CommandViewItem> {
+        self.collect_command_items(true)
+    }
+
+    /// Lightweight metadata-only command list (zero command-output buffer cloning) for list views
+    /// and switcher tab strips that do not render captured stdout/stderr.
+    pub fn command_summaries(&self) -> Vec<CommandViewItem> {
+        self.collect_command_items(false)
+    }
+
+    /// Fetches up to `max_bytes` of output for a single command ID (`"bg:<id>"` or tool call ID)
+    /// without cloning output buffers of unrelated tracked commands.
+    pub fn command_output_for_id(&self, id: &str, max_bytes: usize) -> String {
+        if let Some(bg_id) = id.strip_prefix("bg:") {
+            return self
+                .sessions
+                .background_processes()
+                .output_tail_for(bg_id, max_bytes)
+                .unwrap_or_default();
+        }
+        let Some(cmd) = self.bash_commands.get(id) else {
+            return String::new();
+        };
+        if cmd.output.len() > max_bytes {
+            let mut start = cmd.output.len() - max_bytes;
+            while start < cmd.output.len() && !cmd.output.is_char_boundary(start) {
+                start += 1;
+            }
+            cmd.output[start..].to_string()
+        } else {
+            cmd.output.clone()
+        }
+    }
+
+    fn collect_command_items(&self, include_output: bool) -> Vec<CommandViewItem> {
         const MAX_BG_TAIL_BYTES: usize = 64 * 1024;
         let bg_snaps = self
             .sessions
             .background_processes()
-            .snapshots(MAX_BG_TAIL_BYTES);
+            .snapshots(if include_output { MAX_BG_TAIL_BYTES } else { 0 });
         let bg_commands: HashSet<&str> = bg_snaps.iter().map(|s| s.command.as_str()).collect();
         let pending_call = self.pending_approval.as_ref().map(|p| p.call.as_str());
 
@@ -4218,7 +4278,11 @@ impl AppState {
                 status,
                 awaiting_approval: false,
                 elapsed_ms: snap.elapsed_ms,
-                output: snap.output_tail.clone(),
+                output: if include_output {
+                    snap.output_tail.clone()
+                } else {
+                    String::new()
+                },
                 exit_summary: snap.exit_summary.clone(),
                 sort_seq: base_bg_seq.saturating_add(idx as u64),
             });
@@ -4245,7 +4309,11 @@ impl AppState {
                 status: cmd.status,
                 awaiting_approval,
                 elapsed_ms: cmd.elapsed_ms_now(),
-                output: cmd.output.clone(),
+                output: if include_output {
+                    cmd.output.clone()
+                } else {
+                    String::new()
+                },
                 exit_summary: cmd.exit_summary.clone(),
                 sort_seq: cmd.seq,
             });
@@ -4332,7 +4400,7 @@ impl AppState {
     /// view (with the multi-command tab strip when multiple commands exist) so one keypress reveals
     /// full command & live output; press `Tab`/`1`-`9` to switch or `l` for the full list.
     pub fn open_commands_overlay(&mut self) {
-        let items = self.command_items();
+        let items = self.command_summaries();
         let ongoing: Vec<&CommandViewItem> = items.iter().filter(|i| i.is_ongoing()).collect();
         if let Some(first) = ongoing.first() {
             let target_id = first.id.clone();
@@ -4356,7 +4424,7 @@ impl AppState {
 
     /// Opens the expanded detail view directly for command `id`.
     pub fn open_command_detail(&mut self, id: String, return_to_list: bool) {
-        let items = self.command_items();
+        let items = self.command_summaries();
         let selected = items.iter().position(|i| i.id == id).unwrap_or(0);
         self.overlay = Some(Overlay::Commands {
             selected,

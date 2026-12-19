@@ -2468,6 +2468,30 @@ impl BackgroundProcessManager {
         out
     }
 
+    /// Returns up to `max_tail_bytes` of cleaned tail output for a single background job `id`
+    /// without cloning output buffers from other tracked jobs.
+    pub fn output_tail_for(&self, id: &str, max_tail_bytes: usize) -> Option<String> {
+        let state = {
+            let table = self.table.lock().ok()?;
+            table.entries.get(id)?.state.clone()
+        };
+        let g = state.lock().unwrap_or_else(|e| e.into_inner());
+        if max_tail_bytes == 0 || g.output.is_empty() {
+            return Some(String::new());
+        }
+        let skip = g.output.len().saturating_sub(max_tail_bytes);
+        let tail: Vec<u8> = g.output.iter().skip(skip).copied().collect();
+        let trim_prefix = skip > 0 || g.total_bytes > g.output.len();
+        let start = if trim_prefix {
+            trim_utf8_continuation_prefix(&tail)
+        } else {
+            0
+        };
+        Some(super::clean_ansi_and_cr(&String::from_utf8_lossy(
+            &tail[start..],
+        )))
+    }
+
     /// Lists all tracked background processes and their current status.
     pub fn list(&self) -> String {
         let table = self.table.lock().unwrap_or_else(|e| e.into_inner());

@@ -1783,7 +1783,7 @@ fn render_wrapped_scrollable_lines(
 }
 
 fn draw_commands_list_overlay(frame: &mut Frame, popup: Rect, state: &AppState, selected: usize) {
-    let items = state.command_items();
+    let items = state.command_summaries();
     let total = items.len();
     let ongoing = items.iter().filter(|i| i.is_ongoing()).count();
     let title = if total == 0 {
@@ -1966,12 +1966,17 @@ fn build_command_lines(cmd: &CommandViewItem, wrap_w: usize) -> Vec<Line<'static
     out
 }
 
-fn build_command_output_lines(cmd: &CommandViewItem, wrap_w: usize) -> Vec<Line<'static>> {
-    let clean = sanitize_terminal_multiline(&cmd.output);
+fn build_command_output_lines(
+    output: &str,
+    awaiting_approval: bool,
+    is_ongoing: bool,
+    wrap_w: usize,
+) -> Vec<Line<'static>> {
+    let clean = sanitize_terminal_multiline(output);
     if clean.trim().is_empty() {
-        let msg = if cmd.awaiting_approval {
+        let msg = if awaiting_approval {
             "  Waiting for tool approval before running…"
-        } else if cmd.is_ongoing() {
+        } else if is_ongoing {
             "  Waiting for command output…"
         } else {
             "  (no output captured)"
@@ -1995,13 +2000,22 @@ fn build_command_output_lines(cmd: &CommandViewItem, wrap_w: usize) -> Vec<Line<
     out
 }
 
+fn fast_str_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 fn draw_command_detail_overlay(
     frame: &mut Frame,
     popup: Rect,
     state: &AppState,
     view: &CommandDetailView,
 ) {
-    let items = state.command_items();
+    let items = state.command_summaries();
     if items.is_empty() {
         draw_commands_list_overlay(frame, popup, state, 0);
         return;
@@ -2163,7 +2177,38 @@ fn draw_command_detail_overlay(
 
     let content_w = inner.width.saturating_sub(1) as usize;
     let cmd_lines = build_command_lines(cmd, content_w);
-    let out_lines = build_command_output_lines(cmd, content_w);
+    let output_text = state.command_output_for_id(&cmd.id, 64 * 1024);
+    let output_hash = fast_str_hash(&output_text);
+    let theme_gen = super::theme_generation();
+    let out_lines = {
+        let mut cache = state.command_detail_cache.borrow_mut();
+        let hit = cache.valid
+            && cache.id == cmd.id
+            && cache.output_len == output_text.len()
+            && cache.output_hash == output_hash
+            && cache.wrap_w == content_w
+            && cache.theme_gen == theme_gen
+            && cache.awaiting_approval == cmd.awaiting_approval
+            && cache.is_ongoing == cmd.is_ongoing();
+        if !hit {
+            cache.lines = build_command_output_lines(
+                &output_text,
+                cmd.awaiting_approval,
+                cmd.is_ongoing(),
+                content_w,
+            );
+            cache.id.clear();
+            cache.id.push_str(&cmd.id);
+            cache.output_len = output_text.len();
+            cache.output_hash = output_hash;
+            cache.wrap_w = content_w;
+            cache.theme_gen = theme_gen;
+            cache.awaiting_approval = cmd.awaiting_approval;
+            cache.is_ongoing = cmd.is_ongoing();
+            cache.valid = true;
+        }
+        cache.lines.clone()
+    };
 
     let make_divider = |w: usize| -> Line<'static> {
         let right_label = if cmd.is_ongoing() {

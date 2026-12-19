@@ -639,6 +639,28 @@ pub fn visible_stream_prefix(content: &str) -> &str {
     if content.is_empty() || (!content.contains('<') && !content.contains('[')) {
         return content;
     }
+    // Zero-allocation fast path: skip full-buffer Markdown fence/code-span scanning unless `content`
+    // actually contains one of the opener substrings or ends with a partial opener prefix.
+    let max_opener_len = OPENERS.iter().map(|o| o.len()).max().unwrap_or(0);
+    let has_full_opener = OPENERS.iter().any(|o| content.contains(o));
+    let has_partial_tail = if has_full_opener {
+        false
+    } else {
+        let mut tail_scan = content.len().saturating_sub(max_opener_len);
+        while tail_scan > 0 && !content.is_char_boundary(tail_scan) {
+            tail_scan -= 1;
+        }
+        content[tail_scan..].char_indices().any(|(rel, ch)| {
+            if ch != '<' && ch != '[' {
+                return false;
+            }
+            let tail = &content[tail_scan + rel..];
+            OPENERS.iter().any(|o| o.starts_with(tail) && tail.len() < o.len())
+        })
+    };
+    if !has_full_opener && !has_partial_tail {
+        return content;
+    }
     let fenced_ranges = find_markdown_fence_ranges(content);
     let inline_code_ranges = find_inline_code_span_ranges(content, &fenced_ranges);
     let in_code = |pos: usize| {

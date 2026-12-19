@@ -545,8 +545,13 @@ impl PathResolver {
         if self.path_rules.hidden_paths.is_empty() {
             return false;
         }
-        let roots = self.roots();
-        self.path_rules.is_hidden(path, &roots)
+        if self.folders.len() == 1 {
+            return self
+                .path_rules
+                .is_hidden_for_paths(path, std::slice::from_ref(&self.folders[0].path));
+        }
+        let roots: Vec<&Path> = self.folders.iter().map(|f| f.path.as_path()).collect();
+        self.path_rules.is_hidden_for_paths(path, &roots)
     }
 
     fn is_hidden_lsp_path(&self, path: &Path) -> bool {
@@ -2146,6 +2151,7 @@ impl Workspace {
                 Some(&pattern),
                 None,
                 &allowed_roots,
+                Some(&resolver.path_rules),
                 Some(cancel.clone()),
             )? {
                 if resolver.is_hidden(&wf.display_path) || resolver.is_hidden(wf.open_path()) {
@@ -2271,6 +2277,7 @@ impl Workspace {
                     include.as_deref(),
                     exclude.as_deref(),
                     &allowed_roots,
+                    Some(&resolver.path_rules),
                     Some(cancel.clone()),
                 )?)
             };
@@ -2552,17 +2559,30 @@ impl Workspace {
                 .await
             {
                 Ok(Some(mut symbols)) => {
-                    symbols.retain(|s| !self.resolver.is_hidden_lsp_path(&s.path));
-                    if symbols.is_empty() {
-                        return Ok(format!("No workspace symbols matching `{query}`."));
-                    }
-                    let count = symbols.len();
                     let root = self.main().to_path_buf();
-                    let body = tokio::task::spawn_blocking(move || {
-                        crate::lsp::format_lsp_workspace_symbols(&root, &symbols, byte_budget)
+                    let resolver = Arc::clone(&self.resolver);
+                    let (count, body) = tokio::task::spawn_blocking(move || {
+                        if !resolver.path_rules.hidden_paths.is_empty() {
+                            let mut hidden_cache: HashMap<PathBuf, bool> = HashMap::new();
+                            symbols.retain(|s| {
+                                !*hidden_cache
+                                    .entry(s.path.clone())
+                                    .or_insert_with(|| resolver.is_hidden_lsp_path(&s.path))
+                            });
+                        }
+                        if symbols.is_empty() {
+                            return (0, String::new());
+                        }
+                        let count = symbols.len();
+                        let body =
+                            crate::lsp::format_lsp_workspace_symbols(&root, &symbols, byte_budget);
+                        (count, body)
                     })
                     .await
                     .unwrap_or_default();
+                    if count == 0 {
+                        return Ok(format!("No workspace symbols matching `{query}`."));
+                    }
                     Ok(format!(
                         "[workspace_symbol `{query}` — {count} match{}]\n{body}",
                         if count == 1 { "" } else { "es" }
@@ -2714,19 +2734,31 @@ impl Workspace {
         match op.as_str() {
             "definition" | "def" => match lsp.definition_checked(&path, resolved_line, resolved_col, cancel).await {
                 Ok(Some(mut locs)) => {
-                    locs.retain(|l| !self.resolver.is_hidden_lsp_path(Path::new(&l.path)));
-                    if locs.is_empty() {
+                    let root = self.main().to_path_buf();
+                    let resolver = Arc::clone(&self.resolver);
+                    let (loc_count, body) = tokio::task::spawn_blocking(move || {
+                        if !resolver.path_rules.hidden_paths.is_empty() {
+                            let mut hidden_cache: HashMap<String, bool> = HashMap::new();
+                            locs.retain(|l| {
+                                !*hidden_cache
+                                    .entry(l.path.clone())
+                                    .or_insert_with(|| resolver.is_hidden_lsp_path(Path::new(&l.path)))
+                            });
+                        }
+                        if locs.is_empty() {
+                            return (0, String::new());
+                        }
+                        let loc_count = locs.len();
+                        let body = crate::lsp::format_lsp_locations(&root, &locs, byte_budget);
+                        (loc_count, body)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    if loc_count == 0 {
                         return Ok(format!(
                             "No definition found at {shown}:{resolved_line}:{resolved_col}."
                         ));
                     }
-                    let loc_count = locs.len();
-                    let root = self.main().to_path_buf();
-                    let body = tokio::task::spawn_blocking(move || {
-                        crate::lsp::format_lsp_locations(&root, &locs, byte_budget)
-                    })
-                    .await
-                    .unwrap_or_default();
                     Ok(format!(
                         "[{shown}:{resolved_line}:{resolved_col} — definition ({loc_count} location{})]\n{body}",
                         if loc_count == 1 { "" } else { "s" }
@@ -2737,19 +2769,31 @@ impl Workspace {
             },
             "references" | "refs" => match lsp.references_checked(&path, resolved_line, resolved_col, true, cancel).await {
                 Ok(Some(mut locs)) => {
-                    locs.retain(|l| !self.resolver.is_hidden_lsp_path(Path::new(&l.path)));
-                    if locs.is_empty() {
+                    let root = self.main().to_path_buf();
+                    let resolver = Arc::clone(&self.resolver);
+                    let (loc_count, body) = tokio::task::spawn_blocking(move || {
+                        if !resolver.path_rules.hidden_paths.is_empty() {
+                            let mut hidden_cache: HashMap<String, bool> = HashMap::new();
+                            locs.retain(|l| {
+                                !*hidden_cache
+                                    .entry(l.path.clone())
+                                    .or_insert_with(|| resolver.is_hidden_lsp_path(Path::new(&l.path)))
+                            });
+                        }
+                        if locs.is_empty() {
+                            return (0, String::new());
+                        }
+                        let loc_count = locs.len();
+                        let body = crate::lsp::format_lsp_locations(&root, &locs, byte_budget);
+                        (loc_count, body)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    if loc_count == 0 {
                         return Ok(format!(
                             "No references found at {shown}:{resolved_line}:{resolved_col}."
                         ));
                     }
-                    let loc_count = locs.len();
-                    let root = self.main().to_path_buf();
-                    let body = tokio::task::spawn_blocking(move || {
-                        crate::lsp::format_lsp_locations(&root, &locs, byte_budget)
-                    })
-                    .await
-                    .unwrap_or_default();
                     Ok(format!(
                         "[{shown}:{resolved_line}:{resolved_col} — references ({loc_count} location{})]\n{body}",
                         if loc_count == 1 { "" } else { "s" }
@@ -4988,8 +5032,14 @@ fn outline_dir(
         return Err("outline cancelled".into());
     }
     let allowed_roots: Vec<PathBuf> = resolver.folders.iter().map(|f| f.path.clone()).collect();
-    let mut files: Vec<WalkedFile> =
-        walk_files_in_workspace(dir, None, None, &allowed_roots, Some(cancel.clone()))?
+    let mut files: Vec<WalkedFile> = walk_files_in_workspace(
+        dir,
+        None,
+        None,
+        &allowed_roots,
+        Some(&resolver.path_rules),
+        Some(cancel.clone()),
+    )?
             .filter(|wf| {
                 !resolver.is_hidden(&wf.display_path)
                     && !resolver.is_hidden(wf.open_path())
@@ -5184,6 +5234,7 @@ fn walk_files_in_workspace(
     include: Option<&str>,
     exclude: Option<&str>,
     allowed_roots: &[PathBuf],
+    path_rules: Option<&crate::path_rules::PathBoundaryRules>,
     cancel: Option<watch::Receiver<bool>>,
 ) -> Result<impl Iterator<Item = WalkedFile>, String> {
     let ws_root = allowed_roots.first().cloned().unwrap_or_else(|| root.to_path_buf());
@@ -5221,6 +5272,10 @@ fn walk_files_in_workspace(
     };
     let root_for_filter = root.to_path_buf();
     let ws_root_for_filter = ws_root.clone();
+    let hidden_rules_for_filter = path_rules
+        .filter(|r| !r.hidden_paths.is_empty())
+        .cloned();
+    let allowed_roots_for_filter = allowed_roots.to_vec();
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .hidden(false)
@@ -5235,6 +5290,11 @@ fn walk_files_in_workspace(
                     name,
                     ".git" | "node_modules" | "target" | ".venv" | "venv" | "__pycache__" | "DerivedData" | ".build" | ".next"
                 )
+            {
+                return false;
+            }
+            if let Some(rules) = &hidden_rules_for_filter
+                && rules.is_hidden(e.path(), &allowed_roots_for_filter)
             {
                 return false;
             }

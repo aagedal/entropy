@@ -2862,7 +2862,7 @@ fn handle_overlay_key(
 pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
     let max_scroll = state.overlay_max_scroll.get();
     let command_total = if matches!(state.overlay, Some(Overlay::Commands { detail: None, .. })) {
-        state.command_items().len()
+        state.command_summaries().len()
     } else {
         0
     };

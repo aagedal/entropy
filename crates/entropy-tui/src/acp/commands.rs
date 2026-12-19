@@ -119,28 +119,38 @@ pub(super) async fn try_handle_acp_slash_command(
                 .cwd
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("workspace");
-            let trust = if sess.workspace_trusted {
-                entropy::WorkspaceTrustStatus::Trusted {
-                    config_path: entropy::EntropyConfig::project_path(&sess.cwd),
-                    config_sha256: entropy::WORKSPACE_GENERAL_TRUST_DIGEST.to_string(),
-                }
-            } else {
-                entropy::EntropyConfig::load_with_trust(
-                    Some(&sess.cwd),
-                    entropy::WorkspaceTrustStore::default_path().as_deref(),
-                    false,
+                .unwrap_or("workspace")
+                .to_string();
+            let cwd_for_audit = sess.cwd.clone();
+            let ws_trusted = sess.workspace_trusted;
+            let ctx_window = sess.connection.context_window;
+            let cfg_clone = sess.config.clone();
+            let markdown = tokio::task::spawn_blocking(move || {
+                let trust = if ws_trusted {
+                    entropy::WorkspaceTrustStatus::Trusted {
+                        config_path: entropy::EntropyConfig::project_path(&cwd_for_audit),
+                        config_sha256: entropy::WORKSPACE_GENERAL_TRUST_DIGEST.to_string(),
+                    }
+                } else {
+                    entropy::EntropyConfig::load_with_trust(
+                        Some(&cwd_for_audit),
+                        entropy::WorkspaceTrustStore::default_path().as_deref(),
+                        false,
+                    )
+                    .trust
+                };
+                entropy::audit_workspace(
+                    project_name,
+                    &cwd_for_audit,
+                    ctx_window,
+                    &cfg_clone,
+                    &trust,
                 )
-                .trust
-            };
-            let report = entropy::audit_workspace(
-                project_name,
-                &sess.cwd,
-                sess.connection.context_window,
-                &sess.config,
-                &trust,
-            );
-            emit_text_chunk(writer, session_id, "agent_message_chunk", &report.to_markdown()).await;
+                .to_markdown()
+            })
+            .await
+            .unwrap_or_else(|e| format!("`/doctor` failed: {e}"));
+            emit_text_chunk(writer, session_id, "agent_message_chunk", &markdown).await;
             write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
             true
         }

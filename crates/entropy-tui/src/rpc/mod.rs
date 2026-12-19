@@ -2006,11 +2006,15 @@ fn spawn_rpc_turn(
         )
         .await;
         sessions.end_turn(&chat_id);
+        let finished_ckpt = tokio::task::spawn_blocking(move || checkpoint.take_finish())
+            .await
+            .ok()
+            .flatten();
         guard.internal_tx = None;
         let _ = internal_tx.send(InternalEvent::TurnFinished {
             chat_id,
             error: res.err().map(|e| format!("{e:#}")),
-            checkpoint: checkpoint.finish(),
+            checkpoint: finished_ckpt,
         });
     });
 

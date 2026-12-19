@@ -3100,13 +3100,17 @@ fn launch_turn_task(
         )
         .await;
         sessions.end_turn(&chat_id);
+        let finished_ckpt = tokio::task::spawn_blocking(move || checkpoint.take_finish())
+            .await
+            .ok()
+            .flatten();
         guard.tx = None;
         let _ = tx.send(TuiEvent::TurnFinished {
             project_id,
             chat_id,
             turn_id,
             error: res.err().map(|e| format!("{e:#}")),
-            checkpoint: checkpoint.finish(),
+            checkpoint: finished_ckpt,
             chat: Some(Box::new(chat_clone)),
         });
     });

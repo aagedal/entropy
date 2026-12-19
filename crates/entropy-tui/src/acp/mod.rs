@@ -1265,7 +1265,13 @@ pub(super) async fn spawn_acp_turn(
         };
 
     let checkpoint = Arc::new(if sess.config.git_checkpoints_enabled() {
-        CheckpointRecorder::new_in_workspace(turn_index, checkpoint_label, &sess.cwd)
+        let cwd_for_ckpt = sess.cwd.clone();
+        let label_owned = checkpoint_label.to_string();
+        tokio::task::spawn_blocking(move || {
+            CheckpointRecorder::new_in_workspace(turn_index, label_owned, &cwd_for_ckpt)
+        })
+        .await
+        .unwrap_or_else(|_| CheckpointRecorder::new(turn_index, checkpoint_label))
     } else {
         CheckpointRecorder::new(turn_index, checkpoint_label)
     });
@@ -1425,7 +1431,11 @@ pub(super) async fn spawn_acp_turn(
         // returning `session/prompt`.
         let _ = sink_flusher.await;
         sessions_for_task.end_turn(&sid);
-        if let Some(ckpt) = checkpoint.finish() {
+        let finished_ckpt = tokio::task::spawn_blocking(move || checkpoint.take_finish())
+            .await
+            .ok()
+            .flatten();
+        if let Some(ckpt) = finished_ckpt {
             let mut existing = store.load_checkpoints(&project_id, &sid);
             existing.push(ckpt);
             if existing.len() > crate::state::MAX_PERSISTED_CHECKPOINTS {

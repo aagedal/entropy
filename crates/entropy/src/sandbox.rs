@@ -554,7 +554,13 @@ impl CommandRunner for SandboxedShellRunner {
         cancel: watch::Receiver<bool>,
         on_output: Option<OutputCallback>,
     ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
-        let cmd_res = self.build_command(command);
+        let cmd_res = if tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(|| self.build_command(command))
+        } else {
+            self.build_command(command)
+        };
         Box::pin(async move {
             let cmd = cmd_res?;
             run_process_streaming(cmd, timeout, cancel, on_output).await

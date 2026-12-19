@@ -1124,10 +1124,21 @@ fn draw_commands_sidebar(
             )));
         }
 
-        // Latest live output tail lines.
+        // Latest live output tail lines (slice only the last 2 KiB before sanitizing so
+        // 80ms redraws stay fast even for noisy commands).
         let left_after = max_rows.saturating_sub(lines.len());
         if left_after >= 1 {
-            let out_clean = format::sanitize_terminal_multiline(&item.output);
+            const SIDEBAR_SANITIZE_TAIL: usize = 2048;
+            let raw_tail = if item.output.len() > SIDEBAR_SANITIZE_TAIL {
+                let mut start = item.output.len() - SIDEBAR_SANITIZE_TAIL;
+                while start < item.output.len() && !item.output.is_char_boundary(start) {
+                    start += 1;
+                }
+                &item.output[start..]
+            } else {
+                item.output.as_str()
+            };
+            let out_clean = format::sanitize_terminal_multiline(raw_tail);
             let non_empty: Vec<&str> = out_clean
                 .lines()
                 .map(str::trim_end)

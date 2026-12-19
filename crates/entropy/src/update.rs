@@ -855,7 +855,9 @@ pub async fn perform_update_with_progress<F>(
 where
     F: FnMut(UpdateProgress) + Send,
 {
-    let exe = current_executable_path()?;
+    let exe = tokio::task::spawn_blocking(current_executable_path)
+        .await
+        .context("failed locating current executable path")??;
     let target = ReleaseTarget::current().ok_or_else(|| {
         anyhow::anyhow!(
             "no prebuilt release binary is published for {}/{}; update with: {}",
