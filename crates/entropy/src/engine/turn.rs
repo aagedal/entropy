@@ -487,6 +487,7 @@ pub(super) fn build_bg_compaction_chat(
         session_completion_tokens: 0,
         messages: chat.messages[start..end].to_vec(),
         compaction: bg_compaction,
+        clear_before_index: None,
         prune_state: chat.prune_state.clone(),
     };
     let bg_plan = context::CompactionPlan {
@@ -708,7 +709,8 @@ async fn run_turn_inner(
         &direct_keys,
     ));
     let budget = ContextBudget::for_window_and_wire(cfg.endpoint.context_window, wire)
-        .with_compaction_buffer(cfg.compaction.buffer.as_deref());
+        .with_compaction_buffer(cfg.compaction.buffer.as_deref())
+        .with_compaction_max_tokens(cfg.compaction.max_tokens);
     let bg_compact_enabled = cfg.compaction.background_enabled();
     let mut bg_compact: Option<PendingBackgroundCompaction> = None;
     let mut bg_compact_backoff_until_step: usize = 0;
@@ -1407,9 +1409,10 @@ async fn run_turn_inner(
                 let chat_id_for_delta = chat.id.clone();
                 let sink_for_delta = sink.clone();
                 let mut emit_delta = |content: &str, reasoning: &str| {
+                    let visible = crate::wire::visible_stream_prefix(content);
                     sink_for_delta.emit(HarnessEvent::Delta {
                         chat: chat_id_for_delta.clone(),
-                        content: content.to_string(),
+                        content: visible.to_string(),
                         reasoning: reasoning.to_string(),
                     });
                 };
@@ -2420,7 +2423,8 @@ async fn run_turn_inner(
                                 Some(needs_approval),
                                 &mut stopped,
                             )
-                            .await;
+                            .await
+                            .map(|_| ());
                             auth_results.push(res);
                         }
                     }
@@ -2596,7 +2600,7 @@ async fn run_turn_inner(
                     )
                     .await
                     {
-                        Ok(()) => {
+                        Ok(_) => {
                             executed = true;
                             let (returned_cfg, out) =
                                 apply_subagent_worktree_patch(cfg, chat, &raw_patch, stopped.clone())
@@ -2623,7 +2627,7 @@ async fn run_turn_inner(
                 )
                 .await
                 {
-                    Ok(()) => {
+                    Ok(_) => {
                         executed = true;
                         let raw = sub.run(chat.id.clone(), call.clone(), stopped.clone()).await;
                         mask_and_offload_tool_output(
@@ -2649,11 +2653,17 @@ async fn run_turn_inner(
                 )
                 .await
                 {
-                    Ok(()) => {
+                    Ok(origin) => {
                         executed = true;
                         let emitter = make_output_emitter();
                         let raw = provider
-                            .run(&call.name, &call.arguments, stopped.clone(), Some(emitter.callback()))
+                            .run_with_origin(
+                                &call.name,
+                                &call.arguments,
+                                origin,
+                                stopped.clone(),
+                                Some(emitter.callback()),
+                            )
                             .await;
                         drop(emitter);
                         mask_and_offload_tool_output(
@@ -2679,10 +2689,10 @@ async fn run_turn_inner(
                 )
                 .await
                 {
-                    Ok(()) => {
+                    Ok(_) => {
                         executed = true;
                         let emitter = make_output_emitter();
-                        let out = cfg
+                        let mut out = cfg
                             .workspace
                             .run_streaming_for_call_masked(
                                 &call.id,
@@ -2696,6 +2706,62 @@ async fn run_turn_inner(
                             )
                             .await;
                         drop(emitter);
+
+                        // One-shot "Retry outside sandbox" approval when OS sandbox restrictions
+                        // blocked a `bash` command in an interactive session. Never inherits
+                        // `ApprovalPolicy::Never`, session auto-allow, or prefix allowlists.
+                        if call.name == "bash"
+                            && !cfg.non_interactive
+                            && !*stopped.borrow()
+                            && cfg.workspace.is_bash_sandboxed()
+                            && cfg.workspace.can_retry_bash_unsandboxed()
+                            && out.contains(
+                                "\n[sandbox] Command failed due to OS sandbox restrictions",
+                            )
+                        {
+                            let cmd = crate::approval::extract_bash_command(&call.arguments);
+                            let is_bg_ctrl = serde_json::from_str::<Value>(&call.arguments)
+                                .ok()
+                                .and_then(|v| v["bg"].as_str().map(str::trim).map(str::to_string))
+                                .is_some_and(|s| !s.is_empty());
+                            let is_denied = matches!(
+                                cfg.approval_rules.evaluate(
+                                    "bash",
+                                    &call.arguments,
+                                    ApprovalPolicy::Commands,
+                                    None,
+                                    &[],
+                                    &[],
+                                    false,
+                                ),
+                                ApprovalDecision::Deny { .. }
+                            );
+                            if !is_bg_ctrl && !cmd.trim().is_empty() && !is_denied {
+                                let retry_call = ToolCall {
+                                    id: format!("{}:unsandboxed", call.id),
+                                    name: crate::SANDBOX_RETRY_TOOL_NAME.to_string(),
+                                    arguments: call.arguments.clone(),
+                                };
+                                if sessions
+                                    .wait_approval(sink.as_ref(), &chat.id, &retry_call, &mut stopped)
+                                    .await
+                                {
+                                    let retry_emitter = make_output_emitter();
+                                    out = cfg
+                                        .workspace
+                                        .run_bash_unsandboxed_for_call_masked(
+                                            &call.id,
+                                            &call.arguments,
+                                            Some(inline_cap),
+                                            stopped.clone(),
+                                            Some(retry_emitter.callback()),
+                                            Some(&secret_masker),
+                                        )
+                                        .await;
+                                    drop(retry_emitter);
+                                }
+                            }
+                        }
                         out
                     }
                     Err(msg) => msg,
@@ -3159,7 +3225,7 @@ async fn authorize_call(
     call: &ToolCall,
     provider_needs_approval: Option<bool>,
     stopped: &mut watch::Receiver<bool>,
-) -> Result<(), String> {
+) -> Result<crate::approval::ApprovalOrigin, String> {
     let session_prefixes = sessions.session_allowed_prefixes();
     let session_tools = sessions.session_allowed_tools();
     let session_auto = sessions.is_auto_allow_session();
@@ -3173,7 +3239,23 @@ async fn authorize_call(
         &session_tools,
         session_auto,
     ) {
-        ApprovalDecision::Allow => Ok(()),
+        ApprovalDecision::Allow => {
+            // Distinguish session-scoped grants (`[a]` / `[p]`) from base policy auto-allow.
+            let base_would_ask = cfg.approval_rules.evaluate(
+                &call.name,
+                &call.arguments,
+                cfg.approvals,
+                provider_needs_approval,
+                &[],
+                &[],
+                false,
+            ) == ApprovalDecision::Ask;
+            Ok(if base_would_ask {
+                crate::approval::ApprovalOrigin::SessionRule
+            } else {
+                crate::approval::ApprovalOrigin::AutoPolicy
+            })
+        }
         ApprovalDecision::Deny { reason } => {
             sink.emit(HarnessEvent::Notice {
                 chat: chat_id.to_string(),
@@ -3195,7 +3277,7 @@ async fn authorize_call(
                 return Err(HEADLESS_DECLINED.to_string());
             }
             if sessions.wait_approval(sink, chat_id, call, stopped).await {
-                Ok(())
+                Ok(crate::approval::ApprovalOrigin::ExplicitUser)
             } else if *stopped.borrow() {
                 Err(NOT_RUN.to_string())
             } else {
@@ -3239,7 +3321,13 @@ async fn execute_readonly_call(
             &secret_masker,
         );
         let raw = provider
-            .run(&call.name, &call.arguments, stopped, Some(emitter.callback()))
+            .run_with_origin(
+                &call.name,
+                &call.arguments,
+                crate::approval::ApprovalOrigin::AutoPolicy,
+                stopped,
+                Some(emitter.callback()),
+            )
             .await;
         drop(emitter);
         let out = mask_and_offload_tool_output(

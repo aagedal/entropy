@@ -11,13 +11,15 @@ use ratatui::widgets::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::state::{
-    AgentDetailView, AppState, ContextBreakdown, CopyFilterTab, CopyItem, CopyItemKind, Overlay,
-    filtered_models, filtered_providers, truncate_inline,
+    AgentDetailView, AppState, BashCommandStatus, CommandDetailView, CommandViewItem,
+    ContextBreakdown, CopyFilterTab, CopyItem, CopyItemKind, Overlay, filtered_models,
+    filtered_providers, truncate_inline,
 };
 use super::{
     ALT_ARROWS_COMPACT, ALT_ARROWS_LABEL, ALT_C_LABEL, ALT_ENTER_LABEL, ALT_M_LABEL, ALT_P_LABEL,
     ALT_R_LABEL, SPINNER, blend_color, c_accent, c_accent_alt, c_badge_fg, c_border_focus,
-    c_border_subtle, c_branch, c_code_bg, c_diff_add_bg, c_diff_del_bg, c_err, c_key_bg, c_muted,
+    c_border_subtle, c_branch, c_code_bg, c_code_fg, c_diff_add_bg, c_diff_del_bg, c_err, c_key_bg,
+    c_muted,
     c_ok, c_sel_bg, c_surface_bg, c_surface_fg, c_think_border, c_think_fg, c_tool_accent,
     c_tool_bg, c_tool_border, c_user_bg, c_user_fg, c_warn, context_meter_bar, theme_generation,
 };
@@ -67,6 +69,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             }
         }
         Overlay::Agents { .. }
+        | Overlay::Commands { .. }
         | Overlay::Diff { .. }
         | Overlay::Status { .. }
         | Overlay::Context { .. }
@@ -96,6 +99,13 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 draw_agent_detail_overlay(frame, popup, state, view);
             } else {
                 draw_agents_list_overlay(frame, popup, state, *selected);
+            }
+        }
+        Overlay::Commands { selected, detail } => {
+            if let Some(view) = detail {
+                draw_command_detail_overlay(frame, popup, state, view);
+            } else {
+                draw_commands_list_overlay(frame, popup, state, *selected);
             }
         }
         Overlay::Diff { id, title, lines, scroll, split_pane, .. } => {
@@ -689,10 +699,19 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 draw_skill_detail_overlay(frame, popup, state, items, *selected, *scroll);
                 return;
             }
-            let title_pos = if items.is_empty() {
-                " Skills ".to_string()
+            let auto_tag = if state.config.auto_load_skills_enabled() {
+                "auto-load: on"
             } else {
-                format!(" Skills ({}/{}) ", (*selected).min(items.len() - 1) + 1, items.len())
+                "slash-only · /skills auto on"
+            };
+            let title_pos = if items.is_empty() {
+                format!(" Skills ({auto_tag}) ")
+            } else {
+                format!(
+                    " Skills ({}/{}) · {auto_tag} ",
+                    (*selected).min(items.len() - 1) + 1,
+                    items.len()
+                )
             };
             let block = Block::default()
                 .title(Span::styled(title_pos, Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
@@ -1182,6 +1201,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/undo · /redo · /rewind", "Revert/re-apply turn edits · rewind/fork any turn"),
                 help_row("/context · /compact", "Inspect token budget · compact earlier turns"),
                 help_row("/agents", "Inspect, navigate, or cancel sub-agents"),
+                help_row("/commands · /bash", "Inspect ongoing & recent bash commands and live output (Ctrl+B / F6)"),
                 Line::default(),
                 Line::from(Span::styled("Git, Tools & Utilities", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD))),
                 help_row("/diff [args] · /git", "Colored working-tree diff · status & open PR"),
@@ -1504,10 +1524,11 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
             &[
                 ("Enter", "Send prompt · mid-turn steer while busy · queue while connecting"),
                 (ALT_ENTER_LABEL, "Queue follow-up message (runs after current turn completes)"),
-                ("Esc / Ctrl+C", "Stop running turn (or cancel queued prompt & restore draft)"),
+                ("Esc / Ctrl+C", "Stop turn (restores prompt to edit if no edits yet) · cancel queued"),
                 ("y / p / P / v", "Allow · session prefix · save prefix · view full command/diff"),
                 ("a / n / f", "Auto-allow session · deny · deny with follow-up feedback"),
                 ("Ctrl+A", subagents_desc.as_str()),
+                ("Ctrl+B / F6", "Expand ongoing & recent bash commands (full command + live output)"),
             ],
         ),
         (
@@ -1751,6 +1772,542 @@ fn render_wrapped_scrollable_lines(
         .collect();
     frame.render_widget(Paragraph::new(visible), text_area);
     if max_scroll > 0 && area.width > 2 {
+        let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .thumb_symbol("┃")
+            .thumb_style(Style::default().fg(c_border_subtle()));
+        frame.render_stateful_widget(scrollbar, area, &mut sb_state);
+    }
+}
+
+fn draw_commands_list_overlay(frame: &mut Frame, popup: Rect, state: &AppState, selected: usize) {
+    let items = state.command_items();
+    let total = items.len();
+    let ongoing = items.iter().filter(|i| i.is_ongoing()).count();
+    let title = if total == 0 {
+        " Commands (Ctrl+B / Esc close) ".to_string()
+    } else if ongoing > 0 {
+        format!(
+            " Commands ({}/{total} · {ongoing} running) · Enter expand · x stop bg · c copy · Esc close ",
+            selected.min(total - 1) + 1
+        )
+    } else {
+        format!(
+            " Commands ({}/{total}) · Enter expand · c copy · Esc close ",
+            selected.min(total - 1) + 1
+        )
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if ongoing > 0 {
+            c_tool_accent()
+        } else {
+            c_border_focus()
+        }))
+        .style(surface_style());
+
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new(
+                "No bash commands have run in this session yet.\n\
+                 When Entropy runs shell commands (or background jobs), they appear here with live output.",
+            )
+            .style(Style::default().fg(c_muted()))
+            .wrap(Wrap { trim: false })
+            .block(block),
+            popup,
+        );
+        return;
+    }
+
+    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+    let inner_w = popup.width.saturating_sub(4) as usize;
+    let list_items: Vec<ListItem> = items
+        .iter()
+        .map(|cmd| {
+            let (icon, col) = command_status_icon(cmd, spin);
+            let bg_badge = if cmd.bg_id.is_some() { " [bg]" } else { "" };
+            let status_label = command_status_label(cmd);
+            let meta_right = format!("  {} · {}", status_label, cmd.elapsed_display());
+            let cmd_one_line = sanitize_terminal_text(
+                &cmd.command
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ; "),
+            );
+            let label = cmd.label();
+            let cmd_budget = inner_w
+                .saturating_sub(meta_right.width() + label.width() + bg_badge.width() + 9)
+                .max(12);
+            let mut spans = vec![
+                Span::styled(
+                    format!("{icon} "),
+                    Style::default().fg(col).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("[{label}]"),
+                    Style::default().fg(c_tool_accent()),
+                ),
+            ];
+            if !bg_badge.is_empty() {
+                spans.push(Span::styled(
+                    bg_badge,
+                    Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+                ));
+            }
+            spans.push(Span::styled(
+                format!(" $ {}", truncate_display(&cmd_one_line, cmd_budget)),
+                Style::default()
+                    .fg(c_surface_fg())
+                    .add_modifier(if cmd.is_ongoing() {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ));
+            spans.push(Span::styled(meta_right, Style::default().fg(c_muted())));
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+
+    let list = List::new(list_items)
+        .block(block)
+        .highlight_style(list_highlight_style())
+        .highlight_symbol("▸ ")
+        .scroll_padding(popup.height.saturating_sub(2) as usize / 2);
+    let mut list_state = ListState::default();
+    list_state.select(Some(selected.min(total.saturating_sub(1))));
+    frame.render_stateful_widget(list, popup, &mut list_state);
+}
+
+fn command_status_icon(cmd: &CommandViewItem, spin: &'static str) -> (&'static str, Color) {
+    if cmd.awaiting_approval {
+        ("?", c_warn())
+    } else {
+        match cmd.status {
+            BashCommandStatus::Running => (spin, c_tool_accent()),
+            BashCommandStatus::Done => ("✓", c_ok()),
+            BashCommandStatus::Failed => ("✗", c_err()),
+            BashCommandStatus::Backgrounded => ("↗", c_warn()),
+            BashCommandStatus::Cancelled => ("⊘", c_warn()),
+        }
+    }
+}
+
+fn command_status_label(cmd: &CommandViewItem) -> String {
+    if cmd.awaiting_approval {
+        return "awaiting approval".into();
+    }
+    if cmd.status == BashCommandStatus::Running {
+        return "running".into();
+    }
+    if let Some(summary) = &cmd.exit_summary {
+        return sanitize_terminal_text(summary);
+    }
+    match cmd.status {
+        BashCommandStatus::Running => "running".into(),
+        BashCommandStatus::Done => "done".into(),
+        BashCommandStatus::Failed => "failed".into(),
+        BashCommandStatus::Backgrounded => "backgrounded".into(),
+        BashCommandStatus::Cancelled => "stopped".into(),
+    }
+}
+
+fn build_command_lines(cmd: &CommandViewItem, wrap_w: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    if let Some(desc) = cmd
+        .description
+        .as_deref()
+        .map(sanitize_terminal_text)
+        .filter(|s| !s.is_empty())
+    {
+        for line in wrap_plain(&format!("# {desc}"), wrap_w.saturating_sub(2).max(12)) {
+            out.push(Line::from(Span::styled(
+                format!("  {line}"),
+                Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
+            )));
+        }
+    }
+    if let Some(cwd) = cmd
+        .cwd
+        .as_deref()
+        .map(sanitize_terminal_text)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(Line::from(Span::styled(
+            format!("  # cwd: {}", truncate_display(&cwd, wrap_w.saturating_sub(10).max(12))),
+            Style::default().fg(c_muted()),
+        )));
+    }
+    let clean_cmd = sanitize_terminal_multiline(&cmd.command);
+    let text_w = wrap_w.saturating_sub(4).max(12);
+    let wrapped = wrap_plain(&clean_cmd, text_w);
+    for (idx, line) in wrapped.into_iter().enumerate() {
+        let prefix = if idx == 0 { "  $ " } else { "    " };
+        out.push(Line::from(vec![
+            Span::styled(
+                prefix,
+                Style::default()
+                    .fg(c_tool_accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                line,
+                Style::default().fg(c_code_fg()).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+    out
+}
+
+fn build_command_output_lines(cmd: &CommandViewItem, wrap_w: usize) -> Vec<Line<'static>> {
+    let clean = sanitize_terminal_multiline(&cmd.output);
+    if clean.trim().is_empty() {
+        let msg = if cmd.awaiting_approval {
+            "  Waiting for tool approval before running…"
+        } else if cmd.is_ongoing() {
+            "  Waiting for command output…"
+        } else {
+            "  (no output captured)"
+        };
+        return vec![Line::from(Span::styled(
+            msg,
+            Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
+        ))];
+    }
+    let text_w = wrap_w.saturating_sub(2).max(12);
+    let mut out = Vec::new();
+    for raw_line in clean.lines() {
+        let wrapped = wrap_plain(raw_line, text_w);
+        for seg in wrapped {
+            out.push(Line::from(Span::styled(
+                format!("  {seg}"),
+                Style::default().fg(c_surface_fg()),
+            )));
+        }
+    }
+    out
+}
+
+fn draw_command_detail_overlay(
+    frame: &mut Frame,
+    popup: Rect,
+    state: &AppState,
+    view: &CommandDetailView,
+) {
+    let items = state.command_items();
+    if items.is_empty() {
+        draw_commands_list_overlay(frame, popup, state, 0);
+        return;
+    }
+    let idx = items
+        .iter()
+        .position(|i| i.id == view.id)
+        .unwrap_or(0);
+    let cmd = &items[idx];
+    let total = items.len();
+    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+    let (icon, status_color) = command_status_icon(cmd, spin);
+    let status_lbl = command_status_label(cmd);
+    let bg_tag = if cmd.bg_id.is_some() { " [bg]" } else { "" };
+    let count_tag = if total > 1 {
+        format!("  ({}/{total})", idx + 1)
+    } else {
+        String::new()
+    };
+    let title = format!(
+        " {icon} {}{bg_tag} · {status_lbl} · {}{count_tag} ",
+        cmd.label(),
+        cmd.elapsed_display()
+    );
+
+    let mut footer_parts = vec!["↑↓ scroll"];
+    if view.follow && cmd.is_ongoing() {
+        footer_parts.push("● live");
+    } else {
+        footer_parts.push("End live");
+    }
+    if total > 1 {
+        footer_parts.push("Tab/1-9");
+    }
+    if cmd.bg_id.is_none() && cmd.is_ongoing() {
+        footer_parts.push("b bg");
+    } else if cmd.bg_id.is_some() && cmd.is_ongoing() {
+        footer_parts.push("x stop");
+    }
+    footer_parts.push(if view.unified_scroll {
+        "f pin"
+    } else {
+        "f full"
+    });
+    if total > 1 {
+        footer_parts.push("l list");
+    }
+    footer_parts.push("c/C copy");
+    footer_parts.push(if view.return_to_list {
+        "Esc back"
+    } else {
+        "Esc close"
+    });
+    let footer = format!(" {} ", footer_parts.join(" · "));
+
+    let block = Block::default()
+        .title_top(Line::from(Span::styled(
+            title,
+            Style::default()
+                .fg(status_color)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(Line::from(Span::styled(footer, Style::default().fg(c_muted()))))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if cmd.is_ongoing() {
+            c_tool_accent()
+        } else {
+            c_border_focus()
+        }))
+        .style(surface_style());
+
+    let outer_inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if outer_inner.width < 6 || outer_inner.height < 3 {
+        state.overlay_max_scroll.set(0);
+        return;
+    }
+
+    // When multiple commands exist (e.g., concurrent background jobs), render a compact switcher
+    // tab strip at the top so the user can see all active/recent commands and jump with Tab or 1-9.
+    let inner = if total > 1 && outer_inner.height >= 5 {
+        let tab_rect = Rect {
+            height: 1,
+            ..outer_inner
+        };
+        let mut tab_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+        let mut used_w = 1usize;
+        let max_w = outer_inner.width.saturating_sub(1) as usize;
+        // Center/window the visible tabs around `idx` if there are many commands.
+        let start = if idx >= 4 { idx.saturating_sub(2) } else { 0 };
+        if start > 0 {
+            let prefix = "◀ ";
+            tab_spans.push(Span::styled(prefix, Style::default().fg(c_muted())));
+            used_w += prefix.width();
+        }
+        for (i, item) in items.iter().enumerate().skip(start) {
+            let (t_icon, t_col) = command_status_icon(item, spin);
+            let num = if i < 9 {
+                format!("{}:", i + 1)
+            } else {
+                String::new()
+            };
+            let tab_name = if let Some(bg_id) = &item.bg_id {
+                let cmd_snippet = sanitize_terminal_text(
+                    item.command.lines().find(|l| !l.trim().is_empty()).unwrap_or(""),
+                );
+                if cmd_snippet.is_empty() {
+                    bg_id.clone()
+                } else {
+                    format!("{bg_id} {}", truncate_display(cmd_snippet.trim(), 12))
+                }
+            } else if let Some(desc) = item.description.as_deref().filter(|s| !s.trim().is_empty()) {
+                sanitize_terminal_text(desc.trim())
+            } else {
+                sanitize_terminal_text(
+                    item.command
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("bash")
+                        .trim(),
+                )
+            };
+            let short_lbl = truncate_display(&tab_name, 18);
+            let chip = format!(" {num}{short_lbl} {t_icon} ");
+            let chip_w = chip.width() + 1;
+            if used_w + chip_w > max_w && i > start {
+                let rem = total.saturating_sub(i);
+                let more = format!("+{rem}▶");
+                if used_w + more.width() <= max_w {
+                    tab_spans.push(Span::styled(more, Style::default().fg(c_muted())));
+                }
+                break;
+            }
+            if i == idx {
+                tab_spans.push(Span::styled(
+                    chip,
+                    list_highlight_style().add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                tab_spans.push(Span::styled(
+                    format!(" {num}{short_lbl} "),
+                    Style::default().fg(c_muted()),
+                ));
+                tab_spans.push(Span::styled(format!("{t_icon} "), Style::default().fg(t_col)));
+            }
+            tab_spans.push(Span::raw(" "));
+            used_w += chip_w;
+        }
+        frame.render_widget(Paragraph::new(Line::from(tab_spans)), tab_rect);
+        Rect {
+            y: outer_inner.y + 1,
+            height: outer_inner.height - 1,
+            ..outer_inner
+        }
+    } else {
+        outer_inner
+    };
+
+    let content_w = inner.width.saturating_sub(1) as usize;
+    let cmd_lines = build_command_lines(cmd, content_w);
+    let out_lines = build_command_output_lines(cmd, content_w);
+
+    let make_divider = |w: usize| -> Line<'static> {
+        let right_label = if cmd.is_ongoing() {
+            if view.follow {
+                " ● following live output "
+            } else {
+                " ⏸ paused (End to follow) "
+            }
+        } else {
+            " latest output "
+        };
+        let left_label = "── Latest output ";
+        let fill = w.saturating_sub(left_label.width() + right_label.width());
+        Line::from(vec![
+            Span::styled(
+                left_label,
+                Style::default()
+                    .fg(c_tool_accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("─".repeat(fill), Style::default().fg(c_border_subtle())),
+            Span::styled(
+                right_label,
+                Style::default().fg(if cmd.is_ongoing() && view.follow {
+                    c_ok()
+                } else {
+                    c_muted()
+                }),
+            ),
+        ])
+    };
+
+    if view.unified_scroll {
+        let mut combined = Vec::with_capacity(cmd_lines.len() + out_lines.len() + 3);
+        combined.push(Line::from(Span::styled(
+            "── Full command ",
+            Style::default()
+                .fg(c_tool_accent())
+                .add_modifier(Modifier::BOLD),
+        )));
+        combined.extend(cmd_lines);
+        combined.push(Line::default());
+        combined.push(make_divider(content_w));
+        combined.extend(out_lines);
+
+        render_scrolled_lines_with_follow(frame, inner, state, combined, view.scroll, view.follow);
+        return;
+    }
+
+    // Pinned mode: keep the full command visible at the top (capped at 45% height so output is
+    // always visible) and stream/scroll latest output below.
+    let inner_h = inner.height as usize;
+    let max_cmd_h = ((inner_h * 45) / 100).max(3).min(inner_h.saturating_sub(3).max(1));
+    let cmd_truncated = cmd_lines.len() > max_cmd_h;
+    let cmd_panel_h = cmd_lines.len().min(max_cmd_h);
+
+    let mut top_lines: Vec<Line<'static>> = if cmd_truncated {
+        let keep = cmd_panel_h.saturating_sub(1);
+        let omitted = cmd_lines.len() - keep;
+        let mut v: Vec<Line<'static>> = cmd_lines.into_iter().take(keep).collect();
+        v.push(Line::from(Span::styled(
+            format!(
+                "  … +{omitted} more command line{} (press f to scroll full command)",
+                if omitted == 1 { "" } else { "s" }
+            ),
+            Style::default().fg(c_warn()).add_modifier(Modifier::ITALIC),
+        )));
+        v
+    } else {
+        cmd_lines
+    };
+    let top_rect = Rect {
+        height: cmd_panel_h as u16,
+        ..inner
+    };
+    let bg_fill = c_code_bg();
+    if bg_fill != Color::Reset {
+        for line in &mut top_lines {
+            line.style = line.style.bg(bg_fill);
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(top_lines).style(Style::default().bg(bg_fill)),
+        top_rect,
+    );
+
+    let div_y = inner.y + cmd_panel_h as u16;
+    if div_y < inner.y + inner.height {
+        let div_rect = Rect {
+            x: inner.x,
+            y: div_y,
+            width: inner.width,
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(make_divider(inner.width as usize)), div_rect);
+    }
+
+    let out_y = div_y.saturating_add(1);
+    let out_h = (inner.y + inner.height).saturating_sub(out_y);
+    if out_h == 0 {
+        state.overlay_max_scroll.set(0);
+        return;
+    }
+    let out_rect = Rect {
+        x: inner.x,
+        y: out_y,
+        width: inner.width,
+        height: out_h,
+    };
+    render_scrolled_lines_with_follow(frame, out_rect, state, out_lines, view.scroll, view.follow);
+}
+
+fn render_scrolled_lines_with_follow(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    lines: Vec<Line<'static>>,
+    scroll: usize,
+    follow: bool,
+) {
+    let view_h = area.height as usize;
+    let max_scroll = lines.len().saturating_sub(view_h);
+    state.overlay_max_scroll.set(max_scroll);
+    let scroll_top = if follow {
+        max_scroll
+    } else {
+        scroll.min(max_scroll)
+    };
+    let has_sb = max_scroll > 0 && area.width > 2;
+    let text_area = if has_sb {
+        Rect {
+            width: area.width.saturating_sub(1),
+            ..area
+        }
+    } else {
+        area
+    };
+    let visible: Vec<Line<'static>> = lines
+        .into_iter()
+        .skip(scroll_top)
+        .take(view_h)
+        .collect();
+    frame.render_widget(Paragraph::new(visible), text_area);
+    if has_sb {
         let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)

@@ -17,6 +17,11 @@ use serde_json::{Value, json};
 use crate::chat::{Chat, Compaction};
 use crate::models::WireProtocol;
 
+/// Default provider-aligned auto-compaction ceiling for 1M-context Anthropic Claude sessions
+/// (matching Anthropic's effective sweet spot & avoiding runaway multi-dollar prompts unless the
+/// user explicitly overrides `[compaction] max_tokens` or `buffer`).
+pub const ANTHROPIC_1M_SOFT_COMPACT_TOKENS: u64 = 367_000;
+
 /// Context window threshold above which Entropy switches to large-window / cloud-cache-friendly
 /// ratios (avoiding premature mid-session Stage 1 prefix invalidation on 128k–200k+ models).
 const LARGE_WINDOW_THRESHOLD: u64 = 100_000;
@@ -113,10 +118,39 @@ impl ContextBudget {
         }
     }
 
-    /// Wire-aware variant of [`Self::for_window`]. Cloud prompt-caching protocols on large
-    /// windows (`>= 100k`) use deferred pruning; smaller local windows stay tuned for 12B–40B.
-    pub fn for_window_and_wire(context_window: u64, _wire: WireProtocol) -> Self {
-        Self::for_window(context_window)
+    /// Wire-aware variant of [`Self::for_window`].
+    ///
+    /// On 1M-context Anthropic Claude endpoints (`>= 500k`), applies a provider-aligned soft
+    /// auto-compaction cap (~`367k` tokens) so sessions stay responsive and cost-predictable
+    /// unless overridden via [`Self::with_compaction_max_tokens`] or [`Self::with_compaction_buffer`].
+    pub fn for_window_and_wire(context_window: u64, wire: WireProtocol) -> Self {
+        let b = Self::for_window(context_window);
+        if wire == WireProtocol::AnthropicMessages && b.context_window >= 500_000 {
+            b.with_compaction_max_tokens(Some(ANTHROPIC_1M_SOFT_COMPACT_TOKENS))
+        } else {
+            b
+        }
+    }
+
+    /// Applies an optional explicit auto-compaction token ceiling (`Some(0)` resets to the
+    /// window's default ratio, disabling any provider soft cap).
+    pub fn with_compaction_max_tokens(mut self, max_tokens: Option<u64>) -> Self {
+        let Some(cap) = max_tokens else {
+            return self;
+        };
+        if cap == 0 {
+            return Self::for_window(self.context_window);
+        }
+        let clamped_cap = cap.clamp(4_096, self.context_window);
+        let ratio = ((clamped_cap as f64) / (self.context_window as f64)).clamp(0.15, 0.95) as f32;
+        if ratio < self.compact_ratio {
+            self.compact_ratio = ratio;
+            if self.prune_ratio >= self.compact_ratio - 0.04 {
+                self.prune_ratio = (self.compact_ratio * 0.88).max(0.10);
+                self.prune_target_ratio = (self.prune_ratio * 0.75).max(0.08);
+            }
+        }
+        self
     }
 
     /// Applies an optional user-configured compaction headroom buffer (e.g. `"20%"`, `"15%"`,
@@ -697,6 +731,10 @@ fn has_xml_section(summary: &str, tag: &str) -> bool {
 }
 
 fn build_compaction_summary_message(chat: &Chat) -> (usize, Option<Value>) {
+    let clear_start = chat
+        .clear_before_index
+        .unwrap_or(0)
+        .min(chat.messages.len());
     match &chat.compaction {
         Some(Compaction {
             before_index,
@@ -706,7 +744,7 @@ fn build_compaction_summary_message(chat: &Chat) -> (usize, Option<Value>) {
             tasks,
             pinned_user_prompt,
             ..
-        }) => {
+        }) if chat.clear_before_index.is_none() || *before_index > clear_start => {
             let start = (*before_index).min(chat.messages.len());
             let mut body = String::from("[Conversation summary of earlier turns — continue from here]");
             if let Some(pinned) = pinned_user_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -741,7 +779,7 @@ fn build_compaction_summary_message(chat: &Chat) -> (usize, Option<Value>) {
                 })),
             )
         }
-        None => (0, None),
+        _ => (clear_start, None),
     }
 }
 
@@ -2120,9 +2158,12 @@ pub fn emergency_prune_tool_outputs(messages: &mut [Value], state: &mut PruneSta
 /// itself fails or overflows the model's context window.
 pub fn fallback_extractive_summary(chat: &Chat, split_index: usize) -> String {
     let end = split_index.min(chat.messages.len());
-    let start = chat.compaction.as_ref().map_or(0, |c| c.before_index).min(end);
+    let clear_start = chat.clear_before_index.unwrap_or(0).min(end);
+    let start = chat.active_start_index().min(end);
     let mut out = String::new();
-    if let Some(prev) = &chat.compaction {
+    if let Some(prev) = &chat.compaction
+        && (chat.clear_before_index.is_none() || prev.before_index > clear_start)
+    {
         out.push_str(crate::tools::clip(prev.summary.trim(), 1_500).as_str());
         out.push_str("\n\n");
     }
@@ -2193,7 +2234,11 @@ pub struct CompactionPlan {
 pub fn collect_compacted_files(chat: &Chat, split_index: usize) -> (Vec<String>, Vec<String>) {
     let mut read_set: BTreeSet<String> = BTreeSet::new();
     let mut modified_set: BTreeSet<String> = BTreeSet::new();
-    if let Some(prev) = &chat.compaction {
+    let end = split_index.min(chat.messages.len());
+    let clear_start = chat.clear_before_index.unwrap_or(0).min(end);
+    if let Some(prev) = &chat.compaction
+        && (chat.clear_before_index.is_none() || prev.before_index > clear_start)
+    {
         read_set.extend(
             prev.read_files
                 .iter()
@@ -2207,8 +2252,7 @@ pub fn collect_compacted_files(chat: &Chat, split_index: usize) -> (Vec<String>,
                 .filter(|p| !p.is_empty()),
         );
     }
-    let end = split_index.min(chat.messages.len());
-    let start = chat.compaction.as_ref().map_or(0, |c| c.before_index).min(end);
+    let start = chat.active_start_index().min(end);
     for msg in &chat.messages[start..end] {
         if msg["role"].as_str() != Some("assistant") {
             continue;
@@ -2372,11 +2416,7 @@ pub fn plan_compaction(
     keep_recent_tokens: u64,
     min_keep_messages: usize,
 ) -> Option<CompactionPlan> {
-    let start = chat
-        .compaction
-        .as_ref()
-        .map_or(0, |c| c.before_index)
-        .min(chat.messages.len());
+    let start = chat.active_start_index();
     let total = chat.messages.len();
     let active_len = total.saturating_sub(start);
     if active_len <= 3 {

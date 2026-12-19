@@ -223,6 +223,10 @@ pub struct Chat {
     /// Latest compaction checkpoint, if this chat was compacted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<Compaction>,
+    /// In-thread `/clear` boundary: messages strictly before this index are kept in the
+    /// transcript for scrollback, but omitted from model requests (non-destructive context reset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_before_index: Option<usize>,
     /// Persistent Stage 1 pruning epoch state so KV-cache prefixes stay stable across turns.
     #[serde(default, skip_serializing_if = "PruneState::is_empty")]
     pub prune_state: PruneState,
@@ -810,6 +814,7 @@ impl Chat {
             updated: now,
             messages: Vec::new(),
             compaction: None,
+            clear_before_index: None,
             prune_state: PruneState::default(),
             parent_id: None,
             forked_at: None,
@@ -868,6 +873,11 @@ impl Chat {
         {
             forked.compaction = Some(comp.clone());
         }
+        if let Some(clear_idx) = self.clear_before_index
+            && clear_idx <= keep
+        {
+            forked.clear_before_index = Some(clear_idx);
+        }
         forked.prune_state = self.prune_state.clone();
         forked.prune_state.retain_existing_calls(&forked.messages);
         forked.tasks = self.tasks.clone();
@@ -876,6 +886,35 @@ impl Chat {
             forked.title = format!("{} (branch)", self.title.trim_end_matches(" (branch)"));
         }
         forked
+    }
+
+    /// Non-destructively resets model context at the current end of `self.messages` while
+    /// preserving all prior messages for UI scrollback and thread identity (`/clear`).
+    pub fn clear_context(&mut self) {
+        let boundary = self.messages.len();
+        self.clear_before_index = Some(boundary);
+        if self
+            .compaction
+            .as_ref()
+            .is_some_and(|c| c.before_index <= boundary)
+        {
+            self.compaction = None;
+        }
+        self.prune_state.reset();
+    }
+
+    /// Lowest message index visible to the model (respecting both `/clear` and compaction).
+    pub fn active_start_index(&self) -> usize {
+        let cleared = self
+            .clear_before_index
+            .unwrap_or(0)
+            .min(self.messages.len());
+        let compacted = self
+            .compaction
+            .as_ref()
+            .map_or(0, |c| c.before_index)
+            .min(self.messages.len());
+        cleared.max(compacted)
     }
 
     /// Records a new compaction checkpoint replacing messages before `before_index`.
@@ -985,6 +1024,8 @@ impl Chat {
         let mut rebuilt = Vec::with_capacity(self.messages.len());
         let mut new_before_index = self.compaction.as_ref().map(|c| c.before_index);
         let orig_before = new_before_index.unwrap_or(0);
+        let orig_clear = self.clear_before_index;
+        let mut inserted_before_clear = 0usize;
         let len = self.messages.len();
         let mut i = 0usize;
         let mut inserted_before_compaction = 0usize;
@@ -1015,6 +1056,11 @@ impl Chat {
                     if j <= orig_before {
                         inserted_before_compaction += 1;
                     }
+                    if let Some(oc) = orig_clear
+                        && j <= oc
+                    {
+                        inserted_before_clear += 1;
+                    }
                     rebuilt.push(json!({
                         "role": "tool",
                         "tool_call_id": call.id,
@@ -1031,6 +1077,9 @@ impl Chat {
                 && let Some(orig) = new_before_index.take()
             {
                 comp.before_index = (orig + inserted_before_compaction).min(self.messages.len());
+            }
+            if let Some(orig_c) = orig_clear {
+                self.clear_before_index = Some((orig_c + inserted_before_clear).min(self.messages.len()));
             }
         }
         report
@@ -1819,6 +1868,8 @@ mod tests {
             turn_message_index: 0,
             label: "Refactor module".into(),
             files,
+            git_tree_before: None,
+            git_repo_root: None,
         };
         store
             .save_checkpoints("p1", &parent.id, std::slice::from_ref(&ckpt))
@@ -2191,6 +2242,8 @@ mod tests {
             turn_message_index: 0,
             label: "fresh".into(),
             files,
+            git_tree_before: None,
+            git_repo_root: None,
         };
         store
             .save_checkpoints("p1", &chat.id, std::slice::from_ref(&fresh))

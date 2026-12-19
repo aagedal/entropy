@@ -1,0 +1,346 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Aagedal/entropy/main/docs/config.schema.json",
+  "title": "Entropy Configuration (config.toml)",
+  "description": "Schema for ~/.config/entropy/config.toml (global) and .entropy/config.toml (project).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "profile": {
+      "type": "string",
+      "description": "Active named profile from [profiles.<name>]."
+    },
+    "provider": {
+      "type": "string",
+      "description": "Active built-in provider preset (e.g. openai, anthropic, openrouter, gemini, llama-server, mlx, lmstudio, ollama)."
+    },
+    "wire": {
+      "type": "string",
+      "enum": ["openai-completions", "anthropic-messages", "openai-responses", "google-genai"],
+      "description": "Wire protocol override."
+    },
+    "base_url": {
+      "type": "string",
+      "description": "Base URL for an OpenAI-compatible, Anthropic, or Gemini endpoint."
+    },
+    "api_key": {
+      "type": "string",
+      "description": "Direct API key (keep in private global config.toml; prefer api_key_env in project configs)."
+    },
+    "api_key_env": {
+      "type": "string",
+      "description": "Environment variable name holding the API key."
+    },
+    "model": {
+      "type": "string",
+      "description": "Active model identifier."
+    },
+    "context_window": {
+      "type": "integer",
+      "minimum": 4096,
+      "description": "Context window override in tokens."
+    },
+    "reasoning_effort": {
+      "type": "string",
+      "enum": ["auto", "off", "low", "medium", "high", "xhigh"],
+      "description": "Model reasoning / thinking effort budget."
+    },
+    "first_step_effort": {
+      "type": "string",
+      "enum": ["auto", "off", "low", "medium", "high", "xhigh"],
+      "description": "Optional reasoning effort override used only on the first inference request of a turn."
+    },
+    "reasoning_summary": {
+      "type": "string",
+      "enum": ["auto", "concise", "detailed", "none"],
+      "description": "Reasoning summary verbosity for OpenAI Responses API."
+    },
+    "cache_warming": {
+      "type": "string",
+      "enum": ["off", "idle"],
+      "description": "Optional idle prompt-cache warming mode for Anthropic cloud sessions."
+    },
+    "stream_idle_timeout_secs": {
+      "type": "integer",
+      "minimum": 5,
+      "description": "SSE stream idle timeout in seconds."
+    },
+    "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
+    "top_p": { "type": "number", "minimum": 0, "maximum": 1 },
+    "top_k": { "type": "integer", "minimum": 1 },
+    "presence_penalty": { "type": "number", "minimum": -2, "maximum": 2 },
+    "repeat_penalty": { "type": "number", "minimum": 0 },
+    "min_p": { "type": "number", "minimum": 0, "maximum": 1 },
+    "approvals": {
+      "type": "string",
+      "enum": ["commands", "everything", "never"],
+      "description": "Interactive tool approval policy."
+    },
+    "sandbox": {
+      "type": "string",
+      "enum": ["off", "workspace", "workspace-net"],
+      "description": "OS-level shell sandbox mode (macOS Seatbelt / Linux Bubblewrap or Landlock)."
+    },
+    "sandbox_writable_paths": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Additional writable cache directories allowed inside the OS sandbox (e.g. ~/.cargo)."
+    },
+    "max_steps": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Maximum tool-calling steps per turn."
+    },
+    "max_bash_timeout_secs": {
+      "type": "integer",
+      "minimum": 10,
+      "maximum": 3600,
+      "description": "Upper ceiling for per-call bash timeout parameter."
+    },
+    "idle_background_secs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Silent seconds before foreground bash auto-backgrounds (default 15; 0 disables)."
+    },
+    "foreground_background_secs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Active foreground seconds before bash auto-backgrounds when no explicit timeout is set (default 30; 0 disables early promotion)."
+    },
+    "show_thinking": { "type": "boolean" },
+    "expand_tools": { "type": "boolean" },
+    "theme": { "type": "string" },
+    "max_conversation_width": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Max conversation column width on wide terminals (default 120; 0 = full width)."
+    },
+    "macos_option_shortcuts": { "type": "boolean" },
+    "auto_update_check": { "type": "boolean" },
+    "auto_load_skills": {
+      "type": "boolean",
+      "description": "Automatically include discovered SKILL.md skills in the system prompt index so the agent can proactively use them (default false: skills load on demand via /<skill> with 0 base tokens)."
+    },
+    "resource_meter": { "type": "boolean" },
+    "persistent_shell": { "type": "boolean" },
+    "minimal_context": { "type": "boolean" },
+    "edit_mode": {
+      "type": "string",
+      "enum": ["replace", "hashline"]
+    },
+    "post_edit_check": {
+      "type": "string",
+      "description": "Post-edit verification command: 'auto', 'lsp', 'off', or a shell command."
+    },
+    "done_check": {
+      "type": "string",
+      "description": "Blocking Stop-hook verification command run before ending a turn: 'auto', 'off', or a shell command."
+    },
+    "web_fetch": { "type": "boolean" },
+    "web_search": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "provider": {
+          "type": "string",
+          "enum": ["duckduckgo", "searxng", "firecrawl", "kagi", "brave", "tavily", "exa"]
+        },
+        "url": { "type": "string" },
+        "api_key": { "type": "string" },
+        "api_key_env": { "type": "string" },
+        "max_results": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "scrape_with_firecrawl": { "type": "boolean" }
+      }
+    },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow_commands": { "type": "array", "items": { "type": "string" } },
+        "deny_commands": { "type": "array", "items": { "type": "string" } },
+        "hidden_paths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Workspace-relative paths or globs completely hidden from read, glob, grep, write, edit, subagent, and sandbox (e.g. .env, .env.*, secrets/)."
+        },
+        "write_protected_paths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Workspace-relative paths or globs kept read-only (e.g. tests/, .github/workflows/, CODEOWNERS)."
+        },
+        "default_allow_safe": { "type": "boolean" },
+        "default_deny_dangerous": { "type": "boolean" }
+      }
+    },
+    "compaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "buffer": {
+          "type": "string",
+          "description": "Compaction headroom buffer (e.g. '12%', '16k', '32768')."
+        },
+        "max_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional absolute soft compaction token ceiling (0 disables provider-aware soft caps on 1M cloud models)."
+        },
+        "background": { "type": "boolean" },
+        "keep_recent_tokens": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "subagent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profile": { "type": "string" },
+        "provider": { "type": "string" },
+        "wire": {
+          "type": "string",
+          "enum": ["openai-completions", "anthropic-messages", "openai-responses", "google-genai"]
+        },
+        "base_url": { "type": "string" },
+        "api_key": { "type": "string" },
+        "api_key_env": { "type": "string" },
+        "model": { "type": "string" },
+        "context_window": { "type": "integer", "minimum": 4096 },
+        "reasoning_effort": {
+          "type": "string",
+          "enum": ["auto", "off", "low", "medium", "high", "xhigh"]
+        },
+        "max_steps": { "type": "integer", "minimum": 1 },
+        "max_tokens": { "type": "integer", "minimum": 0 },
+        "max_duration_secs": { "type": "integer", "minimum": 0 },
+        "max_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2,
+          "description": "Sub-agent nesting depth (default 1; set 2 to allow depth-1 sub-agents to fan out read-only child sub-agents)."
+        }
+      }
+    },
+    "oracle": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profile": { "type": "string" },
+        "provider": { "type": "string" },
+        "wire": {
+          "type": "string",
+          "enum": ["openai-completions", "anthropic-messages", "openai-responses", "google-genai"]
+        },
+        "base_url": { "type": "string" },
+        "api_key": { "type": "string" },
+        "api_key_env": { "type": "string" },
+        "model": { "type": "string" },
+        "context_window": { "type": "integer", "minimum": 4096 },
+        "reasoning_effort": {
+          "type": "string",
+          "enum": ["auto", "off", "low", "medium", "high", "xhigh"]
+        },
+        "max_steps": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "modes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "plan_profile": { "type": "string" },
+        "build_profile": { "type": "string" }
+      }
+    },
+    "profiles": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "provider": { "type": "string" },
+          "wire": {
+            "type": "string",
+            "enum": ["openai-completions", "anthropic-messages", "openai-responses", "google-genai"]
+          },
+          "base_url": { "type": "string" },
+          "api_key": { "type": "string" },
+          "api_key_env": { "type": "string" },
+          "model": { "type": "string" },
+          "context_window": { "type": "integer", "minimum": 4096 },
+          "reasoning_effort": {
+            "type": "string",
+            "enum": ["auto", "off", "low", "medium", "high", "xhigh"]
+          },
+          "first_step_effort": {
+            "type": "string",
+            "enum": ["auto", "off", "low", "medium", "high", "xhigh"]
+          },
+          "reasoning_summary": {
+            "type": "string",
+            "enum": ["auto", "concise", "detailed", "none"]
+          },
+          "cache_warming": { "type": "string", "enum": ["off", "idle"] },
+          "minimal_context": { "type": "boolean" }
+        }
+      }
+    },
+    "mcp": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "command": { "type": "string" },
+          "args": { "type": "array", "items": { "type": "string" } },
+          "env": { "type": "object", "additionalProperties": { "type": "string" } },
+          "url": { "type": "string" },
+          "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+          "bearer_token": { "type": "string" },
+          "bearer_token_env": { "type": "string" },
+          "protocol": { "type": "string" },
+          "enabled": { "type": "boolean" }
+        }
+      }
+    },
+    "lsp": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "command": { "type": "string" },
+          "args": { "type": "array", "items": { "type": "string" } },
+          "extensions": { "type": "array", "items": { "type": "string" } },
+          "enabled": { "type": "boolean" }
+        }
+      }
+    },
+    "tools": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "description", "command"],
+        "properties": {
+          "name": { "type": "string" },
+          "description": { "type": "string" },
+          "command": { "type": "string" },
+          "read_only": { "type": "boolean" },
+          "parameters": { "type": "object" }
+        }
+      }
+    },
+    "hooks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["event", "command"],
+        "properties": {
+          "event": {
+            "type": "string",
+            "enum": ["user-prompt", "pre-tool", "post-edit", "post-tool", "stop", "pre-compact"]
+          },
+          "command": { "type": "string" },
+          "tools": { "type": "array", "items": { "type": "string" } },
+          "timeout_secs": { "type": "integer", "minimum": 1 },
+          "enabled": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

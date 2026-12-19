@@ -86,7 +86,7 @@ impl SkillImportSource {
             "cursor" => return Some(Self::Cursor),
             _ => {}
         }
-        if looks_like_git_url(trimmed) {
+        if looks_like_git_url(trimmed) || looks_like_github_shorthand(trimmed) {
             return Some(Self::GitRepo(trimmed.to_string()));
         }
         if looks_like_local_path(trimmed) {
@@ -204,6 +204,46 @@ fn split_import_tokens(input: &str) -> Option<Vec<String>> {
         tokens.push(cur);
     }
     Some(tokens)
+}
+
+fn is_valid_github_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.starts_with('-')
+        && !s.starts_with('.')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn parse_github_owner_repo(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim().trim_end_matches(".git").trim_end_matches('/');
+    let (owner, repo) = trimmed.split_once('/')?;
+    if repo.contains('/') {
+        return None;
+    }
+    let repo_lower = repo.to_ascii_lowercase();
+    if repo_lower.ends_with(".md") || repo_lower.ends_with(".mdc") {
+        return None;
+    }
+    if is_valid_github_slug(owner) && is_valid_github_slug(repo) {
+        Some((owner, repo))
+    } else {
+        None
+    }
+}
+
+/// Returns true for bare `owner/repo` GitHub shorthand (when no local filesystem path exists there).
+fn looks_like_github_shorthand(s: &str) -> bool {
+    if s.starts_with('/')
+        || s.starts_with('.')
+        || s.starts_with('~')
+        || s.contains('\\')
+        || s.contains(':')
+    {
+        return false;
+    }
+    parse_github_owner_repo(s).is_some() && !Path::new(s).exists()
 }
 
 fn looks_like_git_url(s: &str) -> bool {
@@ -912,25 +952,23 @@ pub fn normalize_and_validate_git_url(raw: &str) -> anyhow::Result<String> {
         bail!("Git repository URL must not contain whitespace or control characters.");
     }
 
-    // Expand `github:owner/repo` shorthand safely (case-insensitive prefix).
+    // Expand `github:owner/repo` or bare `owner/repo` shorthand safely.
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("github:") {
         let rest = &trimmed["github:".len()..];
-        let rest = rest.trim_end_matches(".git").trim_end_matches('/');
-        let parts: Vec<&str> = rest.split('/').collect();
-        if parts.len() != 2
-            || parts.iter().any(|p| {
-                p.is_empty()
-                    || *p == "."
-                    || *p == ".."
-                    || !p
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            })
-        {
+        let Some((owner, repo)) = parse_github_owner_repo(rest) else {
             bail!("Invalid `github:` shorthand `{trimmed}`. Expected `github:owner/repo`.");
-        }
-        return Ok(format!("https://github.com/{}/{}.git", parts[0], parts[1]));
+        };
+        return Ok(format!("https://github.com/{owner}/{repo}.git"));
+    }
+    if !trimmed.contains(':')
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with('.')
+        && !trimmed.starts_with('~')
+        && !trimmed.contains('\\')
+        && let Some((owner, repo)) = parse_github_owner_repo(trimmed)
+    {
+        return Ok(format!("https://github.com/{owner}/{repo}.git"));
     }
 
     if lower.starts_with("https://") || lower.starts_with("ssh://") {
@@ -1354,82 +1392,97 @@ pub async fn discover_skill_imports_from_git(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = crate::tools::spawn_tokio_command(&mut cmd)
-        .with_context(|| format!("failed to run `git clone` for {url}"))?;
+    let git_clone_err: Option<String> = match crate::tools::spawn_tokio_command(&mut cmd) {
+        Err(spawn_err) => Some(format!("failed to run `git clone`: {spawn_err}")),
+        Ok(mut child) => {
+            struct ProcessGroupKillGuard(Option<u32>);
+            impl Drop for ProcessGroupKillGuard {
+                fn drop(&mut self) {
+                    crate::tools::kill_process_group(self.0.take());
+                }
+            }
+            // Declare `pg_guard` AFTER `child` so timeout/cancellation signals `-pgid` before `child`
+            // is dropped and queued for reaping.
+            let mut pg_guard = ProcessGroupKillGuard(child.id());
+            let stderr = child.stderr.take().expect("piped");
 
-    struct ProcessGroupKillGuard(Option<u32>);
-    impl Drop for ProcessGroupKillGuard {
-        fn drop(&mut self) {
-            crate::tools::kill_process_group(self.0.take());
-        }
-    }
-    // Declare `pg_guard` AFTER `child` so timeout/cancellation signals `-pgid` before `child`
-    // is dropped and queued for reaping.
-    let mut pg_guard = ProcessGroupKillGuard(child.id());
-    let stderr = child.stderr.take().expect("piped");
-
-    let output = match tokio::time::timeout(GIT_CLONE_TIMEOUT, async {
-        use tokio::io::AsyncReadExt as _;
-        // Drain stderr to EOF *before* calling `child.wait()` so the child PID is never
-        // reaped (and eligible for OS PID recycling) while `pg_guard` is still armed.
-        let err_res = async {
-            let mut buf = Vec::new();
-            let mut limited = stderr.take(MAX_GIT_CLONE_STDERR_BYTES);
-            limited.read_to_end(&mut buf).await?;
-            let mut rest = limited.into_inner();
-            let _ = tokio::io::copy(&mut rest, &mut tokio::io::sink()).await;
-            Ok::<Vec<u8>, std::io::Error>(buf)
-        }
-        .await;
-        let status = child.wait().await?;
-        pg_guard.0 = None;
-        Ok::<std::process::Output, std::io::Error>(std::process::Output {
-            status,
-            stdout: Vec::new(),
-            stderr: err_res.unwrap_or_default(),
-        })
-    })
-    .await
-    {
-        Ok(res) => res.with_context(|| format!("failed to run `git clone` for {url}"))?,
-        Err(_) => {
-            let pid = pg_guard.0.take();
-            #[cfg(windows)]
-            {
-                let _ = tokio::task::spawn_blocking(move || {
-                    crate::tools::kill_process_group(pid);
-                })
+            let output = match tokio::time::timeout(GIT_CLONE_TIMEOUT, async {
+                use tokio::io::AsyncReadExt as _;
+                let err_res = async {
+                    let mut buf = Vec::new();
+                    let mut limited = stderr.take(MAX_GIT_CLONE_STDERR_BYTES);
+                    limited.read_to_end(&mut buf).await?;
+                    let mut rest = limited.into_inner();
+                    let _ = tokio::io::copy(&mut rest, &mut tokio::io::sink()).await;
+                    Ok::<Vec<u8>, std::io::Error>(buf)
+                }
                 .await;
-            }
-            #[cfg(not(windows))]
+                let status = child.wait().await?;
+                pg_guard.0 = None;
+                Ok::<std::process::Output, std::io::Error>(std::process::Output {
+                    status,
+                    stdout: Vec::new(),
+                    stderr: err_res.unwrap_or_default(),
+                })
+            })
+            .await
             {
-                crate::tools::kill_process_group(pid);
+                Ok(Ok(res)) => Some(res),
+                Ok(Err(e)) => {
+                    return Err(anyhow::anyhow!("failed to run `git clone` for {url}: {e}"));
+                }
+                Err(_) => {
+                    let pid = pg_guard.0.take();
+                    #[cfg(windows)]
+                    {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::tools::kill_process_group(pid);
+                        })
+                        .await;
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        crate::tools::kill_process_group(pid);
+                    }
+                    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+                    bail!(
+                        "`git clone` timed out after {}s for {url}",
+                        GIT_CLONE_TIMEOUT.as_secs()
+                    );
+                }
+            };
+            match output {
+                Some(out) if out.status.success() => None,
+                Some(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let first_err = stderr
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    Some(if first_err.is_empty() {
+                        format!("`git clone` failed for {url}")
+                    } else {
+                        format!("`git clone` failed for {url}: {first_err}")
+                    })
+                }
+                None => Some(format!("`git clone` failed for {url}")),
             }
-            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
-            bail!(
-                "`git clone` timed out after {}s for {url}",
-                GIT_CLONE_TIMEOUT.as_secs()
-            );
         }
     };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let first_err = stderr
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .take(3)
-            .collect::<Vec<_>>()
-            .join(" | ");
-        bail!(
-            "`git clone` failed for {url}{}",
-            if first_err.is_empty() {
-                String::new()
-            } else {
-                format!(": {first_err}")
+    if let Some(clone_err) = git_clone_err {
+        // Fallback for GitHub HTTPS URLs when `git` is missing or blocked: fetch the public
+        // codeload archive tarball over HTTPS (bounded size) and extract safely.
+        if let Some((owner, repo)) = extract_github_https_owner_repo(&url) {
+            if let Err(tar_err) = download_and_extract_github_tarball(owner, repo, &clone_dir).await {
+                bail!("{clone_err} (tarball fallback also failed: {tar_err:#})");
             }
-        );
+        } else {
+            bail!("{clone_err}");
+        }
     }
 
     let dir_for_scan = clone_dir.clone();
@@ -1445,6 +1498,63 @@ pub async fn discover_skill_imports_from_git(
     .context("skill scan task panicked")?;
 
     Ok((report, guard))
+}
+
+fn extract_github_https_owner_repo(url: &str) -> Option<(&str, &str)> {
+    let rest = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("HTTPS://github.com/"))?;
+    parse_github_owner_repo(rest)
+}
+
+async fn download_and_extract_github_tarball(
+    owner: &str,
+    repo: &str,
+    dest_dir: &Path,
+) -> anyhow::Result<()> {
+    use futures_util::StreamExt as _;
+    const MAX_TARBALL_BYTES: usize = 50 * 1024 * 1024;
+    let tarball_url = format!("https://codeload.github.com/{owner}/{repo}/tar.gz/HEAD");
+    let client = reqwest::Client::builder()
+        .timeout(GIT_CLONE_TIMEOUT)
+        .user_agent(format!("entropy/{}", crate::update::CURRENT_VERSION))
+        .build()?;
+    let resp = client.get(&tarball_url).send().await?;
+    if !resp.status().is_success() {
+        bail!("HTTP {} from {tarball_url}", resp.status());
+    }
+    let mut bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if bytes.len().saturating_add(chunk.len()) > MAX_TARBALL_BYTES {
+            bail!("GitHub archive exceeded {} MiB limit", MAX_TARBALL_BYTES / (1024 * 1024));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    let tar_path = dest_dir.join(".entropy-archive.tar.gz");
+    tokio::fs::write(&tar_path, &bytes).await?;
+    let extract_res = tokio::process::Command::new("tar")
+        .args(["-xzf"])
+        .arg(&tar_path)
+        .arg("-C")
+        .arg(dest_dir)
+        .arg("--strip-components=1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await;
+    let _ = tokio::fs::remove_file(&tar_path).await;
+    let out = extract_res.context("failed to run `tar` to extract GitHub archive")?;
+    if !out.status.success() {
+        bail!(
+            "`tar` extraction failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 fn create_private_temp_dir(prefix: &str) -> anyhow::Result<PathBuf> {
@@ -2945,6 +3055,14 @@ mod tests {
         assert_eq!(
             SkillImportSource::parse("github:anthropics/skills"),
             Some(SkillImportSource::GitRepo("github:anthropics/skills".into()))
+        );
+        assert_eq!(
+            SkillImportSource::parse("anthropics/skills"),
+            Some(SkillImportSource::GitRepo("anthropics/skills".into()))
+        );
+        assert_eq!(
+            normalize_and_validate_git_url("anthropics/skills").unwrap(),
+            "https://github.com/anthropics/skills.git"
         );
         assert_eq!(
             SkillImportSource::parse("https://github.com/org/skills.git"),

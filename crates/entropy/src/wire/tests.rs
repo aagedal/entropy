@@ -5115,3 +5115,83 @@ fn apply_local_default_max_tokens_caps_local_openai_and_preserves_overrides() {
     assert_eq!(resp_body["max_output_tokens"], json!(LOCAL_OPENAI_DEFAULT_MAX_TOKENS));
     assert!(resp_body.get("max_tokens").is_none());
 }
+
+#[test]
+fn gpt63_astra_omits_effort_none_and_inkling2_tool_calls_heal() {
+    // 1. `gpt-6.3-astra` enforces active reasoning and rejects `effort: "none"`.
+    let astra_resp = build_stream_request_for_window_with_summary(
+        WireProtocol::OpenAiResponses,
+        "gpt-6.3-astra",
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        ReasoningEffort::Off,
+        ReasoningSummary::Auto,
+        None,
+    );
+    assert!(
+        astra_resp.get("reasoning").is_none(),
+        "gpt-6.3-astra must not emit reasoning.effort=none: {astra_resp}"
+    );
+    let astra_cc = build_stream_request_for_window_with_summary(
+        WireProtocol::OpenAiCompletions,
+        "gpt-6.3-astra",
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        ReasoningEffort::Off,
+        ReasoningSummary::Auto,
+        None,
+    );
+    assert!(
+        astra_cc.get("reasoning_effort").is_none(),
+        "gpt-6.3-astra must not emit reasoning_effort=none: {astra_cc}"
+    );
+
+    // 2. Context windows for GPT-6, Inkling 2, and NemoChonk.
+    assert_eq!(crate::models::infer_context_window("gpt-6.3-astra"), Some(500_000));
+    assert_eq!(crate::models::infer_context_window("inkling-2-mini"), Some(1_048_576));
+    assert_eq!(crate::models::infer_context_window("nemochonk-nano-95b-a7b"), Some(262_144));
+
+    // 3. Inkling 2 `<|content_invoke_tool_json|>` healing (with Markdown code protection).
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "parameters": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }
+        }
+    })];
+    let text = "Checking file:\n<|content_invoke_tool_json|>{\"name\": \"read\", \"arguments\": {\"path\": \"Cargo.toml\"}}<|content_invoke_tool_json_end|>";
+    let (cleaned, calls) = extract_text_tool_calls(text, &tools);
+    assert_eq!(cleaned, "Checking file:");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "read");
+    assert_eq!(calls[0].arguments, r#"{"path":"Cargo.toml"}"#);
+
+    // Inline code example must NOT heal.
+    let quoted = "Example: `<|content_invoke_tool_json|>{\"name\":\"read\",\"arguments\":{\"path\":\"a\"}}<|content_invoke_tool_json_end|>`";
+    let (_, quoted_calls) = extract_text_tool_calls(quoted, &tools);
+    assert!(quoted_calls.is_empty());
+
+    // 4. Anthropic 1M soft compaction ceiling (~367k default, overridable via max_tokens=0).
+    let anth_1m = crate::context::ContextBudget::for_window_and_wire(
+        1_000_000,
+        WireProtocol::AnthropicMessages,
+    );
+    assert!(
+        anth_1m.compact_threshold() <= 370_000 && anth_1m.compact_threshold() >= 360_000,
+        "expected ~367k soft compaction cap, got {}",
+        anth_1m.compact_threshold()
+    );
+    let anth_opt_out = anth_1m.with_compaction_max_tokens(Some(0));
+    assert!(anth_opt_out.compact_threshold() > 800_000);
+
+    // 5. Destructive infra commands must never get prefix auto-allow suggestions.
+    assert_eq!(crate::approval::suggest_command_prefix("terraform destroy -auto-approve"), None);
+    assert_eq!(crate::approval::suggest_command_prefix("kubectl delete pod api"), None);
+    assert_eq!(crate::approval::suggest_command_prefix("helm uninstall prod"), None);
+}

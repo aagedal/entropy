@@ -6,10 +6,67 @@ use entropy::{HarnessEvent, SubagentEvent};
 use serde_json::json;
 
 use super::{
-    ActiveSubagent, AppState, MAX_PERSISTED_CHECKPOINTS, MAX_SUBAGENT_STEP_OUTPUT_BYTES, Overlay,
-    PendingApproval, SubagentStep, TuiEvent, compute_approval_diff_preview, filtered_models,
-    truncate_inline,
+    ActiveSubagent, AppState, BashCommandStatus, MAX_PERSISTED_CHECKPOINTS,
+    MAX_SUBAGENT_STEP_OUTPUT_BYTES, Overlay, PendingApproval, SubagentStep, TrackedBashCommand,
+    TuiEvent, compute_approval_diff_preview, filtered_models, truncate_inline,
 };
+
+/// Maximum rolling live/retained output retained per tracked foreground bash command (64 KiB).
+const MAX_TRACKED_BASH_OUTPUT_BYTES: usize = 64 * 1024;
+/// Maximum number of foreground bash commands retained in TUI session history.
+const MAX_TRACKED_BASH_COMMANDS: usize = 64;
+
+fn push_capped_utf8_tail(buf: &mut String, chunk: &str, cap_bytes: usize) {
+    buf.push_str(chunk);
+    if buf.len() > cap_bytes {
+        let mut cut = buf.len() - cap_bytes;
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+    }
+}
+
+fn classify_bash_tool_result(text: &str) -> (BashCommandStatus, Option<String>) {
+    let trimmed = text.trim();
+    if trimmed.starts_with("Started background process ")
+        || trimmed.contains("moved to background as `")
+        || trimmed.contains("promoted to background")
+        || trimmed.contains("running in background as `")
+    {
+        return (BashCommandStatus::Backgrounded, Some("backgrounded".into()));
+    }
+    if trimmed.starts_with("Not run:") {
+        return (BashCommandStatus::Cancelled, Some("cancelled".into()));
+    }
+    // Check trailing parenthesized exit status line emitted by `CommandOutput::format`.
+    let mut exit_summary: Option<String> = None;
+    for line in trimmed.lines().rev().map(str::trim).filter(|l| !l.is_empty()).take(3) {
+        if let Some(inner) = line.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            let inner_t = inner.trim();
+            let status_part = inner_t
+                .strip_prefix("no output,")
+                .map(str::trim_start)
+                .unwrap_or(inner_t);
+            let lower = status_part.to_ascii_lowercase();
+            if lower == "exit code 0" {
+                return (BashCommandStatus::Done, Some(status_part.to_string()));
+            }
+            if lower.starts_with("exit code ")
+                || lower == "killed by a signal"
+                || lower.starts_with("timed out")
+                || lower.ends_with("timed out")
+            {
+                return (BashCommandStatus::Failed, Some(status_part.to_string()));
+            }
+            exit_summary = Some(status_part.to_string());
+        }
+    }
+    if trimmed.starts_with("Error:") || trimmed.starts_with("Blocked") {
+        return (BashCommandStatus::Failed, exit_summary.or_else(|| Some("error".into())));
+    }
+    (BashCommandStatus::Done, exit_summary)
+}
 
 impl AppState {
     /// Applies a `TuiEvent` from background tasks.
@@ -31,7 +88,8 @@ impl AppState {
                     {
                         let now = Instant::now();
                         for c in calls {
-                            if let Some(id) = c["id"].as_str() {
+                            let id_opt = c["id"].as_str();
+                            if let Some(id) = id_opt {
                                 self.tool_started_at.entry(id.to_string()).or_insert(now);
                             }
                             if let Some(name) = c["function"]["name"].as_str() {
@@ -41,6 +99,62 @@ impl AppState {
                                 if entropy::kind(name) != entropy::Kind::Reads || name == "subagent" {
                                     self.turn_may_have_mutated_files = true;
                                 }
+                                if name == "bash"
+                                    && let Some(id) = id_opt
+                                    && !self.bash_commands.contains_key(id)
+                                {
+                                    let raw_args = c["function"]["arguments"].as_str().unwrap_or("");
+                                    let command = entropy::extract_bash_command(raw_args);
+                                    if !command.trim().is_empty() {
+                                        let parsed = serde_json::from_str::<serde_json::Value>(raw_args).ok();
+                                        let cwd = parsed.as_ref().and_then(|v| {
+                                            v["cwd"]
+                                                .as_str()
+                                                .or_else(|| v["workdir"].as_str())
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string)
+                                        });
+                                        let description = parsed.as_ref().and_then(|v| {
+                                            v["description"]
+                                                .as_str()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string)
+                                        });
+                                        self.bash_command_seq = self.bash_command_seq.wrapping_add(1);
+                                        let seq = self.bash_command_seq;
+                                        let id_owned = id.to_string();
+                                        self.bash_commands.insert(
+                                            id_owned.clone(),
+                                            TrackedBashCommand {
+                                                id: id_owned.clone(),
+                                                command,
+                                                cwd,
+                                                description,
+                                                status: BashCommandStatus::Running,
+                                                started_at: now,
+                                                elapsed_ms: 0,
+                                                output: String::new(),
+                                                exit_summary: None,
+                                                seq,
+                                            },
+                                        );
+                                        self.bash_command_order.push(id_owned);
+                                        // Evict oldest completed entries beyond the session cap.
+                                        while self.bash_command_order.len() > MAX_TRACKED_BASH_COMMANDS {
+                                            let Some(pos) = self.bash_command_order.iter().position(|cid| {
+                                                self.bash_commands
+                                                    .get(cid)
+                                                    .is_none_or(|b| b.status != BashCommandStatus::Running)
+                                            }) else {
+                                                break;
+                                            };
+                                            let evicted = self.bash_command_order.remove(pos);
+                                            self.bash_commands.remove(&evicted);
+                                        }
+                                    }
+                                }
                             }
                         }
                     } else if role == "tool"
@@ -49,9 +163,36 @@ impl AppState {
                         if self.live_tool_outputs.remove(id).is_some() {
                             self.live_tool_output_gen = self.live_tool_output_gen.wrapping_add(1);
                         }
-                        if let Some(started) = self.tool_started_at.remove(id) {
-                            self.tool_durations_ms
-                                .insert(id.to_string(), started.elapsed().as_millis() as u64);
+                        let dur_ms = self
+                            .tool_started_at
+                            .remove(id)
+                            .map(|started| started.elapsed().as_millis() as u64);
+                        if let Some(ms) = dur_ms {
+                            self.tool_durations_ms.insert(id.to_string(), ms);
+                        }
+                        if let Some(cmd) = self.bash_commands.get_mut(id) {
+                            cmd.elapsed_ms = cmd.started_at.elapsed().as_millis() as u64;
+                            let result_text = message["content"].as_str().unwrap_or("");
+                            let (status, exit_summary) = classify_bash_tool_result(result_text);
+                            cmd.status = status;
+                            cmd.exit_summary = exit_summary;
+                            if cmd.output.trim().is_empty() && !result_text.trim().is_empty() {
+                                let cleaned = entropy::clean_ansi_and_cr(result_text);
+                                push_capped_utf8_tail(
+                                    &mut cmd.output,
+                                    &cleaned,
+                                    MAX_TRACKED_BASH_OUTPUT_BYTES,
+                                );
+                            } else if let Some(ref summary) = cmd.exit_summary {
+                                let tail_line = format!("({summary})");
+                                if !cmd.output.trim_end().ends_with(&tail_line) {
+                                    push_capped_utf8_tail(
+                                        &mut cmd.output,
+                                        &format!("\n{tail_line}"),
+                                        MAX_TRACKED_BASH_OUTPUT_BYTES,
+                                    );
+                                }
+                            }
                         }
                     } else if role == "user" && !self.queued_turn_items.is_empty() {
                         // A queued steer/follow-up has been injected into the transcript.
@@ -76,6 +217,14 @@ impl AppState {
                     }
                 }
                 HarnessEvent::ToolOutput { chat, call, chunk } if chat == self.chat.id => {
+                    if let Some(cmd) = self.bash_commands.get_mut(&call) {
+                        let cleaned = entropy::clean_ansi_and_cr(&chunk);
+                        push_capped_utf8_tail(
+                            &mut cmd.output,
+                            &cleaned,
+                            MAX_TRACKED_BASH_OUTPUT_BYTES,
+                        );
+                    }
                     let entry = self.live_tool_outputs.entry(call).or_default();
                     entry.push_str(&chunk);
                     // Keep the most recent ~16 KiB of live streaming output per call.
@@ -727,11 +876,19 @@ impl AppState {
                 self.mcp_statuses = mgr.statuses().to_vec();
                 let connected = self.mcp_statuses.iter().filter(|s| s.connected).count();
                 let tool_count = mgr.tool_count();
+                let prompt_count = mgr.prompts().len();
                 self.mcp_manager = Some(mgr);
                 self.mcp_pending = None;
                 if connected > 0 {
+                    let prompt_note = if prompt_count > 0 {
+                        format!(", {prompt_count} prompt(s)")
+                    } else {
+                        String::new()
+                    };
                     self.push_notice(
-                        format!("MCP ready: {connected} server(s), {tool_count} tool(s). Run `/mcp` to inspect."),
+                        format!(
+                            "MCP ready: {connected} server(s), {tool_count} tool(s){prompt_note}. Run `/mcp` to inspect."
+                        ),
                         false,
                     );
                 } else if !self.mcp_statuses.is_empty() {
@@ -739,6 +896,40 @@ impl AppState {
                         "Some configured MCP servers failed to connect. Run `/mcp` for details.",
                         true,
                     );
+                }
+            }
+            TuiEvent::McpPromptResolved { seq, label, result } => {
+                if seq != self.mcp_seq {
+                    return;
+                }
+                match result {
+                    Ok(prompt) => {
+                        let trimmed = prompt.trim();
+                        if trimmed.is_empty() {
+                            self.push_notice(
+                                format!("MCP prompt `/{label}` returned empty content."),
+                                true,
+                            );
+                        } else if let Some(existing) = self.queued_prompt.as_mut() {
+                            if !existing.text.is_empty() {
+                                existing.text.push_str("\n\n");
+                            }
+                            existing.text.push_str(trimmed);
+                            self.set_toast(format!("Queued MCP prompt /{label}"));
+                        } else {
+                            self.queued_prompt = Some(super::QueuedPrompt {
+                                text: trimmed.to_string(),
+                                images: Vec::new(),
+                            });
+                            self.set_toast(format!("Running MCP prompt /{label}"));
+                        }
+                    }
+                    Err(err) => {
+                        self.push_notice(
+                            format!("MCP prompt `/{label}` failed: {err}"),
+                            true,
+                        );
+                    }
                 }
             }
             TuiEvent::Connected {
@@ -1133,6 +1324,15 @@ impl AppState {
                     self.live_tool_outputs.clear();
                     self.live_tool_output_gen = self.live_tool_output_gen.wrapping_add(1);
                     self.tool_started_at.clear();
+                    for cmd in self.bash_commands.values_mut() {
+                        if cmd.status == BashCommandStatus::Running {
+                            cmd.elapsed_ms = cmd.started_at.elapsed().as_millis() as u64;
+                            cmd.status = BashCommandStatus::Cancelled;
+                            if cmd.exit_summary.is_none() {
+                                cmd.exit_summary = Some("stopped".into());
+                            }
+                        }
+                    }
                     self.queued_turn_items.clear();
                     self.pending_approval = None;
                     self.approval_feedback = None;
@@ -1244,15 +1444,19 @@ impl AppState {
 
     pub fn answer_approval(&mut self, allow: bool, auto_allow_rest: bool) {
         if let Some(pending) = self.pending_approval.take() {
+            let effective_auto = auto_allow_rest && !pending.is_sandbox_retry();
+            if allow && let Some(cmd) = self.bash_commands.get_mut(&pending.call) {
+                cmd.started_at = Instant::now();
+            }
             let applied = self.sessions.answer_checked_with_overrides(
                 &pending.chat,
                 &pending.call,
                 allow,
                 None,
                 None,
-                allow && auto_allow_rest,
+                allow && effective_auto,
             );
-            if applied && allow && auto_allow_rest {
+            if applied && allow && effective_auto {
                 self.push_notice(
                     "Auto-allowing remaining tool calls for this session (destructive safety rules remain active; `/approvals reset` to restore).",
                     false,
@@ -1268,6 +1472,9 @@ impl AppState {
             return;
         };
         if let Some(pending) = self.pending_approval.take() {
+            if let Some(cmd) = self.bash_commands.get_mut(&pending.call) {
+                cmd.started_at = Instant::now();
+            }
             let (allow_prefix, allow_tool, notice) = if pending.name == "bash" {
                 (
                     Some(target.clone()),
@@ -1307,6 +1514,9 @@ impl AppState {
         let Some(pending) = self.pending_approval.take() else {
             return;
         };
+        if let Some(cmd) = self.bash_commands.get_mut(&pending.call) {
+            cmd.started_at = Instant::now();
+        }
         if !self
             .config
             .permissions

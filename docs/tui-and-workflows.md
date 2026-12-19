@@ -17,8 +17,9 @@
 ## Sessions, Navigation & Checkpoints
 
 - **Tree-view session navigator (`/sessions`)** & **cross-session full-text search (`/search`)**: Search across titles, messages, tool outputs, and compaction summaries.
-- **Resume, fork & handoff**:
+- **Resume, fork, clear & handoff**:
   - `/continue` (or `-c`): Resume the latest workspace session with crash-safe tool reconciliation.
+  - `/clear`: Reset model context in-thread while keeping full scrollback history.
   - `/fork`: Branch the current conversation into a new session.
   - `/handoff`: Create a linked-child session handoff with carried context.
 - **Per-turn file checkpoints**: Persisted across restarts (including async Git snapshots around `bash` commands):
@@ -26,6 +27,11 @@
 - **Workspace switching (`/cd <dir>`)**: Switch project directories mid-session with directory autocomplete and full security-boundary isolation (resets workspace trust, approvals, and workspace-scoped MCP/LSP servers).
 - **Inspect & copy**:
   - `/status`: Tabbed status overview with quick hotkeys (`[p]` provider, `[m]` model, `[t]` theme, `[e]` edit config with live hot-reload).
+  - `/doctor` (or CLI `entropy --doctor`): Deterministic workspace audit (instruction bloat, emphatic anti-patterns, unprotected `.env*` files, duplicate memory notes, trust & Stop gate health).
+  - `/btw <question>`: Quick tool-free side question using the current session context without adding to chat history.
+  - `/tools [all|errors|none|zen|expand <id>]`: Toggle compact/expanded tool output, filter transcript tool visibility (including Zen mode), or click any compact read-only tool row to expand it individually.
+  - `/fold [all|none|N]`: Fold completed multi-step turns into clickable summary banners while preserving user prompts and final replies.
+  - `/stash [pop]` & `/sidebar [show|hide]` (`F7`): Stash/restore composer drafts and collapse/restore docked right-hand sidebars.
   - `/context`: Stacked-bar token breakdown modal (with `[` / `]` / `a` or `/context <size|auto>` for capability-bounded context window overrides).
   - `/copy` (`Alt+C` / `F5`) & mouse drag/double/triple-click selection for copying messages, code blocks, or tool outputs.
   - `/width <cols|auto|off>`: Adjust the main conversation column width cap (defaults to `120` cols on wide terminals; `/width off` for full width); `/update [check|<tag>|--force]`: Check for or install verified releases.
@@ -47,8 +53,9 @@
 
 - **Hierarchical instructions**: Automatically loads `AGENTS.md` / `CLAUDE.md` top-down from repo root to `cwd` (plus `.entropy/SYSTEM.md`) and lazily injects subdirectory instruction files on first file access.
 - **Project memory (`/memory`, `/learn [focus]`)**: Curates concise durable project notes in `.entropy/MEMORY.md` (capped at 3k chars; 0 tokens when absent).
-- **Skills (`SKILL.md`)**: Progressive-disclosure skill index with on-demand loading, `/` autocomplete, and a scrollable Markdown reader (`/skills` + `Space`/`→`, or `/skills show <name>`). Migrate skills/MCP configs from Claude Code, Codex CLI, Pi, or OpenCode via `/import`.
+- **Skills (`SKILL.md`)**: Discovered for `/` autocomplete, on-demand `/<skill>` invocation, and the scrollable Markdown reader (`/skills` + `Space`/`→`, or `/skills show <name>`) at **0 base prompt tokens** by default. Run `/skills auto on` (or set `auto_load_skills = true` / `--auto-load-skills`) to optionally inject the skill index into context so the agent can proactively use skills. Migrate skills/MCP configs from Claude Code, Codex CLI, Pi, or OpenCode via `/import`.
 - **Custom Markdown agents (`/agent`) & advisor (`/oracle <question>`)**: Define project (`.entropy/agents/*.md`) or global custom agent personas, or query a dedicated `[oracle]` model without switching your active session model.
+- **MCP prompt slash commands (`/<server>:<prompt> [args]`)**: Connected MCP servers exposing prompts automatically appear in `/` autocomplete with zero base prompt tokens.
 - **Multimodal input**: Attach images via `--image <PATH>`, `/attach`, or `Ctrl+V` clipboard paste across all 4 wire adapters.
 - **Context mentions**: Type `@` in the composer for fuzzy workspace file autocomplete plus `@diff`, `@staged`, `@problems`, and `@git:<ref>`.
 
@@ -67,8 +74,13 @@
 | `Ctrl+T` | Toggle reasoning / thinking blocks |
 | `Ctrl+E` *(empty composer)* | Expand / collapse tool cards |
 | `Ctrl+A` *(empty composer)* | Open sub-agent monitor & patch review |
+| `Ctrl+B` / `F6` | Expand ongoing & recent `bash` commands (full command + live output; `Tab`/`1`-`9` switch between concurrent commands, `b` moves an active foreground command to background, `x` stops a background job; docked right sidebar on wide terminals) |
+| `F7` | Collapse / restore docked right-hand Sub-agents & Commands sidebars (`/sidebar`) |
+| `Alt+Up` | Pop queued prompt back into composer for editing |
+| `?` *(during `bash` approval)* | Open plain-English command breakdown & risk warnings |
 | `Ctrl+F` | Search in transcript |
 | `Ctrl+R` | Reverse prompt history search |
 | `Ctrl+V` | Paste clipboard image |
 | `Alt+C` / `F5` | Open `/copy` picker |
+| `Esc` *(while busy)* | Stop turn (restores last prompt into empty composer for quick edit if no files mutated yet) |
 | `Esc×2` | Rewind to an earlier turn checkpoint (`/rewind`) |

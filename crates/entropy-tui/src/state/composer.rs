@@ -912,10 +912,13 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("context", "[text|<size>|auto]", "Open visual context breakdown or override context window (e.g. /context 128k)", false),
     ("connect", "[target] [key]", "Connect to local, preset (openai/anthropic/openrouter/...), profile, or URL", false),
     ("agents", "", "Inspect, navigate, or cancel sub-agents (Ctrl+A)", false),
+    ("commands", "", "Inspect ongoing & recent bash commands and live output (Ctrl+B / F6)", false),
     ("agent", "[name] [task]", "List or run custom Markdown subagent roles (.entropy/agents/*.md)", true),
     ("diff", "[args]", "Show colored working-tree git diff", false),
     ("review", "[staged|base] [focus]", "Run isolated read-only code review on git diff", false),
     ("oracle", "<question>", "Consult configured [oracle] advisor (read-only second opinion)", true),
+    ("btw", "<question>", "Ask a quick tool-free side question without polluting chat history", true),
+    ("doctor", "", "Audit prompt, memory, secrets, path boundaries, and verification setup", false),
     ("undo", "", "Revert file edits from the last agent turn", false),
     ("redo", "", "Re-apply the last undone turn checkpoint", false),
     ("rewind", "", "Rewind or fork from any prior user turn (Esc Esc)", false),
@@ -928,6 +931,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("learn", "[focus]", "Distill durable project lessons from this session into .entropy/MEMORY.md", false),
     ("continue", "", "Resume an interrupted turn (replays safe read-only calls)", false),
     ("new", "", "Start a fresh session", false),
+    ("clear", "", "Reset model context in-thread while keeping scrollback history", false),
     ("fork", "", "Branch the current chat into a new session", false),
     ("compact", "[focus]", "Compact earlier turns into a summary checkpoint (optional focus)", false),
     ("handoff", "<next goal>", "Distill session into a fresh linked chat for the next goal", true),
@@ -940,12 +944,15 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("sandbox", "<mode>", "Set OS shell sandbox: workspace | workspace-net | off", true),
     ("attach", "<path>", "Attach a PNG/JPEG/WebP/GIF image to next message", true),
     ("detach", "", "Clear pending image attachments", false),
-    ("tools", "", "Toggle expanded vs compact tool output (Ctrl+E)", false),
+    ("tools", "[all|errors|none|zen]", "Toggle expanded tool output or set visibility mode (Ctrl+E)", false),
+    ("sidebar", "[show|hide]", "Toggle docked right-hand Sub-agents / Commands sidebars (F7)", false),
+    ("fold", "[all|none|N]", "Fold or expand completed multi-step turns", false),
+    ("stash", "[pop]", "Stash or restore the current composer draft", false),
     ("mcp", "[auth <server>|reconnect]", "Inspect, OAuth-login, or reconnect MCP servers", false),
     ("import", "[skills] [source] [--apply|--adapt]", "Import MCP servers or skills from other harnesses, local paths, or Git", false),
     ("config", "[save|project|show|edit]", "Save defaults, pin project config, inspect, or edit config.toml", false),
     ("trust", "[status|revoke]", "Review, trust, or revoke sensitive .entropy/config.toml settings", false),
-    ("skills", "[show <name>|import ...]", "Browse or read discovered SKILL.md skills, or import from other harnesses", false),
+    ("skills", "[show <name>|auto on|off|import ...]", "Browse/read skills, toggle auto-loading into context, or import skills", false),
     ("think", "<level>", "Set model reasoning budget: auto | off | low | medium | high | xhigh", true),
     ("thinking", "", "Toggle reasoning visibility (Ctrl+T)", false),
     ("theme", "[preset|new|edit]", "Open live theme picker, create/edit custom themes, or switch palette", false),
@@ -1221,6 +1228,10 @@ impl AppState {
             .unwrap_or("");
         let theme_gen = crate::ui::theme_generation();
         let profiles_len = self.config.profiles.len();
+        let mcp_prompts_len = self
+            .mcp_manager
+            .as_ref()
+            .map_or(0, |m| m.prompts().len());
         let cache_hit = {
             let cache = self.slash_suggest_cache.borrow();
             cache.valid
@@ -1235,6 +1246,7 @@ impl AppState {
                 && cache.reasoning_effort == Some(self.connection.reasoning_effort)
                 && cache.theme_gen == theme_gen
                 && cache.profiles_len == profiles_len
+                && cache.mcp_prompts_len == mcp_prompts_len
         };
         if !cache_hit {
             let items = self.compute_slash_suggestions();
@@ -1256,6 +1268,7 @@ impl AppState {
             cache.reasoning_effort = Some(self.connection.reasoning_effort);
             cache.theme_gen = theme_gen;
             cache.profiles_len = profiles_len;
+            cache.mcp_prompts_len = mcp_prompts_len;
             cache.items = items;
         }
         let cache = self.slash_suggest_cache.borrow();
@@ -1358,6 +1371,26 @@ impl AppState {
                             arg_hint: String::new(),
                             description: desc,
                             badge: Some("Context".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "tools" => {
+                    const TOOLS_OPTS: &[(&str, &str)] = &[
+                        ("all", "Show all tool calls in transcript"),
+                        ("errors", "Hide successful tool calls; show only failures"),
+                        ("none", "Hide all completed tool cards"),
+                        ("zen", "Zen mode: hide tool cards and thinking blocks"),
+                    ];
+                    return TOOLS_OPTS
+                        .iter()
+                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/tools {opt}"),
+                            label: format!("/tools {opt}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some("View".into()),
                             needs_more_input: false,
                         })
                         .collect();
@@ -1475,7 +1508,36 @@ impl AppState {
                             })
                             .collect();
                     }
+                    if let Some(sub) = arg_q.strip_prefix("auto ") {
+                        let sub_q = sub.trim_start();
+                        return [
+                            ("on", "Include discovered skill index in system prompt for proactive agent use"),
+                            ("off", "Load skills on demand via `/<skill>` only (default, 0 base prompt tokens)"),
+                            ("status", "Show whether skills auto-load into agent context"),
+                        ]
+                        .iter()
+                        .filter(|(opt, _)| sub_q.is_empty() || opt.contains(sub_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/skills auto {opt}"),
+                            label: format!("/skills auto {opt}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some("Skill".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                    }
                     let mut out = Vec::new();
+                    if arg_q.is_empty() || "auto".contains(&arg_q) {
+                        out.push(SlashSuggestion {
+                            insert: "/skills auto ".into(),
+                            label: "/skills auto".into(),
+                            arg_hint: "[on|off|status]".into(),
+                            description: "Toggle automatic loading of skills into agent context (default off)".into(),
+                            badge: Some("Skill".into()),
+                            needs_more_input: true,
+                        });
+                    }
                     if arg_q.is_empty() || "show".contains(&arg_q) {
                         out.push(SlashSuggestion {
                             insert: "/skills show ".into(),
@@ -1730,6 +1792,61 @@ impl AppState {
             }
         }
 
+        if let Some(mcp) = &self.mcp_manager {
+            for prompt in mcp.prompts() {
+                let cmd_name = format!("{}:{}", prompt.server, prompt.name);
+                let cmd_lower = cmd_name.to_ascii_lowercase();
+                let is_prefix = query.is_empty()
+                    || cmd_lower.starts_with(&query)
+                    || prompt.name.to_ascii_lowercase().starts_with(&query);
+                if !is_prefix
+                    && !cmd_lower.contains(&query)
+                    && !prompt.description.to_ascii_lowercase().contains(&query)
+                {
+                    continue;
+                }
+                let has_required = prompt.arguments.iter().any(|a| a.required);
+                let arg_hint = if prompt.arguments.is_empty() {
+                    String::new()
+                } else {
+                    prompt
+                        .arguments
+                        .iter()
+                        .map(|a| {
+                            if a.required {
+                                format!("<{}>", a.name)
+                            } else {
+                                format!("[{}]", a.name)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let desc = if prompt.description.is_empty() {
+                    format!("Run MCP prompt `{}` from `{}`", prompt.name, prompt.server)
+                } else {
+                    prompt.description.clone()
+                };
+                let item = SlashSuggestion {
+                    insert: if prompt.arguments.is_empty() {
+                        format!("/{cmd_name}")
+                    } else {
+                        format!("/{cmd_name} ")
+                    },
+                    label: format!("/{cmd_name}"),
+                    arg_hint,
+                    description: desc,
+                    badge: Some(format!("MCP · {}", prompt.server)),
+                    needs_more_input: has_required,
+                };
+                if is_prefix {
+                    prefix_matches.push(item);
+                } else {
+                    contains_matches.push(item);
+                }
+            }
+        }
+
         prefix_matches.extend(contains_matches);
         prefix_matches
     }
@@ -1933,103 +2050,10 @@ fn redact_sensitive_command_for_history(submitted: &str) -> String {
     submitted.to_string()
 }
 
-const MAX_AT_MENTION_BLOCK_CHARS: usize = 10_000;
-const MAX_AT_MENTION_TOTAL_CHARS: usize = 16_000;
-
-/// Validates a user-supplied `@git:<ref>` revision string against git option injection.
-fn is_safe_git_ref(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.len() <= 128
-        && !raw.starts_with('-')
-        && !raw.contains("..")
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'~' | b'^' | b'@' | b'-'))
-}
-
-const MAX_AT_MENTION_GIT_STDOUT_BYTES: u64 = 512 * 1024;
-const AT_MENTION_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-fn run_bounded_git_cmd(workspace_root: &std::path::Path, args: &[&str]) -> Option<String> {
-    use std::io::Read as _;
-    let mut cmd = std::process::Command::new("git");
-    cmd.args(args)
-        .current_dir(workspace_root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    let stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || -> (Vec<u8>, bool) {
-        let mut buf = Vec::new();
-        // Read up to cap + 1 bytes so we know when output was truncated (which causes git to exit
-        // with SIGPIPE once the read end closes).
-        let _ = stdout
-            .take(MAX_AT_MENTION_GIT_STDOUT_BYTES.saturating_add(1))
-            .read_to_end(&mut buf);
-        let truncated = (buf.len() as u64) > MAX_AT_MENTION_GIT_STDOUT_BYTES;
-        if truncated {
-            buf.truncate(MAX_AT_MENTION_GIT_STDOUT_BYTES as usize);
-        }
-        (buf, truncated)
-    });
-    let deadline = std::time::Instant::now() + AT_MENTION_GIT_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(
-                    std::time::Duration::from_millis(15).min(deadline.saturating_duration_since(now)),
-                );
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    let (bytes, truncated) = reader.join().ok()?;
-    if !truncated && !status.is_some_and(|st| st.success()) {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Some("(empty)".to_string());
-    }
-    Some(entropy::clip(trimmed, MAX_AT_MENTION_BLOCK_CHARS))
-}
-
 /// Fast zero-subprocess check for whether `text` contains any special context mention
 /// (`@diff`, `@staged`, `@problems`, `@git:<ref>`).
 pub(crate) fn has_special_at_mentions(text: &str) -> bool {
-    if !text.contains('@') {
-        return false;
-    }
-    for raw_tok in text.split_whitespace() {
-        let tok = raw_tok.trim_end_matches(['.', ',', ';', ':', ')', ']', '?', '!']);
-        let Some(rest) = tok.strip_prefix('@') else {
-            continue;
-        };
-        let lower = rest.to_ascii_lowercase();
-        if matches!(lower.as_str(), "diff" | "staged" | "problems") {
-            return true;
-        }
-        if let Some(git_ref) = rest.strip_prefix("git:").or_else(|| rest.strip_prefix("GIT:"))
-            && is_safe_git_ref(git_ref)
-        {
-            return true;
-        }
-    }
-    false
+    entropy::has_special_at_mentions(text)
 }
 
 /// Expands special `@` context mentions (`@diff`, `@staged`, `@problems`, `@git:<ref>`) in a
@@ -2040,91 +2064,7 @@ pub(crate) fn expand_special_at_mentions(
     workspace_root: &std::path::Path,
     lsp: Option<&entropy::LspManager>,
 ) -> String {
-    if !text.contains('@') {
-        return text.to_string();
-    }
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut blocks: Vec<(String, String)> = Vec::new();
-    let mut total_chars = 0usize;
-
-    for raw_tok in text.split_whitespace() {
-        // Strip common trailing punctuation when users write e.g. "Review @diff." or "Fix @problems,"
-        let tok = raw_tok.trim_end_matches(['.', ',', ';', ':', ')', ']', '?', '!']);
-        let Some(rest) = tok.strip_prefix('@') else {
-            continue;
-        };
-        if rest.is_empty() {
-            continue;
-        }
-        let lower = rest.to_ascii_lowercase();
-        let entry: Option<(String, String)> = if lower == "diff" {
-            if !seen.insert("diff".into()) {
-                continue;
-            }
-            let body = run_bounded_git_cmd(
-                workspace_root,
-                &["diff", "--no-ext-diff", "--no-textconv", "--no-color"],
-            )
-            .unwrap_or_else(|| "(git diff unavailable)".into());
-            Some(("@diff (git diff)".into(), body))
-        } else if lower == "staged" {
-            if !seen.insert("staged".into()) {
-                continue;
-            }
-            let body = run_bounded_git_cmd(
-                workspace_root,
-                &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"],
-            )
-            .unwrap_or_else(|| "(git diff --cached unavailable)".into());
-            Some(("@staged (git diff --cached)".into(), body))
-        } else if lower == "problems" {
-            if !seen.insert("problems".into()) {
-                continue;
-            }
-            let body = lsp
-                .and_then(|mgr| mgr.cached_diagnostics_summary())
-                .unwrap_or_else(|| "(no cached LSP errors/warnings)".into());
-            Some((
-                "@problems (LSP diagnostics)".into(),
-                entropy::clip(&body, MAX_AT_MENTION_BLOCK_CHARS),
-            ))
-        } else if let Some(git_ref) = rest.strip_prefix("git:").or_else(|| rest.strip_prefix("GIT:")) {
-            if !is_safe_git_ref(git_ref) {
-                continue;
-            }
-            let key = format!("git:{git_ref}");
-            if !seen.insert(key) {
-                continue;
-            }
-            let body = run_bounded_git_cmd(
-                workspace_root,
-                &["show", "--no-ext-diff", "--no-textconv", "--no-color", "--stat", "--patch", git_ref],
-            )
-            .unwrap_or_else(|| format!("(git show {git_ref} unavailable)"));
-            Some((format!("@git:{git_ref}"), body))
-        } else {
-            None
-        };
-
-        if let Some((label, body)) = entry {
-            let rem = MAX_AT_MENTION_TOTAL_CHARS.saturating_sub(total_chars);
-            if rem < 128 {
-                break;
-            }
-            let clipped = entropy::clip(&body, rem);
-            total_chars = total_chars.saturating_add(clipped.len());
-            blocks.push((label, clipped));
-        }
-    }
-
-    if blocks.is_empty() {
-        return text.to_string();
-    }
-    let mut out = text.to_string();
-    for (label, body) in blocks {
-        out.push_str(&format!("\n\n<context source=\"{label}\">\n{body}\n</context>"));
-    }
-    out
+    entropy::expand_special_at_mentions(text, workspace_root, lsp)
 }
 
 #[cfg(test)]
@@ -2143,10 +2083,10 @@ mod special_at_tests {
             expand_special_at_mentions("Inspect @git:--exec=id", &dir, None),
             "Inspect @git:--exec=id"
         );
-        assert!(is_safe_git_ref("HEAD~2"));
-        assert!(is_safe_git_ref("main"));
-        assert!(!is_safe_git_ref("--upload-pack=evil"));
-        assert!(!is_safe_git_ref("a..b"));
+        assert!(entropy::is_safe_git_ref("HEAD~2"));
+        assert!(entropy::is_safe_git_ref("main"));
+        assert!(!entropy::is_safe_git_ref("--upload-pack=evil"));
+        assert!(!entropy::is_safe_git_ref("a..b"));
 
         // `@problems` without an LSP server still expands cleanly.
         let expanded = expand_special_at_mentions("Fix @problems please", &dir, None);

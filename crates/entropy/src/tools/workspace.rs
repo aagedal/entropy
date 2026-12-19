@@ -14,9 +14,9 @@ use crate::checkpoint::CheckpointRecorder;
 use crate::edit::{self, EditMode, EditSpec, HashlineEditSpec};
 use crate::fs_util::open_regular_file_nonblocking;
 use super::process::{
-    BackgroundProcessManager, CommandRunner, DEFAULT_IDLE_BACKGROUND_SECS, DEFAULT_TIMEOUT,
-    ForegroundOutcome, MAX_CONFIGURABLE_TIMEOUT, MAX_TIMEOUT, OutputCallback,
-    interpolate_shell_template,
+    BackgroundProcessManager, CommandRunner, DEFAULT_FOREGROUND_BACKGROUND_SECS,
+    DEFAULT_IDLE_BACKGROUND_SECS, DEFAULT_TIMEOUT, ForegroundOutcome, MAX_CONFIGURABLE_TIMEOUT,
+    MAX_TIMEOUT, OutputCallback, interpolate_shell_template,
 };
 use super::{
     HostFileSystem, MAX_RESULT, PathMapper, WorkspaceFolder, clip, clip_inline,
@@ -528,11 +528,25 @@ struct PathResolver {
     /// Extra canonical file paths explicitly allowed for read-only access outside workspace
     /// folders (e.g. global `SKILL.md` files advertised via progressive disclosure).
     allowed_read_files: HashSet<PathBuf>,
+    /// Deterministic workspace path boundaries (`hidden_paths`, `write_protected_paths`).
+    path_rules: crate::path_rules::PathBoundaryRules,
 }
 
 impl PathResolver {
     fn main(&self) -> &Path {
         &self.folders[0].path
+    }
+
+    fn roots(&self) -> Vec<PathBuf> {
+        self.folders.iter().map(|f| f.path.clone()).collect()
+    }
+
+    fn is_hidden(&self, path: &Path) -> bool {
+        if self.path_rules.hidden_paths.is_empty() {
+            return false;
+        }
+        let roots = self.roots();
+        self.path_rules.is_hidden(path, &roots)
     }
 
     /// `path` (relative to the main folder unless absolute) with symlinks resolved, if the
@@ -624,6 +638,23 @@ impl PathResolver {
                 real.display()
             ));
         }
+        if !self.path_rules.is_empty() {
+            let roots = self.roots();
+            if let Some(rule) = self.path_rules.matching_hidden_rule(&real, &roots) {
+                return Err(format!(
+                    "{} matches hidden path rule `{rule}` (no read/write)",
+                    self.show(&real)
+                ));
+            }
+            if access == Access::Write
+                && let Some(rule) = self.path_rules.matching_write_protected_rule(&real, &roots)
+            {
+                return Err(format!(
+                    "{} matches write-protected path rule `{rule}` (read-only)",
+                    self.show(&real)
+                ));
+            }
+        }
         Ok(real)
     }
 
@@ -653,6 +684,9 @@ pub struct Workspace {
     resolver: Arc<PathResolver>,
     /// Pluggable shell runner; `None` when commands are off.
     runner: Option<Arc<dyn CommandRunner>>,
+    /// Optional unsandboxed shell runner invoked ONLY after an explicit one-shot user approval
+    /// when a sandboxed `bash` command fails due to OS sandbox restrictions.
+    unsandboxed_runner: Option<Arc<dyn CommandRunner>>,
     /// Optional host-delegated text filesystem (e.g. ACP `fs/read_text_file` & `fs/write_text_file`).
     host_fs: Option<Arc<dyn HostFileSystem>>,
     /// Optional per-turn file checkpoint recorder for `/undo` and turn rewind.
@@ -673,6 +707,10 @@ pub struct Workspace {
     /// Silent-output threshold before a foreground `bash` command without an explicit `timeout`
     /// is promoted to `background_processes` (`None` disables idle auto-backgrounding).
     idle_background_timeout: Option<Duration>,
+    /// Active foreground execution window before a `bash` command without an explicit `timeout`
+    /// is auto-backgrounded so the user can keep chatting or run parallel jobs (`None` falls back
+    /// to `DEFAULT_TIMEOUT`).
+    foreground_background_timeout: Option<Duration>,
     /// Minimum interior similarity required for `edit`'s `BlockAnchor` fuzzy fallback.
     block_anchor_threshold: f32,
     /// Opt-in file editing protocol (`EditMode::Replace` by default = 0 extra tokens).
@@ -723,8 +761,10 @@ impl Workspace {
                 folders,
                 path_mapper: None,
                 allowed_read_files: HashSet::new(),
+                path_rules: crate::path_rules::PathBoundaryRules::default(),
             }),
             runner,
+            unsandboxed_runner: None,
             host_fs: None,
             checkpoint: None,
             post_edit_check: None,
@@ -734,6 +774,9 @@ impl Workspace {
             bg_git_snapshots: Mutex::new(HashMap::new()),
             bg_git_snapshot_seq: AtomicU64::new(0),
             idle_background_timeout: Some(Duration::from_secs(DEFAULT_IDLE_BACKGROUND_SECS)),
+            foreground_background_timeout: Some(Duration::from_secs(
+                DEFAULT_FOREGROUND_BACKGROUND_SECS,
+            )),
             block_anchor_threshold: edit::DEFAULT_BLOCK_ANCHOR_THRESHOLD,
             edit_mode: EditMode::Replace,
             secret_env_vars: Vec::new(),
@@ -758,6 +801,13 @@ impl Workspace {
     pub fn with_max_bash_timeout(mut self, secs: u64) -> Self {
         self.max_bash_timeout = secs.clamp(1, MAX_CONFIGURABLE_TIMEOUT);
         self.cached_defs = OnceLock::new();
+        self
+    }
+
+    /// Configures deterministic workspace path-boundary rules (`hidden_paths` and
+    /// `write_protected_paths`) enforced across `read`, `glob`, `grep`, `write`, `edit`, and `lsp`.
+    pub fn with_path_rules(mut self, rules: crate::path_rules::PathBoundaryRules) -> Self {
+        Arc::make_mut(&mut self.resolver).path_rules = rules;
         self
     }
 
@@ -845,6 +895,30 @@ impl Workspace {
     pub fn with_idle_background_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.idle_background_timeout = timeout.filter(|d| !d.is_zero());
         self
+    }
+
+    /// Configures (or disables with `None`) the active foreground window before a `bash`
+    /// command without an explicit `timeout` is auto-backgrounded into `background_processes`.
+    pub fn with_foreground_background_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.foreground_background_timeout = timeout.filter(|d| !d.is_zero());
+        self
+    }
+
+    /// Attaches an unsandboxed shell runner for explicit one-shot *"Retry outside sandbox"*
+    /// approvals after a sandboxed `bash` command is blocked by OS sandbox restrictions.
+    pub fn with_unsandboxed_retry_runner(mut self, runner: Arc<dyn CommandRunner>) -> Self {
+        self.unsandboxed_runner = Some(runner);
+        self
+    }
+
+    /// Returns `true` when the active `bash` runner enforces an OS sandbox.
+    pub fn is_bash_sandboxed(&self) -> bool {
+        self.runner.as_ref().is_some_and(|r| r.is_sandboxed())
+    }
+
+    /// Returns `true` when an unsandboxed fallback runner is configured for explicit one-shot retry.
+    pub fn can_retry_bash_unsandboxed(&self) -> bool {
+        self.unsandboxed_runner.is_some()
     }
 
     /// Grants strictly read-only `read` access to specific files outside the workspace folders
@@ -1168,7 +1242,7 @@ impl Workspace {
                     "description": { "type": "string", "description": "Short summary" },
                     "cwd": { "type": "string" },
                     "timeout": { "type": "integer", "description": timeout_desc },
-                    "background": { "type": "boolean" },
+                    "background": { "type": "boolean", "description": "Run asynchronously & return bg_id immediately (for servers, long jobs, or parallel commands)" },
                     "bg": { "type": "string", "description": "`list|output:<id>|wait:<id>|stop:<id>`" }
                 }),
                 &[],
@@ -1364,6 +1438,59 @@ impl Workspace {
                         Some(d) => crate::attachments::encode_tool_with_display(&clipped, d),
                         None => clipped,
                     }
+                }
+            }
+            Err(e) => format!("Error: {e}"),
+        }
+    }
+
+    /// Executes a single `bash` call using the configured `unsandboxed_runner`.
+    /// Must ONLY be called after an explicit one-shot human approval for [`crate::SANDBOX_RETRY_TOOL_NAME`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_bash_unsandboxed_for_call_masked(
+        &self,
+        call_id: &str,
+        arguments: &str,
+        max_inline_chars: Option<usize>,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+        secret_masker: Option<&crate::secrets::SecretMasker>,
+    ) -> String {
+        let Some(runner) = self.unsandboxed_runner.as_ref() else {
+            return "Error: unsandboxed retry is not enabled for this workspace.".into();
+        };
+        let raw_args = if arguments.trim().is_empty() { "{}" } else { arguments };
+        let defs = self.cached_definitions();
+        let schema = crate::wire::find_tool_parameters_schema(defs, "bash");
+        let repaired = crate::wire::repair_tool_arguments_with_schema(raw_args, schema);
+        let args: Value = match serde_json::from_str::<Value>(&repaired) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            _ => return format!("Error: the arguments aren't a JSON object: {}", clip(arguments, 200)),
+        };
+        match self.bash_with_runner(runner, &args, cancel, on_output).await {
+            Ok(mut text) => {
+                if let Some(cap) = max_inline_chars {
+                    let cap = super::effective_tool_inline_cap("bash", cap);
+                    if !call_id.is_empty() {
+                        if !crate::attachments::is_encoded_tool_image(&text)
+                            && let Some(masker) = secret_masker
+                            && let std::borrow::Cow::Owned(masked) = masker.mask(&text)
+                        {
+                            text = masked;
+                        }
+                        offload_if_large_for_workspace_with_head_pct_async(
+                            text,
+                            call_id.to_string(),
+                            cap,
+                            Some(self.main().to_path_buf()),
+                            20,
+                        )
+                        .await
+                    } else {
+                        clip(&text, cap)
+                    }
+                } else {
+                    clip(&text, MAX_RESULT)
                 }
             }
             Err(e) => format!("Error: {e}"),
@@ -1964,6 +2091,9 @@ impl Workspace {
                 &allowed_roots,
                 Some(cancel.clone()),
             )? {
+                if resolver.is_hidden(&wf.display_path) || resolver.is_hidden(wf.open_path()) {
+                    continue;
+                }
                 if found.len() >= MAX_GLOB_SCAN {
                     scan_capped = true;
                     break;
@@ -2097,6 +2227,9 @@ impl Workspace {
                     if *cancel.borrow() {
                         break;
                     }
+                    if resolver.is_hidden(&wf.display_path) || resolver.is_hidden(wf.open_path()) {
+                        continue;
+                    }
                     if !read_bounded_contained_file_into(
                         wf.open_path(),
                         &allowed_roots,
@@ -2166,6 +2299,9 @@ impl Workspace {
             'files: for wf in &mut file_iter {
                 if *cancel.borrow() {
                     break;
+                }
+                if resolver.is_hidden(&wf.display_path) || resolver.is_hidden(wf.open_path()) {
+                    continue;
                 }
                 if !read_bounded_contained_file_into(
                     wf.open_path(),
@@ -3344,6 +3480,16 @@ impl Workspace {
             .runner
             .as_ref()
             .ok_or("commands are turned off for this project")?;
+        self.bash_with_runner(runner, args, cancel, on_output).await
+    }
+
+    async fn bash_with_runner(
+        &self,
+        runner: &Arc<dyn CommandRunner>,
+        args: &Value,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+    ) -> Result<String, String> {
 
         if let Some(bg) = args
             .get("bg")
@@ -3447,14 +3593,19 @@ impl Workspace {
             .unwrap_or(DEFAULT_TIMEOUT)
             .clamp(1, self.max_bash_timeout);
         let timeout_dur = Duration::from_secs(timeout);
-        if explicit_timeout.is_none()
-            && let Some(idle_timeout) = self.idle_background_timeout
-            && idle_timeout < timeout_dur
-        {
+        if explicit_timeout.is_none() {
+            let fg_window = self
+                .foreground_background_timeout
+                .map(|d| d.min(timeout_dur))
+                .unwrap_or(timeout_dur);
+            let idle_timeout = self
+                .idle_background_timeout
+                .filter(|d| *d < fg_window)
+                .unwrap_or(Duration::ZERO);
             let outcome = runner
                 .run_streaming_or_background(
                     &effective_command,
-                    timeout_dur,
+                    fg_window,
                     idle_timeout,
                     cancel,
                     on_output,
@@ -3468,7 +3619,16 @@ impl Workspace {
                     }
                     self.refresh_tracked_after_bash().await;
                     output.output = super::compact_command_output(&output.output);
-                    return Ok(output.format());
+                    let mut formatted = output.format();
+                    if runner.is_sandboxed()
+                        && super::bash_output_has_failure_footer(&formatted)
+                        && crate::sandbox::is_sandbox_denial_output(&formatted)
+                    {
+                        formatted.push_str(
+                            "\n[sandbox] Command failed due to OS sandbox restrictions (writes are limited to workspace/temp and sensitive/hidden paths are blocked). Do not retry the same command in a loop; explain what outside access is needed so the user can explicitly grant or run it outside the sandbox.",
+                        );
+                    }
+                    return Ok(formatted);
                 }
                 Ok(ForegroundOutcome::AutoBackgrounded {
                     bg_id,
@@ -3515,6 +3675,82 @@ impl Workspace {
                             "Command emitted no output for {wait_label} and was moved to background as `{bg_id}` ({pid_note}still running).\n\
                              If it may be hung or in an infinite loop, stop it with `bash(bg=\"stop:{bg_id}\")` and inspect the code; \
                              if it is a legitimately slow build/test, check progress with `bash(bg=\"output:{bg_id}\")` or wait with `bash(bg=\"wait:{bg_id}\")`."
+                        )
+                    };
+                    if !trimmed.is_empty() {
+                        msg.push_str("\n\nPartial output captured so far:\n");
+                        msg.push_str(&clip(trimmed, 4_000));
+                    }
+                    return Ok(msg);
+                }
+                Ok(ForegroundOutcome::AutoBackgroundedOnTimeout {
+                    bg_id,
+                    pid,
+                    timeout_secs,
+                    partial_output,
+                }) => {
+                    if let (Some(snap), Some(ckpt)) = (bash_git_snap, self.checkpoint.clone()) {
+                        self.register_bg_git_snapshot(bg_id.clone(), snap, ckpt);
+                        if self.background_processes.is_finished(&bg_id) {
+                            self.flush_bg_git_snapshot(&bg_id).await;
+                        }
+                    }
+                    let pid_note = pid.map_or(String::new(), |p| format!("pid {p}, "));
+                    let compacted = super::compact_command_output(&partial_output);
+                    let trimmed = compacted.trim();
+                    let mut msg = if self.bash_only {
+                        if !runner.is_sandboxed()
+                            && let Some(p) = pid
+                        {
+                            #[cfg(windows)]
+                            let kill_hint = format!("`taskkill /T /F /PID {p}`");
+                            #[cfg(not(windows))]
+                            let kill_hint = format!(
+                                "`kill -- -{p}` (avoid `pkill -f`, which can match this agent)"
+                            );
+                            format!(
+                                "Command exceeded the {timeout_secs}s foreground timeout while still running and was moved to background as `{bg_id}` (pid {p}, still running).\n\
+                                 Stop it with {kill_hint} if no longer needed."
+                            )
+                        } else {
+                            format!(
+                                "Command exceeded the {timeout_secs}s foreground timeout while still running and was moved to background as `{bg_id}` ({pid_note}still running)."
+                            )
+                        }
+                    } else {
+                        format!(
+                            "Command exceeded the {timeout_secs}s foreground window while still running and was moved to background as `{bg_id}` ({pid_note}still running).\n\
+                             You can respond to the user or start other commands while it finishes; check progress with `bash(bg=\"output:{bg_id}\")`, wait with `bash(bg=\"wait:{bg_id}\")`, or stop it with `bash(bg=\"stop:{bg_id}\")`."
+                        )
+                    };
+                    if !trimmed.is_empty() {
+                        msg.push_str("\n\nPartial output captured so far:\n");
+                        msg.push_str(&clip(trimmed, 4_000));
+                    }
+                    return Ok(msg);
+                }
+                Ok(ForegroundOutcome::UserBackgrounded {
+                    bg_id,
+                    pid,
+                    partial_output,
+                }) => {
+                    if let (Some(snap), Some(ckpt)) = (bash_git_snap, self.checkpoint.clone()) {
+                        self.register_bg_git_snapshot(bg_id.clone(), snap, ckpt);
+                        if self.background_processes.is_finished(&bg_id) {
+                            self.flush_bg_git_snapshot(&bg_id).await;
+                        }
+                    }
+                    let pid_note = pid.map_or(String::new(), |p| format!("pid {p}, "));
+                    let compacted = super::compact_command_output(&partial_output);
+                    let trimmed = compacted.trim();
+                    let mut msg = if self.bash_only {
+                        format!(
+                            "The user moved this command to the background as `{bg_id}` ({pid_note}still running). Continue responding to the user while it runs."
+                        )
+                    } else {
+                        format!(
+                            "The user moved this command to the background as `{bg_id}` ({pid_note}still running).\n\
+                             Continue responding to the user or launch other commands while it runs; check progress with `bash(bg=\"output:{bg_id}\")`, wait with `bash(bg=\"wait:{bg_id}\")`, or stop it with `bash(bg=\"stop:{bg_id}\")`."
                         )
                     };
                     if !trimmed.is_empty() {
@@ -4607,6 +4843,7 @@ fn list_dir(resolver: &PathResolver, dir: &Path, byte_budget: usize) -> Result<S
     let mut entries: Vec<String> = std::fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", resolver.show(dir)))?
         .flatten()
+        .filter(|e| !resolver.is_hidden(&e.path()))
         .map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             if e.file_type().is_ok_and(|t| t.is_dir()) {
@@ -4658,7 +4895,11 @@ fn outline_dir(
     let allowed_roots: Vec<PathBuf> = resolver.folders.iter().map(|f| f.path.clone()).collect();
     let mut files: Vec<WalkedFile> =
         walk_files_in_workspace(dir, None, None, &allowed_roots, Some(cancel.clone()))?
-            .filter(|wf| super::outline::supports_outline(&wf.display_path))
+            .filter(|wf| {
+                !resolver.is_hidden(&wf.display_path)
+                    && !resolver.is_hidden(wf.open_path())
+                    && super::outline::supports_outline(&wf.display_path)
+            })
             .take(MAX_GLOB_SCAN)
             .collect();
     if *cancel.borrow() {

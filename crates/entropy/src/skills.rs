@@ -330,6 +330,167 @@ pub fn save_skill_in(
     })
 }
 
+const MAX_COMPANION_SKILL_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn reject_skill_symlink(path: &Path) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!("Refusing to operate on symlinked skill path `{}`.", path.display())
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("inspecting {}", path.display())),
+    }
+}
+
+fn copy_companion_files_rejecting_symlinks(
+    src: &Path,
+    dst: &Path,
+    depth: usize,
+) -> anyhow::Result<()> {
+    if depth > 4 {
+        return Ok(());
+    }
+    reject_skill_symlink(src)?;
+    std::fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
+    for entry in std::fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        let src_path = entry.path();
+        if ft.is_symlink() {
+            bail!(
+                "Refusing to copy symlinked companion path `{}` during skill rename.",
+                src_path.display()
+            );
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') || (depth == 0 && name_str == "SKILL.md") {
+            continue;
+        }
+        let dst_path = dst.join(&name);
+        if ft.is_dir() {
+            copy_companion_files_rejecting_symlinks(&src_path, &dst_path, depth + 1)?;
+        } else if ft.is_file() {
+            let meta = entry.metadata()?;
+            if meta.len() > MAX_COMPANION_SKILL_FILE_BYTES {
+                bail!(
+                    "Companion file `{}` exceeds {} MiB limit.",
+                    src_path.display(),
+                    MAX_COMPANION_SKILL_FILE_BYTES / (1024 * 1024)
+                );
+            }
+            std::fs::copy(&src_path, &dst_path)
+                .with_context(|| format!("copying {}", src_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Saves a new or edited skill while preserving existing harness directories and sibling companion
+/// files (`scripts/`, `references/`, etc.):
+/// - Same slug + same scope: atomically replaces `old.path` in place without moving it.
+/// - Renamed slug + same scope: copies sibling companion files (rejecting symlinks/oversized
+///   files) into the new skill directory, writes `SKILL.md` atomically, and cleans up the old dir.
+/// - Brand-new skill (or changed scope): delegates to [`save_skill_in`].
+pub fn save_edited_skill_in(
+    editing_original: Option<&Skill>,
+    default_base_dir: &Path,
+    scope: SkillScope,
+    name: &str,
+    description: &str,
+    instructions: &str,
+) -> anyhow::Result<Skill> {
+    let Some(old) = editing_original.filter(|s| s.scope == scope) else {
+        return save_skill_in(default_base_dir, scope, name, description, instructions);
+    };
+    let slug = slugify(name);
+    if slug.is_empty() {
+        bail!("Give the skill a name (letters, numbers, or dashes).");
+    }
+    if is_reserved_skill_slug(&slug) {
+        bail!("`/{slug}` is reserved for a built-in command; pick a different name.");
+    }
+    let body = instructions.trim();
+    if body.is_empty() {
+        bail!("Add instructions describing what this skill should do.");
+    }
+    let desc = if description.trim().is_empty() {
+        body.lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("Custom skill")
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(120)
+            .collect::<String>()
+    } else {
+        description.trim().to_string()
+    };
+
+    let Some(old_dir) = old.path.parent() else {
+        return save_skill_in(default_base_dir, scope, name, &desc, body);
+    };
+    let Some(old_root) = old_dir.parent() else {
+        return save_skill_in(default_base_dir, scope, name, &desc, body);
+    };
+
+    // Case 1: Same slug — update `SKILL.md` atomically in place without moving directories.
+    if slug == old.name {
+        reject_skill_symlink(old_dir)?;
+        reject_skill_symlink(&old.path)?;
+        let content = render_skill_md(&slug, &desc, body);
+        let seq = {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static EDIT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+            EDIT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        };
+        let tmp = old_dir.join(format!(".SKILL.md.edit.{}.{seq}", std::process::id()));
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .with_context(|| format!("creating temp file {}", tmp.display()))?;
+            if let Err(err) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err).with_context(|| format!("writing {}", old.path.display()));
+            }
+        }
+        if let Err(err) = std::fs::rename(&tmp, &old.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("replacing {}", old.path.display()));
+        }
+        return Ok(Skill {
+            name: slug,
+            description: desc,
+            instructions: body.to_string(),
+            scope,
+            path: std::fs::canonicalize(&old.path).unwrap_or_else(|_| old.path.clone()),
+        });
+    }
+
+    // Case 2: Rename within the same skills root while preserving companion files.
+    let new_dir = old_root.join(&slug);
+    if new_dir.exists() {
+        bail!(
+            "A skill named `{slug}` already exists at `{}`.",
+            new_dir.display()
+        );
+    }
+    let saved = save_skill_in(old_root, scope, &slug, &desc, body)?;
+    if let Some(saved_dir) = saved.path.parent()
+        && let Err(err) = copy_companion_files_rejecting_symlinks(old_dir, saved_dir, 0)
+    {
+        let _ = std::fs::remove_dir_all(saved_dir);
+        return Err(err);
+    }
+    let _ = std::fs::remove_dir_all(old_dir);
+    Ok(saved)
+}
+
 /// Validates `base_dir` and its existing ancestors before `create_dir_all`, rejecting symlinked
 /// ancestors (such as `.entropy -> /outside`) and `..` traversal components.
 ///
@@ -979,5 +1140,64 @@ mod tests {
         assert_eq!(skill.name, "quote-test");
         assert_eq!(skill.description, "Line one Line two with \"quotes\"");
         assert_eq!(unquote_yaml("\"a\\nb\\\\c\""), "a b\\c");
+    }
+
+    #[test]
+    fn save_edited_skill_in_edits_in_place_and_preserves_companions_on_rename() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-skill-edit-{}-{}",
+            std::process::id(),
+            crate::chat::now()
+        ));
+        let skills_dir = base.join(".entropy/skills");
+        let orig = save_skill_in(
+            &skills_dir,
+            SkillScope::Project,
+            "deploy-check",
+            "Original desc",
+            "Run checks.",
+        )
+        .unwrap();
+        let orig_dir = orig.path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(orig_dir.join("scripts")).unwrap();
+        std::fs::write(orig_dir.join("scripts/helper.sh"), "#!/bin/sh\necho ok\n").unwrap();
+
+        // In-place edit keeps exact path & companion file.
+        let edited = save_edited_skill_in(
+            Some(&orig),
+            &skills_dir,
+            SkillScope::Project,
+            "deploy-check",
+            "Updated desc",
+            "Run updated checks.",
+        )
+        .unwrap();
+        assert_eq!(edited.path, orig.path);
+        assert_eq!(edited.description, "Updated desc");
+        assert!(orig_dir.join("scripts/helper.sh").is_file());
+
+        // Rename moves directory cleanly and preserves companion scripts.
+        let renamed = save_edited_skill_in(
+            Some(&edited),
+            &skills_dir,
+            SkillScope::Project,
+            "release-verify",
+            "Renamed desc",
+            "Run release checks.",
+        )
+        .unwrap();
+        assert_eq!(renamed.name, "release-verify");
+        assert!(renamed.path.is_file());
+        assert!(!orig_dir.exists());
+        assert!(
+            renamed
+                .path
+                .parent()
+                .unwrap()
+                .join("scripts/helper.sh")
+                .is_file()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

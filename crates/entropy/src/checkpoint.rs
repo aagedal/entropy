@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 pub(crate) const MAX_CHECKPOINT_FILE_BYTES: u64 = 4 << 20;
 
 /// Immutable snapshot of all files touched during a single agent turn.
+///
+/// Supports both portable per-file base64 snapshots (`files`) and optional deduplicated
+/// Git-tree snapshots (`git_tree_before` + `git_repo_root`) captured via a temporary
+/// `GIT_INDEX_FILE` (`git add -A` + `git write-tree`) without touching the user's real index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnCheckpoint {
     /// Message index in `Chat::messages` where this turn began (the triggering user message).
@@ -24,8 +28,14 @@ pub struct TurnCheckpoint {
     /// Short human-readable label (e.g. first line of the user prompt).
     pub label: String,
     /// Original file bytes before the turn began (`None` means the file was created in this turn).
-    #[serde(with = "base64_snapshot_map")]
+    #[serde(default, with = "base64_snapshot_map")]
     pub files: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    /// Optional Git tree OID capturing the full working-tree state before the turn began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_tree_before: Option<String>,
+    /// Git repository root associated with `git_tree_before`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_repo_root: Option<PathBuf>,
 }
 
 mod base64_snapshot_map {
@@ -80,12 +90,32 @@ pub struct RestoreReport {
 }
 
 impl TurnCheckpoint {
+    /// Constructs a Git-tree-backed checkpoint for a turn.
+    pub fn with_git_tree(
+        turn_message_index: usize,
+        label: impl Into<String>,
+        repo_root: PathBuf,
+        tree_oid: String,
+    ) -> Self {
+        Self {
+            turn_message_index,
+            label: label.into(),
+            files: BTreeMap::new(),
+            git_tree_before: Some(tree_oid),
+            git_repo_root: Some(repo_root),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty()
+        self.files.is_empty() && self.git_tree_before.is_none()
     }
 
     pub fn file_count(&self) -> usize {
-        self.files.len()
+        if !self.files.is_empty() {
+            self.files.len()
+        } else {
+            usize::from(self.git_tree_before.is_some())
+        }
     }
 
     /// Restores every file recorded in this checkpoint to its pre-turn state.
@@ -120,6 +150,41 @@ impl TurnCheckpoint {
         &self,
         allowed_roots: Option<&[PathBuf]>,
     ) -> anyhow::Result<(RestoreReport, TurnCheckpoint)> {
+        if self.files.is_empty()
+            && let (Some(tree_oid), Some(repo_root)) =
+                (self.git_tree_before.as_deref(), self.git_repo_root.as_deref())
+        {
+            if let Some(roots) = allowed_roots {
+                let canon_repo = std::fs::canonicalize(repo_root).map_err(|e| {
+                    anyhow::anyhow!(
+                        "cannot resolve git checkpoint repo `{}`: {e}",
+                        repo_root.display()
+                    )
+                })?;
+                let allowed = roots.iter().any(|r| {
+                    std::fs::canonicalize(r).is_ok_and(|cr| {
+                        canon_repo == cr || canon_repo.starts_with(&cr) || cr.starts_with(&canon_repo)
+                    })
+                });
+                if !allowed {
+                    anyhow::bail!(
+                        "refusing to restore git checkpoint outside allowed workspace roots: `{}`",
+                        repo_root.display()
+                    );
+                }
+            }
+            let redo_tree = capture_git_tree_snapshot(repo_root);
+            let report = restore_git_tree_snapshot(repo_root, tree_oid)?;
+            let redo = TurnCheckpoint {
+                turn_message_index: self.turn_message_index,
+                label: self.label.clone(),
+                files: BTreeMap::new(),
+                git_tree_before: redo_tree,
+                git_repo_root: Some(repo_root.to_path_buf()),
+            };
+            return Ok((report, redo));
+        }
+
         let canon_roots: Option<Vec<PathBuf>> = match allowed_roots {
             Some(roots) => {
                 let mut out = Vec::with_capacity(roots.len());
@@ -228,9 +293,266 @@ impl TurnCheckpoint {
             turn_message_index: self.turn_message_index,
             label: self.label.clone(),
             files: redo_files,
+            git_tree_before: None,
+            git_repo_root: None,
         };
         Ok((report, redo))
     }
+}
+
+/// Resolves the Git repository root (`--show-toplevel`) only when `workspace_root` itself is the
+/// repository root (preventing accidental snapshots of a parent Git repo outside the workspace).
+fn git_root_matching_workspace(workspace_root: &Path) -> Option<PathBuf> {
+    use std::process::{Command, Stdio};
+
+    let out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(workspace_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let toplevel = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let canon_ws = std::fs::canonicalize(workspace_root).ok()?;
+    let canon_top = std::fs::canonicalize(&toplevel).ok()?;
+    if canon_ws == canon_top {
+        Some(canon_top)
+    } else {
+        None
+    }
+}
+
+/// Captures a deduplicated Git tree OID of the full working tree (tracked + untracked non-ignored
+/// files) using an isolated temporary `GIT_INDEX_FILE` so the repository's real `.git/index` is
+/// never modified. Returns `None` outside a Git repo or if `git` fails.
+pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static IDX_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = IDX_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_index = std::env::temp_dir().join(format!(
+        "entropy-git-ckpt-idx-{}-{seq}",
+        std::process::id()
+    ));
+    struct TmpIdxGuard(PathBuf);
+    impl Drop for TmpIdxGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _guard = TmpIdxGuard(tmp_index.clone());
+
+    // Confirm `repo_root` is inside a git work-tree first.
+    let inside = Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(repo_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+        return None;
+    }
+
+    // Stage the entire working tree into the temporary index file without line-ending translation
+    // so Windows `core.autocrlf=true` never corrupts LF/CRLF bytes on snapshot/restore.
+    let add = Command::new("git")
+        .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "add", "-A"])
+        .current_dir(repo_root)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    if !add.success() {
+        return None;
+    }
+
+    let write_tree = Command::new("git")
+        .args(["write-tree"])
+        .current_dir(repo_root)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !write_tree.status.success() {
+        return None;
+    }
+    let oid = String::from_utf8_lossy(&write_tree.stdout).trim().to_string();
+    if oid.len() >= 7 && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(oid)
+    } else {
+        None
+    }
+}
+
+/// Computes a unified diff between two Git tree OIDs (or between `from_tree` and a fresh working
+/// tree snapshot when `to_tree` is `None`).
+pub fn diff_git_trees(
+    repo_root: &Path,
+    from_tree: &str,
+    to_tree: Option<&str>,
+) -> anyhow::Result<String> {
+    use std::process::{Command, Stdio};
+
+    let target = match to_tree {
+        Some(t) => t.to_string(),
+        None => capture_git_tree_snapshot(repo_root)
+            .ok_or_else(|| anyhow::anyhow!("unable to snapshot current git working tree"))?,
+    };
+    let out = Command::new("git")
+        .args([
+            "diff-tree",
+            "-p",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            from_tree,
+            &target,
+        ])
+        .current_dir(repo_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git diff-tree failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Restores the working tree under `repo_root` to match `tree_oid` using a temporary
+/// `GIT_INDEX_FILE` so the user's staged index is preserved. Files created since `tree_oid`
+/// (excluding `.gitignore`d artifacts) are removed and modified/deleted files are restored.
+pub fn restore_git_tree_snapshot(repo_root: &Path, tree_oid: &str) -> anyhow::Result<RestoreReport> {
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    if tree_oid.len() < 7 || !tree_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("invalid git tree OID `{tree_oid}`");
+    }
+    let current_tree = capture_git_tree_snapshot(repo_root)
+        .ok_or_else(|| anyhow::anyhow!("could not inspect current git working tree"))?;
+
+    // Compute exact changed/added/deleted paths between `tree_oid` and `current_tree`.
+    let diff = Command::new("git")
+        .args(["diff-tree", "-r", "--name-status", "-z", tree_oid, &current_tree])
+        .current_dir(repo_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !diff.status.success() {
+        anyhow::bail!(
+            "git diff-tree failed: {}",
+            String::from_utf8_lossy(&diff.stderr).trim()
+        );
+    }
+
+    let mut to_remove: Vec<PathBuf> = Vec::new();
+    let mut to_restore: Vec<PathBuf> = Vec::new();
+    let parts: Vec<&[u8]> = diff.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()).collect();
+    let mut i = 0usize;
+    while i + 1 < parts.len() {
+        let status = String::from_utf8_lossy(parts[i]);
+        let rel = String::from_utf8_lossy(parts[i + 1]).into_owned();
+        i += 2;
+        if rel.is_empty() || rel.contains("..") {
+            continue;
+        }
+        if status.starts_with('A') {
+            to_remove.push(repo_root.join(&rel));
+        } else {
+            to_restore.push(repo_root.join(&rel));
+        }
+    }
+
+    let mut report = RestoreReport::default();
+    if to_remove.is_empty() && to_restore.is_empty() {
+        return Ok(report);
+    }
+
+    static RESTORE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = RESTORE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_index = std::env::temp_dir().join(format!(
+        "entropy-git-restore-idx-{}-{seq}",
+        std::process::id()
+    ));
+    struct TmpIdxGuard(PathBuf);
+    impl Drop for TmpIdxGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _guard = TmpIdxGuard(tmp_index.clone());
+
+    if !to_restore.is_empty() {
+        let rt = Command::new("git")
+            .args(["read-tree", tree_oid])
+            .current_dir(repo_root)
+            .env("GIT_INDEX_FILE", &tmp_index)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()?;
+        if !rt.status.success() {
+            anyhow::bail!(
+                "git read-tree failed: {}",
+                String::from_utf8_lossy(&rt.stderr).trim()
+            );
+        }
+        let co = Command::new("git")
+            .args([
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.safecrlf=false",
+                "checkout-index",
+                "-a",
+                "-f",
+            ])
+            .current_dir(repo_root)
+            .env("GIT_INDEX_FILE", &tmp_index)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()?;
+        if !co.status.success() {
+            anyhow::bail!(
+                "git checkout-index failed: {}",
+                String::from_utf8_lossy(&co.stderr).trim()
+            );
+        }
+        report.restored = to_restore;
+    }
+
+    for path in to_remove {
+        if std::fs::symlink_metadata(&path).is_ok() {
+            let _ = std::fs::remove_file(&path);
+            report.removed.push(path);
+        }
+    }
+    Ok(report)
 }
 
 enum CheckpointRead {
@@ -501,6 +823,8 @@ pub struct CheckpointRecorder {
     label: String,
     files: Mutex<BTreeMap<PathBuf, Option<Vec<u8>>>>,
     skipped: Mutex<BTreeSet<PathBuf>>,
+    git_repo_root: Option<PathBuf>,
+    git_tree_before: Option<String>,
 }
 
 impl CheckpointRecorder {
@@ -510,7 +834,28 @@ impl CheckpointRecorder {
             label: label.into(),
             files: Mutex::new(BTreeMap::new()),
             skipped: Mutex::new(BTreeSet::new()),
+            git_repo_root: None,
+            git_tree_before: None,
         }
+    }
+
+    /// Creates a checkpoint recorder bound to `workspace_root`. When `workspace_root` is itself
+    /// the root of a Git repository, captures a deduplicated pre-turn Git tree OID using a
+    /// temporary `GIT_INDEX_FILE` so turns inside Git repos produce compact Git-tree checkpoints
+    /// (falling back seamlessly to per-file base64 snapshots outside Git repos).
+    pub fn new_in_workspace(
+        turn_message_index: usize,
+        label: impl Into<String>,
+        workspace_root: &Path,
+    ) -> Self {
+        let mut rec = Self::new(turn_message_index, label);
+        if let Some(repo_root) = git_root_matching_workspace(workspace_root)
+            && let Some(tree_oid) = capture_git_tree_snapshot(&repo_root)
+        {
+            rec.git_repo_root = Some(repo_root);
+            rec.git_tree_before = Some(tree_oid);
+        }
+        rec
     }
 
     /// Returns `true` if `path` has already been captured or skipped during this turn.
@@ -599,14 +944,7 @@ impl CheckpointRecorder {
     /// Clones the recorded snapshots into a [`TurnCheckpoint`], or `None` if no files changed.
     pub fn finish(&self) -> Option<TurnCheckpoint> {
         let files = self.files.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if files.is_empty() {
-            return None;
-        }
-        Some(TurnCheckpoint {
-            turn_message_index: self.turn_message_index,
-            label: self.label.clone(),
-            files,
-        })
+        self.build_checkpoint(files)
     }
 
     /// Moves the recorded snapshots out into a [`TurnCheckpoint`] without cloning file buffers,
@@ -616,6 +954,45 @@ impl CheckpointRecorder {
         let mut skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
         let files = std::mem::take(&mut *guard);
         skipped.clear();
+        self.build_checkpoint(files)
+    }
+
+    fn build_checkpoint(
+        &self,
+        files: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    ) -> Option<TurnCheckpoint> {
+        if let (Some(repo_root), Some(tree_before)) =
+            (self.git_repo_root.as_ref(), self.git_tree_before.as_ref())
+        {
+            let all_within_repo = files.keys().all(|p| {
+                let canon = std::fs::canonicalize(p)
+                    .or_else(|_| {
+                        p.parent()
+                            .and_then(|par| std::fs::canonicalize(par).ok())
+                            .map(|par| {
+                                p.file_name()
+                                    .map_or(par.clone(), |name| par.join(name))
+                            })
+                            .ok_or_else(|| std::io::Error::other("unresolvable"))
+                    })
+                    .unwrap_or_else(|_| p.clone());
+                canon.starts_with(repo_root)
+            });
+            let tree_changed =
+                capture_git_tree_snapshot(repo_root).as_deref() != Some(tree_before.as_str());
+            if tree_changed && all_within_repo {
+                return Some(TurnCheckpoint {
+                    turn_message_index: self.turn_message_index,
+                    label: self.label.clone(),
+                    files: BTreeMap::new(),
+                    git_tree_before: Some(tree_before.clone()),
+                    git_repo_root: Some(repo_root.clone()),
+                });
+            }
+            if !tree_changed && files.is_empty() {
+                return None;
+            }
+        }
         if files.is_empty() {
             return None;
         }
@@ -623,6 +1000,8 @@ impl CheckpointRecorder {
             turn_message_index: self.turn_message_index,
             label: self.label.clone(),
             files,
+            git_tree_before: None,
+            git_repo_root: None,
         })
     }
 }
@@ -673,6 +1052,8 @@ mod tests {
             turn_message_index: 3,
             label: "Modify binary and create file".into(),
             files,
+            git_tree_before: None,
+            git_repo_root: None,
         };
         let encoded = serde_json::to_string(&ckpt).unwrap();
         let decoded: TurnCheckpoint = serde_json::from_str(&encoded).unwrap();
@@ -736,6 +1117,8 @@ mod tests {
             turn_message_index: 0,
             label: "dangling file".into(),
             files,
+            git_tree_before: None,
+            git_repo_root: None,
         };
         assert!(ckpt_dangling_file.restore_in(std::slice::from_ref(&ws)).is_err());
         assert!(ckpt_dangling_file.restore().is_err());
@@ -749,6 +1132,8 @@ mod tests {
             turn_message_index: 0,
             label: "dangling dir".into(),
             files,
+            git_tree_before: None,
+            git_repo_root: None,
         };
         assert!(ckpt_dangling_dir.restore_in(std::slice::from_ref(&ws)).is_err());
         assert!(ckpt_dangling_dir.restore().is_err());
@@ -763,6 +1148,8 @@ mod tests {
             turn_message_index: 0,
             label: "intermediate symlink".into(),
             files,
+            git_tree_before: None,
+            git_repo_root: None,
         };
         assert!(ckpt_intermediate.restore_in(std::slice::from_ref(&ws)).is_err());
         assert!(ckpt_intermediate.restore().is_err());
@@ -789,6 +1176,8 @@ mod tests {
             turn_message_index: 0,
             label: "mixed sizes".into(),
             files,
+            git_tree_before: None,
+            git_repo_root: None,
         };
 
         let report = ckpt.restore_in(std::slice::from_ref(&dir)).unwrap();
@@ -888,6 +1277,8 @@ mod tests {
             turn_message_index: 0,
             label: "readonly restore".into(),
             files,
+            git_tree_before: None,
+            git_repo_root: None,
         };
 
         let report = ckpt.restore_in(std::slice::from_ref(&dir)).unwrap();
@@ -968,6 +1359,60 @@ mod tests {
             let link = dir.join("link.txt");
             std::os::unix::fs::symlink(&target, &link).unwrap();
             assert!(read_checkpoint_regular_file(&link).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_recorder_uses_git_tree_checkpoints_inside_git_repo_and_falls_back_outside() {
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-ckpt-git-auto-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app.rs");
+        std::fs::write(&file, "fn main() { println!(\"v1\"); }\n").unwrap();
+
+        // 1. Outside a Git repo: falls back to portable per-file base64 snapshots.
+        let rec_plain = CheckpointRecorder::new_in_workspace(0, "plain edit", &dir);
+        rec_plain.record_before_write(&file);
+        std::fs::write(&file, "fn main() { println!(\"v2\"); }\n").unwrap();
+        let ckpt_plain = rec_plain.take_finish().expect("expected file checkpoint");
+        assert!(ckpt_plain.git_tree_before.is_none());
+        assert_eq!(ckpt_plain.files.len(), 1);
+        ckpt_plain.restore_in(std::slice::from_ref(&dir)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "fn main() { println!(\"v1\"); }\n"
+        );
+
+        // 2. Inside a Git repo: automatically produces a deduplicated Git-tree checkpoint.
+        if Command::new("git").arg("init").current_dir(&dir).status().is_ok_and(|s| s.success()) {
+            let rec_git = CheckpointRecorder::new_in_workspace(1, "git edit", &dir);
+            rec_git.record_before_write(&file);
+            std::fs::write(&file, "fn main() { println!(\"v3\"); }\n").unwrap();
+            let extra = dir.join("created.txt");
+            std::fs::write(&extra, "hello\n").unwrap();
+
+            let ckpt_git = rec_git.take_finish().expect("expected git-tree checkpoint");
+            assert!(
+                ckpt_git.files.is_empty() && ckpt_git.git_tree_before.is_some(),
+                "expected compact git-tree checkpoint: {ckpt_git:?}"
+            );
+            let (report, redo) = ckpt_git.restore_with_redo_in(std::slice::from_ref(&dir)).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                "fn main() { println!(\"v1\"); }\n"
+            );
+            assert!(!extra.exists(), "created file should be removed on restore");
+            assert!(!report.restored.is_empty() || !report.removed.is_empty());
+            assert!(redo.git_tree_before.is_some());
         }
 
         let _ = std::fs::remove_dir_all(&dir);

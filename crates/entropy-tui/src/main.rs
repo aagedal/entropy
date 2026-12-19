@@ -302,6 +302,16 @@ struct Cli {
     #[arg(long = "policy-check", value_name = "COMMAND")]
     policy_check: Option<String>,
 
+    /// Audit workspace prompts, memory, unprotected `.env*` secrets, path boundaries, and Stop
+    /// verification gate deterministically, then exit (supports `--output jsonl`).
+    #[arg(long)]
+    doctor: bool,
+
+    /// Opt-in automatic injection of discovered `SKILL.md` skills into the agent's system prompt
+    /// index (off by default: skills load on demand via `/<skill>` with 0 base prompt tokens).
+    #[arg(long = "auto-load-skills")]
+    auto_load_skills: bool,
+
     /// Opt-in file editing protocol: `replace` (default, 0 extra tokens) or `hashline` (content-hash line anchors).
     #[arg(long = "edit-mode", value_enum)]
     edit_mode: Option<EditModeArg>,
@@ -523,6 +533,42 @@ async fn main() -> anyhow::Result<()> {
 
     let trust_store_path = WorkspaceTrustStore::default_path();
 
+    if cli.doctor {
+        let loaded = EntropyConfig::load_with_trust(
+            Some(&raw_workspace_root),
+            trust_store_path.as_deref(),
+            cli.trust_workspace,
+        );
+        let project_name = raw_workspace_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("workspace");
+        let ctx_window = cli
+            .context
+            .or(loaded.config.context_window)
+            .or_else(|| {
+                cli.model
+                    .as_deref()
+                    .or(loaded.config.model.as_deref())
+                    .and_then(entropy::infer_context_window)
+            })
+            .unwrap_or(connect::DEFAULT_CONTEXT_WINDOW);
+        let report = entropy::audit_workspace(
+            project_name,
+            &raw_workspace_root,
+            ctx_window,
+            &loaded.config,
+            &loaded.trust,
+        );
+        if cli.output == OutputFormat::Jsonl {
+            println!("{}", serde_json::to_string(&report)?);
+        } else {
+            println!("{}", report.to_markdown());
+        }
+        return Ok(());
+    }
+
     if let Some(cmd_to_check) = cli.policy_check {
         let loaded = EntropyConfig::load_with_trust(
             Some(&raw_workspace_root),
@@ -691,6 +737,7 @@ async fn main() -> anyhow::Result<()> {
         web_search: cli.web_search,
         persistent_shell: cli.persistent_shell,
         minimal_context: cli.minimal,
+        auto_load_skills: cli.auto_load_skills,
         edit_mode: cli.edit_mode.map(Into::into),
     };
     if let Some(check_cmd) = cli.check {
@@ -710,6 +757,9 @@ async fn main() -> anyhow::Result<()> {
         for prof in config.profiles.values_mut() {
             prof.minimal_context = None;
         }
+    }
+    if cli.auto_load_skills {
+        config.auto_load_skills = Some(true);
     }
     if let Some(mode) = cli.edit_mode {
         config.edit_mode = Some(mode.into());
@@ -998,7 +1048,8 @@ pub(crate) fn build_persistent_shell_runner(
         Arc::new(
             SandboxedShellRunner::new(workspace_root, sandbox)
                 .with_extra_writable_paths(extra_paths)
-                .with_stripped_env(stripped_env),
+                .with_stripped_env(stripped_env)
+                .with_path_rules(config.permissions.path_boundary_rules()),
         )
     } else {
         Arc::new(LocalShellRunner::new(workspace_root).with_stripped_env(stripped_env))
@@ -1038,6 +1089,7 @@ pub(crate) fn build_turn_config_with_host(
         .collect();
     let config_secret_env_vars = entropy::collect_config_secret_env_vars(config);
     let config_direct_secrets = entropy::collect_config_direct_secrets(config);
+    let has_host_runner = host.runner.is_some();
     let (shell_runner, shell_label): (Arc<dyn CommandRunner>, String) = if let Some(host_runner) =
         host.runner
     {
@@ -1045,7 +1097,8 @@ pub(crate) fn build_turn_config_with_host(
             let sb = Arc::new(
                 SandboxedShellRunner::new(workspace_root, sandbox)
                     .with_extra_writable_paths(extra_sandbox_paths.clone())
-                    .with_stripped_env(config_secret_env_vars.clone()),
+                    .with_stripped_env(config_secret_env_vars.clone())
+                    .with_path_rules(config.permissions.path_boundary_rules()),
             );
             let runner: Arc<dyn CommandRunner> = if config.persistent_shell == Some(true) {
                 Arc::new(entropy::PersistentShellRunner::new(sb, workspace_root))
@@ -1105,7 +1158,7 @@ pub(crate) fn build_turn_config_with_host(
     prompt_cfg.edits = capabilities.edits;
     prompt_cfg.subagents = capabilities.subagents && !minimal_context;
     prompt_cfg.trust_project_prompts = host.workspace_trusted;
-    prompt_cfg.skills = if minimal_context {
+    prompt_cfg.skills = if minimal_context || !config.auto_load_skills_enabled() {
         Vec::new()
     } else {
         discovered_skills.to_vec()
@@ -1117,12 +1170,20 @@ pub(crate) fn build_turn_config_with_host(
     let endpoint = connection.endpoint();
     let runtime_profile = entropy::RuntimeProfile::detect(&endpoint);
     let mut workspace = Workspace::new(&folders, runner.clone(), capabilities.edits)?
+        .with_path_rules(config.permissions.path_boundary_rules())
         .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
         .with_edit_mode(config.edit_mode.unwrap_or_default())
         .with_secret_env_vars(config_secret_env_vars.clone())
         .with_direct_secrets(config_direct_secrets.clone())
         .with_max_bash_timeout(config.effective_max_bash_timeout_secs())
+        .with_idle_background_timeout(config.effective_idle_background_timeout())
+        .with_foreground_background_timeout(config.effective_foreground_background_timeout())
         .with_bash_only(minimal_context);
+    if sandbox.is_enabled() && capabilities.bash && !has_host_runner {
+        workspace = workspace.with_unsandboxed_retry_runner(Arc::new(
+            LocalShellRunner::new(workspace_root),
+        ));
+    }
     if let Some(host_fs) = host.host_fs {
         workspace = workspace.with_host_fs(host_fs);
     }
@@ -1193,13 +1254,39 @@ pub(crate) fn build_turn_config_with_host(
                 rules: effective_rules.clone(),
                 secret_env_vars: config_secret_env_vars.clone(),
                 direct_secrets: config_direct_secrets.clone(),
+                max_depth: config.subagent.max_depth.unwrap_or(1),
             },
         }) as Arc<dyn SubagentHandler>
     });
 
-    let hooks = if !config.hooks.is_empty() && capabilities.bash {
-        let hr = HookRunner::new(config.hooks.clone(), shell_runner.clone());
-        (!hr.is_empty()).then_some(hr)
+    let hooks = if capabilities.bash {
+        let mut combined_hooks = config.hooks.clone();
+        if let Some(done_cmd) = entropy::resolve_post_edit_check_with_trust(
+            config.done_check.as_deref(),
+            workspace_root,
+            host.workspace_trusted,
+        ) {
+            let already_present = combined_hooks.iter().any(|h| {
+                h.enabled
+                    && h.event == entropy::HookEvent::Stop
+                    && h.command.trim() == done_cmd.trim()
+            });
+            if !already_present {
+                combined_hooks.push(entropy::HookConfig {
+                    event: entropy::HookEvent::Stop,
+                    command: done_cmd,
+                    tools: Vec::new(),
+                    timeout_secs: Some(120),
+                    enabled: true,
+                });
+            }
+        }
+        if !combined_hooks.is_empty() {
+            let hr = HookRunner::new(combined_hooks, shell_runner.clone());
+            (!hr.is_empty()).then_some(hr)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -1865,7 +1952,8 @@ async fn tui_event_loop<W: io::Write>(
             || welcome_animating
             || state.queued_prompt.is_some()
             || !state.queued_turn_items.is_empty()
-            || state.active_subagents.values().any(|s| s.is_running());
+            || state.active_subagents.values().any(|s| s.is_running())
+            || state.has_running_bash_commands();
         let toast_expiry = if !needs_animation {
             state.toast_remaining()
         } else {
@@ -1957,6 +2045,34 @@ async fn tui_event_loop<W: io::Write>(
                                 }
                                 LoopEffect::CopyText { label, text } => {
                                     copy_text_to_clipboard(&mut state, &label, &text);
+                                }
+                                LoopEffect::StopBackgroundProcess(bg_id) => {
+                                    let bg_mgr = state.sessions.background_processes();
+                                    let tx_stop = tx.clone();
+                                    let chat_id = state.chat.id.clone();
+                                    state.set_info_toast(format!("Stopping background process `{bg_id}`…"));
+                                    tokio::spawn(async move {
+                                        let msg = match bg_mgr.stop(&bg_id).await {
+                                            Ok(summary) => summary,
+                                            Err(err) => format!("Couldn't stop `{bg_id}`: {err}"),
+                                        };
+                                        let _ = tx_stop.send(TuiEvent::Harness {
+                                            turn_id: 0,
+                                            event: entropy::HarnessEvent::Notice {
+                                                chat: chat_id,
+                                                text: msg,
+                                            },
+                                        });
+                                    });
+                                }
+                                LoopEffect::BackgroundForegroundCommand => {
+                                    state
+                                        .sessions
+                                        .background_processes()
+                                        .request_background_foreground();
+                                    state.set_info_toast(
+                                        "Moving foreground command to background…",
+                                    );
                                 }
                             }
                         }
@@ -2087,6 +2203,9 @@ async fn tui_event_loop<W: io::Write>(
                 let mut check_queued = matches!(
                     &ev,
                     TuiEvent::Connected { seq, .. } if *seq == state.connect_seq
+                ) || matches!(
+                    &ev,
+                    TuiEvent::McpPromptResolved { seq, .. } if *seq == state.mcp_seq
                 );
                 state.apply_event(ev);
                 if is_turn_finished && state.last_turn_may_have_mutated_files {
@@ -2122,6 +2241,9 @@ async fn tui_event_loop<W: io::Write>(
                     if matches!(
                         &next,
                         TuiEvent::Connected { seq, .. } if *seq == state.connect_seq
+                    ) || matches!(
+                        &next,
+                        TuiEvent::McpPromptResolved { seq, .. } if *seq == state.mcp_seq
                     ) {
                         check_queued = true;
                     }
@@ -2711,7 +2833,11 @@ pub(crate) fn submit_user_message(
         };
 
     let turn_message_index = state.chat.messages.len();
-    let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, &text));
+    let checkpoint = Arc::new(CheckpointRecorder::new_in_workspace(
+        turn_message_index,
+        &text,
+        &state.workspace_root,
+    ));
 
     let images = std::mem::take(&mut state.pending_images);
     let user_msg = build_user_message(&text, &images, None);
@@ -2767,7 +2893,11 @@ pub(crate) fn resume_interrupted_turn(state: &mut AppState, tx: &mpsc::Unbounded
         };
 
     let turn_message_index = state.chat.messages.len();
-    let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, "Resumed turn"));
+    let checkpoint = Arc::new(CheckpointRecorder::new_in_workspace(
+        turn_message_index,
+        "Resumed turn",
+        &state.workspace_root,
+    ));
     let _ = launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx, false);
 }
 
@@ -2930,11 +3060,10 @@ fn launch_turn_task(
             });
             return;
         }
-        let sink: Arc<dyn EventSink> = Arc::new(TuiEventSink::new(
-            tx.clone(),
-            turn_id,
-            workspace_root,
-        ));
+        let sink: Arc<dyn EventSink> = Arc::new(
+            TuiEventSink::new(tx.clone(), turn_id, workspace_root)
+                .with_path_rules(cfg.approval_rules.path_boundary_rules()),
+        );
         let res = run_turn(
             &sessions,
             sink,

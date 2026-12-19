@@ -253,6 +253,105 @@ pub fn load_project_memory(workspace_root: &Path) -> Option<String> {
     Some(clip(trimmed, MAX_MEMORY_CHARS))
 }
 
+/// Parses individual bullet notes from a `MEMORY.md` document (skipping blank lines and headings).
+pub fn parse_memory_notes(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty() && !line.starts_with('#') && !matches!(*line, "-" | "*" | "•")
+        })
+        .map(normalize_memory_bullet)
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+fn format_memory_notes(header: &str, notes: &[String]) -> String {
+    if notes.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("# {header}\n\n");
+    for note in notes {
+        let cleaned = normalize_memory_bullet(note);
+        if !cleaned.is_empty() {
+            out.push_str("- ");
+            out.push_str(&cleaned);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Updates the bullet note at `index` in `.entropy/MEMORY.md` with deduplication and cap enforcement.
+pub fn update_project_memory_note_at(
+    workspace_root: &Path,
+    index: usize,
+    updated: &str,
+) -> anyhow::Result<bool> {
+    let cleaned = normalize_memory_bullet(updated);
+    anyhow::ensure!(!cleaned.is_empty(), "memory note cannot be empty");
+    let path = validate_memory_write_path(workspace_root)?;
+    let mut notes = parse_memory_notes(&read_existing_project_memory_for_write(&path)?);
+    if index >= notes.len() {
+        return Ok(false);
+    }
+    let needle = cleaned.to_ascii_lowercase();
+    if notes
+        .iter()
+        .enumerate()
+        .any(|(i, n)| i != index && n.to_ascii_lowercase() == needle)
+    {
+        anyhow::bail!("an identical memory note already exists");
+    }
+    notes[index] = cleaned;
+    let formatted = format_memory_notes("Project Memory", &notes);
+    let chars = formatted.chars().count();
+    anyhow::ensure!(
+        chars <= MAX_MEMORY_CHARS,
+        "memory budget exceeded ({chars}/{MAX_MEMORY_CHARS} chars)"
+    );
+    atomic_write_project_memory(&path, &formatted)?;
+    Ok(true)
+}
+
+/// Removes the bullet note at `index` from `.entropy/MEMORY.md` (deleting the file if empty).
+pub fn remove_project_memory_note_at(
+    workspace_root: &Path,
+    index: usize,
+) -> anyhow::Result<bool> {
+    let path = validate_memory_write_path(workspace_root)?;
+    let mut notes = parse_memory_notes(&read_existing_project_memory_for_write(&path)?);
+    if index >= notes.len() {
+        return Ok(false);
+    }
+    notes.remove(index);
+    if notes.is_empty() {
+        let _ = clear_project_memory(workspace_root)?;
+    } else {
+        let formatted = format_memory_notes("Project Memory", &notes);
+        atomic_write_project_memory(&path, &formatted)?;
+    }
+    Ok(true)
+}
+
+/// Replaces `.entropy/MEMORY.md` with raw Markdown content (clearing it if blank) within [`MAX_MEMORY_CHARS`].
+pub fn save_raw_project_memory(workspace_root: &Path, content: &str) -> anyhow::Result<PathBuf> {
+    let path = validate_memory_write_path(workspace_root)?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        let _ = clear_project_memory(workspace_root)?;
+        return Ok(path);
+    }
+    let chars = trimmed.chars().count();
+    anyhow::ensure!(
+        chars <= MAX_MEMORY_CHARS,
+        "memory is {chars} chars (limit is {MAX_MEMORY_CHARS} chars)"
+    );
+    let mut normalized = trimmed.to_string();
+    normalized.push('\n');
+    atomic_write_project_memory(&path, &normalized)?;
+    Ok(path)
+}
+
 fn normalize_memory_bullet(raw: &str) -> String {
     let raw = raw.trim();
     let stripped = raw
@@ -623,6 +722,15 @@ pub struct PromptConfig {
     /// Minimal context (bash-only) mode: uses an ultra-lean bash-only prompt and omits the
     /// `<available_skills>` index to minimize Step-0 token overhead.
     pub minimal_context: bool,
+    /// Whether to inject global user memory (`~/.config/entropy/MEMORY.md` or `global_memory_override`).
+    /// Defaults to `true` so standalone runs load personal memory; embedders can disable per project.
+    pub include_global_memory: bool,
+    /// Optional explicit global memory text supplied by a host embedder (replaces reading
+    /// `~/.config/entropy/MEMORY.md` so two global memory files are never double-injected).
+    pub global_memory_override: Option<String>,
+    /// Optional extra host/user custom instructions appended to `project_instructions` and
+    /// accurately counted in [`PromptBreakdown`].
+    pub extra_instructions: Option<String>,
 }
 
 impl PromptConfig {
@@ -646,6 +754,9 @@ impl PromptConfig {
             goal: None,
             model: None,
             minimal_context: false,
+            include_global_memory: true,
+            global_memory_override: None,
+            extra_instructions: None,
         }
     }
 
@@ -737,7 +848,7 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
         format!(
             "You are Entropy, a coding agent working on \"{name}\" in minimal context (bash-only) mode. \
              Use `bash` to inspect, search, edit, and verify files directly. Combine related shell operations when practical, make focused changes, and verify edge cases when possible. \
-             Oversized outputs offload to a temp file path shown in the result; commands silent for 45s without an explicit `timeout` auto-background; a `[ctx: ...]` footer reports context usage, cache hit rate, and elapsed time. Keep replies concise.\n\n\
+             Oversized outputs offload to a temp file path shown in the result; commands silent for 15s or active past 30s without an explicit `timeout` auto-background; a `[ctx: ...]` footer reports context usage, cache hit rate, and elapsed time. Keep replies concise.\n\n\
              Main folder: {main}\n",
             name = cfg.project_name,
             main = cfg.display_main,
@@ -828,7 +939,21 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
 
     out.system_prompt = prompt;
     append_project_instructions(&cfg.main_folder, &mut out.project_instructions);
-    append_project_memory_section(&cfg.main_folder, &mut out.memory);
+    if let Some(extra) = cfg
+        .extra_instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.project_instructions
+            .push_str(&format!("\nCustom instructions:\n\n{}\n", clip(extra, MAX_INSTRUCTIONS)));
+    }
+    append_project_memory_section(
+        &cfg.main_folder,
+        cfg.include_global_memory,
+        cfg.global_memory_override.as_deref(),
+        &mut out.memory,
+    );
 
     if !cfg.minimal_context && !cfg.skills.is_empty() {
         let index = format_skill_index(&cfg.skills, &cfg.main_folder);
@@ -958,11 +1083,25 @@ fn append_project_instructions(main: &Path, prompt: &mut String) {
     }
 }
 
-fn append_project_memory_section(main: &Path, prompt: &mut String) {
-    if let Some(global_mem) = load_global_memory() {
-        prompt.push_str(&format!(
-            "\nUser memory (~/.config/entropy/MEMORY.md):\n\n{global_mem}\n"
-        ));
+fn append_project_memory_section(
+    main: &Path,
+    include_global: bool,
+    global_override: Option<&str>,
+    prompt: &mut String,
+) {
+    if include_global {
+        let global_mem = match global_override {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then(|| clip(trimmed, MAX_MEMORY_CHARS))
+            }
+            None => load_global_memory(),
+        };
+        if let Some(global_mem) = global_mem {
+            prompt.push_str(&format!(
+                "\nUser memory (~/.config/entropy/MEMORY.md):\n\n{global_mem}\n"
+            ));
+        }
     }
     if let Some(memory) = load_project_memory(main) {
         prompt.push_str(&format!(
@@ -1429,6 +1568,51 @@ mod tests {
             min_bd.combined().len() < std_bd.combined().len(),
             "minimal prompt should be strictly shorter than standard prompt"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prompt_config_global_memory_override_extra_instructions_and_memory_crud() {
+        let root = std::env::temp_dir().join(format!(
+            "entropy-prompt-crud-{}-{}",
+            std::process::id(),
+            crate::chat::now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        append_project_memory(&root, "First fact").unwrap();
+        append_project_memory(&root, "Second fact").unwrap();
+        let mem = load_project_memory(&root).unwrap();
+        assert_eq!(parse_memory_notes(&mem), vec!["First fact", "Second fact"]);
+
+        assert!(update_project_memory_note_at(&root, 1, "Updated second fact").unwrap());
+        let mem2 = load_project_memory(&root).unwrap();
+        assert_eq!(
+            parse_memory_notes(&mem2),
+            vec!["First fact", "Updated second fact"]
+        );
+
+        assert!(remove_project_memory_note_at(&root, 0).unwrap());
+        let mem3 = load_project_memory(&root).unwrap();
+        assert_eq!(parse_memory_notes(&mem3), vec!["Updated second fact"]);
+
+        let mut cfg = PromptConfig::local("demo", root.clone(), "bash");
+        cfg.include_global_memory = true;
+        cfg.global_memory_override = Some("- Prefer ripgrep".into());
+        cfg.extra_instructions = Some("Keep diffs concise.".into());
+        let bd = build_breakdown(&cfg);
+        assert!(bd.memory.contains("Prefer ripgrep"), "{}", bd.memory);
+        assert!(bd.memory.contains("Updated second fact"), "{}", bd.memory);
+        assert!(
+            bd.project_instructions.contains("Keep diffs concise."),
+            "{}",
+            bd.project_instructions
+        );
+
+        cfg.include_global_memory = false;
+        let bd_no_global = build_breakdown(&cfg);
+        assert!(!bd_no_global.memory.contains("Prefer ripgrep"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -115,7 +115,7 @@ pub(crate) fn summarize_tool_args(name: &str, raw_args: &str) -> String {
 /// For `bash`, **always** displays the real shell command (or `bg` action) and optional `cwd`,
 /// never letting a model-supplied `description` string replace or hide the command being executed.
 pub(crate) fn summarize_tool_args_for_approval(name: &str, raw_args: &str) -> String {
-    if name == "bash" {
+    if name == "bash" || name == entropy::SANDBOX_RETRY_TOOL_NAME {
         let parsed = serde_json::from_str::<Value>(raw_args).ok();
         if let Some(bg) = parsed
             .as_ref()

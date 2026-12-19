@@ -196,12 +196,55 @@ pub struct StatusBreakdownKey {
     pub compaction_buffer: Option<String>,
 }
 
+/// Controls how completed tool-call cards appear in the transcript (`/tools [all|errors|none|zen]`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolVisibility {
+    #[default]
+    ShowAll,
+    HideSuccessful,
+    HideAll,
+    Zen,
+}
+
+impl ToolVisibility {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" | "show" | "show-all" => Some(Self::ShowAll),
+            "errors" | "hide-ok" | "hide-successful" | "failures" => Some(Self::HideSuccessful),
+            "none" | "hide" | "hide-all" => Some(Self::HideAll),
+            "zen" => Some(Self::Zen),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ShowAll => "all",
+            Self::HideSuccessful => "errors only",
+            Self::HideAll => "hidden",
+            Self::Zen => "zen",
+        }
+    }
+}
+
+/// Clickable action associated with a rendered transcript screen row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranscriptRowAction {
+    /// Click on a folded-turn summary banner toggles that turn's fold state.
+    ToggleTurnFold(usize),
+    /// Click on a tool result row (including items inside stacked read-only groups) toggles
+    /// individual expansion for that specific tool call ID.
+    ToggleToolExpand(String),
+}
+
 /// Layout parameters that determine how finalized transcript messages render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TranscriptLayoutKey {
     pub width: usize,
     pub show_thinking: bool,
     pub expand_tools: bool,
+    pub tool_visibility: ToolVisibility,
+    pub fold_state_gen: u64,
     pub raw_mode: bool,
     pub compaction_before: Option<usize>,
     pub theme_gen: u64,
@@ -392,6 +435,7 @@ pub struct SlashSuggestCache {
     pub reasoning_effort: Option<ReasoningEffort>,
     pub theme_gen: u64,
     pub profiles_len: usize,
+    pub mcp_prompts_len: usize,
     pub items: Vec<SlashSuggestion>,
     /// Cached `(search_dir, mtime, sorted_subdir_names)` for `/cd` directory completion so
     /// typing characters inside the same directory avoids repeated `read_dir` syscalls.
@@ -826,6 +870,8 @@ impl TranscriptCache {
                 prev.width == key.width
                     && prev.show_thinking == key.show_thinking
                     && prev.expand_tools == key.expand_tools
+                    && prev.tool_visibility == key.tool_visibility
+                    && prev.fold_state_gen == key.fold_state_gen
                     && prev.raw_mode == key.raw_mode
                     && prev.compaction_before == key.compaction_before
             });
@@ -898,6 +944,7 @@ pub struct CliConfigOverrides {
     pub web_search: bool,
     pub persistent_shell: bool,
     pub minimal_context: bool,
+    pub auto_load_skills: bool,
     pub edit_mode: Option<entropy::EditMode>,
 }
 
@@ -997,6 +1044,11 @@ pub enum TuiEvent {
     McpReady {
         seq: u64,
         manager: Arc<McpManager>,
+    },
+    McpPromptResolved {
+        seq: u64,
+        label: String,
+        result: Result<String, String>,
     },
     Notice {
         message: String,
@@ -1148,6 +1200,7 @@ pub struct TuiEventSink {
     pub tx: mpsc::UnboundedSender<TuiEvent>,
     pub turn_id: u64,
     pub workspace_root: PathBuf,
+    pub path_rules: entropy::PathBoundaryRules,
     pub coalescer: Arc<DeltaCoalescer>,
 }
 
@@ -1157,8 +1210,14 @@ impl TuiEventSink {
             tx,
             turn_id,
             workspace_root,
+            path_rules: entropy::PathBoundaryRules::default(),
             coalescer: Arc::new(DeltaCoalescer::default()),
         }
+    }
+
+    pub fn with_path_rules(mut self, path_rules: entropy::PathBoundaryRules) -> Self {
+        self.path_rules = path_rules;
+        self
     }
 }
 
@@ -1195,12 +1254,17 @@ impl EventSink for TuiEventSink {
                 });
                 if needs_diff {
                     let root = self.workspace_root.clone();
+                    let rules = self.path_rules.clone();
                     let tx = self.tx.clone();
                     let turn_id = self.turn_id;
                     if let Ok(handle) = tokio::runtime::Handle::try_current() {
                         handle.spawn_blocking(move || {
-                            let diff_preview =
-                                compute_approval_diff_preview(&root, &name, &arguments);
+                            let diff_preview = compute_approval_diff_preview_with_rules(
+                                &root,
+                                &name,
+                                &arguments,
+                                Some(&rules),
+                            );
                             if !diff_preview.is_empty() {
                                 let _ = tx.send(TuiEvent::ApprovalDiffReady {
                                     turn_id,
@@ -1211,7 +1275,12 @@ impl EventSink for TuiEventSink {
                             }
                         });
                     } else {
-                        let diff_preview = compute_approval_diff_preview(&root, &name, &arguments);
+                        let diff_preview = compute_approval_diff_preview_with_rules(
+                            &root,
+                            &name,
+                            &arguments,
+                            Some(&rules),
+                        );
                         if !diff_preview.is_empty() {
                             let _ = tx.send(TuiEvent::ApprovalDiffReady {
                                 turn_id,
@@ -1285,6 +1354,11 @@ impl PendingApproval {
         }
     }
 
+    /// Returns `true` when this prompt is a one-shot *"Retry outside sandbox"* approval.
+    pub fn is_sandbox_retry(&self) -> bool {
+        self.name == entropy::SANDBOX_RETRY_TOOL_NAME
+    }
+
     /// Returns the cached compact argument summary for rendering in the approval bar.
     pub fn summary(&self) -> &str {
         self.summary_cache.get_or_init(|| {
@@ -1302,6 +1376,11 @@ impl PendingApproval {
     pub fn suggested_prefix_cached(&self) -> Option<&str> {
         self.suggested_prefix_cache
             .get_or_init(|| {
+                if self.is_sandbox_retry() {
+                    // Unsandboxed retries are strictly one-shot and never inherit or create
+                    // session/persistent prefix allow rules.
+                    return None;
+                }
                 if self.name == "bash" {
                     let cmd = entropy::extract_bash_command(&self.arguments);
                     entropy::suggest_command_prefix(&cmd)
@@ -1323,14 +1402,16 @@ fn compute_edit_or_write_diff(
     context_lines: usize,
     fallback_context_lines: usize,
     max_diff_lines: usize,
+    path_rules: Option<&entropy::PathBoundaryRules>,
 ) -> Option<(String, String)> {
     let val = serde_json::from_str::<Value>(arguments).ok()?;
-    let preview = entropy::preview_edit_or_write(
+    let preview = entropy::preview_edit_or_write_with_rules(
         workspace_root,
         name,
         &val,
         entropy::MAX_PREVIEW_FILE_BYTES,
         None,
+        path_rules,
     )?;
     let diff = match preview.applied_diff {
         Some(diff) => diff,
@@ -1358,8 +1439,19 @@ pub fn compute_approval_diff_preview(
     name: &str,
     arguments: &str,
 ) -> Vec<String> {
+    compute_approval_diff_preview_with_rules(workspace_root, name, arguments, None)
+}
+
+/// Variant of [`compute_approval_diff_preview`] enforcing workspace [`entropy::PathBoundaryRules`].
+pub fn compute_approval_diff_preview_with_rules(
+    workspace_root: &std::path::Path,
+    name: &str,
+    arguments: &str,
+    path_rules: Option<&entropy::PathBoundaryRules>,
+) -> Vec<String> {
     const MAX_PREVIEW_LINES: usize = 12;
-    let Some((_, diff)) = compute_edit_or_write_diff(workspace_root, name, arguments, 2, 1, 40)
+    let Some((_, diff)) =
+        compute_edit_or_write_diff(workspace_root, name, arguments, 2, 1, 40, path_rules)
     else {
         return Vec::new();
     };
@@ -1421,7 +1513,7 @@ pub fn compute_approval_full_preview(
         return ("Approval preview: bash".into(), lines);
     }
     if let Some((rel_path, diff)) =
-        compute_edit_or_write_diff(workspace_root, name, arguments, 3, 3, MAX_FULL_DIFF_LINES)
+        compute_edit_or_write_diff(workspace_root, name, arguments, 3, 3, MAX_FULL_DIFF_LINES, None)
         && !diff.trim().is_empty()
     {
         return (
@@ -1696,6 +1788,103 @@ pub struct AgentDetailView {
     pub expand_all: bool,
 }
 
+/// Lifecycle state of a tracked foreground `bash` tool call in the current session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BashCommandStatus {
+    Running,
+    Done,
+    Failed,
+    Backgrounded,
+    Cancelled,
+}
+
+/// A tracked foreground `bash` tool call for the docked Commands panel and `/commands` inspector.
+#[derive(Debug, Clone)]
+pub struct TrackedBashCommand {
+    pub id: String,
+    pub command: String,
+    pub cwd: Option<String>,
+    pub description: Option<String>,
+    pub status: BashCommandStatus,
+    pub started_at: Instant,
+    pub elapsed_ms: u64,
+    pub output: String,
+    pub exit_summary: Option<String>,
+    pub seq: u64,
+}
+
+impl TrackedBashCommand {
+    pub fn elapsed_ms_now(&self) -> u64 {
+        if self.status == BashCommandStatus::Running {
+            self.started_at.elapsed().as_millis() as u64
+        } else {
+            self.elapsed_ms
+        }
+    }
+}
+
+/// Unified read-only view of either a foreground `bash` call or a managed background process,
+/// rendered in the docked Commands panel, narrow-screen pill, and `Overlay::Commands` inspector.
+#[derive(Debug, Clone)]
+pub struct CommandViewItem {
+    /// Stable identifier (`call_id` for foreground calls, `"bg:<bg_id>"` for background jobs).
+    pub id: String,
+    /// Managed background process ID (e.g. `"bg_1"`), when backed by `BackgroundProcessManager`.
+    pub bg_id: Option<String>,
+    pub command: String,
+    pub cwd: Option<String>,
+    pub description: Option<String>,
+    pub status: BashCommandStatus,
+    pub awaiting_approval: bool,
+    pub elapsed_ms: u64,
+    pub output: String,
+    pub exit_summary: Option<String>,
+    pub sort_seq: u64,
+}
+
+impl CommandViewItem {
+    pub fn is_ongoing(&self) -> bool {
+        self.status == BashCommandStatus::Running && !self.awaiting_approval
+    }
+
+    pub fn elapsed_display(&self) -> String {
+        let ms = self.elapsed_ms;
+        if ms < 1_000 {
+            format!("{ms}ms")
+        } else if ms < 60_000 {
+            format!("{:.1}s", ms as f64 / 1_000.0)
+        } else {
+            let secs = ms / 1_000;
+            format!("{}m{:02}s", secs / 60, secs % 60)
+        }
+    }
+
+    pub fn label(&self) -> String {
+        if let Some(bg) = &self.bg_id {
+            bg.clone()
+        } else {
+            "bash".to_string()
+        }
+    }
+}
+
+/// Expanded inspection state inside `Overlay::Commands` showing the full command + live output.
+#[derive(Debug, Clone)]
+pub struct CommandDetailView {
+    /// Stable `CommandViewItem::id` of the command being inspected.
+    pub id: String,
+    /// Scroll offset for the output (or unified) viewport when `!follow`.
+    pub scroll: usize,
+    /// When `true`, automatically pins the output viewport to the latest trailing lines.
+    pub follow: bool,
+    /// When `true`, renders the entire command and output together in one scrollable buffer
+    /// (useful for very long multi-line scripts); when `false` (default), pins the full command
+    /// at the top while streaming live output below.
+    pub unified_scroll: bool,
+    /// Whether `Esc` returns to the Commands list (`true`) or closes the overlay directly (`false`).
+    pub return_to_list: bool,
+}
+
 /// One prior user turn selectable in the `Esc Esc` / `/rewind` overlay.
 #[derive(Debug, Clone)]
 pub struct RewindTurn {
@@ -1816,6 +2005,10 @@ pub enum Overlay {
         selected: usize,
         detail: Option<AgentDetailView>,
     },
+    Commands {
+        selected: usize,
+        detail: Option<CommandDetailView>,
+    },
     Diff {
         id: u64,
         title: String,
@@ -1910,6 +2103,14 @@ pub enum CommandAction {
     },
     Oracle {
         question: String,
+    },
+    SideChat {
+        question: String,
+    },
+    RunMcpPrompt {
+        server: String,
+        name: String,
+        raw_args: String,
     },
     RunCustomAgent {
         agent: entropy::CustomAgent,
@@ -2081,6 +2282,12 @@ pub struct AppState {
     pub pending_images: Vec<ImageAttachment>,
     pub active_subagents: HashMap<String, ActiveSubagent>,
     pub subagent_order: Vec<String>,
+    /// Tracked foreground `bash` commands in this session (keyed by `tool_call_id`).
+    pub bash_commands: HashMap<String, TrackedBashCommand>,
+    /// Insertion order of `bash_commands` keys (capped to retain recent session commands).
+    pub bash_command_order: Vec<String>,
+    /// Monotonic counter ordering tracked bash commands for deterministic newest-first display.
+    pub bash_command_seq: u64,
     pub checkpoints: Vec<TurnCheckpoint>,
     pub redo_checkpoints: Vec<TurnCheckpoint>,
     pub post_edit_check: Option<String>,
@@ -2095,6 +2302,20 @@ pub struct AppState {
     pub overlay: Option<Overlay>,
     pub show_thinking: bool,
     pub expand_tools: bool,
+    pub tool_visibility: ToolVisibility,
+    /// User-message indices of completed multi-step turns whose intermediate work is folded.
+    pub folded_turns: HashSet<usize>,
+    /// Individual tool call IDs toggled expanded in-place (e.g. inside stacked read-only groups).
+    pub expanded_tool_calls: HashSet<String>,
+    /// Monotonic generation bumped whenever `folded_turns` or `expanded_tool_calls` changes.
+    pub fold_state_gen: u64,
+    /// Clickable transcript screen rows populated each frame by `draw_transcript`.
+    pub transcript_hit_rows: RefCell<Vec<(u16, TranscriptRowAction)>>,
+    /// When true, collapses the right-hand docked Sub-agents / Commands sidebars on wide terminals
+    /// (falling back to compact status pills until toggled back with `F7` or `/sidebar`).
+    pub sidebar_hidden: bool,
+    /// Single-slot composer prompt stash (`/stash` to save/pop a draft without losing it).
+    pub prompt_stash: Option<String>,
     pub inline_mode: bool,
     pub raw_mode: bool,
     pub emitted_message_count: usize,
@@ -2137,6 +2358,12 @@ pub struct AppState {
     pub subagent_sidebar_rows: RefCell<Vec<(u16, u16, usize)>>,
     /// Last rendered narrow-screen compact sub-agent pill rect (empty when docked sidebar or none).
     pub subagent_pill_rect: Cell<Rect>,
+    /// Last rendered docked right-hand Commands sidebar rect (empty when hidden/narrow).
+    pub command_sidebar_rect: Cell<Rect>,
+    /// Row hit regions `(y_start, y_end_exclusive, command_item_id)` inside `command_sidebar_rect`.
+    pub command_sidebar_rows: RefCell<Vec<(u16, u16, String)>>,
+    /// Last rendered narrow-screen compact ongoing-commands pill rect.
+    pub command_pill_rect: Cell<Rect>,
     /// Usable display columns inside `transcript_viewport` (excluding right scrollbar column if active).
     pub transcript_text_width: Cell<u16>,
     /// Layout width passed to `TranscriptLayoutKey` on the last transcript draw.
@@ -2294,6 +2521,9 @@ impl AppState {
             pending_images: Vec::new(),
             active_subagents: HashMap::new(),
             subagent_order: Vec::new(),
+            bash_commands: HashMap::new(),
+            bash_command_order: Vec::new(),
+            bash_command_seq: 0,
             checkpoints: Vec::new(),
             redo_checkpoints: Vec::new(),
             post_edit_check,
@@ -2307,6 +2537,13 @@ impl AppState {
             overlay: None,
             show_thinking,
             expand_tools,
+            tool_visibility: ToolVisibility::ShowAll,
+            folded_turns: HashSet::new(),
+            expanded_tool_calls: HashSet::new(),
+            fold_state_gen: 0,
+            transcript_hit_rows: RefCell::new(Vec::new()),
+            sidebar_hidden: false,
+            prompt_stash: None,
             inline_mode: false,
             raw_mode: false,
             emitted_message_count: 0,
@@ -2340,6 +2577,9 @@ impl AppState {
             subagent_sidebar_rect: Cell::new(Rect::default()),
             subagent_sidebar_rows: RefCell::new(Vec::new()),
             subagent_pill_rect: Cell::new(Rect::default()),
+            command_sidebar_rect: Cell::new(Rect::default()),
+            command_sidebar_rows: RefCell::new(Vec::new()),
+            command_pill_rect: Cell::new(Rect::default()),
             transcript_text_width: Cell::new(0),
             transcript_render_width: Cell::new(0),
             transcript_scroll_top: Cell::new(0),
@@ -3134,6 +3374,183 @@ impl AppState {
         });
     }
 
+    /// Opens a plain-English explanation modal (`[?]`) for the pending `bash` approval command.
+    pub fn open_approval_explain(&mut self) {
+        let Some(pending) = self.pending_approval.as_ref() else {
+            return;
+        };
+        if pending.name != "bash" && !pending.is_sandbox_retry() {
+            self.set_info_toast("Plain-English command explanation is available for `bash` approvals.");
+            return;
+        }
+        let cmd = entropy::extract_bash_command(&pending.arguments);
+        let explanation = entropy::explain_shell_command(&cmd);
+        let mut lines = explanation.to_lines();
+        lines.push(String::new());
+        lines.push("Command:".into());
+        lines.extend(cmd.lines().map(|l| format!("  {l}")));
+        self.open_diff_overlay("Command Explanation".into(), lines, false, None);
+    }
+
+    /// Returns `(turn_user_idx, final_assistant_idx, tool_count, step_count)` for every completed
+    /// multi-step turn eligible for whole-turn folding. Never includes the live running turn or
+    /// turns split by a `/clear` or compaction boundary.
+    pub fn foldable_turn_spans(&self) -> Vec<(usize, usize, usize, usize)> {
+        let msgs = &self.chat.messages;
+        let mut user_indices: Vec<usize> = msgs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (m["role"].as_str() == Some("user")).then_some(i))
+            .collect();
+        if user_indices.is_empty() {
+            return Vec::new();
+        }
+        // Never fold the currently running turn while busy.
+        if self.busy {
+            user_indices.pop();
+        }
+        let clear_idx = self.chat.clear_before_index;
+        let compact_idx = self.chat.compaction.as_ref().map(|c| c.before_index);
+        let mut spans = Vec::new();
+        for (pos, &start) in user_indices.iter().enumerate() {
+            let end = user_indices
+                .get(pos + 1)
+                .copied()
+                .unwrap_or(msgs.len());
+            if end <= start + 2 {
+                continue;
+            }
+            // Find the final assistant message in this turn.
+            let Some(final_asst) = (start + 1..end)
+                .rev()
+                .find(|&i| msgs[i]["role"].as_str() == Some("assistant"))
+            else {
+                continue;
+            };
+            if final_asst <= start + 1 {
+                continue;
+            }
+            // Don't fold across `/clear` or compaction boundaries so dividers remain visible.
+            if clear_idx.is_some_and(|c| c > start && c <= final_asst)
+                || compact_idx.is_some_and(|c| c > start && c <= final_asst)
+            {
+                continue;
+            }
+            let mut tool_count = 0usize;
+            let mut step_count = 0usize;
+            for msg in &msgs[(start + 1)..final_asst] {
+                match msg["role"].as_str() {
+                    Some("tool") => tool_count += 1,
+                    Some("assistant") => step_count += 1,
+                    _ => {}
+                }
+            }
+            if tool_count > 0 || step_count > 0 {
+                spans.push((start, final_asst, tool_count, step_count.max(1)));
+            }
+        }
+        spans
+    }
+
+    /// Toggles whole-turn folding for `turn_user_idx`; returns `true` if now folded.
+    pub fn toggle_turn_fold(&mut self, turn_user_idx: usize) -> bool {
+        let now_folded = if self.folded_turns.remove(&turn_user_idx) {
+            false
+        } else {
+            self.folded_turns.insert(turn_user_idx);
+            true
+        };
+        self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
+        now_folded
+    }
+
+    /// Folds or unfolds all completed multi-step turns (`None` toggles: unfolds if any are folded,
+    /// otherwise folds all eligible completed turns). Returns `(now_folded, count)`.
+    pub fn toggle_all_turns_folded(&mut self, force: Option<bool>) -> (bool, usize) {
+        let eligible = self.foldable_turn_spans();
+        let should_fold = force.unwrap_or(self.folded_turns.is_empty());
+        if should_fold {
+            self.folded_turns.clear();
+            for (start, _, _, _) in &eligible {
+                self.folded_turns.insert(*start);
+            }
+            self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
+            (true, self.folded_turns.len())
+        } else {
+            let cleared = self.folded_turns.len();
+            self.folded_turns.clear();
+            self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
+            (false, cleared)
+        }
+    }
+
+    /// Toggles individual expansion for a specific tool call ID (e.g. one read inside a stacked
+    /// read-only tool group). Returns `true` if now individually expanded.
+    pub fn toggle_tool_call_expanded(&mut self, call_id: &str) -> bool {
+        let now_expanded = if self.expanded_tool_calls.remove(call_id) {
+            false
+        } else {
+            self.expanded_tool_calls.insert(call_id.to_string());
+            true
+        };
+        self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
+        now_expanded
+    }
+
+    /// Stashes the current composer draft (or pops a previously stashed draft when the composer is empty).
+    pub fn stash_or_pop_composer(&mut self, force_pop: bool) {
+        let current = self.composer.expanded_text();
+        if force_pop || current.trim().is_empty() {
+            let Some(stashed) = self.prompt_stash.take() else {
+                self.set_info_toast("Prompt stash is empty.");
+                return;
+            };
+            if !current.trim().is_empty() {
+                self.prompt_stash = Some(current);
+            }
+            self.composer.clear();
+            self.composer.insert_str(&stashed);
+            self.on_composer_edited();
+            self.set_toast("Restored stashed prompt into composer.");
+        } else {
+            let prev = self.prompt_stash.replace(current);
+            self.composer.clear();
+            if let Some(old) = prev {
+                self.composer.insert_str(&old);
+                self.on_composer_edited();
+                self.set_toast("Swapped composer draft with prompt stash.");
+            } else {
+                self.on_composer_edited();
+                self.set_toast("Stashed composer draft (run `/stash` again to pop).");
+            }
+        }
+    }
+
+    /// Pops a queued pre-connect prompt (or latest visible queued follow-up preview) back into the
+    /// composer for quick editing (`Alt+Up`).
+    pub fn pop_queued_into_composer(&mut self) -> bool {
+        if let Some(queued) = self.queued_prompt.take() {
+            if !queued.text.is_empty() {
+                if self.composer.text.is_empty() {
+                    self.composer.insert_str(&queued.text);
+                } else {
+                    let existing = self.composer.expanded_text();
+                    self.composer.clear();
+                    self.composer.insert_str(&format!("{}\n{existing}", queued.text));
+                }
+                self.on_composer_edited();
+            }
+            if !queued.images.is_empty() {
+                let mut merged = queued.images;
+                merged.append(&mut self.pending_images);
+                self.pending_images = merged;
+            }
+            self.set_toast("Popped queued prompt into composer.");
+            return true;
+        }
+        false
+    }
+
     pub fn close_transcript_search(&mut self) {
         self.transcript_search = None;
         self.transcript_search_matches.borrow_mut().clear();
@@ -3186,6 +3603,13 @@ impl AppState {
         self.clear_selection();
         self.active_subagents.clear();
         self.subagent_order.clear();
+        self.bash_commands.clear();
+        self.bash_command_order.clear();
+        self.bash_command_seq = 0;
+        self.folded_turns.clear();
+        self.expanded_tool_calls.clear();
+        self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
+        self.transcript_hit_rows.borrow_mut().clear();
         if clear_checkpoints {
             self.checkpoints.clear();
         }
@@ -3699,6 +4123,152 @@ impl AppState {
             .values()
             .filter(|s| s.is_running())
             .count()
+    }
+
+    /// Fast O(n) check for whether any foreground or managed background `bash` command is
+    /// actively executing (excluding calls still waiting for interactive user approval).
+    pub fn has_running_bash_commands(&self) -> bool {
+        let pending_call = self.pending_approval.as_ref().map(|p| p.call.as_str());
+        if self.bash_commands.values().any(|cmd| {
+            cmd.status == BashCommandStatus::Running && pending_call != Some(cmd.id.as_str())
+        }) {
+            return true;
+        }
+        self.sessions.background_processes().has_running()
+    }
+
+    /// Collects all tracked foreground `bash` calls and managed background processes into a
+    /// unified list ordered with ongoing commands first (newest first), then recent completed ones.
+    pub fn command_items(&self) -> Vec<CommandViewItem> {
+        const MAX_BG_TAIL_BYTES: usize = 64 * 1024;
+        let bg_snaps = self
+            .sessions
+            .background_processes()
+            .snapshots(MAX_BG_TAIL_BYTES);
+        let bg_commands: HashSet<&str> = bg_snaps.iter().map(|s| s.command.as_str()).collect();
+        let pending_call = self.pending_approval.as_ref().map(|p| p.call.as_str());
+
+        let mut items = Vec::with_capacity(self.bash_commands.len() + bg_snaps.len());
+        let base_bg_seq = self.bash_command_seq.saturating_add(1);
+        for (idx, snap) in bg_snaps.iter().enumerate() {
+            let status = if snap.running {
+                BashCommandStatus::Running
+            } else if snap.exit_summary.as_deref() == Some("stopped") {
+                BashCommandStatus::Cancelled
+            } else if snap
+                .exit_summary
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("exit code 0"))
+            {
+                BashCommandStatus::Done
+            } else {
+                BashCommandStatus::Failed
+            };
+            items.push(CommandViewItem {
+                id: format!("bg:{}", snap.id),
+                bg_id: Some(snap.id.clone()),
+                command: snap.command.clone(),
+                cwd: None,
+                description: None,
+                status,
+                awaiting_approval: false,
+                elapsed_ms: snap.elapsed_ms,
+                output: snap.output_tail.clone(),
+                exit_summary: snap.exit_summary.clone(),
+                sort_seq: base_bg_seq.saturating_add(idx as u64),
+            });
+        }
+
+        for id in &self.bash_command_order {
+            let Some(cmd) = self.bash_commands.get(id) else {
+                continue;
+            };
+            // Avoid duplicate row when a `bash` call handed off to a live/tracked background job.
+            if cmd.status == BashCommandStatus::Backgrounded
+                && bg_commands.contains(cmd.command.as_str())
+            {
+                continue;
+            }
+            let awaiting_approval =
+                cmd.status == BashCommandStatus::Running && pending_call == Some(cmd.id.as_str());
+            items.push(CommandViewItem {
+                id: cmd.id.clone(),
+                bg_id: None,
+                command: cmd.command.clone(),
+                cwd: cmd.cwd.clone(),
+                description: cmd.description.clone(),
+                status: cmd.status,
+                awaiting_approval,
+                elapsed_ms: cmd.elapsed_ms_now(),
+                output: cmd.output.clone(),
+                exit_summary: cmd.exit_summary.clone(),
+                sort_seq: cmd.seq,
+            });
+        }
+
+        items.sort_by_key(|item| {
+            let tier = if item.is_ongoing() {
+                0u8
+            } else if item.awaiting_approval {
+                1u8
+            } else {
+                2u8
+            };
+            (tier, std::cmp::Reverse(item.sort_seq))
+        });
+        items
+    }
+
+    /// Returns only actively executing foreground & background `bash` commands (for the docked
+    /// sidebar panel and narrow-screen pill).
+    pub fn ongoing_command_items(&self) -> Vec<CommandViewItem> {
+        self.command_items()
+            .into_iter()
+            .filter(CommandViewItem::is_ongoing)
+            .collect()
+    }
+
+    /// Opens the Commands inspector (`Ctrl+B` / `F6` / `/commands`).
+    /// When one or more commands are currently ongoing, jumps straight into the expanded detail
+    /// view (with the multi-command tab strip when multiple commands exist) so one keypress reveals
+    /// full command & live output; press `Tab`/`1`-`9` to switch or `l` for the full list.
+    pub fn open_commands_overlay(&mut self) {
+        let items = self.command_items();
+        let ongoing: Vec<&CommandViewItem> = items.iter().filter(|i| i.is_ongoing()).collect();
+        if let Some(first) = ongoing.first() {
+            let target_id = first.id.clone();
+            self.overlay = Some(Overlay::Commands {
+                selected: 0,
+                detail: Some(CommandDetailView {
+                    id: target_id,
+                    scroll: 0,
+                    follow: true,
+                    unified_scroll: false,
+                    return_to_list: false,
+                }),
+            });
+        } else {
+            self.overlay = Some(Overlay::Commands {
+                selected: 0,
+                detail: None,
+            });
+        }
+    }
+
+    /// Opens the expanded detail view directly for command `id`.
+    pub fn open_command_detail(&mut self, id: String, return_to_list: bool) {
+        let items = self.command_items();
+        let selected = items.iter().position(|i| i.id == id).unwrap_or(0);
+        self.overlay = Some(Overlay::Commands {
+            selected,
+            detail: Some(CommandDetailView {
+                id,
+                scroll: 0,
+                follow: true,
+                unified_scroll: false,
+                return_to_list,
+            }),
+        });
     }
 
     /// Classifies what the **main** Entropy agent is currently doing while `self.busy` is true.

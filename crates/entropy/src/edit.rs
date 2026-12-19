@@ -1936,6 +1936,27 @@ pub fn preview_edit_or_write(
     max_file_bytes: u64,
     virtual_files: Option<&mut HashMap<PathBuf, String>>,
 ) -> Option<EditPreview> {
+    preview_edit_or_write_with_rules(
+        workspace_root,
+        name,
+        args,
+        max_file_bytes,
+        virtual_files,
+        None,
+    )
+}
+
+/// Variant of [`preview_edit_or_write`] that also enforces workspace [`crate::path_rules::PathBoundaryRules`],
+/// returning `None` if the target matches any `hidden_paths` or `write_protected_paths` rule so
+/// hidden file contents never leak into approval diff previews.
+pub fn preview_edit_or_write_with_rules(
+    workspace_root: &Path,
+    name: &str,
+    args: &Value,
+    max_file_bytes: u64,
+    virtual_files: Option<&mut HashMap<PathBuf, String>>,
+    path_rules: Option<&crate::path_rules::PathBoundaryRules>,
+) -> Option<EditPreview> {
     if !matches!(name, "edit" | "write") {
         return None;
     }
@@ -1956,6 +1977,14 @@ pub fn preview_edit_or_write(
     let real_target = crate::fs_util::resolve_real_path(&resolved)?;
     if !real_target.starts_with(&ws_canon) {
         return None;
+    }
+    if let Some(rules) = path_rules
+        && !rules.is_empty()
+    {
+        let roots = std::slice::from_ref(&ws_canon);
+        if rules.matching_write_protected_rule(&real_target, roots).is_some() {
+            return None;
+        }
     }
     let on_disk_path = std::fs::canonicalize(&resolved)
         .ok()
