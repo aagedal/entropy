@@ -855,7 +855,9 @@ pub async fn perform_update_with_progress<F>(
 where
     F: FnMut(UpdateProgress) + Send,
 {
-    let exe = current_executable_path()?;
+    let exe = tokio::task::spawn_blocking(current_executable_path)
+        .await
+        .context("failed locating current executable path")??;
     let target = ReleaseTarget::current().ok_or_else(|| {
         anyhow::anyhow!(
             "no prebuilt release binary is published for {}/{}; update with: {}",
@@ -1364,7 +1366,11 @@ fn extract_archive_member(
 
             #[cfg(windows)]
             {
-                let output = std::process::Command::new("powershell")
+                let ps_bin = std::env::var_os("SystemRoot")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+                    .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+                let output = std::process::Command::new(&ps_bin)
                     .args([
                         "-NoProfile",
                         "-NonInteractive",

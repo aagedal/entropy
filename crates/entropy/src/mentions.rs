@@ -135,6 +135,9 @@ pub fn has_special_at_mentions(text: &str) -> bool {
     false
 }
 
+/// Maximum number of distinct special `@` mentions expanded per prompt (bounds `git` subprocesses).
+const MAX_AT_MENTIONS: usize = 8;
+
 /// Expands special `@` context mentions (`@diff`, `@staged`, `@problems`, `@git:<ref>`) in a
 /// submitted user prompt into bounded `<context source="...">` blocks. Returns `text` unchanged
 /// with zero subprocesses when no special mentions are present.
@@ -142,6 +145,22 @@ pub fn expand_special_at_mentions(
     text: &str,
     workspace_root: &Path,
     lsp: Option<&LspManager>,
+) -> String {
+    expand_special_at_mentions_with_rules(
+        text,
+        workspace_root,
+        lsp,
+        &crate::path_rules::PathBoundaryRules::default(),
+    )
+}
+
+/// Variant of [`expand_special_at_mentions`] that strips `path_rules.hidden_paths` from `@diff`,
+/// `@staged`, `@git:<ref>`, and `@problems` output.
+pub fn expand_special_at_mentions_with_rules(
+    text: &str,
+    workspace_root: &Path,
+    lsp: Option<&LspManager>,
+    path_rules: &crate::path_rules::PathBoundaryRules,
 ) -> String {
     if !has_special_at_mentions(text) {
         return text.to_string();
@@ -151,6 +170,9 @@ pub fn expand_special_at_mentions(
     let mut total_chars = 0usize;
 
     for raw_tok in text.split_whitespace() {
+        if blocks.len() >= MAX_AT_MENTIONS {
+            break;
+        }
         let tok = trim_mention_token(raw_tok);
         let Some(rest) = tok.strip_prefix('@') else {
             continue;
@@ -167,6 +189,7 @@ pub fn expand_special_at_mentions(
                 workspace_root,
                 &["diff", "--no-ext-diff", "--no-textconv", "--no-color"],
             )
+            .map(|d| crate::git::filter_git_diff_hidden_paths(&d, path_rules))
             .unwrap_or_else(|| "(git diff unavailable)".into());
             Some(("@diff (git diff)".into(), body))
         } else if lower == "staged" {
@@ -177,6 +200,7 @@ pub fn expand_special_at_mentions(
                 workspace_root,
                 &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"],
             )
+            .map(|d| crate::git::filter_git_diff_hidden_paths(&d, path_rules))
             .unwrap_or_else(|| "(git diff --cached unavailable)".into());
             Some(("@staged (git diff --cached)".into(), body))
         } else if lower == "problems" {
@@ -184,7 +208,7 @@ pub fn expand_special_at_mentions(
                 continue;
             }
             let body = lsp
-                .and_then(|mgr| mgr.cached_diagnostics_summary())
+                .and_then(|mgr| mgr.cached_diagnostics_summary_with_rules(path_rules))
                 .unwrap_or_else(|| "(no cached LSP errors/warnings)".into());
             Some((
                 "@problems (LSP diagnostics)".into(),
@@ -210,6 +234,7 @@ pub fn expand_special_at_mentions(
                     git_ref,
                 ],
             )
+            .map(|d| crate::git::filter_git_diff_hidden_paths(&d, path_rules))
             .unwrap_or_else(|| format!("(git show {git_ref} unavailable)"));
             Some((format!("@git:{git_ref}"), body))
         } else {

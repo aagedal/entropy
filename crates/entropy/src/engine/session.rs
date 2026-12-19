@@ -329,7 +329,7 @@ impl SessionManager {
         else {
             return false;
         };
-        if allow {
+        if allow && entry.call.name != crate::SANDBOX_RETRY_TOOL_NAME {
             if let Some(prefix) = allow_prefix {
                 self.allow_command_prefix(prefix);
             }
@@ -374,7 +374,7 @@ impl SessionManager {
     /// Grants a session-scoped override for a specific non-bash tool name (e.g. an MCP/custom tool).
     pub fn allow_tool(&self, tool_name: impl Into<String>) {
         let name = tool_name.into().trim().to_string();
-        if name.is_empty() {
+        if name.is_empty() || name == crate::SANDBOX_RETRY_TOOL_NAME {
             return;
         }
         let mut guard = self

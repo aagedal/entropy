@@ -52,7 +52,8 @@ pub struct ProfileConfig {
     /// `"deepseek"`, `"groq"`, `"ollama"`, `"llama-server"`, `"superviser"`, `"unsloth"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    /// Optional wire protocol override (`"openai-completions"`, `"anthropic-messages"`, `"openai-responses"`).
+    /// Optional wire protocol override (`"openai-completions"`, `"anthropic-messages"`,
+    /// `"openai-responses"`, `"google-genai"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire: Option<WireProtocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,7 +67,7 @@ pub struct ProfileConfig {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
-    /// Reasoning / thinking budget (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`).
+    /// Reasoning / thinking budget (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Optional reasoning effort override used only on the first inference request of a turn.
@@ -831,7 +832,8 @@ pub struct EntropyConfig {
     /// Active built-in provider preset (e.g. `"openai"`, `"anthropic"`, `"openrouter"`, `"gemini"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    /// Optional wire protocol override (`"openai-completions"`, `"anthropic-messages"`, `"openai-responses"`).
+    /// Optional wire protocol override (`"openai-completions"`, `"anthropic-messages"`,
+    /// `"openai-responses"`, `"google-genai"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire: Option<WireProtocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -845,7 +847,7 @@ pub struct EntropyConfig {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
-    /// Reasoning / thinking budget (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`).
+    /// Reasoning / thinking budget (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Optional reasoning effort override used only on the first inference request of a turn.
@@ -900,7 +902,7 @@ pub struct EntropyConfig {
     /// Optional frontier advisor settings (`[oracle]` for `/oracle` consultations).
     #[serde(default, skip_serializing_if = "OracleConfig::is_empty")]
     pub oracle: OracleConfig,
-    /// Context compaction settings (`[compaction]`: `buffer` and `background`).
+    /// Context compaction settings (`[compaction]`: `buffer`, `max_tokens`, and `background`).
     #[serde(default, skip_serializing_if = "CompactionConfig::is_empty")]
     pub compaction: CompactionConfig,
     /// `"commands"`, `"everything"`, or `"never"`.
@@ -963,13 +965,13 @@ pub struct EntropyConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_fetch: Option<bool>,
     /// Opt-in built-in `web_search` tool (`[web_search]`: disabled by default; supports
-    /// `duckduckgo`, `searxng`, `firecrawl`, `brave`, `tavily`, and `exa`).
+    /// `duckduckgo`, `searxng`, `firecrawl`, `kagi`, `brave`, `tavily`, and `exa`).
     #[serde(default, skip_serializing_if = "WebSearchConfig::is_empty")]
     pub web_search: WebSearchConfig,
     /// Named local or cloud API profiles (`[profiles.<name>]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, ProfileConfig>,
-    /// Named stdio MCP servers (`[mcp.<name>]`).
+    /// Named stdio and Streamable HTTP (+ optional OAuth) MCP servers (`[mcp.<name>]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp: BTreeMap<String, McpServerConfig>,
     /// Named stdio LSP diagnostics servers (`[lsp.<name>]`).
@@ -978,7 +980,8 @@ pub struct EntropyConfig {
     /// Custom user-defined tools (`[[tools]]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<CustomToolConfig>,
-    /// Lifecycle hooks (`[[hooks]]`: `pre-tool`, `post-edit`, `post-tool`, `stop`, `post-turn`).
+    /// Lifecycle hooks (`[[hooks]]`: `session-start`, `user-prompt`, `pre-tool`, `post-edit`,
+    /// `post-tool`, `pre-compact`, `stop`, `post-turn`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookConfig>,
     /// Optional dedicated model/profile routing for read-only sub-agents (`[subagent]`).
@@ -1692,8 +1695,15 @@ impl EntropyConfig {
         safe.edit_mode = self.edit_mode;
         // `auto_load_skills` only exposes already trust-gated skills in the prompt index.
         safe.auto_load_skills = self.auto_load_skills;
-        // `git_checkpoints` only toggles local workspace turn snapshot storage format.
-        safe.git_checkpoints = self.git_checkpoints;
+        // Enabling `git_checkpoints` runs full-tree `git add -A` + `git write-tree` on every turn,
+        // so untrusted project configs may only disable it; enabling requires explicit trust.
+        match self.git_checkpoints {
+            Some(true) => sensitive.push(
+                "git_checkpoints = true (runs full-repo Git tree snapshots on every turn)".into(),
+            ),
+            Some(false) => safe.git_checkpoints = Some(false),
+            None => {}
+        }
         if !self.modes.is_empty() {
             sensitive.push("[modes] (pins Plan/Build model profiles)".into());
         }
@@ -1860,7 +1870,10 @@ impl EntropyConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if matches!(check.to_ascii_lowercase().as_str(), "off" | "none" | "false") {
+            if matches!(
+                check.to_ascii_lowercase().as_str(),
+                "off" | "none" | "false" | "lsp"
+            ) {
                 safe.done_check = Some(check.to_string());
             } else {
                 sensitive.push(format!("done_check = \"{check}\""));
@@ -4394,9 +4407,15 @@ disabled = true
             Some(std::time::Duration::from_secs(60))
         );
 
-        // `git_checkpoints` is safe in untrusted project configs and merges cleanly.
+        // Enabling `git_checkpoints` in an untrusted project config requires workspace trust
+        // (while disabling it is safe).
         let split = cfg.split_safe_and_sensitive();
-        assert_eq!(split.safe.git_checkpoints, Some(true));
+        assert_eq!(split.safe.git_checkpoints, None);
+        assert!(split.has_sensitive());
+        cfg.git_checkpoints = Some(false);
+        let safe_split = cfg.split_safe_and_sensitive();
+        assert_eq!(safe_split.safe.git_checkpoints, Some(false));
+        assert!(!safe_split.has_sensitive());
     }
 
     #[test]

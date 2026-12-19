@@ -879,7 +879,10 @@ impl Chat {
             forked.clear_before_index = Some(clear_idx);
         }
         forked.prune_state = self.prune_state.clone();
-        forked.prune_state.retain_existing_calls(&forked.messages);
+        let active_start = forked.active_start_index();
+        forked
+            .prune_state
+            .retain_existing_calls(&forked.messages[active_start..]);
         forked.tasks = self.tasks.clone();
         forked.goal = self.goal.clone();
         if self.title != "New chat" {
@@ -960,9 +963,19 @@ impl Chat {
     /// Inspects `self.messages` for any assistant `tool_calls` that are missing matching
     /// `role: "tool"` results in the contiguous tool-result run immediately following them.
     pub fn dangling_tool_calls(&self) -> Vec<DanglingToolCall> {
+        self.dangling_tool_calls_from(0)
+    }
+
+    /// Inspects only the active context slice (`self.active_start_index()..`) for dangling
+    /// assistant `tool_calls`, so pre-`/clear` and pre-compaction history is never replayed.
+    pub fn active_dangling_tool_calls(&self) -> Vec<DanglingToolCall> {
+        self.dangling_tool_calls_from(self.active_start_index())
+    }
+
+    fn dangling_tool_calls_from(&self, start_index: usize) -> Vec<DanglingToolCall> {
         let mut out = Vec::new();
         let len = self.messages.len();
-        let mut i = 0usize;
+        let mut i = start_index.min(len);
         while i < len {
             let calls = extract_tool_calls_from_message(&self.messages[i]);
             if calls.is_empty() {

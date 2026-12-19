@@ -66,8 +66,8 @@ pub async fn side_chat_reply(
         excerpt.push_str("\n\n");
     }
     let active_start = chat.active_start_index();
-    let start = chat.messages.len().saturating_sub(14).max(active_start);
-    for msg in &chat.messages[start..] {
+    let mut recent_turns: Vec<(&str, String)> = Vec::new();
+    for msg in chat.messages[active_start..].iter().rev() {
         let role = msg["role"].as_str().unwrap_or("");
         if !matches!(role, "user" | "assistant") {
             continue;
@@ -86,9 +86,18 @@ pub async fn side_chat_reply(
         if text.is_empty() {
             continue;
         }
+        recent_turns.push((role, text));
+        if recent_turns.len() >= 14 {
+            break;
+        }
+    }
+    recent_turns.reverse();
+    for (role, text) in recent_turns {
         excerpt.push_str(&format!("[{role}]\n{}\n\n", crate::tools::clip(&text, 600)));
     }
-    let excerpt = crate::tools::clip(excerpt.trim(), 5_500);
+    let masker = crate::secrets::SecretMasker::from_provider_env(&[], &[]);
+    let masked_excerpt = masker.mask(excerpt.trim());
+    let excerpt = crate::tools::clip(masked_excerpt.as_ref(), 5_500);
 
     let system = if excerpt.is_empty() {
         "You are a concise side-chat assistant (/btw). Answer quick tangential questions directly without running tools or modifying files.".to_string()
@@ -157,7 +166,11 @@ pub async fn handoff_chat(
     source: &Chat,
     next_goal: &str,
 ) -> anyhow::Result<HandoffResult> {
-    if source.messages.is_empty() && source.compaction.is_none() {
+    let has_active_compaction = source
+        .compaction
+        .as_ref()
+        .is_some_and(|c| source.clear_before_index.is_none_or(|clr| c.before_index > clr));
+    if source.active_start_index() >= source.messages.len() && !has_active_compaction {
         anyhow::bail!("Nothing to hand off yet — start a conversation first.");
     }
     let trimmed_goal = next_goal.trim();
@@ -261,7 +274,30 @@ pub async fn compact_chat_with_focus(
     keep_recent_messages: usize,
     focus_instructions: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
-    let budget = ContextBudget::for_window_and_wire(endpoint.context_window, endpoint.wire_protocol());
+    compact_chat_with_config(
+        store,
+        endpoint,
+        chat,
+        keep_recent_messages,
+        focus_instructions,
+        &crate::config::CompactionConfig::default(),
+    )
+    .await
+}
+
+/// Variant of [`compact_chat_with_focus`] that applies user `[compaction]` settings (`max_tokens`
+/// and `buffer`) when computing the manual compaction tail budget.
+pub async fn compact_chat_with_config(
+    store: &ChatStore,
+    endpoint: &ModelEndpoint,
+    chat: &mut Chat,
+    keep_recent_messages: usize,
+    focus_instructions: Option<&str>,
+    compaction_cfg: &crate::config::CompactionConfig,
+) -> anyhow::Result<Option<String>> {
+    let budget =
+        ContextBudget::for_window_and_wire(endpoint.context_window, endpoint.wire_protocol())
+            .with_compaction_config(compaction_cfg);
     let calibrator = context::load_cached_calibrator(&endpoint.completions_url, &endpoint.model);
     let tail_budget = budget.compact_tail_budget(1_000, Some(&calibrator));
     let Some(plan) = context::plan_compaction(

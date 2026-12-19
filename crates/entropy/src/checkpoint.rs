@@ -154,53 +154,15 @@ impl TurnCheckpoint {
         let mut redo_git_tree: Option<String> = None;
         let mut redo_git_repo: Option<PathBuf> = None;
 
-        if let (Some(tree_oid), Some(repo_root)) =
-            (self.git_tree_before.as_deref(), self.git_repo_root.as_deref())
-        {
-            if let Some(roots) = allowed_roots {
-                let canon_repo = std::fs::canonicalize(repo_root).map_err(|e| {
-                    anyhow::anyhow!(
-                        "cannot resolve git checkpoint repo `{}`: {e}",
-                        repo_root.display()
-                    )
-                })?;
-                let allowed = roots.iter().any(|r| {
-                    std::fs::canonicalize(r)
-                        .is_ok_and(|cr| canon_repo == cr || canon_repo.starts_with(&cr))
-                });
-                if !allowed {
-                    anyhow::bail!(
-                        "refusing to restore git checkpoint outside allowed workspace roots: `{}`",
-                        repo_root.display()
-                    );
-                }
-            }
-            redo_git_tree = capture_git_tree_snapshot(repo_root);
-            redo_git_repo = Some(repo_root.to_path_buf());
-            let git_report = restore_git_tree_snapshot(repo_root, tree_oid)?;
-            combined_report.restored.extend(git_report.restored);
-            combined_report.removed.extend(git_report.removed);
-            combined_report
-                .skipped_oversized
-                .extend(git_report.skipped_oversized);
-            if self.files.is_empty() {
-                let redo = TurnCheckpoint {
-                    turn_message_index: self.turn_message_index,
-                    label: self.label.clone(),
-                    files: BTreeMap::new(),
-                    git_tree_before: redo_git_tree,
-                    git_repo_root: redo_git_repo,
-                };
-                return Ok((combined_report, redo));
-            }
-        }
-
         let canon_roots: Option<Vec<PathBuf>> = match allowed_roots {
             Some(roots) => {
                 let mut out = Vec::with_capacity(roots.len());
                 for r in roots {
                     out.push(std::fs::canonicalize(r).map_err(|e| {
-                        anyhow::anyhow!("cannot resolve allowed checkpoint root `{}`: {e}", r.display())
+                        anyhow::anyhow!(
+                            "cannot resolve allowed checkpoint root `{}`: {e}",
+                            r.display()
+                        )
                     })?);
                 }
                 Some(out)
@@ -208,6 +170,31 @@ impl TurnCheckpoint {
             None => None,
         };
 
+        // Validate git repo containment BEFORE any filesystem validation or mutation.
+        if let (Some(_tree_oid), Some(repo_root)) =
+            (self.git_tree_before.as_deref(), self.git_repo_root.as_deref())
+            && let Some(roots) = canon_roots.as_deref()
+        {
+            let canon_repo = std::fs::canonicalize(repo_root).map_err(|e| {
+                anyhow::anyhow!(
+                    "cannot resolve git checkpoint repo `{}`: {e}",
+                    repo_root.display()
+                )
+            })?;
+            let allowed = roots
+                .iter()
+                .any(|cr| canon_repo == *cr || canon_repo.starts_with(cr));
+            if !allowed {
+                anyhow::bail!(
+                    "refusing to restore git checkpoint outside allowed workspace roots: `{}`",
+                    repo_root.display()
+                );
+            }
+        }
+
+        // Validate every per-file checkpoint target and capture its redo snapshot BEFORE mutating
+        // either the Git working tree or any file on disk, so a validation error never leaves the
+        // workspace half-restored.
         let mut redo_files = BTreeMap::new();
         let mut oversized_paths = BTreeSet::new();
         for path in self.files.keys() {
@@ -253,6 +240,33 @@ impl TurnCheckpoint {
                 }
             };
             redo_files.insert(path.clone(), current);
+        }
+
+        if let (Some(tree_oid), Some(repo_root)) =
+            (self.git_tree_before.as_deref(), self.git_repo_root.as_deref())
+        {
+            redo_git_tree = capture_git_tree_snapshot(repo_root);
+            redo_git_repo = Some(repo_root.to_path_buf());
+            let git_report = restore_git_tree_snapshot_with_current(
+                repo_root,
+                tree_oid,
+                redo_git_tree.as_deref(),
+            )?;
+            combined_report.restored.extend(git_report.restored);
+            combined_report.removed.extend(git_report.removed);
+            combined_report
+                .skipped_oversized
+                .extend(git_report.skipped_oversized);
+            if self.files.is_empty() {
+                let redo = TurnCheckpoint {
+                    turn_message_index: self.turn_message_index,
+                    label: self.label.clone(),
+                    files: BTreeMap::new(),
+                    git_tree_before: redo_git_tree,
+                    git_repo_root: redo_git_repo,
+                };
+                return Ok((combined_report, redo));
+            }
         }
 
         let mut report = combined_report;
@@ -310,19 +324,29 @@ impl TurnCheckpoint {
     }
 }
 
-/// Builds a hardened `git` command with hooks, fsmonitor, and ext protocol disabled so
-/// checkpoint operations never execute untrusted repository hooks or external helpers.
+/// Builds a hardened `git` command with hooks, fsmonitor, attributes/clean-smudge filters, and
+/// ext protocol disabled so checkpoint operations never execute untrusted repository helpers.
 fn hardened_git_cmd(repo_root: &Path) -> std::process::Command {
     #[cfg(windows)]
-    let hooks_null = "NUL";
+    let dev_null = "NUL";
     #[cfg(not(windows))]
-    let hooks_null = "/dev/null";
+    let dev_null = "/dev/null";
     let mut cmd = std::process::Command::new("git");
     cmd.args([
         "-c",
         "core.fsmonitor=false",
         "-c",
-        &format!("core.hooksPath={hooks_null}"),
+        &format!("core.hooksPath={dev_null}"),
+        "-c",
+        &format!("core.attributesFile={dev_null}"),
+        "-c",
+        "filter.lfs.clean=",
+        "-c",
+        "filter.lfs.smudge=",
+        "-c",
+        "filter.lfs.process=",
+        "-c",
+        "diff.external=",
         "-c",
         "protocol.ext.allow=never",
     ])
@@ -459,6 +483,14 @@ pub fn diff_git_trees(
 /// `GIT_INDEX_FILE` so the user's staged index is preserved. Files created since `tree_oid`
 /// (excluding `.gitignore`d artifacts) are removed and only modified/deleted files are checked out.
 pub fn restore_git_tree_snapshot(repo_root: &Path, tree_oid: &str) -> anyhow::Result<RestoreReport> {
+    restore_git_tree_snapshot_with_current(repo_root, tree_oid, None)
+}
+
+fn restore_git_tree_snapshot_with_current(
+    repo_root: &Path,
+    tree_oid: &str,
+    precomputed_current_tree: Option<&str>,
+) -> anyhow::Result<RestoreReport> {
     use std::io::Write as _;
     use std::process::Stdio;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -466,8 +498,11 @@ pub fn restore_git_tree_snapshot(repo_root: &Path, tree_oid: &str) -> anyhow::Re
     if tree_oid.len() < 7 || !tree_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
         anyhow::bail!("invalid git tree OID `{tree_oid}`");
     }
-    let current_tree = capture_git_tree_snapshot(repo_root)
-        .ok_or_else(|| anyhow::anyhow!("could not inspect current git working tree"))?;
+    let current_tree = match precomputed_current_tree {
+        Some(oid) => oid.to_string(),
+        None => capture_git_tree_snapshot(repo_root)
+            .ok_or_else(|| anyhow::anyhow!("could not inspect current git working tree"))?,
+    };
 
     // Compute exact changed/added/deleted paths between `tree_oid` and `current_tree`.
     let diff = hardened_git_cmd(repo_root)
@@ -1129,8 +1164,8 @@ impl CheckpointRecorder {
                     .unwrap_or_else(|_| p.clone());
                 canon.starts_with(repo_root)
             });
-            let tree_changed =
-                capture_git_tree_snapshot(repo_root).as_deref() != Some(tree_before.as_str());
+            let tree_changed = capture_git_tree_snapshot(repo_root)
+                .is_some_and(|after| after != *tree_before);
             if tree_changed && all_within_repo {
                 // Keep per-file snapshots only for `.gitignore`d files (which `git add -A` does
                 // not capture) so `/undo` restores both tracked/untracked and ignored edits.

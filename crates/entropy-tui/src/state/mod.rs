@@ -10,7 +10,7 @@ mod tests;
 
 pub use commands::ContextBreakdown;
 pub use composer::Composer;
-pub(crate) use composer::{expand_special_at_mentions, has_special_at_mentions};
+pub(crate) use composer::has_special_at_mentions;
 pub use copy::{
     CopyFilterTab, CopyItem, CopyItemKind, default_copy_tab, filtered_copy_indices,
     filtered_copy_items,
@@ -438,6 +438,7 @@ pub struct SlashSuggestCache {
     pub reasoning_effort: Option<ReasoningEffort>,
     pub theme_gen: u64,
     pub profiles_len: usize,
+    pub mcp_seq: u64,
     pub mcp_prompts_len: usize,
     pub items: Vec<SlashSuggestion>,
     /// Cached `(search_dir, mtime, sorted_subdir_names)` for `/cd` directory completion so
@@ -576,6 +577,29 @@ impl AgentDetailCache {
         self.valid = false;
         self.running_spinner_rows.clear();
         self.body_lines.clear();
+    }
+}
+
+/// Cached wrapped output lines for the `Overlay::Commands` detail view so 80ms ticks don't
+/// re-sanitize and re-wrap 64 KiB of command output every frame.
+#[derive(Debug, Default)]
+pub struct CommandDetailCache {
+    pub valid: bool,
+    pub id: String,
+    pub output_len: usize,
+    pub output_hash: u64,
+    pub wrap_w: usize,
+    pub theme_gen: u64,
+    pub awaiting_approval: bool,
+    pub is_ongoing: bool,
+    pub lines: Vec<Line<'static>>,
+}
+
+impl CommandDetailCache {
+    pub fn clear(&mut self) {
+        self.valid = false;
+        self.id.clear();
+        self.lines.clear();
     }
 }
 
@@ -951,6 +975,40 @@ pub struct CliConfigOverrides {
     pub edit_mode: Option<entropy::EditMode>,
 }
 
+impl CliConfigOverrides {
+    /// Applies every CLI flag override uniformly onto a freshly loaded/merged [`EntropyConfig`]
+    /// so startup, `/trust`, `/cd`, `/config edit`, and ACP secondary-`cwd` sessions stay in lockstep.
+    pub fn apply(&self, cfg: &mut EntropyConfig) {
+        if let Some(check) = &self.check {
+            cfg.post_edit_check = Some(check.clone());
+        }
+        if self.web_fetch {
+            cfg.web_fetch = Some(true);
+        }
+        if self.web_search {
+            cfg.web_search.enabled = Some(true);
+        }
+        if self.persistent_shell {
+            cfg.persistent_shell = Some(true);
+        }
+        if self.minimal_context {
+            cfg.minimal_context = Some(true);
+            for prof in cfg.profiles.values_mut() {
+                prof.minimal_context = None;
+            }
+        }
+        if self.auto_load_skills {
+            cfg.auto_load_skills = Some(true);
+        }
+        if let Some(edit_mode) = self.edit_mode {
+            cfg.edit_mode = Some(edit_mode);
+        }
+        if let Some(timeout) = self.stream_idle_timeout_secs {
+            cfg.stream_idle_timeout_secs = Some(timeout);
+        }
+    }
+}
+
 impl std::fmt::Debug for CliConfigOverrides {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CliConfigOverrides")
@@ -1051,6 +1109,12 @@ pub enum TuiEvent {
     McpPromptResolved {
         seq: u64,
         label: String,
+        result: Result<String, String>,
+    },
+    SideChatFinished {
+        chat_id: String,
+        workspace_seq: u64,
+        question: String,
         result: Result<String, String>,
     },
     Notice {
@@ -1437,6 +1501,7 @@ fn compute_edit_or_write_diff(
 }
 
 /// Computes a bounded unified-diff preview for pending `edit` or `write` tool approvals.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compute_approval_diff_preview(
     workspace_root: &std::path::Path,
     name: &str,
@@ -2348,6 +2413,7 @@ pub struct AppState {
     pub transcript_cache: RefCell<TranscriptCache>,
     pub diff_cache: RefCell<DiffOverlayCache>,
     pub agent_detail_cache: RefCell<AgentDetailCache>,
+    pub command_detail_cache: RefCell<CommandDetailCache>,
     pub skill_detail_cache: RefCell<SkillDetailCache>,
     pub diff_overlay_seq: u64,
     pub at_suggest_cache: RefCell<AtSuggestCache>,
@@ -2576,6 +2642,7 @@ impl AppState {
             transcript_cache: RefCell::new(TranscriptCache::default()),
             diff_cache: RefCell::new(DiffOverlayCache::default()),
             agent_detail_cache: RefCell::new(AgentDetailCache::default()),
+            command_detail_cache: RefCell::new(CommandDetailCache::default()),
             skill_detail_cache: RefCell::new(SkillDetailCache::default()),
             diff_overlay_seq: 0,
             at_suggest_cache: RefCell::new(AtSuggestCache::default()),
@@ -2802,30 +2869,7 @@ impl AppState {
             })
             .unwrap_or_else(|| pending.global_config.clone());
         merged.merge(pending.project_config.clone());
-        if let Some(check) = &pending.cli_overrides.check {
-            merged.post_edit_check = Some(check.clone());
-        }
-        if pending.cli_overrides.web_fetch {
-            merged.web_fetch = Some(true);
-        }
-        if pending.cli_overrides.web_search {
-            merged.web_search.enabled = Some(true);
-        }
-        if pending.cli_overrides.persistent_shell {
-            merged.persistent_shell = Some(true);
-        }
-        if pending.cli_overrides.minimal_context {
-            merged.minimal_context = Some(true);
-            for prof in merged.profiles.values_mut() {
-                prof.minimal_context = None;
-            }
-        }
-        if let Some(edit_mode) = pending.cli_overrides.edit_mode {
-            merged.edit_mode = Some(edit_mode);
-        }
-        if let Some(timeout) = pending.cli_overrides.stream_idle_timeout_secs {
-            merged.stream_idle_timeout_secs = Some(timeout);
-        }
+        pending.cli_overrides.apply(&mut merged);
 
         let approvals = pending
             .cli_overrides
@@ -3523,6 +3567,24 @@ impl AppState {
         now_expanded
     }
 
+    /// Explicitly stashes `draft` into the prompt stash (used by `/stash <draft>`).
+    pub fn stash_text(&mut self, draft: &str) {
+        let trimmed = draft.trim();
+        if trimmed.is_empty() {
+            self.stash_or_pop_composer(false);
+            return;
+        }
+        let prev = self.prompt_stash.replace(trimmed.to_string());
+        if let Some(old) = prev {
+            self.composer.clear();
+            self.composer.insert_str(&old);
+            self.on_composer_edited();
+            self.set_toast("Stashed draft and restored previous stash into composer.");
+        } else {
+            self.set_toast("Stashed draft (run `/stash` or press `Alt+S` to pop).");
+        }
+    }
+
     /// Stashes the current composer draft (or pops a previously stashed draft when the composer is empty).
     pub fn stash_or_pop_composer(&mut self, force_pop: bool) {
         let current = self.composer.expanded_text();
@@ -3616,11 +3678,14 @@ impl AppState {
         self.live_tool_output_gen = self.live_tool_output_gen.wrapping_add(1);
         self.diff_cache.borrow_mut().clear();
         self.agent_detail_cache.borrow_mut().clear();
+        self.command_detail_cache.borrow_mut().clear();
         self.tool_started_at.clear();
         self.tool_durations_ms.clear();
         self.turn_started_at = None;
         self.step_started_at = None;
         self.busy_label = None;
+        self.turn_may_have_mutated_files = false;
+        self.turn_used_subagent = false;
         self.pending_approval = None;
         self.approval_feedback = None;
         self.queued_prompt = None;
@@ -3812,30 +3877,7 @@ impl AppState {
         );
         let config_warnings = loaded.warnings;
         let mut new_config = loaded.config;
-        if let Some(check) = &self.cli_overrides.check {
-            new_config.post_edit_check = Some(check.clone());
-        }
-        if self.cli_overrides.web_fetch {
-            new_config.web_fetch = Some(true);
-        }
-        if self.cli_overrides.web_search {
-            new_config.web_search.enabled = Some(true);
-        }
-        if self.cli_overrides.persistent_shell {
-            new_config.persistent_shell = Some(true);
-        }
-        if self.cli_overrides.minimal_context {
-            new_config.minimal_context = Some(true);
-            for prof in new_config.profiles.values_mut() {
-                prof.minimal_context = None;
-            }
-        }
-        if let Some(edit_mode) = self.cli_overrides.edit_mode {
-            new_config.edit_mode = Some(edit_mode);
-        }
-        if let Some(timeout) = self.cli_overrides.stream_idle_timeout_secs {
-            new_config.stream_idle_timeout_secs = Some(timeout);
-        }
+        self.cli_overrides.apply(&mut new_config);
 
         let next_spec = ConnectionSpec::from_cli_and_config(
             &new_config,
@@ -4169,11 +4211,45 @@ impl AppState {
     /// Collects all tracked foreground `bash` calls and managed background processes into a
     /// unified list ordered with ongoing commands first (newest first), then recent completed ones.
     pub fn command_items(&self) -> Vec<CommandViewItem> {
+        self.collect_command_items(true)
+    }
+
+    /// Lightweight metadata-only command list (zero command-output buffer cloning) for list views
+    /// and switcher tab strips that do not render captured stdout/stderr.
+    pub fn command_summaries(&self) -> Vec<CommandViewItem> {
+        self.collect_command_items(false)
+    }
+
+    /// Fetches up to `max_bytes` of output for a single command ID (`"bg:<id>"` or tool call ID)
+    /// without cloning output buffers of unrelated tracked commands.
+    pub fn command_output_for_id(&self, id: &str, max_bytes: usize) -> String {
+        if let Some(bg_id) = id.strip_prefix("bg:") {
+            return self
+                .sessions
+                .background_processes()
+                .output_tail_for(bg_id, max_bytes)
+                .unwrap_or_default();
+        }
+        let Some(cmd) = self.bash_commands.get(id) else {
+            return String::new();
+        };
+        if cmd.output.len() > max_bytes {
+            let mut start = cmd.output.len() - max_bytes;
+            while start < cmd.output.len() && !cmd.output.is_char_boundary(start) {
+                start += 1;
+            }
+            cmd.output[start..].to_string()
+        } else {
+            cmd.output.clone()
+        }
+    }
+
+    fn collect_command_items(&self, include_output: bool) -> Vec<CommandViewItem> {
         const MAX_BG_TAIL_BYTES: usize = 64 * 1024;
         let bg_snaps = self
             .sessions
             .background_processes()
-            .snapshots(MAX_BG_TAIL_BYTES);
+            .snapshots(if include_output { MAX_BG_TAIL_BYTES } else { 0 });
         let bg_commands: HashSet<&str> = bg_snaps.iter().map(|s| s.command.as_str()).collect();
         let pending_call = self.pending_approval.as_ref().map(|p| p.call.as_str());
 
@@ -4202,7 +4278,11 @@ impl AppState {
                 status,
                 awaiting_approval: false,
                 elapsed_ms: snap.elapsed_ms,
-                output: snap.output_tail.clone(),
+                output: if include_output {
+                    snap.output_tail.clone()
+                } else {
+                    String::new()
+                },
                 exit_summary: snap.exit_summary.clone(),
                 sort_seq: base_bg_seq.saturating_add(idx as u64),
             });
@@ -4229,7 +4309,11 @@ impl AppState {
                 status: cmd.status,
                 awaiting_approval,
                 elapsed_ms: cmd.elapsed_ms_now(),
-                output: cmd.output.clone(),
+                output: if include_output {
+                    cmd.output.clone()
+                } else {
+                    String::new()
+                },
                 exit_summary: cmd.exit_summary.clone(),
                 sort_seq: cmd.seq,
             });
@@ -4316,7 +4400,7 @@ impl AppState {
     /// view (with the multi-command tab strip when multiple commands exist) so one keypress reveals
     /// full command & live output; press `Tab`/`1`-`9` to switch or `l` for the full list.
     pub fn open_commands_overlay(&mut self) {
-        let items = self.command_items();
+        let items = self.command_summaries();
         let ongoing: Vec<&CommandViewItem> = items.iter().filter(|i| i.is_ongoing()).collect();
         if let Some(first) = ongoing.first() {
             let target_id = first.id.clone();
@@ -4340,7 +4424,7 @@ impl AppState {
 
     /// Opens the expanded detail view directly for command `id`.
     pub fn open_command_detail(&mut self, id: String, return_to_list: bool) {
-        let items = self.command_items();
+        let items = self.command_summaries();
         let selected = items.iter().position(|i| i.id == id).unwrap_or(0);
         self.overlay = Some(Overlay::Commands {
             selected,

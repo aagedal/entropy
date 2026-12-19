@@ -110,6 +110,14 @@ impl PathBoundaryRules {
     pub fn is_hidden(&self, path: &Path, roots: &[PathBuf]) -> bool {
         self.matching_hidden_rule(path, roots).is_some()
     }
+
+    /// Allocation-free variant of [`Self::is_hidden`] accepting any slice of root references.
+    pub(crate) fn is_hidden_for_paths<P: AsRef<Path>>(&self, path: &Path, roots: &[P]) -> bool {
+        if self.hidden_paths.is_empty() {
+            return false;
+        }
+        matching_rule_for_roots(path, roots, &self.hidden_paths).is_some()
+    }
 }
 
 /// Lexically normalizes `.` and `..` components without following symlinks, so path-boundary
@@ -163,20 +171,27 @@ pub fn normalize_path_rule(raw: &str) -> Option<String> {
 /// Iterative $O(|p| \cdot |t|)$ case-insensitive glob matcher supporting `*` (non-`/`),
 /// `**` (any chars including `/`), `**/` (zero or more directory prefixes), and `?` (single non-`/`).
 pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
-    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    // Zero-allocation fast path for literal rules without glob metacharacters.
+    if !pattern.contains(['*', '?']) {
+        return pattern.eq_ignore_ascii_case(text);
+    }
+    let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
     let pn = p.len();
     // DP over pattern positions: `dp[pi]` = whether `p[..pi]` matches `t[..ti]`.
+    // Reuse two ping-pong scratch buffers across all characters so matching allocates O(1) times.
     let mut dp = vec![false; pn + 1];
     let mut entered = vec![false; pn + 1];
+    let mut next = vec![false; pn + 1];
+    let mut next_entered = vec![false; pn + 1];
     dp[0] = true;
     entered[0] = true;
     // Propagate zero-width wildcard transitions at `ti = 0`.
     propagate_zero_width(&p, &mut dp, &mut entered);
 
-    for &tc in &t {
-        let mut next = vec![false; pn + 1];
-        let mut next_entered = vec![false; pn + 1];
+    for raw_tc in text.chars() {
+        let tc = raw_tc.to_ascii_lowercase();
+        next.fill(false);
+        next_entered.fill(false);
         for pi in 0..pn {
             if !dp[pi] {
                 continue;
@@ -197,7 +212,7 @@ pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
             }
         }
         propagate_zero_width(&p, &mut next, &mut next_entered);
-        dp = next;
+        std::mem::swap(&mut dp, &mut next);
     }
 
     dp[pn]
@@ -236,13 +251,29 @@ fn propagate_zero_width(p: &[char], dp: &mut [bool], entered: &mut [bool]) {
     }
 }
 
+fn is_already_normalized_rule(rule: &str) -> bool {
+    !rule.is_empty()
+        && rule == rule.trim()
+        && !rule.starts_with('/')
+        && !rule.starts_with("./")
+        && !rule.contains('\\')
+        && !rule.contains("//")
+        && !rule.split('/').any(|s| s == "." || s == "..")
+}
+
 /// Checks whether a normalized workspace-relative POSIX path (`rel_posix`, e.g. `src/.env.local`
 /// or `tests/unit.rs`) matches a normalized `rule`.
 pub fn path_matches_rule(rel_posix: &str, rule: &str) -> bool {
-    let rel = rel_posix.trim_matches('/');
-    let Some(norm_rule) = normalize_path_rule(rule) else {
-        return false;
+    let norm_cow: std::borrow::Cow<'_, str> = if is_already_normalized_rule(rule) {
+        std::borrow::Cow::Borrowed(rule)
+    } else {
+        let Some(norm) = normalize_path_rule(rule) else {
+            return false;
+        };
+        std::borrow::Cow::Owned(norm)
     };
+    let norm_rule = norm_cow.as_ref();
+    let rel = rel_posix.trim_matches('/');
     if rel.is_empty() {
         return false;
     }
@@ -254,7 +285,15 @@ pub fn path_matches_rule(rel_posix: &str, rule: &str) -> bool {
             // Simple directory name like `secrets/` or `tests/`: match at root or nested segment.
             return rel.split('/').any(|seg| seg.eq_ignore_ascii_case(dir_rule));
         }
-        // Root-anchored directory path or glob (e.g. `.github/workflows/`).
+        if !has_glob {
+            // Literal multi-segment dir prefix (e.g. `.github/workflows/`): zero-alloc prefix match.
+            return rel.eq_ignore_ascii_case(dir_rule)
+                || (rel.len() > dir_rule.len()
+                    && rel.is_char_boundary(dir_rule.len())
+                    && rel[..dir_rule.len()].eq_ignore_ascii_case(dir_rule)
+                    && rel.as_bytes()[dir_rule.len()] == b'/');
+        }
+        // Root-anchored directory glob (e.g. `crates/*/secrets/`).
         if glob_match_ci(dir_rule, rel) {
             return true;
         }
@@ -265,31 +304,37 @@ pub fn path_matches_rule(rel_posix: &str, rule: &str) -> bool {
     // File / glob rule without `/`: matches full relative path OR any basename segment (e.g.
     // `.env`, `.env.*`, `*.pem`, `CODEOWNERS` match both at root and inside subdirectories).
     if !norm_rule.contains('/') {
-        if glob_match_ci(&norm_rule, rel) {
+        if glob_match_ci(norm_rule, rel) {
             return true;
         }
         if let Some(base) = rel.rsplit('/').next()
-            && glob_match_ci(&norm_rule, base)
+            && base.len() < rel.len()
+            && glob_match_ci(norm_rule, base)
         {
             return true;
         }
         return false;
     }
 
-    glob_match_ci(&norm_rule, rel)
+    glob_match_ci(norm_rule, rel)
 }
 
-fn matching_rule_for_roots<'a>(
+fn matching_rule_for_roots<'a, P: AsRef<Path>>(
     path: &Path,
-    roots: &[PathBuf],
+    roots: &[P],
     rules: &'a [String],
 ) -> Option<&'a str> {
     if rules.is_empty() {
         return None;
     }
     for root in roots {
-        if let Ok(rel) = path.strip_prefix(root) {
-            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+        if let Ok(rel) = path.strip_prefix(root.as_ref()) {
+            let rel_lossy = rel.to_string_lossy();
+            let rel_posix: std::borrow::Cow<'_, str> = if rel_lossy.contains('\\') {
+                std::borrow::Cow::Owned(rel_lossy.replace('\\', "/"))
+            } else {
+                rel_lossy
+            };
             for rule in rules {
                 if path_matches_rule(&rel_posix, rule) {
                     return Some(rule.as_str());

@@ -143,13 +143,13 @@ impl ContextBudget {
         }
         let base = Self::for_window(self.context_window);
         let clamped_cap = cap.clamp(4_096, self.context_window);
-        let ratio = ((clamped_cap as f64) / (self.context_window as f64)).clamp(0.15, 0.95) as f32;
+        let ratio = ((clamped_cap as f64) / (self.context_window as f64)).clamp(0.02, 0.95) as f32;
         self.compact_ratio = ratio;
         self.prune_ratio = base.prune_ratio;
         self.prune_target_ratio = base.prune_target_ratio;
         if self.prune_ratio >= self.compact_ratio - 0.04 {
-            self.prune_ratio = (self.compact_ratio * 0.88).max(0.10);
-            self.prune_target_ratio = (self.prune_ratio * 0.75).max(0.08);
+            self.prune_ratio = (self.compact_ratio * 0.88).max(0.015);
+            self.prune_target_ratio = (self.prune_ratio * 0.75).max(0.01);
         }
         self
     }

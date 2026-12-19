@@ -1265,7 +1265,13 @@ pub(super) async fn spawn_acp_turn(
         };
 
     let checkpoint = Arc::new(if sess.config.git_checkpoints_enabled() {
-        CheckpointRecorder::new_in_workspace(turn_index, checkpoint_label, &sess.cwd)
+        let cwd_for_ckpt = sess.cwd.clone();
+        let label_owned = checkpoint_label.to_string();
+        tokio::task::spawn_blocking(move || {
+            CheckpointRecorder::new_in_workspace(turn_index, label_owned, &cwd_for_ckpt)
+        })
+        .await
+        .unwrap_or_else(|_| CheckpointRecorder::new(turn_index, checkpoint_label))
     } else {
         CheckpointRecorder::new(turn_index, checkpoint_label)
     });
@@ -1373,7 +1379,7 @@ pub(super) async fn spawn_acp_turn(
         next_client_req_id.clone(),
         cancelled.clone(),
     );
-    let sink = Arc::new(sink);
+    let sink = Arc::new(sink.with_path_rules(sess.config.permissions.path_boundary_rules()));
 
     let mut chat_clone = sess.chat.clone();
     let sid = session_id.to_string();
@@ -1425,7 +1431,11 @@ pub(super) async fn spawn_acp_turn(
         // returning `session/prompt`.
         let _ = sink_flusher.await;
         sessions_for_task.end_turn(&sid);
-        if let Some(ckpt) = checkpoint.finish() {
+        let finished_ckpt = tokio::task::spawn_blocking(move || checkpoint.take_finish())
+            .await
+            .ok()
+            .flatten();
+        if let Some(ckpt) = finished_ckpt {
             let mut existing = store.load_checkpoints(&project_id, &sid);
             existing.push(ckpt);
             if existing.len() > crate::state::MAX_PERSISTED_CHECKPOINTS {
@@ -1584,30 +1594,7 @@ fn build_acp_session(
         let loaded =
             EntropyConfig::load_with_trust(Some(&cwd), trust_store_path.as_deref(), false);
         let mut eff_cfg = loaded.config;
-        if let Some(check) = &cfg.cli_overrides.check {
-            eff_cfg.post_edit_check = Some(check.clone());
-        }
-        if cfg.cli_overrides.web_fetch {
-            eff_cfg.web_fetch = Some(true);
-        }
-        if cfg.cli_overrides.web_search {
-            eff_cfg.web_search.enabled = Some(true);
-        }
-        if cfg.cli_overrides.persistent_shell {
-            eff_cfg.persistent_shell = Some(true);
-        }
-        if cfg.cli_overrides.minimal_context {
-            eff_cfg.minimal_context = Some(true);
-            for prof in eff_cfg.profiles.values_mut() {
-                prof.minimal_context = None;
-            }
-        }
-        if let Some(edit_mode) = cfg.cli_overrides.edit_mode {
-            eff_cfg.edit_mode = Some(edit_mode);
-        }
-        if let Some(timeout) = cfg.cli_overrides.stream_idle_timeout_secs {
-            eff_cfg.stream_idle_timeout_secs = Some(timeout);
-        }
+        cfg.cli_overrides.apply(&mut eff_cfg);
         let eff_approvals = if cfg.cli_overrides.minimal_context
             && cfg.cli_overrides.approvals.is_none()
         {

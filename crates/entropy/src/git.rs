@@ -1719,11 +1719,83 @@ async fn is_valid_git_ref(dir: &Path, candidate: &str) -> bool {
     .is_ok_and(|o| o.status.success())
 }
 
+/// Strips any `diff --git a/<p1> b/<p2>` sections targeting paths matched by `rules.hidden_paths`.
+pub(crate) fn filter_git_diff_hidden_paths(
+    diff: &str,
+    rules: &crate::path_rules::PathBoundaryRules,
+) -> String {
+    if rules.hidden_paths.is_empty() || diff.is_empty() {
+        return diff.to_string();
+    }
+    let is_hidden_rel = |rel: &str| {
+        let cleaned = rel
+            .trim()
+            .trim_matches('"')
+            .trim_start_matches("a/")
+            .trim_start_matches("b/")
+            .trim_start_matches("./");
+        !cleaned.is_empty()
+            && rules
+                .hidden_paths
+                .iter()
+                .any(|r| crate::path_rules::path_matches_rule(cleaned, r))
+    };
+    let mut out = String::with_capacity(diff.len());
+    let mut skipping = false;
+    let mut suppressed = 0usize;
+    for line in diff.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let trimmed = rest.trim();
+            let mut hidden = false;
+            if let Some((left, right)) = trimmed.split_once(" b/") {
+                if is_hidden_rel(left) || is_hidden_rel(right) {
+                    hidden = true;
+                }
+            } else {
+                for part in trimmed.split_whitespace() {
+                    if is_hidden_rel(part) {
+                        hidden = true;
+                        break;
+                    }
+                }
+            }
+            skipping = hidden;
+            if skipping {
+                suppressed += 1;
+                continue;
+            }
+        }
+        if !skipping {
+            out.push_str(line);
+        }
+    }
+    if suppressed > 0 && !out.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "[omitted {suppressed} diff section(s) matching hidden_paths]\n"
+        ));
+    }
+    out
+}
+
 /// Parses `/review` arguments (`[staged|base] [focus]`) and collects the matching diff, `--stat`,
 /// and untracked files.
 pub async fn collect_review_diff(
     dir: &Path,
     raw_args: &str,
+) -> anyhow::Result<(ReviewDiff, Option<String>)> {
+    collect_review_diff_with_rules(dir, raw_args, &crate::path_rules::PathBoundaryRules::default())
+        .await
+}
+
+/// Variant of [`collect_review_diff`] that filters out files matching `path_rules.hidden_paths`
+/// from diffs and untracked file listings.
+pub async fn collect_review_diff_with_rules(
+    dir: &Path,
+    raw_args: &str,
+    path_rules: &crate::path_rules::PathBoundaryRules,
 ) -> anyhow::Result<(ReviewDiff, Option<String>)> {
     let trimmed = raw_args.trim();
     let (target, focus) = if trimmed.is_empty() {
@@ -1865,6 +1937,25 @@ pub async fn collect_review_diff(
                 .unwrap_or_default();
             (used_range, stat, diff, Vec::new())
         }
+    };
+
+    let (diff, untracked) = if path_rules.hidden_paths.is_empty() {
+        (diff, untracked)
+    } else {
+        let filtered_diff = filter_git_diff_hidden_paths(&diff, path_rules);
+        let filtered_untracked: Vec<String> = untracked
+            .into_iter()
+            .filter(|rel| {
+                !path_rules
+                    .hidden_paths
+                    .iter()
+                    .any(|r| crate::path_rules::path_matches_rule(rel, r))
+            })
+            .collect();
+        if filtered_diff.trim().is_empty() && filtered_untracked.is_empty() {
+            bail!("No non-hidden changes to review (all changes matched `[permissions].hidden_paths`).");
+        }
+        (filtered_diff, filtered_untracked)
     };
 
     Ok((
@@ -2552,7 +2643,13 @@ async fn patch_touches_existing_symlink(root: &Path, patch_bytes: &[u8]) -> anyh
         return Ok(false);
     }
 
-    let root_owned = root.to_path_buf();
+    // `git apply --numstat -z` emits paths relative to the Git repository toplevel, not a
+    // subdirectory workspace root; resolve the toplevel so both filesystem and index symlink checks
+    // inspect the exact paths `git apply` will touch.
+    let base_root = repo_root_for(root)
+        .await
+        .unwrap_or_else(|| root.to_path_buf());
+    let root_owned = base_root.clone();
     let check_paths = paths.clone();
     let has_worktree_symlink = tokio::task::spawn_blocking(move || {
         for rel in &check_paths {
@@ -2588,7 +2685,7 @@ async fn patch_touches_existing_symlink(root: &Path, patch_bytes: &[u8]) -> anyh
         for p in chunk {
             ls_args.push(p.as_str());
         }
-        let ls = run_cmd("git", &ls_args, root, Duration::from_secs(10))
+        let ls = run_cmd("git", &ls_args, &base_root, Duration::from_secs(10))
             .await
             .context("failed to inspect git index for symlink validation")?;
         if !ls.status.success() {
@@ -2720,6 +2817,45 @@ async fn apply_patch_file_with_limit(
         };
     }
 
+    // Snapshot touched working-tree files and `.git/index` before `git apply --3way` so a
+    // merge conflict can be rolled back cleanly without leaving `<<<<<<<` conflict markers or
+    // unmerged index stages behind.
+    let base_root = repo_root_for(root)
+        .await
+        .unwrap_or_else(|| root.to_path_buf());
+    let index_path = run_cmd("git", &["rev-parse", "--git-path", "index"], &base_root, Duration::from_secs(5))
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            let rel = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let p = PathBuf::from(rel);
+            if p.is_absolute() { p } else { base_root.join(p) }
+        });
+    let touched_rels = crate::subagent::extract_patch_touched_files(&patch_text);
+    let rollback_snapshot = {
+        let base_for_snap = base_root.clone();
+        let idx_for_snap = index_path.clone();
+        let rels = touched_rels.clone();
+        tokio::task::spawn_blocking(move || {
+            let index_bytes = idx_for_snap
+                .as_ref()
+                .and_then(|p| std::fs::read(p).ok());
+            let mut file_snaps: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(rels.len());
+            for rel in rels {
+                let target = base_for_snap.join(&rel);
+                let bytes = match std::fs::symlink_metadata(&target) {
+                    Ok(m) if m.is_file() && !m.file_type().is_symlink() => std::fs::read(&target).ok(),
+                    _ => None,
+                };
+                file_snaps.push((target, bytes));
+            }
+            (idx_for_snap, index_bytes, file_snaps)
+        })
+        .await
+        .ok()
+    };
+
     let three_way = run_cmd_with_stdin(
         "git",
         &["apply", "--3way", "-"],
@@ -2747,12 +2883,30 @@ async fn apply_patch_file_with_limit(
             Ok(format!("Applied patch (3-way merge):\n{stat}"))
         };
     }
+    if let Some((idx_path, idx_bytes, file_snaps)) = rollback_snapshot {
+        let _ = tokio::task::spawn_blocking(move || {
+            for (path, orig) in file_snaps {
+                match orig {
+                    Some(bytes) => {
+                        let _ = std::fs::write(&path, bytes);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+            if let (Some(p), Some(bytes)) = (idx_path, idx_bytes) {
+                let _ = std::fs::write(p, bytes);
+            }
+        })
+        .await;
+    }
     let stderr = String::from_utf8_lossy(&three_way.stderr);
     let msg = stderr.trim();
     bail!(
-        "3-way patch apply failed: {}",
+        "3-way patch apply failed (working tree and index restored): {}",
         if msg.is_empty() {
-            "git apply --3way failed (check working tree for conflict markers)"
+            "git apply --3way reported merge conflicts"
         } else {
             msg
         }

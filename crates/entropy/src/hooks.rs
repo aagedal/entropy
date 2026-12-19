@@ -383,12 +383,38 @@ impl HookRunner {
     /// The first failing hook blocks completion and returns a concise diagnostic reason so the
     /// turn engine can feed it back to the model (up to a bounded retry cap).
     pub async fn run_stop(&self, cancel: watch::Receiver<bool>) -> StopHookOutcome {
+        self.run_stop_for_tools(None, cancel).await
+    }
+
+    /// Runs matching `stop` hooks for a turn that executed `executed_tools`.
+    ///
+    /// - `Stop` hooks with an empty `tools` list always run.
+    /// - `Stop` hooks with a non-empty `tools` list (such as built-in `done_check`) run only
+    ///   when at least one listed tool was executed during the turn, so pure read-only Q&A turns
+    ///   are not blocked by pre-existing workspace check failures.
+    pub async fn run_stop_for_tools(
+        &self,
+        executed_tools: Option<&std::collections::HashSet<String>>,
+        cancel: watch::Receiver<bool>,
+    ) -> StopHookOutcome {
         for hook in &self.hooks {
             if *cancel.borrow() {
                 return StopHookOutcome::Allow;
             }
-            if !hook.matches(HookEvent::Stop, None) {
+            if !hook.enabled || hook.event != HookEvent::Stop || hook.command.trim().is_empty() {
                 continue;
+            }
+            if !hook.tools.is_empty() {
+                let Some(tools_set) = executed_tools else {
+                    continue;
+                };
+                let matched = hook
+                    .tools
+                    .iter()
+                    .any(|t| t == "*" || tools_set.contains(t.as_str()));
+                if !matched {
+                    continue;
+                }
             }
             match self.run_hook(hook, None, None, None, cancel.clone()).await {
                 Ok(out) if out.exit_summary == "exit code 0" => {}
@@ -569,29 +595,24 @@ impl HookRunner {
         timeout: Duration,
         cancel: watch::Receiver<bool>,
     ) -> Result<crate::tools::CommandOutput, String> {
-        #[cfg(unix)]
-        {
-            let cmd = render_hook_command(hook, tool_name, path, raw_args);
-            self.runner.run(&cmd, timeout, cancel).await
-        }
-        #[cfg(not(unix))]
-        {
-            let tool = strip_nul(tool_name.unwrap_or(""));
-            let path_str = strip_nul(path.unwrap_or(""));
-            let args_owned = truncate_hook_args(raw_args);
-            let body = interpolate_hook_template(&hook.command, &tool, &path_str, &args_owned);
-            match self.runner.build_command(&body) {
-                Ok(mut cmd) => {
-                    cmd.env("ENTROPY_HOOK_EVENT", hook.event.label());
-                    cmd.env("ENTROPY_TOOL_NAME", tool.as_ref());
-                    cmd.env("ENTROPY_TOOL_PATH", path_str.as_ref());
-                    cmd.env("ENTROPY_TOOL_ARGS", &args_owned);
-                    crate::tools::run_process(cmd, timeout, cancel).await
-                }
-                Err(_) => {
-                    let rendered = render_hook_command(hook, tool_name, path, raw_args);
-                    self.runner.run(&rendered, timeout, cancel).await
-                }
+        // Prefer passing `ENTROPY_*` via child environment variables (`Command::env`) so tool
+        // args, prompts, and edits never appear in OS process listings (`ps` / `/proc/<pid>/cmdline`).
+        // Fall back to `render_hook_command` only for custom `CommandRunner`s without `build_command`.
+        let tool = strip_nul(tool_name.unwrap_or(""));
+        let path_str = strip_nul(path.unwrap_or(""));
+        let args_owned = truncate_hook_args(raw_args);
+        let body = interpolate_hook_template(&hook.command, &tool, &path_str, &args_owned);
+        match self.runner.build_command(&body) {
+            Ok(mut cmd) => {
+                cmd.env("ENTROPY_HOOK_EVENT", hook.event.label());
+                cmd.env("ENTROPY_TOOL_NAME", tool.as_ref());
+                cmd.env("ENTROPY_TOOL_PATH", path_str.as_ref());
+                cmd.env("ENTROPY_TOOL_ARGS", &args_owned);
+                crate::tools::run_process(cmd, timeout, cancel).await
+            }
+            Err(_) => {
+                let rendered = render_hook_command(hook, tool_name, path, raw_args);
+                self.runner.run(&rendered, timeout, cancel).await
             }
         }
     }

@@ -639,6 +639,28 @@ pub fn visible_stream_prefix(content: &str) -> &str {
     if content.is_empty() || (!content.contains('<') && !content.contains('[')) {
         return content;
     }
+    // Zero-allocation fast path: skip full-buffer Markdown fence/code-span scanning unless `content`
+    // actually contains one of the opener substrings or ends with a partial opener prefix.
+    let max_opener_len = OPENERS.iter().map(|o| o.len()).max().unwrap_or(0);
+    let has_full_opener = OPENERS.iter().any(|o| content.contains(o));
+    let has_partial_tail = if has_full_opener {
+        false
+    } else {
+        let mut tail_scan = content.len().saturating_sub(max_opener_len);
+        while tail_scan > 0 && !content.is_char_boundary(tail_scan) {
+            tail_scan -= 1;
+        }
+        content[tail_scan..].char_indices().any(|(rel, ch)| {
+            if ch != '<' && ch != '[' {
+                return false;
+            }
+            let tail = &content[tail_scan + rel..];
+            OPENERS.iter().any(|o| o.starts_with(tail) && tail.len() < o.len())
+        })
+    };
+    if !has_full_opener && !has_partial_tail {
+        return content;
+    }
     let fenced_ranges = find_markdown_fence_ranges(content);
     let inline_code_ranges = find_inline_code_span_ranges(content, &fenced_ranges);
     let in_code = |pos: usize| {
@@ -911,7 +933,8 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
                     body_start + rel_end + CLOSE_INK.len(),
                 )
             } else {
-                // Fallback when closing sentinel was omitted: parse a single JSON object.
+                // Fallback when closing sentinel was omitted: parse a single JSON object (falling
+                // back to `repair_tool_arguments` on malformed trailing commas / unescaped newlines).
                 let rest = &content[body_start..];
                 let ws_skip = rest.len() - rest.trim_start().len();
                 let abs_json_start = body_start + ws_skip;
@@ -937,7 +960,32 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
                         cursor = after;
                         continue;
                     }
-                    _ => break,
+                    _ => {
+                        // Try repairing up to the next opener or end of content.
+                        let next_open = content[abs_json_start..]
+                            .find(OPEN_INK)
+                            .map(|r| abs_json_start + r)
+                            .unwrap_or(content.len());
+                        let candidate = content[abs_json_start..next_open].trim();
+                        let repaired = repair_tool_arguments(candidate);
+                        if let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(&repaired)
+                            && let Some((name, arguments)) =
+                                parse_json_tool_call_value(&val, &allowed_names, allowed_tools)
+                        {
+                            cleaned.push_str(&content[cursor..start]);
+                            calls.push(ToolCall {
+                                id: super::next_synthetic_call_id("call_text"),
+                                name,
+                                arguments,
+                            });
+                            cursor = next_open;
+                            continue;
+                        }
+                        let after = start + OPEN_INK.len();
+                        cleaned.push_str(&content[cursor..after]);
+                        cursor = after;
+                        continue;
+                    }
                 }
             };
             let repaired_inner = repair_tool_arguments(raw_inner);
@@ -953,8 +1001,10 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
                 });
                 cursor = end_pos;
             } else {
-                cleaned.push_str(&content[cursor..end_pos]);
-                cursor = end_pos;
+                // Step past only the opener so a stray opener in prose never swallows a later valid block.
+                let after = start + OPEN_INK.len();
+                cleaned.push_str(&content[cursor..after]);
+                cursor = after;
             }
         }
         if !calls.is_empty() {

@@ -77,6 +77,7 @@
 | `Ctrl+B` / `F6` | Expand ongoing & recent `bash` commands (full command + live output; `Tab`/`1`-`9` switch between concurrent commands, `b` moves an active foreground command to background, `x` stops a background job; docked right sidebar on wide terminals) |
 | `F7` | Collapse / restore docked right-hand Sub-agents & Commands sidebars (`/sidebar`) |
 | `Alt+Up` | Pop queued prompt back into composer for editing |
+| `Alt+S` *(or `/stash [draft]`)* | Stash / pop the current composer draft |
 | `?` *(during `bash` approval)* | Open plain-English command breakdown & risk warnings |
 | `Ctrl+F` | Search in transcript |
 | `Ctrl+R` | Reverse prompt history search |

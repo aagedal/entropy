@@ -1246,6 +1246,7 @@ impl AppState {
                 && cache.reasoning_effort == Some(self.connection.reasoning_effort)
                 && cache.theme_gen == theme_gen
                 && cache.profiles_len == profiles_len
+                && cache.mcp_seq == self.mcp_seq
                 && cache.mcp_prompts_len == mcp_prompts_len
         };
         if !cache_hit {
@@ -1268,6 +1269,7 @@ impl AppState {
             cache.reasoning_effort = Some(self.connection.reasoning_effort);
             cache.theme_gen = theme_gen;
             cache.profiles_len = profiles_len;
+            cache.mcp_seq = self.mcp_seq;
             cache.mcp_prompts_len = mcp_prompts_len;
             cache.items = items;
         }
@@ -2059,6 +2061,7 @@ pub(crate) fn has_special_at_mentions(text: &str) -> bool {
 /// Expands special `@` context mentions (`@diff`, `@staged`, `@problems`, `@git:<ref>`) in a
 /// submitted user prompt into bounded context attachments. Returns `text` unchanged with zero
 /// subprocesses when no special mentions are present.
+#[cfg(test)]
 pub(crate) fn expand_special_at_mentions(
     text: &str,
     workspace_root: &std::path::Path,

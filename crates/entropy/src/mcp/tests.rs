@@ -33,6 +33,7 @@ fn fake_manager(count: usize) -> McpManager {
     McpManager {
         clients: RwLock::new(HashMap::new()),
         connect_locks: Mutex::new(HashMap::new()),
+        http_pool: None,
         server_configs: HashMap::new(),
         cwd: PathBuf::from("."),
         tools,
@@ -637,6 +638,7 @@ fn validates_mcp_http_urls_and_bounds_definitions_and_list_outputs() {
     let mgr = McpManager {
         clients: RwLock::new(HashMap::new()),
         connect_locks: Mutex::new(HashMap::new()),
+        http_pool: None,
         server_configs: HashMap::new(),
         cwd: PathBuf::from("."),
         tools: vec![McpToolInfo {
@@ -2563,6 +2565,7 @@ done
     let mgr = Arc::new(McpManager {
         clients: RwLock::new(HashMap::new()),
         connect_locks: Mutex::new(HashMap::new()),
+        http_pool: None,
         server_configs,
         cwd: dir.clone(),
         tools: Vec::new(),

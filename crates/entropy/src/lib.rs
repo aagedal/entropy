@@ -88,9 +88,10 @@ pub use edit::{
 pub use engine::{
     ApprovalPolicy, DoomLoopGuard, EventSink, GOAL_MAX_STEPS, HandoffResult, HarnessEvent,
     MAX_STEPS, ModelEndpoint, SessionManager, StopReason, StreamReply, SubagentHandler, TokenUsage,
-    ToolCall, TurnConfig, TurnMetrics, compact_chat, compact_chat_with_focus,
-    contains_unparsed_tool_call, handoff_chat, is_short_intent_without_action,
-    normalize_inline_thinking, normalize_side_chat_history, run_turn, side_chat_reply,
+    ToolCall, TurnConfig, TurnMetrics, compact_chat, compact_chat_with_config,
+    compact_chat_with_focus, contains_unparsed_tool_call, handoff_chat,
+    is_short_intent_without_action, normalize_inline_thinking, normalize_side_chat_history,
+    run_turn, side_chat_reply,
 };
 pub use events::{DEFAULT_EVENT_LOG_CAPACITY, EventLog, SequencedEvent};
 pub use explain::{CommandExplanation, CommandRisk, explain_shell_command};
@@ -127,7 +128,10 @@ pub use mcp::{
     RegisteredClient, authorize_mcp_oauth, discover_oauth_metadata, generate_pkce_pair,
     load_or_refresh_stored_token, refresh_oauth_token, register_oauth_client,
 };
-pub use mentions::{expand_special_at_mentions, has_special_at_mentions, is_safe_git_ref};
+pub use mentions::{
+    expand_special_at_mentions, expand_special_at_mentions_with_rules, has_special_at_mentions,
+    is_safe_git_ref,
+};
 pub use models::{
     BUILTIN_PROVIDERS, CacheWarmingMode, ModelInfo, ModelLoadStatus, ModelPricing, ProviderPreset,
     ReasoningEffort, ReasoningSummary, RequestOverrides, WireProtocol, completions_url,
@@ -149,7 +153,8 @@ pub use prompt::{
 };
 pub use sandbox::{
     LandlockPolicy, LinuxSandboxBackend, SandboxMode, SandboxedShellRunner,
-    build_linux_landlock_policy, expand_sandbox_path, is_sandbox_denial_output,
+    build_linux_landlock_policy, build_linux_landlock_policy_with_rules, expand_sandbox_path,
+    is_sandbox_denial_output,
 };
 pub use secrets::{
     MIN_MASKABLE_SECRET_LEN, PROVIDER_SECRET_ENV_VARS, SecretMasker, StreamingSecretMasker,

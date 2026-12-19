@@ -1897,6 +1897,8 @@ struct BgEntry {
     state: Arc<Mutex<BgProcessState>>,
     stop_tx: watch::Sender<BgStopSignal>,
     exited_rx: watch::Receiver<bool>,
+    /// OS process group ID for immediate synchronous cleanup on `stop_all()` / `Drop`.
+    pid: Option<u32>,
 }
 
 #[derive(Default)]
@@ -2048,6 +2050,7 @@ impl BackgroundProcessManager {
                     state: state.clone(),
                     stop_tx,
                     exited_rx,
+                    pid,
                 },
             );
             table.order.push_back(id.clone());
@@ -2465,6 +2468,30 @@ impl BackgroundProcessManager {
         out
     }
 
+    /// Returns up to `max_tail_bytes` of cleaned tail output for a single background job `id`
+    /// without cloning output buffers from other tracked jobs.
+    pub fn output_tail_for(&self, id: &str, max_tail_bytes: usize) -> Option<String> {
+        let state = {
+            let table = self.table.lock().ok()?;
+            table.entries.get(id)?.state.clone()
+        };
+        let g = state.lock().unwrap_or_else(|e| e.into_inner());
+        if max_tail_bytes == 0 || g.output.is_empty() {
+            return Some(String::new());
+        }
+        let skip = g.output.len().saturating_sub(max_tail_bytes);
+        let tail: Vec<u8> = g.output.iter().skip(skip).copied().collect();
+        let trim_prefix = skip > 0 || g.total_bytes > g.output.len();
+        let start = if trim_prefix {
+            trim_utf8_continuation_prefix(&tail)
+        } else {
+            0
+        };
+        Some(super::clean_ansi_and_cr(&String::from_utf8_lossy(
+            &tail[start..],
+        )))
+    }
+
     /// Lists all tracked background processes and their current status.
     pub fn list(&self) -> String {
         let table = self.table.lock().unwrap_or_else(|e| e.into_inner());
@@ -2487,14 +2514,31 @@ impl BackgroundProcessManager {
     }
 
     /// Stops all running background processes (called automatically on [`Drop`]).
+    /// Signals process groups synchronously before sending async kill notifications so lingering
+    /// children cannot race with worktree cleanup or Tokio runtime shutdown.
     pub fn stop_all(&self) {
-        let stop_txs: Vec<watch::Sender<BgStopSignal>> = {
+        let targets: Vec<(watch::Sender<BgStopSignal>, Option<u32>)> = {
             let Ok(table) = self.table.lock() else {
                 return;
             };
-            table.entries.values().map(|e| e.stop_tx.clone()).collect()
+            table
+                .entries
+                .values()
+                .map(|e| {
+                    let running = e
+                        .state
+                        .lock()
+                        .map(|g| g.exit_summary.is_none())
+                        .unwrap_or(true);
+                    (e.stop_tx.clone(), running.then_some(e.pid).flatten())
+                })
+                .collect()
         };
-        for stop_tx in stop_txs {
+        for (stop_tx, pid) in targets {
+            #[cfg(unix)]
+            terminate_process_group(pid);
+            #[cfg(not(unix))]
+            let _ = pid;
             send_stop_signal(&stop_tx, BgStopSignal::Kill);
         }
     }
@@ -2798,6 +2842,10 @@ pub async fn run_process_streaming(
     let mut group_guard = GroupGuard(pid);
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
+    let mut reaped_status: Option<std::process::ExitStatus> = None;
+    let mut exit_poll = tokio::time::interval(Duration::from_millis(250));
+    exit_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    exit_poll.tick().await;
 
     while !(out_done && err_done) {
         tokio::select! {
@@ -2809,6 +2857,35 @@ pub async fn run_process_streaming(
                 Ok(0) | Err(_) => err_done = true,
                 Ok(n) => capture.push_stream(OutputStream::Stderr, &err_buf[..n], &on_output),
             },
+            _ = exit_poll.tick() => {
+                #[cfg(unix)]
+                let child_exited = child_has_exited_unreaped(group_guard.0);
+                #[cfg(not(unix))]
+                let child_exited = if let Ok(Some(status)) = child.try_wait() {
+                    reaped_status = Some(status);
+                    group_guard.0 = None;
+                    true
+                } else {
+                    false
+                };
+                if child_exited {
+                    drain_and_reap_exited_child(
+                        &mut child,
+                        &mut stdout,
+                        &mut stderr,
+                        &mut out_buf,
+                        &mut err_buf,
+                        &mut out_done,
+                        &mut err_done,
+                        &mut capture,
+                        &on_output,
+                        &mut group_guard,
+                        &mut reaped_status,
+                    )
+                    .await;
+                    break;
+                }
+            }
             _ = &mut deadline => {
                 capture.flush_stream(&on_output);
                 kill_process_group_async(group_guard.0.take()).await;
@@ -2832,13 +2909,17 @@ pub async fn run_process_streaming(
         TimedOut,
         Cancelled,
     }
-    let wait_outcome = tokio::select! {
-        status = child.wait() => {
-            group_guard.0 = None;
-            WaitOutcome::Exited(status)
+    let wait_outcome = if let Some(status) = reaped_status {
+        WaitOutcome::Exited(Ok(status))
+    } else {
+        tokio::select! {
+            status = child.wait() => {
+                group_guard.0 = None;
+                WaitOutcome::Exited(status)
+            }
+            _ = &mut deadline => WaitOutcome::TimedOut,
+            _ = wait_cancelled(&mut cancel) => WaitOutcome::Cancelled,
         }
-        _ = &mut deadline => WaitOutcome::TimedOut,
-        _ = wait_cancelled(&mut cancel) => WaitOutcome::Cancelled,
     };
     let status = match wait_outcome {
         WaitOutcome::Exited(status) => status,

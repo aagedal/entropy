@@ -8,7 +8,7 @@ use serde_json::json;
 use super::{
     ActiveSubagent, AppState, BashCommandStatus, MAX_PERSISTED_CHECKPOINTS,
     MAX_SUBAGENT_STEP_OUTPUT_BYTES, Overlay, PendingApproval, SubagentStep, TrackedBashCommand,
-    TuiEvent, compute_approval_diff_preview, filtered_models, truncate_inline,
+    TuiEvent, compute_approval_diff_preview_with_rules, filtered_models, truncate_inline,
 };
 
 /// Maximum rolling live/retained output retained per tracked foreground bash command (64 KiB).
@@ -37,12 +37,29 @@ fn classify_bash_tool_result(text: &str) -> (BashCommandStatus, Option<String>) 
     {
         return (BashCommandStatus::Backgrounded, Some("backgrounded".into()));
     }
-    if trimmed.starts_with("Not run:") {
-        return (BashCommandStatus::Cancelled, Some("cancelled".into()));
+    if trimmed.starts_with("Not run:")
+        || trimmed.starts_with("The user declined")
+        || trimmed.starts_with("Skipped:")
+    {
+        let label = if trimmed.starts_with("The user declined") {
+            "declined"
+        } else if trimmed.starts_with("Skipped:") {
+            "skipped"
+        } else {
+            "cancelled"
+        };
+        return (BashCommandStatus::Cancelled, Some(label.into()));
     }
-    // Check trailing parenthesized exit status line emitted by `CommandOutput::format`.
+    // Check trailing parenthesized exit status line emitted by `CommandOutput::format`
+    // (skipping any trailing `[ctx: ...]` resource meter or `[sandbox] ...` footer lines).
     let mut exit_summary: Option<String> = None;
-    for line in trimmed.lines().rev().map(str::trim).filter(|l| !l.is_empty()).take(3) {
+    for line in trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("[ctx:") && !l.starts_with("[sandbox]"))
+        .take(3)
+    {
         if let Some(inner) = line.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
             let inner_t = inner.trim();
             let status_part = inner_t
@@ -243,8 +260,13 @@ impl AppState {
                     }
                 }
                 HarnessEvent::Approval { chat, call, name, arguments } if chat == self.chat.id => {
-                    let diff_preview =
-                        compute_approval_diff_preview(&self.workspace_root, &name, &arguments);
+                    let path_rules = self.config.permissions.path_boundary_rules();
+                    let diff_preview = compute_approval_diff_preview_with_rules(
+                        &self.workspace_root,
+                        &name,
+                        &arguments,
+                        Some(&path_rules),
+                    );
                     self.pending_approval = Some(PendingApproval::new(
                         chat,
                         call,
@@ -918,9 +940,10 @@ impl AppState {
                             existing.text.push_str(trimmed);
                             self.set_toast(format!("Queued MCP prompt /{label}"));
                         } else {
+                            let images = std::mem::take(&mut self.pending_images);
                             self.queued_prompt = Some(super::QueuedPrompt {
                                 text: trimmed.to_string(),
-                                images: Vec::new(),
+                                images,
                             });
                             self.set_toast(format!("Running MCP prompt /{label}"));
                         }
@@ -930,6 +953,24 @@ impl AppState {
                             format!("MCP prompt `/{label}` failed: {err}"),
                             true,
                         );
+                    }
+                }
+            }
+            TuiEvent::SideChatFinished {
+                chat_id,
+                workspace_seq,
+                question,
+                result,
+            } => {
+                if chat_id != self.chat.id || workspace_seq != self.workspace_seq {
+                    return;
+                }
+                match result {
+                    Ok(answer) => {
+                        self.push_notice(format!("[btw] {question}\n\n{answer}"), false);
+                    }
+                    Err(err) => {
+                        self.push_notice(format!("[btw] Failed: {err}"), true);
                     }
                 }
             }
@@ -1445,9 +1486,19 @@ impl AppState {
 
     pub fn answer_approval(&mut self, allow: bool, auto_allow_rest: bool) {
         if let Some(pending) = self.pending_approval.take() {
-            let effective_auto = auto_allow_rest && !pending.is_sandbox_retry();
-            if allow && let Some(cmd) = self.bash_commands.get_mut(&pending.call) {
+            let is_retry = pending.is_sandbox_retry();
+            let effective_auto = auto_allow_rest && !is_retry;
+            let tracked_id = pending
+                .call
+                .strip_suffix(":unsandboxed")
+                .unwrap_or(&pending.call);
+            if allow && let Some(cmd) = self.bash_commands.get_mut(tracked_id) {
                 cmd.started_at = Instant::now();
+                if is_retry {
+                    cmd.output.clear();
+                    cmd.exit_summary = None;
+                    cmd.status = BashCommandStatus::Running;
+                }
             }
             let applied = self.sessions.answer_checked_with_overrides(
                 &pending.chat,

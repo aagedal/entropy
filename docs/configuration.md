@@ -100,6 +100,10 @@ sandbox_writable_paths = ["~/.cargo", "~/.npm"]
 [permissions]
 allow_commands = ["cargo test", "git status"]
 deny_commands = ["rm -rf"]
+hidden_paths = [".env", ".env.*", "secrets/"]
+write_protected_paths = ["tests/", ".github/workflows/", "CODEOWNERS"]
+default_allow_safe = true
+default_deny_dangerous = true
 ```
 
 - **macOS**: uses Seatbelt (`sandbox-exec`).
@@ -117,6 +121,7 @@ profile = "local"
 max_steps = 12
 max_tokens = 196608      # optional cumulative token budget (0 disables)
 max_duration_secs = 180  # optional wall-clock seconds (0 disables)
+max_depth = 1            # 1..=2 (2 allows depth-1 sub-agents to fan out read-only child sub-agents)
 
 # Optional per-mode model pinning (Architect / Editor workflow)
 [modes]
@@ -126,6 +131,7 @@ build_profile = "local"
 # Optional context compaction tuning
 [compaction]
 buffer = "15%"           # headroom reserved before Stage 2 compaction
+max_tokens = 367000      # optional soft compaction token cap (0 disables 1M cloud soft cap)
 background = true        # async pre-compaction between Stage 1 and Stage 2
 
 # Optional advisor model for `/oracle <question>`
@@ -139,7 +145,7 @@ enabled = false          # set true to enable by default
 provider = "duckduckgo"  # duckduckgo | searxng | firecrawl | kagi | brave | tavily | exa
 ```
 
-Additional top-level options: `edit_mode` (`"replace"` | `"hashline"`), `minimal_context` (`true`/`false`, also supported per `[profiles.<name>]`), `resource_meter` (`true`/`false`, defaults to `true` — appends a compact `[ctx: ...]` footer to the final tool result of each step with zero KV-cache impact), `max_bash_timeout_secs` (default `600`, clamped `1..=3600`), `persistent_shell` (`true`/`false`), `web_fetch` (`true`/`false`), `auto_update_check` (`true`/`false`), `macos_option_shortcuts` (`true`/`false`), and `max_conversation_width` (columns; defaults to `120`, set `0` for unbounded full width).
+Additional top-level options: `edit_mode` (`"replace"` | `"hashline"`), `minimal_context` (`true`/`false`, also supported per `[profiles.<name>]`), `resource_meter` (`true`/`false`, defaults to `true` — appends a compact `[ctx: ...]` footer to the final tool result of each step with zero KV-cache impact), `max_bash_timeout_secs` (default `600`, clamped `1..=3600`), `idle_background_secs` (default `15`; `0` disables), `foreground_background_secs` (default `30`; `0` disables early promotion), `persistent_shell` (`true`/`false`), `auto_load_skills` (`true`/`false`, defaults to `false`), `git_checkpoints` (`true`/`false`, defaults to `false`), `done_check` (`"auto"` | `"off"` | shell command), `post_edit_check_timeout_secs` (default `15`), `web_fetch` (`true`/`false`), `show_thinking` (`true`/`false`), `expand_tools` (`true`/`false`), `theme` (preset name or custom theme slug), `auto_update_check` (`true`/`false`), `macos_option_shortcuts` (`true`/`false`), and `max_conversation_width` (columns; defaults to `120`, set `0` for unbounded full width).
 
 ---
 

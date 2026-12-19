@@ -1095,9 +1095,14 @@ pub(crate) fn short_http_client() -> reqwest::Client {
 }
 
 /// Returns `http_client()` (which enforces `endpoint.effective_idle_timeout()` per phase) when the
-/// user explicitly configured `stream_idle_timeout_secs`, otherwise `short_http_client()` (60s cap).
+/// user explicitly configured `stream_idle_timeout_secs` or when the endpoint's effective idle
+/// timeout exceeds 60s (e.g. local/reasoning models), otherwise `short_http_client()` (60s cap).
 pub(crate) fn short_http_client_for_endpoint(endpoint: &ModelEndpoint) -> reqwest::Client {
-    if endpoint.stream_idle_timeout_secs.is_some() {
+    let eff = endpoint.effective_idle_timeout();
+    if endpoint.stream_idle_timeout_secs.is_some()
+        || eff.is_zero()
+        || eff > Duration::from_secs(60)
+    {
         http_client()
     } else {
         short_http_client()

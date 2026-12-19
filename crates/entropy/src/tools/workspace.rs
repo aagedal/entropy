@@ -545,8 +545,13 @@ impl PathResolver {
         if self.path_rules.hidden_paths.is_empty() {
             return false;
         }
-        let roots = self.roots();
-        self.path_rules.is_hidden(path, &roots)
+        if self.folders.len() == 1 {
+            return self
+                .path_rules
+                .is_hidden_for_paths(path, std::slice::from_ref(&self.folders[0].path));
+        }
+        let roots: Vec<&Path> = self.folders.iter().map(|f| f.path.as_path()).collect();
+        self.path_rules.is_hidden_for_paths(path, &roots)
     }
 
     fn is_hidden_lsp_path(&self, path: &Path) -> bool {
@@ -754,6 +759,9 @@ pub struct Workspace {
     /// Lazily cached tool schemas so every tool call can reuse parameter schemas without
     /// rebuilding the full OpenAI tool definitions JSON array.
     cached_defs: OnceLock<Vec<Value>>,
+    /// Call IDs of sandboxed `bash` runs that failed due to OS sandbox restrictions, tracked
+    /// structurally so stdout cannot spoof one-shot `bash:unsandboxed` retry prompts.
+    sandbox_denied_calls: Mutex<HashSet<String>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -810,6 +818,7 @@ impl Workspace {
             bash_only: false,
             max_bash_timeout: MAX_TIMEOUT,
             cached_defs: OnceLock::new(),
+            sandbox_denied_calls: Mutex::new(HashSet::new()),
         })
     }
 
@@ -943,6 +952,27 @@ impl Workspace {
     /// Returns `true` when an unsandboxed fallback runner is configured for explicit one-shot retry.
     pub fn can_retry_bash_unsandboxed(&self) -> bool {
         self.unsandboxed_runner.is_some()
+    }
+
+    /// Consumes and returns whether the sandboxed `bash` execution for `call_id` failed due to OS
+    /// sandbox restrictions. Tracked structurally rather than by scanning stdout text.
+    pub(crate) fn take_sandbox_denied_for_call(&self, call_id: &str) -> bool {
+        if call_id.is_empty() {
+            return false;
+        }
+        self.sandbox_denied_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(call_id)
+    }
+
+    /// Returns the workspace's configured [`crate::path_rules::PathBoundaryRules`].
+    pub fn path_rules(&self) -> &crate::path_rules::PathBoundaryRules {
+        &self.resolver.path_rules
+    }
+
+    pub(crate) fn background_processes_arc(&self) -> Arc<BackgroundProcessManager> {
+        Arc::clone(&self.background_processes)
     }
 
     /// Grants strictly read-only `read` access to specific files outside the workspace folders
@@ -1387,7 +1417,10 @@ impl Workspace {
             }
             "write" if self.edits => self.write(&args).await,
             "edit" if self.edits => self.edit(&args).await,
-            "bash" if self.runner.is_some() => self.bash(&args, cancel.clone(), on_output).await,
+            "bash" if self.runner.is_some() => {
+                self.bash_for_call(call_id, &args, cancel.clone(), on_output)
+                    .await
+            }
             _ => Err(format!("there is no tool called `{name}` here")),
         };
         match result {
@@ -1496,7 +1529,10 @@ impl Workspace {
             Ok(Value::Object(map)) => Value::Object(map),
             _ => return format!("Error: the arguments aren't a JSON object: {}", clip(arguments, 200)),
         };
-        match self.bash_with_runner(runner, &args, cancel, on_output).await {
+        match self
+            .bash_with_runner(None, runner, &args, cancel, on_output)
+            .await
+        {
             Ok(mut text) => {
                 if let Some(cap) = max_inline_chars {
                     let cap = super::effective_tool_inline_cap("bash", cap);
@@ -2115,6 +2151,7 @@ impl Workspace {
                 Some(&pattern),
                 None,
                 &allowed_roots,
+                Some(&resolver.path_rules),
                 Some(cancel.clone()),
             )? {
                 if resolver.is_hidden(&wf.display_path) || resolver.is_hidden(wf.open_path()) {
@@ -2240,6 +2277,7 @@ impl Workspace {
                     include.as_deref(),
                     exclude.as_deref(),
                     &allowed_roots,
+                    Some(&resolver.path_rules),
                     Some(cancel.clone()),
                 )?)
             };
@@ -2521,17 +2559,30 @@ impl Workspace {
                 .await
             {
                 Ok(Some(mut symbols)) => {
-                    symbols.retain(|s| !self.resolver.is_hidden_lsp_path(&s.path));
-                    if symbols.is_empty() {
-                        return Ok(format!("No workspace symbols matching `{query}`."));
-                    }
-                    let count = symbols.len();
                     let root = self.main().to_path_buf();
-                    let body = tokio::task::spawn_blocking(move || {
-                        crate::lsp::format_lsp_workspace_symbols(&root, &symbols, byte_budget)
+                    let resolver = Arc::clone(&self.resolver);
+                    let (count, body) = tokio::task::spawn_blocking(move || {
+                        if !resolver.path_rules.hidden_paths.is_empty() {
+                            let mut hidden_cache: HashMap<PathBuf, bool> = HashMap::new();
+                            symbols.retain(|s| {
+                                !*hidden_cache
+                                    .entry(s.path.clone())
+                                    .or_insert_with(|| resolver.is_hidden_lsp_path(&s.path))
+                            });
+                        }
+                        if symbols.is_empty() {
+                            return (0, String::new());
+                        }
+                        let count = symbols.len();
+                        let body =
+                            crate::lsp::format_lsp_workspace_symbols(&root, &symbols, byte_budget);
+                        (count, body)
                     })
                     .await
                     .unwrap_or_default();
+                    if count == 0 {
+                        return Ok(format!("No workspace symbols matching `{query}`."));
+                    }
                     Ok(format!(
                         "[workspace_symbol `{query}` — {count} match{}]\n{body}",
                         if count == 1 { "" } else { "es" }
@@ -2683,19 +2734,31 @@ impl Workspace {
         match op.as_str() {
             "definition" | "def" => match lsp.definition_checked(&path, resolved_line, resolved_col, cancel).await {
                 Ok(Some(mut locs)) => {
-                    locs.retain(|l| !self.resolver.is_hidden_lsp_path(Path::new(&l.path)));
-                    if locs.is_empty() {
+                    let root = self.main().to_path_buf();
+                    let resolver = Arc::clone(&self.resolver);
+                    let (loc_count, body) = tokio::task::spawn_blocking(move || {
+                        if !resolver.path_rules.hidden_paths.is_empty() {
+                            let mut hidden_cache: HashMap<String, bool> = HashMap::new();
+                            locs.retain(|l| {
+                                !*hidden_cache
+                                    .entry(l.path.clone())
+                                    .or_insert_with(|| resolver.is_hidden_lsp_path(Path::new(&l.path)))
+                            });
+                        }
+                        if locs.is_empty() {
+                            return (0, String::new());
+                        }
+                        let loc_count = locs.len();
+                        let body = crate::lsp::format_lsp_locations(&root, &locs, byte_budget);
+                        (loc_count, body)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    if loc_count == 0 {
                         return Ok(format!(
                             "No definition found at {shown}:{resolved_line}:{resolved_col}."
                         ));
                     }
-                    let loc_count = locs.len();
-                    let root = self.main().to_path_buf();
-                    let body = tokio::task::spawn_blocking(move || {
-                        crate::lsp::format_lsp_locations(&root, &locs, byte_budget)
-                    })
-                    .await
-                    .unwrap_or_default();
                     Ok(format!(
                         "[{shown}:{resolved_line}:{resolved_col} — definition ({loc_count} location{})]\n{body}",
                         if loc_count == 1 { "" } else { "s" }
@@ -2706,19 +2769,31 @@ impl Workspace {
             },
             "references" | "refs" => match lsp.references_checked(&path, resolved_line, resolved_col, true, cancel).await {
                 Ok(Some(mut locs)) => {
-                    locs.retain(|l| !self.resolver.is_hidden_lsp_path(Path::new(&l.path)));
-                    if locs.is_empty() {
+                    let root = self.main().to_path_buf();
+                    let resolver = Arc::clone(&self.resolver);
+                    let (loc_count, body) = tokio::task::spawn_blocking(move || {
+                        if !resolver.path_rules.hidden_paths.is_empty() {
+                            let mut hidden_cache: HashMap<String, bool> = HashMap::new();
+                            locs.retain(|l| {
+                                !*hidden_cache
+                                    .entry(l.path.clone())
+                                    .or_insert_with(|| resolver.is_hidden_lsp_path(Path::new(&l.path)))
+                            });
+                        }
+                        if locs.is_empty() {
+                            return (0, String::new());
+                        }
+                        let loc_count = locs.len();
+                        let body = crate::lsp::format_lsp_locations(&root, &locs, byte_budget);
+                        (loc_count, body)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    if loc_count == 0 {
                         return Ok(format!(
                             "No references found at {shown}:{resolved_line}:{resolved_col}."
                         ));
                     }
-                    let loc_count = locs.len();
-                    let root = self.main().to_path_buf();
-                    let body = tokio::task::spawn_blocking(move || {
-                        crate::lsp::format_lsp_locations(&root, &locs, byte_budget)
-                    })
-                    .await
-                    .unwrap_or_default();
                     Ok(format!(
                         "[{shown}:{resolved_line}:{resolved_col} — references ({loc_count} location{})]\n{body}",
                         if loc_count == 1 { "" } else { "s" }
@@ -3512,8 +3587,9 @@ impl Workspace {
         Ok(summary)
     }
 
-    async fn bash(
+    async fn bash_for_call(
         &self,
+        call_id: &str,
         args: &Value,
         cancel: watch::Receiver<bool>,
         on_output: Option<OutputCallback>,
@@ -3522,11 +3598,20 @@ impl Workspace {
             .runner
             .as_ref()
             .ok_or("commands are turned off for this project")?;
-        self.bash_with_runner(runner, args, cancel, on_output).await
+        let tracked_id = (!call_id.is_empty()).then_some(call_id);
+        if let Some(id) = tracked_id {
+            self.sandbox_denied_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+        }
+        self.bash_with_runner(tracked_id, runner, args, cancel, on_output)
+            .await
     }
 
     async fn bash_with_runner(
         &self,
+        call_id: Option<&str>,
         runner: &Arc<dyn CommandRunner>,
         args: &Value,
         cancel: watch::Receiver<bool>,
@@ -3541,11 +3626,13 @@ impl Workspace {
         {
             if bg.eq_ignore_ascii_case("list") {
                 self.flush_finished_bg_git_snapshots().await;
+                self.refresh_tracked_after_bash().await;
                 return Ok(self.background_processes.list());
             } else if let Some(id) = bg.strip_prefix("output:").map(str::trim).filter(|s| !s.is_empty()) {
                 let res = self.background_processes.output(id);
                 if self.background_processes.is_finished(id) {
                     self.flush_bg_git_snapshot(id).await;
+                    self.refresh_tracked_after_bash().await;
                 }
                 return res;
             } else if let Some(id) = bg.strip_prefix("wait:").map(str::trim).filter(|s| !s.is_empty()) {
@@ -3559,11 +3646,13 @@ impl Workspace {
                     .await;
                 if self.background_processes.is_finished(id) {
                     self.flush_bg_git_snapshot(id).await;
+                    self.refresh_tracked_after_bash().await;
                 }
                 return res;
             } else if let Some(id) = bg.strip_prefix("stop:").map(str::trim).filter(|s| !s.is_empty()) {
                 let res = self.background_processes.stop(id).await;
                 self.flush_bg_git_snapshot(id).await;
+                self.refresh_tracked_after_bash().await;
                 return res;
             } else {
                 return Err(format!(
@@ -3635,19 +3724,26 @@ impl Workspace {
             .unwrap_or(DEFAULT_TIMEOUT)
             .clamp(1, self.max_bash_timeout);
         let timeout_dur = Duration::from_secs(timeout);
-        if explicit_timeout.is_none()
-            && (self.foreground_background_timeout.is_some()
-                || self.idle_background_timeout.is_some())
+        // Always route foreground `bash` calls through `run_streaming_or_background_with_policy`
+        // so interactive user promotion (`b` in Commands inspector) works even with explicit
+        // `timeout` or disabled auto-backgrounding timeouts.
         {
-            let promote_on_timeout = self.foreground_background_timeout.is_some();
-            let fg_window = self
-                .foreground_background_timeout
-                .map(|d| d.min(timeout_dur))
-                .unwrap_or(timeout_dur);
-            let idle_timeout = self
-                .idle_background_timeout
-                .filter(|d| *d < fg_window)
-                .unwrap_or(Duration::ZERO);
+            let promote_on_timeout =
+                explicit_timeout.is_none() && self.foreground_background_timeout.is_some();
+            let fg_window = if explicit_timeout.is_none() {
+                self.foreground_background_timeout
+                    .map(|d| d.min(timeout_dur))
+                    .unwrap_or(timeout_dur)
+            } else {
+                timeout_dur
+            };
+            let idle_timeout = if explicit_timeout.is_none() {
+                self.idle_background_timeout
+                    .filter(|d| *d < fg_window)
+                    .unwrap_or(Duration::ZERO)
+            } else {
+                Duration::ZERO
+            };
             let outcome = runner
                 .run_streaming_or_background_with_policy(
                     &effective_command,
@@ -3671,11 +3767,17 @@ impl Workspace {
                         && super::bash_output_has_failure_footer(&formatted)
                         && crate::sandbox::is_sandbox_denial_output(&formatted)
                     {
+                        if let Some(id) = call_id {
+                            self.sandbox_denied_calls
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(id.to_string());
+                        }
                         formatted.push_str(
                             "\n[sandbox] Command failed due to OS sandbox restrictions (writes are limited to workspace/temp and sensitive/hidden paths are blocked). Do not retry the same command in a loop; explain what outside access is needed so the user can explicitly grant or run it outside the sandbox.",
                         );
                     }
-                    return Ok(formatted);
+                    Ok(formatted)
                 }
                 Ok(ForegroundOutcome::AutoBackgrounded {
                     bg_id,
@@ -3728,7 +3830,7 @@ impl Workspace {
                         msg.push_str("\n\nPartial output captured so far:\n");
                         msg.push_str(&clip(trimmed, 4_000));
                     }
-                    return Ok(msg);
+                    Ok(msg)
                 }
                 Ok(ForegroundOutcome::AutoBackgroundedOnTimeout {
                     bg_id,
@@ -3774,7 +3876,7 @@ impl Workspace {
                         msg.push_str("\n\nPartial output captured so far:\n");
                         msg.push_str(&clip(trimmed, 4_000));
                     }
-                    return Ok(msg);
+                    Ok(msg)
                 }
                 Ok(ForegroundOutcome::UserBackgrounded {
                     bg_id,
@@ -3804,36 +3906,17 @@ impl Workspace {
                         msg.push_str("\n\nPartial output captured so far:\n");
                         msg.push_str(&clip(trimmed, 4_000));
                     }
-                    return Ok(msg);
+                    Ok(msg)
                 }
                 Err(err) => {
                     if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
                         record_git_bash_changes(self.main(), snap, ckpt).await;
                     }
                     self.refresh_tracked_after_bash().await;
-                    return Err(err);
+                    Err(err)
                 }
             }
         }
-        let res = runner
-            .run_streaming(&effective_command, timeout_dur, cancel, on_output)
-            .await;
-        if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
-            record_git_bash_changes(self.main(), snap, ckpt).await;
-        }
-        self.refresh_tracked_after_bash().await;
-        let mut output = res?;
-        output.output = super::compact_command_output(&output.output);
-        let mut formatted = output.format();
-        if runner.is_sandboxed()
-            && super::bash_output_has_failure_footer(&formatted)
-            && crate::sandbox::is_sandbox_denial_output(&formatted)
-        {
-            formatted.push_str(
-                "\n[sandbox] Command failed due to OS sandbox restrictions (writes are limited to workspace/temp and sensitive/hidden paths are blocked). Do not retry the same command in a loop; explain what outside access is needed so the user can explicitly grant or run it outside the sandbox.",
-            );
-        }
-        Ok(formatted)
     }
 
     async fn refresh_tracked_after_bash(&self) {
@@ -4949,8 +5032,14 @@ fn outline_dir(
         return Err("outline cancelled".into());
     }
     let allowed_roots: Vec<PathBuf> = resolver.folders.iter().map(|f| f.path.clone()).collect();
-    let mut files: Vec<WalkedFile> =
-        walk_files_in_workspace(dir, None, None, &allowed_roots, Some(cancel.clone()))?
+    let mut files: Vec<WalkedFile> = walk_files_in_workspace(
+        dir,
+        None,
+        None,
+        &allowed_roots,
+        Some(&resolver.path_rules),
+        Some(cancel.clone()),
+    )?
             .filter(|wf| {
                 !resolver.is_hidden(&wf.display_path)
                     && !resolver.is_hidden(wf.open_path())
@@ -5145,6 +5234,7 @@ fn walk_files_in_workspace(
     include: Option<&str>,
     exclude: Option<&str>,
     allowed_roots: &[PathBuf],
+    path_rules: Option<&crate::path_rules::PathBoundaryRules>,
     cancel: Option<watch::Receiver<bool>>,
 ) -> Result<impl Iterator<Item = WalkedFile>, String> {
     let ws_root = allowed_roots.first().cloned().unwrap_or_else(|| root.to_path_buf());
@@ -5182,6 +5272,10 @@ fn walk_files_in_workspace(
     };
     let root_for_filter = root.to_path_buf();
     let ws_root_for_filter = ws_root.clone();
+    let hidden_rules_for_filter = path_rules
+        .filter(|r| !r.hidden_paths.is_empty())
+        .cloned();
+    let allowed_roots_for_filter = allowed_roots.to_vec();
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .hidden(false)
@@ -5196,6 +5290,11 @@ fn walk_files_in_workspace(
                     name,
                     ".git" | "node_modules" | "target" | ".venv" | "venv" | "__pycache__" | "DerivedData" | ".build" | ".next"
                 )
+            {
+                return false;
+            }
+            if let Some(rules) = &hidden_rules_for_filter
+                && rules.is_hidden(e.path(), &allowed_roots_for_filter)
             {
                 return false;
             }
