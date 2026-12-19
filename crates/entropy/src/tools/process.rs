@@ -2873,6 +2873,7 @@ pub async fn run_process_streaming(
 /// Drains any remaining buffered bytes from an already-exited direct child's pipes for up to
 /// 50ms, kills any orphaned grandchildren keeping stdout/stderr open, and reaps the zombie.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(unix), allow(unused_variables))]
 async fn drain_and_reap_exited_child(
     child: &mut tokio::process::Child,
     stdout: &mut tokio::process::ChildStdout,

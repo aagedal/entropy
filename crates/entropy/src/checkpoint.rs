@@ -545,6 +545,7 @@ pub fn restore_git_tree_snapshot(repo_root: &Path, tree_oid: &str) -> anyhow::Re
             #[cfg(windows)]
             if meta.permissions().readonly() {
                 let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
                 let _ = std::fs::set_permissions(&path, perms);
             }
