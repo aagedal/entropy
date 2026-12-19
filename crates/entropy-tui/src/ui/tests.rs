@@ -1438,6 +1438,8 @@ fn transcript_search_auto_jumps_to_first_match_and_highlights_substring_only() {
     use ratatui::style::Color;
     use tokio::sync::mpsc;
 
+    let _theme_guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     // 1. Substring highlighter preserves surrounding span styling while popping only the match.
     let styled_line = Line::from(vec![
         Span::styled("fn ", Style::default().fg(Color::Magenta)),
