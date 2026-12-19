@@ -52,7 +52,8 @@ pub struct ProfileConfig {
     /// `"deepseek"`, `"groq"`, `"ollama"`, `"llama-server"`, `"superviser"`, `"unsloth"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    /// Optional wire protocol override (`"openai-completions"`, `"anthropic-messages"`, `"openai-responses"`).
+    /// Optional wire protocol override (`"openai-completions"`, `"anthropic-messages"`,
+    /// `"openai-responses"`, `"google-genai"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire: Option<WireProtocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,7 +67,7 @@ pub struct ProfileConfig {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
-    /// Reasoning / thinking budget (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`).
+    /// Reasoning / thinking budget (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Optional reasoning effort override used only on the first inference request of a turn.
@@ -831,7 +832,8 @@ pub struct EntropyConfig {
     /// Active built-in provider preset (e.g. `"openai"`, `"anthropic"`, `"openrouter"`, `"gemini"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    /// Optional wire protocol override (`"openai-completions"`, `"anthropic-messages"`, `"openai-responses"`).
+    /// Optional wire protocol override (`"openai-completions"`, `"anthropic-messages"`,
+    /// `"openai-responses"`, `"google-genai"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire: Option<WireProtocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -845,7 +847,7 @@ pub struct EntropyConfig {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
-    /// Reasoning / thinking budget (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`).
+    /// Reasoning / thinking budget (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Optional reasoning effort override used only on the first inference request of a turn.
@@ -900,7 +902,7 @@ pub struct EntropyConfig {
     /// Optional frontier advisor settings (`[oracle]` for `/oracle` consultations).
     #[serde(default, skip_serializing_if = "OracleConfig::is_empty")]
     pub oracle: OracleConfig,
-    /// Context compaction settings (`[compaction]`: `buffer` and `background`).
+    /// Context compaction settings (`[compaction]`: `buffer`, `max_tokens`, and `background`).
     #[serde(default, skip_serializing_if = "CompactionConfig::is_empty")]
     pub compaction: CompactionConfig,
     /// `"commands"`, `"everything"`, or `"never"`.
@@ -963,13 +965,13 @@ pub struct EntropyConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_fetch: Option<bool>,
     /// Opt-in built-in `web_search` tool (`[web_search]`: disabled by default; supports
-    /// `duckduckgo`, `searxng`, `firecrawl`, `brave`, `tavily`, and `exa`).
+    /// `duckduckgo`, `searxng`, `firecrawl`, `kagi`, `brave`, `tavily`, and `exa`).
     #[serde(default, skip_serializing_if = "WebSearchConfig::is_empty")]
     pub web_search: WebSearchConfig,
     /// Named local or cloud API profiles (`[profiles.<name>]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, ProfileConfig>,
-    /// Named stdio MCP servers (`[mcp.<name>]`).
+    /// Named stdio and Streamable HTTP (+ optional OAuth) MCP servers (`[mcp.<name>]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp: BTreeMap<String, McpServerConfig>,
     /// Named stdio LSP diagnostics servers (`[lsp.<name>]`).
@@ -978,7 +980,8 @@ pub struct EntropyConfig {
     /// Custom user-defined tools (`[[tools]]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<CustomToolConfig>,
-    /// Lifecycle hooks (`[[hooks]]`: `pre-tool`, `post-edit`, `post-tool`, `stop`, `post-turn`).
+    /// Lifecycle hooks (`[[hooks]]`: `session-start`, `user-prompt`, `pre-tool`, `post-edit`,
+    /// `post-tool`, `pre-compact`, `stop`, `post-turn`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookConfig>,
     /// Optional dedicated model/profile routing for read-only sub-agents (`[subagent]`).

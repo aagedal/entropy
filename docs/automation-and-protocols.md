@@ -25,8 +25,8 @@ entropy --rpc --profile local
 Exposes a cursor-resumable `EventLog` over stdin/stdout JSON-lines with:
 - Sequenced streaming events, token/latency/cost telemetry, and `replay` from a cursor.
 - Mid-turn `steer` / `follow_up` and interactive tool `approve`.
-- Session lifecycle: `continue`, `fork`, `rewind`, `delete_session`, `undo`, `redo`, `compact`.
-- Runtime controls: `set_mode`, `set_model`, `set_approvals`, `set_sandbox`, `context`, `messages`, `skills`.
+- Session lifecycle: `new`, `switch`, `sessions`, `continue`, `fork`, `rewind`, `delete_session`, `undo`, `redo`, `compact`, `clear_context`, `side_chat`, `stop`, `quit`.
+- Runtime controls: `config`, `set_mode`, `set_model`, `set_approvals`, `set_sandbox`, `context`, `messages`, `skills`.
 - Worktree patches (`patches`, `apply_patch`, `discard_patch`) and MCP inspection (`mcp_*` status, resources, prompts).
 
 ---
@@ -42,7 +42,7 @@ Native **ACP v1** JSON-RPC 2.0 stdio server for **Zed**, **T3 Code**, **Neovim**
 - Full session lifecycle (`session/new`, `session/list`, `session/load` with tool-call replay, `session/resume`, `session/fork`, `session/cancel`).
 - Live configuration (`session/set_mode`, `session/set_model`, `session/set_config_option` for `mode`, `model`, `thought_level`, `approvals`, `sandbox`).
 - Streaming `session/update` with file `locations`, structured `diff` blocks, `usage_update`, and reverse `session/request_permission` with inline diff previews.
-- Mid-turn steering via `session/prompt` `_meta.steer: true`, plus slash commands (`/review`, `/compact`, `/context`, `/undo`, `/redo`, `/continue`, `/patches`, `/apply-patch`, `/discard-patch`, `/plan`, `/build`, and discovered `SKILL.md` commands).
+- Mid-turn steering via `session/prompt` `_meta.steer: true`, plus slash commands (`/doctor`, `/btw`, `/clear`, `/review`, `/compact`, `/context`, `/undo`, `/redo`, `/continue`, `/patches`, `/apply-patch`, `/discard-patch`, `/plan`, `/build`, and discovered `SKILL.md` commands).
 
 ---
 

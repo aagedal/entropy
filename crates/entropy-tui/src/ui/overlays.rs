@@ -1526,9 +1526,10 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
                 (ALT_ENTER_LABEL, "Queue follow-up message (runs after current turn completes)"),
                 ("Esc / Ctrl+C", "Stop turn (restores prompt to edit if no edits yet) · cancel queued"),
                 ("y / p / P / v", "Allow · session prefix · save prefix · view full command/diff"),
-                ("a / n / f", "Auto-allow session · deny · deny with follow-up feedback"),
+                ("a / n / f / ?", "Auto-allow session · deny · deny with feedback · explain bash cmd"),
                 ("Ctrl+A", subagents_desc.as_str()),
                 ("Ctrl+B / F6", "Expand ongoing & recent bash commands (full command + live output)"),
+                ("F7", "Collapse / restore docked right-hand Sub-agents & Commands sidebars"),
             ],
         ),
         (
@@ -1550,6 +1551,7 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
             "Composer & Quick Prefixes",
             &[
                 ("Shift+Enter / ^J", "Insert newline (or trailing `\\` + Enter; Up/Down moves rows then history)"),
+                ("Alt+Up / Alt+S", "Pop queued prompt · stash/pop draft"),
                 (ALT_ARROWS_LABEL, "Jump backward / forward by word (also Ctrl+← / Ctrl+→)"),
                 ("Ctrl+W / Alt+D", "Delete previous / next word (also Ctrl+Backspace, Ctrl+K, Ctrl+U)"),
                 ("Ctrl+Z / Ctrl+Y", "Undo / redo composer edits (recovers accidental Esc clear + pastes)"),

@@ -4,8 +4,8 @@
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-/// Opens `path` for reading without blocking on FIFOs (`O_NONBLOCK` on Unix), verifies via
-/// `fstat` that the opened descriptor is a regular file, and clears `O_NONBLOCK`.
+/// Opens `path` for reading without blocking on FIFOs (`O_NONBLOCK` on Unix) and verifies via
+/// `fstat` that the opened descriptor is a regular file.
 ///
 /// When `nofollow` is `true`, `O_NOFOLLOW` is also set on Unix so the final path component cannot
 /// be swapped for a symlink between validation and open.

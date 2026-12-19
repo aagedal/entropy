@@ -1493,7 +1493,7 @@ where
                                 write_err(
                                     &writer,
                                     req_id,
-                                    format!("unknown think level `{t}` (use auto|off|low|medium|high)"),
+                                    format!("unknown think level `{t}` (use auto|off|low|medium|high|xhigh)"),
                                 )
                                 .await;
                                 continue;

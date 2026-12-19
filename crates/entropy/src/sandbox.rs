@@ -793,7 +793,7 @@ fn warn_landlock_limitations_once(mode: SandboxMode, abi_version: u32, has_path_
 
 /// IPC, GUI, and terminal-control environment variables unconditionally stripped from
 /// sandboxed child processes.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 const SANDBOX_IPC_ENV_VARS: &[&str] = &[
     "SSH_AUTH_SOCK",
     "DOCKER_HOST",
@@ -823,25 +823,7 @@ fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn is_sensitive_sandbox_env_var(key: &str) -> bool {
-    const EXACT: &[&str] = &[
-        "SSH_AUTH_SOCK",
-        "DOCKER_HOST",
-        "GPG_AGENT_INFO",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "TMUX",
-        "OSC7577_TOKEN",
-        "DISPLAY",
-        "WAYLAND_DISPLAY",
-        "XAUTHORITY",
-        "XDG_RUNTIME_DIR",
-        "STY",
-        "KITTY_LISTEN_ON",
-        "WEZTERM_UNIX_SOCKET",
-        "NVIM",
-        "NVIM_LISTEN_ADDRESS",
-        "SWAYSOCK",
-        "I3SOCK",
-        "HYPRLAND_INSTANCE_SIGNATURE",
+    const EXACT_EXTRA: &[&str] = &[
         "PGPASSWORD",
         "MYSQL_PWD",
         "DATABASE_URL",
@@ -872,7 +854,10 @@ fn is_sensitive_sandbox_env_var(key: &str) -> bool {
         "_URI",
         "_DSN",
     ];
-    EXACT.iter().any(|&v| key.eq_ignore_ascii_case(v))
+    SANDBOX_IPC_ENV_VARS
+        .iter()
+        .chain(EXACT_EXTRA.iter())
+        .any(|&v| key.eq_ignore_ascii_case(v))
         || SUFFIXES
             .iter()
             .any(|&sfx| ends_with_ignore_ascii_case(key, sfx))

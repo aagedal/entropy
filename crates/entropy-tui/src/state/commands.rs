@@ -2536,7 +2536,7 @@ impl AppState {
                         );
                     } else {
                         self.push_notice(
-                            "Usage: `/think first auto|off|low|medium|high|clear`.",
+                            "Usage: `/think first auto|off|low|medium|high|xhigh|clear`.",
                             true,
                         );
                     }
@@ -2575,7 +2575,7 @@ impl AppState {
                     );
                 } else {
                     self.push_notice(
-                        "Usage: `/think auto|off|low|medium|high`, `/think first <effort|clear>`, or `/think summary auto|concise|detailed|none`.",
+                        "Usage: `/think auto|off|low|medium|high|xhigh`, `/think first <effort|clear>`, or `/think summary auto|concise|detailed|none`.",
                         true,
                     );
                 }

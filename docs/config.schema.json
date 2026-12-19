@@ -37,7 +37,7 @@
     },
     "context_window": {
       "type": "integer",
-      "minimum": 4096,
+      "minimum": 1,
       "description": "Context window override in tokens."
     },
     "reasoning_effort": {
@@ -162,7 +162,9 @@
       "additionalProperties": false,
       "properties": {
         "allow_commands": { "type": "array", "items": { "type": "string" } },
+        "allow": { "type": "array", "items": { "type": "string" } },
         "deny_commands": { "type": "array", "items": { "type": "string" } },
+        "deny": { "type": "array", "items": { "type": "string" } },
         "hidden_paths": {
           "type": "array",
           "items": { "type": "string" },
@@ -207,7 +209,7 @@
         "api_key": { "type": "string" },
         "api_key_env": { "type": "string" },
         "model": { "type": "string" },
-        "context_window": { "type": "integer", "minimum": 4096 },
+        "context_window": { "type": "integer", "minimum": 1 },
         "reasoning_effort": {
           "type": "string",
           "enum": ["auto", "off", "low", "medium", "high", "xhigh"]
@@ -249,6 +251,7 @@
       "type": "object",
       "additionalProperties": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "provider": { "type": "string" },
           "wire": {
@@ -259,7 +262,7 @@
           "api_key": { "type": "string" },
           "api_key_env": { "type": "string" },
           "model": { "type": "string" },
-          "context_window": { "type": "integer", "minimum": 4096 },
+          "context_window": { "type": "integer", "minimum": 1 },
           "reasoning_effort": {
             "type": "string",
             "enum": ["auto", "off", "low", "medium", "high", "xhigh"]
@@ -285,6 +288,7 @@
       "type": "object",
       "additionalProperties": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "command": { "type": "string" },
           "args": { "type": "array", "items": { "type": "string" } },
@@ -319,6 +323,8 @@
       "type": "object",
       "additionalProperties": {
         "type": "object",
+        "additionalProperties": false,
+        "required": ["command"],
         "properties": {
           "command": { "type": "string" },
           "args": { "type": "array", "items": { "type": "string" } },
@@ -332,6 +338,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["name", "description", "command"],
         "properties": {
           "name": { "type": "string" },
@@ -346,6 +353,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["event", "command"],
         "properties": {
           "event": {
