@@ -362,9 +362,10 @@ pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
         return None;
     }
 
-    // Stage the entire working tree into the temporary index file.
+    // Stage the entire working tree into the temporary index file without line-ending translation
+    // so Windows `core.autocrlf=true` never corrupts LF/CRLF bytes on snapshot/restore.
     let add = Command::new("git")
-        .args(["add", "-A"])
+        .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "add", "-A"])
         .current_dir(repo_root)
         .env("GIT_INDEX_FILE", &tmp_index)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -520,7 +521,15 @@ pub fn restore_git_tree_snapshot(repo_root: &Path, tree_oid: &str) -> anyhow::Re
             );
         }
         let co = Command::new("git")
-            .args(["checkout-index", "-a", "-f"])
+            .args([
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.safecrlf=false",
+                "checkout-index",
+                "-a",
+                "-f",
+            ])
             .current_dir(repo_root)
             .env("GIT_INDEX_FILE", &tmp_index)
             .env("GIT_TERMINAL_PROMPT", "0")
