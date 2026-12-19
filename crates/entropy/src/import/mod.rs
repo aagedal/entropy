@@ -12,7 +12,8 @@ pub use skills::{
     SkillImportApplyResult, SkillImportOptions, SkillImportReport, SkillImportRunOutcome,
     SkillImportSource, TempGitClone, adapt_skill_for_entropy, apply_skill_imports,
     default_global_skill_dest, detect_adaptation_hints, discover_skill_imports,
-    discover_skill_imports_from_git, execute_skill_import, filter_skill_imports,
+    discover_skill_imports_from_git, discover_skill_imports_from_git_with_stripped_env,
+    execute_skill_import, execute_skill_import_with_stripped_env, filter_skill_imports,
     normalize_and_validate_git_url, parse_skill_import_args, project_skill_dest,
 };
 

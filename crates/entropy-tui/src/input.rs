@@ -4317,13 +4317,22 @@ pub(crate) fn dispatch_action(
             let root = state.workspace_root.clone();
             let ws_seq = state.workspace_seq;
             let home_dir = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+            let stripped_env = entropy::collect_config_secret_env_vars(&state.config);
             let endpoint = state
                 .connection
                 .is_ready()
                 .then(|| state.connection.endpoint());
             let tx = tx.clone();
             tokio::spawn(async move {
-                let res = entropy::execute_skill_import(options, root, home_dir, None, endpoint).await;
+                let res = entropy::execute_skill_import_with_stripped_env(
+                    options,
+                    root,
+                    home_dir,
+                    None,
+                    endpoint,
+                    &stripped_env,
+                )
+                .await;
                 let _ = tx.send(TuiEvent::SkillImportFinished {
                     seq: ws_seq,
                     result: res,
@@ -4343,6 +4352,7 @@ pub(crate) fn dispatch_action(
                 state.sandbox,
             );
             let root = state.workspace_root.clone();
+            let stripped_env = entropy::collect_config_secret_env_vars(&state.config);
             let tx = tx.clone();
             tokio::spawn(async move {
                 let tx_url = tx.clone();
@@ -4365,7 +4375,12 @@ pub(crate) fn dispatch_action(
                             ),
                             is_error: false,
                         });
-                        let mgr = entropy::McpManager::connect_all(&all_mcp, &root).await;
+                        let mgr = entropy::McpManager::connect_all_with_stripped_env(
+                            &all_mcp,
+                            &root,
+                            &stripped_env,
+                        )
+                        .await;
                         let _ = tx.send(TuiEvent::McpReady {
                             seq: mcp_seq,
                             manager: std::sync::Arc::new(mgr),

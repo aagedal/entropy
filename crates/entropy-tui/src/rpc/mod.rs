@@ -258,11 +258,17 @@ where
         };
     }
 
+    let stripped_env = entropy::collect_config_secret_env_vars(&cfg.config);
     let mut mcp_active_configs =
         crate::filter_allowed_mcp_servers(&cfg.config.mcp, cfg.capabilities, cfg.sandbox);
     let mut mcp_manager = if !mcp_active_configs.is_empty() {
         Some(Arc::new(
-            McpManager::connect_all(&mcp_active_configs, &cfg.workspace_root).await,
+            McpManager::connect_all_with_stripped_env(
+                &mcp_active_configs,
+                &cfg.workspace_root,
+                &stripped_env,
+            )
+            .await,
         ))
     } else {
         None
@@ -270,7 +276,8 @@ where
     let mut mcp_pending: Option<Arc<entropy::PendingMcpProvider>> = None;
     let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
     let lsp_manager = if lsp_auto || !cfg.config.lsp.is_empty() {
-        let mgr = LspManager::new(&cfg.workspace_root, cfg.config.lsp.clone(), lsp_auto);
+        let mgr = LspManager::new(&cfg.workspace_root, cfg.config.lsp.clone(), lsp_auto)
+            .with_stripped_env(stripped_env);
         mgr.is_active().then(|| Arc::new(mgr))
     } else {
         None
@@ -1996,6 +2003,7 @@ fn sync_rpc_mcp_manager(
     *active_configs = next.clone();
     if !next.is_empty() {
         let workspace_root = cfg.workspace_root.clone();
+        let stripped_env = entropy::collect_config_secret_env_vars(&cfg.config);
         let sync_gen = mcp_sync_gen.clone();
         let server_names: Vec<String> = next.keys().cloned().collect();
         let (mcp_watch_tx, mcp_watch_rx) = tokio::sync::watch::channel(None);
@@ -2007,7 +2015,7 @@ fn sync_rpc_mcp_manager(
         tokio::spawn(async move {
             let mgr = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                McpManager::connect_all(&next, &workspace_root),
+                McpManager::connect_all_with_stripped_env(&next, &workspace_root, &stripped_env),
             )
             .await
             .ok()

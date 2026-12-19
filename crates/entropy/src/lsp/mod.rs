@@ -423,10 +423,20 @@ impl LspClient {
         PositionEncoding::from_u8(self.shared.position_encoding.load(Ordering::Acquire))
     }
 
+    #[cfg(test)]
     async fn spawn(
         cfg: &LspServerConfig,
         workspace_root: &Path,
         raw_workspace_root: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        Self::spawn_with_stripped_env(cfg, workspace_root, raw_workspace_root, &[]).await
+    }
+
+    async fn spawn_with_stripped_env(
+        cfg: &LspServerConfig,
+        workspace_root: &Path,
+        raw_workspace_root: Option<&Path>,
+        extra_stripped_env: &[String],
     ) -> anyhow::Result<Self> {
         let mut cmd = Command::new(&cfg.command);
         cmd.args(&cfg.args)
@@ -440,7 +450,7 @@ impl LspClient {
         // Strip terminal Program Resume Protocol token and provider API keys before applying
         // explicit user-configured `[lsp.<name>.env]` overrides.
         cmd.env_remove("OSC7577_TOKEN");
-        crate::secrets::strip_provider_env(cmd.as_std_mut(), &[]);
+        crate::secrets::strip_provider_env(cmd.as_std_mut(), extra_stripped_env);
         for (k, v) in &cfg.env {
             cmd.env(k, v);
         }
@@ -1293,6 +1303,7 @@ pub struct LspManager {
     configured: BTreeMap<String, LspServerConfig>,
     auto_detect: bool,
     wait: Duration,
+    extra_stripped_env: Vec<String>,
     clients: Mutex<HashMap<String, Arc<LspClient>>>,
     spawn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     unavailable: Mutex<HashMap<String, tokio::time::Instant>>,
@@ -1335,6 +1346,7 @@ impl LspManager {
             configured,
             auto_detect,
             wait: DEFAULT_LSP_DIAGNOSTIC_WAIT,
+            extra_stripped_env: Vec::new(),
             clients: Mutex::new(HashMap::new()),
             spawn_locks: Mutex::new(HashMap::new()),
             unavailable: Mutex::new(HashMap::new()),
@@ -1345,6 +1357,18 @@ impl LspManager {
 
     pub fn with_wait(mut self, wait: Duration) -> Self {
         self.wait = wait;
+        self
+    }
+
+    /// Configures additional custom secret environment variable names to strip from spawned LSP
+    /// server child processes before applying explicit `[lsp.<name>.env]` overrides.
+    pub fn with_stripped_env(mut self, vars: impl IntoIterator<Item = String>) -> Self {
+        for var in vars {
+            let trimmed = var.trim();
+            if !trimmed.is_empty() && !self.extra_stripped_env.iter().any(|v| v == trimmed) {
+                self.extra_stripped_env.push(trimmed.to_string());
+            }
+        }
         self
     }
 
@@ -1575,10 +1599,11 @@ impl LspManager {
         {
             return None;
         }
-        match LspClient::spawn(
+        match LspClient::spawn_with_stripped_env(
             cfg,
             &self.canonical_workspace_root,
             self.raw_workspace_root.as_deref(),
+            &self.extra_stripped_env,
         )
         .await
         {

@@ -2642,9 +2642,12 @@ pub(crate) fn spawn_mcp_connect_with_pending(
         mcp_watch_rx,
     )));
     let root = state.workspace_root.clone();
+    let stripped_env = entropy::collect_config_secret_env_vars(&state.config);
     let tx = tx.clone();
     tokio::spawn(async move {
-        let mgr = Arc::new(McpManager::connect_all(&allowed_mcp, &root).await);
+        let mgr = Arc::new(
+            McpManager::connect_all_with_stripped_env(&allowed_mcp, &root, &stripped_env).await,
+        );
         let _ = mcp_watch_tx.send(Some(mgr.clone()));
         let _ = tx.send(TuiEvent::McpReady {
             seq: mcp_seq,

@@ -2462,7 +2462,8 @@ impl AppState {
         let has_existing_messages = !initial_chat.messages.is_empty();
         let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
         let lsp_manager = if lsp_auto || !config.lsp.is_empty() {
-            let mgr = LspManager::new(&workspace_root, config.lsp.clone(), lsp_auto);
+            let mgr = LspManager::new(&workspace_root, config.lsp.clone(), lsp_auto)
+                .with_stripped_env(entropy::collect_config_secret_env_vars(&config));
             mgr.is_active().then(|| Arc::new(mgr))
         } else {
             None
@@ -2863,7 +2864,8 @@ impl AppState {
             .filter(|s| !s.trim().is_empty());
         let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
         let lsp_manager = if lsp_auto || !merged.lsp.is_empty() {
-            let mgr = LspManager::new(&self.workspace_root, merged.lsp.clone(), lsp_auto);
+            let mgr = LspManager::new(&self.workspace_root, merged.lsp.clone(), lsp_auto)
+                .with_stripped_env(entropy::collect_config_secret_env_vars(&merged));
             mgr.is_active().then(|| Arc::new(mgr))
         } else {
             None
@@ -3928,7 +3930,8 @@ impl AppState {
             .filter(|s| !s.trim().is_empty());
         let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
         let lsp_manager = if lsp_auto || !new_config.lsp.is_empty() {
-            let mgr = LspManager::new(&self.workspace_root, new_config.lsp.clone(), lsp_auto);
+            let mgr = LspManager::new(&self.workspace_root, new_config.lsp.clone(), lsp_auto)
+                .with_stripped_env(entropy::collect_config_secret_env_vars(&new_config));
             mgr.is_active().then(|| Arc::new(mgr))
         } else {
             None

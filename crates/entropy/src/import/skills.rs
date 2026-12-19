@@ -481,22 +481,38 @@ pub async fn execute_skill_import(
     dest_override: Option<PathBuf>,
     endpoint: Option<ModelEndpoint>,
 ) -> SkillImportRunOutcome {
+    execute_skill_import_with_stripped_env(opts, workspace_root, home_dir, dest_override, endpoint, &[])
+        .await
+}
+
+/// Variant of [`execute_skill_import`] that also strips `extra_stripped_env` from any spawned
+/// `git clone` or tarball-extraction subprocesses.
+pub async fn execute_skill_import_with_stripped_env(
+    opts: SkillImportOptions,
+    workspace_root: PathBuf,
+    home_dir: Option<PathBuf>,
+    dest_override: Option<PathBuf>,
+    endpoint: Option<ModelEndpoint>,
+    extra_stripped_env: &[String],
+) -> SkillImportRunOutcome {
     let mut _git_guard: Option<TempGitClone> = None;
 
     let mut report = match &opts.source {
-        SkillImportSource::GitRepo(url) => match discover_skill_imports_from_git(url).await {
-            Ok((r, guard)) => {
-                _git_guard = Some(guard);
-                r
+        SkillImportSource::GitRepo(url) => {
+            match discover_skill_imports_from_git_with_stripped_env(url, extra_stripped_env).await {
+                Ok((r, guard)) => {
+                    _git_guard = Some(guard);
+                    r
+                }
+                Err(err) => {
+                    return SkillImportRunOutcome {
+                        message: format!("Skill import failed: {err:#}"),
+                        is_error: true,
+                        changed: false,
+                    };
+                }
             }
-            Err(err) => {
-                return SkillImportRunOutcome {
-                    message: format!("Skill import failed: {err:#}"),
-                    is_error: true,
-                    changed: false,
-                };
-            }
-        },
+        }
         SkillImportSource::Path(_) => {
             let ws = workspace_root.clone();
             let home = home_dir.clone();
@@ -1367,6 +1383,15 @@ fn git_clone_args(validated_url: &str) -> [&str; 19] {
 pub async fn discover_skill_imports_from_git(
     raw_url: &str,
 ) -> anyhow::Result<(SkillImportReport, TempGitClone)> {
+    discover_skill_imports_from_git_with_stripped_env(raw_url, &[]).await
+}
+
+/// Variant of [`discover_skill_imports_from_git`] that also strips `extra_stripped_env` from
+/// spawned `git clone` and tarball-extraction subprocesses.
+pub async fn discover_skill_imports_from_git_with_stripped_env(
+    raw_url: &str,
+    extra_stripped_env: &[String],
+) -> anyhow::Result<(SkillImportReport, TempGitClone)> {
     const MAX_GIT_CLONE_STDERR_BYTES: u64 = 64 * 1024;
     let url = normalize_and_validate_git_url(raw_url)?;
     let clone_dir =
@@ -1382,7 +1407,7 @@ pub async fn discover_skill_imports_from_git(
         .args(git_clone_args(&url))
         .arg(&clone_dir)
         .env("GIT_TERMINAL_PROMPT", "0");
-    crate::secrets::strip_provider_env(&mut std_cmd, &[]);
+    crate::secrets::strip_provider_env(&mut std_cmd, extra_stripped_env);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);
 
@@ -1477,7 +1502,10 @@ pub async fn discover_skill_imports_from_git(
         // Fallback for GitHub HTTPS URLs when `git` is missing or blocked: fetch the public
         // codeload archive tarball over HTTPS (bounded size) and extract safely.
         if let Some((owner, repo)) = extract_github_https_owner_repo(&url) {
-            if let Err(tar_err) = download_and_extract_github_tarball(owner, repo, &clone_dir).await {
+            if let Err(tar_err) =
+                download_and_extract_github_tarball(owner, repo, &clone_dir, extra_stripped_env)
+                    .await
+            {
                 bail!("{clone_err} (tarball fallback also failed: {tar_err:#})");
             }
         } else {
@@ -1501,16 +1529,18 @@ pub async fn discover_skill_imports_from_git(
 }
 
 fn extract_github_https_owner_repo(url: &str) -> Option<(&str, &str)> {
-    let rest = url
-        .strip_prefix("https://github.com/")
-        .or_else(|| url.strip_prefix("HTTPS://github.com/"))?;
-    parse_github_owner_repo(rest)
+    const PREFIX: &str = "https://github.com/";
+    if url.len() < PREFIX.len() || !url[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    parse_github_owner_repo(&url[PREFIX.len()..])
 }
 
 async fn download_and_extract_github_tarball(
     owner: &str,
     repo: &str,
     dest_dir: &Path,
+    extra_stripped_env: &[String],
 ) -> anyhow::Result<()> {
     use futures_util::StreamExt as _;
     const MAX_TARBALL_BYTES: usize = 50 * 1024 * 1024;
@@ -1535,23 +1565,68 @@ async fn download_and_extract_github_tarball(
 
     let tar_path = dest_dir.join(".entropy-archive.tar.gz");
     tokio::fs::write(&tar_path, &bytes).await?;
-    let extract_res = tokio::process::Command::new("tar")
+    let mut std_tar = std::process::Command::new("tar");
+    std_tar
         .args(["-xzf"])
         .arg(&tar_path)
         .arg("-C")
         .arg(dest_dir)
-        .arg("--strip-components=1")
+        .arg("--strip-components=1");
+    crate::secrets::strip_provider_env(&mut std_tar, extra_stripped_env);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut std_tar, 0);
+
+    let mut tar_cmd = tokio::process::Command::from(std_tar);
+    tar_cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
-        .output()
-        .await;
+        .kill_on_drop(true);
+
+    let extract_res = match crate::tools::spawn_tokio_command(&mut tar_cmd) {
+        Err(e) => Err(e).context("failed to run `tar` to extract GitHub archive"),
+        Ok(mut child) => {
+            struct ProcessGroupKillGuard(Option<u32>);
+            impl Drop for ProcessGroupKillGuard {
+                fn drop(&mut self) {
+                    crate::tools::kill_process_group(self.0.take());
+                }
+            }
+            let mut pg_guard = ProcessGroupKillGuard(child.id());
+            let child_ref = &mut child;
+            let pg_ref = &mut pg_guard;
+            let wait_fut = async {
+                let mut stderr_buf = Vec::new();
+                if let Some(err_pipe) = child_ref.stderr.take() {
+                    use tokio::io::AsyncReadExt as _;
+                    let mut limited = tokio::io::AsyncReadExt::take(err_pipe, 64 * 1024);
+                    let _ = limited.read_to_end(&mut stderr_buf).await;
+                }
+                let status = child_ref.wait().await?;
+                pg_ref.0 = None;
+                Ok::<(std::process::ExitStatus, Vec<u8>), std::io::Error>((status, stderr_buf))
+            };
+            match tokio::time::timeout(GIT_CLONE_TIMEOUT, wait_fut).await {
+                Ok(Ok(pair)) => Ok(pair),
+                Ok(Err(e)) => Err(e).context("failed waiting for `tar` archive extraction"),
+                Err(_) => {
+                    crate::tools::kill_process_group_async(pg_guard.0.take()).await;
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+                    Err(anyhow::anyhow!(
+                        "`tar` extraction timed out after {}s",
+                        GIT_CLONE_TIMEOUT.as_secs()
+                    ))
+                }
+            }
+        }
+    };
     let _ = tokio::fs::remove_file(&tar_path).await;
-    let out = extract_res.context("failed to run `tar` to extract GitHub archive")?;
-    if !out.status.success() {
+    let (status, stderr) = extract_res?;
+    if !status.success() {
         bail!(
             "`tar` extraction failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&stderr).trim()
         );
     }
     Ok(())
@@ -3794,5 +3869,21 @@ mod tests {
         filter_skill_imports(&mut report, &["!!!".to_string()]);
         assert!(report.skills.is_empty());
         assert!(!report.warnings.is_empty());
+    }
+
+    #[test]
+    fn extract_github_https_owner_repo_handles_mixed_case_host() {
+        assert_eq!(
+            extract_github_https_owner_repo("https://GitHub.com/acme/skills.git"),
+            Some(("acme", "skills"))
+        );
+        assert_eq!(
+            extract_github_https_owner_repo("HTTPS://GITHUB.COM/acme/skills"),
+            Some(("acme", "skills"))
+        );
+        assert_eq!(
+            extract_github_https_owner_repo("https://gitlab.com/acme/skills"),
+            None
+        );
     }
 }

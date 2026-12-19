@@ -1508,6 +1508,7 @@ pub(super) fn refresh_acp_mcp(
     if !next_allowed.is_empty() {
         let sid = sess.chat.id.clone();
         let mcp_cwd = sess.cwd.clone();
+        let stripped_env = entropy::collect_config_secret_env_vars(&sess.config);
         let seq = sess.mcp_seq;
         let server_names: Vec<String> = next_allowed.keys().cloned().collect();
         let (mcp_watch_tx, mcp_watch_rx) = tokio::sync::watch::channel(None);
@@ -1519,7 +1520,7 @@ pub(super) fn refresh_acp_mcp(
         tokio::spawn(async move {
             let mgr = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                McpManager::connect_all(&next_allowed, &mcp_cwd),
+                McpManager::connect_all_with_stripped_env(&next_allowed, &mcp_cwd, &stripped_env),
             )
             .await
             .ok()
@@ -1693,10 +1694,12 @@ fn build_acp_session(
         .filter(|(_, srv)| acp_mcp_server_allowed(srv, in_plan, active_caps.bash, sandbox))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    let stripped_env = entropy::collect_config_secret_env_vars(&session_config);
     let mcp_seq = next_acp_mcp_seq();
     let mcp_pending = if !mcp_configs.is_empty() {
         let sid = chat.id.clone();
         let mcp_cwd = cwd.clone();
+        let mcp_stripped = stripped_env.clone();
         let tx = internal_tx.clone();
         let connect_configs = mcp_configs.clone();
         let server_names: Vec<String> = mcp_configs.keys().cloned().collect();
@@ -1705,7 +1708,11 @@ fn build_acp_session(
         tokio::spawn(async move {
             let mgr = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                McpManager::connect_all(&connect_configs, &mcp_cwd),
+                McpManager::connect_all_with_stripped_env(
+                    &connect_configs,
+                    &mcp_cwd,
+                    &mcp_stripped,
+                ),
             )
             .await
             .ok()
@@ -1724,7 +1731,8 @@ fn build_acp_session(
 
     let lsp_auto = entropy::is_lsp_post_edit_mode(session_config.post_edit_check.as_deref());
     let lsp_manager = if lsp_auto || !session_config.lsp.is_empty() {
-        let mgr = LspManager::new(&cwd, session_config.lsp.clone(), lsp_auto);
+        let mgr = LspManager::new(&cwd, session_config.lsp.clone(), lsp_auto)
+            .with_stripped_env(stripped_env);
         mgr.is_active().then(|| Arc::new(mgr))
     } else {
         None

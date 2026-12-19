@@ -612,6 +612,7 @@ struct StdioMcpClient {
     name: String,
     cfg: McpServerConfig,
     cwd: PathBuf,
+    extra_stripped_env: Vec<String>,
     /// Active multiplexed stdio transport session (swapped on respawn without holding a lock across I/O).
     session: RwLock<Option<Arc<StdioProcess>>>,
     /// Serializes spawning/restarting the child process so concurrent callers don't double-spawn.
@@ -621,7 +622,12 @@ struct StdioMcpClient {
 }
 
 impl StdioMcpClient {
-    async fn connect(name: &str, cfg: McpServerConfig, cwd: PathBuf) -> anyhow::Result<Self> {
+    async fn connect(
+        name: &str,
+        cfg: McpServerConfig,
+        cwd: PathBuf,
+        extra_stripped_env: Vec<String>,
+    ) -> anyhow::Result<Self> {
         if cfg.command.trim().is_empty() {
             bail!("MCP server `{name}` has neither `command` nor `url` configured");
         }
@@ -629,6 +635,7 @@ impl StdioMcpClient {
             name: name.to_string(),
             cfg,
             cwd,
+            extra_stripped_env,
             session: RwLock::new(None),
             spawn_lock: Mutex::new(()),
             capabilities: Mutex::new(ServerCapabilities::default()),
@@ -655,7 +662,7 @@ impl StdioMcpClient {
         // Strip terminal Program Resume Protocol token and provider API keys before applying
         // explicit user-configured `[mcp.<name>.env]` overrides.
         cmd.env_remove("OSC7577_TOKEN");
-        crate::secrets::strip_provider_env(cmd.as_std_mut(), &[]);
+        crate::secrets::strip_provider_env(cmd.as_std_mut(), &self.extra_stripped_env);
         for (k, v) in &self.cfg.env {
             cmd.env(k, v);
         }
@@ -2092,14 +2099,25 @@ enum McpTransportClient {
 }
 
 impl McpTransportClient {
-    async fn connect(name: &str, cfg: &McpServerConfig, cwd: &Path) -> anyhow::Result<Self> {
+    async fn connect(
+        name: &str,
+        cfg: &McpServerConfig,
+        cwd: &Path,
+        extra_stripped_env: &[String],
+    ) -> anyhow::Result<Self> {
         if cfg.is_http() {
             Ok(Self::Http(Box::new(
                 HttpMcpClient::connect(name, cfg.clone()).await?,
             )))
         } else {
             Ok(Self::Stdio(Box::new(
-                StdioMcpClient::connect(name, cfg.clone(), cwd.to_path_buf()).await?,
+                StdioMcpClient::connect(
+                    name,
+                    cfg.clone(),
+                    cwd.to_path_buf(),
+                    extra_stripped_env.to_vec(),
+                )
+                .await?,
             )))
         }
     }
@@ -2597,6 +2615,7 @@ pub struct McpManager {
     connect_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     server_configs: HashMap<String, McpServerConfig>,
     cwd: PathBuf,
+    extra_stripped_env: Vec<String>,
     tools: Vec<McpToolInfo>,
     /// Dynamically recovered tools from HTTP MCP servers that failed transiently at startup
     /// and succeeded on a subsequent `mcp_discover` / `mcp_call` retry.
@@ -2622,7 +2641,25 @@ impl McpManager {
     /// key ordering in [`McpManager::statuses`] and discovered lists). Individual server failures
     /// are recorded without aborting startup.
     pub async fn connect_all(servers: &BTreeMap<String, McpServerConfig>, cwd: &Path) -> Self {
-        Self::connect_all_with_cache(servers, cwd, McpToolCache::default_path().as_deref()).await
+        Self::connect_all_with_stripped_env(servers, cwd, &[]).await
+    }
+
+    /// Connects to all enabled MCP servers in parallel while stripping additional configured
+    /// secret environment variables (`extra_stripped_env`) from stdio child processes before
+    /// applying explicit `[mcp.<name>.env]` overrides.
+    pub async fn connect_all_with_stripped_env(
+        servers: &BTreeMap<String, McpServerConfig>,
+        cwd: &Path,
+        extra_stripped_env: &[String],
+    ) -> Self {
+        Self::connect_all_inner(
+            servers,
+            cwd,
+            McpToolCache::default_path().as_deref(),
+            None,
+            extra_stripped_env,
+        )
+        .await
     }
 
     /// Connects to all enabled MCP servers in parallel while reusing remote Streamable-HTTP
@@ -2637,6 +2674,7 @@ impl McpManager {
             cwd,
             McpToolCache::default_path().as_deref(),
             Some(pool),
+            &[],
         )
         .await
     }
@@ -2649,7 +2687,7 @@ impl McpManager {
         cwd: &Path,
         cache_path: Option<&Path>,
     ) -> Self {
-        Self::connect_all_inner(servers, cwd, cache_path, None).await
+        Self::connect_all_inner(servers, cwd, cache_path, None, &[]).await
     }
 
     async fn connect_all_inner(
@@ -2657,6 +2695,7 @@ impl McpManager {
         cwd: &Path,
         cache_path: Option<&Path>,
         http_pool: Option<&McpHttpPool>,
+        extra_stripped_env: &[String],
     ) -> Self {
         let mut tool_cache = match cache_path.map(Path::to_path_buf) {
             Some(p) => tokio::task::spawn_blocking(move || McpToolCache::load(&p))
@@ -2709,7 +2748,7 @@ impl McpManager {
             {
                 Ok(pooled)
             } else {
-                match McpTransportClient::connect(&name, &cfg, cwd).await {
+                match McpTransportClient::connect(&name, &cfg, cwd, extra_stripped_env).await {
                     Ok(c) => {
                         let arc = Arc::new(c);
                         if let Some(pool) = http_pool
@@ -2867,6 +2906,7 @@ impl McpManager {
             connect_locks: Mutex::new(HashMap::new()),
             server_configs,
             cwd: cwd.to_path_buf(),
+            extra_stripped_env: extra_stripped_env.to_vec(),
             tools,
             recovered_tools: RwLock::new(Vec::new()),
             resources,
@@ -2896,7 +2936,10 @@ impl McpManager {
         if let Some(client) = self.clients.read().await.get(server_name).cloned() {
             return Ok(client);
         }
-        let connected = Arc::new(McpTransportClient::connect(server_name, cfg, &self.cwd).await?);
+        let connected = Arc::new(
+            McpTransportClient::connect(server_name, cfg, &self.cwd, &self.extra_stripped_env)
+                .await?,
+        );
         let mut guard = self.clients.write().await;
         let entry = guard
             .entry(server_name.to_string())

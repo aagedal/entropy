@@ -35,6 +35,7 @@ fn fake_manager(count: usize) -> McpManager {
         connect_locks: Mutex::new(HashMap::new()),
         server_configs: HashMap::new(),
         cwd: PathBuf::from("."),
+        extra_stripped_env: Vec::new(),
         tools,
         recovered_tools: RwLock::new(Vec::new()),
         resources: Vec::new(),
@@ -639,6 +640,7 @@ fn validates_mcp_http_urls_and_bounds_definitions_and_list_outputs() {
         connect_locks: Mutex::new(HashMap::new()),
         server_configs: HashMap::new(),
         cwd: PathBuf::from("."),
+        extra_stripped_env: Vec::new(),
         tools: vec![McpToolInfo {
             qualified_name: "mcp__srv__big".into(),
             server: "srv".into(),
@@ -2565,6 +2567,7 @@ done
         connect_locks: Mutex::new(HashMap::new()),
         server_configs,
         cwd: dir.clone(),
+        extra_stripped_env: Vec::new(),
         tools: Vec::new(),
         recovered_tools: RwLock::new(Vec::new()),
         resources: Vec::new(),
