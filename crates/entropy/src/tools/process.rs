@@ -2997,7 +2997,10 @@ async fn run_process_or_background(
                 } else {
                     false
                 };
-                if !child_exited && let Ok(slot) = bg_manager.reserve_slot() {
+                if child_exited {
+                    break;
+                }
+                if let Ok(slot) = bg_manager.reserve_slot() {
                     capture.flush_stream(&on_output);
                     let seed = capture.seed_bytes();
                     let total = capture.total;
@@ -3044,7 +3047,10 @@ async fn run_process_or_background(
                 } else {
                     false
                 };
-                if !child_exited && let Ok(slot) = bg_manager.reserve_slot() {
+                if child_exited {
+                    break;
+                }
+                if let Ok(slot) = bg_manager.reserve_slot() {
                     capture.flush_stream(&on_output);
                     let seed = capture.seed_bytes();
                     let total = capture.total;

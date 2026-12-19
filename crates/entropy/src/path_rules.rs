@@ -266,7 +266,6 @@ fn matching_rule_for_roots<'a>(
 
 /// Converts a workspace-relative path/glob rule under `root_posix` into an APFS-safe
 /// case-insensitive POSIX ERE regex suitable for macOS Seatbelt `(regex #"...")`.
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn seatbelt_regex_for_rule(root_posix: &str, rule: &str) -> Option<String> {
     let norm = normalize_path_rule(rule)?;
     let root = root_posix.trim_end_matches('/');
@@ -288,7 +287,6 @@ pub(crate) fn seatbelt_regex_for_rule(root_posix: &str, rule: &str) -> Option<St
     Some(body)
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn escape_posix_ere(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -303,7 +301,6 @@ fn escape_posix_ere(raw: &str) -> String {
     out
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn glob_to_ci_ere(glob: &str) -> String {
     let chars: Vec<char> = glob.chars().collect();
     let mut out = String::with_capacity(glob.len() * 2);
