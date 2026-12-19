@@ -119,7 +119,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("workspace");
-            let trust = if cfg.workspace_trusted {
+            let trust = if sess.workspace_trusted {
                 entropy::WorkspaceTrustStatus::Trusted {
                     config_path: entropy::EntropyConfig::project_path(&sess.cwd),
                     config_sha256: entropy::WORKSPACE_GENERAL_TRUST_DIGEST.to_string(),
@@ -136,7 +136,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 project_name,
                 &sess.cwd,
                 sess.connection.context_window,
-                &cfg.config,
+                &sess.config,
                 &trust,
             );
             emit_text_chunk(writer, session_id, "agent_message_chunk", &report.to_markdown()).await;
@@ -157,21 +157,28 @@ pub(super) async fn try_handle_acp_slash_command(
                 return true;
             }
             let endpoint = sess.connection.endpoint();
-            match entropy::side_chat_reply(&endpoint, &sess.chat, &[], question).await {
-                Ok(answer) => {
-                    emit_text_chunk(writer, session_id, "agent_message_chunk", &answer).await;
-                    write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
+            let chat_snapshot = sess.chat.clone();
+            let writer_side = writer.clone();
+            let sid = session_id.to_string();
+            let q = question.to_string();
+            tokio::spawn(async move {
+                match entropy::side_chat_reply(&endpoint, &chat_snapshot, &[], &q).await {
+                    Ok(answer) => {
+                        emit_text_chunk(&writer_side, &sid, "agent_message_chunk", &answer).await;
+                        write_rpc_result(&writer_side, req_id, json!({ "stopReason": "end_turn" }))
+                            .await;
+                    }
+                    Err(e) => {
+                        write_rpc_error(
+                            &writer_side,
+                            Some(req_id),
+                            JSONRPC_INTERNAL_ERROR,
+                            &format!("/btw failed: {e:#}"),
+                        )
+                        .await;
+                    }
                 }
-                Err(e) => {
-                    write_rpc_error(
-                        writer,
-                        Some(req_id),
-                        JSONRPC_INTERNAL_ERROR,
-                        &format!("/btw failed: {e:#}"),
-                    )
-                    .await;
-                }
-            }
+            });
             true
         }
         "clear" => {
@@ -355,10 +362,12 @@ pub(super) async fn try_handle_acp_slash_command(
                 .await;
                 return true;
             }
+            let turn_index = sess.chat.messages.len();
             let _ = spawn_acp_turn(
                 sess,
                 session_id,
                 req_id,
+                turn_index,
                 "Resumed turn",
                 cfg,
                 writer,

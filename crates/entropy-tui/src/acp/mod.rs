@@ -1188,10 +1188,12 @@ async fn handle_client_message(
                 return;
             }
 
+            let turn_index = sess.chat.messages.len().saturating_sub(1);
             let launched = spawn_acp_turn(
                 sess,
                 session_id,
                 req_id,
+                turn_index,
                 &raw_prompt_for_title,
                 cfg,
                 writer,
@@ -1238,6 +1240,7 @@ pub(super) async fn spawn_acp_turn(
     sess: &mut AcpSession,
     session_id: &str,
     req_id: Value,
+    turn_index: usize,
     checkpoint_label: &str,
     cfg: &AcpConfig,
     writer: &AsyncFrameWriter,
@@ -1261,7 +1264,6 @@ pub(super) async fn spawn_acp_turn(
             }
         };
 
-    let turn_index = sess.chat.messages.len().saturating_sub(1);
     let checkpoint = Arc::new(if sess.config.git_checkpoints_enabled() {
         CheckpointRecorder::new_in_workspace(turn_index, checkpoint_label, &sess.cwd)
     } else {
