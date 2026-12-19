@@ -1481,7 +1481,7 @@ pub fn compute_approval_full_preview(
     compute_approval_full_preview_with_rules(workspace_root, name, arguments, None)
 }
 
-/// Variant of [`compute_approval_full_preview`] enforcing workspace [`entropy::PathBoundaryRules`]
+/// Variant of `compute_approval_full_preview` enforcing workspace [`entropy::PathBoundaryRules`]
 /// so hidden or write-protected file contents never leak into full `[v]` approval previews.
 pub fn compute_approval_full_preview_with_rules(
     workspace_root: &std::path::Path,

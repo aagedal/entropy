@@ -164,7 +164,7 @@ struct Cli {
     #[arg(long, env = "ENTROPY_PROVIDER")]
     provider: Option<String>,
 
-    /// OpenAI-compatible API base URL (e.g. http://127.0.0.1:8787/v1 or https://openrouter.ai/api/v1).
+    /// OpenAI-compatible API base URL (e.g. `http://127.0.0.1:8787/v1` or `https://openrouter.ai/api/v1`).
     #[arg(long, env = "ENTROPY_BASE_URL")]
     url: Option<String>,
 

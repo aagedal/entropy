@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/Aagedal/entropy/main/docs/config.schema.json",
+  "$id": "https://raw.githubusercontent.com/aagedal/entropy/main/docs/config.schema.json",
   "title": "Entropy Configuration (config.toml)",
   "description": "Schema for ~/.config/entropy/config.toml (global) and .entropy/config.toml (project).",
   "type": "object",
@@ -62,15 +62,15 @@
     },
     "stream_idle_timeout_secs": {
       "type": "integer",
-      "minimum": 5,
-      "description": "SSE stream idle timeout in seconds."
+      "minimum": 0,
+      "description": "SSE stream idle timeout in seconds (0 disables idle timeout; default 300)."
     },
     "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
     "top_p": { "type": "number", "minimum": 0, "maximum": 1 },
-    "top_k": { "type": "integer", "minimum": 1 },
-    "presence_penalty": { "type": "number", "minimum": -2, "maximum": 2 },
-    "repeat_penalty": { "type": "number", "minimum": 0 },
-    "min_p": { "type": "number", "minimum": 0, "maximum": 1 },
+    "extra_body": {
+      "type": "object",
+      "description": "Provider-specific extra top-level JSON request fields (e.g. top_k, min_p, repeat_penalty, presence_penalty)."
+    },
     "approvals": {
       "type": "string",
       "enum": ["commands", "everything", "never"],
@@ -86,14 +86,9 @@
       "items": { "type": "string" },
       "description": "Additional writable cache directories allowed inside the OS sandbox (e.g. ~/.cargo)."
     },
-    "max_steps": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "Maximum tool-calling steps per turn."
-    },
     "max_bash_timeout_secs": {
       "type": "integer",
-      "minimum": 10,
+      "minimum": 1,
       "maximum": 3600,
       "description": "Upper ceiling for per-call bash timeout parameter."
     },
@@ -179,8 +174,7 @@
           "description": "Workspace-relative paths or globs kept read-only (e.g. tests/, .github/workflows/, CODEOWNERS)."
         },
         "default_allow_safe": { "type": "boolean" },
-        "default_deny_dangerous": { "type": "boolean" },
-        "allow_trusted_verify": { "type": "boolean" }
+        "default_deny_dangerous": { "type": "boolean" }
       }
     },
     "compaction": {
@@ -234,21 +228,13 @@
       "additionalProperties": false,
       "properties": {
         "profile": { "type": "string" },
-        "provider": { "type": "string" },
-        "wire": {
-          "type": "string",
-          "enum": ["openai-completions", "anthropic-messages", "openai-responses", "google-genai"]
-        },
-        "base_url": { "type": "string" },
-        "api_key": { "type": "string" },
-        "api_key_env": { "type": "string" },
         "model": { "type": "string" },
-        "context_window": { "type": "integer", "minimum": 4096 },
         "reasoning_effort": {
           "type": "string",
           "enum": ["auto", "off", "low", "medium", "high", "xhigh"]
         },
-        "max_steps": { "type": "integer", "minimum": 1 }
+        "max_steps": { "type": "integer", "minimum": 1 },
+        "tool_enabled": { "type": "boolean" }
       }
     },
     "modes": {
@@ -287,6 +273,10 @@
             "enum": ["auto", "concise", "detailed", "none"]
           },
           "cache_warming": { "type": "string", "enum": ["off", "idle"] },
+          "stream_idle_timeout_secs": { "type": "integer", "minimum": 0 },
+          "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
+          "top_p": { "type": "number", "minimum": 0, "maximum": 1 },
+          "extra_body": { "type": "object" },
           "minimal_context": { "type": "boolean" }
         }
       }
@@ -304,7 +294,23 @@
           "bearer_token": { "type": "string" },
           "bearer_token_env": { "type": "string" },
           "protocol": { "type": "string" },
-          "oauth": { "type": "object" },
+          "oauth": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "flow": { "type": "string", "enum": ["pkce", "client_credentials"] },
+              "authorization_url": { "type": "string" },
+              "token_url": { "type": "string" },
+              "registration_url": { "type": "string" },
+              "redirect_port": { "type": "integer", "minimum": 0, "maximum": 65535 },
+              "client_id": { "type": "string" },
+              "client_id_env": { "type": "string" },
+              "client_secret": { "type": "string" },
+              "client_secret_env": { "type": "string" },
+              "scopes": { "type": "array", "items": { "type": "string" } },
+              "audience": { "type": "string" }
+            }
+          },
           "enabled": { "type": "boolean" }
         }
       }
@@ -317,7 +323,8 @@
           "command": { "type": "string" },
           "args": { "type": "array", "items": { "type": "string" } },
           "extensions": { "type": "array", "items": { "type": "string" } },
-          "enabled": { "type": "boolean" }
+          "env": { "type": "object", "additionalProperties": { "type": "string" } },
+          "disabled": { "type": "boolean" }
         }
       }
     },
@@ -343,7 +350,16 @@
         "properties": {
           "event": {
             "type": "string",
-            "enum": ["user-prompt", "pre-tool", "post-edit", "post-tool", "stop", "pre-compact"]
+            "enum": [
+              "session-start",
+              "user-prompt",
+              "pre-tool",
+              "post-edit",
+              "post-tool",
+              "pre-compact",
+              "stop",
+              "post-turn"
+            ]
           },
           "command": { "type": "string" },
           "tools": { "type": "array", "items": { "type": "string" } },

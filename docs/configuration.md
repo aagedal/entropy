@@ -2,7 +2,7 @@
 
 Entropy loads global settings from `~/.config/entropy/config.toml` and optional per-project overrides from `<workspace>/.entropy/config.toml`.
 
-Security-sensitive settings in a repository's `.entropy/config.toml` (MCP/LSP servers, hooks, custom tools, `post_edit_check`, approvals/sandbox overrides, custom endpoints, or `stream_idle_timeout_secs` outside `30..=600`) are withheld until you approve the workspace with `/trust` or `--trust-workspace`.
+Security-sensitive settings in a repository's `.entropy/config.toml` (MCP/LSP servers, hooks, custom tools, `post_edit_check`, `done_check`, `minimal_context`, `[modes]`, `[oracle]`, `[web_search]`, `[extra_body]`, approvals/sandbox overrides, custom endpoints, or `stream_idle_timeout_secs` outside `30..=600`) are withheld until you approve the workspace with `/trust` or `--trust-workspace`.
 
 ---
 
@@ -52,7 +52,7 @@ profile = "claude"
 | **Cloud** (native wire adapters) | `openai` (Responses API), `anthropic` (Messages API), `gemini` (`streamGenerateContent`) | Automatic prompt caching / signed thinking blocks where supported. |
 | **Cloud** (OpenAI-compatible) | `openrouter`, `deepseek`, `groq`, `xai`, `mistral`, `together`, `fireworks` | Reads standard `<PROVIDER>_API_KEY` env vars automatically. |
 
-Per-profile options also include `base_url`, `wire`, `api_key_env`, `context_window`, `reasoning_effort`, `first_step_effort`, `reasoning_summary`, `cache_warming` (`"off"` | `"idle"`), `stream_idle_timeout_secs`, `temperature`, `top_p`, and `[profiles.<name>.extra_body]`.
+Per-profile options also include `base_url`, `wire`, `api_key_env`, `context_window`, `reasoning_effort`, `first_step_effort`, `reasoning_summary`, `cache_warming` (`"off"` | `"idle"`), `stream_idle_timeout_secs`, `temperature`, `top_p`, `minimal_context`, and `[profiles.<name>.extra_body]`.
 
 ---
 
@@ -180,6 +180,7 @@ Remote Streamable HTTP MCP servers also support OAuth 2.0 (`client_credentials` 
 
 | Flag | Env Var | Description |
 | :--- | :--- | :--- |
+| `[DIR]` | — | Optional workspace directory path (defaults to current working directory). |
 | `--profile <NAME>` | `ENTROPY_PROFILE` | Named profile from `[profiles.<name>]`. |
 | `--provider <ID>` | `ENTROPY_PROVIDER` | Built-in provider preset (`ollama`, `llama-server`, `anthropic`, etc.). |
 | `--url <URL>` | `ENTROPY_BASE_URL` | API base URL (overrides profile/provider URL). |
@@ -201,6 +202,8 @@ Remote Streamable HTTP MCP servers also support OAuth 2.0 (`client_credentials` 
 | `--trust-workspace` | — | Trust the current workspace's `.entropy/config.toml` for this run. |
 | `--mcp-auth <SERVER>` | — | Run interactive OAuth 2.0 PKCE login for a remote HTTP MCP server. |
 | `--policy-check <CMD>` | — | Evaluate a shell command against approval rules and exit. |
+| `--doctor` | — | Run the deterministic workspace prompt, memory, and safety audit and exit. |
+| `--auto-load-skills` | — | Automatically include discovered `SKILL.md` skills in the system prompt index. |
 | `--no-edits` / `--no-bash` / `--no-subagents` | — | Disable specific capability groups for the session. |
 | `--chats-dir <PATH>` | — | Override session history storage directory. |
 | `-c, --continue` / `--session <ID>` | — | Resume the latest or a specific session. |

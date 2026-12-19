@@ -3245,7 +3245,7 @@ pub fn render_message_for_scrollback(
     )
 }
 
-/// Like [`render_message_for_scrollback`], skipping `tool_calls` whose results are already in
+/// Like `render_message_for_scrollback`, skipping `tool_calls` whose results are already in
 /// `completed_calls` so `--inline` scrollback does not duplicate tool calls above their tool card.
 #[allow(clippy::too_many_arguments)]
 pub fn render_message_for_scrollback_with_completed(

@@ -573,7 +573,7 @@ impl ChatStore {
     /// or `"synthesizing"` state (e.g. after a crash or unclean exit) as `"interrupted"`, repairs
     /// any dangling tool calls in their transcripts, and saves them back to disk.
     ///
-    /// Checks [`ChildParentHeader`] first so completed/interrupted children are skipped without
+    /// Checks the child header prefix first so completed/interrupted children are skipped without
     /// seeking to byte 0 or deserializing their full `Chat` transcript.
     pub fn reconcile_orphaned_subagents(&self, project: &str, parent_chat: &str) -> usize {
         use std::io::{Seek as _, SeekFrom};
