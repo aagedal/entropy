@@ -1856,11 +1856,15 @@ fn spawn_rpc_turn(
     host_runner: Option<Arc<dyn entropy::CommandRunner>>,
 ) -> anyhow::Result<()> {
     let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, project_id)?;
-    let checkpoint = Arc::new(CheckpointRecorder::new_in_workspace(
-        turn_message_index,
-        checkpoint_label,
-        &cfg.workspace_root,
-    ));
+    let checkpoint = Arc::new(if cfg.config.git_checkpoints_enabled() {
+        CheckpointRecorder::new_in_workspace(
+            turn_message_index,
+            checkpoint_label,
+            &cfg.workspace_root,
+        )
+    } else {
+        CheckpointRecorder::new(turn_message_index, checkpoint_label)
+    });
     let minimal_context = cfg
         .config
         .effective_minimal_context_for_active_profile(cfg.connection.profile.as_deref())

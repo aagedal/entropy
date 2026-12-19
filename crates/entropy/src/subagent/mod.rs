@@ -914,6 +914,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                 let ws = Workspace::new(folders, Some(verify_runner), false)?
                     .with_path_rules(caps.rules.path_boundary_rules())
                     .with_idle_background_timeout(None)
+                    .with_foreground_background_timeout(None)
                     .with_secret_env_vars(caps.secret_env_vars.clone())
                     .with_direct_secrets(caps.direct_secrets.clone());
                 let prompt = format!(
@@ -991,6 +992,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                 let ws = ws_res?
                     .with_path_rules(caps.rules.path_boundary_rules())
                     .with_idle_background_timeout(None)
+                    .with_foreground_background_timeout(None)
                     .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
                     .with_read_dedup_window(runtime_profile.read_dedup_window)
                     .with_secret_env_vars(caps.secret_env_vars.clone())

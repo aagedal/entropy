@@ -4512,3 +4512,37 @@ async fn path_boundary_rules_block_lexical_hidden_symlinks_and_explicit_timeout_
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn promote_on_timeout_false_kills_hung_command_instead_of_backgrounding() {
+    let (root, _) = workspace("entropy-no-promote-on-timeout");
+    let runner = LocalShellRunner::new(&root);
+    let bg = BackgroundProcessManager::new();
+    let (_tx, cancel) = watch::channel(false);
+    let sleep_cmd = if cfg!(windows) {
+        "ping -n 6 127.0.0.1 >nul"
+    } else {
+        "sleep 5"
+    };
+    let err = runner
+        .run_streaming_or_background_with_policy(
+            sleep_cmd,
+            Duration::from_millis(200),
+            Duration::ZERO,
+            false,
+            cancel,
+            None,
+            &bg,
+        )
+        .await
+        .expect_err("expected hard timeout error when promote_on_timeout is false");
+    assert!(
+        err.contains("stopped after"),
+        "expected timeout error, got: {err}"
+    );
+    assert!(
+        !bg.has_running(),
+        "hung command must not be left running in BackgroundProcessManager"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

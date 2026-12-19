@@ -1262,11 +1262,11 @@ pub(super) async fn spawn_acp_turn(
         };
 
     let turn_index = sess.chat.messages.len().saturating_sub(1);
-    let checkpoint = Arc::new(CheckpointRecorder::new_in_workspace(
-        turn_index,
-        checkpoint_label,
-        &sess.cwd,
-    ));
+    let checkpoint = Arc::new(if sess.config.git_checkpoints_enabled() {
+        CheckpointRecorder::new_in_workspace(turn_index, checkpoint_label, &sess.cwd)
+    } else {
+        CheckpointRecorder::new(turn_index, checkpoint_label)
+    });
     let host_overrides = crate::TurnHostOverrides {
         host_fs: (sess.client_caps.fs_read_text_file || sess.client_caps.fs_write_text_file)
             .then(|| {

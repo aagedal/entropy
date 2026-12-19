@@ -3633,7 +3633,11 @@ impl Workspace {
             .unwrap_or(DEFAULT_TIMEOUT)
             .clamp(1, self.max_bash_timeout);
         let timeout_dur = Duration::from_secs(timeout);
-        if explicit_timeout.is_none() {
+        if explicit_timeout.is_none()
+            && (self.foreground_background_timeout.is_some()
+                || self.idle_background_timeout.is_some())
+        {
+            let promote_on_timeout = self.foreground_background_timeout.is_some();
             let fg_window = self
                 .foreground_background_timeout
                 .map(|d| d.min(timeout_dur))
@@ -3643,10 +3647,11 @@ impl Workspace {
                 .filter(|d| *d < fg_window)
                 .unwrap_or(Duration::ZERO);
             let outcome = runner
-                .run_streaming_or_background(
+                .run_streaming_or_background_with_policy(
                     &effective_command,
                     fg_window,
                     idle_timeout,
+                    promote_on_timeout,
                     cancel,
                     on_output,
                     self.background_processes.as_ref(),

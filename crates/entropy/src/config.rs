@@ -942,6 +942,11 @@ pub struct EntropyConfig {
     /// skills are loaded on demand via `/<skill>` slash commands with 0 base prompt tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_load_skills: Option<bool>,
+    /// Opt-in deduplicated Git-tree turn checkpoints (`false`/unset by default: uses lightweight
+    /// per-file checkpoints capped at 4 MiB per touched file so large monorepos or unignored
+    /// binaries never stall turn start/end).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_checkpoints: Option<bool>,
     /// Optional shell command run after `edit`/`write` to append diagnostics on non-zero exit
     /// (e.g. `"cargo check --message-format=short"` or `"tsc --noEmit"`). Supports `{{path}}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1078,6 +1083,7 @@ impl std::fmt::Debug for EntropyConfig {
             macos_option_shortcuts,
             auto_update_check,
             auto_load_skills,
+            git_checkpoints,
             post_edit_check,
             post_edit_check_timeout_secs,
             done_check,
@@ -1128,6 +1134,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("macos_option_shortcuts", macos_option_shortcuts)
             .field("auto_update_check", auto_update_check)
             .field("auto_load_skills", auto_load_skills)
+            .field("git_checkpoints", git_checkpoints)
             .field("post_edit_check", post_edit_check)
             .field("post_edit_check_timeout_secs", post_edit_check_timeout_secs)
             .field("done_check", done_check)
@@ -1675,6 +1682,8 @@ impl EntropyConfig {
         safe.edit_mode = self.edit_mode;
         // `auto_load_skills` only exposes already trust-gated skills in the prompt index.
         safe.auto_load_skills = self.auto_load_skills;
+        // `git_checkpoints` only toggles local workspace turn snapshot storage format.
+        safe.git_checkpoints = self.git_checkpoints;
         if !self.modes.is_empty() {
             sensitive.push("[modes] (pins Plan/Build model profiles)".into());
         }
@@ -2361,6 +2370,9 @@ impl EntropyConfig {
         if other.auto_load_skills.is_some() {
             self.auto_load_skills = other.auto_load_skills;
         }
+        if other.git_checkpoints.is_some() {
+            self.git_checkpoints = other.git_checkpoints;
+        }
         if other_post_edit_check.is_some() {
             self.post_edit_check = other_post_edit_check;
         }
@@ -2542,28 +2554,56 @@ impl EntropyConfig {
 
     /// Effective silent-output auto-background timeout (`15s` default; `None` when set to `0`).
     pub fn effective_idle_background_timeout(&self) -> Option<std::time::Duration> {
+        self.effective_idle_background_timeout_for_mode(false)
+    }
+
+    /// Mode-aware silent-output auto-background timeout: defaults to `15s` in interactive sessions
+    /// and `45s` in headless (`non_interactive`) runs so compilation/linking pauses complete
+    /// synchronously without burning polling turns. Explicit `idle_background_secs` always wins.
+    pub fn effective_idle_background_timeout_for_mode(
+        &self,
+        non_interactive: bool,
+    ) -> Option<std::time::Duration> {
         match self.idle_background_secs {
             Some(0) => None,
             Some(secs) => Some(std::time::Duration::from_secs(
                 secs.clamp(1, crate::tools::MAX_CONFIGURABLE_TIMEOUT),
             )),
-            None => Some(std::time::Duration::from_secs(
-                crate::tools::DEFAULT_IDLE_BACKGROUND_SECS,
-            )),
+            None => Some(std::time::Duration::from_secs(if non_interactive {
+                crate::tools::HEADLESS_IDLE_BACKGROUND_SECS
+            } else {
+                crate::tools::DEFAULT_IDLE_BACKGROUND_SECS
+            })),
         }
     }
 
     /// Effective active foreground auto-background window (`30s` default; `None` when set to `0`).
     pub fn effective_foreground_background_timeout(&self) -> Option<std::time::Duration> {
+        self.effective_foreground_background_timeout_for_mode(false)
+    }
+
+    /// Mode-aware active foreground auto-background window: defaults to `30s` in interactive
+    /// sessions and `None` (disabled) in headless (`non_interactive`) runs where no user is
+    /// waiting to chat. Explicit `foreground_background_secs` always wins.
+    pub fn effective_foreground_background_timeout_for_mode(
+        &self,
+        non_interactive: bool,
+    ) -> Option<std::time::Duration> {
         match self.foreground_background_secs {
             Some(0) => None,
             Some(secs) => Some(std::time::Duration::from_secs(
                 secs.clamp(1, crate::tools::MAX_CONFIGURABLE_TIMEOUT),
             )),
+            None if non_interactive => None,
             None => Some(std::time::Duration::from_secs(
                 crate::tools::DEFAULT_FOREGROUND_BACKGROUND_SECS,
             )),
         }
+    }
+
+    /// Returns whether opt-in Git-tree turn checkpoints are enabled (`false` by default).
+    pub fn git_checkpoints_enabled(&self) -> bool {
+        self.git_checkpoints == Some(true)
     }
 
     /// Whether the append-only model-visible resource meter is enabled (`true` by default).
@@ -4289,5 +4329,53 @@ disabled = true
         cfg.minimal_context = Some(true);
         assert!(cfg.effective_minimal_context_for_active_profile(None));
         assert!(!cfg.effective_minimal_context_for_active_profile(Some("local12b")));
+    }
+
+    #[test]
+    fn headless_background_defaults_and_opt_in_git_checkpoints() {
+        let mut cfg = EntropyConfig::default();
+        assert!(!cfg.git_checkpoints_enabled());
+        // Interactive defaults: 15s idle, 30s foreground.
+        assert_eq!(
+            cfg.effective_idle_background_timeout_for_mode(false),
+            Some(std::time::Duration::from_secs(
+                crate::tools::DEFAULT_IDLE_BACKGROUND_SECS
+            ))
+        );
+        assert_eq!(
+            cfg.effective_foreground_background_timeout_for_mode(false),
+            Some(std::time::Duration::from_secs(
+                crate::tools::DEFAULT_FOREGROUND_BACKGROUND_SECS
+            ))
+        );
+        // Headless (`non_interactive`) defaults: 45s idle, disabled early foreground promotion.
+        assert_eq!(
+            cfg.effective_idle_background_timeout_for_mode(true),
+            Some(std::time::Duration::from_secs(
+                crate::tools::HEADLESS_IDLE_BACKGROUND_SECS
+            ))
+        );
+        assert_eq!(
+            cfg.effective_foreground_background_timeout_for_mode(true),
+            None
+        );
+
+        // Explicit config overrides still apply in headless mode.
+        cfg.idle_background_secs = Some(20);
+        cfg.foreground_background_secs = Some(60);
+        cfg.git_checkpoints = Some(true);
+        assert!(cfg.git_checkpoints_enabled());
+        assert_eq!(
+            cfg.effective_idle_background_timeout_for_mode(true),
+            Some(std::time::Duration::from_secs(20))
+        );
+        assert_eq!(
+            cfg.effective_foreground_background_timeout_for_mode(true),
+            Some(std::time::Duration::from_secs(60))
+        );
+
+        // `git_checkpoints` is safe in untrusted project configs and merges cleanly.
+        let split = cfg.split_safe_and_sensitive();
+        assert_eq!(split.safe.git_checkpoints, Some(true));
     }
 }

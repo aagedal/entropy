@@ -121,6 +121,10 @@
       "type": "boolean",
       "description": "Automatically include discovered SKILL.md skills in the system prompt index so the agent can proactively use them (default false: skills load on demand via /<skill> with 0 base tokens)."
     },
+    "git_checkpoints": {
+      "type": "boolean",
+      "description": "Opt-in deduplicated Git-tree turn checkpoints via temporary GIT_INDEX_FILE (default false: uses lightweight per-file checkpoints capped at 4 MiB per touched file)."
+    },
     "resource_meter": { "type": "boolean" },
     "persistent_shell": { "type": "boolean" },
     "minimal_context": { "type": "boolean" },

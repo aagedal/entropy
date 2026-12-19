@@ -21,12 +21,16 @@ pub const DEFAULT_TIMEOUT: u64 = 120;
 pub const MAX_TIMEOUT: u64 = 600;
 /// Upper safety ceiling for user-configured `max_bash_timeout_secs` (1 hour).
 pub const MAX_CONFIGURABLE_TIMEOUT: u64 = 3600;
-/// Default silent-output duration (seconds) before a foreground `bash` command without an explicit
-/// `timeout` is automatically promoted to [`BackgroundProcessManager`] instead of blocking.
+/// Default silent-output duration (seconds) before an interactive foreground `bash` command
+/// without an explicit `timeout` is automatically promoted to [`BackgroundProcessManager`].
 pub const DEFAULT_IDLE_BACKGROUND_SECS: u64 = 15;
-/// Default active foreground duration (seconds) before a long-running `bash` command without an
-/// explicit `timeout` is automatically promoted to [`BackgroundProcessManager`] so the user can
-/// keep chatting with the agent while the command runs live in the background.
+/// Conservative silent-output duration (seconds) used by default in headless (`non_interactive`)
+/// sessions so compilation/linking pauses (e.g. `cargo test`) complete synchronously without
+/// burning extra polling turns.
+pub const HEADLESS_IDLE_BACKGROUND_SECS: u64 = 45;
+/// Default active foreground duration (seconds) before a long-running interactive `bash` command
+/// without an explicit `timeout` is automatically promoted to [`BackgroundProcessManager`] so the
+/// user can keep chatting with the agent while the command runs live in the background.
 pub const DEFAULT_FOREGROUND_BACKGROUND_SECS: u64 = 30;
 /// Rolling byte buffer retained per managed background process.
 const BG_OUTPUT_CAP: usize = 128 << 10;
@@ -203,6 +207,32 @@ pub trait CommandRunner: Send + Sync {
         on_output: Option<OutputCallback>,
         bg_manager: &'a BackgroundProcessManager,
     ) -> Pin<Box<dyn Future<Output = Result<ForegroundOutcome, String>> + Send + 'a>> {
+        self.run_streaming_or_background_with_policy(
+            command,
+            timeout,
+            idle_timeout,
+            true,
+            cancel,
+            on_output,
+            bg_manager,
+        )
+    }
+
+    /// Policy-aware variant of [`Self::run_streaming_or_background`]. When `promote_on_timeout` is
+    /// `true`, hitting `timeout` migrates the live process to `bg_manager`
+    /// (`AutoBackgroundedOnTimeout`); when `false`, hitting `timeout` kills the process and
+    /// returns a timeout error (preserving hard-timeout semantics for headless/explicit caps).
+    #[allow(clippy::too_many_arguments)]
+    fn run_streaming_or_background_with_policy<'a>(
+        &'a self,
+        command: &'a str,
+        timeout: Duration,
+        idle_timeout: Duration,
+        promote_on_timeout: bool,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+        bg_manager: &'a BackgroundProcessManager,
+    ) -> Pin<Box<dyn Future<Output = Result<ForegroundOutcome, String>> + Send + 'a>> {
         match self.build_command(command) {
             Ok(cmd) => {
                 let cmd_label = command.to_string();
@@ -213,6 +243,7 @@ pub trait CommandRunner: Send + Sync {
                         cmd_label,
                         timeout,
                         idle_timeout,
+                        promote_on_timeout,
                         cancel,
                         on_output,
                         bg_manager,
@@ -1677,11 +1708,12 @@ impl CommandRunner for PersistentShellRunner {
         }
     }
 
-    fn run_streaming_or_background<'a>(
+    fn run_streaming_or_background_with_policy<'a>(
         &'a self,
         command: &'a str,
         timeout: Duration,
         idle_timeout: Duration,
+        promote_on_timeout: bool,
         cancel: watch::Receiver<bool>,
         on_output: Option<OutputCallback>,
         bg_manager: &'a BackgroundProcessManager,
@@ -1702,6 +1734,7 @@ impl CommandRunner for PersistentShellRunner {
                                 cmd_label,
                                 timeout,
                                 idle_timeout,
+                                promote_on_timeout,
                                 cancel,
                                 on_output,
                                 bg_manager,
@@ -1730,6 +1763,7 @@ impl CommandRunner for PersistentShellRunner {
                             cmd_label,
                             timeout,
                             idle_timeout,
+                            promote_on_timeout,
                             cancel,
                             on_output,
                             bg_manager,
@@ -1764,10 +1798,11 @@ impl CommandRunner for PersistentShellRunner {
         }
         #[cfg(not(unix))]
         {
-            self.inner.run_streaming_or_background(
+            self.inner.run_streaming_or_background_with_policy(
                 command,
                 timeout,
                 idle_timeout,
+                promote_on_timeout,
                 cancel,
                 on_output,
                 bg_manager,
@@ -2841,6 +2876,7 @@ async fn run_process_or_background(
     command_label: String,
     timeout: Duration,
     idle_timeout: Duration,
+    promote_on_timeout: bool,
     mut cancel: watch::Receiver<bool>,
     on_output: Option<OutputCallback>,
     bg_manager: &BackgroundProcessManager,
@@ -2948,7 +2984,7 @@ async fn run_process_or_background(
                     }
                     break;
                 }
-                if let Ok(slot) = bg_manager.reserve_slot() {
+                if promote_on_timeout && let Ok(slot) = bg_manager.reserve_slot() {
                     capture.flush_stream(&on_output);
                     let seed = capture.seed_bytes();
                     let total = capture.total;
@@ -3000,7 +3036,7 @@ async fn run_process_or_background(
                 if child_exited {
                     break;
                 }
-                if let Ok(slot) = bg_manager.reserve_slot() {
+                if promote_on_timeout && let Ok(slot) = bg_manager.reserve_slot() {
                     capture.flush_stream(&on_output);
                     let seed = capture.seed_bytes();
                     let total = capture.total;
@@ -3050,7 +3086,7 @@ async fn run_process_or_background(
                 if child_exited {
                     break;
                 }
-                if let Ok(slot) = bg_manager.reserve_slot() {
+                if promote_on_timeout && let Ok(slot) = bg_manager.reserve_slot() {
                     capture.flush_stream(&on_output);
                     let seed = capture.seed_bytes();
                     let total = capture.total;
@@ -3191,7 +3227,7 @@ async fn run_process_or_background(
                 if let Ok(Some(status)) = child.try_wait() {
                     group_guard.0 = None;
                     Ok(status)
-                } else if let Ok(slot) = bg_manager.reserve_slot() {
+                } else if promote_on_timeout && let Ok(slot) = bg_manager.reserve_slot() {
                     let seed = capture.seed_bytes();
                     let total = capture.total;
                     let partial_output = capture.format_output();

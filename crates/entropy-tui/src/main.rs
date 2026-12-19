@@ -1176,8 +1176,10 @@ pub(crate) fn build_turn_config_with_host(
         .with_secret_env_vars(config_secret_env_vars.clone())
         .with_direct_secrets(config_direct_secrets.clone())
         .with_max_bash_timeout(config.effective_max_bash_timeout_secs())
-        .with_idle_background_timeout(config.effective_idle_background_timeout())
-        .with_foreground_background_timeout(config.effective_foreground_background_timeout())
+        .with_idle_background_timeout(config.effective_idle_background_timeout_for_mode(non_interactive))
+        .with_foreground_background_timeout(
+            config.effective_foreground_background_timeout_for_mode(non_interactive),
+        )
         .with_bash_only(minimal_context);
     if sandbox.is_enabled() && capabilities.bash && !has_host_runner {
         workspace = workspace.with_unsandboxed_retry_runner(Arc::new(
@@ -2834,11 +2836,11 @@ pub(crate) fn submit_user_message(
         };
 
     let turn_message_index = state.chat.messages.len();
-    let checkpoint = Arc::new(CheckpointRecorder::new_in_workspace(
-        turn_message_index,
-        &text,
-        &state.workspace_root,
-    ));
+    let checkpoint = Arc::new(if state.config.git_checkpoints_enabled() {
+        CheckpointRecorder::new_in_workspace(turn_message_index, &text, &state.workspace_root)
+    } else {
+        CheckpointRecorder::new(turn_message_index, &text)
+    });
 
     let images = std::mem::take(&mut state.pending_images);
     let user_msg = build_user_message(&text, &images, None);
@@ -2894,11 +2896,15 @@ pub(crate) fn resume_interrupted_turn(state: &mut AppState, tx: &mpsc::Unbounded
         };
 
     let turn_message_index = state.chat.messages.len();
-    let checkpoint = Arc::new(CheckpointRecorder::new_in_workspace(
-        turn_message_index,
-        "Resumed turn",
-        &state.workspace_root,
-    ));
+    let checkpoint = Arc::new(if state.config.git_checkpoints_enabled() {
+        CheckpointRecorder::new_in_workspace(
+            turn_message_index,
+            "Resumed turn",
+            &state.workspace_root,
+        )
+    } else {
+        CheckpointRecorder::new(turn_message_index, "Resumed turn")
+    });
     let _ = launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx, false);
 }
 
