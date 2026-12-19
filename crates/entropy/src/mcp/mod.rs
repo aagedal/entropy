@@ -3114,14 +3114,22 @@ impl McpManager {
         if missing_http.is_empty() {
             return;
         }
-        let mut newly_discovered = Vec::new();
-        for (name, _cfg) in missing_http {
-            if let Ok(client) = self.ensure_client(&name).await
-                && let Ok(list) = client.list_tools(&name).await
-            {
-                newly_discovered.extend(list);
-            }
-        }
+        let futs = missing_http.into_iter().map(|(name, _cfg)| async move {
+            let fut = async {
+                let client = self.ensure_client(&name).await.ok()?;
+                client.list_tools(&name).await.ok()
+            };
+            tokio::time::timeout(Duration::from_secs(5), fut)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        });
+        let newly_discovered: Vec<McpToolInfo> = futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
         if !newly_discovered.is_empty() {
             let mut guard = self.recovered_tools.write().await;
             for tool in newly_discovered {
@@ -3560,7 +3568,14 @@ impl ToolProvider for McpManager {
             };
 
             if name == "mcp_discover" {
-                self.retry_failed_http_servers().await;
+                let cancelled = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel) => true,
+                    _ = self.retry_failed_http_servers() => false,
+                };
+                if cancelled {
+                    return "Not run: the user stopped the agent.".into();
+                }
                 let extra = self.recovered_tools.read().await.clone();
                 return self.discover_tools_with_extra(&parsed_args, &extra);
             }
@@ -3686,7 +3701,14 @@ impl ToolProvider for McpManager {
             });
             let Some(info) = resolved else {
                 // One-shot retry for transiently offline HTTP MCP servers before failing.
-                self.retry_failed_http_servers().await;
+                let cancelled = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel) => true,
+                    _ = self.retry_failed_http_servers() => false,
+                };
+                if cancelled {
+                    return "Not run: the user stopped the agent.".into();
+                }
                 let extra = self.recovered_tools.read().await;
                 if let Some(info) = resolve_tool_in_slice(&extra, &target_name) {
                     drop(extra);

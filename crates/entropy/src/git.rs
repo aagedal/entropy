@@ -623,7 +623,6 @@ impl EphemeralWorktree {
             }
         };
         let _ = out;
-        create_guard.armed = false;
         let canonical =
             strip_windows_verbatim_prefix(tokio::fs::canonicalize(&path).await.unwrap_or(path));
         {
@@ -642,6 +641,7 @@ impl EphemeralWorktree {
                 canonical.clone()
             }
         };
+        create_guard.armed = false;
         Ok(Self {
             repo_root,
             path: canonical,
@@ -1347,12 +1347,16 @@ async fn run_cmd_with_limit_and_stdin(
         };
         // Feed stdin and drain stdout/stderr pipes to EOF *before* calling `child.wait()` so the
         // child PID is never reaped (and eligible for OS PID recycling) while `pg_guard` is armed.
+        // Borrow `&mut child` rather than moving it into `run` so `pg_guard` (declared after
+        // `child`) always drops before `child` on timeout or cancellation.
+        let child_ref = &mut child;
+        let pg_guard_ref = &mut pg_guard;
         let ((), out_res, err_res) = tokio::join!(write_in, read_bounded(stdout), read_err(stderr));
-        let status = child
+        let status = child_ref
             .wait()
             .await
             .with_context(|| format!("waiting for `{program}`"))?;
-        pg_guard.0 = None;
+        pg_guard_ref.0 = None;
         let (stdout_bytes, stdout_truncated) = out_res.unwrap_or_default();
         let stderr_bytes = err_res.unwrap_or_default();
         Ok::<GitCmdOutput, anyhow::Error>(GitCmdOutput {
@@ -1365,9 +1369,15 @@ async fn run_cmd_with_limit_and_stdin(
         })
     };
 
-    tokio::time::timeout(timeout, run)
-        .await
-        .with_context(|| format!("`{program} {}` timed out", args.join(" ")))?
+    match tokio::time::timeout(timeout, run).await {
+        Ok(res) => res,
+        Err(_) => {
+            crate::tools::kill_process_group_async(pg_guard.0.take()).await;
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+            anyhow::bail!("`{program} {}` timed out", args.join(" "));
+        }
+    }
 }
 
 /// Fast synchronous Git summary probe (handy from blocking background threads),
