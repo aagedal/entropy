@@ -121,6 +121,10 @@
       "type": "boolean",
       "description": "Automatically include discovered SKILL.md skills in the system prompt index so the agent can proactively use them (default false: skills load on demand via /<skill> with 0 base tokens)."
     },
+    "git_checkpoints": {
+      "type": "boolean",
+      "description": "Opt-in deduplicated Git-tree turn checkpoints via temporary GIT_INDEX_FILE (default false: uses lightweight per-file checkpoints capped at 4 MiB per touched file)."
+    },
     "resource_meter": { "type": "boolean" },
     "persistent_shell": { "type": "boolean" },
     "minimal_context": { "type": "boolean" },
@@ -131,6 +135,11 @@
     "post_edit_check": {
       "type": "string",
       "description": "Post-edit verification command: 'auto', 'lsp', 'off', or a shell command."
+    },
+    "post_edit_check_timeout_secs": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Timeout in seconds for post_edit_check (default 15)."
     },
     "done_check": {
       "type": "string",
@@ -170,7 +179,8 @@
           "description": "Workspace-relative paths or globs kept read-only (e.g. tests/, .github/workflows/, CODEOWNERS)."
         },
         "default_allow_safe": { "type": "boolean" },
-        "default_deny_dangerous": { "type": "boolean" }
+        "default_deny_dangerous": { "type": "boolean" },
+        "allow_trusted_verify": { "type": "boolean" }
       }
     },
     "compaction": {
@@ -186,8 +196,7 @@
           "minimum": 0,
           "description": "Optional absolute soft compaction token ceiling (0 disables provider-aware soft caps on 1M cloud models)."
         },
-        "background": { "type": "boolean" },
-        "keep_recent_tokens": { "type": "integer", "minimum": 0 }
+        "background": { "type": "boolean" }
       }
     },
     "subagent": {
@@ -295,6 +304,7 @@
           "bearer_token": { "type": "string" },
           "bearer_token_env": { "type": "string" },
           "protocol": { "type": "string" },
+          "oauth": { "type": "object" },
           "enabled": { "type": "boolean" }
         }
       }

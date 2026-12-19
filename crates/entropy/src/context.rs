@@ -141,14 +141,15 @@ impl ContextBudget {
         if cap == 0 {
             return Self::for_window(self.context_window);
         }
+        let base = Self::for_window(self.context_window);
         let clamped_cap = cap.clamp(4_096, self.context_window);
         let ratio = ((clamped_cap as f64) / (self.context_window as f64)).clamp(0.15, 0.95) as f32;
-        if ratio < self.compact_ratio {
-            self.compact_ratio = ratio;
-            if self.prune_ratio >= self.compact_ratio - 0.04 {
-                self.prune_ratio = (self.compact_ratio * 0.88).max(0.10);
-                self.prune_target_ratio = (self.prune_ratio * 0.75).max(0.08);
-            }
+        self.compact_ratio = ratio;
+        self.prune_ratio = base.prune_ratio;
+        self.prune_target_ratio = base.prune_target_ratio;
+        if self.prune_ratio >= self.compact_ratio - 0.04 {
+            self.prune_ratio = (self.compact_ratio * 0.88).max(0.10);
+            self.prune_target_ratio = (self.prune_ratio * 0.75).max(0.08);
         }
         self
     }
@@ -162,15 +163,33 @@ impl ContextBudget {
         let Some(reserve_tokens) = parse_compaction_buffer(spec, self.context_window) else {
             return self;
         };
+        let base = Self::for_window(self.context_window);
         let target_compact_tokens = self.context_window.saturating_sub(reserve_tokens);
         let ratio = ((target_compact_tokens as f64) / (self.context_window as f64))
             .clamp(0.50, 0.95) as f32;
         self.compact_ratio = ratio;
+        self.prune_ratio = base.prune_ratio;
+        self.prune_target_ratio = base.prune_target_ratio;
         if self.prune_ratio >= self.compact_ratio - 0.05 {
             self.prune_ratio = (self.compact_ratio - 0.12).clamp(0.35, 0.85);
             self.prune_target_ratio = (self.prune_ratio - 0.18).clamp(0.25, self.prune_ratio);
         }
         self
+    }
+
+    /// Applies both `[compaction].buffer` and `[compaction].max_tokens` in canonical precedence:
+    /// `max_tokens = 0` disables provider soft caps before applying `buffer`; any non-zero
+    /// `max_tokens` sets an explicit absolute ceiling (taking precedence over `buffer`).
+    pub fn with_compaction_config(self, cfg: &crate::config::CompactionConfig) -> Self {
+        match cfg.max_tokens {
+            Some(0) => self
+                .with_compaction_max_tokens(Some(0))
+                .with_compaction_buffer(cfg.buffer.as_deref()),
+            Some(cap) => self
+                .with_compaction_buffer(cfg.buffer.as_deref())
+                .with_compaction_max_tokens(Some(cap)),
+            None => self.with_compaction_buffer(cfg.buffer.as_deref()),
+        }
     }
 
     /// Soft token watermark where background auto-compaction pre-computes a summary asynchronously
@@ -2544,11 +2563,7 @@ pub fn plan_compaction_for_budget(
 /// message from its corresponding `role: "tool"` replies.
 pub fn compaction_split_index(chat: &Chat, keep_recent_messages: usize) -> Option<usize> {
     let keep = keep_recent_messages.max(1);
-    let start = chat
-        .compaction
-        .as_ref()
-        .map_or(0, |c| c.before_index)
-        .min(chat.messages.len());
+    let start = chat.active_start_index();
     let active_len = chat.messages.len().saturating_sub(start);
     if active_len <= keep.saturating_add(2) {
         return None;
@@ -2664,14 +2679,17 @@ pub fn build_compaction_prompt_with_scale(
     let tool_clip = (2_400 * scale / 100).max(480);
     let user_clip = (3_000 * scale / 100).max(600);
     let split_end = plan.split_index.min(chat.messages.len());
-    let start = chat
+    let clear_start = chat.clear_before_index.unwrap_or(0).min(split_end);
+    let start = chat.active_start_index().min(split_end);
+    let mut transcript = String::new();
+    let has_active_prev_compaction = chat
         .compaction
         .as_ref()
-        .map_or(0, |c| c.before_index)
-        .min(split_end);
-    let mut transcript = String::new();
+        .is_some_and(|prev| chat.clear_before_index.is_none() || prev.before_index > clear_start);
 
-    if let Some(prev) = &chat.compaction {
+    if has_active_prev_compaction
+        && let Some(prev) = &chat.compaction
+    {
         transcript.push_str("## Previous summary\n");
         transcript.push_str(prev.summary.trim());
         transcript.push_str("\n\n");
@@ -2706,7 +2724,7 @@ pub fn build_compaction_prompt_with_scale(
             ));
         }
     } else {
-        if chat.compaction.is_some() {
+        if has_active_prev_compaction {
             transcript.push_str("## Subsequent turns to fold in\n");
         }
         transcript.push_str(&format_messages_for_compaction(
@@ -4607,5 +4625,91 @@ pub const ETA_VALUE: usize = 7007;
         let stub = format_pruned_stub(meta[1].as_ref(), messages[1]["content"].as_str().unwrap());
         assert!(stub.contains("read src/a.rs, src/b.rs"), "{stub}");
         assert!(!stub.contains("read ?"), "{stub}");
+    }
+
+    #[test]
+    fn compaction_config_raises_and_overrides_provider_soft_cap_and_respects_clear_boundary() {
+        // 1. 1M Anthropic soft cap (~367k) can be raised via `max_tokens`, disabled via `0`
+        //    while keeping `buffer`, or overridden via `buffer` alone with healthy `prune_ratio`.
+        let anth = ContextBudget::for_window_and_wire(1_000_000, WireProtocol::AnthropicMessages);
+        assert_eq!(anth.compact_threshold(), ANTHROPIC_1M_SOFT_COMPACT_TOKENS);
+
+        let raised = anth.with_compaction_config(&crate::config::CompactionConfig {
+            buffer: None,
+            max_tokens: Some(600_000),
+            background: None,
+        });
+        assert!(
+            (595_000..=605_000).contains(&raised.compact_threshold()),
+            "expected explicit max_tokens=600k to raise above 367k soft cap, got {}",
+            raised.compact_threshold()
+        );
+        assert!(
+            raised.prune_ratio > 0.50,
+            "prune_ratio should scale up with raised ceiling, got {}",
+            raised.prune_ratio
+        );
+
+        let disabled_with_buf = anth.with_compaction_config(&crate::config::CompactionConfig {
+            buffer: Some("20%".into()),
+            max_tokens: Some(0),
+            background: None,
+        });
+        assert!(
+            (795_000..=805_000).contains(&disabled_with_buf.compact_threshold()),
+            "max_tokens=0 + buffer=20% must honor 800k, got {}",
+            disabled_with_buf.compact_threshold()
+        );
+        assert!(
+            disabled_with_buf.prune_ratio > 0.60,
+            "prune_ratio should not stay stuck at 32%, got {}",
+            disabled_with_buf.prune_ratio
+        );
+
+        let buf_only = anth.with_compaction_config(&crate::config::CompactionConfig {
+            buffer: Some("20%".into()),
+            max_tokens: None,
+            background: None,
+        });
+        assert!((795_000..=805_000).contains(&buf_only.compact_threshold()));
+        assert!(buf_only.prune_ratio > 0.60);
+
+        // 2. Compaction split & prompt generation must respect `clear_before_index` and never
+        //    leak pre-`/clear` messages into summaries.
+        let mut chat = Chat::new("proj");
+        chat.messages = vec![
+            json!({"role": "user", "content": "PRE_CLEAR_SECRET_TOKEN"}),
+            json!({"role": "assistant", "content": "Acknowledged pre-clear."}),
+            json!({"role": "user", "content": "Turn 2 before clear"}),
+            json!({"role": "assistant", "content": "Reply 2"}),
+        ];
+        chat.clear_context();
+        chat.messages.extend([
+            json!({"role": "user", "content": "Post-clear Q1"}),
+            json!({"role": "assistant", "content": "Post-clear A1"}),
+            json!({"role": "user", "content": "Post-clear Q2"}),
+            json!({"role": "assistant", "content": "Post-clear A2"}),
+            json!({"role": "user", "content": "Post-clear Q3"}),
+            json!({"role": "assistant", "content": "Post-clear A3"}),
+        ]);
+        let split = compaction_split_index(&chat, 2).expect("post-clear messages should split");
+        assert!(
+            split >= 5,
+            "split index must be strictly after clear_before_index (4), got {split}"
+        );
+        let plan = CompactionPlan {
+            split_index: split,
+            is_split_turn: false,
+            turn_user_index: None,
+            read_files: Vec::new(),
+            modified_files: Vec::new(),
+        };
+        let prompt = build_compaction_prompt_with_options(&chat, &plan, 32_768, None);
+        let serialized = serde_json::to_string(&prompt).unwrap();
+        assert!(
+            !serialized.contains("PRE_CLEAR_SECRET_TOKEN"),
+            "compaction prompt must never include pre-/clear history: {serialized}"
+        );
+        assert!(serialized.contains("Post-clear Q1"));
     }
 }

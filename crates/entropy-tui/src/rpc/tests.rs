@@ -456,17 +456,31 @@ async fn rpc_parity_commands_cover_mode_model_fork_rewind_context_and_mcp() {
     let r = wait_for_event(&out_buf, |v| v["id"] == "sc0").await;
     assert_eq!(r["ok"], false);
 
-    // `fork` at message 2 -> switches to forked session -> `rewind` to 1 -> `delete_session` on original
+    // `fork` at message 2 -> switches to forked session -> `clear_context` at 2 -> `rewind` to 1
+    // (must clear stale `clear_before_index > target`) -> `delete_session` on original
     send(&mut client_tx, r#"{"id":"fk","cmd":"fork","at":2}"#).await;
     let r = wait_for_event(&out_buf, |v| v["id"] == "fk").await;
     assert_eq!(r["ok"], true);
     assert_eq!(r["message_count"], 2);
     assert_eq!(r["parent_id"], orig_id);
+    let forked_id = r["chat"].as_str().unwrap().to_string();
+
+    send(&mut client_tx, r#"{"id":"clr2","cmd":"clear_context"}"#).await;
+    let r = wait_for_event(&out_buf, |v| v["id"] == "clr2").await;
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["clear_before_index"], 2);
 
     send(&mut client_tx, r#"{"id":"rw","cmd":"rewind","turn_index":1,"restore_files":false}"#).await;
     let r = wait_for_event(&out_buf, |v| v["id"] == "rw").await;
     assert_eq!(r["ok"], true);
     assert_eq!(r["message_count"], 1);
+    let rewound = ChatStore::at(dir.join("chats"))
+        .load(&project_id, &forked_id)
+        .unwrap();
+    assert_eq!(
+        rewound.clear_before_index, None,
+        "rewinding before clear_before_index must clear stale boundary"
+    );
 
     send(
         &mut client_tx,

@@ -549,6 +549,22 @@ impl PathResolver {
         self.path_rules.is_hidden(path, &roots)
     }
 
+    fn is_hidden_lsp_path(&self, path: &Path) -> bool {
+        if self.path_rules.hidden_paths.is_empty() {
+            return false;
+        }
+        let full = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.main().join(path)
+        };
+        let lexical = crate::path_rules::lexical_normalize(&full);
+        if self.is_hidden(&lexical) {
+            return true;
+        }
+        real_path(&full).is_some_and(|real| self.is_hidden(&real))
+    }
+
     /// `path` (relative to the main folder unless absolute) with symlinks resolved, if the
     /// project lets the agent use it so.
     fn relative_path_hint(&self, raw_path: &str, access: Access) -> Option<String> {
@@ -640,14 +656,22 @@ impl PathResolver {
         }
         if !self.path_rules.is_empty() {
             let roots = self.roots();
-            if let Some(rule) = self.path_rules.matching_hidden_rule(&real, &roots) {
+            let lexical = crate::path_rules::lexical_normalize(&joined);
+            if let Some(rule) = self
+                .path_rules
+                .matching_hidden_rule(&real, &roots)
+                .or_else(|| self.path_rules.matching_hidden_rule(&lexical, &roots))
+            {
                 return Err(format!(
                     "{} matches hidden path rule `{rule}` (no read/write)",
                     self.show(&real)
                 ));
             }
             if access == Access::Write
-                && let Some(rule) = self.path_rules.matching_write_protected_rule(&real, &roots)
+                && let Some(rule) = self
+                    .path_rules
+                    .matching_write_protected_rule(&real, &roots)
+                    .or_else(|| self.path_rules.matching_write_protected_rule(&lexical, &roots))
             {
                 return Err(format!(
                     "{} matches write-protected path rule `{rule}` (read-only)",
@@ -2494,7 +2518,11 @@ impl Workspace {
                 .workspace_symbols_checked(query, hint_path.as_deref(), cancel)
                 .await
             {
-                Ok(Some(symbols)) => {
+                Ok(Some(mut symbols)) => {
+                    symbols.retain(|s| !self.resolver.is_hidden_lsp_path(&s.path));
+                    if symbols.is_empty() {
+                        return Ok(format!("No workspace symbols matching `{query}`."));
+                    }
                     let count = symbols.len();
                     let root = self.main().to_path_buf();
                     let body = tokio::task::spawn_blocking(move || {
@@ -2652,7 +2680,13 @@ impl Workspace {
 
         match op.as_str() {
             "definition" | "def" => match lsp.definition_checked(&path, resolved_line, resolved_col, cancel).await {
-                Ok(Some(locs)) => {
+                Ok(Some(mut locs)) => {
+                    locs.retain(|l| !self.resolver.is_hidden_lsp_path(Path::new(&l.path)));
+                    if locs.is_empty() {
+                        return Ok(format!(
+                            "No definition found at {shown}:{resolved_line}:{resolved_col}."
+                        ));
+                    }
                     let loc_count = locs.len();
                     let root = self.main().to_path_buf();
                     let body = tokio::task::spawn_blocking(move || {
@@ -2669,7 +2703,13 @@ impl Workspace {
                 Err(err) => Err(format!("{err}; fall back to `grep` or `read`")),
             },
             "references" | "refs" => match lsp.references_checked(&path, resolved_line, resolved_col, true, cancel).await {
-                Ok(Some(locs)) => {
+                Ok(Some(mut locs)) => {
+                    locs.retain(|l| !self.resolver.is_hidden_lsp_path(Path::new(&l.path)));
+                    if locs.is_empty() {
+                        return Ok(format!(
+                            "No references found at {shown}:{resolved_line}:{resolved_col}."
+                        ));
+                    }
                     let loc_count = locs.len();
                     let root = self.main().to_path_buf();
                     let body = tokio::task::spawn_blocking(move || {
@@ -3593,7 +3633,11 @@ impl Workspace {
             .unwrap_or(DEFAULT_TIMEOUT)
             .clamp(1, self.max_bash_timeout);
         let timeout_dur = Duration::from_secs(timeout);
-        if explicit_timeout.is_none() {
+        if explicit_timeout.is_none()
+            && (self.foreground_background_timeout.is_some()
+                || self.idle_background_timeout.is_some())
+        {
+            let promote_on_timeout = self.foreground_background_timeout.is_some();
             let fg_window = self
                 .foreground_background_timeout
                 .map(|d| d.min(timeout_dur))
@@ -3603,10 +3647,11 @@ impl Workspace {
                 .filter(|d| *d < fg_window)
                 .unwrap_or(Duration::ZERO);
             let outcome = runner
-                .run_streaming_or_background(
+                .run_streaming_or_background_with_policy(
                     &effective_command,
                     fg_window,
                     idle_timeout,
+                    promote_on_timeout,
                     cancel,
                     on_output,
                     self.background_processes.as_ref(),
@@ -3777,7 +3822,16 @@ impl Workspace {
         self.refresh_tracked_after_bash().await;
         let mut output = res?;
         output.output = super::compact_command_output(&output.output);
-        Ok(output.format())
+        let mut formatted = output.format();
+        if runner.is_sandboxed()
+            && super::bash_output_has_failure_footer(&formatted)
+            && crate::sandbox::is_sandbox_denial_output(&formatted)
+        {
+            formatted.push_str(
+                "\n[sandbox] Command failed due to OS sandbox restrictions (writes are limited to workspace/temp and sensitive/hidden paths are blocked). Do not retry the same command in a loop; explain what outside access is needed so the user can explicitly grant or run it outside the sandbox.",
+            );
+        }
+        Ok(formatted)
     }
 
     async fn refresh_tracked_after_bash(&self) {

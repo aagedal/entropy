@@ -53,13 +53,20 @@ pub async fn side_chat_reply(
     let q = question.trim();
     anyhow::ensure!(!q.is_empty(), "Enter a question after `/btw`.");
 
+    let clear_start = chat
+        .clear_before_index
+        .unwrap_or(0)
+        .min(chat.messages.len());
     let mut excerpt = String::new();
-    if let Some(comp) = &chat.compaction {
+    if let Some(comp) = &chat.compaction
+        && (chat.clear_before_index.is_none() || comp.before_index > clear_start)
+    {
         excerpt.push_str("[Earlier summary]\n");
         excerpt.push_str(&crate::tools::clip(&comp.summary, 1_200));
         excerpt.push_str("\n\n");
     }
-    let start = chat.messages.len().saturating_sub(14);
+    let active_start = chat.active_start_index();
+    let start = chat.messages.len().saturating_sub(14).max(active_start);
     for msg in &chat.messages[start..] {
         let role = msg["role"].as_str().unwrap_or("");
         if !matches!(role, "user" | "assistant") {
