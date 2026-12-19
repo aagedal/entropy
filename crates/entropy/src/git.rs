@@ -2817,6 +2817,45 @@ async fn apply_patch_file_with_limit(
         };
     }
 
+    // Snapshot touched working-tree files and `.git/index` before `git apply --3way` so a
+    // merge conflict can be rolled back cleanly without leaving `<<<<<<<` conflict markers or
+    // unmerged index stages behind.
+    let base_root = repo_root_for(root)
+        .await
+        .unwrap_or_else(|| root.to_path_buf());
+    let index_path = run_cmd("git", &["rev-parse", "--git-path", "index"], &base_root, Duration::from_secs(5))
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            let rel = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let p = PathBuf::from(rel);
+            if p.is_absolute() { p } else { base_root.join(p) }
+        });
+    let touched_rels = crate::subagent::extract_patch_touched_files(&patch_text);
+    let rollback_snapshot = {
+        let base_for_snap = base_root.clone();
+        let idx_for_snap = index_path.clone();
+        let rels = touched_rels.clone();
+        tokio::task::spawn_blocking(move || {
+            let index_bytes = idx_for_snap
+                .as_ref()
+                .and_then(|p| std::fs::read(p).ok());
+            let mut file_snaps: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(rels.len());
+            for rel in rels {
+                let target = base_for_snap.join(&rel);
+                let bytes = match std::fs::symlink_metadata(&target) {
+                    Ok(m) if m.is_file() && !m.file_type().is_symlink() => std::fs::read(&target).ok(),
+                    _ => None,
+                };
+                file_snaps.push((target, bytes));
+            }
+            (idx_for_snap, index_bytes, file_snaps)
+        })
+        .await
+        .ok()
+    };
+
     let three_way = run_cmd_with_stdin(
         "git",
         &["apply", "--3way", "-"],
@@ -2844,12 +2883,30 @@ async fn apply_patch_file_with_limit(
             Ok(format!("Applied patch (3-way merge):\n{stat}"))
         };
     }
+    if let Some((idx_path, idx_bytes, file_snaps)) = rollback_snapshot {
+        let _ = tokio::task::spawn_blocking(move || {
+            for (path, orig) in file_snaps {
+                match orig {
+                    Some(bytes) => {
+                        let _ = std::fs::write(&path, bytes);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+            if let (Some(p), Some(bytes)) = (idx_path, idx_bytes) {
+                let _ = std::fs::write(p, bytes);
+            }
+        })
+        .await;
+    }
     let stderr = String::from_utf8_lossy(&three_way.stderr);
     let msg = stderr.trim();
     bail!(
-        "3-way patch apply failed: {}",
+        "3-way patch apply failed (working tree and index restored): {}",
         if msg.is_empty() {
-            "git apply --3way failed (check working tree for conflict markers)"
+            "git apply --3way reported merge conflicts"
         } else {
             msg
         }

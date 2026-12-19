@@ -9,7 +9,7 @@ mod turn;
 mod tests;
 
 pub use compact::{
-    HandoffResult, compact_chat, compact_chat_with_focus, handoff_chat,
+    HandoffResult, compact_chat, compact_chat_with_config, compact_chat_with_focus, handoff_chat,
     normalize_side_chat_history, side_chat_reply,
 };
 pub use session::SessionManager;
@@ -807,12 +807,17 @@ impl DoomLoopGuard {
         self.total_nudges
     }
 
-    /// Resets turn-scoped nudge counters (e.g. after user mid-turn steering).
+    /// Resets turn-scoped nudge and cycle counters (e.g. after user mid-turn steering).
     pub fn reset_nudges(&mut self) {
         self.total_nudges = 0;
         self.streak = 0;
+        self.last_signature = None;
         self.bash_error_streak = 0;
+        self.last_bash_error_sig = None;
         self.consec_error_streak = 0;
+        self.last_consec_error = None;
+        self.recent.clear();
+        self.cycle_cooldown = 0;
         self.edit_fail_streaks.clear();
     }
 

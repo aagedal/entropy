@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use anyhow::Context;
 use base64::Engine as _;
 use entropy::{
-    ContextBudget, ImageAttachment, Skill, SubagentBudget, SubagentPersistence, WorkspaceFolder, compact_chat_with_focus, context,
+    ContextBudget, ImageAttachment, Skill, SubagentBudget, SubagentPersistence, WorkspaceFolder,
+    compact_chat_with_config, context,
     discard_worktree_patch, git, list_worktree_patches, run_subagent_loop_with_budget,
 };
 use serde_json::{Value, json};
@@ -156,28 +157,82 @@ pub(super) async fn try_handle_acp_slash_command(
                 write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
                 return true;
             }
+            if !sess.connection.is_ready() || sess.connection.missing_required_key() {
+                emit_text_chunk(
+                    writer,
+                    session_id,
+                    "agent_message_chunk",
+                    "No model connection is ready yet for `/btw`.",
+                )
+                .await;
+                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
+                return true;
+            }
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let (cancel_tx, mut cancel_rx) = watch::channel(false);
+            sess.active_prompt = Some(ActivePrompt {
+                cancelled: cancelled.clone(),
+                cancel_tx,
+            });
             let endpoint = sess.connection.endpoint();
             let chat_snapshot = sess.chat.clone();
             let writer_side = writer.clone();
             let sid = session_id.to_string();
             let q = question.to_string();
+            let internal_tx = internal_tx.clone();
             tokio::spawn(async move {
-                match entropy::side_chat_reply(&endpoint, &chat_snapshot, &[], &q).await {
-                    Ok(answer) => {
-                        emit_text_chunk(&writer_side, &sid, "agent_message_chunk", &answer).await;
-                        write_rpc_result(&writer_side, req_id, json!({ "stopReason": "end_turn" }))
-                            .await;
-                    }
-                    Err(e) => {
-                        write_rpc_error(
-                            &writer_side,
-                            Some(req_id),
-                            JSONRPC_INTERNAL_ERROR,
-                            &format!("/btw failed: {e:#}"),
-                        )
-                        .await;
+                struct SideChatPanicGuard {
+                    internal_tx: mpsc::UnboundedSender<InternalEvent>,
+                    sid: String,
+                    req_id: Option<Value>,
+                }
+                impl Drop for SideChatPanicGuard {
+                    fn drop(&mut self) {
+                        if let Some(req_id) = self.req_id.take() {
+                            let _ = self.internal_tx.send(InternalEvent::PromptFinished {
+                                session_id: self.sid.clone(),
+                                request_id: req_id,
+                                stop_reason: "end_turn",
+                                error: Some(
+                                    "internal error: `/btw` task terminated unexpectedly".into(),
+                                ),
+                                updated_chat: None,
+                            });
+                        }
                     }
                 }
+                let mut panic_guard = SideChatPanicGuard {
+                    internal_tx: internal_tx.clone(),
+                    sid: sid.clone(),
+                    req_id: Some(req_id.clone()),
+                };
+                let res = tokio::select! {
+                    r = entropy::side_chat_reply(&endpoint, &chat_snapshot, &[], &q) => Some(r),
+                    _ = async {
+                        while !*cancel_rx.borrow() {
+                            if cancel_rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => None,
+                };
+                let (stop_reason, error) = match res {
+                    None => ("cancelled", None),
+                    Some(_) if cancelled.load(Ordering::SeqCst) => ("cancelled", None),
+                    Some(Ok(answer)) => {
+                        emit_text_chunk(&writer_side, &sid, "agent_message_chunk", &answer).await;
+                        ("end_turn", None)
+                    }
+                    Some(Err(e)) => ("end_turn", Some(format!("/btw failed: {e:#}"))),
+                };
+                let req_id = panic_guard.req_id.take().unwrap_or(req_id);
+                let _ = internal_tx.send(InternalEvent::PromptFinished {
+                    session_id: sid,
+                    request_id: req_id,
+                    stop_reason,
+                    error,
+                    updated_chat: None,
+                });
             });
             true
         }
@@ -397,6 +452,7 @@ pub(super) async fn try_handle_acp_slash_command(
             });
             let mut chat_clone = sess.chat.clone();
             let endpoint = sess.connection.endpoint();
+            let compaction_cfg = sess.config.compaction.clone();
             let store = cfg.store.clone();
             let focus = (!rest.is_empty()).then(|| rest.to_string());
             let sid = session_id.to_string();
@@ -427,8 +483,9 @@ pub(super) async fn try_handle_acp_slash_command(
                     sid: sid.clone(),
                     req_id: Some(req_id.clone()),
                 };
+                let compaction_cfg = compaction_cfg.clone();
                 let res = tokio::select! {
-                    r = compact_chat_with_focus(&store, &endpoint, &mut chat_clone, 6, focus.as_deref()) => Some(r),
+                    r = compact_chat_with_config(&store, &endpoint, &mut chat_clone, 6, focus.as_deref(), &compaction_cfg) => Some(r),
                     _ = async {
                         while !*cancel_rx.borrow() {
                             if cancel_rx.changed().await.is_err() {

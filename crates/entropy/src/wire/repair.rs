@@ -911,7 +911,8 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
                     body_start + rel_end + CLOSE_INK.len(),
                 )
             } else {
-                // Fallback when closing sentinel was omitted: parse a single JSON object.
+                // Fallback when closing sentinel was omitted: parse a single JSON object (falling
+                // back to `repair_tool_arguments` on malformed trailing commas / unescaped newlines).
                 let rest = &content[body_start..];
                 let ws_skip = rest.len() - rest.trim_start().len();
                 let abs_json_start = body_start + ws_skip;
@@ -937,7 +938,32 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
                         cursor = after;
                         continue;
                     }
-                    _ => break,
+                    _ => {
+                        // Try repairing up to the next opener or end of content.
+                        let next_open = content[abs_json_start..]
+                            .find(OPEN_INK)
+                            .map(|r| abs_json_start + r)
+                            .unwrap_or(content.len());
+                        let candidate = content[abs_json_start..next_open].trim();
+                        let repaired = repair_tool_arguments(candidate);
+                        if let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(&repaired)
+                            && let Some((name, arguments)) =
+                                parse_json_tool_call_value(&val, &allowed_names, allowed_tools)
+                        {
+                            cleaned.push_str(&content[cursor..start]);
+                            calls.push(ToolCall {
+                                id: super::next_synthetic_call_id("call_text"),
+                                name,
+                                arguments,
+                            });
+                            cursor = next_open;
+                            continue;
+                        }
+                        let after = start + OPEN_INK.len();
+                        cleaned.push_str(&content[cursor..after]);
+                        cursor = after;
+                        continue;
+                    }
                 }
             };
             let repaired_inner = repair_tool_arguments(raw_inner);
@@ -953,8 +979,10 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
                 });
                 cursor = end_pos;
             } else {
-                cleaned.push_str(&content[cursor..end_pos]);
-                cursor = end_pos;
+                // Step past only the opener so a stray opener in prose never swallows a later valid block.
+                let after = start + OPEN_INK.len();
+                cleaned.push_str(&content[cursor..after]);
+                cursor = after;
             }
         }
         if !calls.is_empty() {

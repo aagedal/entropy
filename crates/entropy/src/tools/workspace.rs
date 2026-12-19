@@ -966,6 +966,10 @@ impl Workspace {
         &self.resolver.path_rules
     }
 
+    pub(crate) fn background_processes_arc(&self) -> Arc<BackgroundProcessManager> {
+        Arc::clone(&self.background_processes)
+    }
+
     /// Grants strictly read-only `read` access to specific files outside the workspace folders
     /// (such as global `SKILL.md` files). Never grants write access or adds them to `glob`/`grep`.
     pub fn with_allowed_read_files(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
@@ -3578,11 +3582,13 @@ impl Workspace {
         {
             if bg.eq_ignore_ascii_case("list") {
                 self.flush_finished_bg_git_snapshots().await;
+                self.refresh_tracked_after_bash().await;
                 return Ok(self.background_processes.list());
             } else if let Some(id) = bg.strip_prefix("output:").map(str::trim).filter(|s| !s.is_empty()) {
                 let res = self.background_processes.output(id);
                 if self.background_processes.is_finished(id) {
                     self.flush_bg_git_snapshot(id).await;
+                    self.refresh_tracked_after_bash().await;
                 }
                 return res;
             } else if let Some(id) = bg.strip_prefix("wait:").map(str::trim).filter(|s| !s.is_empty()) {
@@ -3596,11 +3602,13 @@ impl Workspace {
                     .await;
                 if self.background_processes.is_finished(id) {
                     self.flush_bg_git_snapshot(id).await;
+                    self.refresh_tracked_after_bash().await;
                 }
                 return res;
             } else if let Some(id) = bg.strip_prefix("stop:").map(str::trim).filter(|s| !s.is_empty()) {
                 let res = self.background_processes.stop(id).await;
                 self.flush_bg_git_snapshot(id).await;
+                self.refresh_tracked_after_bash().await;
                 return res;
             } else {
                 return Err(format!(
@@ -3672,19 +3680,26 @@ impl Workspace {
             .unwrap_or(DEFAULT_TIMEOUT)
             .clamp(1, self.max_bash_timeout);
         let timeout_dur = Duration::from_secs(timeout);
-        if explicit_timeout.is_none()
-            && (self.foreground_background_timeout.is_some()
-                || self.idle_background_timeout.is_some())
+        // Always route foreground `bash` calls through `run_streaming_or_background_with_policy`
+        // so interactive user promotion (`b` in Commands inspector) works even with explicit
+        // `timeout` or disabled auto-backgrounding timeouts.
         {
-            let promote_on_timeout = self.foreground_background_timeout.is_some();
-            let fg_window = self
-                .foreground_background_timeout
-                .map(|d| d.min(timeout_dur))
-                .unwrap_or(timeout_dur);
-            let idle_timeout = self
-                .idle_background_timeout
-                .filter(|d| *d < fg_window)
-                .unwrap_or(Duration::ZERO);
+            let promote_on_timeout =
+                explicit_timeout.is_none() && self.foreground_background_timeout.is_some();
+            let fg_window = if explicit_timeout.is_none() {
+                self.foreground_background_timeout
+                    .map(|d| d.min(timeout_dur))
+                    .unwrap_or(timeout_dur)
+            } else {
+                timeout_dur
+            };
+            let idle_timeout = if explicit_timeout.is_none() {
+                self.idle_background_timeout
+                    .filter(|d| *d < fg_window)
+                    .unwrap_or(Duration::ZERO)
+            } else {
+                Duration::ZERO
+            };
             let outcome = runner
                 .run_streaming_or_background_with_policy(
                     &effective_command,
@@ -3718,7 +3733,7 @@ impl Workspace {
                             "\n[sandbox] Command failed due to OS sandbox restrictions (writes are limited to workspace/temp and sensitive/hidden paths are blocked). Do not retry the same command in a loop; explain what outside access is needed so the user can explicitly grant or run it outside the sandbox.",
                         );
                     }
-                    return Ok(formatted);
+                    Ok(formatted)
                 }
                 Ok(ForegroundOutcome::AutoBackgrounded {
                     bg_id,
@@ -3771,7 +3786,7 @@ impl Workspace {
                         msg.push_str("\n\nPartial output captured so far:\n");
                         msg.push_str(&clip(trimmed, 4_000));
                     }
-                    return Ok(msg);
+                    Ok(msg)
                 }
                 Ok(ForegroundOutcome::AutoBackgroundedOnTimeout {
                     bg_id,
@@ -3817,7 +3832,7 @@ impl Workspace {
                         msg.push_str("\n\nPartial output captured so far:\n");
                         msg.push_str(&clip(trimmed, 4_000));
                     }
-                    return Ok(msg);
+                    Ok(msg)
                 }
                 Ok(ForegroundOutcome::UserBackgrounded {
                     bg_id,
@@ -3847,42 +3862,17 @@ impl Workspace {
                         msg.push_str("\n\nPartial output captured so far:\n");
                         msg.push_str(&clip(trimmed, 4_000));
                     }
-                    return Ok(msg);
+                    Ok(msg)
                 }
                 Err(err) => {
                     if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
                         record_git_bash_changes(self.main(), snap, ckpt).await;
                     }
                     self.refresh_tracked_after_bash().await;
-                    return Err(err);
+                    Err(err)
                 }
             }
         }
-        let res = runner
-            .run_streaming(&effective_command, timeout_dur, cancel, on_output)
-            .await;
-        if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
-            record_git_bash_changes(self.main(), snap, ckpt).await;
-        }
-        self.refresh_tracked_after_bash().await;
-        let mut output = res?;
-        output.output = super::compact_command_output(&output.output);
-        let mut formatted = output.format();
-        if runner.is_sandboxed()
-            && super::bash_output_has_failure_footer(&formatted)
-            && crate::sandbox::is_sandbox_denial_output(&formatted)
-        {
-            if let Some(id) = call_id {
-                self.sandbox_denied_calls
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(id.to_string());
-            }
-            formatted.push_str(
-                "\n[sandbox] Command failed due to OS sandbox restrictions (writes are limited to workspace/temp and sensitive/hidden paths are blocked). Do not retry the same command in a loop; explain what outside access is needed so the user can explicitly grant or run it outside the sandbox.",
-            );
-        }
-        Ok(formatted)
     }
 
     async fn refresh_tracked_after_bash(&self) {

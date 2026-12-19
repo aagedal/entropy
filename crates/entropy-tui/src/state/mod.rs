@@ -438,6 +438,7 @@ pub struct SlashSuggestCache {
     pub reasoning_effort: Option<ReasoningEffort>,
     pub theme_gen: u64,
     pub profiles_len: usize,
+    pub mcp_seq: u64,
     pub mcp_prompts_len: usize,
     pub items: Vec<SlashSuggestion>,
     /// Cached `(search_dir, mtime, sorted_subdir_names)` for `/cd` directory completion so
@@ -951,6 +952,40 @@ pub struct CliConfigOverrides {
     pub edit_mode: Option<entropy::EditMode>,
 }
 
+impl CliConfigOverrides {
+    /// Applies every CLI flag override uniformly onto a freshly loaded/merged [`EntropyConfig`]
+    /// so startup, `/trust`, `/cd`, `/config edit`, and ACP secondary-`cwd` sessions stay in lockstep.
+    pub fn apply(&self, cfg: &mut EntropyConfig) {
+        if let Some(check) = &self.check {
+            cfg.post_edit_check = Some(check.clone());
+        }
+        if self.web_fetch {
+            cfg.web_fetch = Some(true);
+        }
+        if self.web_search {
+            cfg.web_search.enabled = Some(true);
+        }
+        if self.persistent_shell {
+            cfg.persistent_shell = Some(true);
+        }
+        if self.minimal_context {
+            cfg.minimal_context = Some(true);
+            for prof in cfg.profiles.values_mut() {
+                prof.minimal_context = None;
+            }
+        }
+        if self.auto_load_skills {
+            cfg.auto_load_skills = Some(true);
+        }
+        if let Some(edit_mode) = self.edit_mode {
+            cfg.edit_mode = Some(edit_mode);
+        }
+        if let Some(timeout) = self.stream_idle_timeout_secs {
+            cfg.stream_idle_timeout_secs = Some(timeout);
+        }
+    }
+}
+
 impl std::fmt::Debug for CliConfigOverrides {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CliConfigOverrides")
@@ -1051,6 +1086,12 @@ pub enum TuiEvent {
     McpPromptResolved {
         seq: u64,
         label: String,
+        result: Result<String, String>,
+    },
+    SideChatFinished {
+        chat_id: String,
+        workspace_seq: u64,
+        question: String,
         result: Result<String, String>,
     },
     Notice {
@@ -2803,30 +2844,7 @@ impl AppState {
             })
             .unwrap_or_else(|| pending.global_config.clone());
         merged.merge(pending.project_config.clone());
-        if let Some(check) = &pending.cli_overrides.check {
-            merged.post_edit_check = Some(check.clone());
-        }
-        if pending.cli_overrides.web_fetch {
-            merged.web_fetch = Some(true);
-        }
-        if pending.cli_overrides.web_search {
-            merged.web_search.enabled = Some(true);
-        }
-        if pending.cli_overrides.persistent_shell {
-            merged.persistent_shell = Some(true);
-        }
-        if pending.cli_overrides.minimal_context {
-            merged.minimal_context = Some(true);
-            for prof in merged.profiles.values_mut() {
-                prof.minimal_context = None;
-            }
-        }
-        if let Some(edit_mode) = pending.cli_overrides.edit_mode {
-            merged.edit_mode = Some(edit_mode);
-        }
-        if let Some(timeout) = pending.cli_overrides.stream_idle_timeout_secs {
-            merged.stream_idle_timeout_secs = Some(timeout);
-        }
+        pending.cli_overrides.apply(&mut merged);
 
         let approvals = pending
             .cli_overrides
@@ -3524,6 +3542,24 @@ impl AppState {
         now_expanded
     }
 
+    /// Explicitly stashes `draft` into the prompt stash (used by `/stash <draft>`).
+    pub fn stash_text(&mut self, draft: &str) {
+        let trimmed = draft.trim();
+        if trimmed.is_empty() {
+            self.stash_or_pop_composer(false);
+            return;
+        }
+        let prev = self.prompt_stash.replace(trimmed.to_string());
+        if let Some(old) = prev {
+            self.composer.clear();
+            self.composer.insert_str(&old);
+            self.on_composer_edited();
+            self.set_toast("Stashed draft and restored previous stash into composer.");
+        } else {
+            self.set_toast("Stashed draft (run `/stash` or press `Alt+S` to pop).");
+        }
+    }
+
     /// Stashes the current composer draft (or pops a previously stashed draft when the composer is empty).
     pub fn stash_or_pop_composer(&mut self, force_pop: bool) {
         let current = self.composer.expanded_text();
@@ -3622,6 +3658,8 @@ impl AppState {
         self.turn_started_at = None;
         self.step_started_at = None;
         self.busy_label = None;
+        self.turn_may_have_mutated_files = false;
+        self.turn_used_subagent = false;
         self.pending_approval = None;
         self.approval_feedback = None;
         self.queued_prompt = None;
@@ -3813,30 +3851,7 @@ impl AppState {
         );
         let config_warnings = loaded.warnings;
         let mut new_config = loaded.config;
-        if let Some(check) = &self.cli_overrides.check {
-            new_config.post_edit_check = Some(check.clone());
-        }
-        if self.cli_overrides.web_fetch {
-            new_config.web_fetch = Some(true);
-        }
-        if self.cli_overrides.web_search {
-            new_config.web_search.enabled = Some(true);
-        }
-        if self.cli_overrides.persistent_shell {
-            new_config.persistent_shell = Some(true);
-        }
-        if self.cli_overrides.minimal_context {
-            new_config.minimal_context = Some(true);
-            for prof in new_config.profiles.values_mut() {
-                prof.minimal_context = None;
-            }
-        }
-        if let Some(edit_mode) = self.cli_overrides.edit_mode {
-            new_config.edit_mode = Some(edit_mode);
-        }
-        if let Some(timeout) = self.cli_overrides.stream_idle_timeout_secs {
-            new_config.stream_idle_timeout_secs = Some(timeout);
-        }
+        self.cli_overrides.apply(&mut new_config);
 
         let next_spec = ConnectionSpec::from_cli_and_config(
             &new_config,

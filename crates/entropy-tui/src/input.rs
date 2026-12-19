@@ -7,7 +7,7 @@ use std::time::Duration;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use entropy::{compact_chat_with_focus, git, handoff_chat};
+use entropy::{compact_chat_with_config, git, handoff_chat};
 use tokio::sync::mpsc;
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -53,6 +53,7 @@ pub(crate) enum AltShortcut {
     Model,
     RawScrollback,
     CopyPicker,
+    StashDraft,
     WordLeft,
     WordRight,
     DeleteWordBack,
@@ -90,6 +91,7 @@ pub(crate) fn match_alt_shortcut_with(
             KeyCode::Char('m' | 'M') => return Some(AltShortcut::Model),
             KeyCode::Char('r' | 'R') => return Some(AltShortcut::RawScrollback),
             KeyCode::Char('c' | 'C') => return Some(AltShortcut::CopyPicker),
+            KeyCode::Char('s' | 'S') => return Some(AltShortcut::StashDraft),
             KeyCode::Left | KeyCode::Char('b' | 'B') => return Some(AltShortcut::WordLeft),
             KeyCode::Right | KeyCode::Char('f' | 'F') => return Some(AltShortcut::WordRight),
             KeyCode::Char('d' | 'D') => return Some(AltShortcut::DeleteWordForward),
@@ -112,6 +114,7 @@ pub(crate) fn match_alt_shortcut_with(
             KeyCode::Char('∫') => return Some(AltShortcut::WordLeft),
             KeyCode::Char('ƒ') => return Some(AltShortcut::WordRight),
             KeyCode::Char('∂') => return Some(AltShortcut::DeleteWordForward),
+            KeyCode::Char('ß') => return Some(AltShortcut::StashDraft),
             _ => {}
         }
     }
@@ -388,6 +391,10 @@ pub(crate) fn handle_key_event(
                 state.open_copy_overlay(None);
                 return LoopEffect::None;
             }
+            AltShortcut::StashDraft => {
+                state.stash_or_pop_composer(false);
+                return LoopEffect::None;
+            }
             AltShortcut::Provider => {
                 state.open_providers_overlay();
                 return LoopEffect::None;
@@ -618,6 +625,7 @@ pub(crate) fn handle_key_event(
             } else if state.busy {
                 state.sessions.stop(&state.chat.id);
                 let restored = if state.composer.text.is_empty()
+                    && state.busy_label.is_none()
                     && !state.turn_may_have_mutated_files
                 {
                     extract_last_user_prompt_text(&state.chat).inspect(|prompt| {
@@ -850,6 +858,7 @@ pub(crate) fn handle_key_event(
         }
         KeyCode::F(7) => {
             state.sidebar_hidden = !state.sidebar_hidden;
+            state.transcript_selection = None;
             state.set_toast(if state.sidebar_hidden {
                 "Docked sidebars hidden (F7 to restore)."
             } else {
@@ -3656,23 +3665,19 @@ pub(crate) fn dispatch_action(
         CommandAction::SideChat { question } => {
             let endpoint = state.connection.endpoint();
             let chat_snapshot = state.chat.clone();
+            let chat_id = state.chat.id.clone();
+            let workspace_seq = state.workspace_seq;
             let tx = tx.clone();
             tokio::spawn(async move {
-                let res = entropy::side_chat_reply(&endpoint, &chat_snapshot, &[], &question).await;
-                match res {
-                    Ok(answer) => {
-                        let _ = tx.send(TuiEvent::Notice {
-                            message: format!("[btw] {question}\n\n{answer}"),
-                            is_error: false,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = tx.send(TuiEvent::Notice {
-                            message: format!("[btw] Failed: {e:#}"),
-                            is_error: true,
-                        });
-                    }
-                }
+                let res = entropy::side_chat_reply(&endpoint, &chat_snapshot, &[], &question)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(TuiEvent::SideChatFinished {
+                    chat_id,
+                    workspace_seq,
+                    question,
+                    result: res,
+                });
             });
         }
         CommandAction::RunMcpPrompt {
@@ -4182,6 +4187,7 @@ pub(crate) fn dispatch_action(
         CommandAction::Compact { focus } => {
             let store = state.store.clone();
             let endpoint = state.connection.endpoint();
+            let compaction_cfg = state.config.compaction.clone();
             let mut chat = state.chat.clone();
             let chat_id = chat.id.clone();
             let sessions = state.sessions.clone();
@@ -4224,8 +4230,9 @@ pub(crate) fn dispatch_action(
                     chat_id: chat_id.clone(),
                     tx: Some(tx.clone()),
                 };
+                let compaction_cfg = compaction_cfg.clone();
                 let res = tokio::select! {
-                    r = compact_chat_with_focus(&store, &endpoint, &mut chat, 4, focus.as_deref()) => {
+                    r = compact_chat_with_config(&store, &endpoint, &mut chat, 4, focus.as_deref(), &compaction_cfg) => {
                         r.map_err(|e| format!("{e:#}"))
                     }
                     _ = stopped.wait_for(|s| *s) => Err("Compaction cancelled.".into()),
@@ -4626,7 +4633,7 @@ pub(crate) fn parse_mcp_prompt_cli_args(
     let mut map = serde_json::Map::new();
     let mut positional: Vec<String> = Vec::new();
     let mut all_kv = true;
-    for tok in trimmed.split_whitespace() {
+    for tok in split_mcp_prompt_tokens(trimmed) {
         if let Some((k, v)) = tok.split_once('=')
             && !k.is_empty()
             && k.bytes()
@@ -4640,7 +4647,7 @@ pub(crate) fn parse_mcp_prompt_cli_args(
             map.insert(k.to_string(), serde_json::Value::String(cleaned.to_string()));
         } else {
             all_kv = false;
-            positional.push(tok.to_string());
+            positional.push(tok);
         }
     }
     if all_kv && !map.is_empty() {
@@ -4670,5 +4677,48 @@ pub(crate) fn parse_mcp_prompt_cli_args(
         }
     }
     serde_json::Value::Object(map)
+}
+
+/// Splits CLI-style MCP prompt arguments on whitespace while preserving single- and double-quoted
+/// substrings (e.g. `query="hello world" limit=5` -> `["query=\"hello world\"", "limit=5"]`).
+fn split_mcp_prompt_tokens(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            cur.push(ch);
+            if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                in_quote = Some(ch);
+                cur.push(ch);
+            }
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 

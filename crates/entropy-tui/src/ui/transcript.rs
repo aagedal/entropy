@@ -2604,7 +2604,8 @@ fn render_message_lines(
                     let is_err = t.starts_with("Error:")
                         || t.starts_with("Not run:")
                         || t.starts_with("The user declined")
-                        || (tool_name == "bash" && t.contains("exit code ") && !t.ends_with("(exit code 0)") && !t.ends_with("(no output, exit code 0)"));
+                        || t.starts_with("Skipped:")
+                        || (tool_name == "bash" && is_bash_nonzero_exit(t));
                     if !is_err {
                         return (out, is_finalized, has_dangling);
                     }
@@ -3626,16 +3627,33 @@ fn build_live_tool_body_lines(
 }
 
 fn is_bash_nonzero_exit(trimmed: &str) -> bool {
-    if let Some(pos) = trimmed.rfind("(exit code ") {
-        let rest = &trimmed[pos + "(exit code ".len()..];
-        if let Some(end) = rest.find(')') {
-            let code = rest[..end].trim();
-            if !code.is_empty() && code != "0" {
+    for line in trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("[ctx:") && !l.starts_with("[sandbox]"))
+        .take(3)
+    {
+        if let Some(inner) = line.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            let inner_t = inner.trim();
+            let status_part = inner_t
+                .strip_prefix("no output,")
+                .map(str::trim_start)
+                .unwrap_or(inner_t);
+            let lower = status_part.to_ascii_lowercase();
+            if lower == "exit code 0" {
+                return false;
+            }
+            if lower.starts_with("exit code ")
+                || lower == "killed by a signal"
+                || lower.starts_with("timed out")
+                || lower.ends_with("timed out")
+            {
                 return true;
             }
         }
     }
-    trimmed.ends_with("timed out)") || trimmed.contains("killed by a signal")
+    false
 }
 
 /// Extracts a concise 1-line metadata note for completed read-only tool calls (`read`/`glob`/`grep`)

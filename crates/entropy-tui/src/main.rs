@@ -740,33 +740,7 @@ async fn main() -> anyhow::Result<()> {
         auto_load_skills: cli.auto_load_skills,
         edit_mode: cli.edit_mode.map(Into::into),
     };
-    if let Some(check_cmd) = cli.check {
-        config.post_edit_check = Some(check_cmd);
-    }
-    if cli.web_fetch {
-        config.web_fetch = Some(true);
-    }
-    if cli.web_search {
-        config.web_search.enabled = Some(true);
-    }
-    if cli.persistent_shell {
-        config.persistent_shell = Some(true);
-    }
-    if cli.minimal {
-        config.minimal_context = Some(true);
-        for prof in config.profiles.values_mut() {
-            prof.minimal_context = None;
-        }
-    }
-    if cli.auto_load_skills {
-        config.auto_load_skills = Some(true);
-    }
-    if let Some(mode) = cli.edit_mode {
-        config.edit_mode = Some(mode.into());
-    }
-    if let Some(timeout) = cli.stream_idle_timeout {
-        config.stream_idle_timeout_secs = Some(timeout);
-    }
+    cli_overrides.apply(&mut config);
 
     let spec = ConnectionSpec::from_cli_and_config(
         &config,
@@ -1279,7 +1253,13 @@ pub(crate) fn build_turn_config_with_host(
                 combined_hooks.push(entropy::HookConfig {
                     event: entropy::HookEvent::Stop,
                     command: done_cmd,
-                    tools: Vec::new(),
+                    tools: vec![
+                        "write".into(),
+                        "edit".into(),
+                        "bash".into(),
+                        "lsp".into(),
+                        "subagent".into(),
+                    ],
                     timeout_secs: Some(120),
                     enabled: true,
                 });
@@ -2749,6 +2729,11 @@ pub(crate) fn spawn_model_refresh(state: &mut AppState, tx: &mpsc::UnboundedSend
 /// Automatically sends a queued startup prompt once background backend discovery finishes,
 /// or restores the draft cleanly back into the composer if no model became ready.
 fn flush_queued_prompt(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
+    // While initial/reconnect discovery is still in flight or a turn is active, leave any queued
+    // prompt (e.g. from `McpPromptResolved`) waiting cleanly until the connection is ready / idle.
+    if state.connection.connecting || state.busy {
+        return;
+    }
     let Some(queued) = state.queued_prompt.take() else {
         return;
     };

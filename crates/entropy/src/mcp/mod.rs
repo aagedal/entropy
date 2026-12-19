@@ -2512,9 +2512,9 @@ impl McpToolCache {
 /// Process-wide or host-owned shared pool for remote Streamable-HTTP MCP clients so multi-workspace
 /// hosts (ACP, RPC, Agent Superviser) reuse live HTTP MCP connections across workspaces without
 /// repeating OAuth/session handshakes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct McpHttpPool {
-    clients: Mutex<HashMap<String, Arc<McpTransportClient>>>,
+    clients: Arc<Mutex<HashMap<String, Arc<McpTransportClient>>>>,
 }
 
 impl std::fmt::Debug for McpHttpPool {
@@ -2580,7 +2580,18 @@ impl McpHttpPool {
 
     async fn insert(&self, name: &str, cfg: &McpServerConfig, client: Arc<McpTransportClient>) {
         if let Some(k) = Self::key(name, cfg) {
-            self.clients.lock().await.insert(k, client);
+            let mut guard = self.clients.lock().await;
+            // Bound pool size so long-lived multi-workspace daemons never leak unbounded entries.
+            if guard.len() >= 64 && !guard.contains_key(&k) {
+                guard.clear();
+            }
+            guard.insert(k, client);
+        }
+    }
+
+    async fn remove(&self, name: &str, cfg: &McpServerConfig) {
+        if let Some(k) = Self::key(name, cfg) {
+            self.clients.lock().await.remove(&k);
         }
     }
 
@@ -2595,6 +2606,7 @@ impl McpHttpPool {
 pub struct McpManager {
     clients: RwLock<HashMap<String, Arc<McpTransportClient>>>,
     connect_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    http_pool: Option<McpHttpPool>,
     server_configs: HashMap<String, McpServerConfig>,
     cwd: PathBuf,
     tools: Vec<McpToolInfo>,
@@ -2776,6 +2788,11 @@ impl McpManager {
                             )
                         }
                         Err(e) => {
+                            if let Some(pool) = http_pool
+                                && cfg.is_http()
+                            {
+                                pool.remove(&name, &cfg).await;
+                            }
                             let status = McpServerStatus {
                                 name: name.clone(),
                                 command: target,
@@ -2865,6 +2882,7 @@ impl McpManager {
         Self {
             clients: RwLock::new(clients),
             connect_locks: Mutex::new(HashMap::new()),
+            http_pool: http_pool.cloned(),
             server_configs,
             cwd: cwd.to_path_buf(),
             tools,
@@ -2896,7 +2914,20 @@ impl McpManager {
         if let Some(client) = self.clients.read().await.get(server_name).cloned() {
             return Ok(client);
         }
-        let connected = Arc::new(McpTransportClient::connect(server_name, cfg, &self.cwd).await?);
+        let connected = if cfg.is_http()
+            && let Some(pool) = self.http_pool.as_ref()
+            && let Some(pooled) = pool.get(server_name, cfg).await
+        {
+            pooled
+        } else {
+            let fresh = Arc::new(McpTransportClient::connect(server_name, cfg, &self.cwd).await?);
+            if cfg.is_http()
+                && let Some(pool) = self.http_pool.as_ref()
+            {
+                pool.insert(server_name, cfg, Arc::clone(&fresh)).await;
+            }
+            fresh
+        };
         let mut guard = self.clients.write().await;
         let entry = guard
             .entry(server_name.to_string())
@@ -3083,9 +3114,21 @@ impl McpManager {
         clip(&out, MCP_MAX_TOOL_OUTPUT_CHARS)
     }
 
+    /// Returns true when at least one configured remote HTTP server failed to connect at startup
+    /// so `mcp_discover` / `mcp_call` can lazily retry and recover its tools mid-session.
+    fn has_failed_http_servers(&self) -> bool {
+        self.statuses.iter().any(|s| {
+            !s.connected
+                && self
+                    .server_configs
+                    .get(&s.name)
+                    .is_some_and(McpServerConfig::is_http)
+        })
+    }
+
     /// Returns true when MCP tools are exposed lazily via `mcp_discover` + `mcp_call`.
     pub fn is_lazy(&self) -> bool {
-        self.tools.len() > LAZY_MCP_THRESHOLD
+        self.tools.len() > LAZY_MCP_THRESHOLD || self.has_failed_http_servers()
     }
 
     #[cfg(test)]
@@ -3191,7 +3234,9 @@ impl McpManager {
                         .collect();
                     if !tokens.is_empty() && tokens.iter().all(|tok| hay.contains(tok)) {
                         Some((3, t))
-                    } else if mcp_fuzzy_subsequence(q, &qual_l) || mcp_fuzzy_subsequence(q, &name_l) {
+                    } else if mcp_fuzzy_subsequence(q, &name_l)
+                        || mcp_fuzzy_subsequence(q, &t.server.to_ascii_lowercase())
+                    {
                         Some((4, t))
                     } else {
                         None
@@ -3955,7 +4000,8 @@ impl ToolProvider for PendingMcpProvider {
 use crate::wait_cancelled;
 
 fn mcp_fuzzy_subsequence(needle: &str, haystack: &str) -> bool {
-    if needle.len() < 2 {
+    let char_count = needle.chars().filter(|c| !c.is_whitespace()).count();
+    if char_count < 3 {
         return false;
     }
     let mut hay_chars = haystack.chars();

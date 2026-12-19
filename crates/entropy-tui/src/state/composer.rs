@@ -1246,6 +1246,7 @@ impl AppState {
                 && cache.reasoning_effort == Some(self.connection.reasoning_effort)
                 && cache.theme_gen == theme_gen
                 && cache.profiles_len == profiles_len
+                && cache.mcp_seq == self.mcp_seq
                 && cache.mcp_prompts_len == mcp_prompts_len
         };
         if !cache_hit {
@@ -1268,6 +1269,7 @@ impl AppState {
             cache.reasoning_effort = Some(self.connection.reasoning_effort);
             cache.theme_gen = theme_gen;
             cache.profiles_len = profiles_len;
+            cache.mcp_seq = self.mcp_seq;
             cache.mcp_prompts_len = mcp_prompts_len;
             cache.items = items;
         }

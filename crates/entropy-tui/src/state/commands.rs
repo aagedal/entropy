@@ -226,33 +226,7 @@ impl AppState {
             keep_session_trust,
         );
         let mut merged = loaded.config;
-        if let Some(check) = &self.cli_overrides.check {
-            merged.post_edit_check = Some(check.clone());
-        }
-        if self.cli_overrides.web_fetch {
-            merged.web_fetch = Some(true);
-        }
-        if self.cli_overrides.web_search {
-            merged.web_search.enabled = Some(true);
-        }
-        if self.cli_overrides.persistent_shell {
-            merged.persistent_shell = Some(true);
-        }
-        if self.cli_overrides.minimal_context {
-            merged.minimal_context = Some(true);
-            for prof in merged.profiles.values_mut() {
-                prof.minimal_context = None;
-            }
-        }
-        if self.cli_overrides.auto_load_skills {
-            merged.auto_load_skills = Some(true);
-        }
-        if let Some(edit_mode) = self.cli_overrides.edit_mode {
-            merged.edit_mode = Some(edit_mode);
-        }
-        if let Some(timeout) = self.cli_overrides.stream_idle_timeout_secs {
-            merged.stream_idle_timeout_secs = Some(timeout);
-        }
+        self.cli_overrides.apply(&mut merged);
 
         let prev_sandbox_paths = self.config.sandbox_writable_paths.clone();
         let had_config_approvals = self.config.approval_policy().is_some();
@@ -898,7 +872,11 @@ impl AppState {
             tool_count,
             mcp_tool_count,
             skills_tokens,
-            skills_count: if minimal { 0 } else { self.skills.len() },
+            skills_count: if minimal || !self.config.auto_load_skills_enabled() {
+                0
+            } else {
+                self.skills.len()
+            },
             conversation_tokens,
             conversation_messages,
             tool_outputs_tokens,
@@ -2708,11 +2686,15 @@ impl AppState {
                 CommandAction::None
             }
             "stash" => {
-                let force_pop = matches!(
-                    rest.trim().to_ascii_lowercase().as_str(),
-                    "pop" | "apply" | "restore"
-                );
-                self.stash_or_pop_composer(force_pop);
+                let arg = rest.trim();
+                let lower = arg.to_ascii_lowercase();
+                if matches!(lower.as_str(), "pop" | "apply" | "restore") {
+                    self.stash_or_pop_composer(true);
+                } else if !arg.is_empty() {
+                    self.stash_text(arg);
+                } else {
+                    self.stash_or_pop_composer(false);
+                }
                 CommandAction::None
             }
             "sidebar" => {
@@ -2725,6 +2707,7 @@ impl AppState {
                         return CommandAction::None;
                     }
                 }
+                self.transcript_selection = None;
                 self.set_toast(if self.sidebar_hidden {
                     "Docked right-hand sidebars hidden (F7 to restore)."
                 } else {

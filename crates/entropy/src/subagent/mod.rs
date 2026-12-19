@@ -1176,6 +1176,7 @@ async fn run_subagent_loop_with_capabilities_inner(
     }));
 
     let _local_subagent_guard = LocalSubagentGuard::acquire(is_local_url(&endpoint.completions_url));
+    let bg_procs_for_cleanup = workspace.background_processes_arc();
     let outcome: anyhow::Result<SubagentOutcome> = Box::pin(async {
         if let Some(lsp_mgr) = lsp
             && req.mode != SubagentMode::Worktree
@@ -1662,19 +1663,82 @@ async fn run_subagent_loop_with_capabilities_inner(
             let all_readonly = reply.calls.iter().all(|c| {
                 matches!(c.name.as_str(), "read" | "glob" | "grep")
                     || (c.name == "lsp" && !crate::lsp::is_lsp_mutating_args(&c.arguments))
+                    || (allow_nested_subagent && c.name == "subagent")
             });
             let outputs: Vec<(bool, String)> = if all_readonly {
                 for sub_call in &reply.calls {
                     emit_step_started(observer, &req.id, sub_call);
                 }
                 let reply_ref = &reply;
+                let worktree_ws_path = worktree.as_ref().map(|wt| wt.workspace_path.clone());
                 let futs = reply.calls.iter().map(|sub_call| {
                     let ws_ref = &workspace;
                     let masker_ref = &secret_masker;
                     let cancel_rx = tool_cancel_rx.clone();
+                    let sub_cancel_rx = subagent_cancel.clone();
+                    let wt_path = worktree_ws_path.clone();
+                    let caps_ref = &caps;
                     async move {
                         if crate::engine::sse::is_truncated_tool_call(reply_ref, sub_call) {
                             return (false, truncated_tool_call_error(&sub_call.name));
+                        }
+                        if allow_nested_subagent && sub_call.name == "subagent" {
+                            match SubagentRequest::from_call(sub_call) {
+                                Err(err_msg) => return (false, err_msg),
+                                Ok(mut child_req) => {
+                                    child_req.mode = SubagentMode::ReadOnly;
+                                    child_req.resume = None;
+                                    let child_caps = SubagentCapabilities {
+                                        runner: None,
+                                        sandbox: caps_ref.sandbox,
+                                        sandbox_writable_paths: Vec::new(),
+                                        allow_worktree: false,
+                                        rules: caps_ref.rules.clone(),
+                                        secret_env_vars: caps_ref.secret_env_vars.clone(),
+                                        direct_secrets: caps_ref.direct_secrets.clone(),
+                                        max_depth: 1,
+                                    };
+                                    let max_steps_ceiling = sub_budget.max_steps.clamp(1, 8);
+                                    let child_budget = SubagentBudget {
+                                        max_steps: child_req
+                                            .max_steps
+                                            .map(|s| s.clamp(1, max_steps_ceiling))
+                                            .unwrap_or(max_steps_ceiling),
+                                        max_tokens: sub_budget.max_tokens.map(|t| t / 2),
+                                        max_duration: sub_budget.max_duration.map(|d| d / 2),
+                                    };
+                                    let child_folders_storage: Vec<WorkspaceFolder>;
+                                    let child_folders: &[WorkspaceFolder] =
+                                        if let Some(p) = wt_path {
+                                            child_folders_storage = vec![WorkspaceFolder {
+                                                path: p,
+                                                writable: false,
+                                            }];
+                                            &child_folders_storage
+                                        } else {
+                                            folders
+                                        };
+                                    let (out, _nested_usage) = Box::pin(
+                                        run_subagent_loop_with_capabilities_inner(
+                                            project_name,
+                                            parent_chat_id,
+                                            child_folders,
+                                            endpoint,
+                                            model_label,
+                                            &child_req,
+                                            cancel_rx,
+                                            sub_cancel_rx,
+                                            observer,
+                                            persistence,
+                                            child_budget,
+                                            None,
+                                            child_caps,
+                                        ),
+                                    )
+                                    .await;
+                                    return (true, out);
+                                }
+                            }
                         }
                         let out = ws_ref
                             .run_streaming_for_call_masked(
@@ -2335,6 +2399,9 @@ async fn run_subagent_loop_with_capabilities_inner(
     .await;
 
     drop(_cancel_fwd_guard);
+    // Ensure background processes are stopped on ALL exit paths (including Cancelled / Err) before
+    // removing the temporary worktree directory.
+    bg_procs_for_cleanup.stop_all();
     if let Some(wt) = worktree.take() {
         wt.cleanup().await;
     }

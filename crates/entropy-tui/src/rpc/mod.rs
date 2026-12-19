@@ -20,7 +20,7 @@ use entropy::{
     ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, ContextBudget, DEFAULT_EVENT_LOG_CAPACITY,
     EntropyConfig, EventLog, EventSink, HarnessEvent, ImageAttachment, LspManager, MAX_STEPS,
     McpManager, ReasoningEffort, SandboxMode, SessionManager, TurnCheckpoint, TurnMetrics,
-    build_user_message, compact_chat_with_focus, context,
+    build_user_message, compact_chat_with_config, context,
     discard_worktree_patch, git, infer_context_window, list_worktree_patches,
     project_id_for_path, run_turn,
 };
@@ -437,6 +437,7 @@ where
     let mut stdin_closed = false;
     let mut active_turn = false;
     let mut pending_async_ops = 0usize;
+    let (async_cancel_tx, async_cancel_rx) = watch::channel(false);
 
     loop {
         if stdin_closed && !active_turn && pending_async_ops == 0 {
@@ -447,6 +448,7 @@ where
             biased;
 
             _ = wait_transport_closed(&mut writer_closed_rx) => {
+                let _ = async_cancel_tx.send(true);
                 sessions.stop_all();
                 break;
             }
@@ -521,8 +523,8 @@ where
                     Ok(Some(l)) => l,
                     Ok(None) => {
                         stdin_closed = true;
-                        // Abort any in-flight turn (especially one blocked on wait_approval)
-                        // so `--rpc` never deadlocks on stdin EOF.
+                        // Abort any in-flight turn or side-chat op so `--rpc` never deadlocks on stdin EOF.
+                        let _ = async_cancel_tx.send(true);
                         sessions.stop_all();
                         continue;
                     }
@@ -552,6 +554,7 @@ where
                         }))
                         .await;
                         stdin_closed = true;
+                        let _ = async_cancel_tx.send(true);
                         sessions.stop_all();
                         continue;
                     }
@@ -1041,18 +1044,52 @@ where
                         let writer_side = writer.clone();
                         let done_tx = internal_tx.clone();
                         let chat_id = chat.id.clone();
+                        let mut cancel_rx = async_cancel_rx.clone();
                         tokio::spawn(async move {
-                            struct AsyncOpGuard(mpsc::UnboundedSender<InternalEvent>);
-                            impl Drop for AsyncOpGuard {
+                            struct SideChatGuard {
+                                done_tx: mpsc::UnboundedSender<InternalEvent>,
+                                writer: AsyncFrameWriter,
+                                req_id: Option<Option<Value>>,
+                            }
+                            impl Drop for SideChatGuard {
                                 fn drop(&mut self) {
-                                    let _ = self.0.send(InternalEvent::AsyncOpDone);
+                                    if let Some(req_id) = self.req_id.take() {
+                                        let w = self.writer.clone();
+                                        let _ = tokio::runtime::Handle::try_current().map(|h| {
+                                            h.spawn(async move {
+                                                write_err(
+                                                    &w,
+                                                    req_id,
+                                                    "side_chat task terminated unexpectedly",
+                                                )
+                                                .await;
+                                            });
+                                        });
+                                    }
+                                    let _ = self.done_tx.send(InternalEvent::AsyncOpDone);
                                 }
                             }
-                            let _guard = AsyncOpGuard(done_tx);
-                            match entropy::side_chat_reply(&endpoint, &chat_snapshot, &history, &q)
-                                .await
-                            {
-                                Ok(answer) => {
+                            let mut guard = SideChatGuard {
+                                done_tx,
+                                writer: writer_side.clone(),
+                                req_id: Some(req_id.clone()),
+                            };
+                            let res = tokio::select! {
+                                r = entropy::side_chat_reply(&endpoint, &chat_snapshot, &history, &q) => Some(r),
+                                _ = async {
+                                    while !*cancel_rx.borrow() {
+                                        if cancel_rx.changed().await.is_err() {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    }
+                                } => None,
+                            };
+                            guard.req_id = None;
+                            match res {
+                                None => {
+                                    write_err(&writer_side, req_id, "side_chat cancelled").await;
+                                }
+                                Some(Ok(answer)) => {
                                     write_ok(
                                         &writer_side,
                                         req_id,
@@ -1063,7 +1100,7 @@ where
                                     )
                                     .await;
                                 }
-                                Err(err) => {
+                                Some(Err(err)) => {
                                     write_err(
                                         &writer_side,
                                         req_id,
@@ -1333,6 +1370,7 @@ where
                         active_turn = true;
                         let store = cfg.store.clone();
                         let endpoint = cfg.connection.endpoint();
+                        let compaction_cfg = cfg.config.compaction.clone();
                         let mut chat_clone = chat.clone();
                         let chat_id = chat_clone.id.clone();
                         let sessions_for_task = sessions.clone();
@@ -1363,8 +1401,9 @@ where
                                 req_id: req_id.clone(),
                                 internal_tx: Some(internal_tx_for_task.clone()),
                             };
+                            let compaction_cfg = compaction_cfg.clone();
                             let res = tokio::select! {
-                                r = compact_chat_with_focus(&store, &endpoint, &mut chat_clone, 4, focus.as_deref()) => {
+                                r = compact_chat_with_config(&store, &endpoint, &mut chat_clone, 4, focus.as_deref(), &compaction_cfg) => {
                                     r.map_err(|e| format!("{e:#}"))
                                 }
                                 _ = stopped.wait_for(|s| *s) => Err("cancelled".into()),

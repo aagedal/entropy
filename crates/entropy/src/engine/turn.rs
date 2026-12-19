@@ -759,6 +759,8 @@ async fn run_turn_inner(
     );
     let mut doom_guard = DoomLoopGuard::default();
     let mut recovery = TurnRecoveryState::new();
+    let mut executed_mutating_tools: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     const MAX_INTENT_NUDGES: usize = 1;
     const MAX_MALFORMED_TOOL_NUDGES: usize = 2;
     const MAX_STOP_HOOK_RETRIES: usize = 2;
@@ -881,11 +883,11 @@ async fn run_turn_inner(
         emitted: false,
     };
 
-    // Lifecycle hooks: `session-start` (on opening turn of a fresh chat) and `user-prompt`
-    // (before dispatching the prompt to the model; non-zero exit blocks the turn).
+    // Lifecycle hooks: `session-start` (on opening turn of a fresh or `/clear`ed chat) and
+    // `user-prompt` (before dispatching the prompt to the model; non-zero exit blocks the turn).
     if let Some(hooks) = cfg.hooks.as_ref() {
-        let user_msg_count = chat
-            .messages
+        let active_start = chat.active_start_index();
+        let user_msg_count = chat.messages[active_start..]
             .iter()
             .filter(|m| m["role"].as_str() == Some("user"))
             .count();
@@ -983,7 +985,7 @@ async fn run_turn_inner(
     } else {
         0
     };
-    let dangling = chat.dangling_tool_calls();
+    let dangling = chat.active_dangling_tool_calls();
     if !dangling.is_empty() {
         let all_at_tail = dangling.iter().all(|d| d.at_tail);
         if all_at_tail {
@@ -2063,9 +2065,13 @@ async fn run_turn_inner(
             if let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::Stop)
                 && !*stopped.borrow()
+                && !reply.is_truncated()
+                && !cut_thought
                 && !reply.is_repetition_aborted()
                 && !reply.is_refusal()
-                && let StopHookOutcome::Block { reason } = hooks.run_stop(stopped.clone()).await
+                && let StopHookOutcome::Block { reason } = hooks
+                    .run_stop_for_tools(Some(&executed_mutating_tools), stopped.clone())
+                    .await
             {
                 let reason = secret_masker.mask(&reason);
                 if recovery.stop_hook_retries < MAX_STOP_HOOK_RETRIES
@@ -2834,6 +2840,23 @@ async fn run_turn_inner(
                         .refresh_tracked_paths_async(&hook_paths)
                         .await;
                 }
+            }
+
+            if executed
+                && !result.starts_with("Error:")
+                && (is_edit_call
+                    || is_lsp_mutating
+                    || call.name == "bash"
+                    || (call.name == "subagent"
+                        && crate::wire::parse_tool_args_object(&call.arguments)
+                            .and_then(|v| {
+                                v.get("apply_patch")
+                                    .and_then(Value::as_str)
+                                    .map(|s| !s.trim().is_empty())
+                            })
+                            .unwrap_or(false)))
+            {
+                executed_mutating_tools.insert(call.name.clone());
             }
 
             // Track successful edits in this contiguous run so post-edit hooks and `post_edit_check`
