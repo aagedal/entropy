@@ -1051,68 +1051,77 @@ pub fn is_destructive_infra_or_sql_command(command: &str) -> Option<&'static str
     if trimmed.is_empty() {
         return None;
     }
-    let lower = normalize_whitespace(&trimmed.to_ascii_lowercase());
-    if contains_sql_phrase(&lower, "drop table")
-        || contains_sql_phrase(&lower, "drop database")
-        || contains_sql_phrase(&lower, "truncate table")
-    {
-        return Some("destructive SQL (`DROP`/`TRUNCATE`)");
-    }
-    for seg in split_shell_segments_simple(trimmed) {
-        let mut tokens = seg
-            .split_whitespace()
-            .map(|t| t.trim_start_matches(['(', '{', '!']).trim_end_matches([')', '}']))
-            .filter(|t| !t.is_empty())
-            .peekable();
-        // Skip env assignments and `sudo` (including value-taking sudo flags like `-u root`).
-        while let Some(&t) = tokens.peek() {
-            if t.contains('=') && !t.starts_with('-') {
-                tokens.next();
-            } else if normalize_cmd_basename(t) == "sudo" {
-                tokens.next();
-                while let Some(&flag) = tokens.peek() {
-                    if flag == "--" {
-                        tokens.next();
-                        break;
-                    }
-                    if flag.starts_with('-') {
-                        let takes_val = !flag.contains('=')
-                            && matches!(
-                                flag,
-                                "-u" | "-g" | "-h" | "-p" | "-C" | "-D" | "-R" | "-T" | "-U"
-                                    | "--user" | "--group" | "--host" | "--prompt" | "--chdir"
-                                    | "--chroot" | "--command-timeout" | "--other-user"
-                            );
-                        tokens.next();
-                        if takes_val {
-                            tokens.next();
-                        }
-                    } else {
-                        break;
-                    }
+    let (segments, _depth_exceeded) = split_shell_segments_checked(trimmed);
+    for seg in segments {
+        let raw_tokens = shell_split_unquote_for_deny(&seg);
+        let stripped = strip_env_and_wrappers(&raw_tokens);
+        let mut idx = 0usize;
+        // Strip leading `sudo` (including value-taking flags such as `-u admin`).
+        while idx < stripped.len() && normalize_cmd_basename(&stripped[idx]) == "sudo" {
+            idx += 1;
+            while idx < stripped.len() {
+                let flag = stripped[idx].as_str();
+                if flag == "--" {
+                    idx += 1;
+                    break;
                 }
-            } else {
-                break;
+                if flag.starts_with('-') {
+                    let takes_val = !flag.contains('=')
+                        && matches!(
+                            flag,
+                            "-u" | "-g" | "-h" | "-p" | "-C" | "-D" | "-R" | "-T" | "-U"
+                                | "--user" | "--group" | "--host" | "--prompt" | "--chdir"
+                                | "--chroot" | "--command-timeout" | "--other-user"
+                        );
+                    idx += 1;
+                    if takes_val && idx < stripped.len() {
+                        idx += 1;
+                    }
+                } else {
+                    break;
+                }
             }
         }
-        let Some(raw_bin) = tokens.next() else {
+        let Some(raw_bin) = stripped.get(idx) else {
             continue;
         };
         let bin = normalize_cmd_basename(raw_bin);
+        let seg_args = &stripped[idx + 1..];
+
+        // Detect destructive SQL statements on non-search/non-reader segments (avoiding
+        // false-positive Ask prompts on read-only searches like `rg "DROP TABLE" migrations/`).
+        let is_readonly_search_reader = matches!(
+            bin.as_str(),
+            "rg" | "grep" | "egrep" | "fgrep" | "ag" | "ack" | "git" | "cat" | "head" | "tail"
+                | "less" | "more" | "bat" | "wc" | "find" | "fd"
+        );
+        if !is_readonly_search_reader {
+            let seg_lower = normalize_whitespace(&seg.to_ascii_lowercase());
+            if contains_sql_phrase(&seg_lower, "drop table")
+                || contains_sql_phrase(&seg_lower, "drop database")
+                || contains_sql_phrase(&seg_lower, "truncate table")
+            {
+                return Some("destructive SQL (`DROP`/`TRUNCATE`)");
+            }
+        }
+
         if !matches!(bin.as_str(), "terraform" | "tofu" | "kubectl" | "helm") {
             continue;
         }
         // Skip global options (including two-token `--flag value` options such as `-n prod` or
         // `-chdir infra`) to locate the true subcommand.
         let mut sub: Option<String> = None;
-        while let Some(tok) = tokens.next() {
+        let mut a = 0usize;
+        while a < seg_args.len() {
+            let tok = seg_args[a].as_str();
+            a += 1;
             if tok == "--" {
-                sub = tokens.next().map(str::to_ascii_lowercase);
+                sub = seg_args.get(a).map(|s| s.to_ascii_lowercase());
                 break;
             }
             if tok.starts_with('-') {
-                if !tok.contains('=') && infra_flag_takes_value(bin.as_str(), tok) {
-                    tokens.next();
+                if !tok.contains('=') && infra_flag_takes_value(bin.as_str(), tok) && a < seg_args.len() {
+                    a += 1;
                 }
                 continue;
             }
@@ -1185,14 +1194,6 @@ fn infra_flag_takes_value(bin: &str, flag: &str) -> bool {
         ),
         _ => false,
     }
-}
-
-fn split_shell_segments_simple(cmd: &str) -> Vec<&str> {
-    cmd.split([';', '\n', '|'])
-        .flat_map(|part| part.split("&&"))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect()
 }
 
 fn is_bg_job_management_parsed(val: &Value) -> bool {
@@ -5446,6 +5447,61 @@ fn extract_embedded_shell_commands(tokens: &[String], herestrings: &[String]) ->
         for hs in herestrings {
             out.push(hs.clone());
         }
+    } else if first_base == "cmd" {
+        for (i, tok) in tokens.iter().enumerate().skip(1) {
+            let low = tok.to_ascii_lowercase();
+            if matches!(low.as_str(), "/c" | "/k") {
+                if i + 1 < tokens.len() {
+                    out.push(tokens[i + 1..].join(" "));
+                }
+                break;
+            }
+            if let Some(payload) = low
+                .strip_prefix("/c")
+                .or_else(|| low.strip_prefix("/k"))
+                .filter(|rest| !rest.is_empty())
+            {
+                let mut parts = vec![tokens[i][tokens[i].len() - payload.len()..].to_string()];
+                parts.extend(tokens[i + 1..].iter().cloned());
+                out.push(parts.join(" "));
+                break;
+            }
+        }
+    } else if matches!(first_base.as_str(), "powershell" | "pwsh") {
+        for (i, tok) in tokens.iter().enumerate().skip(1) {
+            let low = tok.to_ascii_lowercase();
+            if matches!(low.as_str(), "-c" | "-command" | "/c" | "/command") {
+                if i + 1 < tokens.len() {
+                    out.push(tokens[i + 1..].join(" "));
+                }
+                break;
+            }
+        }
+    } else if first_base == "wsl" {
+        let mut i = 1usize;
+        while i < tokens.len() {
+            let tok = tokens[i].as_str();
+            let low = tok.to_ascii_lowercase();
+            if matches!(low.as_str(), "--" | "-e" | "--exec") {
+                i += 1;
+                break;
+            }
+            if !tok.starts_with('-') {
+                break;
+            }
+            let takes_val = !tok.contains('=')
+                && matches!(
+                    low.as_str(),
+                    "-d" | "--distribution" | "-u" | "--user" | "--cd" | "--shell-type"
+                );
+            i += 1;
+            if takes_val && i < tokens.len() {
+                i += 1;
+            }
+        }
+        if i < tokens.len() {
+            out.push(reconstruct_shell_command(&tokens[i..]));
+        }
     }
     out
 }
@@ -8377,5 +8433,70 @@ mod tests {
             suggest_command_prefix("npx prettier --check .").as_deref(),
             Some("npx prettier")
         );
+    }
+
+    #[test]
+    fn quoted_infra_subcommands_sql_readers_and_windows_wsl_shell_recursion() {
+        let rules = ApprovalRules::default();
+
+        // Quoted/escaped destructive infra subcommands must still be caught even with session prefixes.
+        for cmd in [
+            "kubectl 'delete' pod api",
+            "terraform de\\stroy -auto-approve",
+            "helm 'uninstall' prod-release",
+        ] {
+            assert!(
+                is_destructive_infra_or_sql_command(cmd).is_some(),
+                "expected destructive detection for quoted/escaped `{cmd}`"
+            );
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            assert_eq!(
+                rules.evaluate(
+                    "bash",
+                    &args,
+                    ApprovalPolicy::Commands,
+                    None,
+                    &["kubectl".into(), "terraform".into(), "helm".into()],
+                    &[],
+                    false,
+                ),
+                ApprovalDecision::Ask
+            );
+        }
+
+        // Read-only text search for SQL keywords must not false-positive as destructive SQL.
+        assert!(is_destructive_infra_or_sql_command(r#"rg "DROP TABLE" migrations/"#).is_none());
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &serde_json::json!({ "command": r#"rg "DROP TABLE" migrations/"# }).to_string(),
+                ApprovalPolicy::Commands,
+                None,
+                &[],
+                &[],
+                false,
+            ),
+            ApprovalDecision::Allow
+        );
+
+        // Windows shells (`cmd /c`, `pwsh -c`, `powershell -Command`) and `wsl` must recurse into
+        // built-in hard-deny checks even under `ApprovalPolicy::Never`.
+        for cmd in [
+            r#"cmd /c "rm -rf /""#,
+            r#"cmd.exe /S /C "git push --force origin main""#,
+            r#"pwsh -c "git push --force""#,
+            r#"powershell -NoProfile -Command "rm -rf /""#,
+            "wsl rm -rf /",
+            "wsl -d Ubuntu -e git reset --hard HEAD~1",
+        ] {
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &args, ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected hard Deny for `{cmd}`"
+            );
+        }
     }
 }
