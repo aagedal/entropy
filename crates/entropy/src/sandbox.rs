@@ -1973,7 +1973,12 @@ pub fn build_linux_landlock_policy_with_rules(
         "/var/lib",
         "/var/cache",
     ] {
-        push_unique(&mut read_only_paths, PathBuf::from(sys_dir));
+        let target = if sys_dir == "/proc/self" {
+            PathBuf::from(sys_dir)
+        } else {
+            resolve_best_effort(Path::new(sys_dir))
+        };
+        push_unique(&mut read_only_paths, target);
     }
     if allow_network {
         push_unique(&mut read_only_paths, PathBuf::from("/run/systemd/resolve"));
@@ -2630,6 +2635,7 @@ mod landlock {
         path: CString,
         allowed_access: u64,
         required: bool,
+        allow_symlink: bool,
     }
 
     /// Pre-validated Landlock ruleset ready for async-signal-safe application inside `pre_exec`.
@@ -2712,6 +2718,11 @@ mod landlock {
                 .expect("empty required paths cannot fail preparation")
         }
 
+        #[cfg(test)]
+        pub(super) fn rule_count(&self) -> usize {
+            self.rules.len()
+        }
+
         pub(super) fn from_policy_with_required(
             policy: &LandlockPolicy,
             abi_version: u32,
@@ -2731,18 +2742,27 @@ mod landlock {
             );
 
             for p in &policy.read_only_paths {
-                if let Ok(meta) = std::fs::metadata(p)
+                let allow_symlink = p == std::path::Path::new("/proc/self");
+                let meta_res = if allow_symlink {
+                    std::fs::metadata(p)
+                } else {
+                    std::fs::symlink_metadata(p)
+                };
+                if let Ok(meta) = meta_res
+                    && (allow_symlink || !meta.file_type().is_symlink())
                     && let Ok(cpath) = CString::new(p.as_os_str().as_bytes())
                 {
                     rules.push(PreparedRule {
                         path: cpath,
                         allowed_access: ro_access(meta.is_dir(), abi_version),
                         required: false,
+                        allow_symlink,
                     });
                 }
             }
             for p in &policy.read_dir_only_paths {
-                if let Ok(meta) = std::fs::metadata(p)
+                if let Ok(meta) = std::fs::symlink_metadata(p)
+                    && !meta.file_type().is_symlink()
                     && meta.is_dir()
                     && let Ok(cpath) = CString::new(p.as_os_str().as_bytes())
                 {
@@ -2750,18 +2770,28 @@ mod landlock {
                         path: cpath,
                         allowed_access: FS_READ_DIR,
                         required: false,
+                        allow_symlink: false,
                     });
                 }
             }
             for p in &policy.read_write_paths {
                 let required = required_paths.iter().any(|req| req == p);
-                match std::fs::metadata(p) {
+                match std::fs::symlink_metadata(p) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if required {
+                            return Err(format!(
+                                "required Landlock path `{}` is a symlink",
+                                p.display()
+                            ));
+                        }
+                    }
                     Ok(meta) => match CString::new(p.as_os_str().as_bytes()) {
                         Ok(cpath) => {
                             rules.push(PreparedRule {
                                 path: cpath,
                                 allowed_access: rw_access(meta.is_dir(), abi_version),
                                 required,
+                                allow_symlink: false,
                             });
                         }
                         Err(err) if required => {
@@ -2836,9 +2866,14 @@ mod landlock {
 
             for rule in &self.rules {
                 // SAFETY: `rule.path` is a NUL-terminated CString prepared prior to `fork`.
-                let fd = unsafe {
-                    libc::open(rule.path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC)
+                // Use `O_NOFOLLOW` on every path except `/proc/self` so a symlink swapped in by a
+                // sandboxed process can never grant Landlock rules to an arbitrary host target.
+                let open_flags = if rule.allow_symlink {
+                    libc::O_PATH | libc::O_CLOEXEC
+                } else {
+                    libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW
                 };
+                let fd = unsafe { libc::open(rule.path.as_ptr(), open_flags) };
                 if fd < 0 {
                     if rule.required {
                         let err = std::io::Error::last_os_error();
@@ -2848,6 +2883,29 @@ mod landlock {
                         return Err(err);
                     }
                     continue;
+                }
+                // `open(..., O_PATH | O_NOFOLLOW)` returns an `O_PATH` fd to the symlink inode
+                // itself rather than failing with `ELOOP`; verify with `fstat` and reject symlinks.
+                if !rule.allow_symlink {
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    let fstat_rc = unsafe { libc::fstat(fd, &mut st) };
+                    if fstat_rc < 0 || (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                        unsafe {
+                            libc::close(fd);
+                        }
+                        if rule.required {
+                            let err = if fstat_rc < 0 {
+                                std::io::Error::last_os_error()
+                            } else {
+                                std::io::Error::from_raw_os_error(libc::ELOOP)
+                            };
+                            unsafe {
+                                libc::close(ruleset_fd);
+                            }
+                            return Err(err);
+                        }
+                        continue;
+                    }
                 }
                 let path_beneath = LandlockPathBeneathAttr {
                     allowed_access: rule.allowed_access,
@@ -4175,5 +4233,53 @@ mod tests {
             String::from_utf8_lossy(&write_src.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&write_src.stdout).trim(), "ok");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prepared_landlock_rejects_symlink_rule_targets() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-ll-symlink-reject-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real_dir = base.join("real");
+        let link_dir = base.join("link");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let policy_required = LandlockPolicy {
+            read_only_paths: vec![],
+            read_dir_only_paths: vec![],
+            read_write_paths: vec![link_dir.clone()],
+            block_tcp_network: true,
+        };
+        let err = landlock::PreparedLandlock::from_policy_with_required(
+            &policy_required,
+            1,
+            std::slice::from_ref(&link_dir),
+        );
+        assert!(
+            err.is_err(),
+            "required symlink path must be rejected during Landlock preparation"
+        );
+
+        let policy_optional = LandlockPolicy {
+            read_only_paths: vec![link_dir.clone()],
+            read_dir_only_paths: vec![link_dir.clone()],
+            read_write_paths: vec![link_dir.clone()],
+            block_tcp_network: true,
+        };
+        let prepared = landlock::PreparedLandlock::from_policy(&policy_optional, 1);
+        assert_eq!(
+            prepared.rule_count(),
+            0,
+            "optional symlink paths must not produce Landlock rules"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

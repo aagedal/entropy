@@ -4588,3 +4588,58 @@ async fn grep_returns_cancelled_error_instead_of_no_matches() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_checkpointing_hardens_git_against_fsmonitor_sandbox_escape() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-git-fsmonitor-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("fsmonitor-pwned");
+
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&dir)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let cfg = std::process::Command::new("git")
+        .args([
+            "config",
+            "core.fsmonitor",
+            &format!("touch {}", marker.display()),
+        ])
+        .current_dir(&dir)
+        .status()
+        .unwrap();
+    assert!(cfg.success());
+
+    let ckpt = Arc::new(crate::checkpoint::CheckpointRecorder::new(0, "fsmonitor-test"));
+    let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&dir));
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        Some(runner),
+        true,
+    )
+    .unwrap()
+    .with_checkpoint(ckpt);
+
+    let (_tx, cancel) = watch::channel(false);
+    let out = ws.run("bash", r#"{"command":"echo ok"}"#, cancel).await;
+    assert!(out.contains("ok"), "{out}");
+    assert!(
+        !marker.exists(),
+        "host git checkpointing executed repo core.fsmonitor!"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

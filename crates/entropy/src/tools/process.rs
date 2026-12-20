@@ -438,22 +438,26 @@ impl ToolProvider for CustomToolRegistry {
             let body = interpolate_custom_command(&tool.command, &args_val);
             let args_json = args_val.to_string();
             let timeout = Duration::from_secs(DEFAULT_TIMEOUT);
-            #[cfg(unix)]
-            let res = {
-                let cmd = format!(
-                    "export ENTROPY_TOOL_ARGS={}; {}",
-                    shell_single_quote(&args_json),
-                    body
-                );
-                self.runner.run_streaming(&cmd, timeout, cancel, on_output).await
-            };
-            #[cfg(not(unix))]
             let res = match self.runner.build_command(&body) {
                 Ok(mut cmd) => {
                     cmd.env("ENTROPY_TOOL_ARGS", &args_json);
                     run_process_streaming(cmd, timeout, cancel, on_output).await
                 }
-                Err(_) => self.runner.run_streaming(&body, timeout, cancel, on_output).await,
+                Err(_) => {
+                    #[cfg(unix)]
+                    {
+                        let cmd = format!(
+                            "export ENTROPY_TOOL_ARGS={}; {}",
+                            shell_single_quote(&args_json),
+                            body
+                        );
+                        self.runner.run_streaming(&cmd, timeout, cancel, on_output).await
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        self.runner.run_streaming(&body, timeout, cancel, on_output).await
+                    }
+                }
             };
             match res {
                 Ok(out) => clip(&out.format(), MAX_RESULT),
@@ -492,6 +496,7 @@ where
         Root,
         CmdSubst { paren_depth: usize },
         Backtick,
+        ParamSubst { in_double_quote: bool },
     }
 
     struct QuoteFrame {
@@ -527,8 +532,21 @@ where
                     .filter(|f| f.kind == FrameKind::Backtick)
                     .count();
                 let frame = frames.last_mut().unwrap();
+                #[cfg(not(windows))]
+                let in_dq_param_subst =
+                    matches!(frame.kind, FrameKind::ParamSubst { in_double_quote: true });
                 match frame.state {
                     QuoteState::Outside => {
+                        #[cfg(not(windows))]
+                        if in_dq_param_subst {
+                            // Inside `"${VAR:-{{key}}}"`, single quotes are literal characters and
+                            // `"` opens a nested double-quoted word rather than closing the outer
+                            // quote. Escape shell-active characters directly with backslashes.
+                            let escaped_val = escape_for_dq_param_subst(&val, true);
+                            out.push_str(&escape_for_backticks(&escaped_val, backtick_depth));
+                            i = end;
+                            continue;
+                        }
                         #[cfg(not(windows))]
                         if ends_with_unescaped_dollar(&out) {
                             out.push_str("\"\"");
@@ -617,6 +635,17 @@ where
                     }
                     QuoteState::DoubleQuoted => {
                         #[cfg(not(windows))]
+                        if in_dq_param_subst {
+                            // Inside nested double quotes `"${VAR:-"foo {{key}}"}"`, keep the
+                            // double quotes intact and escape `\`, `"`, `$`, `` ` `` directly
+                            // (`}` is literal inside nested double quotes).
+                            let escaped_val = escape_for_dq_param_subst(&val, false);
+                            out.push_str(&escape_for_backticks(&escaped_val, backtick_depth));
+                            frame.quote_open_out_idx = None;
+                            i = end;
+                            continue;
+                        }
+                        #[cfg(not(windows))]
                         let preceded_by_dollar = frame
                             .quote_open_out_idx
                             .is_some_and(|idx| ends_with_unescaped_dollar(&out[..idx]));
@@ -700,11 +729,64 @@ where
                     continue;
                 }
                 #[cfg(not(windows))]
-                if ch == '$' && template[i + ch_len..].starts_with('\'') {
+                if ch == '$'
+                    && template[i + ch_len..].starts_with('{')
+                    && !template[i + ch_len..].starts_with("{{")
+                {
+                    let parent_in_dq = matches!(
+                        frames.last().unwrap().kind,
+                        FrameKind::ParamSubst { in_double_quote: true }
+                    );
+                    frames.push(QuoteFrame {
+                        state: QuoteState::Outside,
+                        quote_open_out_idx: None,
+                        kind: FrameKind::ParamSubst {
+                            in_double_quote: parent_in_dq,
+                        },
+                    });
+                    out.push_str("${");
+                    i += ch_len + 1;
+                    continue;
+                }
+                #[cfg(not(windows))]
+                if ch == '}' {
+                    if matches!(frames.last().unwrap().kind, FrameKind::ParamSubst { .. })
+                        && frames.len() > 1
+                    {
+                        frames.pop();
+                    }
+                    out.push(ch);
+                    i += ch_len;
+                    continue;
+                }
+                #[cfg(not(windows))]
+                if ch == '$' && template[i + ch_len..].starts_with('\'')
+                    && !matches!(
+                        frames.last().unwrap().kind,
+                        FrameKind::ParamSubst { in_double_quote: true }
+                    )
+                {
                     let frame = frames.last_mut().unwrap();
                     frame.quote_open_out_idx = Some(out.len());
                     frame.state = QuoteState::AnsiCQuoted;
                     out.push_str("$'");
+                    i += ch_len + 1;
+                    continue;
+                }
+                #[cfg(not(windows))]
+                if ch == '$'
+                    && template[i + ch_len..].starts_with('{')
+                    && !template[i + ch_len..].starts_with("{{")
+                {
+                    frames.last_mut().unwrap().quote_open_out_idx = None;
+                    frames.push(QuoteFrame {
+                        state: QuoteState::Outside,
+                        quote_open_out_idx: None,
+                        kind: FrameKind::ParamSubst {
+                            in_double_quote: true,
+                        },
+                    });
+                    out.push_str("${");
                     i += ch_len + 1;
                     continue;
                 }
@@ -745,7 +827,9 @@ where
                                 true
                             }
                         }
-                        FrameKind::Root | FrameKind::Backtick => false,
+                        FrameKind::Root | FrameKind::Backtick | FrameKind::ParamSubst { .. } => {
+                            false
+                        }
                     };
                     if pop_frame && frames.len() > 1 {
                         frames.pop();
@@ -755,7 +839,12 @@ where
                     continue;
                 }
                 #[cfg(not(windows))]
-                if ch == '\'' {
+                if ch == '\''
+                    && !matches!(
+                        frames.last().unwrap().kind,
+                        FrameKind::ParamSubst { in_double_quote: true }
+                    )
+                {
                     let frame = frames.last_mut().unwrap();
                     frame.quote_open_out_idx = Some(out.len());
                     frame.state = QuoteState::SingleQuoted;
@@ -817,6 +906,23 @@ where
                     continue;
                 }
                 #[cfg(not(windows))]
+                if ch == '$'
+                    && template[i + ch_len..].starts_with('{')
+                    && !template[i + ch_len..].starts_with("{{")
+                {
+                    frames.last_mut().unwrap().quote_open_out_idx = None;
+                    frames.push(QuoteFrame {
+                        state: QuoteState::Outside,
+                        quote_open_out_idx: None,
+                        kind: FrameKind::ParamSubst {
+                            in_double_quote: true,
+                        },
+                    });
+                    out.push_str("${");
+                    i += ch_len + 1;
+                    continue;
+                }
+                #[cfg(not(windows))]
                 if ch == '`' {
                     frames.last_mut().unwrap().quote_open_out_idx = None;
                     frames.push(QuoteFrame {
@@ -839,6 +945,18 @@ where
         i += ch_len;
     }
 
+    out
+}
+
+#[cfg(not(windows))]
+fn escape_for_dq_param_subst(s: &str, escape_close_brace: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '"' | '$' | '`') || (escape_close_brace && ch == '}') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
     out
 }
 
@@ -3764,6 +3882,41 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interpolate_shell_template_blocks_injection_in_double_quoted_param_expansion() {
+        let payload = r#"$(echo PWNED)`echo PWNED`"x"\y}z"#;
+        for template in [
+            r#"printf '%s' "${PREFIX:-{{path}}}""#,
+            r#"printf '%s' "${PREFIX:-"nested {{path}}"}""#,
+        ] {
+            let rendered = interpolate_shell_template(template, |k| {
+                (k == "path").then(|| payload.to_string())
+            });
+            for shell in ["/bin/sh", "bash"] {
+                let out = std::process::Command::new(shell)
+                    .args(["-c", &rendered])
+                    .env_remove("PREFIX")
+                    .output()
+                    .unwrap_or_else(|e| panic!("failed to run {shell}: {e}"));
+                assert!(
+                    out.status.success(),
+                    "{shell} failed for `{rendered}`: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    !stdout.contains("PWNED") || stdout.contains("$(echo PWNED)"),
+                    "{shell} executed command substitution for `{rendered}`: {stdout:?}"
+                );
+                assert!(
+                    stdout.contains(payload),
+                    "{shell} altered payload for `{rendered}`: expected `{payload}`, got `{stdout}`"
+                );
+            }
+        }
     }
 }
 

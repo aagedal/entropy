@@ -635,24 +635,25 @@ impl PathResolver {
         };
         let real =
             real_path(&joined).ok_or_else(|| format!("{}: can't resolve it", joined.display()))?;
-        if access == Access::Read
-            && (is_offloaded_output_file_for_workspace(&real, self.main())
-                || self.allowed_read_files.contains(&real))
-        {
+        if access == Access::Read && self.allowed_read_files.contains(&real) {
             return Ok(real);
         }
         let folder = self
             .folders
             .iter()
             .filter(|f| real.starts_with(&f.path))
-            .max_by_key(|f| f.path.as_os_str().len())
-            .ok_or_else(|| {
-                let mut msg = format!("{} is outside the project's folders", real.display());
-                if let Some(hint) = self.relative_path_hint(raw_path, access) {
-                    msg.push_str(&format!(" (did you mean relative path '{hint}'?)"));
-                }
-                msg
-            })?;
+            .max_by_key(|f| f.path.as_os_str().len());
+        let Some(folder) = folder else {
+            if access == Access::Read && is_offloaded_output_file_for_workspace(&real, self.main())
+            {
+                return Ok(real);
+            }
+            let mut msg = format!("{} is outside the project's folders", real.display());
+            if let Some(hint) = self.relative_path_hint(raw_path, access) {
+                msg.push_str(&format!(" (did you mean relative path '{hint}'?)"));
+            }
+            return Err(msg);
+        };
         if access == Access::Write && !folder.writable {
             return Err(format!(
                 "{} is in a read-only folder of this project",
@@ -2178,7 +2179,9 @@ impl Workspace {
                 Some(&resolver.path_rules),
                 Some(cancel.clone()),
             )? {
-                if resolver.is_hidden(&wf.display_path) || resolver.is_hidden(wf.open_path()) {
+                if wf.open_path() != wf.display_path.as_path()
+                    && resolver.is_hidden(wf.open_path())
+                {
                     continue;
                 }
                 if found.len() >= MAX_GLOB_SCAN {
@@ -2315,7 +2318,9 @@ impl Workspace {
                     if *cancel.borrow() {
                         break;
                     }
-                    if resolver.is_hidden(&wf.display_path) || resolver.is_hidden(wf.open_path()) {
+                    if wf.open_path() != wf.display_path.as_path()
+                        && resolver.is_hidden(wf.open_path())
+                    {
                         continue;
                     }
                     if !read_bounded_contained_file_into(
@@ -2391,7 +2396,9 @@ impl Workspace {
                 if *cancel.borrow() {
                     break;
                 }
-                if resolver.is_hidden(&wf.display_path) || resolver.is_hidden(wf.open_path()) {
+                if wf.open_path() != wf.display_path.as_path()
+                    && resolver.is_hidden(wf.open_path())
+                {
                     continue;
                 }
                 if !read_bounded_contained_file_into(
@@ -4100,22 +4107,59 @@ fn find_enclosing_git_root(start: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Builds a hardened `tokio::process::Command` for host-side `git` checkpointing calls so an
+/// untrusted or sandbox-modified `.git/config` (e.g. `core.fsmonitor`, hooks, LFS filters,
+/// external diff) can never execute arbitrary commands outside the OS sandbox or inherit
+/// provider API keys / terminal tokens.
+fn hardened_git_tokio_command(git_root: &Path) -> tokio::process::Command {
+    #[cfg(windows)]
+    let dev_null = "NUL";
+    #[cfg(not(windows))]
+    let dev_null = "/dev/null";
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        &format!("core.hooksPath={dev_null}"),
+        "-c",
+        &format!("core.attributesFile={dev_null}"),
+        "-c",
+        "filter.lfs.clean=",
+        "-c",
+        "filter.lfs.smudge=",
+        "-c",
+        "filter.lfs.process=",
+        "-c",
+        "filter.lfs.required=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "protocol.ext.allow=never",
+    ])
+    .current_dir(git_root)
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env("GIT_ATTR_NOSYSTEM", "1")
+    .env_remove("OSC7577_TOKEN")
+    .kill_on_drop(true);
+    crate::secrets::strip_provider_env(cmd.as_std_mut(), &[]);
+    cmd
+}
+
 async fn git_porcelain_paths(
     git_root: &Path,
     canon_workspace: &Path,
 ) -> Option<(HashSet<String>, HashSet<String>)> {
     let scope_rel = canon_workspace.strip_prefix(git_root).ok()?;
-    let mut cmd = tokio::process::Command::new("git");
+    let mut cmd = hardened_git_tokio_command(git_root);
     cmd.args(["status", "--porcelain=v1", "-z", "-uall"]);
     if !scope_rel.as_os_str().is_empty() {
         cmd.arg("--").arg(scope_rel);
     }
-    cmd.current_dir(git_root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
+        .stderr(std::process::Stdio::null());
     let child = crate::tools::spawn_tokio_command(&mut cmd).ok()?;
     let out = tokio::time::timeout(Duration::from_secs(3), child.wait_with_output())
         .await
@@ -4187,17 +4231,14 @@ async fn read_git_head_blobs_bounded_batch(
         return Vec::new();
     }
 
-    let mut ls_cmd = tokio::process::Command::new("git");
+    let mut ls_cmd = hardened_git_tokio_command(git_root);
     ls_cmd
         .args(["--literal-pathspecs", "ls-tree", "-z", "-l", "HEAD", "--"])
         .args(rel_paths)
-        .current_dir(git_root)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
+        .stderr(std::process::Stdio::null());
     let Ok(ls_child) = crate::tools::spawn_tokio_command(&mut ls_cmd) else {
         return Vec::new();
     };
@@ -4259,16 +4300,13 @@ async fn read_git_head_blobs_bounded_batch(
         return results;
     }
 
-    let mut cat_cmd = tokio::process::Command::new("git");
+    let mut cat_cmd = hardened_git_tokio_command(git_root);
     cat_cmd
         .args(["cat-file", "--batch"])
-        .current_dir(git_root)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
+        .stderr(std::process::Stdio::null());
     let Ok(mut child) = crate::tools::spawn_tokio_command(&mut cat_cmd) else {
         return results;
     };
@@ -5077,8 +5115,8 @@ fn outline_dir(
         Some(cancel.clone()),
     )?
             .filter(|wf| {
-                !resolver.is_hidden(&wf.display_path)
-                    && !resolver.is_hidden(wf.open_path())
+                (wf.open_path() == wf.display_path.as_path()
+                    || !resolver.is_hidden(wf.open_path()))
                     && super::outline::supports_outline(&wf.display_path)
             })
             .take(MAX_GLOB_SCAN)
