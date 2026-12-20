@@ -95,7 +95,13 @@ pub async fn side_chat_reply(
     for (role, text) in recent_turns {
         excerpt.push_str(&format!("[{role}]\n{}\n\n", crate::tools::clip(&text, 600)));
     }
-    let masker = crate::secrets::SecretMasker::from_provider_env(&[], &[]);
+    let api_key = endpoint.api_key.trim();
+    let direct_keys: Vec<(&str, &str)> = if api_key.is_empty() {
+        Vec::new()
+    } else {
+        vec![("API_KEY", api_key)]
+    };
+    let masker = crate::secrets::SecretMasker::from_provider_env(&[], &direct_keys);
     let masked_excerpt = masker.mask(excerpt.trim());
     let excerpt = crate::tools::clip(masked_excerpt.as_ref(), 5_500);
 

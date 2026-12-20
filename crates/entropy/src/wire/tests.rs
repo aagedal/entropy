@@ -5195,3 +5195,39 @@ fn gpt63_astra_omits_effort_none_and_inkling2_tool_calls_heal() {
     assert_eq!(crate::approval::suggest_command_prefix("kubectl delete pod api"), None);
     assert_eq!(crate::approval::suggest_command_prefix("helm uninstall prod"), None);
 }
+
+#[test]
+fn inkling2_unclosed_call_followed_by_closed_call_extracts_both() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "parameters": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }
+        }
+    })];
+
+    let valid_unclosed_then_closed = concat!(
+        "<|content_invoke_tool_json|>{\"name\":\"read\",\"arguments\":{\"path\":\"a.rs\"}}\n",
+        "<|content_invoke_tool_json|>{\"name\":\"read\",\"arguments\":{\"path\":\"b.rs\"}}<|content_invoke_tool_json_end|>"
+    );
+    let (cleaned1, calls1) = extract_text_tool_calls(valid_unclosed_then_closed, &tools);
+    assert_eq!(cleaned1, "");
+    assert_eq!(calls1.len(), 2, "expected both calls: {calls1:?}");
+    assert_eq!(calls1[0].arguments, r#"{"path":"a.rs"}"#);
+    assert_eq!(calls1[1].arguments, r#"{"path":"b.rs"}"#);
+
+    let trailing_comma_unclosed_then_closed = concat!(
+        "<|content_invoke_tool_json|>{\"name\":\"read\",\"arguments\":{\"path\":\"a.rs\",},}\n",
+        "<|content_invoke_tool_json|>{\"name\":\"read\",\"arguments\":{\"path\":\"b.rs\"}}<|content_invoke_tool_json_end|>"
+    );
+    let (cleaned2, calls2) =
+        extract_text_tool_calls(trailing_comma_unclosed_then_closed, &tools);
+    assert_eq!(cleaned2, "");
+    assert_eq!(calls2.len(), 2, "expected both calls with repair: {calls2:?}");
+    assert_eq!(calls2[0].arguments, r#"{"path":"a.rs"}"#);
+    assert_eq!(calls2[1].arguments, r#"{"path":"b.rs"}"#);
+}

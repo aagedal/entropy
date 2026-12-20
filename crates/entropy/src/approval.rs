@@ -348,6 +348,8 @@ impl ApprovalRules {
                     "requires confirmation: approval policy is `everything`".into()
                 } else if trimmed.is_empty() {
                     "requires confirmation: empty command".into()
+                } else if self.bash_command_touches_hidden_path(trimmed, None) {
+                    "requires confirmation: command references a path matched by `permissions.hidden_paths`".into()
                 } else if has_meta {
                     "requires confirmation: command contains shell metacharacters outside safe pipelines".into()
                 } else {
@@ -1087,12 +1089,6 @@ fn is_destructive_infra_or_sql_inner(command: &str, depth: usize) -> Option<&'st
                 return Some("destructive SQL (`DROP`/`TRUNCATE`)");
             }
         }
-        // Inspect embedded shell payloads (`bash -c 'terraform destroy'`, `xargs`, here-strings).
-        for embedded in extract_embedded_shell_commands(&tokens, &herestrings) {
-            if let Some(reason) = is_destructive_infra_or_sql_inner(&embedded, depth + 1) {
-                return Some(reason);
-            }
-        }
         // Inspect inline command substitutions `$(...)` and backticks inside the segment.
         for sub_cmd in extract_inline_command_substitutions(&seg) {
             if let Some(reason) = is_destructive_infra_or_sql_inner(&sub_cmd, depth + 1) {
@@ -1118,6 +1114,18 @@ fn is_destructive_infra_or_sql_inner(command: &str, depth: usize) -> Option<&'st
                 break;
             }
             slice = after_priv;
+        }
+
+        // Inspect embedded shell payloads (`sudo bash -c 'terraform destroy'`, `env -S`, `xargs`,
+        // here-strings) after stripping leading env assignments, grouping tokens, and wrappers.
+        let mut nested = extract_embedded_shell_commands(slice, &herestrings);
+        if let Some(xargs_idx) = xargs_command_start(slice) {
+            nested.push(reconstruct_shell_command(&slice[xargs_idx..]));
+        }
+        for embedded in nested {
+            if let Some(reason) = is_destructive_infra_or_sql_inner(&embedded, depth + 1) {
+                return Some(reason);
+            }
         }
 
         let Some(raw_bin) = slice.first() else {
@@ -1154,7 +1162,15 @@ fn is_destructive_infra_or_sql_inner(command: &str, depth: usize) -> Option<&'st
             ("terraform" | "tofu", Some("apply"))
                 if rest.iter().any(|a| {
                     let al = a.to_ascii_lowercase();
-                    al == "-destroy" || al == "--destroy"
+                    matches!(
+                        al.as_str(),
+                        "-destroy"
+                            | "--destroy"
+                            | "-destroy=true"
+                            | "--destroy=true"
+                            | "-destroy=1"
+                            | "--destroy=1"
+                    )
                 }) =>
             {
                 return Some("`terraform apply -destroy`");
@@ -1223,6 +1239,7 @@ pub(crate) fn extract_inline_command_substitutions(input: &str) -> Vec<String> {
     let bytes = input.as_bytes();
     let mut i = 0usize;
     let mut in_single = false;
+    let mut in_double = false;
     while i < bytes.len() {
         let b = bytes[i];
         if in_single {
@@ -1236,10 +1253,23 @@ pub(crate) fn extract_inline_command_substitutions(input: &str) -> Vec<String> {
             i += 2;
             continue;
         }
-        if b == b'\'' {
-            in_single = true;
-            i += 1;
-            continue;
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+                i += 1;
+                continue;
+            }
+        } else {
+            if b == b'\'' {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_double = true;
+                i += 1;
+                continue;
+            }
         }
         if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
             let start = i + 2;
@@ -1314,46 +1344,96 @@ pub(crate) fn extract_inline_command_substitutions(input: &str) -> Vec<String> {
 impl ApprovalRules {
     /// Returns `true` when `command` (or its explicit `cwd`) references any path matching
     /// `self.hidden_paths`, preventing auto-allow of read-only `bash` commands (e.g. `rg . .env`,
-    /// `ls secrets/`, `diff Cargo.toml .env`) without explicit user approval.
+    /// `ls secrets/`, `diff Cargo.toml .env`, `git show HEAD:.env`) without explicit user approval.
     fn bash_command_touches_hidden_path(&self, command: &str, cwd: Option<&str>) -> bool {
         if self.hidden_paths.is_empty() {
             return false;
         }
-        let matches_hidden = |candidate: &str| -> bool {
-            let cleaned = candidate
+        let normalize_candidate = |raw: &str| -> String {
+            let cleaned = raw
                 .trim()
                 .trim_matches(['"', '\'', '`', '(', ')', '{', '}', ',', ';']);
             if cleaned.is_empty() {
-                return false;
+                return String::new();
             }
-            let rel = cleaned.trim_start_matches("./").trim_start_matches(".\\");
-            if rel.is_empty() {
-                return false;
+            let posix = cleaned.replace('\\', "/");
+            let norm = crate::path_rules::lexical_normalize(std::path::Path::new(&posix));
+            let s = norm.to_string_lossy().replace('\\', "/");
+            let trimmed = s.trim_start_matches("./").trim_start_matches('/');
+            if trimmed == "." {
+                String::new()
+            } else {
+                trimmed.to_string()
             }
-            self.hidden_paths
-                .iter()
-                .any(|rule| crate::path_rules::path_matches_rule(rel, rule))
         };
-        if let Some(dir) = cwd
-            && matches_hidden(dir)
+        let matches_norm = |rel: &str| -> bool {
+            !rel.is_empty()
+                && self
+                    .hidden_paths
+                    .iter()
+                    .any(|rule| crate::path_rules::path_matches_rule(rel, rule))
+        };
+        let matches_hidden = |candidate: &str, base_dir: Option<&str>| -> bool {
+            let rel = normalize_candidate(candidate);
+            if matches_norm(&rel) {
+                return true;
+            }
+            if let Some(dir) = base_dir
+                && !dir.is_empty()
+                && !rel.is_empty()
+                && !candidate.starts_with('/')
+            {
+                let joined = normalize_candidate(&format!("{dir}/{rel}"));
+                if matches_norm(&joined) {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut effective_cwd = cwd.map(normalize_candidate).filter(|s| !s.is_empty());
+        if let Some(dir) = effective_cwd.as_deref()
+            && matches_norm(dir)
         {
             return true;
         }
         let (segments, _) = split_shell_segments_checked(command);
         for seg in segments {
             let tokens = shell_split_unquote_for_deny(&seg);
+            // Track `cd <dir>` across chained segments (e.g. `cd config && rg . secrets.json`).
+            if let Some(first) = tokens.first()
+                && normalize_cmd_basename(first) == "cd"
+                && let Some(target) = tokens.iter().skip(1).find(|t| !t.starts_with('-'))
+            {
+                let next_dir = match effective_cwd.as_deref() {
+                    Some(base) if !target.starts_with('/') => {
+                        normalize_candidate(&format!("{base}/{target}"))
+                    }
+                    _ => normalize_candidate(target),
+                };
+                if matches_norm(&next_dir) {
+                    return true;
+                }
+                effective_cwd = (!next_dir.is_empty()).then_some(next_dir);
+            }
             for tok in tokens {
-                if matches_hidden(&tok) {
+                if matches_hidden(&tok, effective_cwd.as_deref()) {
                     return true;
                 }
                 if let Some((_, rhs)) = tok.split_once('=')
-                    && matches_hidden(rhs)
+                    && matches_hidden(rhs, effective_cwd.as_deref())
+                {
+                    return true;
+                }
+                // Check git `rev:path` syntax (e.g. `git show HEAD:.env`, `git show :config/secrets.json`).
+                if let Some((_, rhs)) = tok.split_once(':')
+                    && matches_hidden(rhs, effective_cwd.as_deref())
                 {
                     return true;
                 }
                 // Check `@path` syntax (e.g. `curl -d @.env`) and leading redirections (`<.env`).
                 let stripped = tok.trim_start_matches(['@', '<', '>']);
-                if stripped.len() < tok.len() && matches_hidden(stripped) {
+                if stripped.len() < tok.len() && matches_hidden(stripped, effective_cwd.as_deref()) {
                     return true;
                 }
             }
@@ -8611,9 +8691,17 @@ mod tests {
             "env kubectl delete pod api",
             "timeout 60 helm uninstall prod",
             "terraform apply -destroy -auto-approve",
+            "terraform apply -destroy=true",
             "tofu apply --destroy",
+            "tofu apply --destroy=1",
             "bash -c 'terraform destroy'",
+            "sudo bash -c 'terraform destroy'",
+            "FOO=1 sh -c 'kubectl delete pod api'",
+            "(bash -c 'terraform destroy')",
+            "echo api | xargs kubectl delete pod",
             "echo $(kubectl delete svc foo)",
+            "echo \"it's $(kubectl delete pod api)\"",
+            "echo \"don't `terraform destroy`\"",
             "psql -c \"DR\"\"OP TABLE users\"",
         ] {
             assert!(
@@ -8630,10 +8718,18 @@ mod tests {
 
         // Read-only bash commands targeting `hidden_paths` must prompt (`Ask`) rather than auto-allow.
         let rules = ApprovalRules {
-            hidden_paths: vec![".env".into(), "secrets/".into()],
+            hidden_paths: vec![".env".into(), "secrets/".into(), "config/secrets.json".into()],
             ..Default::default()
         };
-        for cmd in ["rg . .env", "diff Cargo.toml .env", "ls secrets/"] {
+        for cmd in [
+            "rg . .env",
+            "diff Cargo.toml .env",
+            "ls secrets/",
+            "git show HEAD:.env",
+            "rg . config/./secrets.json",
+            "rg . config//secrets.json",
+            "cd config && rg . secrets.json",
+        ] {
             let args = serde_json::json!({ "command": cmd }).to_string();
             assert!(
                 matches!(
@@ -8643,5 +8739,23 @@ mod tests {
                 "expected Ask when hidden path is referenced by `{cmd}`"
             );
         }
+        let cwd_args = serde_json::json!({ "command": "rg . secrets.json", "cwd": "config" }).to_string();
+        assert!(
+            matches!(
+                rules.evaluate("bash", &cwd_args, ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask
+            ),
+            "expected Ask when cwd + arg resolves to hidden_paths"
+        );
+        let report = rules.explain_bash_command(
+            "rg . .env",
+            ApprovalPolicy::Commands,
+            crate::sandbox::SandboxMode::Off,
+        );
+        assert!(
+            report.reason.contains("hidden_paths"),
+            "expected hidden_paths reason in policy report, got: {}",
+            report.reason
+        );
     }
 }

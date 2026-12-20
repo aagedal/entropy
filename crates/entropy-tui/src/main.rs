@@ -1335,7 +1335,7 @@ pub(crate) fn build_turn_config_with_host(
     };
     if allow_mcp {
         if let Some(mcp_mgr) = mcp {
-            if mcp_mgr.tool_count() > 0 {
+            if !entropy::ToolProvider::definitions(mcp_mgr.as_ref()).is_empty() {
                 extra_tools.push(mcp_mgr);
             }
         } else if let Some(pending) = host.pending_mcp
@@ -2211,6 +2211,7 @@ async fn tui_event_loop<W: io::Write>(
                         refresh_git = true;
                     }
                 }
+                let was_busy = state.busy;
                 let mut check_queued = matches!(
                     &ev,
                     TuiEvent::Connected { seq, .. } if *seq == state.connect_seq
@@ -2280,6 +2281,9 @@ async fn tui_event_loop<W: io::Write>(
                             });
                         });
                     }
+                }
+                if was_busy && !state.busy && state.queued_prompt.is_some() {
+                    check_queued = true;
                 }
                 if check_queued {
                     flush_queued_prompt(&mut state, &tx);

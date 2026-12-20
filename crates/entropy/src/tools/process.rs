@@ -1897,8 +1897,9 @@ struct BgEntry {
     state: Arc<Mutex<BgProcessState>>,
     stop_tx: watch::Sender<BgStopSignal>,
     exited_rx: watch::Receiver<bool>,
-    /// OS process group ID for immediate synchronous cleanup on `stop_all()` / `Drop`.
-    pid: Option<u32>,
+    /// Live OS process group ID (cleared to `0` the instant the monitor task reaps or kills the
+    /// child, narrowing any synchronous `Drop` signal window).
+    live_pid: Arc<std::sync::atomic::AtomicU32>,
 }
 
 #[derive(Default)]
@@ -1927,6 +1928,7 @@ impl Drop for BgSlotReservation<'_> {
 /// retaining rolling output buffers and guaranteeing process-group cleanup on drop.
 pub struct BackgroundProcessManager {
     next_id: AtomicU64,
+    finished_epoch: Arc<AtomicU64>,
     table: Mutex<BgTable>,
     bg_promote_tx: watch::Sender<u64>,
 }
@@ -1945,9 +1947,16 @@ impl BackgroundProcessManager {
         let (bg_promote_tx, _) = watch::channel(0u64);
         Self {
             next_id: AtomicU64::new(0),
+            finished_epoch: Arc::new(AtomicU64::new(0)),
             table: Mutex::new(BgTable::default()),
             bg_promote_tx,
         }
+    }
+
+    /// Monotonically increasing counter incremented each time a managed background process exits
+    /// or is stopped, allowing callers to detect actual completions without false-positive refreshes.
+    pub fn finished_epoch(&self) -> u64 {
+        self.finished_epoch.load(Ordering::Acquire)
     }
 
     /// Signals any active foreground `bash` command managed by this session to migrate immediately
@@ -2039,6 +2048,7 @@ impl BackgroundProcessManager {
         }));
         let (stop_tx, mut stop_rx) = watch::channel(BgStopSignal::None);
         let (exited_tx, exited_rx) = watch::channel(false);
+        let live_pid = Arc::new(std::sync::atomic::AtomicU32::new(pid.unwrap_or(0)));
 
         {
             let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
@@ -2050,13 +2060,14 @@ impl BackgroundProcessManager {
                     state: state.clone(),
                     stop_tx,
                     exited_rx,
-                    pid,
+                    live_pid: live_pid.clone(),
                 },
             );
             table.order.push_back(id.clone());
         }
 
         let state_task = state.clone();
+        let finished_epoch = self.finished_epoch.clone();
         tokio::spawn(async move {
             let mut cleanup_guard = cleanup_guard;
             // Declare `group_guard` AFTER `child` so task cancellation/drop runs
@@ -2096,6 +2107,7 @@ impl BackgroundProcessManager {
                                 terminate_process_group(group_guard.0);
                             }
                             BgStopSignal::Kill => {
+                                live_pid.store(0, Ordering::Release);
                                 kill_process_group_async(group_guard.0.take()).await;
                                 let _ = child.start_kill();
                                 stopped_early = true;
@@ -2121,6 +2133,7 @@ impl BackgroundProcessManager {
                     loop {
                         tokio::select! {
                             res = &mut wait_fut => {
+                                live_pid.store(0, Ordering::Release);
                                 group_guard.0 = None;
                                 exit_result = Some(res);
                                 break;
@@ -2150,11 +2163,13 @@ impl BackgroundProcessManager {
                         Err(e) => format!("unknown exit ({e})"),
                     }
                 } else if kill_requested {
+                    live_pid.store(0, Ordering::Release);
                     kill_process_group_async(group_guard.0.take()).await;
                     let _ = child.start_kill();
                     let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
                     "stopped".to_string()
                 } else {
+                    live_pid.store(0, Ordering::Release);
                     "stopped".to_string()
                 }
             };
@@ -2165,6 +2180,7 @@ impl BackgroundProcessManager {
                     g.finished_at = Some(Instant::now());
                 }
             }
+            finished_epoch.fetch_add(1, Ordering::Release);
             let _ = exited_tx.send(true);
             if let Some(guard) = cleanup_guard.take() {
                 let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
@@ -2514,8 +2530,8 @@ impl BackgroundProcessManager {
     }
 
     /// Stops all running background processes (called automatically on [`Drop`]).
-    /// Signals process groups synchronously before sending async kill notifications so lingering
-    /// children cannot race with worktree cleanup or Tokio runtime shutdown.
+    /// Uses `live_pid` cleared upon reap so synchronous fallback signaling avoids already-reaped
+    /// PIDs, then sends `BgStopSignal::Kill` to every monitor task for full escalation and reaping.
     pub fn stop_all(&self) {
         let targets: Vec<(watch::Sender<BgStopSignal>, Option<u32>)> = {
             let Ok(table) = self.table.lock() else {
@@ -2525,12 +2541,8 @@ impl BackgroundProcessManager {
                 .entries
                 .values()
                 .map(|e| {
-                    let running = e
-                        .state
-                        .lock()
-                        .map(|g| g.exit_summary.is_none())
-                        .unwrap_or(true);
-                    (e.stop_tx.clone(), running.then_some(e.pid).flatten())
+                    let pid = e.live_pid.load(Ordering::Acquire);
+                    (e.stop_tx.clone(), (pid != 0).then_some(pid))
                 })
                 .collect()
         };
@@ -2541,6 +2553,38 @@ impl BackgroundProcessManager {
             let _ = pid;
             send_stop_signal(&stop_tx, BgStopSignal::Kill);
         }
+    }
+
+    /// Sends `BgStopSignal::Kill` to all active background monitor tasks (so each task escalates
+    /// SIGTERM->SIGKILL on Unix or `taskkill /T /F` on Windows without PID-recycling races) and
+    /// awaits their exit up to `timeout`.
+    pub async fn stop_all_and_wait(&self, timeout: Duration) {
+        let targets: Vec<(watch::Sender<BgStopSignal>, watch::Receiver<bool>)> = {
+            let Ok(table) = self.table.lock() else {
+                return;
+            };
+            table
+                .entries
+                .values()
+                .filter(|e| !*e.exited_rx.borrow())
+                .map(|e| (e.stop_tx.clone(), e.exited_rx.clone()))
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let mut waiters = Vec::with_capacity(targets.len());
+        for (stop_tx, mut exited_rx) in targets {
+            send_stop_signal(&stop_tx, BgStopSignal::Kill);
+            waiters.push(async move {
+                while !*exited_rx.borrow() {
+                    if exited_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        let _ = tokio::time::timeout(timeout, futures_util::future::join_all(waiters)).await;
     }
 }
 
@@ -3043,6 +3087,9 @@ async fn run_process_or_background(
     let mut idle_armed = !idle_timeout.is_zero() && idle_timeout < timeout;
     let mut bg_req_rx = bg_manager.subscribe_background_request();
     let mut reaped_status: Option<std::process::ExitStatus> = None;
+    let mut exit_poll = tokio::time::interval(Duration::from_millis(250));
+    exit_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    exit_poll.tick().await;
 
     while !(out_done && err_done) {
         tokio::select! {
@@ -3064,6 +3111,35 @@ async fn run_process_or_background(
                     capture.push_stream(OutputStream::Stderr, &err_buf[..n], &on_output);
                 }
             },
+            _ = exit_poll.tick() => {
+                #[cfg(unix)]
+                let child_exited = child_has_exited_unreaped(group_guard.0);
+                #[cfg(not(unix))]
+                let child_exited = if let Ok(Some(status)) = child.try_wait() {
+                    reaped_status = Some(status);
+                    group_guard.0 = None;
+                    true
+                } else {
+                    false
+                };
+                if child_exited {
+                    drain_and_reap_exited_child(
+                        &mut child,
+                        &mut stdout,
+                        &mut stderr,
+                        &mut out_buf,
+                        &mut err_buf,
+                        &mut out_done,
+                        &mut err_done,
+                        &mut capture,
+                        &on_output,
+                        &mut group_guard,
+                        &mut reaped_status,
+                    )
+                    .await;
+                    break;
+                }
+            }
             _ = &mut idle_deadline, if idle_armed => {
                 #[cfg(unix)]
                 let child_exited = child_has_exited_unreaped(group_guard.0);
@@ -3649,6 +3725,43 @@ mod tests {
         assert!(mgr.reserve_slot().is_err());
         drop(slots);
         assert!(mgr.reserve_slot().is_ok());
+
+        // 4. `stop_all_and_wait` escalates SIGTERM->SIGKILL and waits for exit before returning.
+        let (id3, _) = mgr
+            .start_with_id(&runner, "trap '' TERM; exec >/dev/null 2>&1; sleep 30")
+            .await
+            .unwrap();
+        let epoch_before = mgr.finished_epoch();
+        mgr.stop_all_and_wait(Duration::from_secs(3)).await;
+        assert!(mgr.is_finished(&id3), "expected stop_all_and_wait to finish trapped child");
+        assert!(mgr.finished_epoch() > epoch_before);
+
+        // 5. `run_process_or_background` with `idle_timeout = ZERO` must detect an exited child
+        // whose orphaned grandchild keeps stdout open without waiting for the full timeout.
+        let started = Instant::now();
+        let outcome = runner
+            .run_streaming_or_background_with_policy(
+                "sleep 30 & echo orphan_done",
+                Duration::from_secs(15),
+                Duration::ZERO,
+                false,
+                watch::channel(false).1,
+                None,
+                &mgr,
+            )
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "orphaned grandchild hung run_process_or_background: {:?}",
+            started.elapsed()
+        );
+        match outcome {
+            ForegroundOutcome::Completed(out) => {
+                assert!(out.output.contains("orphan_done"), "{}", out.output);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

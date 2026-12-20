@@ -3130,7 +3130,7 @@ impl AppState {
             self.session_metrics.completion_tokens = self.chat.session_completion_tokens;
         }
 
-        let dangling = self.chat.dangling_tool_calls();
+        let dangling = self.chat.active_dangling_tool_calls();
         if !dangling.is_empty() {
             let n = dangling.len();
             let s = if n == 1 { "" } else { "s" };
@@ -4196,10 +4196,18 @@ impl AppState {
             .count()
     }
 
+    fn pending_approval_tracked_call_id(&self) -> Option<&str> {
+        self.pending_approval.as_ref().map(|p| {
+            p.call
+                .strip_suffix(":unsandboxed")
+                .unwrap_or(p.call.as_str())
+        })
+    }
+
     /// Fast O(n) check for whether any foreground or managed background `bash` command is
     /// actively executing (excluding calls still waiting for interactive user approval).
     pub fn has_running_bash_commands(&self) -> bool {
-        let pending_call = self.pending_approval.as_ref().map(|p| p.call.as_str());
+        let pending_call = self.pending_approval_tracked_call_id();
         if self.bash_commands.values().any(|cmd| {
             cmd.status == BashCommandStatus::Running && pending_call != Some(cmd.id.as_str())
         }) {
@@ -4251,7 +4259,7 @@ impl AppState {
             .background_processes()
             .snapshots(if include_output { MAX_BG_TAIL_BYTES } else { 0 });
         let bg_commands: HashSet<&str> = bg_snaps.iter().map(|s| s.command.as_str()).collect();
-        let pending_call = self.pending_approval.as_ref().map(|p| p.call.as_str());
+        let pending_call = self.pending_approval_tracked_call_id();
 
         let mut items = Vec::with_capacity(self.bash_commands.len() + bg_snaps.len());
         let base_bg_seq = self.bash_command_seq.saturating_add(1);
@@ -4340,7 +4348,7 @@ impl AppState {
             .sessions
             .background_processes()
             .snapshots(MAX_SIDEBAR_TAIL_BYTES);
-        let pending_call = self.pending_approval.as_ref().map(|p| p.call.as_str());
+        let pending_call = self.pending_approval_tracked_call_id();
         let mut items = Vec::new();
         let base_bg_seq = self.bash_command_seq.saturating_add(1);
         for (idx, snap) in bg_snaps.iter().enumerate() {

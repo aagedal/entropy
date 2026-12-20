@@ -1719,55 +1719,193 @@ async fn is_valid_git_ref(dir: &Path, candidate: &str) -> bool {
     .is_ok_and(|o| o.status.success())
 }
 
-/// Strips any `diff --git a/<p1> b/<p2>` sections targeting paths matched by `rules.hidden_paths`.
+/// Returns the POSIX-normalized relative prefix (with trailing `/`, e.g. `"sub/"`) when `dir` is a
+/// strict subdirectory of its Git repository root, or `None` when `dir` is at the repo root.
+pub(crate) fn workspace_repo_rel_prefix(dir: &Path, repo_root: &Path) -> Option<String> {
+    let dir_canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let root_canon = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let rel = dir_canon.strip_prefix(&root_canon).ok()?;
+    let posix = rel.to_string_lossy().replace('\\', "/");
+    let trimmed = posix.trim_matches('/');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(format!("{trimmed}/"))
+    }
+}
+
+fn is_hidden_git_rel_path(
+    rel: &str,
+    rules: &crate::path_rules::PathBoundaryRules,
+    ws_prefix: Option<&str>,
+) -> bool {
+    let cleaned = rel.trim().replace('\\', "/");
+    let cleaned = cleaned.trim_start_matches("./");
+    if cleaned.is_empty() {
+        return false;
+    }
+    if rules
+        .hidden_paths
+        .iter()
+        .any(|r| crate::path_rules::path_matches_rule(cleaned, r))
+    {
+        return true;
+    }
+    if let Some(prefix) = ws_prefix
+        && let Some(sub_rel) = cleaned.strip_prefix(prefix)
+        && !sub_rel.is_empty()
+        && rules
+            .hidden_paths
+            .iter()
+            .any(|r| crate::path_rules::path_matches_rule(sub_rel, r))
+    {
+        return true;
+    }
+    false
+}
+
+/// Extracts candidate repo-relative path(s) from a `git diff --stat` file line (the slice before
+/// ` | `), handling quoted paths and rename forms (`a => b`, `dir/{old => new}/tail`).
+fn extract_stat_line_paths(lhs: &str) -> Vec<String> {
+    let trimmed = lhs.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    // Expand `prefix/{old => new}/suffix` rename syntax.
+    if let (Some(open), Some(close)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && open < close
+        && let Some((old_mid, new_mid)) = trimmed[open + 1..close].split_once(" => ")
+    {
+        let pre = &trimmed[..open];
+        let suf = &trimmed[close + 1..];
+        let mut out = Vec::new();
+        for mid in [old_mid, new_mid] {
+            let combined = format!("{pre}{mid}{suf}");
+            let normalized = combined.replace("//", "/");
+            let unescaped = crate::subagent::unescape_git_diff_path(normalized.trim());
+            if !unescaped.is_empty() {
+                out.push(unescaped);
+            }
+        }
+        return out;
+    }
+    if let Some((left, right)) = trimmed.split_once(" => ") {
+        return [left, right]
+            .into_iter()
+            .map(|p| crate::subagent::unescape_git_diff_path(p.trim()))
+            .filter(|p| !p.is_empty())
+            .collect();
+    }
+    let unescaped = crate::subagent::unescape_git_diff_path(trimmed);
+    if unescaped.is_empty() {
+        Vec::new()
+    } else {
+        vec![unescaped]
+    }
+}
+
+/// Strips file lines matching `rules.hidden_paths` from `git diff --stat` / `git show --stat`
+/// output (and omits the aggregate summary line when any hidden file was suppressed so hidden
+/// file counts and churn are not leaked).
+pub(crate) fn filter_git_stat_hidden_paths(
+    stat: &str,
+    rules: &crate::path_rules::PathBoundaryRules,
+    ws_prefix: Option<&str>,
+) -> String {
+    if rules.hidden_paths.is_empty() || stat.is_empty() {
+        return stat.to_string();
+    }
+    let mut kept = Vec::new();
+    let mut suppressed = 0usize;
+    for line in stat.split_inclusive('\n') {
+        if let Some((lhs, _rhs)) = line.split_once(" | ") {
+            let paths = extract_stat_line_paths(lhs);
+            if paths
+                .iter()
+                .any(|p| is_hidden_git_rel_path(p, rules, ws_prefix))
+            {
+                suppressed += 1;
+                continue;
+            }
+        }
+        kept.push(line);
+    }
+    if suppressed == 0 {
+        return stat.to_string();
+    }
+    // Drop trailing `N files changed, ...` summary line because its totals include hidden files.
+    if kept.last().is_some_and(|l| {
+        let t = l.trim();
+        t.contains("file changed") || t.contains("files changed")
+    }) {
+        kept.pop();
+    }
+    let mut out = kept.concat();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "[omitted {suppressed} stat entry/entries matching hidden_paths]\n"
+    ));
+    out
+}
+
+/// Strips any `diff --git a/<p1> b/<p2>` sections (and any leading `--stat` lines, as in
+/// `git show --stat --patch`) targeting paths matched by `rules.hidden_paths`.
+#[cfg(test)]
 pub(crate) fn filter_git_diff_hidden_paths(
     diff: &str,
     rules: &crate::path_rules::PathBoundaryRules,
 ) -> String {
+    filter_git_diff_hidden_paths_with_prefix(diff, rules, None)
+}
+
+/// Like [`filter_git_diff_hidden_paths`], also matching workspace-relative `rules.hidden_paths`
+/// when Entropy was opened inside a subdirectory (`ws_prefix`, e.g. `Some("sub/")`) of a Git repo.
+pub(crate) fn filter_git_diff_hidden_paths_with_prefix(
+    diff: &str,
+    rules: &crate::path_rules::PathBoundaryRules,
+    ws_prefix: Option<&str>,
+) -> String {
     if rules.hidden_paths.is_empty() || diff.is_empty() {
         return diff.to_string();
     }
-    let is_hidden_rel = |rel: &str| {
-        let cleaned = rel
-            .trim()
-            .trim_matches('"')
-            .trim_start_matches("a/")
-            .trim_start_matches("b/")
-            .trim_start_matches("./");
-        !cleaned.is_empty()
-            && rules
-                .hidden_paths
-                .iter()
-                .any(|r| crate::path_rules::path_matches_rule(cleaned, r))
-    };
     let mut out = String::with_capacity(diff.len());
+    let mut preamble = String::new();
+    let mut seen_diff = false;
     let mut skipping = false;
     let mut suppressed = 0usize;
+    let mut header_seen = std::collections::HashSet::new();
+    let mut header_paths = Vec::new();
     for line in diff.split_inclusive('\n') {
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            let trimmed = rest.trim();
-            let mut hidden = false;
-            if let Some((left, right)) = trimmed.split_once(" b/") {
-                if is_hidden_rel(left) || is_hidden_rel(right) {
-                    hidden = true;
-                }
-            } else {
-                for part in trimmed.split_whitespace() {
-                    if is_hidden_rel(part) {
-                        hidden = true;
-                        break;
-                    }
+            if !seen_diff {
+                seen_diff = true;
+                if !preamble.is_empty() {
+                    out.push_str(&filter_git_stat_hidden_paths(&preamble, rules, ws_prefix));
+                    preamble.clear();
                 }
             }
+            header_seen.clear();
+            header_paths.clear();
+            crate::subagent::parse_diff_git_header(rest, &mut header_seen, &mut header_paths);
+            let hidden = header_paths
+                .iter()
+                .any(|p| is_hidden_git_rel_path(p, rules, ws_prefix));
             skipping = hidden;
             if skipping {
                 suppressed += 1;
                 continue;
             }
         }
-        if !skipping {
+        if !seen_diff {
+            preamble.push_str(line);
+        } else if !skipping {
             out.push_str(line);
         }
+    }
+    if !seen_diff && !preamble.is_empty() {
+        out.push_str(&filter_git_stat_hidden_paths(&preamble, rules, ws_prefix));
     }
     if suppressed > 0 && !out.is_empty() {
         if !out.ends_with('\n') {
@@ -1939,23 +2077,25 @@ pub async fn collect_review_diff_with_rules(
         }
     };
 
-    let (diff, untracked) = if path_rules.hidden_paths.is_empty() {
-        (diff, untracked)
+    let (stat, diff, untracked) = if path_rules.hidden_paths.is_empty() {
+        (stat, diff, untracked)
     } else {
-        let filtered_diff = filter_git_diff_hidden_paths(&diff, path_rules);
+        let ws_prefix = repo_root_for(dir)
+            .await
+            .and_then(|repo_root| workspace_repo_rel_prefix(dir, &repo_root));
+        let filtered_stat = filter_git_stat_hidden_paths(&stat, path_rules, ws_prefix.as_deref())
+            .trim()
+            .to_string();
+        let filtered_diff =
+            filter_git_diff_hidden_paths_with_prefix(&diff, path_rules, ws_prefix.as_deref());
         let filtered_untracked: Vec<String> = untracked
             .into_iter()
-            .filter(|rel| {
-                !path_rules
-                    .hidden_paths
-                    .iter()
-                    .any(|r| crate::path_rules::path_matches_rule(rel, r))
-            })
+            .filter(|rel| !is_hidden_git_rel_path(rel, path_rules, ws_prefix.as_deref()))
             .collect();
         if filtered_diff.trim().is_empty() && filtered_untracked.is_empty() {
             bail!("No non-hidden changes to review (all changes matched `[permissions].hidden_paths`).");
         }
-        (filtered_diff, filtered_untracked)
+        (filtered_stat, filtered_diff, filtered_untracked)
     };
 
     Ok((
@@ -2588,10 +2728,14 @@ pub fn patch_contains_symlink_entries(patch_text: &str) -> bool {
     false
 }
 
-/// Checks whether a unified diff (even one omitting git's optional `index <mode>` header) modifies
-/// any path that already exists as a symlink in the working tree or git index (`120000`).
+/// Validates patch paths via `git apply --numstat -z` and checks whether the patch modifies any
+/// path that already exists as a symlink in the working tree or git index (`120000`).
+/// Returns `(touches_symlink, repo_root, validated_repo_rel_paths)`.
 /// Fails closed if `git apply --numstat` cannot parse the patch.
-async fn patch_touches_existing_symlink(root: &Path, patch_bytes: &[u8]) -> anyhow::Result<bool> {
+async fn validate_patch_paths_for_symlinks(
+    root: &Path,
+    patch_bytes: &[u8],
+) -> anyhow::Result<(bool, PathBuf, Vec<String>)> {
     let numstat = run_cmd_with_stdin(
         "git",
         &["apply", "--numstat", "-z", "-"],
@@ -2639,16 +2783,16 @@ async fn patch_touches_existing_symlink(root: &Path, patch_bytes: &[u8]) -> anyh
             paths.push(rest.to_string());
         }
     }
+    let base_root = repo_root_for(root)
+        .await
+        .unwrap_or_else(|| root.to_path_buf());
     if paths.is_empty() {
-        return Ok(false);
+        return Ok((false, base_root, paths));
     }
 
     // `git apply --numstat -z` emits paths relative to the Git repository toplevel, not a
     // subdirectory workspace root; resolve the toplevel so both filesystem and index symlink checks
     // inspect the exact paths `git apply` will touch.
-    let base_root = repo_root_for(root)
-        .await
-        .unwrap_or_else(|| root.to_path_buf());
     let root_owned = base_root.clone();
     let check_paths = paths.clone();
     let has_worktree_symlink = tokio::task::spawn_blocking(move || {
@@ -2674,7 +2818,7 @@ async fn patch_touches_existing_symlink(root: &Path, patch_bytes: &[u8]) -> anyh
     .await
     .context("worktree symlink check task panicked")?;
     if has_worktree_symlink {
-        return Ok(true);
+        return Ok((true, base_root, paths));
     }
 
     // Also inspect git index entries in case a tracked symlink (`120000`) was removed from disk.
@@ -2704,11 +2848,11 @@ async fn patch_touches_existing_symlink(root: &Path, patch_bytes: &[u8]) -> anyh
             if let Some(mode_tok) = text.split_whitespace().next()
                 && is_git_symlink_mode_token(mode_tok)
             {
-                return Ok(true);
+                return Ok((true, base_root, paths));
             }
         }
     }
-    Ok(false)
+    Ok((false, base_root, paths))
 }
 
 /// Hard size limit for patch files accepted by [`apply_patch_file_with_options`].
@@ -2748,9 +2892,9 @@ async fn apply_patch_file_with_limit(
     })?;
 
     let patch_text = String::from_utf8_lossy(&patch_bytes);
-    if patch_contains_symlink_entries(&patch_text)
-        || patch_touches_existing_symlink(root, &patch_bytes).await?
-    {
+    let (touches_symlink, base_root, validated_rels) =
+        validate_patch_paths_for_symlinks(root, &patch_bytes).await?;
+    if patch_contains_symlink_entries(&patch_text) || touches_symlink {
         bail!(
             "refusing to apply patch `{}` because it creates or modifies symlink entries (mode 120000); use `bash` if a symlink change is intended",
             patch_path.display()
@@ -2818,53 +2962,107 @@ async fn apply_patch_file_with_limit(
     }
 
     // Snapshot touched working-tree files and `.git/index` before `git apply --3way` so a
-    // merge conflict can be rolled back cleanly without leaving `<<<<<<<` conflict markers or
-    // unmerged index stages behind.
-    let base_root = repo_root_for(root)
-        .await
-        .unwrap_or_else(|| root.to_path_buf());
-    let index_path = run_cmd("git", &["rev-parse", "--git-path", "index"], &base_root, Duration::from_secs(5))
-        .await
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            let rel = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            let p = PathBuf::from(rel);
-            if p.is_absolute() { p } else { base_root.join(p) }
-        });
-    let touched_rels = crate::subagent::extract_patch_touched_files(&patch_text);
+    // merge conflict or command timeout can be rolled back cleanly without leaving `<<<<<<<`
+    // conflict markers, lost files/permissions, or unmerged index stages behind.
+    enum FileSnap {
+        Missing,
+        Regular {
+            bytes: Vec<u8>,
+            perms: std::fs::Permissions,
+        },
+    }
+    enum IndexSnap {
+        Missing,
+        Present(Vec<u8>),
+    }
+
+    let index_path = run_cmd(
+        "git",
+        &["rev-parse", "--git-path", "index"],
+        &base_root,
+        Duration::from_secs(5),
+    )
+    .await
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| {
+        let rel = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        let p = PathBuf::from(rel);
+        if p.is_absolute() { p } else { base_root.join(p) }
+    });
     let rollback_snapshot = {
         let base_for_snap = base_root.clone();
         let idx_for_snap = index_path.clone();
-        let rels = touched_rels.clone();
-        tokio::task::spawn_blocking(move || {
-            let index_bytes = idx_for_snap
-                .as_ref()
-                .and_then(|p| std::fs::read(p).ok());
-            let mut file_snaps: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(rels.len());
+        let rels = validated_rels.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let index_snap = match idx_for_snap.as_ref() {
+                Some(p) => match std::fs::read(p) {
+                    Ok(bytes) => Some((p.clone(), IndexSnap::Present(bytes))),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Some((p.clone(), IndexSnap::Missing))
+                    }
+                    Err(e) => {
+                        bail!(
+                            "cannot snapshot git index `{}` before 3-way apply: {e}",
+                            p.display()
+                        );
+                    }
+                },
+                None => None,
+            };
+            let mut file_snaps: Vec<(PathBuf, FileSnap)> = Vec::with_capacity(rels.len());
             for rel in rels {
                 let target = base_for_snap.join(&rel);
-                let bytes = match std::fs::symlink_metadata(&target) {
-                    Ok(m) if m.is_file() && !m.file_type().is_symlink() => std::fs::read(&target).ok(),
-                    _ => None,
-                };
-                file_snaps.push((target, bytes));
+                match std::fs::symlink_metadata(&target) {
+                    Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
+                        let bytes = std::fs::read(&target).with_context(|| {
+                            format!(
+                                "cannot snapshot `{}` before 3-way apply",
+                                target.display()
+                            )
+                        })?;
+                        file_snaps.push((
+                            target,
+                            FileSnap::Regular {
+                                bytes,
+                                perms: m.permissions(),
+                            },
+                        ));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        file_snaps.push((target, FileSnap::Missing));
+                    }
+                    Ok(_) => {
+                        bail!(
+                            "cannot snapshot non-regular path `{}` before 3-way apply",
+                            target.display()
+                        );
+                    }
+                    Err(e) => {
+                        bail!(
+                            "cannot inspect `{}` before 3-way apply: {e}",
+                            target.display()
+                        );
+                    }
+                }
             }
-            (idx_for_snap, index_bytes, file_snaps)
+            Ok((base_for_snap, index_snap, file_snaps))
         })
         .await
-        .ok()
+        .context("3-way apply rollback snapshot task panicked")??
     };
 
-    let three_way = run_cmd_with_stdin(
+    let three_way_res = run_cmd_with_stdin(
         "git",
         &["apply", "--3way", "-"],
         root,
         Duration::from_secs(15),
         &patch_bytes,
     )
-    .await?;
-    if three_way.status.success() {
+    .await;
+    if let Ok(ref three_way) = three_way_res
+        && three_way.status.success()
+    {
         let stat = run_cmd_with_stdin(
             "git",
             &["apply", "--stat", "-"],
@@ -2883,34 +3081,95 @@ async fn apply_patch_file_with_limit(
             Ok(format!("Applied patch (3-way merge):\n{stat}"))
         };
     }
-    if let Some((idx_path, idx_bytes, file_snaps)) = rollback_snapshot {
-        let _ = tokio::task::spawn_blocking(move || {
-            for (path, orig) in file_snaps {
-                match orig {
-                    Some(bytes) => {
-                        let _ = std::fs::write(&path, bytes);
+
+    let (base_for_restore, idx_snap, file_snaps) = rollback_snapshot;
+    let rollback_errors = tokio::task::spawn_blocking(move || -> Vec<String> {
+        let mut errs = Vec::new();
+        for (path, orig) in file_snaps {
+            match orig {
+                FileSnap::Regular { bytes, perms } => {
+                    if let Some(parent) = path.parent()
+                        && let Err(e) = std::fs::create_dir_all(parent)
+                    {
+                        errs.push(format!("create_dir_all {}: {e}", parent.display()));
+                        continue;
                     }
-                    None => {
-                        let _ = std::fs::remove_file(&path);
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    if let Ok(meta) = std::fs::symlink_metadata(&path)
+                        && meta.permissions().readonly()
+                    {
+                        let mut writable = meta.permissions();
+                        writable.set_readonly(false);
+                        let _ = std::fs::set_permissions(&path, writable);
+                    }
+                    if let Err(e) = std::fs::write(&path, bytes) {
+                        errs.push(format!("write {}: {e}", path.display()));
+                    } else if let Err(e) = std::fs::set_permissions(&path, perms) {
+                        errs.push(format!("set_permissions {}: {e}", path.display()));
+                    }
+                }
+                FileSnap::Missing => {
+                    if let Err(e) = std::fs::remove_file(&path)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        errs.push(format!("remove {}: {e}", path.display()));
+                    }
+                    let mut cur = path.parent();
+                    while let Some(dir) = cur {
+                        if dir == base_for_restore || !dir.starts_with(&base_for_restore) {
+                            break;
+                        }
+                        if std::fs::remove_dir(dir).is_err() {
+                            break;
+                        }
+                        cur = dir.parent();
                     }
                 }
             }
-            if let (Some(p), Some(bytes)) = (idx_path, idx_bytes) {
-                let _ = std::fs::write(p, bytes);
-            }
-        })
-        .await;
-    }
-    let stderr = String::from_utf8_lossy(&three_way.stderr);
-    let msg = stderr.trim();
-    bail!(
-        "3-way patch apply failed (working tree and index restored): {}",
-        if msg.is_empty() {
-            "git apply --3way reported merge conflicts"
-        } else {
-            msg
         }
-    );
+        if let Some((idx_p, snap)) = idx_snap {
+            match snap {
+                IndexSnap::Present(bytes) => {
+                    if let Err(e) = std::fs::write(&idx_p, bytes) {
+                        errs.push(format!("restore git index {}: {e}", idx_p.display()));
+                    }
+                }
+                IndexSnap::Missing => {
+                    if let Err(e) = std::fs::remove_file(&idx_p)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        errs.push(format!("remove git index {}: {e}", idx_p.display()));
+                    }
+                }
+            }
+        }
+        errs
+    })
+    .await
+    .unwrap_or_else(|e| vec![format!("rollback task panicked: {e}")]);
+
+    let restore_note = if rollback_errors.is_empty() {
+        "working tree and index restored".to_string()
+    } else {
+        format!("rollback partially failed: {}", rollback_errors.join("; "))
+    };
+    match three_way_res {
+        Ok(three_way) => {
+            let stderr = String::from_utf8_lossy(&three_way.stderr);
+            let msg = stderr.trim();
+            bail!(
+                "3-way patch apply failed ({restore_note}): {}",
+                if msg.is_empty() {
+                    "git apply --3way reported merge conflicts"
+                } else {
+                    msg
+                }
+            );
+        }
+        Err(err) => {
+            bail!("3-way patch apply failed ({restore_note}): {err:#}");
+        }
+    }
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -3544,6 +3803,147 @@ diff --git a/note.txt b/note.txt
         );
 
         drop(wt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_git_diff_and_stat_handles_a_b_dirs_quoted_paths_and_stat_preamble() {
+        let rules = crate::path_rules::PathBoundaryRules::new(
+            vec![
+                "a/".into(),
+                "b/".into(),
+                "my secrets/".into(),
+                ".env".into(),
+            ],
+            vec![],
+        );
+        let diff = concat!(
+            "commit 123456\n\n",
+            " b/secret.txt          | 1 +\n",
+            " \"my secrets/key.pem\"  | 1 +\n",
+            " src/lib.rs            | 2 +-\n",
+            " 3 files changed, 3 insertions(+), 1 deletion(-)\n\n",
+            "diff --git a/b/secret.txt b/b/secret.txt\n",
+            "+TOP_SECRET_B\n",
+            "diff --git a/a/secret.txt b/a/secret.txt\n",
+            "+TOP_SECRET_A\n",
+            "diff --git \"a/my secrets/key.pem\" \"b/my secrets/key.pem\"\n",
+            "+PRIVATE_KEY\n",
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "+pub fn ok() {}\n",
+        );
+        let filtered = filter_git_diff_hidden_paths(diff, &rules);
+        assert!(!filtered.contains("TOP_SECRET_B"), "{filtered}");
+        assert!(!filtered.contains("TOP_SECRET_A"), "{filtered}");
+        assert!(!filtered.contains("PRIVATE_KEY"), "{filtered}");
+        assert!(!filtered.contains("b/secret.txt"), "{filtered}");
+        assert!(!filtered.contains("my secrets/key.pem"), "{filtered}");
+        assert!(filtered.contains("src/lib.rs"), "{filtered}");
+        assert!(filtered.contains("pub fn ok()"), "{filtered}");
+
+        // Subdirectory workspace prefix matches workspace-relative rule `config/secret.json`.
+        let sub_rules =
+            crate::path_rules::PathBoundaryRules::new(vec!["config/secret.json".into()], vec![]);
+        let sub_diff = concat!(
+            "diff --git a/sub/config/secret.json b/sub/config/secret.json\n",
+            "+LEAKED\n",
+            "diff --git a/sub/src/main.rs b/sub/src/main.rs\n",
+            "+fn main() {}\n",
+        );
+        let sub_filtered =
+            filter_git_diff_hidden_paths_with_prefix(sub_diff, &sub_rules, Some("sub/"));
+        assert!(!sub_filtered.contains("LEAKED"), "{sub_filtered}");
+        assert!(sub_filtered.contains("fn main()"), "{sub_filtered}");
+    }
+
+    #[tokio::test]
+    async fn three_way_apply_rollback_restores_deleted_subdir_file_and_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-3way-rollback-{}",
+            WORKTREE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+
+        run_cmd("git", &["init"], &repo, Duration::from_secs(5)).await.unwrap();
+        run_cmd("git", &["config", "user.name", "Test"], &repo, Duration::from_secs(5))
+            .await
+            .unwrap();
+        run_cmd("git", &["config", "user.email", "test@example.com"], &repo, Duration::from_secs(5))
+            .await
+            .unwrap();
+        run_cmd("git", &["config", "core.autocrlf", "false"], &repo, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        std::fs::write(repo.join("sub/only.txt"), "keep me\n").unwrap();
+        std::fs::write(repo.join("conflict.txt"), "line1\norig\nline3\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                repo.join("sub/only.txt"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        commit(&repo, "Initial", true).await.unwrap();
+
+        // Create a patch from base that deletes `sub/only.txt` and edits `conflict.txt`.
+        let mut wt_patch = String::new();
+        std::fs::remove_file(repo.join("sub/only.txt")).unwrap();
+        std::fs::write(repo.join("conflict.txt"), "line1\nbranch_a\nline3\n").unwrap();
+        let diff_out = run_cmd("git", &["diff"], &repo, Duration::from_secs(5))
+            .await
+            .unwrap();
+        wt_patch.push_str(&String::from_utf8_lossy(&diff_out.stdout));
+
+        // Reset and make a conflicting edit to `conflict.txt`.
+        run_cmd("git", &["checkout", "--", "."], &repo, Duration::from_secs(5))
+            .await
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                repo.join("sub/only.txt"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        std::fs::write(repo.join("conflict.txt"), "line1\nbranch_b\nline3\n").unwrap();
+
+        let patch_file = dir.join("conflict.patch");
+        std::fs::write(&patch_file, &wt_patch).unwrap();
+        let err = apply_patch_file_with_options(&repo, &patch_file, true)
+            .await
+            .expect_err("conflicting 3-way patch must fail");
+        assert!(
+            err.to_string().contains("working tree and index restored"),
+            "{err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("sub/only.txt")).unwrap(),
+            "keep me\n",
+            "deleted file inside removed subdir must be restored"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("conflict.txt")).unwrap(),
+            "line1\nbranch_b\nline3\n",
+            "conflicting file must have no conflict markers"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(repo.join("sub/only.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755, "executable mode must be preserved on rollback");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -902,6 +902,7 @@ impl AppState {
                 let prompt_count = mgr.prompts().len();
                 self.mcp_manager = Some(mgr);
                 self.mcp_pending = None;
+                self.slash_suggest_cache.borrow_mut().valid = false;
                 if connected > 0 {
                     let prompt_note = if prompt_count > 0 {
                         format!(", {prompt_count} prompt(s)")
@@ -938,6 +939,11 @@ impl AppState {
                                 existing.text.push_str("\n\n");
                             }
                             existing.text.push_str(trimmed);
+                            for img in std::mem::take(&mut self.pending_images) {
+                                if existing.images.len() < entropy::MAX_IMAGES_PER_MESSAGE {
+                                    existing.images.push(img);
+                                }
+                            }
                             self.set_toast(format!("Queued MCP prompt /{label}"));
                         } else {
                             let images = std::mem::take(&mut self.pending_images);

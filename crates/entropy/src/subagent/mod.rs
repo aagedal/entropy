@@ -1680,11 +1680,11 @@ async fn run_subagent_loop_with_capabilities_inner(
                     let caps_ref = &caps;
                     async move {
                         if crate::engine::sse::is_truncated_tool_call(reply_ref, sub_call) {
-                            return (false, truncated_tool_call_error(&sub_call.name));
+                            return (false, truncated_tool_call_error(&sub_call.name), None);
                         }
                         if allow_nested_subagent && sub_call.name == "subagent" {
                             match SubagentRequest::from_call(sub_call) {
-                                Err(err_msg) => return (false, err_msg),
+                                Err(err_msg) => return (false, err_msg, None),
                                 Ok(mut child_req) => {
                                     child_req.mode = SubagentMode::ReadOnly;
                                     child_req.resume = None;
@@ -1718,7 +1718,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                                         } else {
                                             folders
                                         };
-                                    let (out, _nested_usage) = Box::pin(
+                                    let (out, nested_usage) = Box::pin(
                                         run_subagent_loop_with_capabilities_inner(
                                             project_name,
                                             parent_chat_id,
@@ -1736,7 +1736,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                                         ),
                                     )
                                     .await;
-                                    return (true, out);
+                                    return (true, out, nested_usage);
                                 }
                             }
                         }
@@ -1752,7 +1752,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                                 Some(masker_ref),
                             )
                             .await;
-                        (true, out)
+                        (true, out, None)
                     }
                 });
                 match run_tool_future_with_grace(
@@ -1765,7 +1765,29 @@ async fn run_subagent_loop_with_capabilities_inner(
                 )
                 .await
                 {
-                    ToolWaitOutcome::Completed(res) => res,
+                    ToolWaitOutcome::Completed(res) => res
+                        .into_iter()
+                        .map(|(executed, out, child_usage)| {
+                            if let Some(u) = child_usage {
+                                has_usage = true;
+                                cumulative_usage.prompt_tokens =
+                                    cumulative_usage.prompt_tokens.saturating_add(u.prompt_tokens);
+                                cumulative_usage.completion_tokens = cumulative_usage
+                                    .completion_tokens
+                                    .saturating_add(u.completion_tokens);
+                                cumulative_usage.total_tokens =
+                                    cumulative_usage.total_tokens.saturating_add(u.total_tokens);
+                                cumulative_usage.cached_tokens =
+                                    cumulative_usage.cached_tokens.saturating_add(u.cached_tokens);
+                                cumulative_usage.cache_write_tokens = cumulative_usage
+                                    .cache_write_tokens
+                                    .saturating_add(u.cache_write_tokens);
+                                est_cumulative_tokens =
+                                    est_cumulative_tokens.saturating_add(u.total_tokens);
+                            }
+                            (executed, out)
+                        })
+                        .collect(),
                     ToolWaitOutcome::ParentCancelled => {
                         record_cancelled_tool_batch(
                             &req.id,
@@ -2312,7 +2334,9 @@ async fn run_subagent_loop_with_capabilities_inner(
                         return Err(err);
                     }
                     Err(err) => {
-                        workspace.stop_background_processes();
+                        workspace
+                            .stop_background_processes_and_wait(Duration::from_secs(2))
+                            .await;
                         if let Some((salvaged, patch, clean_diff)) =
                             try_salvage_worktree_on_synthesis_error(
                                 &err,
@@ -2387,9 +2411,12 @@ async fn run_subagent_loop_with_capabilities_inner(
             summary
         };
         let main_ws_root = folders.first().map(|f| f.path.as_path());
-        // Stop any background processes spawned inside the worktree before diff collection and
-        // directory cleanup so no lingering process mutates files or holds open handles.
-        workspace.stop_background_processes();
+        // Stop any background processes spawned inside the worktree and wait for reaping before
+        // diff collection and directory cleanup so no lingering process mutates files or holds
+        // open handles (including SIGTERM-trapping Unix children and Windows handles).
+        workspace
+            .stop_background_processes_and_wait(Duration::from_secs(2))
+            .await;
         let (final_text, patch, clean_diff) =
             finalize_worktree_summary(base_summary, worktree.as_ref(), &req.id, main_ws_root).await;
         saved_patch_path = patch;
@@ -2399,9 +2426,11 @@ async fn run_subagent_loop_with_capabilities_inner(
     .await;
 
     drop(_cancel_fwd_guard);
-    // Ensure background processes are stopped on ALL exit paths (including Cancelled / Err) before
-    // removing the temporary worktree directory.
-    bg_procs_for_cleanup.stop_all();
+    // Ensure background processes are stopped and reaped on ALL exit paths (including Cancelled /
+    // Err) before removing the temporary worktree directory.
+    bg_procs_for_cleanup
+        .stop_all_and_wait(Duration::from_secs(2))
+        .await;
     if let Some(wt) = worktree.take() {
         wt.cleanup().await;
     }
@@ -3217,7 +3246,7 @@ fn acquire_subagent_resume_lock(
     inserted.then_some(SubagentResumeLockGuard { key })
 }
 
-fn unescape_git_diff_path(raw: &str) -> String {
+pub(crate) fn unescape_git_diff_path(raw: &str) -> String {
     let trimmed = raw.trim();
     let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
         return trimmed.to_string();
@@ -3316,7 +3345,7 @@ fn push_diff_path(
     }
 }
 
-fn parse_diff_git_header(rest: &str, seen: &mut std::collections::HashSet<String>, out: &mut Vec<String>) {
+pub(crate) fn parse_diff_git_header(rest: &str, seen: &mut std::collections::HashSet<String>, out: &mut Vec<String>) {
     let trimmed = rest.trim();
     if let Some((tok1, after1)) = parse_quoted_git_token(trimmed) {
         push_diff_path(tok1, true, seen, out);

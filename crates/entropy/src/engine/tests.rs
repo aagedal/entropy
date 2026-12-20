@@ -3625,3 +3625,115 @@ fn replay_policy_for_tool_call_treats_mutating_tasks_and_disabled_subagent_as_un
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn session_start_hook_does_not_refire_after_compaction_but_fires_after_clear() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-session-start-compact-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("fired.log");
+    let store = ChatStore::at(dir.join("chats"));
+    let sessions = SessionManager::new();
+    let runner: Arc<dyn crate::tools::CommandRunner> =
+        Arc::new(crate::tools::LocalShellRunner::new(&dir));
+    let hooks = HookRunner::new(
+        vec![crate::hooks::HookConfig {
+            event: HookEvent::SessionStart,
+            command: format!("echo fired >> \"{}\"", marker.display()),
+            tools: Vec::new(),
+            timeout_secs: Some(5),
+            enabled: true,
+        }],
+        runner.clone(),
+    );
+
+    // Build a multi-turn chat compacted past all prior user messages, then run another turn.
+    let url = spawn_engine_mock_sse(vec![
+        "data: {\"choices\":[{\"delta\":{\"content\":\"After compact.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+        "data: {\"choices\":[{\"delta\":{\"content\":\"After clear.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+    ])
+    .await;
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "turn 1"}));
+    chat.messages.push(json!({"role": "assistant", "content": "reply 1"}));
+    chat.messages.push(json!({"role": "user", "content": "turn 2"}));
+    chat.messages.push(json!({"role": "assistant", "content": "reply 2"}));
+    chat.compaction = Some(crate::chat::Compaction {
+        summary: "Earlier context".into(),
+        before_index: chat.messages.len(),
+        created: 1,
+        read_files: Vec::new(),
+        modified_files: Vec::new(),
+        tasks: Vec::new(),
+        pinned_user_prompt: None,
+    });
+    chat.messages.push(json!({"role": "user", "content": "turn 3 after compact"}));
+    store.save(&mut chat).unwrap();
+
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        Some(runner.clone()),
+        true,
+    )
+    .unwrap();
+    let cfg = TurnConfig::new(
+        store.clone(),
+        ModelEndpoint::new(&url, "", "test", 32_768),
+        "sys",
+        ws,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_hooks(hooks.clone());
+    run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+    assert!(
+        !marker.exists(),
+        "SessionStart must not re-fire mid-session after compaction"
+    );
+
+    // After `/clear`, the next user turn IS a fresh logical session and MUST fire SessionStart.
+    chat.clear_context();
+    chat.messages.push(json!({"role": "user", "content": "fresh after clear"}));
+    store.save(&mut chat).unwrap();
+    let (stopped2, steer_rx2, follow_up_rx2) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let ws2 = Workspace::new(
+        &[crate::tools::WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        Some(runner),
+        true,
+    )
+    .unwrap();
+    let cfg2 = TurnConfig::new(
+        store,
+        ModelEndpoint::new(&url, "", "test", 32_768),
+        "sys",
+        ws2,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_hooks(hooks);
+    run_turn(&sessions, Arc::new(NoopSink), cfg2, &mut chat, stopped2, steer_rx2, follow_up_rx2)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+    assert!(
+        marker.exists(),
+        "SessionStart must fire on opening turn after /clear"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

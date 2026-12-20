@@ -411,7 +411,7 @@ impl HookRunner {
                 let matched = hook
                     .tools
                     .iter()
-                    .any(|t| t == "*" || tools_set.contains(t.as_str()));
+                    .any(|t| (t == "*" && !tools_set.is_empty()) || tools_set.contains(t.as_str()));
                 if !matched {
                     continue;
                 }
@@ -1311,6 +1311,48 @@ mod tests {
             runner,
         );
         assert!(start_hr.run_session_start(rx).await.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stop_hook_wildcard_tools_requires_non_empty_executed_set() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-hook-stop-wildcard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&dir));
+        let (_tx, rx) = watch::channel(false);
+
+        let hr = HookRunner::new(
+            vec![HookConfig {
+                event: HookEvent::Stop,
+                command: "echo fail && exit 1".into(),
+                tools: vec!["*".into()],
+                timeout_secs: Some(5),
+                enabled: true,
+            }],
+            runner,
+        );
+        // `None` and empty set must both skip `tools = ["*"]` consistently.
+        assert_eq!(hr.run_stop(rx.clone()).await, StopHookOutcome::Allow);
+        let empty = std::collections::HashSet::new();
+        assert_eq!(
+            hr.run_stop_for_tools(Some(&empty), rx.clone()).await,
+            StopHookOutcome::Allow
+        );
+        // Non-empty set triggers `tools = ["*"]`.
+        let mut used = std::collections::HashSet::new();
+        used.insert("edit".to_string());
+        assert!(matches!(
+            hr.run_stop_for_tools(Some(&used), rx).await,
+            StopHookOutcome::Block { .. }
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

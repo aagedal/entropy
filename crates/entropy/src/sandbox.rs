@@ -1399,13 +1399,17 @@ fn build_macos_seatbelt_profile_inner(
     if !path_rules.is_empty() {
         let ws_resolved = resolve_best_effort(workspace_root);
         let ws_posix = ws_resolved.to_string_lossy().replace('\\', "/");
+        let ws_posix = ws_posix.trim_end_matches('/');
         let mut protected_ancestors = std::collections::BTreeSet::new();
         for rule in path_rules
             .hidden_paths
             .iter()
             .chain(path_rules.write_protected_paths.iter())
         {
-            let trimmed = rule.trim_matches('/');
+            let Some(norm) = crate::path_rules::normalize_path_rule(rule) else {
+                continue;
+            };
+            let trimmed = norm.trim_matches('/');
             let mut prefix = String::new();
             let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
             if segs.len() > 1 {
@@ -1417,16 +1421,17 @@ fn build_macos_seatbelt_profile_inner(
                         prefix.push('/');
                     }
                     prefix.push_str(seg);
-                    protected_ancestors.insert(format!("{ws_posix}/{prefix}"));
+                    protected_ancestors.insert(prefix.clone());
                 }
             }
         }
         for ancestor in protected_ancestors {
-            let esc = sbpl_escape(Path::new(&ancestor));
-            rules.push_str(&format!("(deny file-write-unlink (literal \"{esc}\"))\n"));
+            let re = crate::path_rules::seatbelt_exact_ci_regex(ws_posix, &ancestor);
+            let esc_re = sbpl_escape(Path::new(&re));
+            rules.push_str(&format!("(deny file-write-unlink (regex #\"{esc_re}\"))\n"));
         }
         for rule in &path_rules.hidden_paths {
-            if let Some(re) = crate::path_rules::seatbelt_regex_for_rule(&ws_posix, rule) {
+            if let Some(re) = crate::path_rules::seatbelt_regex_for_rule(ws_posix, rule) {
                 let esc_re = sbpl_escape(Path::new(&re));
                 rules.push_str(&format!(
                     "(deny file-read* file-write* (regex #\"{esc_re}\"))\n"
@@ -1434,7 +1439,7 @@ fn build_macos_seatbelt_profile_inner(
             }
         }
         for rule in &path_rules.write_protected_paths {
-            if let Some(re) = crate::path_rules::seatbelt_regex_for_rule(&ws_posix, rule) {
+            if let Some(re) = crate::path_rules::seatbelt_regex_for_rule(ws_posix, rule) {
                 let esc_re = sbpl_escape(Path::new(&re));
                 rules.push_str(&format!("(deny file-write* (regex #\"{esc_re}\"))\n"));
             }
@@ -1795,11 +1800,11 @@ fn collect_bwrap_path_rule_targets(
             if meta.file_type().is_symlink() {
                 if rules.is_hidden(&p, &roots) {
                     if let Ok(canon) = std::fs::canonicalize(&p)
+                        && canon.starts_with(ws_root)
                         && let Ok(target_meta) = std::fs::metadata(&canon)
                     {
-                        let target_path = if canon.starts_with(ws_root) { canon } else { p };
-                        if hidden.len() < limit && hidden_seen.insert(target_path.clone()) {
-                            hidden.push((target_path, target_meta.is_dir()));
+                        if hidden.len() < limit && hidden_seen.insert(canon.clone()) {
+                            hidden.push((canon, target_meta.is_dir()));
                         } else if hidden.len() >= limit {
                             truncated = true;
                         }
@@ -1968,14 +1973,18 @@ pub fn build_linux_landlock_policy_with_rules(
     // Enumerate non-sensitive top-level entries inside `$HOME` (descending through nested
     // sensitive containers like `~/.config` so `~/.config/git` remains readable while
     // `~/.config/gh`, `~/.config/gcloud`, and `~/.config/entropy` stay completely withheld).
+    // When `path_rules` are active, carve out the workspace root from the `$HOME` read-only pass
+    // (descending through strict ancestors like `~/projects`) so a read-only `$HOME` ancestor rule
+    // cannot leak workspace `hidden_paths` under additive Landlock semantics.
+    let ws = resolve_best_effort(workspace_root);
+    let carve_ws = (!path_rules.is_empty()).then_some(ws.as_path());
     if let (Some(home), Some(ctx)) = (home_dir, home_ctx.as_ref()) {
-        collect_nonsensitive_home_entries(home, ctx, &mut read_only_paths, true);
+        collect_nonsensitive_home_entries(home, ctx, &mut read_only_paths, true, carve_ws);
     }
 
     // Workspace root gets read-write access. If the user launched directly inside `$HOME` or an
     // ancestor of sensitive credential dirs, only grant write on its non-sensitive children so
     // credential dirs can never be opened.
-    let ws = resolve_best_effort(workspace_root);
     if ws.parent().is_none() {
         // Never grant writable access to filesystem root `/`.
     } else if home_ctx.as_ref().map_or_else(
@@ -1983,35 +1992,32 @@ pub fn build_linux_landlock_policy_with_rules(
         |ctx| ctx.is_sensitive(&ws, &ws) || ctx.has_existing_cache_credentials_under(&ws, &ws),
     ) {
         if let Some(ctx) = home_ctx.as_ref() {
-            let mut ws_entries = Vec::new();
-            collect_nonsensitive_home_entries(&ws, ctx, &mut ws_entries, false);
             if path_rules.is_empty() {
+                let mut ws_entries = Vec::new();
+                collect_nonsensitive_home_entries(&ws, ctx, &mut ws_entries, false, None);
                 for entry in ws_entries {
                     push_unique(&mut read_write_paths, entry);
                 }
             } else {
-                let roots = [ws.clone()];
-                for entry in ws_entries {
-                    if path_rules.is_hidden(&entry, &roots) {
-                        continue;
-                    }
-                    if path_rules.matching_write_protected_rule(&entry, &roots).is_some() {
-                        push_unique(&mut read_only_paths, entry);
-                    } else {
-                        push_unique(&mut read_write_paths, entry);
-                    }
-                }
+                collect_workspace_entries_with_path_rules(
+                    &ws,
+                    path_rules,
+                    Some(ctx),
+                    &mut read_only_paths,
+                    &mut read_write_paths,
+                );
             }
         }
     } else if !path_rules.is_empty() {
         collect_workspace_entries_with_path_rules(
             &ws,
             path_rules,
+            None,
             &mut read_only_paths,
             &mut read_write_paths,
         );
     } else {
-        push_unique(&mut read_write_paths, ws);
+        push_unique(&mut read_write_paths, ws.clone());
     }
 
     // Dedicated per-session temp directory and writable pseudo-devices.
@@ -2036,6 +2042,13 @@ pub fn build_linux_landlock_policy_with_rules(
         let Some(resolved) = resolve_best_effort_depth(path, 0) else {
             continue;
         };
+        if !path_rules.is_empty()
+            && (resolved == ws
+                || path_starts_with_fs(&ws, &resolved)
+                || path_starts_with_fs(&resolved, &ws))
+        {
+            continue;
+        }
         let is_sensitive = home_ctx.as_ref().map_or_else(
             || is_system_denylisted_path(path, &resolved),
             |ctx| ctx.is_sensitive(path, &resolved) || ctx.is_cache_credential(path, &resolved),
@@ -2044,7 +2057,13 @@ pub fn build_linux_landlock_policy_with_rules(
             if let Some(ctx) = home_ctx.as_ref()
                 && ctx.has_existing_cache_credentials_under(&resolved, &resolved)
             {
-                collect_nonsensitive_home_entries(&resolved, ctx, &mut read_write_paths, false);
+                collect_nonsensitive_home_entries(
+                    &resolved,
+                    ctx,
+                    &mut read_write_paths,
+                    false,
+                    carve_ws,
+                );
             } else {
                 push_unique(&mut read_write_paths, resolved);
             }
@@ -2064,11 +2083,12 @@ pub fn build_linux_landlock_policy_with_rules(
 fn collect_workspace_entries_with_path_rules(
     ws: &Path,
     path_rules: &crate::path_rules::PathBoundaryRules,
+    home_ctx: Option<&HomeSensitiveContext>,
     read_only_paths: &mut Vec<PathBuf>,
     read_write_paths: &mut Vec<PathBuf>,
 ) {
     let (hidden_hits, ro_hits) = collect_bwrap_path_rule_targets(ws, path_rules, 256);
-    if hidden_hits.is_empty() && ro_hits.is_empty() {
+    if hidden_hits.is_empty() && ro_hits.is_empty() && home_ctx.is_none() {
         if !read_write_paths.contains(&ws.to_path_buf()) {
             read_write_paths.push(ws.to_path_buf());
         }
@@ -2122,20 +2142,35 @@ fn collect_workspace_entries_with_path_rules(
             let Ok(meta) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
+            // Never pass symlinks to Landlock `PATH_BENEATH` (`open(..., O_PATH)` follows symlinks
+            // and would grant access to external, hidden, or write-protected targets).
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if let Some(ctx) = home_ctx
+                && (ctx.is_sensitive(&p, &p) || ctx.is_cache_credential(&p, &p))
+            {
+                continue;
+            }
             if hidden_set.contains(&p) || path_rules.is_hidden(&p, &roots) {
                 continue;
             }
-            let is_dir = !meta.file_type().is_symlink() && meta.is_dir();
+            let is_dir = meta.is_dir();
+            let is_sensitive_ancestor = is_dir
+                && home_ctx.is_some_and(|ctx| {
+                    ctx.is_sensitive_parent_dir(&p, &p)
+                        || ctx.has_existing_cache_credentials_under(&p, &p)
+                });
             let is_wp = in_ro
                 || ro_set.contains(&p)
                 || path_rules.matching_write_protected_rule(&p, &roots).is_some();
             if is_wp {
-                if is_dir && ancestors_of_hidden.contains(&p) {
+                if is_dir && (ancestors_of_hidden.contains(&p) || is_sensitive_ancestor) {
                     queue.push_back((p, true));
                 } else if ro_seen.insert(p.clone()) {
                     read_only_paths.push(p);
                 }
-            } else if is_dir && ancestors_of_any.contains(&p) {
+            } else if is_dir && (ancestors_of_any.contains(&p) || is_sensitive_ancestor) {
                 queue.push_back((p, false));
             } else if rw_seen.insert(p.clone()) {
                 read_write_paths.push(p);
@@ -2298,6 +2333,7 @@ fn collect_nonsensitive_home_entries(
     ctx: &HomeSensitiveContext,
     out: &mut Vec<PathBuf>,
     allow_external_symlinks: bool,
+    carve_workspace: Option<&Path>,
 ) {
     let root_canon = resolve_best_effort(dir);
     let mut visited = std::collections::HashSet::new();
@@ -2312,6 +2348,7 @@ fn collect_nonsensitive_home_entries(
         &mut visited,
         0,
         allow_external_symlinks,
+        carve_workspace,
     );
 }
 
@@ -2326,8 +2363,14 @@ fn collect_nonsensitive_home_entries_inner(
     visited: &mut std::collections::HashSet<PathBuf>,
     depth: usize,
     allow_external_symlinks: bool,
+    carve_workspace: Option<&Path>,
 ) {
     if depth > 8 || !visited.insert(dir_canon.to_path_buf()) {
+        return;
+    }
+    if let Some(ws) = carve_workspace
+        && (dir_canon == ws || path_starts_with_fs(dir_canon, ws))
+    {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -2346,6 +2389,13 @@ fn collect_nonsensitive_home_entries_inner(
             let Some(resolved) = resolve_best_effort_depth(&child, 0) else {
                 continue;
             };
+            if let Some(ws) = carve_workspace
+                && (resolved == ws
+                    || path_starts_with_fs(&resolved, ws)
+                    || path_starts_with_fs(ws, &resolved))
+            {
+                continue;
+            }
             if !allow_external_symlinks && !path_starts_with_fs(&resolved, root_dir) {
                 continue;
             }
@@ -2367,6 +2417,26 @@ fn collect_nonsensitive_home_entries_inner(
         let child_canon = child
             .file_name()
             .map_or_else(|| resolve_best_effort(&child), |name| dir_canon.join(name));
+        if let Some(ws) = carve_workspace {
+            if child_canon == ws || path_starts_with_fs(&child_canon, ws) {
+                continue;
+            }
+            if meta.file_type().is_dir() && path_starts_with_fs(ws, &child_canon) {
+                collect_nonsensitive_home_entries_inner(
+                    &child,
+                    &child_canon,
+                    root_dir,
+                    ctx,
+                    out,
+                    seen_out,
+                    visited,
+                    depth + 1,
+                    allow_external_symlinks,
+                    carve_workspace,
+                );
+                continue;
+            }
+        }
         if meta.file_type().is_dir() && ctx.is_sensitive_parent_dir(&child, &child_canon) {
             collect_nonsensitive_home_entries_inner(
                 &child,
@@ -2378,6 +2448,7 @@ fn collect_nonsensitive_home_entries_inner(
                 visited,
                 depth + 1,
                 allow_external_symlinks,
+                carve_workspace,
             );
         } else if !ctx.is_sensitive(&child, &child_canon)
             && !ctx.is_cache_credential(&child, &child_canon)
@@ -3797,6 +3868,133 @@ mod tests {
             !ll.read_only_paths.contains(&canon_base.join("tests/.env"))
                 && !ll.read_write_paths.contains(&canon_base.join("tests/.env")),
             "expected hidden file to be completely excluded from Landlock policy"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn landlock_carves_home_ancestors_and_skips_workspace_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-ll-home-carve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = base.join("home");
+        let sibling = home.join("projects/other");
+        let ws = home.join("projects/app");
+        let outside = base.join("outside");
+        let tmp = base.join("tmp");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join("tests")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(ws.join("tests/.env"), "SECRET=2\n").unwrap();
+        std::fs::write(ws.join("tests/unit.rs"), "fn t() {}\n").unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(outside.join("ext.txt"), "external\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, ws.join("link_outside")).unwrap();
+            std::os::unix::fs::symlink(ws.join(".env"), ws.join("link_env")).unwrap();
+            std::os::unix::fs::symlink(ws.join("tests/unit.rs"), ws.join("link_wp")).unwrap();
+            std::os::unix::fs::symlink(outside.join("ext.txt"), ws.join("ext.env")).unwrap();
+        }
+
+        let rules = crate::path_rules::PathBoundaryRules::new(
+            vec![".env".into(), "ext.env".into()],
+            vec!["tests/".into()],
+        );
+        let ll = build_linux_landlock_policy_with_rules(
+            &ws,
+            Some(&home),
+            &tmp,
+            false,
+            std::slice::from_ref(&home),
+            &rules,
+        );
+        let canon_ws = resolve_best_effort(&ws);
+        let canon_sibling = resolve_best_effort(&sibling);
+        let env_path = canon_ws.join(".env");
+        let nested_env = canon_ws.join("tests/.env");
+
+        assert!(
+            ll.read_only_paths.contains(&canon_sibling),
+            "sibling project under $HOME/projects should stay RO: {:?}",
+            ll.read_only_paths
+        );
+        for p in ll.read_only_paths.iter().chain(ll.read_write_paths.iter()) {
+            assert!(
+                !path_starts_with_fs(&env_path, p),
+                "Landlock rule {p:?} leaks hidden workspace .env"
+            );
+            assert!(
+                !path_starts_with_fs(&nested_env, p),
+                "Landlock rule {p:?} leaks nested hidden tests/.env"
+            );
+            #[cfg(unix)]
+            {
+                assert!(
+                    p != &canon_ws.join("link_outside")
+                        && p != &canon_ws.join("link_env")
+                        && p != &canon_ws.join("link_wp"),
+                    "workspace symlinks must never be added to Landlock rules: {p:?}"
+                );
+            }
+        }
+
+        // Also test ws == $HOME carving nested hidden files inside subdirectories.
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::write(home.join(".ssh/id_rsa"), "KEY\n").unwrap();
+        let ll_home =
+            build_linux_landlock_policy_with_rules(&home, Some(&home), &tmp, false, &[], &rules);
+        for p in ll_home
+            .read_only_paths
+            .iter()
+            .chain(ll_home.read_write_paths.iter())
+        {
+            assert!(
+                !path_starts_with_fs(&env_path, p),
+                "ws==$HOME Landlock rule {p:?} leaks nested .env"
+            );
+            assert!(
+                !path_starts_with_fs(&resolve_best_effort(&home).join(".ssh/id_rsa"), p),
+                "ws==$HOME Landlock rule {p:?} leaks .ssh"
+            );
+        }
+
+        // External hidden symlinks must not be emitted as raw symlink bwrap mount destinations.
+        #[cfg(unix)]
+        {
+            let (hidden, _) = collect_bwrap_path_rule_targets(&ws, &rules, 64);
+            assert!(
+                !hidden.iter().any(|(p, _)| p == &ws.join("ext.env")),
+                "external hidden symlink path should not be a raw bwrap mount target: {hidden:?}"
+            );
+        }
+
+        // Seatbelt ancestor unlink deny should use case-insensitive regex.
+        let sbpl = build_macos_seatbelt_profile_inner(
+            &ws,
+            Some(&home),
+            &tmp,
+            false,
+            &[],
+            &[],
+            &crate::path_rules::PathBoundaryRules::new(
+                vec![],
+                vec![".github/workflows/".into()],
+            ),
+        );
+        assert!(
+            sbpl.contains("(deny file-write-unlink (regex #\"")
+                && sbpl.contains("\\.[gG][iI][tT][hH][uU][bB]$"),
+            "expected case-insensitive regex unlink deny for .github ancestor: {sbpl}"
         );
 
         let _ = std::fs::remove_dir_all(&base);

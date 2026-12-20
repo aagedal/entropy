@@ -926,8 +926,11 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
                 continue;
             }
             let body_start = start + OPEN_INK.len();
-            let (raw_inner, end_pos) = if let Some(rel_end) = content[body_start..].find(CLOSE_INK)
-            {
+            let next_open_rel = content[body_start..].find(OPEN_INK);
+            let paired_end = content[body_start..]
+                .find(CLOSE_INK)
+                .filter(|&end| next_open_rel.is_none_or(|open| end < open));
+            let (raw_inner, end_pos) = if let Some(rel_end) = paired_end {
                 (
                     content[body_start..body_start + rel_end].trim(),
                     body_start + rel_end + CLOSE_INK.len(),

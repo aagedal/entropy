@@ -4716,6 +4716,9 @@ fn split_mcp_prompt_tokens(input: &str) -> Vec<String> {
             _ => cur.push(ch),
         }
     }
+    if escaped {
+        cur.push('\\');
+    }
     if !cur.is_empty() {
         out.push(cur);
     }
