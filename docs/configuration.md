@@ -2,7 +2,7 @@
 
 Entropy loads global settings from `~/.config/entropy/config.toml` and optional per-project overrides from `<workspace>/.entropy/config.toml`.
 
-Security-sensitive settings in a repository's `.entropy/config.toml` (MCP/LSP servers, hooks, custom tools, `post_edit_check`, `done_check`, `minimal_context`, `[modes]`, `[oracle]`, `[web_search]`, `[extra_body]`, approvals/sandbox overrides, custom endpoints, or `stream_idle_timeout_secs` outside `30..=600`) are withheld until you approve the workspace with `/trust` or `--trust-workspace`.
+Security-sensitive settings in a repository's `.entropy/config.toml` (MCP/LSP servers, hooks, custom tools, `post_edit_check`, `done_check`, `git_checkpoints = true`, `minimal_context`, `[modes]`, `[oracle]`, `[web_search]`, `[extra_body]`, approvals/sandbox overrides, custom endpoints, or `stream_idle_timeout_secs` outside `30..=600`) are withheld until you approve the workspace with `/trust` or `--trust-workspace`.
 
 ---
 

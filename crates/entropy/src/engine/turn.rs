@@ -885,9 +885,14 @@ async fn run_turn_inner(
 
     // Lifecycle hooks: `session-start` (on opening turn of a fresh or `/clear`ed chat) and
     // `user-prompt` (before dispatching the prompt to the model; non-zero exit blocks the turn).
+    // Slice from `clear_before_index` (not `active_start_index()`, which also advances on
+    // compaction) so auto-compaction / `/compact` never spuriously re-triggers `SessionStart`.
     if let Some(hooks) = cfg.hooks.as_ref() {
-        let active_start = chat.active_start_index();
-        let user_msg_count = chat.messages[active_start..]
+        let clear_start = chat
+            .clear_before_index
+            .unwrap_or(0)
+            .min(chat.messages.len());
+        let user_msg_count = chat.messages[clear_start..]
             .iter()
             .filter(|m| m["role"].as_str() == Some("user"))
             .count();
@@ -3592,7 +3597,7 @@ async fn apply_subagent_worktree_patch(
             }
             out
         }
-        Err(e) => format!("Error applying worktree patch `{}`: {e:#}", canon.display()),
+        Err(e) => format!("Error: applying worktree patch `{}`: {e:#}", canon.display()),
     };
     Ok((cfg, out))
 }
