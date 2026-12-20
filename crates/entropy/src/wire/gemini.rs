@@ -648,7 +648,9 @@ pub fn consume_gemini_sse(
                     } else if let Some(t) = part["text"].as_str() {
                         reply.content.push_str(t);
                     }
-                    if let Some(fc) = part.get("functionCall").filter(|v| v.is_object()) {
+                    if let Some(fc) = part.get("functionCall").filter(|v| v.is_object())
+                        && calls.len() < super::MAX_STREAM_TOOL_CALLS
+                    {
                         let name = fc["name"].as_str().unwrap_or("").to_string();
                         if !name.is_empty() {
                             let id = fc["id"]
