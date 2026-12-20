@@ -197,8 +197,10 @@ impl ApprovalRules {
         };
 
         // In Minimal Context mode (`ask_on_recursive_rm`), even under `ApprovalPolicy::Never`,
-        // still pause to confirm non-`/tmp` recursive `rm -r`/`rm -rf` commands (unless the user
-        // explicitly chose `[a]` auto-allow for the rest of the session).
+        // still pause to confirm non-`/tmp` recursive `rm -r`/`rm -rf`, destructive infra/SQL
+        // commands (e.g. `terraform destroy`, `kubectl delete`, `DROP DATABASE`), and commands
+        // referencing configured `permissions.hidden_paths` (unless the user explicitly chose
+        // `[a]` auto-allow for the rest of the session).
         if !session_auto_allow
             && self.ask_on_recursive_rm
             && let Some(parsed) = bash_parsed.as_ref()
@@ -207,7 +209,18 @@ impl ApprovalRules {
                 .get("command")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            let trimmed = cmd.trim();
             if contains_non_tmp_recursive_rm(cmd) {
+                return ApprovalDecision::Ask;
+            }
+            if self.default_deny_dangerous && is_destructive_infra_or_sql_command(trimmed).is_some()
+            {
+                return ApprovalDecision::Ask;
+            }
+            if self.bash_command_touches_hidden_path(
+                trimmed,
+                parsed.get("cwd").and_then(Value::as_str),
+            ) {
                 return ApprovalDecision::Ask;
             }
         }
@@ -8076,6 +8089,49 @@ mod tests {
                 rules.evaluate("bash", &bash_args(allowed), ApprovalPolicy::Never, None, &[], &[], false),
                 ApprovalDecision::Allow,
                 "expected Allow for `{allowed}` in minimal mode"
+            );
+        }
+
+        // 4. Destructive infra/SQL commands and `permissions.hidden_paths` still pause for
+        //    confirmation in minimal mode even under `ApprovalPolicy::Never`.
+        let rules_with_hidden = ApprovalRules {
+            ask_on_recursive_rm: true,
+            hidden_paths: vec![".env".into(), "secrets/**".into()],
+            ..Default::default()
+        };
+        for guarded in [
+            "terraform destroy -auto-approve",
+            "kubectl delete namespace prod",
+            "psql -c 'DROP DATABASE prod'",
+            "cat .env",
+            "head secrets/token.txt",
+        ] {
+            assert_eq!(
+                rules_with_hidden.evaluate(
+                    "bash",
+                    &bash_args(guarded),
+                    ApprovalPolicy::Never,
+                    None,
+                    &[],
+                    &[],
+                    false
+                ),
+                ApprovalDecision::Ask,
+                "expected Ask for `{guarded}` in minimal mode"
+            );
+            // Explicit `[a]` session auto-allow override still permits them when requested.
+            assert_eq!(
+                rules_with_hidden.evaluate(
+                    "bash",
+                    &bash_args(guarded),
+                    ApprovalPolicy::Never,
+                    None,
+                    &[],
+                    &[],
+                    true
+                ),
+                ApprovalDecision::Allow,
+                "expected session auto-allow to permit `{guarded}`"
             );
         }
     }

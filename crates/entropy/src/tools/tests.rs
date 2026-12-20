@@ -3821,6 +3821,16 @@ async fn workspace_bash_only_mode_exposes_only_bash_and_blocks_other_tools() {
     assert_eq!(defs.len(), 1);
     assert_eq!(defs[0]["function"]["name"], "bash");
     assert_eq!(defs[0]["function"]["parameters"]["required"], json!(["command"]));
+    assert!(defs[0]["function"]["parameters"]["properties"]["description"].is_object());
+
+    // Headless minimal mode can omit the optional `description` property to save tokens.
+    let ws_headless = ws.with_omit_bash_description(true);
+    let headless_defs = ws_headless.definitions();
+    assert_eq!(headless_defs.len(), 1);
+    assert!(headless_defs[0]["function"]["parameters"]["properties"]["description"].is_null());
+    assert!(headless_defs[0]["function"]["parameters"]["properties"]["command"].is_object());
+    assert!(headless_defs[0]["function"]["parameters"]["properties"]["timeout"].is_object());
+    let ws = ws_headless.with_omit_bash_description(false);
 
     let (_tx, cancel) = tokio::sync::watch::channel(false);
     let read_blocked = ws
@@ -4639,6 +4649,46 @@ async fn bash_checkpointing_hardens_git_against_fsmonitor_sandbox_escape() {
     assert!(
         !marker.exists(),
         "host git checkpointing executed repo core.fsmonitor!"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn list_dir_hides_symlink_targeting_hidden_path() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-listdir-symlink-hidden-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".env"), "SECRET=12345\n").unwrap();
+    std::fs::write(dir.join("README.md"), "public\n").unwrap();
+    std::os::unix::fs::symlink(dir.join(".env"), dir.join("config_link")).unwrap();
+
+    let rules = crate::path_rules::PathBoundaryRules::new(vec![".env".into()], vec![]);
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: dir.clone(),
+            writable: false,
+        }],
+        None,
+        false,
+    )
+    .unwrap()
+    .with_path_rules(rules);
+
+    let (_tx, cancel) = watch::channel(false);
+    let out = ws.run("read", r#"{"path":"."}"#, cancel).await;
+    assert!(out.contains("README.md"), "{out}");
+    assert!(!out.contains(".env"), "hidden file must not be listed: {out}");
+    assert!(
+        !out.contains("config_link"),
+        "symlink targeting hidden file must not be listed: {out}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

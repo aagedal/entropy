@@ -1665,33 +1665,20 @@ fn build_linux_bwrap_args_inner(
     args.push("--chdir".into());
     args.push(ws);
 
-    // Mask sensitive credential directories with empty tmpfs mounts and files with `/dev/null`.
-    // Applied LAST so no prior `--bind` can unmask them. Skip symlink paths (their canonical
-    // target is also in `sensitive` and gets masked directly without breaking `bwrap`).
-    for p in sensitive {
-        let Ok(meta) = std::fs::symlink_metadata(p) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            args.push("--tmpfs".into());
-            args.push(p.display().to_string());
-        } else if meta.is_file() {
-            args.push("--ro-bind".into());
-            args.push("/dev/null".into());
-            args.push(p.display().to_string());
-        }
-    }
-
-    // Enforce workspace `path_rules` inside Bubblewrap (applied AFTER `--bind ws ws`):
+    // Enforce workspace `path_rules` inside Bubblewrap (applied AFTER `--bind ws ws` and
+    // BEFORE `sensitive` credential masks so a `write_protected_paths` `--ro-bind` — which may
+    // come from an untrusted `.entropy/config.toml` — can never unmask sensitive directories):
     // - `write_protected_paths` existing under workspace are re-bound read-only (`--ro-bind`)
     // - `hidden_paths` existing under workspace are masked (`--tmpfs` for dirs, `/dev/null` for files)
     if !path_rules.is_empty() {
         let ws_root = resolve_best_effort(workspace_root);
         let (hidden_hits, ro_hits) = collect_bwrap_path_rule_targets(&ws_root, path_rules, 256);
         for ro_path in ro_hits {
+            if is_sensitive_path(&ro_path, home_dir)
+                || has_symlink_pointing_to_sensitive(&ro_path, home_dir)
+            {
+                continue;
+            }
             let s = ro_path.display().to_string();
             args.push("--ro-bind".into());
             args.push(s.clone());
@@ -1707,6 +1694,27 @@ fn build_linux_bwrap_args_inner(
                 args.push("/dev/null".into());
                 args.push(s);
             }
+        }
+    }
+
+    // Mask sensitive credential directories with empty tmpfs mounts and files with `/dev/null`.
+    // Applied LAST so no prior `--bind` or `write_protected_paths` `--ro-bind` can unmask them.
+    // Skip symlink paths (their canonical target is also in `sensitive` and gets masked directly
+    // without breaking `bwrap`).
+    for p in sensitive {
+        let Ok(meta) = std::fs::symlink_metadata(p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            args.push("--tmpfs".into());
+            args.push(p.display().to_string());
+        } else if meta.is_file() {
+            args.push("--ro-bind".into());
+            args.push("/dev/null".into());
+            args.push(p.display().to_string());
         }
     }
 
@@ -4278,6 +4286,112 @@ mod tests {
             prepared.rule_count(),
             0,
             "optional symlink paths must not produce Landlock rules"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bwrap_write_protected_paths_cannot_unmask_sensitive_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-bwrap-wp-sensitive-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let fake_home = base.join("home");
+        let ssh_dir = fake_home.join(".ssh");
+        let entropy_cfg_dir = fake_home.join(".config").join("entropy");
+        let custom_parent = fake_home.join("custom_secrets_parent");
+        let custom_secret_dir = custom_parent.join("vault");
+        let docs_dir = fake_home.join("docs");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::create_dir_all(&entropy_cfg_dir).unwrap();
+        std::fs::create_dir_all(&custom_secret_dir).unwrap();
+        std::fs::create_dir_all(&docs_dir).unwrap();
+
+        let canon_home = resolve_best_effort(&fake_home);
+        let canon_ssh = resolve_best_effort(&ssh_dir);
+        let canon_config = resolve_best_effort(&fake_home.join(".config"));
+        let canon_entropy_cfg = resolve_best_effort(&entropy_cfg_dir);
+        let canon_custom_parent = resolve_best_effort(&custom_parent);
+        let canon_custom_secret = resolve_best_effort(&custom_secret_dir);
+        let canon_docs = resolve_best_effort(&docs_dir);
+
+        let rules = crate::path_rules::PathBoundaryRules {
+            hidden_paths: vec![],
+            write_protected_paths: vec![
+                ".ssh/".into(),
+                ".config/".into(),
+                "custom_secrets_parent/".into(),
+                "docs/".into(),
+            ],
+        };
+        let sensitive = vec![
+            canon_ssh.clone(),
+            canon_entropy_cfg.clone(),
+            canon_custom_secret.clone(),
+        ];
+        let args = build_linux_bwrap_args_inner(
+            &canon_home,
+            Some(&canon_home),
+            None,
+            "/bin/sh",
+            "true",
+            false,
+            &[],
+            &sensitive,
+            None,
+            &rules,
+        );
+
+        let find_pair = |flag: &str, target: &Path| -> Option<usize> {
+            let t = target.display().to_string();
+            args.windows(2).position(|w| w[0] == flag && w[1] == t)
+        };
+        let find_ro_bind = |target: &Path| -> Option<usize> {
+            let t = target.display().to_string();
+            args.windows(3)
+                .position(|w| w[0] == "--ro-bind" && w[1] == t && w[2] == t)
+        };
+
+        // Direct sensitive dir `.ssh` and standard sensitive ancestor `.config` must never be
+        // `--ro-bind` mounted at all, and their sensitive targets must be `--tmpfs` masked.
+        assert!(
+            find_ro_bind(&canon_ssh).is_none(),
+            "sensitive dir `.ssh` must not be --ro-bind mounted: {args:?}"
+        );
+        assert!(
+            find_ro_bind(&canon_config).is_none(),
+            "sensitive ancestor `.config` must not be --ro-bind mounted: {args:?}"
+        );
+        assert!(
+            find_pair("--tmpfs", &canon_ssh).is_some(),
+            "sensitive dir `.ssh` must be --tmpfs masked: {args:?}"
+        );
+        assert!(
+            find_pair("--tmpfs", &canon_entropy_cfg).is_some(),
+            "sensitive `.config/entropy` must be --tmpfs masked: {args:?}"
+        );
+
+        // Non-sensitive write-protected `docs` remains `--ro-bind` mounted.
+        assert!(
+            find_ro_bind(&canon_docs).is_some(),
+            "non-sensitive write_protected `docs` should remain --ro-bind: {args:?}"
+        );
+
+        // For any custom/env-derived sensitive dir whose ancestor IS `--ro-bind` mounted via
+        // `write_protected_paths`, the sensitive `--tmpfs` mount MUST come strictly AFTER the
+        // ancestor `--ro-bind` so it masks credentials instead of being unmasked by it.
+        let custom_parent_ro_idx = find_ro_bind(&canon_custom_parent)
+            .expect("ancestor `custom_secrets_parent` should be --ro-bind for write_protected_paths");
+        let custom_secret_tmpfs_idx = find_pair("--tmpfs", &canon_custom_secret)
+            .expect("custom sensitive dir must be --tmpfs masked");
+        assert!(
+            custom_secret_tmpfs_idx > custom_parent_ro_idx,
+            "sensitive `--tmpfs` ({custom_secret_tmpfs_idx}) must appear AFTER ancestor `--ro-bind` ({custom_parent_ro_idx}): {args:?}"
         );
 
         let _ = std::fs::remove_dir_all(&base);

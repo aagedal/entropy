@@ -722,47 +722,49 @@ pub(crate) fn handle_key_event(
                 let is_exact_cmd =
                     !has_whitespace_after_cmd && state.is_exact_slash_command(current_trimmed);
                 let (items_len, chosen) = state.with_slash_suggestions(|items| {
-                    (
-                        items.len(),
-                        items[state.slash_selected.min(items.len() - 1)].clone(),
-                    )
+                    let chosen = items
+                        .get(state.slash_selected.min(items.len().saturating_sub(1)))
+                        .cloned();
+                    (items.len(), chosen)
                 });
-                let chosen_trimmed = chosen.insert.trim();
-                let current_lower = current_trimmed.to_ascii_lowercase();
-                let chosen_lower = chosen_trimmed.to_ascii_lowercase();
-                let prefix_matches = chosen_lower.starts_with(&current_lower);
-                let adds_extra_arg = prefix_matches
-                    && chosen_lower.len() > current_lower.len()
-                    && chosen_lower.as_bytes()[current_lower.len()].is_ascii_whitespace();
-                let is_freeform_arg_cmd = current_lower.starts_with("/review ")
-                    || current_lower == "/cd"
-                    || current_lower.starts_with("/cd ");
-                let navigated = state.slash_navigated || state.slash_selected > 0;
-                // Apply the highlighted suggestion when the user explicitly navigated with arrows,
-                // is completing a bare command or trailing-space sub-argument, or typed an
-                // unambiguous single-token prefix (e.g. `/model qwen` -> `/model qwen3-coder`).
-                // Never silently append an extra sub-argument (`/think summary` -> `... auto`),
-                // rewrite free-form `/review <ref>` arguments, or hijack `/cd` / `/cd <dir>/`
-                // into a child directory or `..` on Enter.
-                let should_apply = if navigated {
-                    true
-                } else if is_exact_cmd || is_freeform_arg_cmd {
-                    false
-                } else if has_explicit_args {
-                    prefix_matches && !adds_extra_arg && items_len == 1
-                } else {
-                    true
-                };
-                if should_apply {
-                    if chosen.needs_more_input && current_trimmed != chosen_trimmed {
-                        state.apply_slash_suggestion();
-                        state.slash_navigated = false;
-                        return LoopEffect::None;
-                    }
-                    if current_trimmed != chosen_trimmed {
-                        state.composer.text = chosen_trimmed.to_string();
-                        state.composer.cursor = state.composer.text.len();
-                        state.composer.bump_text_gen();
+                if let Some(chosen) = chosen {
+                    let chosen_trimmed = chosen.insert.trim();
+                    let current_lower = current_trimmed.to_ascii_lowercase();
+                    let chosen_lower = chosen_trimmed.to_ascii_lowercase();
+                    let prefix_matches = chosen_lower.starts_with(&current_lower);
+                    let adds_extra_arg = prefix_matches
+                        && chosen_lower.len() > current_lower.len()
+                        && chosen_lower.as_bytes()[current_lower.len()].is_ascii_whitespace();
+                    let is_freeform_arg_cmd = current_lower.starts_with("/review ")
+                        || current_lower == "/cd"
+                        || current_lower.starts_with("/cd ");
+                    let navigated = state.slash_navigated || state.slash_selected > 0;
+                    // Apply the highlighted suggestion when the user explicitly navigated with arrows,
+                    // is completing a bare command or trailing-space sub-argument, or typed an
+                    // unambiguous single-token prefix (e.g. `/model qwen` -> `/model qwen3-coder`).
+                    // Never silently append an extra sub-argument (`/think summary` -> `... auto`),
+                    // rewrite free-form `/review <ref>` arguments, or hijack `/cd` / `/cd <dir>/`
+                    // into a child directory or `..` on Enter.
+                    let should_apply = if navigated {
+                        true
+                    } else if is_exact_cmd || is_freeform_arg_cmd {
+                        false
+                    } else if has_explicit_args {
+                        prefix_matches && !adds_extra_arg && items_len == 1
+                    } else {
+                        true
+                    };
+                    if should_apply {
+                        if chosen.needs_more_input && current_trimmed != chosen_trimmed {
+                            state.apply_slash_suggestion();
+                            state.slash_navigated = false;
+                            return LoopEffect::None;
+                        }
+                        if current_trimmed != chosen_trimmed {
+                            state.composer.text = chosen_trimmed.to_string();
+                            state.composer.cursor = state.composer.text.len();
+                            state.composer.bump_text_gen();
+                        }
                     }
                 }
             }
@@ -1163,11 +1165,21 @@ fn handle_overlay_key(
                     KeyCode::Char('y') | KeyCode::Char('Y') => {
                         state.overlay_scroll = 0;
                         state.enable_minimal_context(false);
+                        if state.minimal_context
+                            && (state.mcp_manager.is_some() || state.mcp_pending.is_some())
+                        {
+                            crate::spawn_mcp_connect_with_pending(state, tx);
+                        }
                         return LoopEffect::None;
                     }
                     KeyCode::Char('s') | KeyCode::Char('S') => {
                         state.overlay_scroll = 0;
                         state.enable_minimal_context(true);
+                        if state.minimal_context
+                            && (state.mcp_manager.is_some() || state.mcp_pending.is_some())
+                        {
+                            crate::spawn_mcp_connect_with_pending(state, tx);
+                        }
                         return LoopEffect::None;
                     }
                     KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {

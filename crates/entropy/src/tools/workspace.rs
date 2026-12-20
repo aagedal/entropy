@@ -755,6 +755,9 @@ pub struct Workspace {
     /// When `true`, exposes only the `bash` tool (minimal context mode) and refuses other
     /// built-in workspace tools even if invoked directly.
     bash_only: bool,
+    /// When `true` alongside `bash_only`, omits the optional `description` parameter from the
+    /// `bash` tool schema (e.g. headless/non-interactive minimal runs where nothing renders it).
+    omit_bash_description: bool,
     /// Maximum explicit `timeout` (seconds) accepted by `bash` (`MAX_TIMEOUT` = 600 by default).
     max_bash_timeout: u64,
     /// Lazily cached tool schemas so every tool call can reuse parameter schemas without
@@ -820,6 +823,7 @@ impl Workspace {
             fallback_secret_masker: OnceLock::new(),
             edits,
             bash_only: false,
+            omit_bash_description: false,
             max_bash_timeout: MAX_TIMEOUT,
             cached_defs: OnceLock::new(),
             sandbox_denied_calls: Mutex::new(HashSet::new()),
@@ -831,6 +835,14 @@ impl Workspace {
     /// structured file tools (`read`, `glob`, `grep`, `write`, `edit`, `lsp`).
     pub fn with_bash_only(mut self, bash_only: bool) -> Self {
         self.bash_only = bash_only;
+        self.cached_defs = OnceLock::new();
+        self
+    }
+
+    /// Omits the optional `description` parameter from the `bash` schema in `bash_only` mode
+    /// (useful in headless/non-interactive runs where no UI displays tool descriptions).
+    pub fn with_omit_bash_description(mut self, omit: bool) -> Self {
+        self.omit_bash_description = omit;
         self.cached_defs = OnceLock::new();
         self
     }
@@ -1146,26 +1158,23 @@ impl Workspace {
             let mut tools = Vec::new();
             if let Some(runner) = &self.runner {
                 let desc = if runner.is_sandboxed() {
-                    format!(
-                        "Run a sandboxed {} command from the main folder.",
-                        runner.shell_description()
-                    )
+                    format!("Run a sandboxed {} command.", runner.shell_description())
                 } else {
-                    format!(
-                        "Run a {} command in the main folder.",
-                        runner.shell_description()
-                    )
+                    format!("Run a {} command.", runner.shell_description())
                 };
-                tools.push(tool(
-                    "bash",
-                    &desc,
+                let props = if self.omit_bash_description {
+                    json!({
+                        "command": { "type": "string" },
+                        "timeout": { "type": "integer", "description": timeout_desc }
+                    })
+                } else {
                     json!({
                         "command": { "type": "string" },
                         "description": { "type": "string", "description": "Short summary" },
                         "timeout": { "type": "integer", "description": timeout_desc }
-                    }),
-                    &["command"],
-                ));
+                    })
+                };
+                tools.push(tool("bash", &desc, props, &["command"]));
             }
             return tools;
         }
@@ -3852,12 +3861,13 @@ impl Workspace {
                             );
                             format!(
                                 "Command emitted no output for {wait_label} and was moved to background as `{bg_id}` (pid {p}, still running).\n\
-                                 If it may be hung or in an infinite loop, stop it with {kill_hint} and inspect the code."
+                                 If it may be hung or in an infinite loop, stop it with {kill_hint} and inspect the code; \
+                                 for legitimately slow commands, pass an explicit `timeout`."
                             )
                         } else {
                             format!(
                                 "Command emitted no output for {wait_label} and was moved to background as `{bg_id}` ({pid_note}still running).\n\
-                                 If it may be hung or in an infinite loop, inspect the code and retry with a shorter `timeout`."
+                                 If it may be hung or in an infinite loop, inspect the code; for legitimately slow commands, re-run with an explicit `timeout`."
                             )
                         }
                     } else {
@@ -3901,11 +3911,12 @@ impl Workspace {
                             );
                             format!(
                                 "Command exceeded the {timeout_secs}s foreground timeout while still running and was moved to background as `{bg_id}` (pid {p}, still running).\n\
-                                 Stop it with {kill_hint} if no longer needed."
+                                 Stop it with {kill_hint} if no longer needed, or pass an explicit `timeout` when running slow commands."
                             )
                         } else {
                             format!(
-                                "Command exceeded the {timeout_secs}s foreground timeout while still running and was moved to background as `{bg_id}` ({pid_note}still running)."
+                                "Command exceeded the {timeout_secs}s foreground timeout while still running and was moved to background as `{bg_id}` ({pid_note}still running).\n\
+                                 Pass an explicit `timeout` when running slow commands so they run to completion."
                             )
                         }
                     } else {
@@ -5056,7 +5067,20 @@ fn list_dir(resolver: &PathResolver, dir: &Path, byte_budget: usize) -> Result<S
     let mut entries: Vec<String> = std::fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", resolver.show(dir)))?
         .flatten()
-        .filter(|e| !resolver.is_hidden(&e.path()))
+        .filter(|e| {
+            let entry_path = e.path();
+            if resolver.is_hidden(&entry_path) {
+                return false;
+            }
+            if !resolver.path_rules.hidden_paths.is_empty()
+                && e.file_type().is_ok_and(|t| t.is_symlink())
+                && let Ok(real) = std::fs::canonicalize(&entry_path)
+                && resolver.is_hidden(&real)
+            {
+                return false;
+            }
+            true
+        })
         .map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             if e.file_type().is_ok_and(|t| t.is_dir()) {

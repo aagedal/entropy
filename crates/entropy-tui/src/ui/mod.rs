@@ -1312,7 +1312,10 @@ fn draw_header(
                         _ => c_muted(),
                     };
                     left.push(Span::styled(" · ", Style::default().fg(c_border_subtle())));
-                    left.push(Span::styled(label, Style::default().fg(act_color)));
+                    left.push(Span::styled(
+                        sanitize_terminal_text(&label),
+                        Style::default().fg(act_color),
+                    ));
                 }
             }
         } else {
@@ -1741,7 +1744,10 @@ fn draw_update_progress_strip(
     match &upd.stage {
         entropy::UpdateProgress::FetchingMetadata { target } => {
             let label = match target {
-                Some(t) => format!("Update {t} · Checking release"),
+                Some(t) => format!(
+                    "Update {} · Checking release",
+                    sanitize_terminal_text(t)
+                ),
                 None => format!("Update v{} · Checking GitHub Releases", entropy::CURRENT_VERSION),
             };
             spans.push(Span::styled(
@@ -1755,8 +1761,9 @@ fn draw_update_progress_strip(
             ));
         }
         entropy::UpdateProgress::FetchingChecksums { tag } => {
+            let clean_tag = sanitize_terminal_text(tag);
             spans.push(Span::styled(
-                format!("Update {tag} · Fetching SHA256SUMS.txt"),
+                format!("Update {clean_tag} · Fetching SHA256SUMS.txt"),
                 Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD),
             ));
             push_shimmer_bar(&mut spans, bar_w, tick);
@@ -1771,8 +1778,9 @@ fn draw_update_progress_strip(
             total_bytes,
             ..
         } => {
+            let clean_tag = sanitize_terminal_text(tag);
             spans.push(Span::styled(
-                format!("Update v{} → {tag}", entropy::CURRENT_VERSION),
+                format!("Update v{} → {clean_tag}", entropy::CURRENT_VERSION),
                 Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD),
             ));
             spans.push(Span::styled(" · Downloading", Style::default().fg(c_accent())));
@@ -1821,15 +1829,17 @@ fn draw_update_progress_strip(
             }
         }
         entropy::UpdateProgress::VerifyingChecksum { tag } => {
+            let clean_tag = sanitize_terminal_text(tag);
             spans.push(Span::styled(
-                format!("Update {tag} · Verifying SHA-256"),
+                format!("Update {clean_tag} · Verifying SHA-256"),
                 Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
             ));
             push_shimmer_bar(&mut spans, bar_w, tick);
         }
         entropy::UpdateProgress::Installing { tag } => {
+            let clean_tag = sanitize_terminal_text(tag);
             spans.push(Span::styled(
-                format!("Update {tag} · Extracting & installing"),
+                format!("Update {clean_tag} · Extracting & installing"),
                 Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
             ));
             push_shimmer_bar(&mut spans, bar_w, tick);
@@ -2171,12 +2181,15 @@ fn draw_slash_popup(
             let mut used = prefix.width() + clean_label.width();
 
             if !item.arg_hint.is_empty() {
-                let hint = format!(" {}", item.arg_hint);
-                used += hint.width();
-                spans.push(Span::styled(
-                    hint,
-                    Style::default().fg(c_muted()).bg(row_bg).add_modifier(row_mod),
-                ));
+                let clean_hint = format::sanitize_terminal_text(&item.arg_hint);
+                if !clean_hint.is_empty() {
+                    let hint = format!(" {clean_hint}");
+                    used += hint.width();
+                    spans.push(Span::styled(
+                        hint,
+                        Style::default().fg(c_muted()).bg(row_bg).add_modifier(row_mod),
+                    ));
+                }
             }
 
             let col_target = 24usize.min(inner_w / 2);
@@ -2187,7 +2200,10 @@ fn draw_slash_popup(
             ));
             used += gap;
 
-            let badge_text = item.badge.as_ref().map(|b| format!(" [{b}]"));
+            let badge_text = item.badge.as_ref().and_then(|b| {
+                let clean = format::sanitize_terminal_text(b);
+                (!clean.is_empty()).then(|| format!(" [{clean}]"))
+            });
             let badge_w = badge_text.as_ref().map_or(0, |b| b.width());
             let desc_budget = inner_w.saturating_sub(used + badge_w + 1);
             if desc_budget > 3 {

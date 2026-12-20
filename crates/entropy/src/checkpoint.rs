@@ -611,6 +611,13 @@ pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
     }
 }
 
+fn validate_git_tree_oid(oid: &str) -> anyhow::Result<()> {
+    if oid.len() < 7 || oid.len() > 64 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("invalid git tree OID `{oid}`");
+    }
+    Ok(())
+}
+
 /// Computes a unified diff between two Git tree OIDs (or between `from_tree` and a fresh working
 /// tree snapshot when `to_tree` is `None`).
 pub fn diff_git_trees(
@@ -620,14 +627,22 @@ pub fn diff_git_trees(
 ) -> anyhow::Result<String> {
     use std::process::Stdio;
 
+    validate_git_tree_oid(from_tree)?;
     let target = match to_tree {
-        Some(t) => t.to_string(),
+        Some(t) => {
+            validate_git_tree_oid(t)?;
+            t.to_string()
+        }
         None => capture_git_tree_snapshot(repo_root)
             .ok_or_else(|| anyhow::anyhow!("unable to snapshot current git working tree"))?,
     };
     let filter_args = collect_git_filter_override_args(repo_root)?;
     let out = hardened_git_cmd_with_overrides(repo_root, &filter_args)
         .args([
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
             "diff-tree",
             "-p",
             "--no-ext-diff",
@@ -635,6 +650,7 @@ pub fn diff_git_trees(
             "--no-color",
             from_tree,
             &target,
+            "--",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2041,5 +2057,30 @@ mod tests {
         assert!(!bash_file.exists(), "bash-created repo file should be removed by git tree restore");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn diff_git_trees_rejects_flag_injection_oids() {
+        let dir = std::env::temp_dir();
+        let err_from = diff_git_trees(&dir, "--output=/tmp/should-not-exist", None)
+            .expect_err("flag-like from_tree OID must be rejected");
+        assert!(
+            err_from.to_string().contains("invalid git tree OID"),
+            "{err_from:#}"
+        );
+
+        let err_to = diff_git_trees(&dir, "abcdef1", Some("--output=/tmp/should-not-exist"))
+            .expect_err("flag-like to_tree OID must be rejected");
+        assert!(
+            err_to.to_string().contains("invalid git tree OID"),
+            "{err_to:#}"
+        );
+
+        let err_short = diff_git_trees(&dir, "abc123", None)
+            .expect_err("too-short OID must be rejected");
+        assert!(
+            err_short.to_string().contains("invalid git tree OID"),
+            "{err_short:#}"
+        );
     }
 }

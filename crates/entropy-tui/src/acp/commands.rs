@@ -891,6 +891,18 @@ fn format_acp_context_breakdown(sess: &AcpSession) -> String {
         sess.skills.clone()
     };
     prompt_cfg.minimal_context = minimal_context;
+    if minimal_context && !sess.sandbox.is_enabled() {
+        prompt_cfg.environment_note = None;
+    }
+    prompt_cfg.idle_background_secs = sess
+        .config
+        .effective_idle_background_timeout_for_mode(minimal_context)
+        .map(|d| d.as_secs());
+    prompt_cfg.foreground_background_secs = sess
+        .config
+        .effective_foreground_background_timeout_for_mode(minimal_context)
+        .map(|d| d.as_secs());
+    prompt_cfg.resource_meter = sess.config.resource_meter_enabled();
     prompt_cfg.goal = sess.chat.goal.clone();
     prompt_cfg.trust_project_prompts = sess.workspace_trusted;
     prompt_cfg.model = (!sess.connection.model.is_empty()).then(|| sess.connection.model.clone());

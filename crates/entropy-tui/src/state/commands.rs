@@ -654,14 +654,11 @@ impl AppState {
         if self.sandbox.is_enabled() {
             prompt_cfg.internet = self.sandbox.allows_network();
             prompt_cfg.environment_note = Some(format!(
-                "Environment: commands run in an OS sandbox (writes confined to workspace + temp, credentials blocked; internet {}).",
+                "Environment: OS sandbox (workspace + temp writable, credentials blocked; internet {}).",
                 if self.sandbox.allows_network() { "on" } else { "off" }
             ));
         } else if minimal {
-            prompt_cfg.environment_note = Some(
-                "Environment: commands run locally in shell inside the project folder; catastrophic destructive commands are blocked."
-                    .to_string(),
-            );
+            prompt_cfg.environment_note = None;
         }
         prompt_cfg.edits = self.capabilities.edits;
         prompt_cfg.commands = self.capabilities.bash;
@@ -676,6 +673,15 @@ impl AppState {
         prompt_cfg.model =
             (!self.connection.model.is_empty()).then(|| self.connection.model.clone());
         prompt_cfg.minimal_context = minimal;
+        prompt_cfg.idle_background_secs = self
+            .config
+            .effective_idle_background_timeout_for_mode(minimal)
+            .map(|d| d.as_secs());
+        prompt_cfg.foreground_background_secs = self
+            .config
+            .effective_foreground_background_timeout_for_mode(minimal)
+            .map(|d| d.as_secs());
+        prompt_cfg.resource_meter = self.config.resource_meter_enabled();
 
         let pb = entropy::prompt::build_breakdown(&prompt_cfg);
         let mut system_prompt_tokens = context::estimate_value_tokens(
@@ -1465,6 +1471,7 @@ impl AppState {
             "plan" => self.toggle_plan_mode(),
             "minimal" | "minimal-context" => {
                 let arg = rest.trim().to_ascii_lowercase();
+                let was_minimal = self.minimal_context;
                 match arg.as_str() {
                     "off" | "false" | "disable" => {
                         self.disable_minimal_context();
@@ -1516,7 +1523,11 @@ impl AppState {
                         );
                     }
                 }
-                CommandAction::None
+                if was_minimal && !self.minimal_context && !self.config.mcp.is_empty() {
+                    CommandAction::McpReconnect
+                } else {
+                    CommandAction::None
+                }
             }
             "build" => {
                 if self.plan_mode {

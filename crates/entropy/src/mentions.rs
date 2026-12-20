@@ -31,24 +31,12 @@ pub fn is_safe_git_ref(raw: &str) -> bool {
 
 fn run_bounded_git_cmd(workspace_root: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = std::process::Command::new("git");
-    #[cfg(windows)]
-    let hooks_null = "NUL";
-    #[cfg(not(windows))]
-    let hooks_null = "/dev/null";
-    cmd.args([
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        &format!("core.hooksPath={hooks_null}"),
-        "-c",
-        "protocol.ext.allow=never",
-    ])
-    .args(args)
-    .current_dir(workspace_root)
-    .env("GIT_TERMINAL_PROMPT", "0")
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::null());
+    crate::git::apply_hardened_git_config(&mut cmd);
+    cmd.args(args)
+        .current_dir(workspace_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || -> (Vec<u8>, bool) {
@@ -244,27 +232,39 @@ pub fn expand_special_at_mentions_with_rules(
             if !seen.insert(key) {
                 continue;
             }
-            let body = run_bounded_git_cmd(
+            let commit_spec = format!("{git_ref}^{{commit}}");
+            let resolved_commit = run_bounded_git_cmd(
                 workspace_root,
-                &[
-                    "show",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-color",
-                    "--stat",
-                    "--patch",
-                    git_ref,
-                ],
+                &["rev-parse", "--verify", "--quiet", &commit_spec],
             )
-            .map(|d| {
-                let filtered = crate::git::filter_git_diff_hidden_paths_with_prefix(
-                    &d,
-                    path_rules,
-                    ws_prefix.as_deref(),
-                );
-                clip(&filtered, MAX_AT_MENTION_BLOCK_CHARS)
-            })
-            .unwrap_or_else(|| format!("(git show {git_ref} unavailable)"));
+            .filter(|oid| oid != "(empty)" && oid.bytes().all(|b| b.is_ascii_hexdigit()));
+            let body = resolved_commit
+                .and_then(|commit_oid| {
+                    run_bounded_git_cmd(
+                        workspace_root,
+                        &[
+                            "show",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            "--no-color",
+                            "--stat",
+                            "--patch",
+                            "--first-parent",
+                            "-m",
+                            &commit_oid,
+                            "--",
+                        ],
+                    )
+                })
+                .map(|d| {
+                    let filtered = crate::git::filter_git_diff_hidden_paths_with_prefix(
+                        &d,
+                        path_rules,
+                        ws_prefix.as_deref(),
+                    );
+                    clip(&filtered, MAX_AT_MENTION_BLOCK_CHARS)
+                })
+                .unwrap_or_else(|| format!("(git show {git_ref} unavailable)"));
             Some((format!("@git:{git_ref}"), body))
         } else {
             None
@@ -356,6 +356,112 @@ mod tests {
             "hidden file tail leaked past clip(): {expanded}"
         );
         assert!(expanded.contains("a_big.txt"), "{expanded}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expand_at_mentions_enforces_hidden_paths_under_mnemonic_noprefix_merge_and_blob() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-mentions-hardened-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::create_dir_all(dir.join("my secrets")).unwrap();
+        std::fs::write(dir.join("app.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join(".env"), "BASE=1\n").unwrap();
+        std::fs::write(dir.join("my secrets/.env"), "SPACE_BASE=1\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "base"]);
+
+        // Create a merge commit touching both `.env` and `app.rs`.
+        git(&["checkout", "-b", "feat"]);
+        std::fs::write(dir.join(".env"), "MERGE_SECRET=top_secret_feat\n").unwrap();
+        std::fs::write(dir.join("app.rs"), "fn main() { println!(\"feat\"); }\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "feat"]);
+
+        git(&["checkout", "main"]);
+        std::fs::write(dir.join("other.rs"), "pub fn other() {}\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "main change"]);
+
+        git(&["merge", "--no-ff", "feat", "-m", "merge feat"]);
+
+        let blob_oid = git(&["rev-parse", "HEAD:.env"]);
+        let rules = crate::path_rules::PathBoundaryRules::new(
+            vec![".env".into(), "my secrets/**".into()],
+            vec![],
+        );
+
+        // 1. Enable diff.mnemonicPrefix=true and check `@diff`, `@staged`, `@git:HEAD`, `@git:<blob>`.
+        git(&["config", "diff.mnemonicPrefix", "true"]);
+        std::fs::write(dir.join(".env"), "UNSTAGED_SECRET=should_hide_1\n").unwrap();
+        std::fs::write(dir.join("app.rs"), "fn main() { /* unstaged */ }\n").unwrap();
+        let diff_mnem = expand_special_at_mentions_with_rules("Check @diff", &dir, None, &rules);
+        assert!(
+            !diff_mnem.contains("UNSTAGED_SECRET") && !diff_mnem.contains("should_hide_1"),
+            "diff.mnemonicPrefix bypassed hidden_paths: {diff_mnem}"
+        );
+        assert!(diff_mnem.contains("app.rs"), "{diff_mnem}");
+
+        // 2. Enable diff.noprefix=true with space in hidden path and check `@staged`.
+        git(&["config", "diff.mnemonicPrefix", "false"]);
+        git(&["config", "diff.noprefix", "true"]);
+        std::fs::write(
+            dir.join("my secrets/.env"),
+            "SPACED_SECRET=should_hide_2\n",
+        )
+        .unwrap();
+        git(&["add", "my secrets/.env", "app.rs"]);
+        let staged_np = expand_special_at_mentions_with_rules("Check @staged", &dir, None, &rules);
+        assert!(
+            !staged_np.contains("SPACED_SECRET") && !staged_np.contains("should_hide_2"),
+            "diff.noprefix bypassed hidden_paths on spaced path: {staged_np}"
+        );
+        assert!(staged_np.contains("app.rs"), "{staged_np}");
+
+        // 3. `@git:HEAD` on a merge commit must still filter hidden `.env` changes.
+        let show_merge =
+            expand_special_at_mentions_with_rules("Inspect @git:HEAD", &dir, None, &rules);
+        assert!(
+            !show_merge.contains("MERGE_SECRET") && !show_merge.contains("top_secret_feat"),
+            "merge commit @git:HEAD leaked hidden `.env`: {show_merge}"
+        );
+        assert!(show_merge.contains("app.rs"), "{show_merge}");
+
+        // 4. `@git:<blob_oid>` must NOT dump raw blob contents of a hidden file.
+        let show_blob = expand_special_at_mentions_with_rules(
+            &format!("Inspect @git:{blob_oid}"),
+            &dir,
+            None,
+            &rules,
+        );
+        assert!(
+            !show_blob.contains("MERGE_SECRET") && !show_blob.contains("top_secret_feat"),
+            "blob OID @git:<sha> leaked hidden `.env`: {show_blob}"
+        );
+        assert!(show_blob.contains("unavailable"), "{show_blob}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

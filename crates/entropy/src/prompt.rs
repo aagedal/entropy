@@ -723,6 +723,13 @@ pub struct PromptConfig {
     /// Minimal context (bash-only) mode: uses an ultra-lean bash-only prompt and omits the
     /// `<available_skills>` index to minimize Step-0 token overhead.
     pub minimal_context: bool,
+    /// Configured silent-output auto-background timeout in seconds (`None` when disabled).
+    /// Used in minimal mode so the system prompt reports the active runtime behavior accurately.
+    pub idle_background_secs: Option<u64>,
+    /// Configured active foreground auto-background timeout in seconds (`None` when disabled).
+    pub foreground_background_secs: Option<u64>,
+    /// Whether the per-step `[ctx: ...]` resource meter footer is enabled (`true` by default).
+    pub resource_meter: bool,
     /// Whether to inject global user memory (`~/.config/entropy/MEMORY.md` or `global_memory_override`).
     /// Defaults to `true` so standalone runs load personal memory; embedders can disable per project.
     pub include_global_memory: bool,
@@ -755,6 +762,9 @@ impl PromptConfig {
             goal: None,
             model: None,
             minimal_context: false,
+            idle_background_secs: Some(crate::tools::HEADLESS_IDLE_BACKGROUND_SECS),
+            foreground_background_secs: None,
+            resource_meter: true,
             include_global_memory: true,
             global_memory_override: None,
             extra_instructions: None,
@@ -846,10 +856,27 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
     }
 
     let mut prompt = if cfg.minimal_context {
+        let mut hints = String::from("Oversized outputs offload to a temp file path");
+        match (cfg.idle_background_secs, cfg.foreground_background_secs) {
+            (Some(idle), Some(fg)) => hints.push_str(&format!(
+                "; commands silent >{idle}s or active >{fg}s without `timeout` auto-background"
+            )),
+            (Some(idle), None) => hints.push_str(&format!(
+                "; commands silent >{idle}s without `timeout` auto-background"
+            )),
+            (None, Some(fg)) => hints.push_str(&format!(
+                "; commands active >{fg}s without `timeout` auto-background"
+            )),
+            (None, None) => {}
+        }
+        if cfg.resource_meter {
+            hints.push_str("; `[ctx: ...]` reports context/cache/time");
+        }
+        hints.push('.');
         format!(
             "You are Entropy, a coding agent working on \"{name}\" in minimal context (bash-only) mode. \
-             Use `bash` to inspect, search, edit, and verify files directly. Combine related shell operations when practical, make focused changes, and verify edge cases when possible. \
-             Oversized outputs offload to a temp file path shown in the result; commands silent for 15s or active past 30s without an explicit `timeout` auto-background; a `[ctx: ...]` footer reports context usage, cache hit rate, and elapsed time. Keep replies concise.\n\n\
+             Use `bash` to inspect, search, edit, and verify files directly. Combine related shell operations when practical, make focused changes, and verify edge cases. \
+             {hints} Keep replies concise.\n\n\
              Main folder: {main}\n",
             name = cfg.project_name,
             main = cfg.display_main,
@@ -914,7 +941,7 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
         prompt.push_str(&format!("\n{note}\n"));
     } else if cfg.minimal_context {
         prompt.push_str(&format!(
-            "\nEnvironment: commands run in {env}; catastrophic destructive commands are blocked.\n",
+            "\nEnvironment: {env}; catastrophic commands blocked.\n",
             env = cfg.environment,
         ));
     } else {
@@ -1568,6 +1595,26 @@ mod tests {
         assert!(
             min_bd.combined().len() < std_bd.combined().len(),
             "minimal prompt should be strictly shorter than standard prompt"
+        );
+        // Default minimal prompt reflects 45s silent-idle timeout (no hardcoded 15s/30s).
+        assert!(min_bd.system_prompt.contains(">45s"), "{}", min_bd.system_prompt);
+        assert!(!min_bd.system_prompt.contains("15s"), "{}", min_bd.system_prompt);
+        assert!(min_bd.system_prompt.contains("[ctx: ...]"), "{}", min_bd.system_prompt);
+
+        // Disabling auto-backgrounding and resource_meter omits those prompt clauses cleanly.
+        minimal.idle_background_secs = None;
+        minimal.foreground_background_secs = None;
+        minimal.resource_meter = false;
+        let lean_bd = build_breakdown(&minimal);
+        assert!(
+            !lean_bd.system_prompt.contains("auto-background"),
+            "{}",
+            lean_bd.system_prompt
+        );
+        assert!(
+            !lean_bd.system_prompt.contains("[ctx: ...]"),
+            "{}",
+            lean_bd.system_prompt
         );
 
         let _ = std::fs::remove_dir_all(&root);

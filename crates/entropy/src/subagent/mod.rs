@@ -1136,6 +1136,32 @@ async fn run_subagent_loop_with_capabilities_inner(
             pruned_epochs: 0,
         });
     }
+    struct SubagentTerminalEventGuard<'a> {
+        observer: Option<&'a dyn SubagentObserver>,
+        id: String,
+        child_chat: Option<String>,
+        armed: bool,
+    }
+    impl Drop for SubagentTerminalEventGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed
+                && let Some(obs) = self.observer
+            {
+                obs.on_event(SubagentEvent::Cancelled {
+                    id: self.id.clone(),
+                    reason: "Cancelled before sub-agent teardown completed.".to_string(),
+                    usage: None,
+                    child_chat: self.child_chat.clone(),
+                });
+            }
+        }
+    }
+    let mut terminal_event_guard = SubagentTerminalEventGuard {
+        observer,
+        id: req.id.clone(),
+        child_chat: child_chat_id.clone(),
+        armed: observer.is_some(),
+    };
     if let Some(chat) = child_chat.as_mut()
         && let Some(meta) = chat.subagent.as_mut()
     {
@@ -1760,6 +1786,11 @@ async fn run_subagent_loop_with_capabilities_inner(
                             match SubagentRequest::from_call(sub_call) {
                                 Err(err_msg) => return (false, err_msg, None),
                                 Ok(mut child_req) => {
+                                    // Namespace nested child IDs under the parent subagent ID so
+                                    // local servers that reset tool call IDs per conversation
+                                    // (`call_0`, `call_1`, ...) never overwrite parent/sibling
+                                    // observer state, prompt-cache keys, or persisted call_ids.
+                                    child_req.id = format!("{}::{}", req.id, sub_call.id);
                                     child_req.mode = SubagentMode::ReadOnly;
                                     child_req.resume = None;
                                     let child_caps = SubagentCapabilities {
@@ -1829,13 +1860,20 @@ async fn run_subagent_loop_with_capabilities_inner(
                         (true, out, None)
                     }
                 });
+                let has_nested_subagent = allow_nested_subagent
+                    && reply.calls.iter().any(|c| c.name == "subagent");
+                let batch_grace = if has_nested_subagent {
+                    TOOL_CANCEL_GRACE * 4
+                } else {
+                    TOOL_CANCEL_GRACE
+                };
                 match run_tool_future_with_grace(
                     join_all(futs),
                     &mut parent_cancel,
                     &mut subagent_cancel,
                     deadline,
                     &tool_cancel_tx,
-                    TOOL_CANCEL_GRACE,
+                    batch_grace,
                 )
                 .await
                 {
@@ -1950,6 +1988,9 @@ async fn run_subagent_loop_with_capabilities_inner(
                             Err(err_msg) => (false, err_msg),
                             Ok(mut child_req) => {
                                 // Nested children are always read-only and depth-capped at 1.
+                                // Namespace under parent `req.id` so local models that reuse
+                                // `call_0` never collide with parent or sibling subagents.
+                                child_req.id = format!("{}::{}", req.id, sub_call.id);
                                 child_req.mode = SubagentMode::ReadOnly;
                                 child_req.resume = None;
                                 let child_caps = SubagentCapabilities {
@@ -2004,7 +2045,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                                     &mut subagent_cancel,
                                     deadline,
                                     &tool_cancel_tx,
-                                    TOOL_CANCEL_GRACE,
+                                    TOOL_CANCEL_GRACE * 4,
                                 )
                                 .await
                                 {
@@ -2530,6 +2571,7 @@ async fn run_subagent_loop_with_capabilities_inner(
             }
             finalize_child_meta(persistence, &mut child_chat, "done", final_usage, started_at)
                 .await;
+            terminal_event_guard.armed = false;
             if let Some(obs) = observer {
                 obs.on_event(SubagentEvent::Completed {
                     id: req.id.clone(),
@@ -2557,6 +2599,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                 started_at,
             )
             .await;
+            terminal_event_guard.armed = false;
             if let Some(obs) = observer {
                 obs.on_event(SubagentEvent::Cancelled {
                     id: req.id.clone(),
@@ -2578,6 +2621,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                 started_at,
             )
             .await;
+            terminal_event_guard.armed = false;
             if let Some(obs) = observer {
                 obs.on_event(SubagentEvent::Failed {
                     id: req.id.clone(),

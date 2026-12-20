@@ -1502,12 +1502,23 @@ pub(super) fn refresh_acp_mcp(
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
 ) {
     let in_plan = sess.mode == "plan";
-    let next_allowed: BTreeMap<String, McpServerConfig> = sess
-        .mcp_candidates
-        .iter()
-        .filter(|(_, srv)| acp_mcp_server_allowed(srv, in_plan, sess.capabilities.bash, sess.sandbox))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    let minimal_context = !in_plan
+        && sess.capabilities.bash
+        && sess.capabilities.edits
+        && sess
+            .config
+            .effective_minimal_context_for_active_profile(sess.connection.profile.as_deref());
+    let next_allowed: BTreeMap<String, McpServerConfig> = if minimal_context {
+        BTreeMap::new()
+    } else {
+        sess.mcp_candidates
+            .iter()
+            .filter(|(_, srv)| {
+                acp_mcp_server_allowed(srv, in_plan, sess.capabilities.bash, sess.sandbox)
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
     if next_allowed == sess.mcp_active_configs {
         return;
     }
@@ -1520,11 +1531,11 @@ pub(super) fn refresh_acp_mcp(
         let mcp_cwd = sess.cwd.clone();
         let seq = sess.mcp_seq;
         let server_names: Vec<String> = next_allowed.keys().cloned().collect();
+        let all_http = next_allowed.values().all(McpServerConfig::is_http);
         let (mcp_watch_tx, mcp_watch_rx) = tokio::sync::watch::channel(None);
-        sess.mcp_pending = Some(Arc::new(entropy::PendingMcpProvider::new(
-            server_names,
-            mcp_watch_rx,
-        )));
+        sess.mcp_pending = Some(Arc::new(
+            entropy::PendingMcpProvider::new(server_names, mcp_watch_rx).with_all_http(all_http),
+        ));
         let tx = internal_tx.clone();
         tokio::spawn(async move {
             let mgr = tokio::time::timeout(
@@ -1595,9 +1606,10 @@ fn build_acp_session(
             EntropyConfig::load_with_trust(Some(&cwd), trust_store_path.as_deref(), false);
         let mut eff_cfg = loaded.config;
         cfg.cli_overrides.apply(&mut eff_cfg);
-        let eff_approvals = if cfg.cli_overrides.minimal_context
-            && cfg.cli_overrides.approvals.is_none()
-        {
+        let eff_minimal = cfg.cli_overrides.minimal_context
+            || eff_cfg
+                .effective_minimal_context_for_active_profile(cfg.connection.profile.as_deref());
+        let eff_approvals = if eff_minimal && cfg.cli_overrides.approvals.is_none() {
             match eff_cfg.approval_policy() {
                 Some(explicit) => stricter_approval_policy(explicit, cfg.approvals),
                 None => cfg.approvals,
@@ -1675,11 +1687,20 @@ fn build_acp_session(
             }
         }
     }
-    let mcp_configs: BTreeMap<String, McpServerConfig> = mcp_candidates
-        .iter()
-        .filter(|(_, srv)| acp_mcp_server_allowed(srv, in_plan, active_caps.bash, sandbox))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    let initial_minimal = !in_plan
+        && active_caps.bash
+        && active_caps.edits
+        && session_config
+            .effective_minimal_context_for_active_profile(connection.profile.as_deref());
+    let mcp_configs: BTreeMap<String, McpServerConfig> = if initial_minimal {
+        BTreeMap::new()
+    } else {
+        mcp_candidates
+            .iter()
+            .filter(|(_, srv)| acp_mcp_server_allowed(srv, in_plan, active_caps.bash, sandbox))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
     let mcp_seq = next_acp_mcp_seq();
     let mcp_pending = if !mcp_configs.is_empty() {
         let sid = chat.id.clone();
@@ -1687,8 +1708,11 @@ fn build_acp_session(
         let tx = internal_tx.clone();
         let connect_configs = mcp_configs.clone();
         let server_names: Vec<String> = mcp_configs.keys().cloned().collect();
+        let all_http = mcp_configs.values().all(McpServerConfig::is_http);
         let (mcp_watch_tx, mcp_watch_rx) = tokio::sync::watch::channel(None);
-        let pending = Arc::new(entropy::PendingMcpProvider::new(server_names, mcp_watch_rx));
+        let pending = Arc::new(
+            entropy::PendingMcpProvider::new(server_names, mcp_watch_rx).with_all_http(all_http),
+        );
         tokio::spawn(async move {
             let mgr = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
@@ -1710,18 +1734,24 @@ fn build_acp_session(
     };
 
     let lsp_auto = entropy::is_lsp_post_edit_mode(session_config.post_edit_check.as_deref());
-    let lsp_manager = if lsp_auto || !session_config.lsp.is_empty() {
+    let lsp_manager = if initial_minimal {
+        None
+    } else if lsp_auto || !session_config.lsp.is_empty() {
         let mgr = LspManager::new(&cwd, session_config.lsp.clone(), lsp_auto);
         mgr.is_active().then(|| Arc::new(mgr))
     } else {
         None
     };
 
-    let skills = entropy::skills::discover_in_with_trust(
-        Some(&cwd),
-        &entropy::skills::default_global_dirs(),
-        workspace_trusted,
-    );
+    let skills = if initial_minimal {
+        Vec::new()
+    } else {
+        entropy::skills::discover_in_with_trust(
+            Some(&cwd),
+            &entropy::skills::default_global_dirs(),
+            workspace_trusted,
+        )
+    };
 
     AcpSession {
         chat,

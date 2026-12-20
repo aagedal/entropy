@@ -2138,3 +2138,237 @@ async fn review_regressions_session_key_carryover_persistence_sanitization_and_c
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn pending_http_mcp_provider_not_in_config_survives_no_bash_turn_1() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-tui-pending-http-mcp-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let store = entropy::ChatStore::at(dir.join("chats"));
+    let mut conn = crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    conn.base_url = "http://127.0.0.1:8080/v1".into();
+    conn.model = "local-model".into();
+    conn.context_window = 32_768;
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let pending_http = Arc::new(
+        entropy::PendingMcpProvider::new(vec!["acp_remote_http".into()], rx.clone())
+            .with_all_http(true),
+    );
+    let pending_stdio = Arc::new(
+        entropy::PendingMcpProvider::new(vec!["acp_remote_stdio".into()], rx)
+            .with_all_http(false),
+    );
+
+    let no_bash_caps = state::WorkspaceCapabilities {
+        edits: true,
+        bash: false,
+        subagents: false,
+    };
+
+    // Client-supplied HTTP MCP server (absent from config.mcp) MUST stay active under `--no-bash` + `workspace-net`.
+    let turn_http = crate::build_turn_config_with_host(
+        "proj",
+        "proj_id",
+        &dir,
+        store.clone(),
+        &conn,
+        &entropy::EntropyConfig::default(),
+        None,
+        None,
+        None,
+        &[],
+        entropy::ApprovalPolicy::Commands,
+        entropy::SandboxMode::WorkspaceNet,
+        no_bash_caps,
+        None,
+        None,
+        None,
+        true,
+        crate::TurnHostOverrides {
+            pending_mcp: Some(pending_http),
+            ..Default::default()
+        },
+    )
+    .expect("turn config with pending HTTP MCP should build");
+    let http_defs = turn_http.tool_definitions();
+    let http_tool_names: Vec<&str> = http_defs
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str())
+        .collect();
+    assert!(
+        http_tool_names.contains(&"mcp_discover"),
+        "expected pending client-supplied HTTP MCP to expose mcp_discover under --no-bash: {http_tool_names:?}"
+    );
+
+    // Non-HTTP pending MCP server (absent from config.mcp) must still be withheld under `--no-bash`.
+    let turn_stdio = crate::build_turn_config_with_host(
+        "proj",
+        "proj_id",
+        &dir,
+        store,
+        &conn,
+        &entropy::EntropyConfig::default(),
+        None,
+        None,
+        None,
+        &[],
+        entropy::ApprovalPolicy::Commands,
+        entropy::SandboxMode::WorkspaceNet,
+        no_bash_caps,
+        None,
+        None,
+        None,
+        true,
+        crate::TurnHostOverrides {
+            pending_mcp: Some(pending_stdio),
+            ..Default::default()
+        },
+    )
+    .expect("turn config with pending stdio MCP should build");
+    let stdio_defs = turn_stdio.tool_definitions();
+    let stdio_tool_names: Vec<&str> = stdio_defs
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str())
+        .collect();
+    assert!(
+        !stdio_tool_names.contains(&"mcp_discover"),
+        "non-HTTP pending MCP must remain blocked under --no-bash: {stdio_tool_names:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn minimal_mode_defers_mcp_and_omits_headless_bash_description() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-tui-minimal-improvements-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let store = entropy::ChatStore::at(dir.join("chats"));
+    let mut chat = entropy::Chat::new("pminimal");
+    store.save(&mut chat).unwrap();
+    let mut cfg = entropy::EntropyConfig {
+        minimal_context: Some(true),
+        resource_meter: Some(false),
+        ..Default::default()
+    };
+    cfg.mcp.insert(
+        "remote".into(),
+        entropy::McpServerConfig {
+            url: Some("https://mcp.example.com/mcp".into()),
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    let mut conn = crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    conn.base_url = "http://127.0.0.1:8080/v1".into();
+    conn.model = "local-model".into();
+    conn.context_window = 32_768;
+
+    let caps = state::WorkspaceCapabilities {
+        edits: true,
+        bash: true,
+        subagents: true,
+    };
+    let mut state = AppState::new(
+        dir.clone(),
+        store.clone(),
+        conn.clone(),
+        cfg.clone(),
+        entropy::ApprovalPolicy::Never,
+        caps,
+        chat,
+    );
+    assert!(state.minimal_context);
+
+    // 1. `spawn_mcp_connect_with_pending` skips connecting MCP while minimal mode is active.
+    let (tx, _rx) = mpsc::unbounded_channel();
+    crate::spawn_mcp_connect_with_pending(&mut state, &tx);
+    assert!(
+        state.mcp_pending.is_none() && state.mcp_manager.is_none(),
+        "minimal mode must defer MCP startup"
+    );
+
+    // 2. `/minimal off` requests MCP reconnect when MCP servers are configured.
+    let action = state.handle_slash_command("/minimal off");
+    assert!(!state.minimal_context);
+    assert!(
+        matches!(action, crate::state::CommandAction::McpReconnect),
+        "exiting minimal mode must reconnect deferred MCP servers"
+    );
+
+    // 3. Headless minimal TurnConfig omits `bash.description` and reflects disabled resource_meter
+    //    and 45s silent-idle timeout (no stale 15s/30s prompt text).
+    let turn_headless = crate::build_turn_config_with_host(
+        "proj",
+        "proj_id",
+        &dir,
+        store.clone(),
+        &conn,
+        &cfg,
+        None,
+        None,
+        None,
+        &[],
+        entropy::ApprovalPolicy::Never,
+        entropy::SandboxMode::Off,
+        caps,
+        None,
+        None,
+        None,
+        true,
+        crate::TurnHostOverrides {
+            minimal_context: true,
+            ..Default::default()
+        },
+    )
+    .expect("headless minimal turn config should build");
+    let headless_defs = turn_headless.tool_definitions();
+    assert_eq!(headless_defs.len(), 1);
+    assert!(headless_defs[0]["function"]["parameters"]["properties"]["description"].is_null());
+    assert!(
+        turn_headless.system_prompt.contains(">45s")
+            && !turn_headless.system_prompt.contains("15s")
+            && !turn_headless.system_prompt.contains("[ctx: ...]"),
+        "unexpected headless minimal prompt: {}",
+        turn_headless.system_prompt
+    );
+
+    // 4. Interactive minimal TurnConfig keeps `bash.description` for TUI tool cards.
+    let turn_interactive = crate::build_turn_config_with_host(
+        "proj",
+        "proj_id",
+        &dir,
+        store,
+        &conn,
+        &cfg,
+        None,
+        None,
+        None,
+        &[],
+        entropy::ApprovalPolicy::Never,
+        entropy::SandboxMode::Off,
+        caps,
+        None,
+        None,
+        None,
+        false,
+        crate::TurnHostOverrides {
+            minimal_context: true,
+            ..Default::default()
+        },
+    )
+    .expect("interactive minimal turn config should build");
+    let interactive_defs = turn_interactive.tool_definitions();
+    assert!(interactive_defs[0]["function"]["parameters"]["properties"]["description"].is_object());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
