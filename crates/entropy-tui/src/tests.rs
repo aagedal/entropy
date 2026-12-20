@@ -2138,3 +2138,107 @@ async fn review_regressions_session_key_carryover_persistence_sanitization_and_c
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn pending_http_mcp_provider_not_in_config_survives_no_bash_turn_1() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-tui-pending-http-mcp-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let store = entropy::ChatStore::at(dir.join("chats"));
+    let mut conn = crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    conn.base_url = "http://127.0.0.1:8080/v1".into();
+    conn.model = "local-model".into();
+    conn.context_window = 32_768;
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let pending_http = Arc::new(
+        entropy::PendingMcpProvider::new(vec!["acp_remote_http".into()], rx.clone())
+            .with_all_http(true),
+    );
+    let pending_stdio = Arc::new(
+        entropy::PendingMcpProvider::new(vec!["acp_remote_stdio".into()], rx)
+            .with_all_http(false),
+    );
+
+    let no_bash_caps = state::WorkspaceCapabilities {
+        edits: true,
+        bash: false,
+        subagents: false,
+    };
+
+    // Client-supplied HTTP MCP server (absent from config.mcp) MUST stay active under `--no-bash` + `workspace-net`.
+    let turn_http = crate::build_turn_config_with_host(
+        "proj",
+        "proj_id",
+        &dir,
+        store.clone(),
+        &conn,
+        &entropy::EntropyConfig::default(),
+        None,
+        None,
+        None,
+        &[],
+        entropy::ApprovalPolicy::Commands,
+        entropy::SandboxMode::WorkspaceNet,
+        no_bash_caps,
+        None,
+        None,
+        None,
+        true,
+        crate::TurnHostOverrides {
+            pending_mcp: Some(pending_http),
+            ..Default::default()
+        },
+    )
+    .expect("turn config with pending HTTP MCP should build");
+    let http_defs = turn_http.tool_definitions();
+    let http_tool_names: Vec<&str> = http_defs
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str())
+        .collect();
+    assert!(
+        http_tool_names.contains(&"mcp_discover"),
+        "expected pending client-supplied HTTP MCP to expose mcp_discover under --no-bash: {http_tool_names:?}"
+    );
+
+    // Non-HTTP pending MCP server (absent from config.mcp) must still be withheld under `--no-bash`.
+    let turn_stdio = crate::build_turn_config_with_host(
+        "proj",
+        "proj_id",
+        &dir,
+        store,
+        &conn,
+        &entropy::EntropyConfig::default(),
+        None,
+        None,
+        None,
+        &[],
+        entropy::ApprovalPolicy::Commands,
+        entropy::SandboxMode::WorkspaceNet,
+        no_bash_caps,
+        None,
+        None,
+        None,
+        true,
+        crate::TurnHostOverrides {
+            pending_mcp: Some(pending_stdio),
+            ..Default::default()
+        },
+    )
+    .expect("turn config with pending stdio MCP should build");
+    let stdio_defs = turn_stdio.tool_definitions();
+    let stdio_tool_names: Vec<&str> = stdio_defs
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str())
+        .collect();
+    assert!(
+        !stdio_tool_names.contains(&"mcp_discover"),
+        "non-HTTP pending MCP must remain blocked under --no-bash: {stdio_tool_names:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

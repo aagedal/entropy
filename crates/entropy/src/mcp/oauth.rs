@@ -9,7 +9,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -381,8 +380,6 @@ fn acquire_token_store_file_lock_with_timeout(
     }
 }
 
-static TOKEN_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 impl McpTokenStore {
     /// Canonical path: `~/.config/entropy/mcp-tokens.json` (or OS config dir equivalent).
     pub fn default_path() -> Option<PathBuf> {
@@ -426,28 +423,9 @@ impl McpTokenStore {
     }
 
     fn save_unlocked(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
-        }
         let body = serde_json::to_string_pretty(self)?;
-        let seq = TOKEN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-        if let Err(err) = write_private_file(&tmp, body.as_bytes()) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
-        }
-        if let Err(err) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err).with_context(|| format!("saving {}", path.display()));
-        }
+        crate::fs_util::atomic_write_private(path, body.as_bytes())
+            .with_context(|| format!("saving {}", path.display()))?;
         Ok(())
     }
 
@@ -525,31 +503,6 @@ impl McpTokenStore {
     pub fn remove(&mut self, server_url: &str) -> Option<McpOAuthTokenRecord> {
         self.tokens.remove(&Self::canonical_key(server_url))
     }
-}
-
-fn write_private_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    use std::io::Write as _;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    file.write_all(bytes)
-        .with_context(|| format!("writing {}", path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("syncing {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod 0600 {}", path.display()))?;
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

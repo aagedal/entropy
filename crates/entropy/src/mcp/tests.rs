@@ -2842,3 +2842,47 @@ async fn offline_http_mcp_exposes_discover_with_server_name_and_retries_after_li
 
     srv.abort();
 }
+
+#[test]
+fn pending_mcp_provider_tracks_all_http_and_token_store_saves_atomically() {
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let default_pending = PendingMcpProvider::new(vec!["remote".into()], rx.clone());
+    assert!(!default_pending.all_http());
+    let http_pending = PendingMcpProvider::new(vec!["remote".into()], rx).with_all_http(true);
+    assert!(http_pending.all_http());
+
+    // McpTokenStore::save succeeds cleanly via collision-safe atomic_write_private.
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-oauth-save-atomic-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let token_path = dir.join("mcp-tokens.json");
+    let mut store = crate::mcp::oauth::McpTokenStore::default();
+    store.insert(
+        "https://mcp.example.com/mcp",
+        crate::mcp::oauth::McpOAuthTokenRecord {
+            access_token: "tok_test_12345678".into(),
+            refresh_token: None,
+            expires_at_unix: None,
+            token_url: "https://mcp.example.com/token".into(),
+            client_id: "cid".into(),
+            client_secret: None,
+            scopes: Vec::new(),
+            resource: None,
+            updated_at_unix: 0,
+        },
+    );
+    store.save(&token_path).expect("token store save should succeed");
+    let reloaded = crate::mcp::oauth::McpTokenStore::load(&token_path);
+    assert_eq!(
+        reloaded
+            .get("https://mcp.example.com/mcp")
+            .map(|r| r.access_token.as_str()),
+        Some("tok_test_12345678")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

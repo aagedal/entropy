@@ -2442,36 +2442,7 @@ impl McpToolCache {
         let Ok(payload) = serde_json::to_vec_pretty(self) else {
             return;
         };
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-        #[cfg(unix)]
-        let write_res = {
-            use std::io::Write as _;
-            use std::os::unix::fs::OpenOptionsExt as _;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)
-                .and_then(|mut f| f.write_all(&payload).and_then(|()| f.sync_all()))
-        };
-        #[cfg(not(unix))]
-        let write_res = {
-            use std::io::Write as _;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-                .and_then(|mut f| f.write_all(&payload).and_then(|()| f.sync_all()))
-        };
-        if write_res.is_ok() {
-            if std::fs::rename(&tmp, path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        let _ = crate::fs_util::atomic_write_private(path, &payload);
     }
 
     fn get_tools(&self, server_name: &str, url: &str) -> Option<Vec<McpToolInfo>> {
@@ -3946,6 +3917,7 @@ const PENDING_MCP_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone)]
 pub struct PendingMcpProvider {
     server_names: Vec<String>,
+    all_http: bool,
     rx: watch::Receiver<Option<Arc<McpManager>>>,
 }
 
@@ -3954,7 +3926,24 @@ impl PendingMcpProvider {
         server_names: Vec<String>,
         rx: watch::Receiver<Option<Arc<McpManager>>>,
     ) -> Self {
-        Self { server_names, rx }
+        Self {
+            server_names,
+            all_http: false,
+            rx,
+        }
+    }
+
+    /// Marks whether every pending server uses HTTP/Streamable HTTP transport (as opposed to
+    /// local stdio subprocesses), so hosts enforcing `--no-bash` / `--sandbox workspace-net` /
+    /// Plan mode can keep client-supplied HTTP MCP servers active on turn 1 before connection
+    /// completes.
+    pub fn with_all_http(mut self, all_http: bool) -> Self {
+        self.all_http = all_http;
+        self
+    }
+
+    pub fn all_http(&self) -> bool {
+        self.all_http
     }
 
     pub fn server_names(&self) -> &[String] {

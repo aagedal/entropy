@@ -1520,11 +1520,11 @@ pub(super) fn refresh_acp_mcp(
         let mcp_cwd = sess.cwd.clone();
         let seq = sess.mcp_seq;
         let server_names: Vec<String> = next_allowed.keys().cloned().collect();
+        let all_http = next_allowed.values().all(McpServerConfig::is_http);
         let (mcp_watch_tx, mcp_watch_rx) = tokio::sync::watch::channel(None);
-        sess.mcp_pending = Some(Arc::new(entropy::PendingMcpProvider::new(
-            server_names,
-            mcp_watch_rx,
-        )));
+        sess.mcp_pending = Some(Arc::new(
+            entropy::PendingMcpProvider::new(server_names, mcp_watch_rx).with_all_http(all_http),
+        ));
         let tx = internal_tx.clone();
         tokio::spawn(async move {
             let mgr = tokio::time::timeout(
@@ -1687,8 +1687,11 @@ fn build_acp_session(
         let tx = internal_tx.clone();
         let connect_configs = mcp_configs.clone();
         let server_names: Vec<String> = mcp_configs.keys().cloned().collect();
+        let all_http = mcp_configs.values().all(McpServerConfig::is_http);
         let (mcp_watch_tx, mcp_watch_rx) = tokio::sync::watch::channel(None);
-        let pending = Arc::new(entropy::PendingMcpProvider::new(server_names, mcp_watch_rx));
+        let pending = Arc::new(
+            entropy::PendingMcpProvider::new(server_names, mcp_watch_rx).with_all_http(all_http),
+        );
         tokio::spawn(async move {
             let mgr = tokio::time::timeout(
                 std::time::Duration::from_secs(20),

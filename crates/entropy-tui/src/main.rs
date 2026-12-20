@@ -1343,12 +1343,13 @@ pub(crate) fn build_turn_config_with_host(
             })
             || host.pending_mcp.as_ref().is_some_and(|p| {
                 !p.server_names().is_empty()
-                    && p.server_names().iter().all(|name| {
-                        config
-                            .mcp
-                            .get(name)
-                            .is_some_and(entropy::McpServerConfig::is_http)
-                    })
+                    && (p.all_http()
+                        || p.server_names().iter().all(|name| {
+                            config
+                                .mcp
+                                .get(name)
+                                .is_some_and(entropy::McpServerConfig::is_http)
+                        }))
             })
     };
     if allow_mcp {
@@ -1893,6 +1894,8 @@ async fn tui_event_loop<W: io::Write>(
     const IDLE_WARM_AFTER: Duration = Duration::from_secs(270);
     const MAX_IDLE_WARMS: u8 = 3;
 
+    let mut terminated_by_signal = false;
+
     while !state.should_quit {
         if osc7577.is_active() {
             let osc_unchanged = last_osc_key.as_ref().is_some_and(|k| {
@@ -1992,7 +1995,10 @@ async fn tui_event_loop<W: io::Write>(
         tokio::select! {
             biased;
             _ = term_signals.wait() => {
-                state.should_quit = true;
+                // Terminal close/restart (`SIGTERM`/`SIGHUP`): exit cleanly without clearing
+                // OSC 7577 resume registration so the terminal can reopen this session.
+                terminated_by_signal = true;
+                break;
             }
             _ = resize_signal.wait() => {
                 state.clear_selection();
@@ -2426,7 +2432,7 @@ async fn tui_event_loop<W: io::Write>(
     if let Some(handle) = warm_handle.take() {
         handle.abort();
     }
-    if state.should_quit {
+    if state.should_quit && !terminated_by_signal {
         osc7577.clear();
     }
     state.sessions.stop_all();
@@ -2639,11 +2645,11 @@ pub(crate) fn spawn_mcp_connect_with_pending(
     }
     let mcp_seq = state.mcp_seq;
     let server_names: Vec<String> = allowed_mcp.keys().cloned().collect();
+    let all_http = allowed_mcp.values().all(entropy::McpServerConfig::is_http);
     let (mcp_watch_tx, mcp_watch_rx) = tokio::sync::watch::channel(None);
-    state.mcp_pending = Some(Arc::new(entropy::PendingMcpProvider::new(
-        server_names,
-        mcp_watch_rx,
-    )));
+    state.mcp_pending = Some(Arc::new(
+        entropy::PendingMcpProvider::new(server_names, mcp_watch_rx).with_all_http(all_http),
+    ));
     let root = state.workspace_root.clone();
     let tx = tx.clone();
     tokio::spawn(async move {

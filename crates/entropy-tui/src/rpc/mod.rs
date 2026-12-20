@@ -2076,11 +2076,11 @@ fn sync_rpc_mcp_manager(
         let workspace_root = cfg.workspace_root.clone();
         let sync_gen = mcp_sync_gen.clone();
         let server_names: Vec<String> = next.keys().cloned().collect();
+        let all_http = next.values().all(entropy::McpServerConfig::is_http);
         let (mcp_watch_tx, mcp_watch_rx) = tokio::sync::watch::channel(None);
-        *mcp_pending = Some(Arc::new(entropy::PendingMcpProvider::new(
-            server_names,
-            mcp_watch_rx,
-        )));
+        *mcp_pending = Some(Arc::new(
+            entropy::PendingMcpProvider::new(server_names, mcp_watch_rx).with_all_http(all_http),
+        ));
         let tx = internal_tx.clone();
         tokio::spawn(async move {
             let mgr = tokio::time::timeout(

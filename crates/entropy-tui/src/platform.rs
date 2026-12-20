@@ -585,20 +585,18 @@ fn capture_clipboard_image() -> Result<ImageAttachment, String> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        use std::process::{Command, Stdio};
         for (bin, args) in [
             ("wl-paste", &["--no-newline", "--type", "image/png"][..]),
             ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"][..]),
         ] {
-            if let Ok(out) = Command::new(bin)
-                .args(args)
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                && out.status.success()
-                && !out.stdout.is_empty()
+            if let Some(bytes) = run_bounded_clipboard_cmd(
+                bin,
+                args,
+                entropy::attachments::MAX_IMAGE_BYTES + 1,
+                std::time::Duration::from_secs(4),
+            ) && !bytes.is_empty()
             {
-                return ImageAttachment::from_bytes("clipboard.png", &out.stdout)
+                return ImageAttachment::from_bytes("clipboard.png", &bytes)
                     .map_err(|e| format!("Clipboard image error: {e:#}"));
             }
         }
@@ -607,6 +605,64 @@ fn capture_clipboard_image() -> Result<ImageAttachment, String> {
     #[cfg(not(unix))]
     {
         Err(NO_IMAGE_MSG.into())
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn run_bounded_clipboard_cmd(
+    bin: &str,
+    args: &[&str],
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let limit = max_bytes as u64;
+    let reader = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        let _ = stdout.take(limit).read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(
+                    Duration::from_millis(15).min(deadline.saturating_duration_since(now)),
+                );
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let bytes = reader.join().ok()?;
+    if status.is_some_and(|st| st.success()) {
+        Some(bytes)
+    } else if bytes.len() >= max_bytes {
+        // Return oversized buffer so caller reports the exact max-image-size error.
+        Some(bytes)
+    } else {
+        None
     }
 }
 

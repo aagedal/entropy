@@ -2204,3 +2204,182 @@ async fn pre_cancelled_subagent_distinguishes_subagent_vs_parent_cancel_reason()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn nested_subagent_namespaces_call_id_and_drop_guard_emits_cancelled() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-sub-nested-id-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Local mock server that resets tool call IDs (`call_0`) per conversation:
+    // - Req 1 (parent depth-1): invokes nested `subagent` with id `"call_0"` (same as parent req.id!)
+    // - Req 2 (nested depth-2): returns final answer `"nested done"`
+    // - Req 3 (parent depth-1): returns final answer `"parent done"`
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let req_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let req_counter_srv = req_counter.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let n = req_counter_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let _ = sock.read(&mut buf).await;
+                let sse = match n {
+                    0 => concat!(
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"subagent\",\"arguments\":\"{\\\"title\\\":\\\"Nested\\\",\\\"prompt\\\":\\\"Check\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                    1 => concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"nested done\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                    2 => concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"parent done\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                    _ => {
+                        // Stall forever so we can test future-drop terminal event guard.
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        return;
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    struct CollectObserver(std::sync::Mutex<Vec<SubagentEvent>>);
+    impl SubagentObserver for CollectObserver {
+        fn on_event(&self, event: SubagentEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    let obs = CollectObserver(std::sync::Mutex::new(Vec::new()));
+    let endpoint = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "local",
+        32_768,
+    );
+    let req = SubagentRequest {
+        id: "call_0".into(),
+        role: "Explore".into(),
+        title: "Parent".into(),
+        prompt: "Delegate".into(),
+        mode: SubagentMode::ReadOnly,
+        resume: None,
+        max_steps: Some(4),
+    };
+    let (_ptx, prx) = watch::channel(false);
+    let (_stx, srx) = watch::channel(false);
+    let caps = SubagentCapabilities {
+        max_depth: 2,
+        ..Default::default()
+    };
+    let out = run_subagent_loop_with_capabilities(
+        "proj",
+        "parent_chat",
+        &[WorkspaceFolder {
+            path: dir.clone(),
+            writable: false,
+        }],
+        &endpoint,
+        "local",
+        &req,
+        prx,
+        srx,
+        Some(&obs),
+        None,
+        SubagentBudget::for_endpoint(&endpoint),
+        None,
+        caps,
+    )
+    .await;
+    assert!(out.contains("parent done"), "{out}");
+
+    let events = obs.0.lock().unwrap().clone();
+    let started_ids: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            SubagentEvent::Started { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    let completed_ids: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            SubagentEvent::Completed { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started_ids, vec!["call_0".to_string(), "call_0::call_0".to_string()]);
+    assert_eq!(completed_ids, vec!["call_0::call_0".to_string(), "call_0".to_string()]);
+
+    // Part 2: Dropping an in-flight subagent future after `Started` must still emit `Cancelled`.
+    let drop_obs = CollectObserver(std::sync::Mutex::new(Vec::new()));
+    let drop_req = SubagentRequest {
+        id: "call_drop".into(),
+        role: "Explore".into(),
+        title: "Stalled".into(),
+        prompt: "Wait".into(),
+        mode: SubagentMode::ReadOnly,
+        resume: None,
+        max_steps: Some(2),
+    };
+    let (_ptx2, prx2) = watch::channel(false);
+    let (_stx2, srx2) = watch::channel(false);
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(80),
+        run_subagent_loop_with_capabilities(
+            "proj",
+            "parent_chat",
+            &[WorkspaceFolder {
+                path: dir.clone(),
+                writable: false,
+            }],
+            &endpoint,
+            "local",
+            &drop_req,
+            prx2,
+            srx2,
+            Some(&drop_obs),
+            None,
+            SubagentBudget::for_endpoint(&endpoint),
+            None,
+            SubagentCapabilities::default(),
+        ),
+    )
+    .await;
+    let drop_events = drop_obs.0.lock().unwrap().clone();
+    assert!(
+        drop_events
+            .iter()
+            .any(|e| matches!(e, SubagentEvent::Started { id, .. } if id == "call_drop")),
+        "expected Started event before drop: {drop_events:?}"
+    );
+    assert!(
+        drop_events
+            .iter()
+            .any(|e| matches!(e, SubagentEvent::Cancelled { id, .. } if id == "call_drop")),
+        "expected Drop guard to emit Cancelled on dropped subagent future: {drop_events:?}"
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
