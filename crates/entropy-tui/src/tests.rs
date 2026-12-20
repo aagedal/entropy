@@ -218,10 +218,23 @@ fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
         match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('’'), KeyModifiers::NONE), true),
         None
     );
-    // `ç` is legitimately typed in French/Portuguese/Turkish prose and must never trigger CopyPicker.
+    // `ç` (French/Portuguese/Turkish) and `ß` (German/Austrian QWERTZ primary key) are
+    // legitimately typed in prose and must never trigger CopyPicker or StashDraft.
     assert_eq!(
         match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('ç'), KeyModifiers::NONE), true),
         None
+    );
+    assert_eq!(
+        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('ß'), KeyModifiers::NONE), true),
+        None
+    );
+    assert_eq!(
+        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT), true),
+        Some(AltShortcut::StashDraft)
+    );
+    assert_eq!(
+        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT), false),
+        Some(AltShortcut::StashDraft)
     );
 
     // Config helper defaults to OS behavior and respects explicit overrides + safe project split.

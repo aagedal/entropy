@@ -761,6 +761,8 @@ async fn run_turn_inner(
     let mut recovery = TurnRecoveryState::new();
     let mut executed_mutating_tools: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut executed_explicit_tools: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     const MAX_INTENT_NUDGES: usize = 1;
     const MAX_MALFORMED_TOOL_NUDGES: usize = 2;
     const MAX_STOP_HOOK_RETRIES: usize = 2;
@@ -2075,7 +2077,11 @@ async fn run_turn_inner(
                 && !reply.is_repetition_aborted()
                 && !reply.is_refusal()
                 && let StopHookOutcome::Block { reason } = hooks
-                    .run_stop_for_tools(Some(&executed_mutating_tools), stopped.clone())
+                    .run_stop_for_tool_sets(
+                        Some(&executed_mutating_tools),
+                        Some(&executed_explicit_tools),
+                        stopped.clone(),
+                    )
                     .await
             {
                 let reason = secret_masker.mask(&reason);
@@ -2399,6 +2405,13 @@ async fn run_turn_inner(
                     for (offset, (call, (executed, mut result))) in
                         slice.iter().zip(results).enumerate()
                     {
+                        if executed
+                            && !result.starts_with("Error:")
+                            && call.name != "lsp"
+                            && call.name != "subagent"
+                        {
+                            executed_explicit_tools.insert(call.name.clone());
+                        }
                         let is_final = run_end == total_calls
                             && offset + 1 == slice.len()
                             && !*stopped.borrow()
@@ -2543,6 +2556,13 @@ async fn run_turn_inner(
                     for (offset, (call, (executed, mut result))) in
                         slice.iter().zip(results).enumerate()
                     {
+                        if executed
+                            && !result.starts_with("Error:")
+                            && call.name != "lsp"
+                            && call.name != "subagent"
+                        {
+                            executed_explicit_tools.insert(call.name.clone());
+                        }
                         let is_final = run_end == total_calls
                             && offset + 1 == slice.len()
                             && !*stopped.borrow()
@@ -2597,6 +2617,7 @@ async fn run_turn_inner(
             };
 
             let mut executed = false;
+            let mut is_extra_tool_mutating = false;
             let mut result = if *stopped.borrow() {
                 NOT_RUN.to_string()
             } else if is_truncated_tool_call(&reply, call) {
@@ -2699,6 +2720,8 @@ async fn run_turn_inner(
                     Err(msg) => msg,
                 }
             } else if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
+                is_extra_tool_mutating = provider.replay_policy_for_args(&call.name, &call.arguments)
+                    == ReplayPolicy::Unsafe;
                 match authorize_call(
                     sessions,
                     sink.as_ref(),
@@ -2847,21 +2870,22 @@ async fn run_turn_inner(
                 }
             }
 
-            if executed
-                && !result.starts_with("Error:")
-                && (is_edit_call
+            if executed && !result.starts_with("Error:") {
+                let is_mutating_builtin = is_edit_call
                     || is_lsp_mutating
                     || call.name == "bash"
                     || (call.name == "subagent"
-                        && crate::wire::parse_tool_args_object(&call.arguments)
-                            .and_then(|v| {
-                                v.get("apply_patch")
-                                    .and_then(Value::as_str)
-                                    .map(|s| !s.trim().is_empty())
-                            })
-                            .unwrap_or(false)))
-            {
-                executed_mutating_tools.insert(call.name.clone());
+                        && extract_subagent_apply_patch_path(&call.arguments).is_some());
+                if is_mutating_builtin || is_extra_tool_mutating {
+                    executed_mutating_tools.insert(call.name.clone());
+                }
+                // Record non-hybrid tools (all custom `[[tools]]`, `mcp__*`, and non-hybrid
+                // builtins) so user-configured `stop` hooks naming them fire, while read-only
+                // `lsp`/`subagent` never trip built-in `done_check` and read-only turns never
+                // trip `tools = ["*"]`.
+                if call.name != "lsp" && call.name != "subagent" {
+                    executed_explicit_tools.insert(call.name.clone());
+                }
             }
 
             // Track successful edits in this contiguous run so post-edit hooks and `post_edit_check`
@@ -3479,85 +3503,17 @@ async fn apply_subagent_worktree_patch(
             format!("Error: `{raw_patch}` is not a verified worktree patch from this session."),
         ));
     }
-    let patch_text = match tokio::fs::read_to_string(&canon).await {
-        Ok(s) => s,
-        Err(e) => {
-            return Ok((
-                cfg,
-                format!("Error: couldn't read patch `{raw_patch}`: {e}"),
-            ));
-        }
+    let prepared = match crate::git::prepare_patch_file(
+        cfg.workspace.main(),
+        &canon,
+        Some(cfg.workspace.path_rules()),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => return Ok((cfg, format!("Error: {e:#}"))),
     };
-    if crate::git::patch_contains_symlink_entries(&patch_text) {
-        return Ok((
-            cfg,
-            format!(
-                "Error: refusing to apply worktree patch `{raw_patch}` because it creates or modifies symlink entries (mode 120000); use `bash` if a symlink change is intended."
-            ),
-        ));
-    }
-    let raw_touched = crate::subagent::extract_patch_touched_files(&patch_text);
-    // Diff paths from `EphemeralWorktree::collect_changes` are relative to the Git repo toplevel.
-    // Convert them to workspace-relative paths when Entropy is opened in a repo subdirectory so
-    // `/undo` checkpoints, `FileReadTracker` refresh, and post-edit checks target the right files.
-    let ws_canon = tokio::fs::canonicalize(cfg.workspace.main())
-        .await
-        .unwrap_or_else(|_| cfg.workspace.main().to_path_buf());
-    let ws_prefix = crate::git::repo_root_for(cfg.workspace.main())
-        .await
-        .and_then(|root| ws_canon.strip_prefix(&root).ok().map(std::path::Path::to_path_buf))
-        .filter(|p| !p.as_os_str().is_empty());
-    let mut touched = Vec::with_capacity(raw_touched.len());
-    let mut escaped = Vec::new();
-    for rel in raw_touched {
-        let p = std::path::Path::new(&rel);
-        let unsafe_rel = p.is_absolute()
-            || p.components()
-                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)));
-        if unsafe_rel {
-            escaped.push(rel);
-            continue;
-        }
-        if let Some(prefix) = &ws_prefix {
-            match p.strip_prefix(prefix) {
-                Ok(sub) if !sub.as_os_str().is_empty() => {
-                    touched.push(sub.to_string_lossy().replace('\\', "/"));
-                }
-                _ => escaped.push(rel),
-            }
-        } else {
-            touched.push(rel);
-        }
-    }
-    if !escaped.is_empty() {
-        return Ok((
-            cfg,
-            format!(
-                "Error: refusing to apply worktree patch `{raw_patch}` because it modifies path(s) outside the current workspace: {}.",
-                escaped.join(", ")
-            ),
-        ));
-    }
-    let path_rules = cfg.workspace.path_rules();
-    if !path_rules.is_empty() && !touched.is_empty() {
-        let roots = [ws_canon.clone()];
-        let mut blocked_rules: Vec<String> = Vec::new();
-        for rel in &touched {
-            let target = ws_canon.join(rel);
-            if let Some(rule) = path_rules.matching_write_protected_rule(&target, &roots) {
-                blocked_rules.push(format!("{rel} (`{rule}`)"));
-            }
-        }
-        if !blocked_rules.is_empty() {
-            return Ok((
-                cfg,
-                format!(
-                    "Error: refusing to apply worktree patch `{raw_patch}` because it modifies protected/hidden path(s): {}.",
-                    blocked_rules.join(", ")
-                ),
-            ));
-        }
-    }
+    let touched: Vec<String> = prepared.touched_workspace_paths().to_vec();
     if !touched.is_empty() {
         let touched_for_ckpt = touched.clone();
         cfg = tokio::task::spawn_blocking(move || {
@@ -3569,9 +3525,7 @@ async fn apply_subagent_worktree_patch(
         .await
         .map_err(|e| anyhow::anyhow!("checkpoint recording task failed: {e}"))?;
     }
-    let out = match crate::git::apply_patch_file_with_options(cfg.workspace.main(), &canon, true)
-        .await
-    {
+    let out = match crate::git::apply_prepared_patch(cfg.workspace.main(), &prepared, true).await {
         Ok(msg) => {
             let mut out = format!("Applied worktree patch `{}` ({msg}).", canon.display());
             if !touched.is_empty() {

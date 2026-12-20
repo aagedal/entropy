@@ -957,12 +957,15 @@ async fn run_subagent_loop_with_capabilities_inner(
                     res = EphemeralWorktree::create(main_folder, &req.id) => res?,
                 };
                 // When resuming a previous `worktree` sub-agent, re-apply its saved patch into the
-                // fresh worktree so prior edits remain present on disk.
+                // fresh worktree so prior edits remain present on disk, enforcing subdirectory
+                // containment and configured workspace path boundary rules.
+                let resume_path_rules = caps.rules.path_boundary_rules();
                 if let Some(patch_file) = prior_patch_path.as_deref()
-                    && let Err(err) = crate::git::apply_patch_file_with_options(
+                    && let Err(err) = crate::git::apply_patch_file_with_rules(
                         &wt.workspace_path,
                         patch_file,
                         true,
+                        Some(&resume_path_rules),
                     )
                     .await
                 {

@@ -397,6 +397,24 @@ impl HookRunner {
         executed_tools: Option<&std::collections::HashSet<String>>,
         cancel: watch::Receiver<bool>,
     ) -> StopHookOutcome {
+        self.run_stop_for_tool_sets(executed_tools, executed_tools, cancel)
+            .await
+    }
+
+    /// Runs matching `stop` hooks for a turn with separate mutating and explicitly named tool sets.
+    ///
+    /// - `Stop` hooks with an empty `tools` list always run.
+    /// - `Stop` hooks containing `"*"` run only when `mutating_tools` is non-empty (so pure
+    ///   read-only turns do not trigger wildcard verification hooks).
+    /// - `Stop` hooks naming specific tools (such as built-in `done_check` or user hooks targeting
+    ///   custom `[[tools]]` / `mcp__*` tools) run when any listed tool appears in either
+    ///   `mutating_tools` or `explicit_tools`.
+    pub async fn run_stop_for_tool_sets(
+        &self,
+        mutating_tools: Option<&std::collections::HashSet<String>>,
+        explicit_tools: Option<&std::collections::HashSet<String>>,
+        cancel: watch::Receiver<bool>,
+    ) -> StopHookOutcome {
         for hook in &self.hooks {
             if *cancel.borrow() {
                 return StopHookOutcome::Allow;
@@ -405,13 +423,14 @@ impl HookRunner {
                 continue;
             }
             if !hook.tools.is_empty() {
-                let Some(tools_set) = executed_tools else {
-                    continue;
-                };
-                let matched = hook
-                    .tools
-                    .iter()
-                    .any(|t| (t == "*" && !tools_set.is_empty()) || tools_set.contains(t.as_str()));
+                let matched = hook.tools.iter().any(|t| {
+                    if t == "*" {
+                        mutating_tools.is_some_and(|s| !s.is_empty())
+                    } else {
+                        mutating_tools.is_some_and(|s| s.contains(t.as_str()))
+                            || explicit_tools.is_some_and(|s| s.contains(t.as_str()))
+                    }
+                });
                 if !matched {
                     continue;
                 }
@@ -1350,8 +1369,35 @@ mod tests {
         let mut used = std::collections::HashSet::new();
         used.insert("edit".to_string());
         assert!(matches!(
-            hr.run_stop_for_tools(Some(&used), rx).await,
+            hr.run_stop_for_tools(Some(&used), rx.clone()).await,
             StopHookOutcome::Block { .. }
+        ));
+
+        // Wildcard `tools = ["*"]` checks `mutating_tools` only, while explicitly targeted hooks
+        // match tools recorded in `explicit_tools` (e.g. read-only custom/MCP tools) without
+        // triggering wildcard or `done_check` on read-only turns.
+        let mut explicit_only = std::collections::HashSet::new();
+        explicit_only.insert("mcp__docs__search".to_string());
+        assert_eq!(
+            hr.run_stop_for_tool_sets(Some(&empty), Some(&explicit_only), rx.clone())
+                .await,
+            StopHookOutcome::Allow
+        );
+        let targeted = HookRunner::new(
+            vec![HookConfig {
+                event: HookEvent::Stop,
+                command: "echo custom stop fail && exit 1".into(),
+                tools: vec!["mcp__docs__search".into()],
+                timeout_secs: Some(5),
+                enabled: true,
+            }],
+            Arc::new(LocalShellRunner::new(&dir)),
+        );
+        assert!(matches!(
+            targeted
+                .run_stop_for_tool_sets(Some(&empty), Some(&explicit_only), rx)
+                .await,
+            StopHookOutcome::Block { ref reason } if reason.contains("custom stop fail")
         ));
 
         let _ = std::fs::remove_dir_all(&dir);

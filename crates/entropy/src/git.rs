@@ -2736,10 +2736,16 @@ async fn validate_patch_paths_for_symlinks(
     root: &Path,
     patch_bytes: &[u8],
 ) -> anyhow::Result<(bool, PathBuf, Vec<String>)> {
+    // Resolve the Git repository toplevel BEFORE running `git apply --numstat -z` so patches
+    // targeting paths outside a subdirectory workspace are still reported (and can be explicitly
+    // rejected by containment checks instead of being silently filtered out by `git apply`).
+    let base_root = repo_root_for(root)
+        .await
+        .unwrap_or_else(|| root.to_path_buf());
     let numstat = run_cmd_with_stdin(
         "git",
         &["apply", "--numstat", "-z", "-"],
-        root,
+        &base_root,
         Duration::from_secs(10),
         patch_bytes,
     )
@@ -2783,9 +2789,6 @@ async fn validate_patch_paths_for_symlinks(
             paths.push(rest.to_string());
         }
     }
-    let base_root = repo_root_for(root)
-        .await
-        .unwrap_or_else(|| root.to_path_buf());
     if paths.is_empty() {
         return Ok((false, base_root, paths));
     }
@@ -2858,25 +2861,47 @@ async fn validate_patch_paths_for_symlinks(
 /// Hard size limit for patch files accepted by [`apply_patch_file_with_options`].
 const MAX_PATCH_BYTES: usize = MAX_GIT_OUTPUT_BYTES;
 
-/// Validates and applies a unified diff patch file to the repository at `root`.
-///
-/// Always tries strict `git apply --check` + `git apply` first. When `allow_three_way` is `true`
-/// and strict application fails (for example when combining multiple parallel `worktree` sub-agent
-/// patches touching nearby lines), falls back to `git apply --3way`.
-pub async fn apply_patch_file_with_options(
-    root: &Path,
-    patch_path: &Path,
-    allow_three_way: bool,
-) -> anyhow::Result<String> {
-    apply_patch_file_with_limit(root, patch_path, allow_three_way, MAX_PATCH_BYTES).await
+/// Validated in-memory unified diff patch ready for TOCTOU-free application via
+/// [`apply_prepared_patch`].
+#[derive(Debug, Clone)]
+pub struct PreparedPatch {
+    patch_path: PathBuf,
+    patch_bytes: Vec<u8>,
+    base_root: PathBuf,
+    validated_repo_rels: Vec<String>,
+    workspace_rels: Vec<String>,
 }
 
-async fn apply_patch_file_with_limit(
+impl PreparedPatch {
+    /// Authoritative workspace-relative POSIX paths touched by this patch (derived from
+    /// `git apply --numstat -z`, already validated for symlinks, subdirectory containment,
+    /// and any configured [`crate::path_rules::PathBoundaryRules`]).
+    pub fn touched_workspace_paths(&self) -> &[String] {
+        &self.workspace_rels
+    }
+}
+
+/// Reads and validates a unified diff patch file once into memory:
+/// - Rejects symlink patch files and enforces the hard patch size limit (`MAX_PATCH_BYTES`).
+/// - Inspects authoritative touched paths via `git apply --numstat -z` and rejects symlink entries
+///   (mode `120000` or existing worktree/index symlinks).
+/// - Enforces subdirectory containment when `root` is a subdirectory of the Git repository.
+/// - Enforces optional [`crate::path_rules::PathBoundaryRules`] (`hidden_paths` and
+///   `write_protected_paths`) against every touched workspace path.
+pub async fn prepare_patch_file(
     root: &Path,
     patch_path: &Path,
-    allow_three_way: bool,
+    path_rules: Option<&crate::path_rules::PathBoundaryRules>,
+) -> anyhow::Result<PreparedPatch> {
+    prepare_patch_file_with_limit(root, patch_path, path_rules, MAX_PATCH_BYTES).await
+}
+
+async fn prepare_patch_file_with_limit(
+    root: &Path,
+    patch_path: &Path,
+    path_rules: Option<&crate::path_rules::PathBoundaryRules>,
     max_patch_bytes: usize,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<PreparedPatch> {
     let owned_patch = patch_path.to_path_buf();
     let patch_bytes = tokio::task::spawn_blocking(move || {
         crate::fs_util::read_bounded_bytes(&owned_patch, max_patch_bytes, true)
@@ -2901,6 +2926,144 @@ async fn apply_patch_file_with_limit(
         );
     }
 
+    let ws_canon = tokio::fs::canonicalize(root)
+        .await
+        .unwrap_or_else(|_| root.to_path_buf());
+    let base_canon = tokio::fs::canonicalize(&base_root)
+        .await
+        .unwrap_or_else(|_| base_root.clone());
+    let ws_prefix = ws_canon
+        .strip_prefix(&base_canon)
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+
+    let mut workspace_rels: Vec<String> = Vec::with_capacity(validated_rels.len());
+    let mut escaped: Vec<String> = Vec::new();
+    for rel in &validated_rels {
+        let p = Path::new(rel);
+        let mut clean = PathBuf::new();
+        let mut unsafe_rel = p.is_absolute();
+        for comp in p.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(seg) => clean.push(seg),
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    unsafe_rel = true;
+                    break;
+                }
+            }
+        }
+        if unsafe_rel || clean.as_os_str().is_empty() {
+            escaped.push(rel.clone());
+            continue;
+        }
+        if let Some(prefix) = &ws_prefix {
+            match clean.strip_prefix(prefix) {
+                Ok(sub) if !sub.as_os_str().is_empty() => {
+                    let norm = sub.to_string_lossy().replace('\\', "/");
+                    if !workspace_rels.contains(&norm) {
+                        workspace_rels.push(norm);
+                    }
+                }
+                _ => escaped.push(rel.clone()),
+            }
+        } else {
+            let norm = clean.to_string_lossy().replace('\\', "/");
+            if !workspace_rels.contains(&norm) {
+                workspace_rels.push(norm);
+            }
+        }
+    }
+    if !escaped.is_empty() {
+        bail!(
+            "refusing to apply patch `{}` because it modifies path(s) outside the current workspace: {}",
+            patch_path.display(),
+            escaped.join(", ")
+        );
+    }
+
+    if let Some(rules) = path_rules
+        && !rules.is_empty()
+        && !workspace_rels.is_empty()
+    {
+        let roots = [ws_canon.clone()];
+        let mut blocked_rules: Vec<String> = Vec::new();
+        for rel in &workspace_rels {
+            let target = ws_canon.join(rel);
+            if let Some(rule) = rules.matching_write_protected_rule(&target, &roots) {
+                blocked_rules.push(format!("{rel} (`{rule}`)"));
+            }
+        }
+        if !blocked_rules.is_empty() {
+            bail!(
+                "refusing to apply patch `{}` because it modifies protected/hidden path(s): {}",
+                patch_path.display(),
+                blocked_rules.join(", ")
+            );
+        }
+    }
+
+    Ok(PreparedPatch {
+        patch_path: patch_path.to_path_buf(),
+        patch_bytes,
+        base_root,
+        validated_repo_rels: validated_rels,
+        workspace_rels,
+    })
+}
+
+/// Validates and applies a unified diff patch file to the repository at `root`.
+///
+/// Always tries strict `git apply --check` + `git apply` first. When `allow_three_way` is `true`
+/// and strict application fails (for example when combining multiple parallel `worktree` sub-agent
+/// patches touching nearby lines), falls back to `git apply --3way`.
+pub async fn apply_patch_file_with_options(
+    root: &Path,
+    patch_path: &Path,
+    allow_three_way: bool,
+) -> anyhow::Result<String> {
+    apply_patch_file_with_rules(root, patch_path, allow_three_way, None).await
+}
+
+/// Variant of [`apply_patch_file_with_options`] that also enforces workspace
+/// [`crate::path_rules::PathBoundaryRules`] (`hidden_paths` and `write_protected_paths`) against
+/// every path reported by `git apply --numstat -z`.
+pub async fn apply_patch_file_with_rules(
+    root: &Path,
+    patch_path: &Path,
+    allow_three_way: bool,
+    path_rules: Option<&crate::path_rules::PathBoundaryRules>,
+) -> anyhow::Result<String> {
+    let prepared = prepare_patch_file(root, patch_path, path_rules).await?;
+    apply_prepared_patch(root, &prepared, allow_three_way).await
+}
+
+#[cfg(test)]
+async fn apply_patch_file_with_limit(
+    root: &Path,
+    patch_path: &Path,
+    allow_three_way: bool,
+    max_patch_bytes: usize,
+) -> anyhow::Result<String> {
+    let prepared = prepare_patch_file_with_limit(root, patch_path, None, max_patch_bytes).await?;
+    apply_prepared_patch(root, &prepared, allow_three_way).await
+}
+
+/// Applies an already-validated [`PreparedPatch`] directly from its in-memory bytes via stdin,
+/// closing TOCTOU gaps between validation, checkpoint recording, and `git apply`.
+pub async fn apply_prepared_patch(
+    root: &Path,
+    prepared: &PreparedPatch,
+    allow_three_way: bool,
+) -> anyhow::Result<String> {
+    let patch_path = &prepared.patch_path;
+    let patch_bytes = &prepared.patch_bytes;
+    let base_root = &prepared.base_root;
+    let validated_rels = &prepared.validated_repo_rels;
+
     // Pipe the exact validated in-memory bytes via stdin (`-`) to every `git apply` invocation
     // so the file on disk cannot be swapped between validation and application (closing TOCTOU).
     let check = run_cmd_with_stdin(
@@ -2908,7 +3071,7 @@ async fn apply_patch_file_with_limit(
         &["apply", "--check", "-"],
         root,
         Duration::from_secs(15),
-        &patch_bytes,
+        patch_bytes,
     )
     .await?;
 
@@ -2931,7 +3094,7 @@ async fn apply_patch_file_with_limit(
             &["apply", "-"],
             root,
             Duration::from_secs(15),
-            &patch_bytes,
+            patch_bytes,
         )
         .await?;
         if !apply.status.success() {
@@ -2947,7 +3110,7 @@ async fn apply_patch_file_with_limit(
             &["apply", "--stat", "-"],
             root,
             Duration::from_secs(15),
-            &patch_bytes,
+            patch_bytes,
         )
         .await
         .ok()
@@ -2979,7 +3142,7 @@ async fn apply_patch_file_with_limit(
     let index_path = run_cmd(
         "git",
         &["rev-parse", "--git-path", "index"],
-        &base_root,
+        base_root,
         Duration::from_secs(5),
     )
     .await
@@ -3057,7 +3220,7 @@ async fn apply_patch_file_with_limit(
         &["apply", "--3way", "-"],
         root,
         Duration::from_secs(15),
-        &patch_bytes,
+        patch_bytes,
     )
     .await;
     if let Ok(ref three_way) = three_way_res
@@ -3068,7 +3231,7 @@ async fn apply_patch_file_with_limit(
             &["apply", "--stat", "-"],
             root,
             Duration::from_secs(15),
-            &patch_bytes,
+            patch_bytes,
         )
         .await
         .ok()
@@ -3943,6 +4106,129 @@ diff --git a/note.txt b/note.txt
                 & 0o777;
             assert_eq!(mode, 0o755, "executable mode must be preserved on rollback");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn apply_patch_enforces_subdirectory_containment_path_rules_and_in_memory_toctou_safety()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-patch-rules-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = dir.join("repo");
+        let sub_ws = repo.join("packages/app");
+        let sibling = repo.join("packages/other");
+        std::fs::create_dir_all(sub_ws.join("src")).unwrap();
+        std::fs::create_dir_all(sub_ws.join("tests")).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "core.autocrlf", "false"]);
+        std::fs::write(sub_ws.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+        std::fs::write(sub_ws.join("tests/unit.rs"), "fn t() {}\n").unwrap();
+        std::fs::write(sibling.join("other.txt"), "sibling\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        // 1. Patch modifying sibling directory outside subdirectory workspace `packages/app` MUST be rejected.
+        std::fs::write(sibling.join("other.txt"), "escaped\n").unwrap();
+        let diff_escape = std::process::Command::new("git")
+            .args(["diff"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .stdout;
+        run_git(&["checkout", "--", "."]);
+        let escape_patch = dir.join("escape.patch");
+        std::fs::write(&escape_patch, &diff_escape).unwrap();
+        let err_escape = apply_patch_file_with_options(&sub_ws, &escape_patch, true)
+            .await
+            .expect_err("patch escaping subdirectory workspace must fail");
+        assert!(
+            err_escape
+                .to_string()
+                .contains("outside the current workspace"),
+            "{err_escape:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sibling.join("other.txt")).unwrap(),
+            "sibling\n"
+        );
+
+        // 2. Patch touching a write-protected or hidden path inside workspace MUST be rejected when rules are supplied.
+        std::fs::write(sub_ws.join("tests/unit.rs"), "fn t() { /* modified */ }\n").unwrap();
+        let diff_wp = std::process::Command::new("git")
+            .args(["diff"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .stdout;
+        run_git(&["checkout", "--", "."]);
+        let wp_patch = dir.join("wp.patch");
+        std::fs::write(&wp_patch, &diff_wp).unwrap();
+        let rules = crate::path_rules::PathBoundaryRules::new(
+            vec![".env".into()],
+            vec!["tests/".into()],
+        );
+        let err_wp = apply_patch_file_with_rules(&sub_ws, &wp_patch, true, Some(&rules))
+            .await
+            .expect_err("patch touching write_protected_paths must fail");
+        assert!(
+            err_wp.to_string().contains("protected/hidden path(s)"),
+            "{err_wp:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sub_ws.join("tests/unit.rs")).unwrap(),
+            "fn t() {}\n"
+        );
+
+        // 3. Valid in-workspace patch succeeds via `prepare_patch_file` + `apply_prepared_patch`
+        //    even if the on-disk patch file is swapped with a malicious patch before apply (TOCTOU closed).
+        std::fs::write(sub_ws.join("src/lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+        let diff_ok = std::process::Command::new("git")
+            .args(["diff"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .stdout;
+        run_git(&["checkout", "--", "."]);
+        let ok_patch = dir.join("ok.patch");
+        std::fs::write(&ok_patch, &diff_ok).unwrap();
+
+        let prepared = prepare_patch_file(&sub_ws, &ok_patch, Some(&rules))
+            .await
+            .expect("valid patch should prepare");
+        assert_eq!(prepared.touched_workspace_paths(), &["src/lib.rs".to_string()]);
+        // Swap on-disk patch file with the write-protected patch after prepare!
+        std::fs::write(&ok_patch, &diff_wp).unwrap();
+        apply_prepared_patch(&sub_ws, &prepared, true)
+            .await
+            .expect("prepared patch should apply from validated in-memory bytes");
+        assert_eq!(
+            std::fs::read_to_string(sub_ws.join("src/lib.rs")).unwrap(),
+            "pub fn v() -> u32 { 2 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sub_ws.join("tests/unit.rs")).unwrap(),
+            "fn t() {}\n",
+            "swapped on-disk patch must never be applied"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
