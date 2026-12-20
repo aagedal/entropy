@@ -2357,6 +2357,9 @@ impl Workspace {
                         matched_files.push((resolver.show(&wf.display_path), count));
                     }
                 }
+                if *cancel.borrow() {
+                    return Err("grep cancelled".into());
+                }
                 if matched_files.is_empty() {
                     return Ok(if match_offset > 0 && seen_files > 0 {
                         format!("No more matches for {pattern} after offset {match_offset} ({seen_files} total matching files).")
@@ -2519,6 +2522,9 @@ impl Workspace {
                         break 'files;
                     }
                 }
+            }
+            if *cancel.borrow() {
+                return Err("grep cancelled".into());
             }
             if matches == 0 {
                 return Ok(if match_offset > 0 && seen_matches > 0 {
