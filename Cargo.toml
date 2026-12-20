@@ -3,14 +3,14 @@ resolver = "3"
 members = ["crates/entropy", "crates/entropy-tui"]
 
 [workspace.package]
-version = "0.15.0"
+version = "0.15.1"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
 repository = "https://github.com/aagedal/entropy"
 
 [workspace.dependencies]
-entropy = { version = "0.15.0", path = "crates/entropy" }
+entropy = { version = "0.15.1", path = "crates/entropy" }
 aho-corasick = "1"
 anyhow = "1"
 base64 = "0.22"

@@ -2,6 +2,19 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [0.15.1] - 2026-12-20
+
+### Security, Sandbox & Boundary Hardening
+- **OS sandbox, path boundaries & approval rules**: Hardened Linux Bubblewrap mount ordering (masking nested hidden files and symlinks accurately), Landlock symlink boundary checks (preventing stale Landlock rules across workspace changes), Seatbelt SBPL path escaping, and one-shot `bash:unsandboxed` retry handling; preserved `PathBoundaryRules` across `/review`, `/oracle`, `@mentions`, skill imports, and host `git` invocations; hardened shell parsers, `git diff`/`xargs` approval checks, minimal-mode destructive command guards, streaming secret masking, secret offload redaction, and `/doctor` / `--doctor` checks.
+- **Git checkpoints, rollback & process isolation**: Isolated temporary Git index files (`GIT_INDEX_FILE`) with `core.autocrlf=false`, hardened 3-way rollback and diff filtering, preserved undo snapshots across edge cases, tightened background process and grandchild cleanup on cancellation/exit, and fixed macOS bash 3.2 parameter-expansion escaping alongside Windows clippy/test compatibility.
+
+### Core Engine, Wire, Sub-Agents & Performance
+- **Local-model wire, thinking & recovery reliability**: Fixed `WireProtocol` serde names, hardened Inkling 2 (`<|content_invoke_tool_json|>`) tool-call pairing/extraction and XML argument repair, improved thinking/tool recovery and stream bounding, fixed post-`/clear` compaction and `SessionStart` post-compaction behavior, masked side-chat (`/btw`) secrets, tightened minimal-mode prompt and `bash` tool schema (reducing Step-0 overhead and improving minimal-mode throughput and reliability), and fixed `done_check`, bash promotion, and `grep` cancellation propagation.
+- **Sub-agents, MCP, edits & hot-path speedups**: Prevented nested sub-agent ID collisions and hardened worktree cleanup; deferred MCP/LSP startup where appropriate, preserved pending HTTP MCP connections across reconnects, and fixed MCP discovery registration and retry cancellation; replaced quadratic hashline edit splicing with an `O(N + K)` forward pass and bounded fuzzy edit scans; prevented chat save races; and optimized path-rule matching, stream holdback, commands overlay caching, and async I/O.
+
+### TUI, ACP, RPC & Documentation
+- **TUI hygiene, terminal sequences & protocol fixes**: Sanitized header and popup escape sequences, preserved OSC 7577 resume handling, fixed panic-hook scoping and TTY/secret hygiene, eliminated quadratic Markdown link and stream character scans, removed hot-path clones, bounded clipboard commands, fixed queued prompt flushing, `/stash`, `/clear`, `/btw`, model-refresh wire preservation, RPC quit cancellation and EOF races, ACP async/session-reset handling, and aligned `docs/config.schema.json`, rustdoc, and workflow documentation.
+
 ## [0.15.0] - 2026-12-19
 
 ### Deterministic Boundaries, Core Harness & Wire Upgrades
