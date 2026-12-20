@@ -5056,7 +5056,20 @@ fn list_dir(resolver: &PathResolver, dir: &Path, byte_budget: usize) -> Result<S
     let mut entries: Vec<String> = std::fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", resolver.show(dir)))?
         .flatten()
-        .filter(|e| !resolver.is_hidden(&e.path()))
+        .filter(|e| {
+            let entry_path = e.path();
+            if resolver.is_hidden(&entry_path) {
+                return false;
+            }
+            if !resolver.path_rules.hidden_paths.is_empty()
+                && e.file_type().is_ok_and(|t| t.is_symlink())
+                && let Ok(real) = std::fs::canonicalize(&entry_path)
+                && resolver.is_hidden(&real)
+            {
+                return false;
+            }
+            true
+        })
         .map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             if e.file_type().is_ok_and(|t| t.is_dir()) {

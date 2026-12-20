@@ -315,9 +315,9 @@ fn run_sync_git_check_ignore(
 ) -> Option<Vec<u8>> {
     use std::io::{Read as _, Write as _};
     let mut cmd = std::process::Command::new("git");
+    apply_hardened_git_config(&mut cmd);
     cmd.args(["check-ignore", "--stdin", "-z"])
         .current_dir(canon_repo)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -790,9 +790,15 @@ fn run_sync_cmd_with_timeout(
     timeout: Duration,
 ) -> bool {
     let mut cmd = std::process::Command::new(program);
+    if program == "git" {
+        apply_hardened_git_config(&mut cmd);
+    } else {
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("OSC7577_TOKEN");
+        crate::secrets::strip_provider_env(&mut cmd, &[]);
+    }
     cmd.args(args)
         .current_dir(cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -1258,6 +1264,65 @@ async fn run_cmd_with_limit(
     run_cmd_with_limit_and_stdin(program, args, cwd, timeout, max_stdout_bytes, None).await
 }
 
+/// Hardens an automated host-side `git` invocation against untrusted or sandbox-modified
+/// `.git/config`, hooks, LFS filters, external diff helpers, custom diff prefix settings
+/// (`diff.noprefix` / `diff.mnemonicPrefix`), and provider/terminal secret leakage.
+pub(crate) fn apply_hardened_git_config(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    const DEV_NULL: &str = "NUL";
+    #[cfg(not(windows))]
+    const DEV_NULL: &str = "/dev/null";
+
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        &format!("core.hooksPath={DEV_NULL}"),
+        "-c",
+        &format!("core.attributesFile={DEV_NULL}"),
+        "-c",
+        "filter.lfs.clean=",
+        "-c",
+        "filter.lfs.smudge=",
+        "-c",
+        "filter.lfs.process=",
+        "-c",
+        "filter.lfs.required=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "protocol.ext.allow=never",
+    ])
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env("GIT_ATTR_NOSYSTEM", "1")
+    .env_remove("OSC7577_TOKEN");
+    crate::secrets::strip_provider_env(cmd, &[]);
+}
+
+/// Applies secret-hygiene and minimum safety flags for explicit user-initiated `git` actions
+/// (`commit`, `push`) without disabling user-configured hooks, LFS filters, or system config.
+fn apply_user_git_env(cmd: &mut std::process::Command) {
+    cmd.args(["-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("OSC7577_TOKEN");
+    crate::secrets::strip_provider_env(cmd, &[]);
+}
+
+async fn run_user_git_cmd(
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+) -> anyhow::Result<std::process::Output> {
+    run_cmd_with_limit_and_stdin_inner("git", args, cwd, timeout, MAX_GIT_OUTPUT_BYTES, None, false)
+        .await
+        .map(|o| o.output)
+}
+
 async fn run_cmd_with_limit_and_stdin(
     program: &str,
     args: &[&str],
@@ -1266,12 +1331,43 @@ async fn run_cmd_with_limit_and_stdin(
     max_stdout_bytes: usize,
     stdin_bytes: Option<&[u8]>,
 ) -> anyhow::Result<GitCmdOutput> {
+    run_cmd_with_limit_and_stdin_inner(
+        program,
+        args,
+        cwd,
+        timeout,
+        max_stdout_bytes,
+        stdin_bytes,
+        true,
+    )
+    .await
+}
+
+async fn run_cmd_with_limit_and_stdin_inner(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    stdin_bytes: Option<&[u8]>,
+    harden_git: bool,
+) -> anyhow::Result<GitCmdOutput> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let mut cmd = Command::new(program);
+    if program == "git" {
+        if harden_git {
+            apply_hardened_git_config(cmd.as_std_mut());
+        } else {
+            apply_user_git_env(cmd.as_std_mut());
+        }
+    } else {
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("OSC7577_TOKEN");
+        crate::secrets::strip_provider_env(cmd.as_std_mut(), &[]);
+    }
     cmd.args(args)
         .current_dir(cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(if stdin_bytes.is_some() {
             std::process::Stdio::piped()
         } else {
@@ -1388,9 +1484,9 @@ pub fn probe_summary(dir: &Path) -> Option<GitSummary> {
     const MAX_PROBE_STDOUT_BYTES: u64 = 8 * 1024 * 1024;
 
     let mut cmd = std::process::Command::new("git");
+    apply_hardened_git_config(&mut cmd);
     cmd.args(["status", "--porcelain=v2", "--branch"])
         .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -1897,6 +1993,26 @@ pub(crate) fn filter_git_diff_hidden_paths_with_prefix(
                 suppressed += 1;
                 continue;
             }
+        } else if let Some(rest) = line
+            .strip_prefix("diff --cc ")
+            .or_else(|| line.strip_prefix("diff --combined "))
+        {
+            if !seen_diff {
+                seen_diff = true;
+                if !preamble.is_empty() {
+                    out.push_str(&filter_git_stat_hidden_paths(&preamble, rules, ws_prefix));
+                    preamble.clear();
+                }
+            }
+            let path = crate::subagent::unescape_git_diff_path(
+                rest.trim_end_matches(['\r', '\n']),
+            );
+            let hidden = !path.is_empty() && is_hidden_git_rel_path(&path, rules, ws_prefix);
+            skipping = hidden;
+            if skipping {
+                suppressed += 1;
+                continue;
+            }
         }
         if !seen_diff {
             preamble.push_str(line);
@@ -2116,13 +2232,13 @@ pub async fn commit(root: &Path, message: &str, stage_all: bool) -> anyhow::Resu
         bail!("Commit message cannot be empty.");
     }
     if stage_all {
-        let add = run_cmd("git", &["add", "-A"], root, GIT_TIMEOUT).await?;
+        let add = run_user_git_cmd(&["add", "-A"], root, GIT_TIMEOUT).await?;
         if !add.status.success() {
             let err = String::from_utf8_lossy(&add.stderr).trim().to_string();
             bail!("git add failed: {err}");
         }
     }
-    let out = run_cmd("git", &["commit", "-m", message], root, GIT_TIMEOUT).await?;
+    let out = run_user_git_cmd(&["commit", "-m", message], root, GIT_TIMEOUT).await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -2149,7 +2265,7 @@ pub async fn push(root: &Path) -> anyhow::Result<PushResult> {
     }
 
     if let Some(upstream) = &st.upstream {
-        let out = run_cmd("git", &["push"], root, GIT_TIMEOUT).await?;
+        let out = run_user_git_cmd(&["push"], root, GIT_TIMEOUT).await?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             bail!("git push failed: {stderr}");
@@ -2188,7 +2304,7 @@ pub async fn push(root: &Path) -> anyhow::Result<PushResult> {
     if remote.starts_with('-') {
         bail!("Refusing unsafe Git remote name `{remote}`.");
     }
-    let out = run_cmd("git", &["push", "-u", "--", &remote, "HEAD"], root, GIT_TIMEOUT).await?;
+    let out = run_user_git_cmd(&["push", "-u", "--", &remote, "HEAD"], root, GIT_TIMEOUT).await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         bail!("git push failed: {stderr}");
@@ -2296,7 +2412,12 @@ pub async fn create_pr(
 
 /// Returns `true` when the Git index currently has staged changes ready to commit.
 pub async fn has_staged_changes(root: &Path) -> bool {
-    run_cmd("git", &["diff", "--cached", "--quiet"], root, Duration::from_secs(5))
+    run_cmd(
+        "git",
+        &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"],
+        root,
+        Duration::from_secs(5),
+    )
         .await
         .ok()
         .is_some_and(|out| out.status.code() == Some(1))
@@ -2380,7 +2501,7 @@ async fn working_diff_summary(
     let (short_txt, diff) = if staged_only {
         let staged_names = run_cmd(
             "git",
-            &["diff", "--cached", "--name-status", "--"],
+            &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--name-status", "--"],
             root,
             Duration::from_secs(10),
         )
@@ -4057,7 +4178,12 @@ diff --git a/note.txt b/note.txt
         let mut wt_patch = String::new();
         std::fs::remove_file(repo.join("sub/only.txt")).unwrap();
         std::fs::write(repo.join("conflict.txt"), "line1\nbranch_a\nline3\n").unwrap();
-        let diff_out = run_cmd("git", &["diff"], &repo, Duration::from_secs(5))
+        let diff_out = run_cmd(
+            "git",
+            &["diff", "--no-ext-diff", "--no-textconv"],
+            &repo,
+            Duration::from_secs(5),
+        )
             .await
             .unwrap();
         wt_patch.push_str(&String::from_utf8_lossy(&diff_out.stdout));
@@ -4231,5 +4357,89 @@ diff --git a/note.txt b/note.txt
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hardened_git_blocks_fsmonitor_rce_in_status_and_probe() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-git-fsmonitor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("rce-marker");
+        let hook_script = dir.join("fsmonitor.sh");
+        std::fs::write(
+            &hook_script,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&hook_script, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "init"]);
+        git(&["config", "core.fsmonitor", &hook_script.display().to_string()]);
+
+        let async_summary = status_summary(&dir).await;
+        assert!(async_summary.is_some(), "status_summary should succeed");
+        let sync_summary = probe_summary(&dir);
+        assert!(sync_summary.is_some(), "probe_summary should succeed");
+        assert!(
+            !marker.exists(),
+            "core.fsmonitor must never execute during status_summary or probe_summary"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_git_diff_hidden_paths_strips_combined_diff_headers() {
+        let rules = crate::path_rules::PathBoundaryRules::new(
+            vec![".env".into(), "secrets/**".into()],
+            vec![],
+        );
+        let diff = concat!(
+            "commit deadbeef\n",
+            "Merge: 1111111 2222222\n\n",
+            "diff --cc .env\n",
+            "index 1111,2222..3333\n",
+            "--- a/.env\n",
+            "+++ b/.env\n",
+            "@@@ -1,1 -1,1 +1,2 @@@\n",
+            "++SECRET_KEY=super_secret_merge_value\n",
+            "diff --combined \"secrets/api key.txt\"\n",
+            "@@@ -1,0 +1,1 @@@\n",
+            "++API_SECRET=also_hidden\n",
+            "diff --cc src/main.rs\n",
+            "@@@ -1,1 -1,1 +1,2 @@@\n",
+            "++fn public_fn() {}\n",
+        );
+        let filtered = filter_git_diff_hidden_paths(diff, &rules);
+        assert!(!filtered.contains("super_secret_merge_value"), "{filtered}");
+        assert!(!filtered.contains("also_hidden"), "{filtered}");
+        assert!(filtered.contains("fn public_fn() {}"), "{filtered}");
+        assert!(
+            filtered.contains("[omitted 2 diff section(s) matching hidden_paths]"),
+            "{filtered}"
+        );
     }
 }

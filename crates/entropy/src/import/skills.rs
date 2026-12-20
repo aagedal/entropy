@@ -1475,8 +1475,12 @@ pub async fn discover_skill_imports_from_git(
 
     if let Some(clone_err) = git_clone_err {
         // Fallback for GitHub HTTPS URLs when `git` is missing or blocked: fetch the public
-        // codeload archive tarball over HTTPS (bounded size) and extract safely.
+        // codeload archive tarball over HTTPS (bounded size) and extract safely into a clean dir.
         if let Some((owner, repo)) = extract_github_https_owner_repo(&url) {
+            let _ = tokio::fs::remove_dir_all(&clone_dir).await;
+            tokio::fs::create_dir_all(&clone_dir)
+                .await
+                .with_context(|| format!("recreating {}", clone_dir.display()))?;
             if let Err(tar_err) = download_and_extract_github_tarball(owner, repo, &clone_dir).await {
                 bail!("{clone_err} (tarball fallback also failed: {tar_err:#})");
             }
@@ -1507,51 +1511,267 @@ fn extract_github_https_owner_repo(url: &str) -> Option<(&str, &str)> {
     parse_github_owner_repo(rest)
 }
 
+const MAX_TARBALL_ENTRIES: usize = 10_000;
+const MAX_TAR_LISTING_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TAR_STDERR_BYTES: usize = 64 * 1024;
+
+fn is_allowed_github_archive_redirect(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "codeload.github.com"
+            | "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    )
+}
+
+fn validate_tar_member_listing(listing: &str) -> anyhow::Result<()> {
+    let mut count = 0usize;
+    for raw in listing.lines() {
+        let entry = raw.trim_end_matches('\r');
+        if entry.is_empty() {
+            continue;
+        }
+        count += 1;
+        if count > MAX_TARBALL_ENTRIES {
+            bail!("GitHub archive exceeded maximum entry limit ({MAX_TARBALL_ENTRIES})");
+        }
+        if entry.starts_with('/')
+            || entry.starts_with('\\')
+            || (entry.len() >= 2
+                && entry.as_bytes()[0].is_ascii_alphabetic()
+                && entry.as_bytes()[1] == b':')
+        {
+            bail!("GitHub archive contains unsafe absolute entry `{entry}`");
+        }
+        if entry.split(['/', '\\']).any(|seg| seg == "..") {
+            bail!("GitHub archive contains path traversal entry `{entry}`");
+        }
+    }
+    Ok(())
+}
+
+async fn run_bounded_tar_cmd(
+    args: &[std::ffi::OsString],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> anyhow::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>, bool)> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut cmd = tokio::process::Command::new("tar");
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .env_remove("OSC7577_TOKEN")
+        .kill_on_drop(true);
+    crate::secrets::strip_provider_env(cmd.as_std_mut(), &[]);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = crate::tools::spawn_tokio_command(&mut cmd)
+        .context("failed to run `tar` to extract GitHub archive")?;
+
+    struct PgKillGuard(Option<u32>);
+    impl Drop for PgKillGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                crate::tools::kill_process_group(Some(pid));
+            }
+        }
+    }
+    let mut pg_guard = PgKillGuard(child.id());
+
+    let stdout = child.stdout.take().expect("piped");
+    let stderr = child.stderr.take().expect("piped");
+
+    let run = async {
+        let read_out = |mut pipe: tokio::process::ChildStdout| async move {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let mut truncated = false;
+            loop {
+                let n = pipe.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                let rem = max_stdout_bytes.saturating_sub(buf.len());
+                if rem > 0 {
+                    let take = n.min(rem);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Ok::<(Vec<u8>, bool), std::io::Error>((buf, truncated))
+        };
+        let read_err = |mut pipe: tokio::process::ChildStderr| async move {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = pipe.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                let rem = MAX_TAR_STDERR_BYTES.saturating_sub(buf.len());
+                if rem > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(rem)]);
+                }
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let child_ref = &mut child;
+        let pg_ref = &mut pg_guard;
+        let (out_res, err_res) = tokio::join!(read_out(stdout), read_err(stderr));
+        let status = child_ref.wait().await.context("waiting for `tar`")?;
+        pg_ref.0 = None;
+        let (out_bytes, truncated) = out_res.unwrap_or_default();
+        let err_bytes = err_res.unwrap_or_default();
+        Ok::<_, anyhow::Error>((status, out_bytes, err_bytes, truncated))
+    };
+
+    match tokio::time::timeout(timeout, run).await {
+        Ok(res) => res,
+        Err(_) => {
+            crate::tools::kill_process_group_async(pg_guard.0.take()).await;
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+            bail!("`tar` timed out while processing GitHub archive");
+        }
+    }
+}
+
 async fn download_and_extract_github_tarball(
     owner: &str,
     repo: &str,
     dest_dir: &Path,
 ) -> anyhow::Result<()> {
     use futures_util::StreamExt as _;
+    use std::ffi::OsString;
     const MAX_TARBALL_BYTES: usize = 50 * 1024 * 1024;
     let tarball_url = format!("https://codeload.github.com/{owner}/{repo}/tar.gz/HEAD");
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many HTTP redirects while downloading GitHub archive");
+        }
+        if !is_allowed_github_archive_redirect(attempt.url()) {
+            let target = attempt.url().to_string();
+            return attempt.error(format!(
+                "refusing redirect to disallowed host/scheme while downloading GitHub archive: {target}"
+            ));
+        }
+        attempt.follow()
+    });
     let client = reqwest::Client::builder()
         .timeout(GIT_CLONE_TIMEOUT)
+        .redirect(redirect_policy)
         .user_agent(format!("entropy/{}", crate::update::CURRENT_VERSION))
         .build()?;
     let resp = client.get(&tarball_url).send().await?;
     if !resp.status().is_success() {
         bail!("HTTP {} from {tarball_url}", resp.status());
     }
+    if let Some(len) = resp.content_length()
+        && len > MAX_TARBALL_BYTES as u64
+    {
+        bail!(
+            "GitHub archive exceeded {} MiB limit",
+            MAX_TARBALL_BYTES / (1024 * 1024)
+        );
+    }
     let mut bytes = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         if bytes.len().saturating_add(chunk.len()) > MAX_TARBALL_BYTES {
-            bail!("GitHub archive exceeded {} MiB limit", MAX_TARBALL_BYTES / (1024 * 1024));
+            bail!(
+                "GitHub archive exceeded {} MiB limit",
+                MAX_TARBALL_BYTES / (1024 * 1024)
+            );
         }
         bytes.extend_from_slice(&chunk);
     }
 
     let tar_path = dest_dir.join(".entropy-archive.tar.gz");
     tokio::fs::write(&tar_path, &bytes).await?;
-    let extract_res = tokio::process::Command::new("tar")
-        .args(["-xzf"])
-        .arg(&tar_path)
-        .arg("-C")
-        .arg(dest_dir)
-        .arg("--strip-components=1")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .await;
+
+    let list_args = vec![OsString::from("-tzf"), tar_path.as_os_str().to_os_string()];
+    let list_res = run_bounded_tar_cmd(&list_args, GIT_CLONE_TIMEOUT, MAX_TAR_LISTING_BYTES).await;
+    let (list_status, list_stdout, list_stderr, list_truncated) = match list_res {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&tar_path).await;
+            return Err(err);
+        }
+    };
+    if !list_status.success() {
+        let _ = tokio::fs::remove_file(&tar_path).await;
+        bail!(
+            "`tar` listing failed: {}",
+            String::from_utf8_lossy(&list_stderr).trim()
+        );
+    }
+    if list_truncated {
+        let _ = tokio::fs::remove_file(&tar_path).await;
+        bail!("GitHub archive member listing exceeded size limit");
+    }
+    if let Err(err) = validate_tar_member_listing(&String::from_utf8_lossy(&list_stdout)) {
+        let _ = tokio::fs::remove_file(&tar_path).await;
+        return Err(err);
+    }
+
+    let build_extract_args = |with_safe_flags: bool| {
+        let mut args = vec![
+            OsString::from("-xzf"),
+            tar_path.as_os_str().to_os_string(),
+            OsString::from("-C"),
+            dest_dir.as_os_str().to_os_string(),
+            OsString::from("--strip-components=1"),
+        ];
+        if with_safe_flags {
+            args.push(OsString::from("--no-same-owner"));
+            args.push(OsString::from("--no-same-permissions"));
+        }
+        args
+    };
+
+    #[cfg(unix)]
+    let extract_res = {
+        let first = run_bounded_tar_cmd(&build_extract_args(true), GIT_CLONE_TIMEOUT, 0).await;
+        match first {
+            Ok((status, _, stderr, _)) if !status.success() => {
+                let stderr_lower = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
+                if stderr_lower.contains("unrecognized option")
+                    || stderr_lower.contains("unknown option")
+                    || stderr_lower.contains("illegal option")
+                {
+                    run_bounded_tar_cmd(&build_extract_args(false), GIT_CLONE_TIMEOUT, 0).await
+                } else {
+                    Ok((status, Vec::new(), stderr, false))
+                }
+            }
+            other => other,
+        }
+    };
+    #[cfg(not(unix))]
+    let extract_res =
+        run_bounded_tar_cmd(&build_extract_args(false), GIT_CLONE_TIMEOUT, 0).await;
+
     let _ = tokio::fs::remove_file(&tar_path).await;
-    let out = extract_res.context("failed to run `tar` to extract GitHub archive")?;
-    if !out.status.success() {
+    let (status, _, stderr, _) = extract_res?;
+    if !status.success() {
         bail!(
             "`tar` extraction failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&stderr).trim()
         );
     }
     Ok(())
@@ -3794,5 +4014,26 @@ mod tests {
         filter_skill_imports(&mut report, &["!!!".to_string()]);
         assert!(report.skills.is_empty());
         assert!(!report.warnings.is_empty());
+    }
+
+    #[test]
+    fn github_archive_redirect_policy_and_tar_listing_validation() {
+        let ok_codeload =
+            reqwest::Url::parse("https://codeload.github.com/org/repo/tar.gz/HEAD").unwrap();
+        let ok_objects =
+            reqwest::Url::parse("https://objects.githubusercontent.com/archive.tar.gz").unwrap();
+        let bad_http =
+            reqwest::Url::parse("http://codeload.github.com/org/repo/tar.gz/HEAD").unwrap();
+        let bad_host = reqwest::Url::parse("https://evil.example/archive.tar.gz").unwrap();
+
+        assert!(is_allowed_github_archive_redirect(&ok_codeload));
+        assert!(is_allowed_github_archive_redirect(&ok_objects));
+        assert!(!is_allowed_github_archive_redirect(&bad_http));
+        assert!(!is_allowed_github_archive_redirect(&bad_host));
+
+        assert!(validate_tar_member_listing("repo-main/\nrepo-main/skills/foo/SKILL.md\n").is_ok());
+        assert!(validate_tar_member_listing("/etc/passwd\n").is_err());
+        assert!(validate_tar_member_listing("repo-main/../../outside.txt\n").is_err());
+        assert!(validate_tar_member_listing("C:\\Windows\\evil.dll\n").is_err());
     }
 }
