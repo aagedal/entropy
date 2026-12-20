@@ -450,15 +450,12 @@ impl AppState {
                             sub.live_text = Some(capped);
                             sub.live_stream_started_at.get_or_insert_with(Instant::now);
                         }
-                        let content_chars = sub
-                            .live_text
-                            .as_deref()
-                            .map_or(0, |t| t.chars().count());
-                        let thinking_chars = sub
-                            .live_thinking
-                            .as_deref()
-                            .map_or(0, |t| t.chars().count());
-                        sub.live_stream_chars = content_chars.saturating_add(thinking_chars);
+                        // Use O(1) UTF-8 byte lengths (avoids O(N^2) char recounting across up to
+                        // 128 KiB on every streaming tick; `live_stream_chars` is only used for
+                        // `~bytes / 4` live token/throughput estimates).
+                        let content_len = sub.live_text.as_deref().map_or(0, str::len);
+                        let thinking_len = sub.live_thinking.as_deref().map_or(0, str::len);
+                        sub.live_stream_chars = content_len.saturating_add(thinking_len);
                         if sub.live_stream_chars == 0 {
                             sub.live_stream_started_at = None;
                         }
@@ -485,15 +482,9 @@ impl AppState {
                             sub.live_thinking = Some(capped);
                             sub.live_stream_started_at.get_or_insert_with(Instant::now);
                         }
-                        let thinking_chars = sub
-                            .live_thinking
-                            .as_deref()
-                            .map_or(0, |t| t.chars().count());
-                        let content_chars = sub
-                            .live_text
-                            .as_deref()
-                            .map_or(0, |t| t.chars().count());
-                        sub.live_stream_chars = content_chars.saturating_add(thinking_chars);
+                        let thinking_len = sub.live_thinking.as_deref().map_or(0, str::len);
+                        let content_len = sub.live_text.as_deref().map_or(0, str::len);
+                        sub.live_stream_chars = content_len.saturating_add(thinking_len);
                         if sub.live_stream_chars == 0 {
                             sub.live_stream_started_at = None;
                         }

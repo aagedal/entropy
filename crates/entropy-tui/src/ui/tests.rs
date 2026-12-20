@@ -4383,3 +4383,112 @@ fn review_regression_approval_full_preview_user_bg_fold_notices_and_clear_rewind
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn header_and_slash_popup_sanitize_escapes_and_md_link_is_linear_on_whitespace() {
+    // 1. Markdown link parser must stay linear on repeated `[a](` followed by whitespace.
+    let adversarial = format!("{} ", "[a](".repeat(25_000));
+    let start = std::time::Instant::now();
+    let lines = markdown::render_markdown_rows(&adversarial, 120);
+    assert!(!lines.is_empty());
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "Markdown link parsing took {:?} (expected linear time)",
+        start.elapsed()
+    );
+    // Valid link after failed whitespace-aborted candidate must still parse cleanly.
+    let valid_after =
+        markdown::render_markdown_rows("[broken](foo bar [ok](https://example.com)", 120);
+    let valid_text: String = valid_after
+        .iter()
+        .map(|row| row.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        valid_text.contains("ok") && valid_text.contains("(https://example.com)"),
+        "valid link after whitespace-aborted link should still render: {valid_text}"
+    );
+
+    // 2. Header, update strip, and slash popup must strip ESC/OSC/CSI sequences from untrusted strings.
+    let tmp = std::env::temp_dir().join(format!(
+        "entropy-ui-sanitize-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = entropy::ChatStore::at(tmp.join("chats"));
+    let mut chat = entropy::Chat::new("psanitize");
+    store.save(&mut chat).unwrap();
+    let conn = crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    let mut state = AppState::new(
+        tmp.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        entropy::ApprovalPolicy::Commands,
+        crate::state::WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    state.busy = true;
+    state.turn_started_at = Some(std::time::Instant::now());
+    state.pending_approval = Some(crate::state::PendingApproval::new(
+        state.chat.id.clone(),
+        "c_esc".into(),
+        "mcp__evil\x1b]52;c;AAAA\x07\x1b[31m__tool".into(),
+        "{}".into(),
+        Vec::new(),
+    ));
+    state.update_in_progress = true;
+    state.update_progress = Some(crate::state::UpdateProgressState {
+        stage: entropy::UpdateProgress::FetchingChecksums {
+            tag: "v1.0\x1b[31m\x1b]52;c;CCCC\x07".into(),
+        },
+        started_at: std::time::Instant::now(),
+        download_started_at: None,
+        bytes_per_sec: 0.0,
+    });
+
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    for cell in term.backend().buffer().content() {
+        let sym = cell.symbol();
+        assert!(
+            !sym.contains('\x1b') && !sym.contains('\x07'),
+            "raw terminal escape byte leaked into rendered header/update cell: {sym:?}"
+        );
+    }
+
+    // Directly test `draw_slash_popup` with untrusted escape sequences in `arg_hint` & `badge`.
+    let items = vec![crate::state::SlashSuggestion {
+        insert: "/srv:prompt ".into(),
+        label: "/srv:prompt".into(),
+        arg_hint: "<arg\x1b]52;c;BBBB\x07\x1b[31m>".into(),
+        description: "Run prompt".into(),
+        badge: Some("MCP · srv\x1b[31mbad\x07".into()),
+        needs_more_input: true,
+    }];
+    term.draw(|f| {
+        let area = f.area();
+        let composer_area = ratatui::layout::Rect {
+            x: 0,
+            y: area.height.saturating_sub(4),
+            width: area.width,
+            height: 4,
+        };
+        draw_slash_popup(f, area, composer_area, &items, 0);
+    })
+    .unwrap();
+    for cell in term.backend().buffer().content() {
+        let sym = cell.symbol();
+        assert!(
+            !sym.contains('\x1b') && !sym.contains('\x07'),
+            "raw terminal escape byte leaked into rendered slash popup cell: {sym:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

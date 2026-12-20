@@ -786,7 +786,7 @@ pub(super) fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec
     };
 
     let mut code_delim_len = 0usize;
-    let mut failed_link_paren_eof = false;
+    let mut no_link_paren_before = 0usize;
 
     while i < len {
         let ch = chars[i];
@@ -831,7 +831,7 @@ pub(super) fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec
             // Markdown link: `[label](url)` (with furthest-failed `)` bound to guarantee O(L))
             if ch == '['
                 && let Some((label, url, next_i)) =
-                    try_parse_md_link(&chars, i, &mut failed_link_paren_eof)
+                    try_parse_md_link(&chars, i, &mut no_link_paren_before)
             {
                 flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
                 spans.push(Span::styled(
@@ -928,11 +928,8 @@ pub(super) fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec
 fn try_parse_md_link(
     chars: &[char],
     start: usize,
-    failed_paren_eof: &mut bool,
+    no_paren_before: &mut usize,
 ) -> Option<(String, String, usize)> {
-    if *failed_paren_eof {
-        return None;
-    }
     let mut j = start + 1;
     while j < chars.len() && chars[j] != ']' {
         if chars[j] == '[' || chars[j] == '\n' {
@@ -943,20 +940,27 @@ fn try_parse_md_link(
     if j >= chars.len() || j == start + 1 || j + 1 >= chars.len() || chars[j + 1] != '(' {
         return None;
     }
-    let mut k = j + 2;
+    let url_start = j + 2;
+    if url_start < *no_paren_before {
+        // An earlier scan already proved there is no `)` between `url_start` and the
+        // whitespace/EOF at `*no_paren_before`, so this candidate cannot succeed either.
+        return None;
+    }
+    let mut k = url_start;
     while k < chars.len() && chars[k] != ')' {
         if chars[k].is_whitespace() {
+            *no_paren_before = (*no_paren_before).max(k);
             return None;
         }
         k += 1;
     }
     if k >= chars.len() {
         // Reached end of line without any `)`; no subsequent `[` on this line can find a `)` either.
-        *failed_paren_eof = true;
+        *no_paren_before = chars.len();
         return None;
     }
     let label: String = chars[start + 1..j].iter().collect();
-    let url: String = chars[j + 2..k].iter().collect();
+    let url: String = chars[url_start..k].iter().collect();
     Some((label, url, k + 1))
 }
 
