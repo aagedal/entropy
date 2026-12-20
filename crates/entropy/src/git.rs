@@ -2882,7 +2882,7 @@ impl PreparedPatch {
 }
 
 /// Reads and validates a unified diff patch file once into memory:
-/// - Rejects symlink patch files and enforces [`MAX_PATCH_BYTES`].
+/// - Rejects symlink patch files and enforces the hard patch size limit (`MAX_PATCH_BYTES`).
 /// - Inspects authoritative touched paths via `git apply --numstat -z` and rejects symlink entries
 ///   (mode `120000` or existing worktree/index symlinks).
 /// - Enforces subdirectory containment when `root` is a subdirectory of the Git repository.
