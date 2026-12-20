@@ -418,6 +418,7 @@ fn detect_goal_marker(text: &str) -> GoalMarker {
 struct TurnRecoveryState {
     last_reported_prompt_tokens: Option<u64>,
     truncation_recovered: bool,
+    thinking_only_recovered: bool,
     repetition_recovered: bool,
     intent_nudges: usize,
     malformed_tool_nudges: usize,
@@ -431,6 +432,7 @@ impl TurnRecoveryState {
         Self {
             last_reported_prompt_tokens: None,
             truncation_recovered: false,
+            thinking_only_recovered: false,
             repetition_recovered: false,
             intent_nudges: 0,
             malformed_tool_nudges: 0,
@@ -451,6 +453,7 @@ impl TurnRecoveryState {
             self.last_reported_prompt_tokens = None;
         }
         self.truncation_recovered = false;
+        self.thinking_only_recovered = false;
         self.repetition_recovered = false;
         self.intent_nudges = 0;
         self.malformed_tool_nudges = 0;
@@ -1795,15 +1798,14 @@ async fn run_turn_inner(
                 chat: chat.id.clone(),
                 text: format!("Provider blocked or refused the response ({reason})."),
             });
-        } else if let Some(crate::engine::StopReason::Other(r)) = &reply.stop_reason
-            && matches!(
-                r.trim().to_ascii_lowercase().as_str(),
-                "malformed_function_call" | "unexpected_tool_call"
-            )
-        {
+        } else if reply.is_malformed_tool_call_stop() {
+            let reason = match &reply.stop_reason {
+                Some(crate::engine::StopReason::Other(r)) => r.trim(),
+                _ => "malformed_function_call",
+            };
             sink.emit(HarnessEvent::Notice {
                 chat: chat.id.clone(),
-                text: format!("Provider stopped due to tool-call syntax error ({}).", r.trim()),
+                text: format!("Provider stopped due to tool-call syntax error ({reason})."),
             });
         }
 
@@ -2003,13 +2005,19 @@ async fn run_turn_inner(
                 && !reply.is_refusal()
                 && !cut_thought
                 && step + 2 < effective_max_steps
-                && contains_unparsed_tool_call(&reply.content, &tool_names)
+                && (reply.is_malformed_tool_call_stop()
+                    || contains_unparsed_tool_call(&reply.content, &tool_names))
             {
                 recovery.malformed_tool_nudges += 1;
                 sink.emit(HarnessEvent::Notice {
                     chat: chat.id.clone(),
-                    text: "Model emitted an unparsed/malformed tool call as plain text; nudging it to invoke the tool properly…"
-                        .to_string(),
+                    text: if reply.is_malformed_tool_call_stop() {
+                        "Provider reported a malformed tool call; nudging the model to retry cleanly…"
+                            .to_string()
+                    } else {
+                        "Model emitted an unparsed/malformed tool call as plain text; nudging it to invoke the tool properly…"
+                            .to_string()
+                    },
                 });
                 append_and_save(
                     sessions,
@@ -2017,6 +2025,39 @@ async fn run_turn_inner(
                     &cfg.store,
                     chat,
                     json!({ "role": "user", "content": MALFORMED_TOOL_CALL_NUDGE }),
+                )
+                .await?;
+                if wire == crate::WireProtocol::OpenAiCompletions {
+                    recovery.last_reported_prompt_tokens = None;
+                }
+                continue;
+            }
+            // Local thinking models occasionally close `</think>` and immediately emit EOS with
+            // empty visible content and no tool calls. Recover once directly from the thought.
+            if reply.is_thinking_only_stop()
+                && !recovery.thinking_only_recovered
+                && !*stopped.borrow()
+                && step + 1 < effective_max_steps
+            {
+                recovery.thinking_only_recovered = true;
+                next_step_effort_override = recovery_effort_override(
+                    wire,
+                    &cfg.endpoint.model,
+                    cfg.endpoint.reasoning_effort,
+                    true,
+                );
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: "Model ended after reasoning without visible output; nudging it to act or reply…"
+                        .to_string(),
+                });
+                let prompt = build_cut_thought_recovery_prompt(&reply.reasoning);
+                append_and_save(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg.store,
+                    chat,
+                    json!({ "role": "user", "content": prompt }),
                 )
                 .await?;
                 if wire == crate::WireProtocol::OpenAiCompletions {
@@ -3845,6 +3886,7 @@ mod tests {
         let mut recovery = TurnRecoveryState {
             last_reported_prompt_tokens: Some(42_000),
             truncation_recovered: true,
+            thinking_only_recovered: true,
             repetition_recovered: true,
             intent_nudges: 1,
             malformed_tool_nudges: 2,
@@ -3855,6 +3897,7 @@ mod tests {
         recovery.reset_on_user_input(WireProtocol::AnthropicMessages, &mut guard);
         assert_eq!(recovery.last_reported_prompt_tokens, Some(42_000));
         assert!(!recovery.truncation_recovered);
+        assert!(!recovery.thinking_only_recovered);
         assert!(!recovery.repetition_recovered);
         assert_eq!(recovery.intent_nudges, 0);
         assert_eq!(recovery.malformed_tool_nudges, 0);

@@ -616,8 +616,9 @@ pub async fn distill_project_memory(
     workspace_root: &Path,
     focus: Option<&str>,
 ) -> anyhow::Result<LearnMemoryResult> {
+    let clear_start = chat.clear_before_index.unwrap_or(0).min(chat.messages.len());
     anyhow::ensure!(
-        !chat.messages.is_empty(),
+        clear_start < chat.messages.len(),
         "conversation is empty — nothing to learn yet"
     );
 
@@ -633,7 +634,7 @@ pub async fn distill_project_memory(
     );
 
     let mut transcript = String::new();
-    let start = chat.messages.len().saturating_sub(24);
+    let start = chat.messages.len().saturating_sub(24).max(clear_start);
     for msg in &chat.messages[start..] {
         let role = msg["role"].as_str().unwrap_or("");
         let text = match &msg["content"] {
@@ -1613,6 +1614,32 @@ mod tests {
         cfg.include_global_memory = false;
         let bd_no_global = build_breakdown(&cfg);
         assert!(!bd_no_global.memory.contains("Prefer ripgrep"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn distill_project_memory_rejects_cleared_chat_history() {
+        let root = std::env::temp_dir().join(format!(
+            "entropy-learn-clear-{}-{}",
+            std::process::id(),
+            crate::chat::now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut chat = crate::chat::Chat::new("p1");
+        chat.messages
+            .push(serde_json::json!({ "role": "user", "content": "old message" }));
+        chat.clear_context();
+
+        let ep = crate::ModelEndpoint::new("http://127.0.0.1:1/v1/chat/completions", "", "m", 8192);
+        let err = distill_project_memory(&ep, &chat, &root, None)
+            .await
+            .expect_err("cleared chat with no new messages must be treated as empty");
+        assert!(
+            err.to_string().contains("conversation is empty"),
+            "unexpected error: {err:#}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

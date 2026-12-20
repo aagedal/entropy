@@ -3946,3 +3946,78 @@ async fn session_start_hook_does_not_refire_after_compaction_but_fires_after_cle
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn normalize_inline_thinking_splits_prompt_prefilled_closing_tag_without_false_positives() {
+    // Qwen3/Qwen4/DeepSeek templates pre-fill `<think>\n` in the prompt so servers without a
+    // reasoning parser emit `reasoning...\n</think>\nanswer`.
+    let mut reply = StreamReply {
+        content: "Checking the files first.\n</think>\n\nThe answer is 42.".into(),
+        ..Default::default()
+    };
+    normalize_inline_thinking(&mut reply);
+    assert_eq!(reply.reasoning, "Checking the files first.");
+    assert_eq!(reply.content, "The answer is 42.");
+
+    // Must not false-positive when `</think>` is discussed inside inline code, fenced code, quotes,
+    // or mid-sentence prose.
+    for safe in [
+        "Use `</think>` to end reasoning.\n",
+        "```xml\n</think>\n```\nDone.",
+        "The </think> tag closes reasoning.",
+        "The closing tag is \"</think>\"\n",
+        "Example: <think>hello</think> in the middle.",
+    ] {
+        let mut r = StreamReply {
+            content: safe.into(),
+            ..Default::default()
+        };
+        normalize_inline_thinking(&mut r);
+        assert!(r.reasoning.is_empty(), "unexpected split on {safe:?}");
+        assert_eq!(r.content, safe);
+    }
+}
+
+#[test]
+fn sse_empty_reasoning_content_does_not_shadow_reasoning_field() {
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    let payload = format!(
+        "data: {}",
+        json!({
+            "choices": [{
+                "delta": {
+                    "reasoning_content": "",
+                    "reasoning": "step one"
+                }
+            }]
+        })
+    );
+    crate::engine::sse::consume_sse_event(payload.as_bytes(), &mut reply, &mut calls).unwrap();
+    assert_eq!(reply.reasoning, "step one");
+}
+
+#[test]
+fn stream_reply_detects_thinking_only_and_malformed_tool_call_stops() {
+    let thinking_only = StreamReply {
+        reasoning: "I should read Cargo.toml next.".into(),
+        stop_reason: Some(StopReason::Stop),
+        ..Default::default()
+    };
+    assert!(thinking_only.is_thinking_only_stop());
+    assert!(!thinking_only.is_cut_mid_thought());
+
+    let truncated_thought = StreamReply {
+        reasoning: "cut off".into(),
+        stop_reason: Some(StopReason::Length),
+        ..Default::default()
+    };
+    assert!(!truncated_thought.is_thinking_only_stop());
+    assert!(truncated_thought.is_cut_mid_thought());
+
+    let malformed = StreamReply {
+        stop_reason: Some(StopReason::Other("MALFORMED_FUNCTION_CALL".into())),
+        ..Default::default()
+    };
+    assert!(malformed.is_malformed_tool_call_stop());
+}
