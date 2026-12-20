@@ -258,8 +258,16 @@ where
         };
     }
 
-    let mut mcp_active_configs =
-        crate::filter_allowed_mcp_servers(&cfg.config.mcp, cfg.capabilities, cfg.sandbox);
+    let initial_minimal = cfg
+        .config
+        .effective_minimal_context_for_active_profile(cfg.connection.profile.as_deref())
+        && cfg.capabilities.bash
+        && cfg.capabilities.edits;
+    let mut mcp_active_configs = if initial_minimal {
+        std::collections::BTreeMap::new()
+    } else {
+        crate::filter_allowed_mcp_servers(&cfg.config.mcp, cfg.capabilities, cfg.sandbox)
+    };
     let mut mcp_manager = if !mcp_active_configs.is_empty() {
         Some(Arc::new(
             McpManager::connect_all(&mcp_active_configs, &cfg.workspace_root).await,
@@ -269,7 +277,9 @@ where
     };
     let mut mcp_pending: Option<Arc<entropy::PendingMcpProvider>> = None;
     let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
-    let lsp_manager = if lsp_auto || !cfg.config.lsp.is_empty() {
+    let lsp_manager = if initial_minimal {
+        None
+    } else if lsp_auto || !cfg.config.lsp.is_empty() {
         let mgr = LspManager::new(&cfg.workspace_root, cfg.config.lsp.clone(), lsp_auto);
         mgr.is_active().then(|| Arc::new(mgr))
     } else {
@@ -398,11 +408,6 @@ where
         }
     });
 
-    let initial_minimal = cfg
-        .config
-        .effective_minimal_context_for_active_profile(cfg.connection.profile.as_deref())
-        && cfg.capabilities.bash
-        && cfg.capabilities.edits;
     // Emit startup handshake.
     write_json_line(
         &writer,
@@ -883,6 +888,18 @@ where
                             discovered_skills
                         };
                         prompt_cfg.minimal_context = minimal_context;
+                        if minimal_context && !cfg.sandbox.is_enabled() {
+                            prompt_cfg.environment_note = None;
+                        }
+                        prompt_cfg.idle_background_secs = cfg
+                            .config
+                            .effective_idle_background_timeout_for_mode(minimal_context)
+                            .map(|d| d.as_secs());
+                        prompt_cfg.foreground_background_secs = cfg
+                            .config
+                            .effective_foreground_background_timeout_for_mode(minimal_context)
+                            .map(|d| d.as_secs());
+                        prompt_cfg.resource_meter = cfg.config.resource_meter_enabled();
                         prompt_cfg.goal = chat.goal.clone();
                         prompt_cfg.trust_project_prompts = cfg.workspace_trusted;
                         prompt_cfg.model =
@@ -2064,7 +2081,16 @@ fn sync_rpc_mcp_manager(
     mcp_sync_gen: &Arc<AtomicU64>,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
 ) {
-    let next = crate::filter_allowed_mcp_servers(&cfg.config.mcp, cfg.capabilities, cfg.sandbox);
+    let minimal_context = cfg
+        .config
+        .effective_minimal_context_for_active_profile(cfg.connection.profile.as_deref())
+        && cfg.capabilities.bash
+        && cfg.capabilities.edits;
+    let next = if minimal_context {
+        std::collections::BTreeMap::new()
+    } else {
+        crate::filter_allowed_mcp_servers(&cfg.config.mcp, cfg.capabilities, cfg.sandbox)
+    };
     if next == *active_configs {
         return;
     }

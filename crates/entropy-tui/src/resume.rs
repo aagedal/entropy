@@ -79,12 +79,14 @@ pub fn format_osc7577(token: &str, command: &str) -> String {
 }
 
 /// Builds a shell-safe `entropy --session ...` resume command for the active TUI session.
+#[allow(clippy::too_many_arguments)]
 pub fn build_resume_command(
     session_id: &str,
     workspace_root: &Path,
     chats_dir: Option<&Path>,
     profile: Option<&str>,
     plan_mode: bool,
+    minimal_context: bool,
     sandbox: SandboxMode,
     persistent_shell: bool,
 ) -> String {
@@ -100,6 +102,8 @@ pub fn build_resume_command(
     }
     if plan_mode {
         parts.push("--plan".into());
+    } else if minimal_context {
+        parts.push("--minimal".into());
     }
     if sandbox.is_enabled() {
         parts.push(format!("--sandbox={}", sandbox.config_value()));
@@ -184,6 +188,7 @@ mod tests {
             None,
             Some("claude"),
             true,
+            false,
             SandboxMode::Workspace,
             true,
         );
@@ -198,12 +203,28 @@ mod tests {
             "entropy --session=chat-42 --profile=claude --plan --sandbox=workspace --persistent-shell \"/Users/dev/my repo\""
         );
 
+        let minimal_cmd = build_resume_command(
+            "chat-43",
+            Path::new("/tmp/repo"),
+            None,
+            None,
+            false,
+            true,
+            SandboxMode::Workspace,
+            false,
+        );
+        assert!(
+            minimal_cmd.contains("--minimal") && !minimal_cmd.contains("--plan"),
+            "{minimal_cmd}"
+        );
+
         // Leading `-` profile and chats-dir values stay bound via `=` so clap never treats them as flags.
         let dash_cmd = build_resume_command(
             "chat-1",
             Path::new("-ws"),
             Some(Path::new("-chats")),
             Some("-local"),
+            false,
             false,
             SandboxMode::Off,
             false,

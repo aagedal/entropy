@@ -1135,17 +1135,20 @@ pub(crate) fn build_turn_config_with_host(
         .then(|| shell_runner.clone());
 
     let minimal_context = host.minimal_context && capabilities.bash && capabilities.edits;
+    let effective_idle_bg =
+        config.effective_idle_background_timeout_for_mode(non_interactive || minimal_context);
+    let effective_fg_bg =
+        config.effective_foreground_background_timeout_for_mode(non_interactive || minimal_context);
     let mut prompt_cfg = PromptConfig::local(project_name, workspace_root.clone(), shell_label.clone());
     if sandbox.is_enabled() {
         prompt_cfg.internet = sandbox.allows_network();
         prompt_cfg.environment_note = Some(format!(
-            "Environment: commands run in an OS sandbox (writes confined to workspace + temp, credentials blocked; internet {}).",
+            "Environment: OS sandbox (workspace + temp writable, credentials blocked; internet {}).",
             if sandbox.allows_network() { "on" } else { "off" }
         ));
     } else if minimal_context {
-        prompt_cfg.environment_note = Some(format!(
-            "Environment: commands run locally in {shell_label} inside the project folder; catastrophic destructive commands are blocked."
-        ));
+        // Use `prompt.rs`'s compact minimal environment line instead of repeating the folder path.
+        prompt_cfg.environment_note = None;
     }
     prompt_cfg.commands = capabilities.bash;
     prompt_cfg.edits = capabilities.edits;
@@ -1159,6 +1162,9 @@ pub(crate) fn build_turn_config_with_host(
     prompt_cfg.goal = host.goal;
     prompt_cfg.model = (!connection.model.is_empty()).then(|| connection.model.clone());
     prompt_cfg.minimal_context = minimal_context;
+    prompt_cfg.idle_background_secs = effective_idle_bg.map(|d| d.as_secs());
+    prompt_cfg.foreground_background_secs = effective_fg_bg.map(|d| d.as_secs());
+    prompt_cfg.resource_meter = config.resource_meter_enabled();
 
     let endpoint = connection.endpoint();
     let runtime_profile = entropy::RuntimeProfile::detect(&endpoint);
@@ -1169,11 +1175,13 @@ pub(crate) fn build_turn_config_with_host(
         .with_secret_env_vars(config_secret_env_vars.clone())
         .with_direct_secrets(config_direct_secrets.clone())
         .with_max_bash_timeout(config.effective_max_bash_timeout_secs())
-        .with_idle_background_timeout(config.effective_idle_background_timeout_for_mode(non_interactive))
-        .with_foreground_background_timeout(
-            config.effective_foreground_background_timeout_for_mode(non_interactive),
-        )
-        .with_bash_only(minimal_context);
+        // Minimal mode hides the `bg` polling parameter from the `bash` tool schema, so use the
+        // longer silent-idle window (45s) and disable 30s active foreground auto-backgrounding by
+        // default unless explicitly configured in `config.toml`.
+        .with_idle_background_timeout(effective_idle_bg)
+        .with_foreground_background_timeout(effective_fg_bg)
+        .with_bash_only(minimal_context)
+        .with_omit_bash_description(minimal_context && non_interactive);
     if sandbox.is_enabled() && capabilities.bash && !has_external_runner {
         workspace = workspace.with_unsandboxed_retry_runner(Arc::new(
             LocalShellRunner::new(workspace_root)
@@ -1880,6 +1888,7 @@ async fn tui_event_loop<W: io::Write>(
         workspace_seq: u64,
         profile: Option<String>,
         plan_mode: bool,
+        minimal_context: bool,
         sandbox: SandboxMode,
         persistent_shell: bool,
     }
@@ -1904,6 +1913,7 @@ async fn tui_event_loop<W: io::Write>(
                     && k.workspace_seq == state.workspace_seq
                     && k.profile == state.connection.profile
                     && k.plan_mode == state.plan_mode
+                    && k.minimal_context == state.minimal_context
                     && k.sandbox == state.sandbox
                     && k.persistent_shell == state.persistent_shell
             });
@@ -1921,6 +1931,7 @@ async fn tui_event_loop<W: io::Write>(
                     custom_chats_dir.as_deref(),
                     state.connection.profile.as_deref(),
                     state.plan_mode,
+                    state.minimal_context,
                     state.sandbox,
                     state.persistent_shell,
                 );
@@ -1931,6 +1942,7 @@ async fn tui_event_loop<W: io::Write>(
                     workspace_seq: state.workspace_seq,
                     profile: state.connection.profile.clone(),
                     plan_mode: state.plan_mode,
+                    minimal_context: state.minimal_context,
                     sandbox: state.sandbox,
                     persistent_shell: state.persistent_shell,
                 });
@@ -2236,6 +2248,7 @@ async fn tui_event_loop<W: io::Write>(
                     }
                 }
                 let was_busy = state.busy;
+                let was_minimal = state.minimal_context;
                 let mut check_queued = matches!(
                     &ev,
                     TuiEvent::Connected { seq, .. } if *seq == state.connect_seq
@@ -2287,6 +2300,9 @@ async fn tui_event_loop<W: io::Write>(
                     if next_turn_finished && state.last_turn_may_have_mutated_files {
                         refresh_git = true;
                     }
+                }
+                if state.minimal_context != was_minimal && !state.config.mcp.is_empty() {
+                    spawn_mcp_connect_with_pending(&mut state, &tx);
                 }
                 if refresh_git {
                     if ws_refresh_in_flight {
@@ -2635,11 +2651,14 @@ pub(crate) fn spawn_mcp_connect_with_pending(
     state: &mut AppState,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
-    let allowed_mcp =
-        filter_allowed_mcp_servers(&state.config.mcp, state.capabilities, state.sandbox);
     state.mcp_seq = state.mcp_seq.wrapping_add(1);
     state.mcp_manager = None;
     state.mcp_pending = None;
+    if state.minimal_context {
+        return;
+    }
+    let allowed_mcp =
+        filter_allowed_mcp_servers(&state.config.mcp, state.capabilities, state.sandbox);
     if allowed_mcp.is_empty() {
         return;
     }

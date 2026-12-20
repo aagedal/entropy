@@ -1165,11 +1165,21 @@ fn handle_overlay_key(
                     KeyCode::Char('y') | KeyCode::Char('Y') => {
                         state.overlay_scroll = 0;
                         state.enable_minimal_context(false);
+                        if state.minimal_context
+                            && (state.mcp_manager.is_some() || state.mcp_pending.is_some())
+                        {
+                            crate::spawn_mcp_connect_with_pending(state, tx);
+                        }
                         return LoopEffect::None;
                     }
                     KeyCode::Char('s') | KeyCode::Char('S') => {
                         state.overlay_scroll = 0;
                         state.enable_minimal_context(true);
+                        if state.minimal_context
+                            && (state.mcp_manager.is_some() || state.mcp_pending.is_some())
+                        {
+                            crate::spawn_mcp_connect_with_pending(state, tx);
+                        }
                         return LoopEffect::None;
                     }
                     KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {

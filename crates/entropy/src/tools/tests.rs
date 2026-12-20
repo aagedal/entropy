@@ -3821,6 +3821,16 @@ async fn workspace_bash_only_mode_exposes_only_bash_and_blocks_other_tools() {
     assert_eq!(defs.len(), 1);
     assert_eq!(defs[0]["function"]["name"], "bash");
     assert_eq!(defs[0]["function"]["parameters"]["required"], json!(["command"]));
+    assert!(defs[0]["function"]["parameters"]["properties"]["description"].is_object());
+
+    // Headless minimal mode can omit the optional `description` property to save tokens.
+    let ws_headless = ws.with_omit_bash_description(true);
+    let headless_defs = ws_headless.definitions();
+    assert_eq!(headless_defs.len(), 1);
+    assert!(headless_defs[0]["function"]["parameters"]["properties"]["description"].is_null());
+    assert!(headless_defs[0]["function"]["parameters"]["properties"]["command"].is_object());
+    assert!(headless_defs[0]["function"]["parameters"]["properties"]["timeout"].is_object());
+    let ws = ws_headless.with_omit_bash_description(false);
 
     let (_tx, cancel) = tokio::sync::watch::channel(false);
     let read_blocked = ws
