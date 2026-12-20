@@ -3873,6 +3873,9 @@ diff --git a/note.txt b/note.txt
         run_cmd("git", &["config", "user.email", "test@example.com"], &repo, Duration::from_secs(5))
             .await
             .unwrap();
+        run_cmd("git", &["config", "core.autocrlf", "false"], &repo, Duration::from_secs(5))
+            .await
+            .unwrap();
 
         std::fs::write(repo.join("sub/only.txt"), "keep me\n").unwrap();
         std::fs::write(repo.join("conflict.txt"), "line1\norig\nline3\n").unwrap();
