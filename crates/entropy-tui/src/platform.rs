@@ -443,6 +443,7 @@ pub(crate) fn open_config_editor<W: io::Write>(
     };
     if !path.exists() {
         if let Some(parent) = path.parent() {
+            #[cfg(unix)]
             let parent_missing = !parent.exists();
             std::fs::create_dir_all(parent)?;
             #[cfg(unix)]

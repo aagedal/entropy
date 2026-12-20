@@ -541,8 +541,9 @@ where
                         if in_dq_param_subst {
                             // Inside `"${VAR:-{{key}}}"`, single quotes are literal characters and
                             // `"` opens a nested double-quoted word rather than closing the outer
-                            // quote. Escape shell-active characters directly with backslashes.
-                            let escaped_val = escape_for_dq_param_subst(&val, true);
+                            // quote. Escape shell-active characters directly and quote `}` as `"}"`
+                            // so bash 3.2 (macOS `/bin/sh`) does not retain a literal `\}`.
+                            let escaped_val = escape_for_dq_param_subst(&val, false);
                             out.push_str(&escape_for_backticks(&escaped_val, backtick_depth));
                             i = end;
                             continue;
@@ -637,9 +638,9 @@ where
                         #[cfg(not(windows))]
                         if in_dq_param_subst {
                             // Inside nested double quotes `"${VAR:-"foo {{key}}"}"`, keep the
-                            // double quotes intact and escape `\`, `"`, `$`, `` ` `` directly
-                            // (`}` is literal inside nested double quotes).
-                            let escaped_val = escape_for_dq_param_subst(&val, false);
+                            // double quotes intact and splice `"` as `"\""` so bash 3.2 (macOS
+                            // `/bin/sh`) does not retain a literal `\"` (`}` is literal here).
+                            let escaped_val = escape_for_dq_param_subst(&val, true);
                             out.push_str(&escape_for_backticks(&escaped_val, backtick_depth));
                             frame.quote_open_out_idx = None;
                             i = end;
@@ -770,23 +771,6 @@ where
                     frame.quote_open_out_idx = Some(out.len());
                     frame.state = QuoteState::AnsiCQuoted;
                     out.push_str("$'");
-                    i += ch_len + 1;
-                    continue;
-                }
-                #[cfg(not(windows))]
-                if ch == '$'
-                    && template[i + ch_len..].starts_with('{')
-                    && !template[i + ch_len..].starts_with("{{")
-                {
-                    frames.last_mut().unwrap().quote_open_out_idx = None;
-                    frames.push(QuoteFrame {
-                        state: QuoteState::Outside,
-                        quote_open_out_idx: None,
-                        kind: FrameKind::ParamSubst {
-                            in_double_quote: true,
-                        },
-                    });
-                    out.push_str("${");
                     i += ch_len + 1;
                     continue;
                 }
@@ -949,13 +933,30 @@ where
 }
 
 #[cfg(not(windows))]
-fn escape_for_dq_param_subst(s: &str, escape_close_brace: bool) -> String {
+fn escape_for_dq_param_subst(s: &str, in_nested_double_quote: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
-        if matches!(ch, '\\' | '"' | '$' | '`') || (escape_close_brace && ch == '}') {
-            out.push('\\');
+        match ch {
+            '\\' | '$' | '`' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '"' => {
+                if in_nested_double_quote {
+                    // Close the nested double quote, emit `\"` in the outer `"${...}"` context,
+                    // and reopen the nested double quote so bash 3.2 does not retain the `\`.
+                    out.push_str("\"\\\"\"");
+                } else {
+                    out.push_str("\\\"");
+                }
+            }
+            '}' if !in_nested_double_quote => {
+                // Wrap `}` in nested double quotes instead of `\}` so bash 3.2 (macOS `/bin/sh`)
+                // does not preserve a literal backslash before `}`.
+                out.push_str("\"}\"");
+            }
+            _ => out.push(ch),
         }
-        out.push(ch);
     }
     out
 }
