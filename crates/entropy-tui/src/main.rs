@@ -341,26 +341,32 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     if cli.check_update {
+        use std::io::IsTerminal as _;
         let info = entropy::check_for_update(true).await?;
         if cli.output == OutputFormat::Jsonl {
             println!("{}", serde_json::to_string(&info)?);
-        } else if info.update_available {
-            println!(
-                "Update available: v{} -> {} ({})\nInstall method: {}\nUpgrade: {}",
-                info.current_version,
-                info.latest_tag,
-                info.release_url,
-                info.install_method.label(),
-                info.install_method.upgrade_hint(),
-            );
-            if let Some(notes) = &info.release_notes {
-                println!("\n{notes}");
-            }
         } else {
-            println!(
-                "Entropy v{} is up to date (latest: {}).",
-                info.current_version, info.latest_tag
-            );
+            let stdout_tty = std::io::stdout().is_terminal();
+            if info.update_available {
+                let summary = format!(
+                    "Update available: v{} -> {} ({})\nInstall method: {}\nUpgrade: {}",
+                    info.current_version,
+                    info.latest_tag,
+                    info.release_url,
+                    info.install_method.label(),
+                    info.install_method.upgrade_hint(),
+                );
+                println!("{}", headless::format_headless_text(&summary, stdout_tty, true));
+                if let Some(notes) = &info.release_notes {
+                    println!("\n{}", headless::format_headless_text(notes, stdout_tty, true));
+                }
+            } else {
+                let summary = format!(
+                    "Entropy v{} is up to date (latest: {}).",
+                    info.current_version, info.latest_tag
+                );
+                println!("{}", headless::format_headless_text(&summary, stdout_tty, false));
+            }
         }
         return Ok(());
     }
@@ -448,12 +454,13 @@ async fn main() -> anyhow::Result<()> {
                     }
                 };
                 if stderr_tty {
+                    let safe_line = ui::format::sanitize_terminal_text(&line);
                     let rendered = crossterm::terminal::size()
                         .ok()
                         .map(|(w, _)| w.saturating_sub(1) as usize)
                         .filter(|&max_cols| max_cols > 0)
-                        .map(|max_cols| ui::format::truncate_display(&line, max_cols))
-                        .unwrap_or(line);
+                        .map(|max_cols| ui::format::truncate_display(&safe_line, max_cols))
+                        .unwrap_or(safe_line);
                     let _ = write!(err, "\r\x1b[2K{rendered}");
                     let _ = err.flush();
                 } else if should_print_non_tty {
@@ -474,16 +481,15 @@ async fn main() -> anyhow::Result<()> {
         if cli.output == OutputFormat::Jsonl {
             println!("{}", serde_json::to_string(&outcome)?);
         } else {
-            match outcome {
+            let stdout_tty = std::io::stdout().is_terminal();
+            let text = match outcome {
                 entropy::UpdateOutcome::AlreadyUpToDate {
                     current_version,
                     latest_tag,
                     ..
-                } => {
-                    println!(
-                        "Entropy v{current_version} is already up to date (latest: {latest_tag}). Pass --force-update to reinstall."
-                    );
-                }
+                } => format!(
+                    "Entropy v{current_version} is already up to date (latest: {latest_tag}). Pass --force-update to reinstall."
+                ),
                 entropy::UpdateOutcome::Updated {
                     from_version,
                     to_tag,
@@ -493,10 +499,10 @@ async fn main() -> anyhow::Result<()> {
                     ..
                 } => {
                     let short_sha: String = sha256.chars().take(12).collect();
-                    println!(
+                    format!(
                         "Updated Entropy v{from_version} -> {to_tag}\nBinary: {}\nSHA-256: {short_sha}…\nRelease: {release_url}",
                         exe_path.display()
-                    );
+                    )
                 }
                 entropy::UpdateOutcome::ManagedExternally {
                     install_method,
@@ -505,13 +511,12 @@ async fn main() -> anyhow::Result<()> {
                     hint,
                     release_url,
                     ..
-                } => {
-                    println!(
-                        "Entropy v{current_version} -> {latest_tag} appears to be installed via {}.\nRecommended upgrade: {hint}\n(Or pass --force-update to replace the binary directly.)\nRelease: {release_url}",
-                        install_method.label()
-                    );
-                }
-            }
+                } => format!(
+                    "Entropy v{current_version} -> {latest_tag} appears to be installed via {}.\nRecommended upgrade: {hint}\n(Or pass --force-update to replace the binary directly.)\nRelease: {release_url}",
+                    install_method.label()
+                ),
+            };
+            println!("{}", headless::format_headless_text(&text, stdout_tty, true));
         }
         return Ok(());
     }
@@ -569,7 +574,12 @@ async fn main() -> anyhow::Result<()> {
         if cli.output == OutputFormat::Jsonl {
             println!("{}", serde_json::to_string(&report)?);
         } else {
-            println!("{}", report.to_markdown());
+            use std::io::IsTerminal as _;
+            let stdout_tty = std::io::stdout().is_terminal();
+            println!(
+                "{}",
+                headless::format_headless_text(&report.to_markdown(), stdout_tty, true)
+            );
         }
         return Ok(());
     }
@@ -2871,11 +2881,7 @@ pub(crate) fn submit_user_message(
         };
 
     let turn_message_index = state.chat.messages.len();
-    let checkpoint = Arc::new(if state.config.git_checkpoints_enabled() {
-        CheckpointRecorder::new_in_workspace(turn_message_index, &text, &state.workspace_root)
-    } else {
-        CheckpointRecorder::new(turn_message_index, &text)
-    });
+    let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, &text));
 
     let images = std::mem::take(&mut state.pending_images);
     let user_msg = build_user_message(&text, &images, None);
@@ -2931,15 +2937,7 @@ pub(crate) fn resume_interrupted_turn(state: &mut AppState, tx: &mpsc::Unbounded
         };
 
     let turn_message_index = state.chat.messages.len();
-    let checkpoint = Arc::new(if state.config.git_checkpoints_enabled() {
-        CheckpointRecorder::new_in_workspace(
-            turn_message_index,
-            "Resumed turn",
-            &state.workspace_root,
-        )
-    } else {
-        CheckpointRecorder::new(turn_message_index, "Resumed turn")
-    });
+    let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, "Resumed turn"));
     let _ = launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx, false);
 }
 
@@ -3007,6 +3005,7 @@ fn launch_turn_task(
     let sessions = state.sessions.clone();
     let store = state.store.clone();
     let workspace_root = state.workspace_root.clone();
+    let git_checkpoints_enabled = state.config.git_checkpoints_enabled();
     let lsp_for_at_expand = state.lsp_manager.clone();
     let mut chat_clone = state.chat.clone();
     let project_id = state.project_id.clone();
@@ -3104,6 +3103,14 @@ fn launch_turn_task(
                 chat: None,
             });
             return;
+        }
+        if git_checkpoints_enabled {
+            let ckpt_for_git = Arc::clone(&checkpoint);
+            let ws_for_git = workspace_root.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                ckpt_for_git.capture_git_baseline_in_workspace(&ws_for_git);
+            })
+            .await;
         }
         let sink: Arc<dyn EventSink> = Arc::new(
             TuiEventSink::new(tx.clone(), turn_id, workspace_root)

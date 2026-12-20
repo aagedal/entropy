@@ -4218,6 +4218,7 @@ impl AppState {
 
     /// Collects all tracked foreground `bash` calls and managed background processes into a
     /// unified list ordered with ongoing commands first (newest first), then recent completed ones.
+    #[cfg(test)]
     pub fn command_items(&self) -> Vec<CommandViewItem> {
         self.collect_command_items(true)
     }

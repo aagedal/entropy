@@ -443,12 +443,32 @@ pub(crate) fn open_config_editor<W: io::Write>(
     };
     if !path.exists() {
         if let Some(parent) = path.parent() {
+            let parent_missing = !parent.exists();
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            if parent_missing {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
-        std::fs::write(
-            &path,
-            "# Entropy global configuration\n# approvals = \"commands\"\n# sandbox = \"off\"\n# reasoning_effort = \"auto\"\n",
-        )?;
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut f) => {
+                f.write_all(
+                    b"# Entropy global configuration\n# approvals = \"commands\"\n# sandbox = \"off\"\n# reasoning_effort = \"auto\"\n",
+                )?;
+                f.flush()?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     let (editor, status) = run_external_editor_on_path(terminal, state.inline_mode, &path)?;
     match status {

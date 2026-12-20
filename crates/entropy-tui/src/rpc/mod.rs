@@ -1672,6 +1672,7 @@ where
                         pending_async_ops += 1;
                         let writer = writer.clone();
                         let done_tx = internal_tx.clone();
+                        let mut cancel_rx = async_cancel_rx.clone();
                         tokio::spawn(async move {
                             struct AsyncOpGuard(mpsc::UnboundedSender<InternalEvent>);
                             impl Drop for AsyncOpGuard {
@@ -1680,11 +1681,22 @@ where
                                 }
                             }
                             let _guard = AsyncOpGuard(done_tx);
-                            match mcp.read_resource(server.as_deref(), &uri).await {
-                                Ok(content) => {
+                            let res = tokio::select! {
+                                r = mcp.read_resource(server.as_deref(), &uri) => Some(r),
+                                _ = async {
+                                    while !*cancel_rx.borrow() {
+                                        if cancel_rx.changed().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                } => None,
+                            };
+                            match res {
+                                None => write_err(&writer, req_id, "mcp_read_resource cancelled").await,
+                                Some(Ok(content)) => {
                                     write_ok(&writer, req_id, json!({ "uri": uri, "content": content })).await
                                 }
-                                Err(e) => write_err(&writer, req_id, format!("{e:#}")).await,
+                                Some(Err(e)) => write_err(&writer, req_id, format!("{e:#}")).await,
                             }
                         });
                     }
@@ -1723,6 +1735,7 @@ where
                         pending_async_ops += 1;
                         let writer = writer.clone();
                         let done_tx = internal_tx.clone();
+                        let mut cancel_rx = async_cancel_rx.clone();
                         tokio::spawn(async move {
                             struct AsyncOpGuard(mpsc::UnboundedSender<InternalEvent>);
                             impl Drop for AsyncOpGuard {
@@ -1731,11 +1744,22 @@ where
                                 }
                             }
                             let _guard = AsyncOpGuard(done_tx);
-                            match mcp.get_prompt(server.as_deref(), &name, args_obj).await {
-                                Ok(messages) => {
+                            let res = tokio::select! {
+                                r = mcp.get_prompt(server.as_deref(), &name, args_obj) => Some(r),
+                                _ = async {
+                                    while !*cancel_rx.borrow() {
+                                        if cancel_rx.changed().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                } => None,
+                            };
+                            match res {
+                                None => write_err(&writer, req_id, "mcp_get_prompt cancelled").await,
+                                Some(Ok(messages)) => {
                                     write_ok(&writer, req_id, json!({ "name": name, "messages": messages })).await
                                 }
-                                Err(e) => write_err(&writer, req_id, format!("{e:#}")).await,
+                                Some(Err(e)) => write_err(&writer, req_id, format!("{e:#}")).await,
                             }
                         });
                     }
@@ -1910,15 +1934,12 @@ fn spawn_rpc_turn(
     host_runner: Option<Arc<dyn entropy::CommandRunner>>,
 ) -> anyhow::Result<()> {
     let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, project_id)?;
-    let checkpoint = Arc::new(if cfg.config.git_checkpoints_enabled() {
-        CheckpointRecorder::new_in_workspace(
-            turn_message_index,
-            checkpoint_label,
-            &cfg.workspace_root,
-        )
-    } else {
-        CheckpointRecorder::new(turn_message_index, checkpoint_label)
-    });
+    let checkpoint = Arc::new(CheckpointRecorder::new(
+        turn_message_index,
+        checkpoint_label,
+    ));
+    let git_checkpoints_enabled = cfg.config.git_checkpoints_enabled();
+    let workspace_root_for_ckpt = cfg.workspace_root.clone();
     let minimal_context = cfg
         .config
         .effective_minimal_context_for_active_profile(cfg.connection.profile.as_deref())
@@ -2001,6 +2022,13 @@ fn spawn_rpc_turn(
             chat_id: chat_id.clone(),
             internal_tx: Some(internal_tx.clone()),
         };
+        if git_checkpoints_enabled {
+            let ckpt_for_git = Arc::clone(&checkpoint);
+            let _ = tokio::task::spawn_blocking(move || {
+                ckpt_for_git.capture_git_baseline_in_workspace(&workspace_root_for_ckpt);
+            })
+            .await;
+        }
         let sink: Arc<dyn EventSink> = event_log;
         let res = run_turn(
             &sessions,
