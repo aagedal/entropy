@@ -919,7 +919,7 @@ fn handle_overlay_key(
                 if detail.as_ref().is_some_and(|v| v.return_to_list) =>
             {
                 if let Some(view) = detail.take() {
-                    let items = state.command_items();
+                    let items = state.command_summaries();
                     *selected = items
                         .iter()
                         .position(|i| i.id == view.id)
@@ -1222,7 +1222,7 @@ fn handle_overlay_key(
             {
                 return LoopEffect::None;
             }
-            let items = state.command_items();
+            let items = state.command_summaries();
             let total = items.len();
             let no_ctrl_alt = !key
                 .modifiers
@@ -1353,7 +1353,7 @@ fn handle_overlay_key(
                             };
                         }
                         KeyCode::Char('C') if no_ctrl_alt => {
-                            let text = items[idx].output.clone();
+                            let text = state.command_output_for_id(&items[idx].id, usize::MAX);
                             state.overlay = Some(overlay);
                             if text.trim().is_empty() {
                                 state.set_toast("No command output to copy yet.");
@@ -1429,7 +1429,7 @@ fn handle_overlay_key(
                     }
                     KeyCode::Char('C') if no_ctrl_alt && total > 0 => {
                         let idx = (*selected).min(total - 1);
-                        let text = items[idx].output.clone();
+                        let text = state.command_output_for_id(&items[idx].id, usize::MAX);
                         state.overlay = Some(overlay);
                         if text.trim().is_empty() {
                             state.set_toast("No command output to copy yet.");

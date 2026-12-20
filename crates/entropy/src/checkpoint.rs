@@ -503,26 +503,66 @@ fn git_root_matching_workspace(workspace_root: &Path) -> Option<PathBuf> {
     }
 }
 
+/// RAII guard for a private temporary `GIT_INDEX_FILE` inside a dedicated `0700` directory.
+struct PrivateTempIndex {
+    dir: PathBuf,
+    index_path: PathBuf,
+}
+
+impl PrivateTempIndex {
+    fn create(kind: &str) -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static IDX_SEQ: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        for _ in 0..32 {
+            let seq = IDX_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut rand_bytes = [0u8; 8];
+            let _ = getrandom::fill(&mut rand_bytes);
+            let rand_hex = hex::encode(rand_bytes);
+            let dir = base.join(format!(
+                "entropy-git-{kind}-{}-{seq}-{rand_hex}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        let _ = std::fs::set_permissions(
+                            &dir,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                    let index_path = dir.join("index");
+                    return Some(Self { dir, index_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    fn path(&self) -> &Path {
+        &self.index_path
+    }
+}
+
+impl Drop for PrivateTempIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.index_path);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// Captures a deduplicated Git tree OID of the full working tree (tracked + untracked non-ignored
 /// files) using an isolated temporary `GIT_INDEX_FILE` so the repository's real `.git/index` is
 /// never modified. Returns `None` outside a Git repo or if `git` fails.
 pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
     use std::process::Stdio;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static IDX_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = IDX_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_index = std::env::temp_dir().join(format!(
-        "entropy-git-ckpt-idx-{}-{seq}",
-        std::process::id()
-    ));
-    struct TmpIdxGuard(PathBuf);
-    impl Drop for TmpIdxGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let _guard = TmpIdxGuard(tmp_index.clone());
+    let tmp_guard = PrivateTempIndex::create("ckpt")?;
+    let tmp_index = tmp_guard.path();
 
     let filter_args = collect_git_filter_override_args(repo_root).ok()?;
 
@@ -542,7 +582,7 @@ pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
     // repo-local `[filter "<name>"]` commands can never execute.
     let add = hardened_git_cmd_with_overrides(repo_root, &filter_args)
         .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "add", "-A"])
-        .env("GIT_INDEX_FILE", &tmp_index)
+        .env("GIT_INDEX_FILE", tmp_index)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -555,7 +595,7 @@ pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
     // must receive the same custom filter overrides.
     let write_tree = hardened_git_cmd_with_overrides(repo_root, &filter_args)
         .args(["write-tree"])
-        .env("GIT_INDEX_FILE", &tmp_index)
+        .env("GIT_INDEX_FILE", tmp_index)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
@@ -622,7 +662,6 @@ fn restore_git_tree_snapshot_with_current(
 ) -> anyhow::Result<RestoreReport> {
     use std::io::Write as _;
     use std::process::Stdio;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     if tree_oid.len() < 7 || !tree_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
         anyhow::bail!("invalid git tree OID `{tree_oid}`");
@@ -689,19 +728,26 @@ fn restore_git_tree_snapshot_with_current(
         return Ok(report);
     }
 
-    static RESTORE_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = RESTORE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_index = std::env::temp_dir().join(format!(
-        "entropy-git-restore-idx-{}-{seq}",
-        std::process::id()
-    ));
-    struct TmpIdxGuard(PathBuf);
-    impl Drop for TmpIdxGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+    let tmp_guard = PrivateTempIndex::create("restore")
+        .ok_or_else(|| anyhow::anyhow!("failed to create private temporary git index directory"))?;
+    let tmp_index = tmp_guard.path();
+
+    // Load `tree_oid` into the temporary index BEFORE deleting any newly added files so an invalid
+    // or GC'd tree OID aborts cleanly without permanently removing working-tree files.
+    if !to_restore_rel.is_empty() {
+        let rt = hardened_git_cmd_with_overrides(repo_root, &filter_args)
+            .args(["read-tree", tree_oid])
+            .env("GIT_INDEX_FILE", tmp_index)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()?;
+        if !rt.status.success() {
+            anyhow::bail!(
+                "git read-tree failed: {}",
+                String::from_utf8_lossy(&rt.stderr).trim()
+            );
         }
     }
-    let _guard = TmpIdxGuard(tmp_index.clone());
 
     // Remove newly added files (and prune any newly empty directories blocking restored files)
     // BEFORE `git checkout-index` so file-to-directory replacements restore cleanly.
@@ -733,18 +779,6 @@ fn restore_git_tree_snapshot_with_current(
     }
 
     if !to_restore_rel.is_empty() {
-        let rt = hardened_git_cmd_with_overrides(repo_root, &filter_args)
-            .args(["read-tree", tree_oid])
-            .env("GIT_INDEX_FILE", &tmp_index)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()?;
-        if !rt.status.success() {
-            anyhow::bail!(
-                "git read-tree failed: {}",
-                String::from_utf8_lossy(&rt.stderr).trim()
-            );
-        }
         let mut child = hardened_git_cmd_with_overrides(repo_root, &filter_args)
             .args([
                 "-c",
@@ -756,7 +790,7 @@ fn restore_git_tree_snapshot_with_current(
                 "--stdin",
                 "-z",
             ])
-            .env("GIT_INDEX_FILE", &tmp_index)
+            .env("GIT_INDEX_FILE", tmp_index)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -773,10 +807,11 @@ fn restore_git_tree_snapshot_with_current(
                 }
             })
         });
-        let co = child.wait_with_output()?;
+        let co_res = child.wait_with_output();
         if let Some(handle) = writer {
             let _ = handle.join();
         }
+        let co = co_res?;
         if !co.status.success() {
             anyhow::bail!(
                 "git checkout-index failed: {}",
@@ -1136,8 +1171,7 @@ pub struct CheckpointRecorder {
     label: String,
     files: Mutex<BTreeMap<PathBuf, Option<Vec<u8>>>>,
     skipped: Mutex<BTreeSet<PathBuf>>,
-    git_repo_root: Option<PathBuf>,
-    git_tree_before: Option<String>,
+    git_baseline: std::sync::OnceLock<(PathBuf, String)>,
 }
 
 impl CheckpointRecorder {
@@ -1147,8 +1181,21 @@ impl CheckpointRecorder {
             label: label.into(),
             files: Mutex::new(BTreeMap::new()),
             skipped: Mutex::new(BTreeSet::new()),
-            git_repo_root: None,
-            git_tree_before: None,
+            git_baseline: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Captures a deduplicated pre-turn Git tree OID for `workspace_root` (if it is the root of a
+    /// Git repository) and stores it on this recorder. Safe to invoke on a blocking worker pool
+    /// after constructing [`Self::new`] so UI/async loops never block on `git add -A`.
+    pub fn capture_git_baseline_in_workspace(&self, workspace_root: &Path) {
+        if self.git_baseline.get().is_some() {
+            return;
+        }
+        if let Some(repo_root) = git_root_matching_workspace(workspace_root)
+            && let Some(tree_oid) = capture_git_tree_snapshot(&repo_root)
+        {
+            let _ = self.git_baseline.set((repo_root, tree_oid));
         }
     }
 
@@ -1161,13 +1208,8 @@ impl CheckpointRecorder {
         label: impl Into<String>,
         workspace_root: &Path,
     ) -> Self {
-        let mut rec = Self::new(turn_message_index, label);
-        if let Some(repo_root) = git_root_matching_workspace(workspace_root)
-            && let Some(tree_oid) = capture_git_tree_snapshot(&repo_root)
-        {
-            rec.git_repo_root = Some(repo_root);
-            rec.git_tree_before = Some(tree_oid);
-        }
+        let rec = Self::new(turn_message_index, label);
+        rec.capture_git_baseline_in_workspace(workspace_root);
         rec
     }
 
@@ -1277,9 +1319,7 @@ impl CheckpointRecorder {
         &self,
         files: BTreeMap<PathBuf, Option<Vec<u8>>>,
     ) -> Option<TurnCheckpoint> {
-        if let (Some(repo_root), Some(tree_before)) =
-            (self.git_repo_root.as_ref(), self.git_tree_before.as_ref())
-        {
+        if let Some((repo_root, tree_before)) = self.git_baseline.get() {
             let tree_changed = capture_git_tree_snapshot(repo_root)
                 .is_some_and(|after| after != *tree_before);
             if tree_changed {

@@ -543,7 +543,10 @@ pub async fn probe_local_total_slots(url: &str, api_key: &str) -> Option<usize> 
     if !resp.status().is_success() {
         return None;
     }
-    let body: Value = resp.json().await.ok()?;
+    const MAX_PROPS_BYTES: usize = 256 * 1024;
+    let body: Value = read_bounded_json_response(resp, MAX_PROPS_BYTES, Duration::from_millis(350))
+        .await
+        .ok()?;
     if let Some(levels) = parse_llama_props_thinking_levels(&body) {
         record_local_thinking_levels(url, levels);
     }
@@ -1383,12 +1386,30 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
         let mut last_emitted_reasoning_len = 0usize;
         let mut raw_non_sse: Vec<u8> = Vec::new();
         const MAX_NON_SSE_CAPTURE: usize = 8 * 1024;
+        const MAX_SSE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+        let mut total_stream_bytes = 0usize;
         let mut last = Instant::now();
+        let mut last_progress_at = Instant::now();
         let mut stream = response.bytes_stream();
 
         let stream_outcome: Result<(), (anyhow::Error, Option<String>)> = 'attempt: {
             'stream_loop: loop {
-                let next = match with_optional_timeout(options.idle_timeout, stream.next()).await {
+                let wait_budget = if options.idle_timeout.is_zero() {
+                    Duration::ZERO
+                } else {
+                    match options.idle_timeout.checked_sub(last_progress_at.elapsed()) {
+                        Some(rem) if !rem.is_zero() => rem,
+                        _ => {
+                            let secs = options.idle_timeout.as_secs();
+                            let err = anyhow::anyhow!(
+                                "model stream timed out after {secs}s with no data ({STREAM_TIMEOUT_HINT})"
+                            );
+                            let reason = format!("stream timed out after {}s", secs.max(1));
+                            break 'attempt Err((err, Some(reason)));
+                        }
+                    }
+                };
+                let next = match with_optional_timeout(wait_budget, stream.next()).await {
                     Ok(item) => item,
                     Err(_) => {
                         let secs = options.idle_timeout.as_secs();
@@ -1407,6 +1428,14 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                     Ok(b) => b,
                     Err(err) => break 'attempt Err((err, Some("stream interrupted".to_string()))),
                 };
+                total_stream_bytes = total_stream_bytes.saturating_add(bytes.len());
+                if total_stream_bytes > MAX_SSE_TOTAL_BYTES {
+                    let err = anyhow::anyhow!(
+                        "model stream exceeded {} MiB total output limit",
+                        MAX_SSE_TOTAL_BYTES / (1024 * 1024)
+                    );
+                    break 'attempt Err((err, None));
+                }
                 const MAX_SSE_BUFFER_BYTES: usize = 32 * 1024 * 1024;
                 if buffer.len().saturating_add(bytes.len()) > MAX_SSE_BUFFER_BYTES {
                     let err = anyhow::anyhow!(
@@ -1417,6 +1446,7 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                 }
                 buffer.extend_from_slice(&bytes);
                 let mut consumed = 0usize;
+                let progress_before = stream_progress_fingerprint(&reply, &calls);
                 // Start scanning just before the newly appended bytes so incomplete large events
                 // aren't rescanned from byte 0 on every chunk (`\r\n\r\n` is 4 bytes, so back up 3).
                 let mut scan_from = prev_len.saturating_sub(3);
@@ -1508,6 +1538,9 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                 }
                 if consumed > 0 {
                     buffer.drain(..consumed);
+                }
+                if stream_progress_fingerprint(&reply, &calls) != progress_before {
+                    last_progress_at = Instant::now();
                 }
                 if last.elapsed() >= delta_every
                     && emit_delta_if_changed(
@@ -4071,15 +4104,11 @@ pub async fn warm_prompt_cache(
         ..StreamOptions::default()
     };
     let resp = send_request_with_retry(client, endpoint, wire, &body, false, opts, None).await?;
-    let val: Value = tokio::time::timeout(opts.idle_timeout, resp.json())
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "timed out reading cache-warm response after {}s",
-                opts.idle_timeout.as_secs().max(1)
-            )
-        })?
-        .context("parsing cache-warm response JSON")?;
+    const MAX_WARM_RESPONSE_BYTES: usize = 1024 * 1024;
+    let val: Value =
+        read_bounded_json_response(resp, MAX_WARM_RESPONSE_BYTES, opts.idle_timeout)
+            .await
+            .context("reading cache-warm response JSON")?;
     let u = &val["usage"];
     let cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
     let cache_write = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
@@ -4100,6 +4129,70 @@ pub async fn warm_prompt_cache(
     } else {
         Ok(None)
     }
+}
+
+pub(super) const MAX_STREAM_TOOL_CALLS: usize = 256;
+
+fn stream_progress_fingerprint(
+    reply: &StreamReply,
+    calls: &[ToolCall],
+) -> (usize, usize, usize, usize, usize, usize, bool, bool) {
+    let call_bytes: usize = calls
+        .iter()
+        .map(|c| c.id.len() + c.name.len() + c.arguments.len())
+        .sum();
+    (
+        reply.content.len(),
+        reply.reasoning.len(),
+        reply.refusal.len(),
+        reply.reasoning_blocks.len(),
+        calls.len(),
+        call_bytes,
+        reply.usage.is_some(),
+        reply.stop_reason.is_some(),
+    )
+}
+
+async fn read_bounded_json_response(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    timeout: Duration,
+) -> anyhow::Result<Value> {
+    let deadline = Instant::now();
+    let mut bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    loop {
+        let wait_budget = if timeout.is_zero() {
+            Duration::ZERO
+        } else {
+            match timeout.checked_sub(deadline.elapsed()) {
+                Some(rem) if !rem.is_zero() => rem,
+                _ => {
+                    anyhow::bail!(
+                        "timed out reading JSON response after {}s",
+                        timeout.as_secs().max(1)
+                    );
+                }
+            }
+        };
+        let next = with_optional_timeout(wait_budget, stream.next())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "timed out reading JSON response after {}s",
+                    timeout.as_secs().max(1)
+                )
+            })?;
+        let Some(chunk) = next else {
+            break;
+        };
+        let chunk = chunk.context("reading JSON response stream")?;
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            anyhow::bail!("JSON response exceeded {} byte limit", max_bytes);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).context("parsing JSON response")
 }
 
 pub(super) fn update_usage_with_cache(

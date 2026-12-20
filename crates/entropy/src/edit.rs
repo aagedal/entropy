@@ -572,38 +572,120 @@ pub fn apply_hashline_edits(
         }
     }
 
-    // Apply bottom-up so earlier line indices remain stable during mutation while preserving
+    // Apply in a single O(N + K) forward pass over sorted non-overlapping hunks while preserving
     // per-line EOLs on untouched lines (so mixed-EOL files aren't silently rewritten).
-    resolved.reverse();
+    let orig_len = lines.len();
+    let mut new_lines: Vec<String> = Vec::with_capacity(orig_len);
+    let mut new_eols: Vec<&str> = Vec::with_capacity(orig_len);
+    let mut cursor = 0usize;
+    let mut orig_iter = lines.into_iter().zip(line_eols);
+    let mut orig_pos = 0usize;
+
+    fn copy_unchanged<'a>(
+        target_idx: usize,
+        cursor: &mut usize,
+        orig_pos: &mut usize,
+        orig_iter: &mut std::iter::Zip<std::vec::IntoIter<String>, std::vec::IntoIter<&'a str>>,
+        new_lines: &mut Vec<String>,
+        new_eols: &mut Vec<&'a str>,
+    ) {
+        while *orig_pos < *cursor {
+            let _ = orig_iter.next();
+            *orig_pos += 1;
+        }
+        while *cursor < target_idx {
+            if let Some((l, e)) = orig_iter.next() {
+                new_lines.push(l);
+                new_eols.push(e);
+            }
+            *orig_pos += 1;
+            *cursor += 1;
+        }
+    }
+
     for hunk in resolved {
         if hunk.after {
             let insert_at = hunk.start_idx + 1;
+            copy_unchanged(
+                insert_at,
+                &mut cursor,
+                &mut orig_pos,
+                &mut orig_iter,
+                &mut new_lines,
+                &mut new_eols,
+            );
             let added = hunk.replacement_lines.len();
             if added > 0 {
-                let mut new_eols = vec![line_ending; added];
-                if line_eols[hunk.start_idx].is_empty() {
-                    line_eols[hunk.start_idx] = line_ending;
+                let mut added_eols = vec![line_ending; added];
+                if let Some(last_eol) = new_eols.last_mut()
+                    && last_eol.is_empty()
+                {
+                    *last_eol = line_ending;
                     if !had_trailing_newline {
-                        new_eols[added - 1] = "";
+                        added_eols[added - 1] = "";
                     }
+                } else if new_eols.is_empty()
+                    && !had_trailing_newline
+                    && insert_at == orig_len
+                {
+                    added_eols[added - 1] = "";
                 }
-                lines.splice(insert_at..insert_at, hunk.replacement_lines);
-                line_eols.splice(insert_at..insert_at, new_eols);
+                new_lines.extend(hunk.replacement_lines);
+                new_eols.extend(added_eols);
             }
-        } else if hunk.is_empty_delete {
-            lines.drain(hunk.start_idx..hunk.end_excl);
-            line_eols.drain(hunk.start_idx..hunk.end_excl);
-        } else if hunk.replacement_lines.as_slice() != &lines[hunk.start_idx..hunk.end_excl] {
-            let new_len = hunk.replacement_lines.len();
-            let trailing_eol = line_eols[hunk.end_excl - 1];
-            let mut new_eols = vec![line_ending; new_len];
-            if new_len > 0 {
-                new_eols[new_len - 1] = trailing_eol;
+        } else {
+            copy_unchanged(
+                hunk.start_idx,
+                &mut cursor,
+                &mut orig_pos,
+                &mut orig_iter,
+                &mut new_lines,
+                &mut new_eols,
+            );
+            // Advance past replaced/deleted original lines, capturing the last replaced line's EOL.
+            let mut orig_slice_lines: Vec<String> =
+                Vec::with_capacity(hunk.end_excl.saturating_sub(hunk.start_idx));
+            let mut orig_slice_eols: Vec<&str> =
+                Vec::with_capacity(hunk.end_excl.saturating_sub(hunk.start_idx));
+            while orig_pos < cursor {
+                let _ = orig_iter.next();
+                orig_pos += 1;
             }
-            lines.splice(hunk.start_idx..hunk.end_excl, hunk.replacement_lines);
-            line_eols.splice(hunk.start_idx..hunk.end_excl, new_eols);
+            while cursor < hunk.end_excl {
+                if let Some((l, e)) = orig_iter.next() {
+                    orig_slice_lines.push(l);
+                    orig_slice_eols.push(e);
+                }
+                orig_pos += 1;
+                cursor += 1;
+            }
+            if hunk.is_empty_delete {
+                // Drop original lines.
+            } else if hunk.replacement_lines == orig_slice_lines {
+                // Unchanged replacement: preserve original per-line EOLs exactly.
+                new_lines.extend(orig_slice_lines);
+                new_eols.extend(orig_slice_eols);
+            } else {
+                let new_len = hunk.replacement_lines.len();
+                let trailing_eol = orig_slice_eols.last().copied().unwrap_or(line_ending);
+                new_lines.extend(hunk.replacement_lines);
+                if new_len > 0 {
+                    new_eols.resize(new_eols.len() + new_len - 1, line_ending);
+                    new_eols.push(trailing_eol);
+                }
+            }
         }
     }
+    copy_unchanged(
+        orig_len,
+        &mut cursor,
+        &mut orig_pos,
+        &mut orig_iter,
+        &mut new_lines,
+        &mut new_eols,
+    );
+    let lines = new_lines;
+    let line_eols = new_eols;
 
     let mut updated = String::with_capacity(text.len());
     for (line, eol) in lines.iter().zip(line_eols.iter()) {
@@ -1126,7 +1208,7 @@ fn find_indentation_matches(
     detect_overlaps: bool,
 ) -> Vec<MatchedSpan> {
     let n = old_lines.len();
-    if n == 0 || spans.len() < n {
+    if n == 0 || spans.len() < n || spans.len() > MAX_FUZZY_SCAN_LINES {
         return Vec::new();
     }
     let old_indent = common_indent(old_lines.iter().copied());
@@ -1178,7 +1260,7 @@ fn find_trimmed_matches(
     detect_overlaps: bool,
 ) -> Vec<MatchedSpan> {
     let n = old_lines.len();
-    if n == 0 || spans.len() < n {
+    if n == 0 || spans.len() < n || spans.len() > MAX_FUZZY_SCAN_LINES {
         return Vec::new();
     }
     let old_trimmed: Vec<&str> = old_lines.iter().map(|l| l.trim()).collect();

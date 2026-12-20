@@ -322,6 +322,8 @@ impl ChatStore {
 
     pub fn save(&self, chat: &mut Chat) -> anyhow::Result<()> {
         let path = self.prepare_chat_for_save(chat)?;
+        let lock = chat_write_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         write_private_json(&path, chat)?;
         Ok(())
     }
@@ -341,10 +343,51 @@ impl ChatStore {
             serde_json::to_vec(chat)?
         };
         tokio::task::spawn_blocking(move || {
+            let lock = chat_write_lock(&path);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             crate::fs_util::atomic_write_private(&path, &bytes).map_err(anyhow::Error::from)
         })
         .await
         .map_err(|e| anyhow::anyhow!("chat save task failed: {e}"))?
+    }
+
+    /// Atomically updates only the session token/cost metrics on an already-persisted chat file.
+    ///
+    /// Acquires the per-chat write lock and re-reads the latest on-disk chat before writing so
+    /// a background metrics flush (e.g., on `TurnFinished`) can never race with and clobber
+    /// messages written by a subsequent turn, `/clear`, or `/rewind`.
+    pub fn update_session_metrics(
+        &self,
+        project: &str,
+        id: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cost_usd: f64,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(valid_id(id), "bad chat id");
+        let path = self.folder(project)?.join(format!("{id}.json"));
+        let lock = chat_write_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(anyhow::anyhow!("{}: {e}", path.display())),
+        };
+        let mut on_disk: Chat = serde_json::from_str(&raw)?;
+        let new_prompt = on_disk.session_prompt_tokens.max(prompt_tokens);
+        let new_completion = on_disk.session_completion_tokens.max(completion_tokens);
+        let new_cost = on_disk.session_cost_usd.max(cost_usd);
+        if on_disk.session_prompt_tokens == new_prompt
+            && on_disk.session_completion_tokens == new_completion
+            && (on_disk.session_cost_usd - new_cost).abs() <= f64::EPSILON
+        {
+            return Ok(());
+        }
+        on_disk.session_prompt_tokens = new_prompt;
+        on_disk.session_completion_tokens = new_completion;
+        on_disk.session_cost_usd = new_cost;
+        write_private_json(&path, &on_disk)?;
+        Ok(())
     }
 
     /// A project's top-level chats (excluding sub-agent child transcripts), most recently updated first.
@@ -1394,6 +1437,23 @@ fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn chat_write_lock(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+    let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = map.get(path).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if map.len() > 64 {
+        map.retain(|_, v| v.strong_count() > 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
+
 fn write_private_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> anyhow::Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2328,5 +2388,41 @@ mod tests {
                 .and_then(|c| c.pinned_user_prompt.as_deref()),
             Some("Fresh post-clear prompt")
         );
+    }
+
+    #[test]
+    fn update_session_metrics_preserves_newer_messages_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-chat-metrics-race-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ChatStore::at(&dir);
+        let mut chat = Chat::new("Race test");
+        chat.project = "proj1".into();
+        chat.messages.push(json!({"role": "user", "content": "turn 1"}));
+        store.save(&mut chat).unwrap();
+
+        // Simulate next turn saving a second message before TurnFinished metrics flush runs.
+        let mut newer = chat.clone();
+        newer.messages.push(json!({"role": "user", "content": "turn 2"}));
+        store.save(&mut newer).unwrap();
+
+        // Detached metrics update must update tokens/cost without clobbering turn 2.
+        store
+            .update_session_metrics("proj1", &chat.id, 1200, 400, 0.05)
+            .unwrap();
+
+        let reloaded = store.load("proj1", &chat.id).unwrap();
+        assert_eq!(reloaded.messages.len(), 2);
+        assert_eq!(reloaded.messages[1]["content"], "turn 2");
+        assert_eq!(reloaded.session_prompt_tokens, 1200);
+        assert_eq!(reloaded.session_completion_tokens, 400);
+        assert!((reloaded.session_cost_usd - 0.05).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3378,15 +3378,23 @@ async fn authorize_call(
     ) {
         ApprovalDecision::Allow => {
             // Distinguish session-scoped grants (`[a]` / `[p]`) from base policy auto-allow.
-            let base_would_ask = cfg.approval_rules.evaluate(
-                &call.name,
-                &call.arguments,
-                cfg.approvals,
-                provider_needs_approval,
-                &[],
-                &[],
-                false,
-            ) == ApprovalDecision::Ask;
+            // When no session overrides are active, the first evaluation already reflects base policy.
+            let base_would_ask = if !session_auto
+                && session_prefixes.is_empty()
+                && session_tools.is_empty()
+            {
+                false
+            } else {
+                cfg.approval_rules.evaluate(
+                    &call.name,
+                    &call.arguments,
+                    cfg.approvals,
+                    provider_needs_approval,
+                    &[],
+                    &[],
+                    false,
+                ) == ApprovalDecision::Ask
+            };
             Ok(if base_would_ask {
                 crate::approval::ApprovalOrigin::SessionRule
             } else {

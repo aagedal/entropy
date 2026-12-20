@@ -505,19 +505,21 @@ pub fn consume_anthropic_sse(
                 let block = &value["content_block"];
                 match block["type"].as_str().unwrap_or("") {
                     "tool_use" => {
-                        let call_idx = calls.len();
-                        let initial_args = block
-                            .get("input")
-                            .and_then(Value::as_object)
-                            .filter(|m| !m.is_empty())
-                            .map(|_| block["input"].to_string())
-                            .unwrap_or_default();
-                        calls.push(ToolCall {
-                            id: block["id"].as_str().unwrap_or("").to_string(),
-                            name: block["name"].as_str().unwrap_or("").to_string(),
-                            arguments: initial_args,
-                        });
-                        state.block_to_call.insert(idx, call_idx);
+                        if calls.len() < super::MAX_STREAM_TOOL_CALLS {
+                            let call_idx = calls.len();
+                            let initial_args = block
+                                .get("input")
+                                .and_then(Value::as_object)
+                                .filter(|m| !m.is_empty())
+                                .map(|_| block["input"].to_string())
+                                .unwrap_or_default();
+                            calls.push(ToolCall {
+                                id: block["id"].as_str().unwrap_or("").to_string(),
+                                name: block["name"].as_str().unwrap_or("").to_string(),
+                                arguments: initial_args,
+                            });
+                            state.block_to_call.insert(idx, call_idx);
+                        }
                     }
                     "text" => {
                         if let Some(t) = block["text"].as_str() {

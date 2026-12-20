@@ -2182,7 +2182,7 @@ fn draw_command_detail_overlay(
     let output_text = state.command_output_for_id(&cmd.id, 64 * 1024);
     let output_hash = fast_str_hash(&output_text);
     let theme_gen = super::theme_generation();
-    let out_lines = {
+    {
         let mut cache = state.command_detail_cache.borrow_mut();
         let hit = cache.valid
             && cache.id == cmd.id
@@ -2209,8 +2209,9 @@ fn draw_command_detail_overlay(
             cache.is_ongoing = cmd.is_ongoing();
             cache.valid = true;
         }
-        cache.lines.clone()
-    };
+    }
+    let cache_borrow = state.command_detail_cache.borrow();
+    let out_lines: &[Line<'static>] = &cache_borrow.lines;
 
     let make_divider = |w: usize| -> Line<'static> {
         let right_label = if cmd.is_ongoing() {
@@ -2244,19 +2245,52 @@ fn draw_command_detail_overlay(
     };
 
     if view.unified_scroll {
-        let mut combined = Vec::with_capacity(cmd_lines.len() + out_lines.len() + 3);
-        combined.push(Line::from(Span::styled(
+        let mut header_lines = Vec::with_capacity(cmd_lines.len() + 3);
+        header_lines.push(Line::from(Span::styled(
             "── Full command ",
             Style::default()
                 .fg(c_tool_accent())
                 .add_modifier(Modifier::BOLD),
         )));
-        combined.extend(cmd_lines);
-        combined.push(Line::default());
-        combined.push(make_divider(content_w));
-        combined.extend(out_lines);
+        header_lines.extend(cmd_lines);
+        header_lines.push(Line::default());
+        header_lines.push(make_divider(content_w));
 
-        render_scrolled_lines_with_follow(frame, inner, state, combined, view.scroll, view.follow);
+        let total_len = header_lines.len() + out_lines.len();
+        let view_h = inner.height as usize;
+        let max_scroll = total_len.saturating_sub(view_h);
+        state.overlay_max_scroll.set(max_scroll);
+        let scroll_top = if view.follow {
+            max_scroll
+        } else {
+            view.scroll.min(max_scroll)
+        };
+        let has_sb = max_scroll > 0 && inner.width > 2;
+        let text_area = if has_sb {
+            Rect {
+                width: inner.width.saturating_sub(1),
+                ..inner
+            }
+        } else {
+            inner
+        };
+        let visible: Vec<Line<'static>> = header_lines
+            .iter()
+            .chain(out_lines.iter())
+            .skip(scroll_top)
+            .take(view_h)
+            .cloned()
+            .collect();
+        frame.render_widget(Paragraph::new(visible), text_area);
+        if has_sb {
+            let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
+            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_symbol("┃")
+                .thumb_style(Style::default().fg(c_border_subtle()));
+            frame.render_stateful_widget(scrollbar, inner, &mut sb_state);
+        }
         return;
     }
 
@@ -2327,7 +2361,7 @@ fn render_scrolled_lines_with_follow(
     frame: &mut Frame,
     area: Rect,
     state: &AppState,
-    lines: Vec<Line<'static>>,
+    lines: &[Line<'static>],
     scroll: usize,
     follow: bool,
 ) {
@@ -2348,11 +2382,8 @@ fn render_scrolled_lines_with_follow(
     } else {
         area
     };
-    let visible: Vec<Line<'static>> = lines
-        .into_iter()
-        .skip(scroll_top)
-        .take(view_h)
-        .collect();
+    let end = (scroll_top + view_h).min(lines.len());
+    let visible: Vec<Line<'static>> = lines[scroll_top..end].to_vec();
     frame.render_widget(Paragraph::new(visible), text_area);
     if has_sb {
         let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);

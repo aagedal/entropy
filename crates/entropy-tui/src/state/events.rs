@@ -1426,14 +1426,30 @@ impl AppState {
                         reloaded.session_completion_tokens = self.session_metrics.completion_tokens;
                         reloaded.session_cost_usd = cost;
                         if need_save {
+                            let project_id = reloaded.project.clone();
+                            let chat_id_for_save = reloaded.id.clone();
+                            let prompt_tokens = reloaded.session_prompt_tokens;
+                            let completion_tokens = reloaded.session_completion_tokens;
+                            let cost_usd = reloaded.session_cost_usd;
                             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                                 let store = self.store.clone();
-                                let mut to_save = reloaded.clone();
                                 handle.spawn_blocking(move || {
-                                    let _ = store.save(&mut to_save);
+                                    let _ = store.update_session_metrics(
+                                        &project_id,
+                                        &chat_id_for_save,
+                                        prompt_tokens,
+                                        completion_tokens,
+                                        cost_usd,
+                                    );
                                 });
                             } else {
-                                let _ = self.store.save(&mut reloaded);
+                                let _ = self.store.update_session_metrics(
+                                    &project_id,
+                                    &chat_id_for_save,
+                                    prompt_tokens,
+                                    completion_tokens,
+                                    cost_usd,
+                                );
                             }
                         }
                         let prev = std::mem::replace(&mut self.chat, reloaded);

@@ -545,7 +545,9 @@ pub fn consume_responses_sse(
             "response.output_item.added" => {
                 let out_idx = value["output_index"].as_u64().unwrap_or(0) as usize;
                 let item = &value["item"];
-                if item["type"].as_str() == Some("function_call") {
+                if item["type"].as_str() == Some("function_call")
+                    && calls.len() < super::MAX_STREAM_TOOL_CALLS
+                {
                     let call_idx = calls.len();
                     let id = item["call_id"]
                         .as_str()
@@ -579,7 +581,7 @@ pub fn consume_responses_sse(
                         {
                             call.arguments = args.to_string();
                         }
-                    } else {
+                    } else if calls.len() < super::MAX_STREAM_TOOL_CALLS {
                         let call_idx = calls.len();
                         let id = item["call_id"]
                             .as_str()

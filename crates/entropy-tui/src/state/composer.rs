@@ -624,9 +624,11 @@ impl Composer {
 
     pub fn take_and_record(&mut self) -> String {
         let submitted = self.expanded_text().trim().to_string();
+        let mut was_sensitive = false;
         if !submitted.is_empty() {
             // Never record plaintext API keys passed to `/connect <target> <key>` in Up-arrow history.
             let history_entry = redact_sensitive_command_for_history(&submitted);
+            was_sensitive = history_entry != submitted;
             if self.history.last().map(String::as_str) != Some(history_entry.as_str()) {
                 self.history.push(history_entry.clone());
                 if self.history.len() > MAX_PERSISTED_HISTORY {
@@ -636,7 +638,24 @@ impl Composer {
                 self.persist_history_entry(&history_entry);
             }
         }
-        self.clear();
+        if was_sensitive {
+            // Never retain plaintext API keys from `/connect` or `/provider` in undo/redo stacks.
+            self.text.clear();
+            self.cursor = 0;
+            self.history_idx = None;
+            self.pasted_blocks.clear();
+            self.undo_stack.retain(|snap| {
+                let trimmed = snap.text.trim();
+                redact_sensitive_command_for_history(trimmed) == trimmed
+            });
+            self.redo_stack.retain(|snap| {
+                let trimmed = snap.text.trim();
+                redact_sensitive_command_for_history(trimmed) == trimmed
+            });
+            self.bump_text_gen();
+        } else {
+            self.clear();
+        }
         submitted
     }
 
@@ -2095,5 +2114,23 @@ mod special_at_tests {
         let expanded = expand_special_at_mentions("Fix @problems please", &dir, None);
         assert!(expanded.contains("<context source=\"@problems (LSP diagnostics)\">"), "{expanded}");
         assert!(expanded.contains("no cached LSP"), "{expanded}");
+    }
+
+    #[test]
+    fn sensitive_connect_command_is_purged_from_composer_undo_stack() {
+        let mut c = Composer::default();
+        c.insert_str("/connect openai ");
+        c.insert_str("sk-super-secret-12345");
+        let submitted = c.take_and_record();
+        assert_eq!(submitted, "/connect openai sk-super-secret-12345");
+        assert_eq!(c.history.last().map(String::as_str), Some("/connect openai"));
+        // Pressing Ctrl+Z must never recover the plaintext API key.
+        while c.undo() {
+            assert!(
+                !c.text.contains("sk-super-secret-12345"),
+                "plaintext API key leaked via undo: {:?}",
+                c.text
+            );
+        }
     }
 }
