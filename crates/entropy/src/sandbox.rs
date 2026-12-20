@@ -111,6 +111,14 @@ pub enum LinuxSandboxBackend {
 pub struct LandlockPolicy {
     /// Paths allowed read + execute (never writable). Excludes sensitive credential targets.
     pub read_only_paths: Vec<PathBuf>,
+    /// Directories allowed `LANDLOCK_ACCESS_FS_READ_DIR` only (never file read, execute, or
+    /// write). Used for carved non-sensitive workspace ancestor directories when `path_rules`
+    /// split the workspace into per-entry rules, so directory enumeration (`ls`, `git status`,
+    /// `rg .`, `fd`) still succeeds while hidden files remain unreadable (`EACCES`). Because
+    /// Landlock `PATH_BENEATH` rules inherit downward, hidden filenames remain listable via
+    /// `readdir` even though `open()` is denied; Bubblewrap (`bwrap`) is preferred on Linux for
+    /// full mount-based hiding.
+    pub read_dir_only_paths: Vec<PathBuf>,
     /// Paths allowed read + write + execute (workspace, temp dirs, approved caches, `/dev/null`).
     pub read_write_paths: Vec<PathBuf>,
     /// Whether TCP bind/connect should be blocked (enforced on Landlock ABI >= 4).
@@ -785,7 +793,7 @@ fn warn_landlock_limitations_once(mode: SandboxMode, abi_version: u32, has_path_
         WARNED_PATH_RULES.get_or_init(|| {
             tracing::warn!(
                 abi_version,
-                "Linux Landlock fallback enforces `hidden_paths`/`write_protected_paths` on existing workspace entries via per-entry rules; install Bubblewrap (`bwrap`) for full mount-based path masking"
+                "Linux Landlock fallback enforces `hidden_paths`/`write_protected_paths` on existing workspace entries via per-entry rules (carved ancestor dirs grant directory listing only: hidden files cannot be opened, but hidden filenames may appear in `readdir` and creating new top-level entries at carved roots is blocked); install Bubblewrap (`bwrap`) for full mount-based path masking"
             );
         });
     }
@@ -1911,6 +1919,7 @@ pub fn build_linux_landlock_policy_with_rules(
     path_rules: &crate::path_rules::PathBoundaryRules,
 ) -> LandlockPolicy {
     let mut read_only_paths: Vec<PathBuf> = Vec::new();
+    let mut read_dir_only_paths: Vec<PathBuf> = Vec::new();
     let mut read_write_paths: Vec<PathBuf> = Vec::new();
 
     let push_unique = |list: &mut Vec<PathBuf>, p: PathBuf| {
@@ -2004,6 +2013,7 @@ pub fn build_linux_landlock_policy_with_rules(
                     path_rules,
                     Some(ctx),
                     &mut read_only_paths,
+                    &mut read_dir_only_paths,
                     &mut read_write_paths,
                 );
             }
@@ -2014,6 +2024,7 @@ pub fn build_linux_landlock_policy_with_rules(
             path_rules,
             None,
             &mut read_only_paths,
+            &mut read_dir_only_paths,
             &mut read_write_paths,
         );
     } else {
@@ -2072,19 +2083,24 @@ pub fn build_linux_landlock_policy_with_rules(
 
     LandlockPolicy {
         read_only_paths,
+        read_dir_only_paths,
         read_write_paths,
         block_tcp_network: !allow_network,
     }
 }
 
-/// Carves `ws` into per-entry Landlock `read_only_paths` and `read_write_paths` so existing
-/// `hidden_paths` are completely omitted and `write_protected_paths` are granted read-only access
-/// (including descending into write-protected directories that contain nested hidden entries).
+/// Carves `ws` into per-entry Landlock `read_only_paths`, `read_dir_only_paths`, and
+/// `read_write_paths` so existing `hidden_paths` are completely omitted from file-read/write rules,
+/// `write_protected_paths` are granted read-only access (descending into write-protected
+/// directories that contain nested hidden entries), and carved non-sensitive ancestor directories
+/// receive `FS_READ_DIR` only so tools like `ls`, `git status`, `rg .`, and `fd` can enumerate
+/// workspace directories without gaining `open()` access to hidden files.
 fn collect_workspace_entries_with_path_rules(
     ws: &Path,
     path_rules: &crate::path_rules::PathBoundaryRules,
     home_ctx: Option<&HomeSensitiveContext>,
     read_only_paths: &mut Vec<PathBuf>,
+    read_dir_only_paths: &mut Vec<PathBuf>,
     read_write_paths: &mut Vec<PathBuf>,
 ) {
     let (hidden_hits, ro_hits) = collect_bwrap_path_rule_targets(ws, path_rules, 256);
@@ -2133,6 +2149,22 @@ fn collect_workspace_entries_with_path_rules(
         std::collections::VecDeque::from([(ws.to_path_buf(), false)]);
 
     while let Some((dir, in_ro)) = queue.pop_front() {
+        // Grant `FS_READ_DIR` only on non-sensitive carved ancestor directories so directory
+        // enumeration (`ls`, `git status`, `rg .`, `fd`) works without allowing `open()` on
+        // hidden files. Skip sensitive ancestors (e.g. `$HOME` containing `~/.ssh`) and skip
+        // subdirectories already covered by an ancestor in `read_dir_only_paths`.
+        let is_sensitive_dir = home_ctx.is_some_and(|ctx| {
+            ctx.is_sensitive(&dir, &dir)
+                || ctx.is_sensitive_parent_dir(&dir, &dir)
+                || ctx.has_existing_cache_credentials_under(&dir, &dir)
+        });
+        if !is_sensitive_dir
+            && !read_dir_only_paths
+                .iter()
+                .any(|existing| path_starts_with_fs(&dir, existing))
+        {
+            read_dir_only_paths.push(dir.clone());
+        }
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -2683,8 +2715,11 @@ mod landlock {
                 0
             };
 
-            let mut rules =
-                Vec::with_capacity(policy.read_only_paths.len() + policy.read_write_paths.len());
+            let mut rules = Vec::with_capacity(
+                policy.read_only_paths.len()
+                    + policy.read_dir_only_paths.len()
+                    + policy.read_write_paths.len(),
+            );
 
             for p in &policy.read_only_paths {
                 if let Ok(meta) = std::fs::metadata(p)
@@ -2693,6 +2728,18 @@ mod landlock {
                     rules.push(PreparedRule {
                         path: cpath,
                         allowed_access: ro_access(meta.is_dir(), abi_version),
+                        required: false,
+                    });
+                }
+            }
+            for p in &policy.read_dir_only_paths {
+                if let Ok(meta) = std::fs::metadata(p)
+                    && meta.is_dir()
+                    && let Ok(cpath) = CString::new(p.as_os_str().as_bytes())
+                {
+                    rules.push(PreparedRule {
+                        path: cpath,
+                        allowed_access: FS_READ_DIR,
                         required: false,
                     });
                 }
@@ -3850,9 +3897,15 @@ mod tests {
         let ll = build_linux_landlock_policy_with_rules(&base, None, &tmp, false, &[], &rules);
         let canon_base = resolve_best_effort(&base);
         assert!(
-            !ll.read_write_paths.contains(&canon_base),
-            "expected carved workspace root not to be granted blanket RW under Landlock: {:?}",
-            ll.read_write_paths
+            !ll.read_write_paths.contains(&canon_base)
+                && !ll.read_only_paths.contains(&canon_base),
+            "expected carved workspace root not to be granted blanket RO/RW under Landlock: {:?}",
+            ll
+        );
+        assert!(
+            ll.read_dir_only_paths.contains(&canon_base),
+            "expected carved workspace root to get READ_DIR-only rule so ls/git status work: {:?}",
+            ll.read_dir_only_paths
         );
         assert!(
             ll.read_write_paths.contains(&canon_base.join("src")),
@@ -3948,11 +4001,22 @@ mod tests {
             }
         }
 
+        assert!(
+            ll.read_dir_only_paths.contains(&canon_ws),
+            "carved workspace root should receive READ_DIR-only access: {:?}",
+            ll.read_dir_only_paths
+        );
         // Also test ws == $HOME carving nested hidden files inside subdirectories.
         std::fs::create_dir_all(home.join(".ssh")).unwrap();
         std::fs::write(home.join(".ssh/id_rsa"), "KEY\n").unwrap();
         let ll_home =
             build_linux_landlock_policy_with_rules(&home, Some(&home), &tmp, false, &[], &rules);
+        let canon_home = resolve_best_effort(&home);
+        assert!(
+            !ll_home.read_dir_only_paths.contains(&canon_home),
+            "sensitive $HOME root must not receive READ_DIR-only access: {:?}",
+            ll_home.read_dir_only_paths
+        );
         for p in ll_home
             .read_only_paths
             .iter()
@@ -3998,5 +4062,109 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_landlock_carved_workspace_allows_readdir_while_denying_hidden_and_wp_writes() {
+        let Some(abi) = landlock::probe_abi_version() else {
+            return;
+        };
+        let base_dir = std::env::current_dir()
+            .map(|d| d.join("target"))
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let dir = base_dir.join(format!("entropy-ll-carved-{}", std::process::id()));
+        let resolved_dir = resolve_best_effort(&dir);
+        if resolved_dir.starts_with("/tmp") || resolved_dir.starts_with("/var/tmp") {
+            return;
+        }
+        struct CleanupGuard(PathBuf);
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _cleanup = CleanupGuard(dir.clone());
+
+        let home = dir.join("home");
+        let ws = home.join("projects/app");
+        let tmp = dir.join("tmp");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join("tests")).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(home.join(".ssh/id_test"), "SSH_KEY").unwrap();
+        std::fs::write(ws.join(".env"), "TOP_SECRET_ENV=1\n").unwrap();
+        std::fs::write(ws.join("tests/.env"), "NESTED_SECRET=2\n").unwrap();
+        std::fs::write(ws.join("tests/unit.rs"), "fn ok() {}\n").unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let rules = crate::path_rules::PathBoundaryRules::new(
+            vec![".env".into()],
+            vec!["tests/".into()],
+        );
+        let policy = build_linux_landlock_policy_with_rules(&ws, Some(&home), &tmp, true, &[], &rules);
+        let run_under_landlock = |shell_cmd: &str| {
+            let prepared = landlock::PreparedLandlock::from_policy(&policy, abi);
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", shell_cmd]).current_dir(&ws);
+            use std::os::unix::process::CommandExt as _;
+            unsafe {
+                cmd.pre_exec(move || prepared.apply_in_child());
+            }
+            cmd.output().expect("spawn landlock child")
+        };
+
+        // 1. Directory listing on carved workspace root and carved write-protected subdir works.
+        let ls_root = run_under_landlock("ls -a .");
+        assert!(
+            ls_root.status.success(),
+            "ls on carved workspace root failed: {}",
+            String::from_utf8_lossy(&ls_root.stderr)
+        );
+        let ls_tests = run_under_landlock("ls tests");
+        assert!(
+            ls_tests.status.success(),
+            "ls on carved tests/ subdir failed: {}",
+            String::from_utf8_lossy(&ls_tests.stderr)
+        );
+
+        // 2. Hidden files cannot be opened for reading despite READ_DIR on their parent dir.
+        let read_env = run_under_landlock("cat .env");
+        assert!(
+            !read_env.status.success(),
+            "reading hidden .env must be denied by Landlock"
+        );
+        assert!(!String::from_utf8_lossy(&read_env.stdout).contains("TOP_SECRET_ENV"));
+
+        let read_nested_env = run_under_landlock("cat tests/.env");
+        assert!(
+            !read_nested_env.status.success(),
+            "reading nested hidden tests/.env must be denied by Landlock"
+        );
+        assert!(!String::from_utf8_lossy(&read_nested_env.stdout).contains("NESTED_SECRET"));
+
+        // 3. Write-protected files are readable but not writable.
+        let read_wp = run_under_landlock("cat tests/unit.rs");
+        assert!(
+            read_wp.status.success(),
+            "reading write-protected tests/unit.rs failed: {}",
+            String::from_utf8_lossy(&read_wp.stderr)
+        );
+        let write_wp = run_under_landlock("echo bad > tests/unit.rs");
+        assert!(
+            !write_wp.status.success(),
+            "writing to write-protected tests/unit.rs must be denied by Landlock"
+        );
+
+        // 4. Non-protected workspace subdirectories remain writable.
+        let write_src = run_under_landlock("echo ok > src/new.rs && cat src/new.rs");
+        assert!(
+            write_src.status.success(),
+            "writing inside src/ failed: {}",
+            String::from_utf8_lossy(&write_src.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&write_src.stdout).trim(), "ok");
     }
 }

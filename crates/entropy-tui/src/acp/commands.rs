@@ -786,7 +786,14 @@ pub(super) async fn try_handle_acp_slash_command(
                 write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
                 return true;
             };
-            match git::apply_patch_file_with_options(&sess.cwd, &chosen.patch_path, three_way).await
+            let path_rules = sess.config.permissions.path_boundary_rules();
+            match git::apply_patch_file_with_rules(
+                &sess.cwd,
+                &chosen.patch_path,
+                three_way,
+                Some(&path_rules),
+            )
+            .await
             {
                 Ok(summary) => {
                     emit_text_chunk(writer, session_id, "agent_message_chunk", &summary).await;

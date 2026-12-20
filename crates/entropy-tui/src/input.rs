@@ -105,7 +105,9 @@ pub(crate) fn match_alt_shortcut_with(
     // Opt+M -> `µ`, Opt+R -> `®`, Opt+B -> `∫`, Opt+F -> `ƒ`, and Opt+D -> `∂` with no ALT flag.
     // Enabled by default on macOS and opt-in (`macos_option_shortcuts = true`) elsewhere so
     // Linux/Windows users can still type `µ`/`®` via AltGr unless they opt in for Mac remote sessions.
-    // Note: do NOT match `’` (curly apostrophe), as users legitimately type/paste it in prose.
+    // Note: do NOT match `’` (curly apostrophe), `ç` (French/Portuguese/Turkish), or `ß`
+    // (German/Austrian QWERTZ primary letter key), as users legitimately type/paste them in prose
+    // (use `Alt+S` or `/stash` for draft stashing, and `Alt+C` / `F5` / `/copy` for copy picker).
     if macos_option_chars {
         match key.code {
             KeyCode::Char('π' | '∏') => return Some(AltShortcut::Provider),
@@ -114,7 +116,6 @@ pub(crate) fn match_alt_shortcut_with(
             KeyCode::Char('∫') => return Some(AltShortcut::WordLeft),
             KeyCode::Char('ƒ') => return Some(AltShortcut::WordRight),
             KeyCode::Char('∂') => return Some(AltShortcut::DeleteWordForward),
-            KeyCode::Char('ß') => return Some(AltShortcut::StashDraft),
             _ => {}
         }
     }
@@ -1651,11 +1652,18 @@ fn handle_overlay_key(
                                 } else {
                                     sub.patch_status = Some("applying…".into());
                                     let root = state.workspace_root.clone();
+                                    let path_rules =
+                                        state.config.permissions.path_boundary_rules();
                                     let tx = tx.clone();
                                     tokio::spawn(async move {
-                                        let res = git::apply_patch_file(&root, &patch_path)
-                                            .await
-                                            .map_err(|e| format!("{e:#}"));
+                                        let res = git::apply_patch_file_with_rules(
+                                            &root,
+                                            &patch_path,
+                                            false,
+                                            Some(&path_rules),
+                                        )
+                                        .await
+                                        .map_err(|e| format!("{e:#}"));
                                         let _ = tx.send(TuiEvent::PatchApplied {
                                             subagent_id: sub_id,
                                             result: res,

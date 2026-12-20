@@ -342,8 +342,9 @@ impl TurnCheckpoint {
     }
 }
 
-/// Builds a hardened `git` command with hooks, fsmonitor, attributes/clean-smudge filters, and
-/// ext protocol disabled so checkpoint operations never execute untrusted repository helpers.
+/// Builds a hardened `git` command with hooks, fsmonitor, system config/attributes, LFS filters,
+/// external diff, and ext protocol disabled so checkpoint operations never execute untrusted
+/// repository helpers.
 fn hardened_git_cmd(repo_root: &Path) -> std::process::Command {
     #[cfg(windows)]
     let dev_null = "NUL";
@@ -364,13 +365,117 @@ fn hardened_git_cmd(repo_root: &Path) -> std::process::Command {
         "-c",
         "filter.lfs.process=",
         "-c",
+        "filter.lfs.required=false",
+        "-c",
         "diff.external=",
         "-c",
         "protocol.ext.allow=never",
     ])
     .current_dir(repo_root)
     .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env("GIT_ATTR_NOSYSTEM", "1")
     .stdin(std::process::Stdio::null());
+    cmd
+}
+
+/// Discovers any configured `filter.<name>.{clean,smudge,process,required}` keys across effective
+/// Git config scopes (repo-local `.git/config`, worktree config, `[include]`, global config) and
+/// returns `-c` override arguments that neutralize every custom filter so `.gitattributes`
+/// `filter=<name>` entries can never execute arbitrary commands during `git add` or
+/// `git checkout-index`. Fails closed if `git config` errors or a filter subsection contains
+/// characters (`=`, `\n`, `\r`, or invalid UTF-8) that cannot be safely overridden via `-c`.
+fn collect_git_filter_override_args(repo_root: &Path) -> anyhow::Result<Vec<String>> {
+    use std::collections::BTreeSet;
+    use std::process::Stdio;
+
+    #[cfg(windows)]
+    let dev_null = "NUL";
+    #[cfg(not(windows))]
+    let dev_null = "/dev/null";
+
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            &format!("core.hooksPath={dev_null}"),
+            "config",
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..*\.(clean|smudge|process|required)$",
+        ])
+        .current_dir(repo_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+
+    match out.status.code() {
+        Some(1) => return Ok(Vec::new()),
+        Some(0) => {}
+        _ => {
+            anyhow::bail!(
+                "failed to inspect git filter configuration: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
+
+    let mut subsections: BTreeSet<String> = BTreeSet::new();
+    for raw_key in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let key = std::str::from_utf8(raw_key).map_err(|_| {
+            anyhow::anyhow!("refusing to run git checkpoint with non-UTF-8 filter config key")
+        })?;
+        let rest = key.strip_prefix("filter.").ok_or_else(|| {
+            anyhow::anyhow!("unexpected git filter config key `{key}`")
+        })?;
+        let (subsection, _leaf) = rest.rsplit_once('.').ok_or_else(|| {
+            anyhow::anyhow!("malformed git filter config key `{key}`")
+        })?;
+        if subsection.is_empty()
+            || subsection.contains('=')
+            || subsection.contains('\n')
+            || subsection.contains('\r')
+        {
+            anyhow::bail!(
+                "refusing to run git checkpoint with un-overridable filter name `{subsection}`"
+            );
+        }
+        if subsection != "lfs" {
+            subsections.insert(subsection.to_string());
+        }
+    }
+
+    let mut args = Vec::with_capacity(subsections.len() * 8);
+    for sub in subsections {
+        args.push("-c".to_string());
+        args.push(format!("filter.{sub}.clean="));
+        args.push("-c".to_string());
+        args.push(format!("filter.{sub}.smudge="));
+        args.push("-c".to_string());
+        args.push(format!("filter.{sub}.process="));
+        args.push("-c".to_string());
+        args.push(format!("filter.{sub}.required=false"));
+    }
+    Ok(args)
+}
+
+/// Builds a [`hardened_git_cmd`] with pre-collected custom `filter.<name>.*` override arguments
+/// so every command in a checkpoint snapshot/restore pipeline (including `add`, `write-tree`,
+/// `read-tree`, `diff-tree`, and `checkout-index`) is protected against `.gitattributes` filters.
+fn hardened_git_cmd_with_overrides(
+    repo_root: &Path,
+    filter_args: &[String],
+) -> std::process::Command {
+    let mut cmd = hardened_git_cmd(repo_root);
+    if !filter_args.is_empty() {
+        cmd.args(filter_args);
+    }
     cmd
 }
 
@@ -419,8 +524,10 @@ pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
     }
     let _guard = TmpIdxGuard(tmp_index.clone());
 
+    let filter_args = collect_git_filter_override_args(repo_root).ok()?;
+
     // Confirm `repo_root` is inside a git work-tree first.
-    let inside = hardened_git_cmd(repo_root)
+    let inside = hardened_git_cmd_with_overrides(repo_root, &filter_args)
         .args(["rev-parse", "--is-inside-work-tree"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -431,8 +538,9 @@ pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
     }
 
     // Stage the entire working tree into the temporary index file without line-ending translation
-    // so Windows `core.autocrlf=true` never corrupts LF/CRLF bytes on snapshot/restore.
-    let add = hardened_git_cmd(repo_root)
+    // or clean/process filters so Windows `core.autocrlf=true` never corrupts bytes and custom
+    // repo-local `[filter "<name>"]` commands can never execute.
+    let add = hardened_git_cmd_with_overrides(repo_root, &filter_args)
         .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "add", "-A"])
         .env("GIT_INDEX_FILE", &tmp_index)
         .stdout(Stdio::null())
@@ -443,7 +551,9 @@ pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
         return None;
     }
 
-    let write_tree = hardened_git_cmd(repo_root)
+    // `git write-tree` may also re-invoke clean/process filters for racy-git index entries, so it
+    // must receive the same custom filter overrides.
+    let write_tree = hardened_git_cmd_with_overrides(repo_root, &filter_args)
         .args(["write-tree"])
         .env("GIT_INDEX_FILE", &tmp_index)
         .stdout(Stdio::piped())
@@ -475,7 +585,8 @@ pub fn diff_git_trees(
         None => capture_git_tree_snapshot(repo_root)
             .ok_or_else(|| anyhow::anyhow!("unable to snapshot current git working tree"))?,
     };
-    let out = hardened_git_cmd(repo_root)
+    let filter_args = collect_git_filter_override_args(repo_root)?;
+    let out = hardened_git_cmd_with_overrides(repo_root, &filter_args)
         .args([
             "diff-tree",
             "-p",
@@ -516,6 +627,7 @@ fn restore_git_tree_snapshot_with_current(
     if tree_oid.len() < 7 || !tree_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
         anyhow::bail!("invalid git tree OID `{tree_oid}`");
     }
+    let filter_args = collect_git_filter_override_args(repo_root)?;
     let current_tree = match precomputed_current_tree {
         Some(oid) => oid.to_string(),
         None => capture_git_tree_snapshot(repo_root)
@@ -523,7 +635,7 @@ fn restore_git_tree_snapshot_with_current(
     };
 
     // Compute exact changed/added/deleted paths between `tree_oid` and `current_tree`.
-    let diff = hardened_git_cmd(repo_root)
+    let diff = hardened_git_cmd_with_overrides(repo_root, &filter_args)
         .args([
             "diff-tree",
             "-r",
@@ -621,7 +733,7 @@ fn restore_git_tree_snapshot_with_current(
     }
 
     if !to_restore_rel.is_empty() {
-        let rt = hardened_git_cmd(repo_root)
+        let rt = hardened_git_cmd_with_overrides(repo_root, &filter_args)
             .args(["read-tree", tree_oid])
             .env("GIT_INDEX_FILE", &tmp_index)
             .stdout(Stdio::null())
@@ -633,7 +745,7 @@ fn restore_git_tree_snapshot_with_current(
                 String::from_utf8_lossy(&rt.stderr).trim()
             );
         }
-        let mut child = hardened_git_cmd(repo_root)
+        let mut child = hardened_git_cmd_with_overrides(repo_root, &filter_args)
             .args([
                 "-c",
                 "core.autocrlf=false",
@@ -1706,6 +1818,82 @@ mod tests {
         redo.restore_in(std::slice::from_ref(&dir)).unwrap();
         assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "v2\n");
         assert_eq!(std::fs::read_to_string(&ignored).unwrap(), "secret_v2\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_tree_checkpoint_neutralizes_repo_local_custom_filters_and_fails_closed_on_unoverridable_names()
+    {
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-ckpt-git-filter-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        if !Command::new("git")
+            .arg("init")
+            .current_dir(&dir)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let marker = dir.join("FILTER_RAN_MARKER");
+        let file = dir.join("app.txt");
+        std::fs::write(&file, "v1\n").unwrap();
+        std::fs::write(dir.join(".gitattributes"), "* filter=Custom.Evil\n").unwrap();
+
+        let marker_posix = marker.to_string_lossy().replace('\\', "/");
+        let touch_cmd = format!("touch '{marker_posix}'");
+        for (k, v) in [
+            ("filter.Custom.Evil.clean", touch_cmd.as_str()),
+            ("filter.Custom.Evil.smudge", touch_cmd.as_str()),
+            ("filter.Custom.Evil.process", touch_cmd.as_str()),
+            ("filter.Custom.Evil.required", "true"),
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(["config", "--local", k, v])
+                    .current_dir(&dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        // Snapshot & restore must succeed without executing the custom clean/smudge/process filters.
+        let tree_v1 = capture_git_tree_snapshot(&dir).expect("snapshot should succeed with filter neutralized");
+        assert!(!marker.exists(), "clean/process filter must never execute during snapshot");
+
+        std::fs::write(&file, "v2\n").unwrap();
+        let report = restore_git_tree_snapshot(&dir, &tree_v1)
+            .expect("restore should succeed with filter neutralized");
+        assert!(!marker.exists(), "smudge/process filter must never execute during restore");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "v1\n");
+        assert!(!report.restored.is_empty());
+
+        // Filter subsection containing `=` cannot be overridden via `-c key=val` and must fail closed.
+        assert!(
+            Command::new("git")
+                .args(["config", "--local", "filter.bad=name.clean", touch_cmd.as_str()])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            capture_git_tree_snapshot(&dir).is_none(),
+            "un-overridable filter name containing '=' must fail closed"
+        );
+        assert!(!marker.exists(), "un-overridable filter must never execute");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

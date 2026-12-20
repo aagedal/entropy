@@ -1760,10 +1760,12 @@ where
                             write_err(&writer, req_id, "no matching worktree patch found").await;
                             continue;
                         };
-                        match git::apply_patch_file_with_options(
+                        let path_rules = cfg.config.permissions.path_boundary_rules();
+                        match git::apply_patch_file_with_rules(
                             &cfg.workspace_root,
                             &chosen.patch_path,
                             three_way,
+                            Some(&path_rules),
                         )
                         .await
                         {

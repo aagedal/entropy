@@ -2664,6 +2664,215 @@ async fn stop_hook_blocks_completion_feeds_diagnostic_and_caps_retries() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn stop_hook_fires_for_custom_and_mcp_tools_without_regressing_done_check() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-stop-custom-mcp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("note.txt"), "hello\n").unwrap();
+
+    // 1. User `stop` hook targeting an `mcp__*` extra tool fires after that tool executes,
+    //    while built-in `done_check` (`["write", "edit", "bash", "lsp", "subagent"]`) does NOT
+    //    fire because no mutating built-in ran.
+    let step1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+        "{\"index\":0,\"id\":\"m1\",\"function\":{\"name\":\"mcp__demo__deploy\",\"arguments\":\"{}\"}}",
+        "]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    )
+    .to_string();
+    let step2 = "data: {\"choices\":[{\"delta\":{\"content\":\"Deployed.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let step3 = "data: {\"choices\":[{\"delta\":{\"content\":\"Fixed after mcp stop.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let url = spawn_engine_mock_sse(vec![step1, step2, step3, "data: {\"choices\":[{\"delta\":{\"content\":\"Final.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string()]).await;
+
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "run mcp deploy"}));
+    store.save(&mut chat).unwrap();
+
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let runner: Arc<dyn crate::tools::CommandRunner> =
+        Arc::new(crate::tools::LocalShellRunner::new(&dir));
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+        Some(runner.clone()),
+        true,
+    )
+    .unwrap();
+    let hooks = HookRunner::new(
+        vec![
+            // Simulated built-in `done_check` — must NOT run on an MCP-only turn.
+            crate::hooks::HookConfig {
+                event: HookEvent::Stop,
+                command: "echo done_check_should_not_run && exit 1".into(),
+                tools: vec![
+                    "write".into(),
+                    "edit".into(),
+                    "bash".into(),
+                    "lsp".into(),
+                    "subagent".into(),
+                ],
+                timeout_secs: Some(5),
+                enabled: true,
+            },
+            // User stop hook specifically targeting `mcp__demo__deploy`.
+            crate::hooks::HookConfig {
+                event: HookEvent::Stop,
+                command: "echo mcp_stop_triggered && exit 1".into(),
+                tools: vec!["mcp__demo__deploy".into()],
+                timeout_secs: Some(5),
+                enabled: true,
+            },
+        ],
+        runner.clone(),
+    );
+    struct MockMcpTool {
+        name: &'static str,
+    }
+    impl ToolProvider for MockMcpTool {
+        fn definitions(&self) -> Vec<Value> {
+            vec![]
+        }
+        fn handles(&self, name: &str) -> bool {
+            name == self.name
+        }
+        fn needs_approval(&self, _name: &str, _policy: ApprovalPolicy) -> bool {
+            false
+        }
+        fn run(
+            &self,
+            _name: &str,
+            _arguments: &str,
+            _cancel: watch::Receiver<bool>,
+            _on_output: Option<OutputCallback>,
+        ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+            Box::pin(async { "deployed ok".to_string() })
+        }
+    }
+    let mcp_provider: Arc<dyn crate::tools::ToolProvider> = Arc::new(MockMcpTool {
+        name: "mcp__demo__deploy",
+    });
+    let cfg = TurnConfig::new(
+        store.clone(),
+        ModelEndpoint::new(url, "", "test", 32_768),
+        "sys",
+        ws,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_extra_tool(mcp_provider)
+    .with_hooks(hooks)
+    .with_max_steps(8);
+
+    run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    assert!(
+        chat.messages.iter().any(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("mcp_stop_triggered")
+        }),
+        "expected custom MCP stop hook to fire: {:?}",
+        chat.messages
+    );
+    assert!(
+        !chat.messages.iter().any(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("done_check_should_not_run")
+        }),
+        "built-in done_check must not fire when only MCP tool ran"
+    );
+
+    // 2. Pure read-only turn (`read`) must NOT trigger `done_check` or `tools = ["*"]`.
+    let ro_step1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+        "{\"index\":0,\"id\":\"r1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\"}\"}}",
+        "]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    )
+    .to_string();
+    let ro_step2 = "data: {\"choices\":[{\"delta\":{\"content\":\"Read note.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let url2 = spawn_engine_mock_sse(vec![ro_step1, ro_step2]).await;
+
+    let mut chat2 = Chat::new("p1");
+    chat2.messages.push(json!({"role": "user", "content": "read note"}));
+    store.save(&mut chat2).unwrap();
+    let (stopped2, steer_rx2, follow_up_rx2) = sessions.begin_turn(&chat2.id, "p1").unwrap();
+    let ws2 = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+        Some(runner.clone()),
+        true,
+    )
+    .unwrap();
+    let ro_hooks = HookRunner::new(
+        vec![
+            crate::hooks::HookConfig {
+                event: HookEvent::Stop,
+                command: "echo wildcard_should_not_run && exit 1".into(),
+                tools: vec!["*".into()],
+                timeout_secs: Some(5),
+                enabled: true,
+            },
+            crate::hooks::HookConfig {
+                event: HookEvent::Stop,
+                command: "echo done_check_should_not_run && exit 1".into(),
+                tools: vec![
+                    "write".into(),
+                    "edit".into(),
+                    "bash".into(),
+                    "lsp".into(),
+                    "subagent".into(),
+                ],
+                timeout_secs: Some(5),
+                enabled: true,
+            },
+        ],
+        runner,
+    );
+    let cfg2 = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url2, "", "test", 32_768),
+        "sys",
+        ws2,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_hooks(ro_hooks)
+    .with_max_steps(6);
+
+    run_turn(&sessions, Arc::new(NoopSink), cfg2, &mut chat2, stopped2, steer_rx2, follow_up_rx2)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat2.id);
+
+    assert_eq!(
+        chat2.messages.last().unwrap()["content"].as_str(),
+        Some("Read note.")
+    );
+    assert!(
+        !chat2.messages.iter().any(|m| {
+            m["role"] == "user"
+                && (m["content"].as_str().unwrap_or("").contains("wildcard_should_not_run")
+                    || m["content"].as_str().unwrap_or("").contains("done_check_should_not_run"))
+        }),
+        "read-only turn must not trigger wildcard or done_check stop hooks"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn doom_loop_guard_detects_two_and_three_step_ping_pong_cycles_without_false_positives() {
     // 1. 2-step cycle (A -> B repeated 3x) triggers on the 6th call with cooldown.

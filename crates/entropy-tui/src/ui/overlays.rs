@@ -1551,7 +1551,7 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
             "Composer & Quick Prefixes",
             &[
                 ("Shift+Enter / ^J", "Insert newline (or trailing `\\` + Enter; Up/Down moves rows then history)"),
-                ("Alt+Up / Alt+S", "Pop queued prompt · stash/pop draft"),
+                ("Alt+Up / Alt+S", "Pop queued · stash/pop draft (/stash)"),
                 (ALT_ARROWS_LABEL, "Jump backward / forward by word (also Ctrl+← / Ctrl+→)"),
                 ("Ctrl+W / Alt+D", "Delete previous / next word (also Ctrl+Backspace, Ctrl+K, Ctrl+U)"),
                 ("Ctrl+Z / Ctrl+Y", "Undo / redo composer edits (recovers accidental Esc clear + pastes)"),
