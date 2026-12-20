@@ -353,6 +353,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         TurnHostOverrides {
             host_fs: None,
             runner: None,
+            external_runner: false,
             workspace_trusted,
             goal: chat.goal.clone(),
             pending_mcp: None,

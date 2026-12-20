@@ -3578,6 +3578,12 @@ pub(crate) fn dispatch_action(
                         state.config.subagent.max_duration_secs,
                     );
             let path_rules = state.config.permissions.path_boundary_rules();
+            let sub_caps = entropy::SubagentCapabilities {
+                rules: state.config.permissions.clone(),
+                secret_env_vars: entropy::collect_config_secret_env_vars(&state.config),
+                direct_secrets: entropy::collect_config_direct_secrets(&state.config),
+                ..Default::default()
+            };
             let tx = tx.clone();
             tokio::spawn(async move {
                 let (review_diff, focus) =
@@ -3641,7 +3647,7 @@ pub(crate) fn dispatch_action(
                     path: root,
                     writable: false,
                 }];
-                let output = entropy::run_subagent_loop_with_budget(
+                let output = entropy::run_subagent_loop_with_capabilities(
                     &project_name,
                     &chat_id,
                     &folders,
@@ -3654,6 +3660,7 @@ pub(crate) fn dispatch_action(
                     Some(&persistence),
                     sub_budget,
                     lsp,
+                    sub_caps,
                 )
                 .await;
                 guard.tx = None;
@@ -3774,6 +3781,12 @@ pub(crate) fn dispatch_action(
                         state.config.subagent.max_duration_secs,
                     );
             let max_steps = state.config.oracle.max_steps;
+            let sub_caps = entropy::SubagentCapabilities {
+                rules: state.config.permissions.clone(),
+                secret_env_vars: entropy::collect_config_secret_env_vars(&state.config),
+                direct_secrets: entropy::collect_config_direct_secrets(&state.config),
+                ..Default::default()
+            };
             let tx = tx.clone();
             tokio::spawn(async move {
                 let call_id = format!(
@@ -3825,7 +3838,7 @@ pub(crate) fn dispatch_action(
                     path: root,
                     writable: false,
                 }];
-                let output = entropy::run_subagent_loop_with_budget(
+                let output = entropy::run_subagent_loop_with_capabilities(
                     &project_name,
                     &chat_id,
                     &folders,
@@ -3838,6 +3851,7 @@ pub(crate) fn dispatch_action(
                     Some(&persistence),
                     sub_budget,
                     lsp,
+                    sub_caps,
                 )
                 .await;
                 guard.tx = None;
