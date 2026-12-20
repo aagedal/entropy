@@ -269,7 +269,13 @@ impl SandboxedShellRunner {
         tmpdir: &Path,
         abi_version: u32,
     ) -> Result<std::sync::Arc<landlock::PreparedLandlock>, String> {
-        if let Some((cached_tmp, cached_abi, cached)) = self.cached_landlock.get()
+        // Only cache the compiled Landlock ruleset when no dynamic path_rules are configured and
+        // the workspace root itself is granted blanket RW (not carved per-child). Carved rulesets
+        // enumerate currently existing entries, so caching them would block newly created files
+        // and fail to carve newly created hidden/write-protected targets.
+        let allow_cache = self.path_rules.is_empty();
+        if allow_cache
+            && let Some((cached_tmp, cached_abi, cached)) = self.cached_landlock.get()
             && cached_tmp == tmpdir
             && *cached_abi == abi_version
         {
@@ -283,8 +289,9 @@ impl SandboxedShellRunner {
             &self.extra_writable_paths,
             &self.path_rules,
         );
+        let ws_uncarved = policy.read_write_paths.contains(&self.cwd);
         let mut required_paths = vec![tmpdir.to_path_buf()];
-        if policy.read_write_paths.contains(&self.cwd) {
+        if ws_uncarved {
             required_paths.push(self.cwd.clone());
         }
         let prepared = std::sync::Arc::new(landlock::PreparedLandlock::from_policy_with_required(
@@ -292,11 +299,13 @@ impl SandboxedShellRunner {
             abi_version,
             &required_paths,
         )?);
-        let _ = self.cached_landlock.set((
-            tmpdir.to_path_buf(),
-            abi_version,
-            std::sync::Arc::clone(&prepared),
-        ));
+        if allow_cache && ws_uncarved {
+            let _ = self.cached_landlock.set((
+                tmpdir.to_path_buf(),
+                abi_version,
+                std::sync::Arc::clone(&prepared),
+            ));
+        }
         Ok(prepared)
     }
 

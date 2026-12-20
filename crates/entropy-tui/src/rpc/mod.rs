@@ -1936,6 +1936,7 @@ fn spawn_rpc_turn(
     let host_overrides = crate::TurnHostOverrides {
         host_fs: None,
         runner: host_runner,
+        external_runner: false,
         workspace_trusted: cfg.workspace_trusted,
         goal: chat.goal.clone(),
         pending_mcp,

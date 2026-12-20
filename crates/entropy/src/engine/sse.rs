@@ -171,6 +171,165 @@ impl StreamReply {
         }
         self.cut_mid_thought || (self.is_truncated() && !self.reasoning.trim().is_empty())
     }
+
+    /// Returns true when the model ended normally (`StopReason::Stop` / none) after producing only
+    /// reasoning tokens with neither visible content nor tool calls (a known local thinking-model
+    /// failure mode where EOS fires immediately after `</think>`).
+    pub fn is_thinking_only_stop(&self) -> bool {
+        if self.is_repetition_aborted()
+            || self.is_refusal()
+            || self.is_truncated()
+            || self.cut_mid_thought
+            || !self.calls.is_empty()
+            || !self.content.trim().is_empty()
+        {
+            return false;
+        }
+        !self.reasoning.trim().is_empty()
+    }
+
+    /// Returns true when the provider explicitly stopped due to a malformed/unexpected tool call.
+    pub fn is_malformed_tool_call_stop(&self) -> bool {
+        matches!(
+            &self.stop_reason,
+            Some(StopReason::Other(r))
+                if matches!(
+                    r.trim().to_ascii_lowercase().as_str(),
+                    "malformed_function_call" | "unexpected_tool_call"
+                )
+        )
+    }
+}
+
+/// Finds a prompt-prefilled closing thinking tag (`</think>`, `</thought>`, `<|/thought|>`,
+/// case-insensitive) that has no preceding opening tag and is outside Markdown code fences,
+/// inline backtick spans, and quote characters.
+///
+/// Chat templates for Qwen3/Qwen4/DeepSeek-R1 often pre-fill `<think>\n` in the prompt so local
+/// servers without a reasoning parser emit `...reasoning...\n</think>\nanswer` directly in
+/// `content`. Requiring a line-start or newline/EOF boundary avoids false positives on normal
+/// prose that merely mentions `</think>` mid-sentence.
+pub(crate) fn find_unopened_closing_think_tag(raw: &str) -> Option<(usize, usize)> {
+    const OPEN_TAGS: &[&str] = &["<think>", "<thought>", "<|thought|>"];
+    const CLOSE_TAGS: &[&str] = &["</think>", "</thought>", "<|/thought|>"];
+
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut fence: Option<(u8, usize)> = None;
+    let mut inline_ticks: Option<usize> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+
+        if at_line_start && inline_ticks.is_none() {
+            let mut j = i;
+            let mut spaces = 0usize;
+            while j < bytes.len() && bytes[j] == b' ' && spaces < 3 {
+                j += 1;
+                spaces += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'`' || bytes[j] == b'~') {
+                let ch = bytes[j];
+                let mut k = j;
+                while k < bytes.len() && bytes[k] == ch {
+                    k += 1;
+                }
+                let run = k - j;
+                if run >= 3 {
+                    if let Some((fch, flen)) = fence {
+                        if ch == fch && run >= flen {
+                            // Closing fence line (only optional trailing whitespace).
+                            let mut rest = k;
+                            while rest < bytes.len()
+                                && (bytes[rest] == b' ' || bytes[rest] == b'\t' || bytes[rest] == b'\r')
+                            {
+                                rest += 1;
+                            }
+                            if rest == bytes.len() || bytes[rest] == b'\n' {
+                                fence = None;
+                                i = if rest < bytes.len() { rest + 1 } else { rest };
+                                at_line_start = true;
+                                continue;
+                            }
+                        }
+                    } else {
+                        fence = Some((ch, run));
+                        while k < bytes.len() && bytes[k] != b'\n' {
+                            k += 1;
+                        }
+                        i = if k < bytes.len() { k + 1 } else { k };
+                        at_line_start = true;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if fence.is_some() {
+            at_line_start = b == b'\n';
+            i += 1;
+            continue;
+        }
+
+        if b == b'`' {
+            let mut k = i;
+            while k < bytes.len() && bytes[k] == b'`' {
+                k += 1;
+            }
+            let run = k - i;
+            match inline_ticks {
+                Some(open_run) if open_run == run => inline_ticks = None,
+                None => inline_ticks = Some(run),
+                _ => {}
+            }
+            at_line_start = false;
+            i = k;
+            continue;
+        }
+
+        if inline_ticks.is_none() && b == b'<' {
+            for open in OPEN_TAGS {
+                if bytes.len() - i >= open.len()
+                    && bytes[i..i + open.len()].eq_ignore_ascii_case(open.as_bytes())
+                {
+                    return None;
+                }
+            }
+            for close in CLOSE_TAGS {
+                if bytes.len() - i >= close.len()
+                    && bytes[i..i + close.len()].eq_ignore_ascii_case(close.as_bytes())
+                {
+                    let prev_char = i.checked_sub(1).map(|p| bytes[p]);
+                    let next_char = bytes.get(i + close.len()).copied();
+                    let quoted = matches!(prev_char, Some(b'"' | b'\'' | b'`'))
+                        || matches!(next_char, Some(b'"' | b'\'' | b'`'));
+                    if !quoted {
+                        let preceded_by_line_start = {
+                            let line_start = raw[..i].rfind('\n').map_or(0, |p| p + 1);
+                            raw[line_start..i].bytes().all(|c| c == b' ' || c == b'\t')
+                        };
+                        let after = &raw[i + close.len()..];
+                        let followed_by_newline_or_eof = after
+                            .bytes()
+                            .find(|&c| c != b' ' && c != b'\t')
+                            .is_none_or(|c| c == b'\n' || c == b'\r');
+                        if preceded_by_line_start || followed_by_newline_or_eof {
+                            return Some((i, close.len()));
+                        }
+                    }
+                }
+            }
+        }
+
+        if b == b'\n' {
+            at_line_start = true;
+        } else if !matches!(b, b' ' | b'\t' | b'\r') {
+            at_line_start = false;
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Normalizes leading inline `<think>...</think>`, `<thought>...</thought>`, and
@@ -231,6 +390,18 @@ pub fn normalize_inline_thinking(reply: &mut StreamReply) {
             unclosed = true;
             break;
         }
+    }
+
+    if !extracted_any
+        && reply.reasoning.is_empty()
+        && let Some((close_pos, close_len)) = find_unopened_closing_think_tag(rest)
+    {
+        let thought = rest[..close_pos].trim();
+        if !thought.is_empty() {
+            reply.reasoning.push_str(thought);
+        }
+        rest = &rest[close_pos + close_len..];
+        extracted_any = true;
     }
 
     if extracted_any {
@@ -435,6 +606,7 @@ fn read_delta_with_state(
     }
     if let Some(text) = delta["reasoning_content"]
         .as_str()
+        .filter(|s| !s.is_empty())
         .or_else(|| delta["reasoning"].as_str())
     {
         reply.reasoning.push_str(text);

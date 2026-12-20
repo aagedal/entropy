@@ -1275,6 +1275,8 @@ pub(super) async fn spawn_acp_turn(
     } else {
         CheckpointRecorder::new(turn_index, checkpoint_label)
     });
+    let use_acp_terminal =
+        sess.client_caps.terminal && sess.sandbox == SandboxMode::Off && sess.capabilities.bash;
     let host_overrides = crate::TurnHostOverrides {
         host_fs: (sess.client_caps.fs_read_text_file || sess.client_caps.fs_write_text_file)
             .then(|| {
@@ -1290,10 +1292,7 @@ pub(super) async fn spawn_acp_turn(
                     sess.client_caps.fs_write_text_file,
                 )) as Arc<dyn entropy::HostFileSystem>
             }),
-        runner: if sess.client_caps.terminal
-            && sess.sandbox == SandboxMode::Off
-            && sess.capabilities.bash
-        {
+        runner: if use_acp_terminal {
             Some(Arc::new(AcpTerminalRunner::new(
                 session_id.to_string(),
                 sess.cwd.clone(),
@@ -1317,6 +1316,7 @@ pub(super) async fn spawn_acp_turn(
         } else {
             None
         },
+        external_runner: use_acp_terminal,
         workspace_trusted: sess.workspace_trusted,
         goal: sess.chat.goal.clone(),
         pending_mcp: sess.mcp_pending.clone(),

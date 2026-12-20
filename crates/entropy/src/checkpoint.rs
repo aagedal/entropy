@@ -822,7 +822,7 @@ fn retain_git_ignored_files(
         return BTreeMap::new();
     }
     let Ok(mut child) = hardened_git_cmd(repo_root)
-        .args(["check-ignore", "--stdin", "-z"])
+        .args(["check-ignore", "--no-index", "--stdin", "-z"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1280,35 +1280,43 @@ impl CheckpointRecorder {
         if let (Some(repo_root), Some(tree_before)) =
             (self.git_repo_root.as_ref(), self.git_tree_before.as_ref())
         {
-            let all_within_repo = files.keys().all(|p| {
-                let canon = std::fs::canonicalize(p)
-                    .or_else(|_| {
-                        p.parent()
-                            .and_then(|par| std::fs::canonicalize(par).ok())
-                            .map(|par| {
-                                p.file_name()
-                                    .map_or(par.clone(), |name| par.join(name))
-                            })
-                            .ok_or_else(|| std::io::Error::other("unresolvable"))
-                    })
-                    .unwrap_or_else(|_| p.clone());
-                canon.starts_with(repo_root)
-            });
             let tree_changed = capture_git_tree_snapshot(repo_root)
                 .is_some_and(|after| after != *tree_before);
-            if tree_changed && all_within_repo {
-                // Keep per-file snapshots only for `.gitignore`d files (which `git add -A` does
-                // not capture) so `/undo` restores both tracked/untracked and ignored edits.
-                let ignored_files = retain_git_ignored_files(repo_root, files);
+            if tree_changed {
+                let mut in_repo = BTreeMap::new();
+                let mut outside_repo = BTreeMap::new();
+                for (p, contents) in files {
+                    let canon = std::fs::canonicalize(&p)
+                        .or_else(|_| {
+                            p.parent()
+                                .and_then(|par| std::fs::canonicalize(par).ok())
+                                .map(|par| {
+                                    p.file_name()
+                                        .map_or(par.clone(), |name| par.join(name))
+                                })
+                                .ok_or_else(|| std::io::Error::other("unresolvable"))
+                        })
+                        .unwrap_or_else(|_| p.clone());
+                    if canon.starts_with(repo_root) {
+                        in_repo.insert(p, contents);
+                    } else {
+                        outside_repo.insert(p, contents);
+                    }
+                }
+                // Keep per-file snapshots for `.gitignore`d in-repo files (which empty-index
+                // `git add -A` skips) plus any files edited in extra writable folders outside the
+                // git repository so `/undo` restores both the repo tree and external edits.
+                let mut retained = retain_git_ignored_files(repo_root, in_repo);
+                retained.extend(outside_repo);
                 return Some(TurnCheckpoint {
                     turn_message_index: self.turn_message_index,
                     label: self.label.clone(),
-                    files: ignored_files,
+                    files: retained,
                     git_tree_before: Some(tree_before.clone()),
                     git_repo_root: Some(repo_root.clone()),
                 });
             }
-            if !tree_changed && files.is_empty() {
+            if files.is_empty() {
                 return None;
             }
         }
@@ -1896,5 +1904,102 @@ mod tests {
         assert!(!marker.exists(), "un-overridable filter must never execute");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_retains_force_tracked_gitignored_files_and_external_folder_edits() {
+        use std::process::Command;
+
+        let base = std::env::temp_dir().join(format!(
+            "entropy-ckpt-ignored-ext-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let external = base.join("external");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+
+        if !Command::new("git")
+            .arg("init")
+            .current_dir(&repo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let _ = Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&repo)
+            .status();
+        let _ = Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&repo)
+            .status();
+
+        std::fs::write(repo.join(".gitignore"), "secret.cfg\n").unwrap();
+        let tracked_ignored = repo.join("secret.cfg");
+        let normal_file = repo.join("normal.txt");
+        let ext_file = external.join("notes.txt");
+        std::fs::write(&tracked_ignored, "orig-secret\n").unwrap();
+        std::fs::write(&normal_file, "orig-normal\n").unwrap();
+        std::fs::write(&ext_file, "orig-ext\n").unwrap();
+
+        // Force-track `secret.cfg` despite `.gitignore`.
+        assert!(
+            Command::new("git")
+                .args(["add", "-f", ".gitignore", "secret.cfg", "normal.txt"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-m", "init"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let recorder = CheckpointRecorder::new_in_workspace(0, "edit all", &repo);
+        recorder.record_before_write(&tracked_ignored);
+        recorder.record_before_write(&normal_file);
+        recorder.record_before_write(&ext_file);
+
+        std::fs::write(&tracked_ignored, "mutated-secret\n").unwrap();
+        std::fs::write(&normal_file, "mutated-normal\n").unwrap();
+        std::fs::write(&ext_file, "mutated-ext\n").unwrap();
+        // Also simulate a bash-created untracked file inside the repo.
+        let bash_file = repo.join("bash_created.txt");
+        std::fs::write(&bash_file, "from bash\n").unwrap();
+
+        let ckpt = recorder.finish().expect("checkpoint should be created");
+        assert!(
+            ckpt.git_tree_before.is_some(),
+            "git_tree_before must be kept even when an external folder was also edited"
+        );
+        assert!(
+            ckpt.files.contains_key(&tracked_ignored),
+            "force-tracked gitignored file must be retained in checkpoint.files"
+        );
+        assert!(
+            ckpt.files.contains_key(&ext_file),
+            "external folder file must be retained in checkpoint.files"
+        );
+
+        let report = ckpt.restore().expect("restore should succeed");
+        assert!(!report.restored.is_empty());
+        assert_eq!(std::fs::read_to_string(&tracked_ignored).unwrap(), "orig-secret\n");
+        assert_eq!(std::fs::read_to_string(&normal_file).unwrap(), "orig-normal\n");
+        assert_eq!(std::fs::read_to_string(&ext_file).unwrap(), "orig-ext\n");
+        assert!(!bash_file.exists(), "bash-created repo file should be removed by git tree restore");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

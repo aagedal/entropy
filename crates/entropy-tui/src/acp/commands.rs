@@ -8,7 +8,7 @@ use base64::Engine as _;
 use entropy::{
     ContextBudget, ImageAttachment, Skill, SubagentBudget, SubagentPersistence, WorkspaceFolder,
     compact_chat_with_config, context,
-    discard_worktree_patch, git, list_worktree_patches, run_subagent_loop_with_budget,
+    discard_worktree_patch, git, list_worktree_patches,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -580,6 +580,12 @@ pub(super) async fn try_handle_acp_slash_command(
                     );
             let args = rest.to_string();
             let path_rules = sess.config.permissions.path_boundary_rules();
+            let sub_caps = entropy::SubagentCapabilities {
+                rules: sess.config.permissions.clone(),
+                secret_env_vars: entropy::collect_config_secret_env_vars(&sess.config),
+                direct_secrets: entropy::collect_config_direct_secrets(&sess.config),
+                ..Default::default()
+            };
             let sid = session_id.to_string();
             let writer = writer.clone();
             let sessions_mgr = sess.sessions.clone();
@@ -685,7 +691,7 @@ pub(super) async fn try_handle_acp_slash_command(
                     path: root,
                     writable: false,
                 }];
-                let out = run_subagent_loop_with_budget(
+                let out = entropy::run_subagent_loop_with_capabilities(
                     &project_name,
                     &sid,
                     &folders,
@@ -698,6 +704,7 @@ pub(super) async fn try_handle_acp_slash_command(
                     Some(&persistence),
                     sub_budget,
                     lsp,
+                    sub_caps,
                 )
                 .await;
                 if let Some(sub_id) = panic_guard.registered_sub_id.take() {

@@ -1329,7 +1329,10 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
         && let Some(obj) = body.as_object_mut()
     {
         obj.remove("chat_template_kwargs");
-        if obj.get("reasoning_effort").and_then(Value::as_str) == Some("none") {
+        if obj.get("reasoning_effort").and_then(Value::as_str) == Some("none")
+            && !(is_openai_api_url(&endpoint.completions_url)
+                && supports_openai_none_effort(&endpoint.model))
+        {
             obj.remove("reasoning_effort");
         } else if obj.get("reasoning_effort").and_then(Value::as_str) == Some("xhigh")
             && is_openai_reasoning_model(&endpoint.model)
@@ -1677,6 +1680,14 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
             // truncated JSON intact so `is_truncated_tool_call` asks the model to retry cleanly.
             let schema = find_tool_parameters_schema(tools, &call.name);
             call.arguments = repair_tool_arguments_with_schema(&call.arguments, schema);
+        } else if let Some(schema) = find_tool_parameters_schema(tools, &call.name)
+            && let Ok(mut parsed) = serde_json::from_str::<Value>(call.arguments.trim())
+            && parsed.is_object()
+            && coerce_value_with_schema(&mut parsed, schema)
+        {
+            // The final tool call's JSON object closed cleanly before `max_tokens` hit; still
+            // apply schema coercion without performing structural delimiter repair.
+            call.arguments = parsed.to_string();
         }
     }
     reply.calls = calls;
@@ -3095,6 +3106,7 @@ pub fn build_text_request(
 /// prose or code references to `<think>` / `<thought>` untouched.
 fn strip_inline_think_blocks(raw: &str) -> String {
     let mut rest = raw.trim_start();
+    let mut stripped_any = false;
     loop {
         let matched = [
             ("<think>", "</think>"),
@@ -3109,6 +3121,7 @@ fn strip_inline_think_blocks(raw: &str) -> String {
         let Some((open, close)) = matched else {
             break;
         };
+        stripped_any = true;
         let after_open = &rest[open.len()..];
         if let Some(rel_end) = after_open
             .as_bytes()
@@ -3120,6 +3133,12 @@ fn strip_inline_think_blocks(raw: &str) -> String {
             // Unclosed leading thinking block (truncated mid-thought): drop the unclosed thought.
             return String::new();
         }
+    }
+    if !stripped_any
+        && let Some((close_pos, close_len)) =
+            crate::engine::sse::find_unopened_closing_think_tag(rest)
+    {
+        rest = rest[close_pos + close_len..].trim_start();
     }
     rest.trim().to_string()
 }

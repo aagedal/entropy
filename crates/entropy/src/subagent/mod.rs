@@ -1281,6 +1281,8 @@ async fn run_subagent_loop_with_capabilities_inner(
         let mut stop_reason = BudgetStopReason::StepLimit;
         let mut soft_nudged = false;
         let mut truncation_retried = false;
+        let mut thinking_only_retried = false;
+        let mut repetition_retried = false;
         let mut malformed_tool_retried = false;
         let mut intent_nudged = false;
         let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
@@ -1507,6 +1509,41 @@ async fn run_subagent_loop_with_capabilities_inner(
                     *subagent_cancel.borrow(),
                 );
                 if let Some(abort) = &reply.repetition_abort {
+                    if !repetition_retried
+                        && can_retry
+                        && (abort.channel == crate::wire::RepetitionChannel::ToolArgs
+                            || (abort.channel == crate::wire::RepetitionChannel::Reasoning
+                                && trimmed.is_empty()))
+                    {
+                        repetition_retried = true;
+                        next_step_effort_override = crate::engine::recovery_effort_override(
+                            wire,
+                            &endpoint.model,
+                            endpoint.reasoning_effort,
+                            abort.channel == crate::wire::RepetitionChannel::Reasoning
+                                || !reply.reasoning.trim().is_empty(),
+                        );
+                        let nudge = if abort.channel == crate::wire::RepetitionChannel::ToolArgs {
+                            "Your previous tool call repeated degenerately and was aborted. Emit a smaller, targeted tool call or summarize your current progress."
+                        } else {
+                            "Your previous reasoning repeated degenerately and was aborted. Skip lengthy reasoning and directly emit the next tool call or concise summary."
+                        };
+                        let retry_prompt = json!({ "role": "user", "content": nudge });
+                        messages.push(retry_prompt.clone());
+                        if wire == crate::WireProtocol::OpenAiCompletions {
+                            last_reported_prompt_tokens = None;
+                        }
+                        save_child_message(
+                            persistence,
+                            &mut child_chat,
+                            retry_prompt,
+                            "running",
+                            has_usage.then_some(cumulative_usage),
+                            started_at,
+                        )
+                        .await;
+                        continue;
+                    }
                     let base = if trimmed.is_empty() {
                         format!(
                             "Sub-agent stopped early after a degenerate repetition loop ({}).",
@@ -1518,7 +1555,9 @@ async fn run_subagent_loop_with_capabilities_inner(
                             abort.summary()
                         )
                     };
-                    workspace.stop_background_processes();
+                    workspace
+                        .stop_background_processes_and_wait(Duration::from_secs(2))
+                        .await;
                     let (final_text, patch, clean_diff) =
                         finalize_worktree_summary(base, worktree.as_ref(), &req.id, main_ws_root).await;
                     saved_patch_path = patch;
@@ -1556,7 +1595,9 @@ async fn run_subagent_loop_with_capabilities_inner(
                         continue;
                     }
                     let base = "Sub-agent response was truncated at the token limit before producing a final summary.".to_string();
-                    workspace.stop_background_processes();
+                    workspace
+                        .stop_background_processes_and_wait(Duration::from_secs(2))
+                        .await;
                     let (final_text, patch, clean_diff) =
                         finalize_worktree_summary(base, worktree.as_ref(), &req.id, main_ws_root).await;
                     saved_patch_path = patch;
@@ -1570,12 +1611,40 @@ async fn run_subagent_loop_with_capabilities_inner(
                     && !reply.is_truncated()
                     && !reply.is_cut_mid_thought()
                     && !reply.is_refusal()
-                    && crate::engine::contains_unparsed_tool_call(&reply.content, &sub_tool_names)
+                    && (reply.is_malformed_tool_call_stop()
+                        || crate::engine::contains_unparsed_tool_call(&reply.content, &sub_tool_names))
                 {
                     malformed_tool_retried = true;
                     let retry_prompt = json!({
                         "role": "user",
                         "content": crate::engine::MALFORMED_TOOL_CALL_NUDGE
+                    });
+                    messages.push(retry_prompt.clone());
+                    if wire == crate::WireProtocol::OpenAiCompletions {
+                        last_reported_prompt_tokens = None;
+                    }
+                    save_child_message(
+                        persistence,
+                        &mut child_chat,
+                        retry_prompt,
+                        "running",
+                        has_usage.then_some(cumulative_usage),
+                        started_at,
+                    )
+                    .await;
+                    continue;
+                }
+                if !thinking_only_retried && can_retry && reply.is_thinking_only_stop() {
+                    thinking_only_retried = true;
+                    next_step_effort_override = crate::engine::recovery_effort_override(
+                        wire,
+                        &endpoint.model,
+                        endpoint.reasoning_effort,
+                        true,
+                    );
+                    let retry_prompt = json!({
+                        "role": "user",
+                        "content": "Your previous response ended after reasoning without visible output or tool calls. Call the next needed tool or provide your concise final summary directly."
                     });
                     messages.push(retry_prompt.clone());
                     if wire == crate::WireProtocol::OpenAiCompletions {
@@ -1627,7 +1696,9 @@ async fn run_subagent_loop_with_capabilities_inner(
                 } else {
                     trimmed.to_string()
                 };
-                workspace.stop_background_processes();
+                workspace
+                    .stop_background_processes_and_wait(Duration::from_secs(2))
+                    .await;
                 let (final_text, patch, clean_diff) =
                     finalize_worktree_summary(base, worktree.as_ref(), &req.id, main_ws_root).await;
                 saved_patch_path = patch;
@@ -2315,7 +2386,9 @@ async fn run_subagent_loop_with_capabilities_inner(
                                 context::estimate_request_tokens(&system, &active, synth_tools);
                             continue;
                         }
-                        workspace.stop_background_processes();
+                        workspace
+                            .stop_background_processes_and_wait(Duration::from_secs(2))
+                            .await;
                         if let Some((salvaged, patch, clean_diff)) =
                             try_salvage_worktree_on_synthesis_error(
                                 &err,

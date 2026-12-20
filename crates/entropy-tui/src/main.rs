@@ -544,12 +544,17 @@ async fn main() -> anyhow::Result<()> {
             .and_then(|n| n.to_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("workspace");
+        let resolved_ep = loaded
+            .config
+            .resolve_endpoint(cli.profile.as_deref(), cli.provider.as_deref());
         let ctx_window = cli
             .context
+            .or(resolved_ep.context_window)
             .or(loaded.config.context_window)
             .or_else(|| {
                 cli.model
                     .as_deref()
+                    .or(resolved_ep.model.as_deref())
                     .or(loaded.config.model.as_deref())
                     .and_then(entropy::infer_context_window)
             })
@@ -999,6 +1004,9 @@ pub(crate) fn filter_allowed_mcp_servers(
 pub(crate) struct TurnHostOverrides {
     pub host_fs: Option<Arc<dyn HostFileSystem>>,
     pub runner: Option<Arc<dyn CommandRunner>>,
+    /// True when `runner` delegates command execution to an external host (e.g. ACP `terminal/*`)
+    /// rather than a local/persistent Entropy shell runner.
+    pub external_runner: bool,
     pub workspace_trusted: bool,
     pub goal: Option<String>,
     pub pending_mcp: Option<Arc<entropy::PendingMcpProvider>>,
@@ -1063,7 +1071,7 @@ pub(crate) fn build_turn_config_with_host(
         .collect();
     let config_secret_env_vars = entropy::collect_config_secret_env_vars(config);
     let config_direct_secrets = entropy::collect_config_direct_secrets(config);
-    let has_host_runner = host.runner.is_some();
+    let has_external_runner = host.external_runner;
     let (shell_runner, shell_label): (Arc<dyn CommandRunner>, String) = if let Some(host_runner) =
         host.runner
     {
@@ -1156,7 +1164,7 @@ pub(crate) fn build_turn_config_with_host(
             config.effective_foreground_background_timeout_for_mode(non_interactive),
         )
         .with_bash_only(minimal_context);
-    if sandbox.is_enabled() && capabilities.bash && !has_host_runner {
+    if sandbox.is_enabled() && capabilities.bash && !has_external_runner {
         workspace = workspace.with_unsandboxed_retry_runner(Arc::new(
             LocalShellRunner::new(workspace_root)
                 .with_stripped_env(config_secret_env_vars.clone()),
@@ -2333,6 +2341,7 @@ async fn tui_event_loop<W: io::Write>(
                         runner: state
                             .persistent_shell
                             .then(|| state.persistent_shell_runner()),
+                        external_runner: false,
                         workspace_trusted,
                         goal: state.chat.goal.clone(),
                         pending_mcp: state.mcp_pending.clone(),
@@ -2721,11 +2730,17 @@ pub(crate) fn spawn_model_refresh(state: &mut AppState, tx: &mpsc::UnboundedSend
         return;
     }
     let api_key = state.connection.api_key.clone();
+    let wire = state.connection.wire;
     let tx = tx.clone();
     tokio::spawn(async move {
-        let res = models::fetch_models(&base_url, &api_key)
-            .await
-            .map_err(|e| format!("{e:#}"));
+        let res = models::fetch_models_for_wire_with_timeout(
+            &base_url,
+            &api_key,
+            Some(wire),
+            Duration::from_secs(5),
+        )
+        .await
+        .map_err(|e| format!("{e:#}"));
         let _ = tx.send(TuiEvent::ModelsLoaded { seq, result: res });
     });
 }
@@ -2943,6 +2958,7 @@ fn launch_turn_task(
         runner: state
             .persistent_shell
             .then(|| state.persistent_shell_runner()),
+        external_runner: false,
         workspace_trusted,
         goal: state.chat.goal.clone(),
         pending_mcp: state.mcp_pending.clone(),

@@ -552,24 +552,20 @@ fn parse_xml_function_call(
     let mut cursor = 0usize;
     while let Some(p_rel) = body[cursor..].find(PARAM_OPEN) {
         let p_start = cursor + p_rel + PARAM_OPEN.len();
-        let Some(k_rel) = body[p_start..].find('>') else {
-            break;
-        };
+        let k_rel = body[p_start..].find('>')?;
         let key = body[p_start..p_start + k_rel]
             .trim()
             .trim_matches('"')
             .trim_matches('\'');
         let v_start = p_start + k_rel + 1;
-        let Some(v_end_rel) = body[v_start..].find(PARAM_CLOSE) else {
-            break;
-        };
+        let v_end_rel = body[v_start..].find(PARAM_CLOSE)?;
         let mut val_str = &body[v_start..v_start + v_end_rel];
         // Strip single surrounding newline commonly emitted by Qwen3 XML templates while
         // preserving internal indentation/newlines of code parameters.
-        if let Some(s) = val_str.strip_prefix('\n') {
+        if let Some(s) = val_str.strip_prefix("\r\n").or_else(|| val_str.strip_prefix('\n')) {
             val_str = s;
         }
-        if let Some(s) = val_str.strip_suffix('\n') {
+        if let Some(s) = val_str.strip_suffix("\r\n").or_else(|| val_str.strip_suffix('\n')) {
             val_str = s;
         }
         if !key.is_empty() {
@@ -1162,5 +1158,35 @@ mod stream_holdback_tests {
             let s2 = format!("{prefix} <tool_ca");
             assert_eq!(visible_stream_prefix(&s2), format!("{prefix} "));
         }
+    }
+
+    #[test]
+    fn xml_function_call_rejects_unclosed_parameter_instead_of_partial_args() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "read",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    }
+                }
+            }
+        })];
+        let truncated = "<tool_call><function=read><parameter=path>foo.rs</parameter><parameter=limit>50</function></tool_call>";
+        let (_cleaned, calls) = extract_text_tool_calls(truncated, &tools);
+        assert!(
+            calls.is_empty(),
+            "unclosed <parameter> must not execute with partial arguments: {calls:?}"
+        );
+
+        let crlf_valid = "<tool_call><function=read><parameter=path>\r\nfoo.rs\r\n</parameter><parameter=limit>\r\n50\r\n</parameter></function></tool_call>";
+        let (_cleaned, calls) = extract_text_tool_calls(crlf_valid, &tools);
+        assert_eq!(calls.len(), 1);
+        let parsed: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(parsed["path"], "foo.rs");
+        assert_eq!(parsed["limit"], 50);
     }
 }

@@ -4546,3 +4546,45 @@ async fn promote_on_timeout_false_kills_hung_command_instead_of_backgrounding() 
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn grep_returns_cancelled_error_instead_of_no_matches() {
+    let root = std::env::temp_dir().join(format!(
+        "entropy-grep-cancel-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "hello world\n").unwrap();
+
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: root.clone(),
+            writable: false,
+        }],
+        None,
+        false,
+    )
+    .unwrap();
+    let (_tx, cancel) = watch::channel(true);
+    let out1 = ws
+        .run("grep", r#"{"pattern":"hello"}"#, cancel.clone())
+        .await;
+    assert!(
+        out1.starts_with("Error:") && out1.contains("cancelled"),
+        "cancelled grep must return Error(...cancelled), got: {out1}"
+    );
+
+    let out2 = ws
+        .run("grep", r#"{"pattern":"hello","files_only":true}"#, cancel)
+        .await;
+    assert!(
+        out2.starts_with("Error:") && out2.contains("cancelled"),
+        "cancelled files_only grep must return Error(...cancelled), got: {out2}"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
