@@ -2647,6 +2647,7 @@ fn render_message_lines(
                         && !t.starts_with("Error:")
                         && !t.starts_with("Not run:")
                         && !t.starts_with("The user declined")
+                        && !t.starts_with("Skipped:")
                 });
             // If this is a trailing compact read while a turn is still running, don't permanently
             // cache its trailing blank line yet because sibling reads in the batch may still arrive.
@@ -3712,6 +3713,7 @@ fn render_tool_card(
     let is_error = trimmed.starts_with("Error:")
         || trimmed.starts_with("Not run:")
         || trimmed.starts_with("The user declined")
+        || trimmed.starts_with("Skipped:")
         || (tool_name == "bash" && is_bash_nonzero_exit(trimmed));
 
     let inner_max = width.saturating_sub(5).max(16);

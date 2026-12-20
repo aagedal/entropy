@@ -766,12 +766,12 @@ impl AppState {
             }
             let allow_mcp = (self.capabilities.edits || self.capabilities.bash)
                 && self.sandbox.allows_network();
-            if allow_mcp
-                && let Some(mcp) = &self.mcp_manager
-                && mcp.tool_count() > 0
-            {
-                mcp_tool_count = mcp.tool_count();
-                tool_defs.extend(mcp.definitions());
+            if allow_mcp && let Some(mcp) = &self.mcp_manager {
+                let defs = mcp.definitions();
+                if !defs.is_empty() {
+                    mcp_tool_count = mcp.tool_count();
+                    tool_defs.extend(defs);
+                }
             }
         }
         let tool_count = tool_defs.len();

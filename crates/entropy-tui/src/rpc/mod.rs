@@ -423,7 +423,7 @@ where
             "mcp_servers": mcp_manager.as_ref().map_or(0, |m| m.statuses().len()),
             "busy": false,
             "message_count": chat.messages.len(),
-            "dangling_tool_calls": chat.dangling_tool_calls().len(),
+            "dangling_tool_calls": chat.active_dangling_tool_calls().len(),
             "checkpoints": checkpoints.len(),
             "seq": event_log.latest_seq(),
         }),
@@ -826,7 +826,7 @@ where
                                 "busy": active_turn,
                                 "message_count": chat.messages.len(),
                                 "checkpoints": checkpoints.len(),
-                                "dangling_tool_calls": chat.dangling_tool_calls().len(),
+                                "dangling_tool_calls": chat.active_dangling_tool_calls().len(),
                                 "pending_approvals": sessions.pending_approvals(&chat.id),
                                 "tasks": chat.tasks,
                                 "last_turn_metrics": last_metrics,
@@ -981,7 +981,7 @@ where
                                         "title": chat.title,
                                         "message_count": chat.messages.len(),
                                         "checkpoints": checkpoints.len(),
-                                        "dangling_tool_calls": chat.dangling_tool_calls().len(),
+                                        "dangling_tool_calls": chat.active_dangling_tool_calls().len(),
                                         "orphaned_subagents": orphaned,
                                     }),
                                 )
@@ -1055,7 +1055,8 @@ where
                                 fn drop(&mut self) {
                                     if let Some(req_id) = self.req_id.take() {
                                         let w = self.writer.clone();
-                                        let _ = tokio::runtime::Handle::try_current().map(|h| {
+                                        let done_tx = self.done_tx.clone();
+                                        if let Ok(h) = tokio::runtime::Handle::try_current() {
                                             h.spawn(async move {
                                                 write_err(
                                                     &w,
@@ -1063,8 +1064,10 @@ where
                                                     "side_chat task terminated unexpectedly",
                                                 )
                                                 .await;
+                                                let _ = done_tx.send(InternalEvent::AsyncOpDone);
                                             });
-                                        });
+                                            return;
+                                        }
                                     }
                                     let _ = self.done_tx.send(InternalEvent::AsyncOpDone);
                                 }
@@ -1079,7 +1082,7 @@ where
                                 _ = async {
                                     while !*cancel_rx.borrow() {
                                         if cancel_rx.changed().await.is_err() {
-                                            std::future::pending::<()>().await;
+                                            break;
                                         }
                                     }
                                 } => None,
@@ -1819,6 +1822,7 @@ where
                     }
 
                     RpcCommand::Quit => {
+                        let _ = async_cancel_tx.send(true);
                         sessions.stop_all();
                         write_ok(&writer, req_id, json!({"quitting": true})).await;
                         event_pump.abort();

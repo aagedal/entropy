@@ -3132,3 +3132,84 @@ fn minimal_context_survives_plan_mode_roundtrip_and_does_not_bleed_default_profi
     assert!(state.minimal_context);
     assert_eq!(state.approvals, ApprovalPolicy::Never);
 }
+
+#[test]
+fn unsandboxed_retry_approval_mcp_ready_cache_invalidation_and_active_dangling_calls() {
+    let mut state = test_state();
+
+    // 1. Pending `bash:unsandboxed` approval (`call = "c1:unsandboxed"`) must mark command `c1`
+    // as awaiting_approval rather than actively running.
+    state.apply_event(TuiEvent::Harness {
+        turn_id: 0,
+        event: HarnessEvent::Message {
+            chat: state.chat.id.clone(),
+            message: serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": { "name": "bash", "arguments": r#"{"command":"echo hi"}"# }
+                }]
+            }),
+        },
+    });
+    state.pending_approval = Some(PendingApproval::new(
+        state.chat.id.clone(),
+        "c1:unsandboxed".into(),
+        entropy::SANDBOX_RETRY_TOOL_NAME.into(),
+        r#"{"command":"echo hi"}"#.into(),
+        Vec::new(),
+    ));
+    assert!(!state.has_running_bash_commands());
+    assert!(state.ongoing_command_items().is_empty());
+    let summaries = state.command_summaries();
+    assert_eq!(summaries.len(), 1);
+    assert!(summaries[0].awaiting_approval);
+
+    // 2. `McpPromptResolved` merges `pending_images` into an already-queued prompt.
+    state.queued_prompt = Some(QueuedPrompt {
+        text: "first".into(),
+        images: Vec::new(),
+    });
+    state.pending_images.push(entropy::ImageAttachment {
+        name: "shot.png".into(),
+        mime: "image/png".into(),
+        base64: "AAAA".into(),
+        size_bytes: 3,
+        path: None,
+    });
+    state.apply_event(TuiEvent::McpPromptResolved {
+        seq: state.mcp_seq,
+        label: "srv:prompt".into(),
+        result: Ok("second".into()),
+    });
+    let qp = state.queued_prompt.as_ref().expect("queued prompt");
+    assert_eq!(qp.text, "first\n\nsecond");
+    assert_eq!(qp.images.len(), 1);
+    assert!(state.pending_images.is_empty());
+
+    // 3. `hydrate_loaded_session` must ignore dangling tool calls that occurred before `/clear`.
+    let mut cleared_chat = entropy::Chat::new("p1");
+    cleared_chat.messages.push(serde_json::json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "call_old",
+            "type": "function",
+            "function": { "name": "read", "arguments": "{\"path\":\"a.rs\"}" }
+        }]
+    }));
+    cleared_chat.clear_context();
+    state.notices.clear();
+    state.chat = cleared_chat;
+    state.hydrate_loaded_session();
+    assert!(
+        !state
+            .notices
+            .iter()
+            .any(|n| n.text.contains("interrupted tool call")),
+        "pre-/clear dangling calls must not warn on reload: {:?}",
+        state.notices
+    );
+}

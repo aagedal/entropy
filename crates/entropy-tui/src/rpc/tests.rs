@@ -1429,3 +1429,116 @@ async fn rpc_set_mode_and_set_sandbox_do_not_block_stdin_loop_on_slow_mcp_connec
     accept_task.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn rpc_quit_cancels_inflight_side_chat_without_stalling() {
+    use tokio::io::AsyncReadExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hang_addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(tokio::sync::Notify::new());
+    let accepted_srv = Arc::clone(&accepted);
+    let accept_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            accepted_srv.notify_one();
+            // Keep socket open until peer drops/closes it.
+            let mut drain = [0u8; 64];
+            let _ = sock.read(&mut drain).await;
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-rpc-quit-sidechat-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    let project_id = project_id_for_path(&dir);
+    let mut chat = Chat::new(&project_id);
+    store.save(&mut chat).unwrap();
+
+    let cfg = RpcConfig {
+        workspace_root: dir.clone(),
+        store,
+        connection: Connection {
+            base_url: format!("http://{hang_addr}/v1"),
+            api_key: String::new(),
+            model: "mock-model".into(),
+            context_window: 32_768,
+            available_models: Vec::new(),
+            source_label: "mock".into(),
+            profile: None,
+            provider: Some("mock".into()),
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: entropy::ReasoningEffort::Off,
+            reasoning_summary: entropy::ReasoningSummary::Auto,
+            cache_warming: entropy::CacheWarmingMode::Off,
+            stream_idle_timeout_secs: None,
+            request_overrides: entropy::RequestOverrides::default(),
+            first_step_effort: None,
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            auto_detected: false,
+            startup_warning: None,
+        },
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        initial_chat: chat,
+        max_steps: 4,
+        include_deltas: false,
+        workspace_trusted: true,
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuf(out_buf.clone()));
+    let server = tokio::spawn(async move {
+        run_rpc_io(cfg, BufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    let _ready = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        wait_for_event(&out_buf, |v| v["type"] == "ready"),
+    )
+    .await
+    .unwrap();
+
+    client_tx
+        .write_all(b"{\"id\":\"sc1\",\"cmd\":\"side_chat\",\"question\":\"hi\"}\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), accepted.notified())
+        .await
+        .expect("side_chat should reach mock server");
+
+    let start = std::time::Instant::now();
+    client_tx
+        .write_all(b"{\"id\":\"q1\",\"cmd\":\"quit\"}\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_millis(1200), server)
+        .await
+        .expect("quit must cancel in-flight side_chat well under the 2s writer timeout")
+        .unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(1000),
+        "quit stalled for {:?}",
+        start.elapsed()
+    );
+
+    accept_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -2119,5 +2119,9 @@ async fn review_regressions_session_key_carryover_persistence_sanitization_and_c
         "stepping down on <4k model should not emit a bogus clamp warning: {msg_down}"
     );
 
+    // 7. `parse_mcp_prompt_cli_args` preserves a trailing backslash.
+    let parsed = crate::input::parse_mcp_prompt_cli_args(r"path=foo\", None);
+    assert_eq!(parsed["path"], serde_json::json!(r"foo\"));
+
     let _ = std::fs::remove_dir_all(&root);
 }
