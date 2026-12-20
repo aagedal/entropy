@@ -557,7 +557,12 @@ impl StreamingSecretMasker {
         // Any match starting strictly before `cutoff` ends at or before `self.pending.len()`, so no
         // future bytes can extend or supersede it with a longer needle.
         let cutoff = self.pending.len() - max_len + 1;
-        let Some(ac) = self.masker.automaton.as_ref() else {
+        let ac_opt = if self.masker.overflow_needles.is_empty() {
+            self.masker.automaton.as_ref()
+        } else {
+            None
+        };
+        let Some(ac) = ac_opt else {
             let mut safe_end = cutoff;
             while safe_end > 0 && !self.pending.is_char_boundary(safe_end) {
                 safe_end -= 1;
@@ -570,7 +575,12 @@ impl StreamingSecretMasker {
             while cursor < cutoff {
                 let rest = &self.pending[cursor..];
                 let mut best: Option<(usize, usize, &str)> = None;
-                for entry in &self.masker.needles {
+                for entry in self
+                    .masker
+                    .overflow_needles
+                    .iter()
+                    .chain(&self.masker.needles)
+                {
                     if let Some(rel) = rest.find(entry.needle.as_str()) {
                         let abs = cursor + rel;
                         if abs >= cutoff {
@@ -1230,5 +1240,40 @@ mod tests {
         );
         let collected = collect_config_direct_secrets(&cfg);
         assert!(collected.iter().any(|s| s == "lsp-secret-token-abcdef"));
+    }
+
+    #[test]
+    fn streaming_masker_masks_overflow_needles_when_automaton_is_present() {
+        let long_secret = "OVF_".to_string() + &"X".repeat(600) + "_END";
+        let short_secret = "sk-short-secret-9999";
+        let mut masker = SecretMasker::new([("SHORT_KEY", short_secret)]);
+        let long_marker = format_secret_marker("LONG_KEY", &long_secret);
+        masker.overflow_needles.push(SecretNeedle {
+            needle: long_secret.clone(),
+            marker: long_marker.clone(),
+        });
+        masker.max_needle_len = masker.max_needle_len.max(long_secret.len());
+        masker.min_needle_len = masker.min_needle_len.min(long_secret.len());
+        assert!(masker.automaton.is_some());
+        let masker = std::sync::Arc::new(masker);
+
+        let input = format!(
+            "before {long_secret} middle {short_secret} padding {} after {long_secret} tail",
+            "a".repeat(700)
+        );
+        let expected = masker.mask(&input).into_owned();
+        assert!(!expected.contains(&long_secret));
+        assert!(!expected.contains(short_secret));
+        assert!(expected.contains(&long_marker));
+
+        for chunk_size in [17usize, 128, 513] {
+            let mut stream = masker.streaming();
+            let mut rebuilt = String::new();
+            for chunk in input.as_bytes().chunks(chunk_size) {
+                rebuilt.push_str(&stream.push(std::str::from_utf8(chunk).unwrap()));
+            }
+            rebuilt.push_str(&stream.finish());
+            assert_eq!(rebuilt, expected, "chunk_size={chunk_size}");
+        }
     }
 }

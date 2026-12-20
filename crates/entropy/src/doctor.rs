@@ -135,7 +135,7 @@ fn approx_tokens(text: &str) -> u64 {
 }
 
 fn read_regular_text_bounded(path: &Path) -> Option<String> {
-    let text = crate::fs_util::read_bounded_utf8(path, MAX_AUDIT_FILE_BYTES as usize, false).ok()?;
+    let text = crate::fs_util::read_bounded_utf8(path, MAX_AUDIT_FILE_BYTES as usize, true).ok()?;
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
@@ -518,5 +518,42 @@ mod tests {
         assert!(!clean.to_markdown().contains("Unprotected env file"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_ignores_symlinked_instruction_files() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-doctor-symlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws = base.join("ws");
+        let outside = base.join("outside.txt");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            &outside,
+            "IMPORTANT: NEVER\nCRITICAL: DO NOT\nMUST NOT\nALWAYS\nSTRICTLY\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("AGENTS.md")).unwrap();
+
+        let report = audit_workspace(
+            "demo",
+            &ws,
+            32_768,
+            &EntropyConfig::default(),
+            &WorkspaceTrustStatus::NoProjectConfig,
+        );
+        let md = report.to_markdown();
+        assert!(
+            !md.contains("emphatic/ALL-CAPS"),
+            "symlinked AGENTS.md should not be followed: {md}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

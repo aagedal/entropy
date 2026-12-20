@@ -118,6 +118,46 @@ impl PathBoundaryRules {
         }
         matching_rule_for_roots(path, roots, &self.hidden_paths).is_some()
     }
+
+    /// Returns `true` when `path` is a directory whose entire subtree is hidden by a directory-scoped
+    /// rule (trailing `/` or `/**`), so directory walkers can safely prune it without hiding
+    /// non-matching files inside a directory whose own name happens to match a file glob like `*.local`.
+    pub(crate) fn is_hidden_dir(&self, path: &Path, roots: &[PathBuf]) -> bool {
+        if self.hidden_paths.is_empty() {
+            return false;
+        }
+        for root in roots {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let rel_lossy = rel.to_string_lossy();
+                let rel_posix: std::borrow::Cow<'_, str> = if rel_lossy.contains('\\') {
+                    std::borrow::Cow::Owned(rel_lossy.replace('\\', "/"))
+                } else {
+                    rel_lossy
+                };
+                for rule in &self.hidden_paths {
+                    let norm_cow: std::borrow::Cow<'_, str> = if is_already_normalized_rule(rule) {
+                        std::borrow::Cow::Borrowed(rule)
+                    } else if let Some(n) = normalize_path_rule(rule) {
+                        std::borrow::Cow::Owned(n)
+                    } else {
+                        continue;
+                    };
+                    let norm = norm_cow.as_ref();
+                    if norm.ends_with('/') {
+                        if path_matches_rule(&rel_posix, norm) {
+                            return true;
+                        }
+                    } else if let Some(prefix) = norm.strip_suffix("/**") {
+                        let as_dir = format!("{prefix}/");
+                        if path_matches_rule(&rel_posix, &as_dir) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Lexically normalizes `.` and `..` components without following symlinks, so path-boundary
@@ -254,6 +294,7 @@ fn propagate_zero_width(p: &[char], dp: &mut [bool], entered: &mut [bool]) {
 fn is_already_normalized_rule(rule: &str) -> bool {
     !rule.is_empty()
         && rule == rule.trim()
+        && !rule.chars().any(char::is_control)
         && !rule.starts_with('/')
         && !rule.starts_with("./")
         && !rule.contains('\\')
@@ -366,6 +407,15 @@ pub(crate) fn seatbelt_regex_for_rule(root_posix: &str, rule: &str) -> Option<St
         format!("^{root_esc}/{full_re}$")
     };
     Some(body)
+}
+
+/// Converts a literal workspace-relative subpath (`rel_posix`, e.g. `.github`) under `root_posix`
+/// into an APFS-safe case-insensitive POSIX ERE regex matching that exact path.
+pub(crate) fn seatbelt_exact_ci_regex(root_posix: &str, rel_posix: &str) -> String {
+    let root = root_posix.trim_end_matches('/');
+    let root_esc = escape_posix_ere(root);
+    let rel_re = glob_to_ci_ere(rel_posix);
+    format!("^{root_esc}/{rel_re}$")
 }
 
 fn escape_posix_ere(raw: &str) -> String {
@@ -518,5 +568,12 @@ mod tests {
         assert!(r1.contains("\\.[eE][nN][vV]\\.[^/]*$"), "{r1}");
         assert!(r2.contains("\\.[gG][iI][tT][hH][uU][bB]"), "{r2}");
         assert!(r3.contains("[sS][eE][cC][rR][eE][tT][sS]"), "{r3}");
+    }
+
+    #[test]
+    fn path_matches_rule_rejects_embedded_control_characters() {
+        assert!(!path_matches_rule("a\0b", "a\0b"));
+        assert!(!path_matches_rule("a\nb", "a\nb"));
+        assert!(!path_matches_rule("a\tb", "a\tb"));
     }
 }
