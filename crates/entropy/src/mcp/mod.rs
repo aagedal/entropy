@@ -2509,12 +2509,18 @@ impl McpToolCache {
     }
 }
 
+#[derive(Default)]
+struct McpHttpPoolInner {
+    clients: HashMap<String, Arc<McpTransportClient>>,
+    order: std::collections::VecDeque<String>,
+}
+
 /// Process-wide or host-owned shared pool for remote Streamable-HTTP MCP clients so multi-workspace
 /// hosts (ACP, RPC, Agent Superviser) reuse live HTTP MCP connections across workspaces without
 /// repeating OAuth/session handshakes.
 #[derive(Clone, Default)]
 pub struct McpHttpPool {
-    clients: Arc<Mutex<HashMap<String, Arc<McpTransportClient>>>>,
+    inner: Arc<Mutex<McpHttpPoolInner>>,
 }
 
 impl std::fmt::Debug for McpHttpPool {
@@ -2575,29 +2581,52 @@ impl McpHttpPool {
 
     async fn get(&self, name: &str, cfg: &McpServerConfig) -> Option<Arc<McpTransportClient>> {
         let k = Self::key(name, cfg)?;
-        self.clients.lock().await.get(&k).cloned()
+        let mut guard = self.inner.lock().await;
+        let client = guard.clients.get(&k).cloned()?;
+        if let Some(pos) = guard.order.iter().position(|existing| existing == &k) {
+            guard.order.remove(pos);
+        }
+        guard.order.push_back(k);
+        Some(client)
     }
 
     async fn insert(&self, name: &str, cfg: &McpServerConfig, client: Arc<McpTransportClient>) {
         if let Some(k) = Self::key(name, cfg) {
-            let mut guard = self.clients.lock().await;
-            // Bound pool size so long-lived multi-workspace daemons never leak unbounded entries.
-            if guard.len() >= 64 && !guard.contains_key(&k) {
-                guard.clear();
+            let mut guard = self.inner.lock().await;
+            if let Some(pos) = guard.order.iter().position(|existing| existing == &k) {
+                guard.order.remove(pos);
+            } else {
+                // Evict only the least-recently-used entry so multi-workspace hosts never wipe all
+                // active connections at once.
+                while guard.clients.len() >= 64 {
+                    if let Some(oldest) = guard.order.pop_front() {
+                        guard.clients.remove(&oldest);
+                    } else {
+                        guard.clients.clear();
+                        break;
+                    }
+                }
             }
-            guard.insert(k, client);
+            guard.order.push_back(k.clone());
+            guard.clients.insert(k, client);
         }
     }
 
     async fn remove(&self, name: &str, cfg: &McpServerConfig) {
         if let Some(k) = Self::key(name, cfg) {
-            self.clients.lock().await.remove(&k);
+            let mut guard = self.inner.lock().await;
+            guard.clients.remove(&k);
+            if let Some(pos) = guard.order.iter().position(|existing| existing == &k) {
+                guard.order.remove(pos);
+            }
         }
     }
 
     /// Drops all cached HTTP MCP clients (e.g. after explicit `/mcp reconnect`).
     pub async fn clear(&self) {
-        self.clients.lock().await.clear();
+        let mut guard = self.inner.lock().await;
+        guard.clients.clear();
+        guard.order.clear();
     }
 }
 
@@ -2715,13 +2744,13 @@ impl McpManager {
                     },
                 );
             }
-            let connect_res = if let Some(pool) = http_pool
+            let (mut connect_res, mut used_pooled) = if let Some(pool) = http_pool
                 && cfg.is_http()
                 && let Some(pooled) = pool.get(&name, &cfg).await
             {
-                Ok(pooled)
+                (Ok(pooled), true)
             } else {
-                match McpTransportClient::connect(&name, &cfg, cwd).await {
+                let res = match McpTransportClient::connect(&name, &cfg, cwd).await {
                     Ok(c) => {
                         let arc = Arc::new(c);
                         if let Some(pool) = http_pool
@@ -2732,93 +2761,135 @@ impl McpManager {
                         Ok(arc)
                     }
                     Err(e) => Err(e),
-                }
+                };
+                (res, false)
             };
-            match connect_res {
-                Ok(client) => {
-                    let caps = client.capabilities().await;
-                    let tools_fut = async {
-                        if caps.tools {
-                            client.list_tools(&name).await
-                        } else {
-                            Ok(Vec::new())
-                        }
-                    };
-                    let resources_fut = async {
-                        if caps.resources {
-                            client.list_resources(&name).await.unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        }
-                    };
-                    let prompts_fut = async {
-                        if caps.prompts {
-                            client.list_prompts(&name).await.unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        }
-                    };
-                    let (tools_res, server_resources, server_prompts) =
-                        tokio::join!(tools_fut, resources_fut, prompts_fut);
-                    match tools_res {
-                        Ok(server_tools) => {
-                            let proto = client.protocol_version().await;
-                            let names = server_tools
-                                .iter()
-                                .map(|t| t.qualified_name.clone())
-                                .collect();
-                            let status = McpServerStatus {
-                                name: name.clone(),
-                                command: target,
-                                connected: true,
-                                tools: names,
-                                resources: server_resources.len(),
-                                prompts: server_prompts.len(),
-                                protocol: Some(proto),
-                                error: None,
-                            };
-                            (
-                                name,
-                                remote_url,
-                                Some(client),
-                                server_tools,
-                                server_resources,
-                                server_prompts,
-                                status,
-                            )
-                        }
-                        Err(e) => {
-                            if let Some(pool) = http_pool
-                                && cfg.is_http()
-                            {
-                                pool.remove(&name, &cfg).await;
+            let fetch_catalog = |client: Arc<McpTransportClient>, server_name: String| async move {
+                let caps = client.capabilities().await;
+                let tools_fut = async {
+                    if caps.tools {
+                        client.list_tools(&server_name).await
+                    } else {
+                        Ok(Vec::new())
+                    }
+                };
+                let resources_fut = async {
+                    if caps.resources {
+                        client.list_resources(&server_name).await.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let prompts_fut = async {
+                    if caps.prompts {
+                        client.list_prompts(&server_name).await.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let (tools_res, server_resources, server_prompts) =
+                    tokio::join!(tools_fut, resources_fut, prompts_fut);
+                (client, tools_res, server_resources, server_prompts)
+            };
+            loop {
+                match connect_res {
+                    Ok(client) => {
+                        let (client, tools_res, server_resources, server_prompts) =
+                            fetch_catalog(client, name.clone()).await;
+                        match tools_res {
+                            Ok(server_tools) => {
+                                let proto = client.protocol_version().await;
+                                let names = server_tools
+                                    .iter()
+                                    .map(|t| t.qualified_name.clone())
+                                    .collect();
+                                let status = McpServerStatus {
+                                    name: name.clone(),
+                                    command: target,
+                                    connected: true,
+                                    tools: names,
+                                    resources: server_resources.len(),
+                                    prompts: server_prompts.len(),
+                                    protocol: Some(proto),
+                                    error: None,
+                                };
+                                break (
+                                    name,
+                                    remote_url,
+                                    Some(client),
+                                    server_tools,
+                                    server_resources,
+                                    server_prompts,
+                                    status,
+                                );
                             }
-                            let status = McpServerStatus {
-                                name: name.clone(),
-                                command: target,
-                                connected: false,
-                                tools: Vec::new(),
-                                resources: 0,
-                                prompts: 0,
-                                protocol: cfg.protocol.clone(),
-                                error: Some(format!("{e:#}")),
-                            };
-                            (name, remote_url, None, Vec::new(), Vec::new(), Vec::new(), status)
+                            Err(e) => {
+                                if let Some(pool) = http_pool
+                                    && cfg.is_http()
+                                {
+                                    pool.remove(&name, &cfg).await;
+                                }
+                                // If a reused pooled HTTP client went stale (e.g. server restarted
+                                // and invalidated the session ID), reconnect once cleanly.
+                                if used_pooled {
+                                    used_pooled = false;
+                                    connect_res = match McpTransportClient::connect(&name, &cfg, cwd).await {
+                                        Ok(c) => {
+                                            let arc = Arc::new(c);
+                                            if let Some(pool) = http_pool
+                                                && cfg.is_http()
+                                            {
+                                                pool.insert(&name, &cfg, Arc::clone(&arc)).await;
+                                            }
+                                            Ok(arc)
+                                        }
+                                        Err(conn_err) => Err(conn_err),
+                                    };
+                                    continue;
+                                }
+                                let status = McpServerStatus {
+                                    name: name.clone(),
+                                    command: target,
+                                    connected: false,
+                                    tools: Vec::new(),
+                                    resources: 0,
+                                    prompts: 0,
+                                    protocol: cfg.protocol.clone(),
+                                    error: Some(format!("{e:#}")),
+                                };
+                                break (
+                                    name,
+                                    remote_url,
+                                    None,
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    status,
+                                );
+                            }
                         }
                     }
-                }
-                Err(e) => {
-                    let status = McpServerStatus {
-                        name: name.clone(),
-                        command: target,
-                        connected: false,
-                        tools: Vec::new(),
-                        resources: 0,
-                        prompts: 0,
-                        protocol: cfg.protocol.clone(),
-                        error: Some(format!("{e:#}")),
-                    };
-                    (name, remote_url, None, Vec::new(), Vec::new(), Vec::new(), status)
+                    Err(e) => {
+                        let status = McpServerStatus {
+                            name: name.clone(),
+                            command: target,
+                            connected: false,
+                            tools: Vec::new(),
+                            resources: 0,
+                            prompts: 0,
+                            protocol: cfg.protocol.clone(),
+                            error: Some(format!("{e:#}")),
+                        };
+                        break (
+                            name,
+                            remote_url,
+                            None,
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            status,
+                        );
+                    }
                 }
             }
         });
@@ -3157,16 +3228,34 @@ impl McpManager {
         if missing_http.is_empty() {
             return;
         }
-        let futs = missing_http.into_iter().map(|(name, _cfg)| async move {
+        let futs = missing_http.into_iter().map(|(name, cfg)| async move {
             let fut = async {
                 let client = self.ensure_client(&name).await.ok()?;
-                client.list_tools(&name).await.ok()
+                match client.list_tools(&name).await {
+                    Ok(tools) => Some(tools),
+                    Err(_) => {
+                        // Evict the unhealthy client so future `mcp_discover` calls can retry.
+                        self.clients.write().await.remove(&name);
+                        if let Some(pool) = self.http_pool.as_ref() {
+                            pool.remove(&name, &cfg).await;
+                        }
+                        None
+                    }
+                }
             };
-            tokio::time::timeout(Duration::from_secs(5), fut)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default()
+            match tokio::time::timeout(Duration::from_secs(5), fut).await {
+                Ok(Some(tools)) => tools,
+                Ok(None) => Vec::new(),
+                Err(_) => {
+                    // Timeout after `ensure_client` inserted a client would otherwise lock out
+                    // subsequent recovery attempts.
+                    self.clients.write().await.remove(&name);
+                    if let Some(pool) = self.http_pool.as_ref() {
+                        pool.remove(&name, &cfg).await;
+                    }
+                    Vec::new()
+                }
+            }
         });
         let newly_discovered: Vec<McpToolInfo> = futures_util::future::join_all(futs)
             .await
@@ -3423,24 +3512,52 @@ fn bounded_tool_schema(schema: &Value) -> Value {
 impl ToolProvider for McpManager {
     fn definitions(&self) -> Vec<Value> {
         let mut defs = if self.is_lazy() {
-            let server_names: Vec<&str> = self
+            let connected_names: Vec<&str> = self
                 .statuses
                 .iter()
                 .filter(|s| s.connected)
                 .map(|s| s.name.as_str())
                 .take(8)
                 .collect();
-            let servers_label = if server_names.is_empty() {
-                format!("{} server(s)", self.statuses.len().max(1))
+            let offline_http_names: Vec<&str> = self
+                .statuses
+                .iter()
+                .filter(|s| {
+                    !s.connected
+                        && self
+                            .server_configs
+                            .get(&s.name)
+                            .is_some_and(McpServerConfig::is_http)
+                })
+                .map(|s| s.name.as_str())
+                .take(8)
+                .collect();
+            let servers_label = match (connected_names.is_empty(), offline_http_names.is_empty()) {
+                (false, true) => format!("servers: {}", connected_names.join(", ")),
+                (false, false) => format!(
+                    "servers: {}; offline/retryable: {}",
+                    connected_names.join(", "),
+                    offline_http_names.join(", ")
+                ),
+                (true, false) => format!("offline/retryable: {}", offline_http_names.join(", ")),
+                (true, true) => format!("{} server(s)", self.statuses.len().max(1)),
+            };
+            let discover_desc = if self.tools.is_empty() && !offline_http_names.is_empty() {
+                format!(
+                    "Discover and reconnect MCP tools ({servers_label}) and get their schemas."
+                )
             } else {
-                format!("servers: {}", server_names.join(", "))
+                format!(
+                    "Search {} MCP tools ({servers_label}) and get their schemas.",
+                    self.tools.len()
+                )
             };
             vec![
                 json!({
                     "type": "function",
                     "function": {
                         "name": "mcp_discover",
-                        "description": format!("Search {} MCP tools ({servers_label}) and get their schemas.", self.tools.len()),
+                        "description": discover_desc,
                         "parameters": {
                             "type": "object",
                             "properties": {

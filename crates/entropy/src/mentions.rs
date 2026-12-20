@@ -93,7 +93,7 @@ fn run_bounded_git_cmd(workspace_root: &Path, args: &[&str]) -> Option<String> {
     if trimmed.is_empty() {
         return Some("(empty)".to_string());
     }
-    Some(clip(trimmed, MAX_AT_MENTION_BLOCK_CHARS))
+    Some(trimmed.to_string())
 }
 
 /// Fast zero-subprocess check for whether `text` contains any special context mention
@@ -169,6 +169,14 @@ pub fn expand_special_at_mentions_with_rules(
     let mut blocks: Vec<(String, String)> = Vec::new();
     let mut total_chars = 0usize;
 
+    let ws_prefix = if path_rules.hidden_paths.is_empty() {
+        None
+    } else {
+        run_bounded_git_cmd(workspace_root, &["rev-parse", "--show-toplevel"])
+            .filter(|root| root != "(empty)")
+            .and_then(|root| crate::git::workspace_repo_rel_prefix(workspace_root, Path::new(&root)))
+    };
+
     for raw_tok in text.split_whitespace() {
         if blocks.len() >= MAX_AT_MENTIONS {
             break;
@@ -189,7 +197,14 @@ pub fn expand_special_at_mentions_with_rules(
                 workspace_root,
                 &["diff", "--no-ext-diff", "--no-textconv", "--no-color"],
             )
-            .map(|d| crate::git::filter_git_diff_hidden_paths(&d, path_rules))
+            .map(|d| {
+                let filtered = crate::git::filter_git_diff_hidden_paths_with_prefix(
+                    &d,
+                    path_rules,
+                    ws_prefix.as_deref(),
+                );
+                clip(&filtered, MAX_AT_MENTION_BLOCK_CHARS)
+            })
             .unwrap_or_else(|| "(git diff unavailable)".into());
             Some(("@diff (git diff)".into(), body))
         } else if lower == "staged" {
@@ -200,7 +215,14 @@ pub fn expand_special_at_mentions_with_rules(
                 workspace_root,
                 &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"],
             )
-            .map(|d| crate::git::filter_git_diff_hidden_paths(&d, path_rules))
+            .map(|d| {
+                let filtered = crate::git::filter_git_diff_hidden_paths_with_prefix(
+                    &d,
+                    path_rules,
+                    ws_prefix.as_deref(),
+                );
+                clip(&filtered, MAX_AT_MENTION_BLOCK_CHARS)
+            })
             .unwrap_or_else(|| "(git diff --cached unavailable)".into());
             Some(("@staged (git diff --cached)".into(), body))
         } else if lower == "problems" {
@@ -234,7 +256,14 @@ pub fn expand_special_at_mentions_with_rules(
                     git_ref,
                 ],
             )
-            .map(|d| crate::git::filter_git_diff_hidden_paths(&d, path_rules))
+            .map(|d| {
+                let filtered = crate::git::filter_git_diff_hidden_paths_with_prefix(
+                    &d,
+                    path_rules,
+                    ws_prefix.as_deref(),
+                );
+                clip(&filtered, MAX_AT_MENTION_BLOCK_CHARS)
+            })
             .unwrap_or_else(|| format!("(git show {git_ref} unavailable)"));
             Some((format!("@git:{git_ref}"), body))
         } else {
@@ -284,5 +313,50 @@ mod tests {
         );
         let expanded = expand_special_at_mentions("Fix @problems please", &dir, None);
         assert!(expanded.contains("<context source=\"@problems (LSP diagnostics)\">"));
+    }
+
+    #[test]
+    fn expand_diff_filters_hidden_paths_before_clipping_large_output() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-mentions-clip-hidden-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.join("a_big.txt"), "base\n").unwrap();
+        std::fs::write(dir.join("z_secret.env"), "EMPTY=0\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "init"]);
+
+        let big_body: String = (0..600).map(|i| format!("public line {i:04} padding\n")).collect();
+        std::fs::write(dir.join("a_big.txt"), &big_body).unwrap();
+        let secret_body: String = (0..120)
+            .map(|i| format!("SECRET_TOKEN_{i:03}=super_secret_value\n"))
+            .collect();
+        std::fs::write(dir.join("z_secret.env"), &secret_body).unwrap();
+
+        let rules = crate::path_rules::PathBoundaryRules::new(vec!["*.env".into()], vec![]);
+        let expanded = expand_special_at_mentions_with_rules("Check @diff", &dir, None, &rules);
+        assert!(
+            !expanded.contains("SECRET_TOKEN_") && !expanded.contains("super_secret_value"),
+            "hidden file tail leaked past clip(): {expanded}"
+        );
+        assert!(expanded.contains("a_big.txt"), "{expanded}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -170,10 +170,11 @@ impl TurnCheckpoint {
             None => None,
         };
 
-        // Validate git repo containment BEFORE any filesystem validation or mutation.
-        if let (Some(_tree_oid), Some(repo_root)) =
+        // Validate git repo containment AND confirm `repo_root` is actually the Git repository
+        // toplevel BEFORE any filesystem validation or mutation (so a checkpoint pointing at a
+        // subdirectory or deleted `.git` cannot mutate an enclosing parent repo outside `allowed_roots`).
+        let validated_git_repo: Option<PathBuf> = if let (Some(_tree_oid), Some(repo_root)) =
             (self.git_tree_before.as_deref(), self.git_repo_root.as_deref())
-            && let Some(roots) = canon_roots.as_deref()
         {
             let canon_repo = std::fs::canonicalize(repo_root).map_err(|e| {
                 anyhow::anyhow!(
@@ -181,16 +182,27 @@ impl TurnCheckpoint {
                     repo_root.display()
                 )
             })?;
-            let allowed = roots
-                .iter()
-                .any(|cr| canon_repo == *cr || canon_repo.starts_with(cr));
-            if !allowed {
+            if let Some(roots) = canon_roots.as_deref() {
+                let allowed = roots
+                    .iter()
+                    .any(|cr| canon_repo == *cr || canon_repo.starts_with(cr));
+                if !allowed {
+                    anyhow::bail!(
+                        "refusing to restore git checkpoint outside allowed workspace roots: `{}`",
+                        repo_root.display()
+                    );
+                }
+            }
+            if git_root_matching_workspace(&canon_repo).is_none() {
                 anyhow::bail!(
-                    "refusing to restore git checkpoint outside allowed workspace roots: `{}`",
+                    "refusing to restore git checkpoint: `{}` is not a git repository root",
                     repo_root.display()
                 );
             }
-        }
+            Some(canon_repo)
+        } else {
+            None
+        };
 
         // Validate every per-file checkpoint target and capture its redo snapshot BEFORE mutating
         // either the Git working tree or any file on disk, so a validation error never leaves the
@@ -243,14 +255,20 @@ impl TurnCheckpoint {
         }
 
         if let (Some(tree_oid), Some(repo_root)) =
-            (self.git_tree_before.as_deref(), self.git_repo_root.as_deref())
+            (self.git_tree_before.as_deref(), validated_git_repo.as_deref())
         {
-            redo_git_tree = capture_git_tree_snapshot(repo_root);
+            let current_tree = capture_git_tree_snapshot(repo_root).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "could not capture current git working tree snapshot in `{}`",
+                    repo_root.display()
+                )
+            })?;
+            redo_git_tree = Some(current_tree.clone());
             redo_git_repo = Some(repo_root.to_path_buf());
             let git_report = restore_git_tree_snapshot_with_current(
                 repo_root,
                 tree_oid,
-                redo_git_tree.as_deref(),
+                Some(current_tree.as_str()),
             )?;
             combined_report.restored.extend(git_report.restored);
             combined_report.removed.extend(git_report.removed);
@@ -1664,6 +1682,19 @@ mod tests {
             err.to_string().contains("outside allowed workspace roots"),
             "unexpected error: {err}"
         );
+
+        // A checkpoint whose `git_repo_root` points at a subdirectory inside `allowed_roots`
+        // (not the Git toplevel) MUST also be rejected without touching the parent repo.
+        let mut forged_sub_ckpt = ckpt.clone();
+        forged_sub_ckpt.git_repo_root = Some(sub.clone());
+        let err_sub = forged_sub_ckpt
+            .restore_with_redo_in(std::slice::from_ref(&sub))
+            .expect_err("must reject checkpoint whose git_repo_root is not a git toplevel");
+        assert!(
+            err_sub.to_string().contains("not a git repository root"),
+            "unexpected error: {err_sub}"
+        );
+        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "v2\n");
 
         // Restoring inside the repo root restores BOTH the tracked file and the gitignored file.
         let (_report, redo) = ckpt.restore_with_redo_in(std::slice::from_ref(&dir)).unwrap();

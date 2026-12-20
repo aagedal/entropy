@@ -2731,3 +2731,114 @@ fn http_pool_key_distinguishes_same_length_headers_bearer_tokens_and_oauth() {
         "distinct OAuth configs must not share pooled HTTP clients"
     );
 }
+
+#[tokio::test]
+async fn offline_http_mcp_exposes_discover_with_server_name_and_retries_after_list_tools_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Mock HTTP MCP server whose `initialize` succeeds immediately, first `tools/list` fails
+    // with 500, and second `tools/list` returns a real tool.
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let list_calls_srv = Arc::clone(&list_calls);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let list_calls = Arc::clone(&list_calls_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+                let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = parsed.get("id").cloned().unwrap_or(json!(1));
+                let (status_line, resp_body) = match method {
+                    "initialize" => (
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "flaky", "version": "1.0" }
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    "notifications/initialized" => ("HTTP/1.1 202 Accepted", String::new()),
+                    "tools/list" => {
+                        let attempt = list_calls.fetch_add(1, Ordering::SeqCst);
+                        if attempt < 2 {
+                            // Fail both startup and first `mcp_discover` retry.
+                            ("HTTP/1.1 500 Internal Server Error", "transient".to_string())
+                        } else {
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "tools": [{
+                                            "name": "ping",
+                                            "description": "Ping remote service",
+                                            "inputSchema": { "type": "object", "properties": {} }
+                                        }]
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }
+                    _ => ("HTTP/1.1 200 OK", json!({"jsonrpc":"2.0","id":id,"result":{}}).to_string()),
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut servers = std::collections::BTreeMap::new();
+    servers.insert(
+        "linear".to_string(),
+        crate::config::McpServerConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    let mgr = McpManager::connect_all(&servers, std::env::temp_dir().as_path()).await;
+    assert_eq!(mgr.tool_count(), 0);
+    assert!(mgr.is_lazy());
+    let defs = mgr.definitions();
+    assert!(
+        defs.iter().any(|d| d["function"]["name"] == "mcp_discover"),
+        "expected mcp_discover even with 0 initial tools: {defs:?}"
+    );
+    let desc = defs[0]["function"]["description"].as_str().unwrap_or("");
+    assert!(
+        desc.contains("linear") && !desc.contains("Search 0 MCP tools"),
+        "expected offline server name in mcp_discover description: {desc}"
+    );
+
+    // First `mcp_discover`: `list_tools` fails transiently -> must evict broken client so next call retries.
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let first = ToolProvider::run(&mgr, "mcp_discover", "{}", rx.clone(), None).await;
+    assert!(!first.contains("mcp__linear__ping"), "{first}");
+
+    // Second `mcp_discover`: server is now healthy -> must recover `mcp__linear__ping`.
+    let second = ToolProvider::run(&mgr, "mcp_discover", "{}", rx, None).await;
+    assert!(
+        second.contains("mcp__linear__ping"),
+        "expected second mcp_discover to retry and recover tool: {second}"
+    );
+
+    srv.abort();
+}

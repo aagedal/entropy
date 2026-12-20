@@ -762,6 +762,9 @@ pub struct Workspace {
     /// Call IDs of sandboxed `bash` runs that failed due to OS sandbox restrictions, tracked
     /// structurally so stdout cannot spoof one-shot `bash:unsandboxed` retry prompts.
     sandbox_denied_calls: Mutex<HashSet<String>>,
+    /// Last observed `background_processes.finished_epoch()` refreshed into `read_tracker`, so
+    /// read-only `bg="list"` / unknown-ID queries never mask unrelated external edits.
+    last_bg_refresh_epoch: AtomicU64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -819,6 +822,7 @@ impl Workspace {
             max_bash_timeout: MAX_TIMEOUT,
             cached_defs: OnceLock::new(),
             sandbox_denied_calls: Mutex::new(HashSet::new()),
+            last_bg_refresh_epoch: AtomicU64::new(0),
         })
     }
 
@@ -914,13 +918,33 @@ impl Workspace {
     /// Attaches a session-scoped [`BackgroundProcessManager`] so background `bash` jobs survive
     /// across turns and clean up cleanly on session exit.
     pub fn with_background_processes(mut self, mgr: Arc<BackgroundProcessManager>) -> Self {
+        let epoch = mgr.finished_epoch();
         self.background_processes = mgr;
+        self.last_bg_refresh_epoch = AtomicU64::new(epoch);
         self
     }
 
     /// Stops all background shell jobs managed by this workspace.
     pub fn stop_background_processes(&self) {
         self.background_processes.stop_all();
+    }
+
+    /// Stops all background shell jobs managed by this workspace and waits up to `timeout` for
+    /// their monitor tasks to finish killing and reaping every child process.
+    pub async fn stop_background_processes_and_wait(&self, timeout: Duration) {
+        self.background_processes.stop_all_and_wait(timeout).await;
+    }
+
+    /// Refreshes tracked file stamps only when at least one managed background job has exited or
+    /// been stopped since the previous refresh, preventing read-only `bg="list"` or invalid-ID
+    /// queries from masking external user edits.
+    async fn refresh_tracked_if_bg_finished(&self) {
+        let cur = self.background_processes.finished_epoch();
+        let prev = self.last_bg_refresh_epoch.load(Ordering::Acquire);
+        if cur > prev {
+            self.last_bg_refresh_epoch.store(cur, Ordering::Release);
+            self.refresh_tracked_after_bash().await;
+        }
     }
 
     /// Configures (or disables with `None`) automatic promotion of silent foreground `bash`
@@ -3626,13 +3650,13 @@ impl Workspace {
         {
             if bg.eq_ignore_ascii_case("list") {
                 self.flush_finished_bg_git_snapshots().await;
-                self.refresh_tracked_after_bash().await;
+                self.refresh_tracked_if_bg_finished().await;
                 return Ok(self.background_processes.list());
             } else if let Some(id) = bg.strip_prefix("output:").map(str::trim).filter(|s| !s.is_empty()) {
                 let res = self.background_processes.output(id);
-                if self.background_processes.is_finished(id) {
+                if res.is_ok() && self.background_processes.is_finished(id) {
                     self.flush_bg_git_snapshot(id).await;
-                    self.refresh_tracked_after_bash().await;
+                    self.refresh_tracked_if_bg_finished().await;
                 }
                 return res;
             } else if let Some(id) = bg.strip_prefix("wait:").map(str::trim).filter(|s| !s.is_empty()) {
@@ -3644,15 +3668,17 @@ impl Workspace {
                     .background_processes
                     .wait(id, Duration::from_secs(wait_secs), cancel)
                     .await;
-                if self.background_processes.is_finished(id) {
+                if res.is_ok() && self.background_processes.is_finished(id) {
                     self.flush_bg_git_snapshot(id).await;
-                    self.refresh_tracked_after_bash().await;
+                    self.refresh_tracked_if_bg_finished().await;
                 }
                 return res;
             } else if let Some(id) = bg.strip_prefix("stop:").map(str::trim).filter(|s| !s.is_empty()) {
                 let res = self.background_processes.stop(id).await;
-                self.flush_bg_git_snapshot(id).await;
-                self.refresh_tracked_after_bash().await;
+                if res.is_ok() {
+                    self.flush_bg_git_snapshot(id).await;
+                    self.refresh_tracked_if_bg_finished().await;
+                }
                 return res;
             } else {
                 return Err(format!(
@@ -3717,6 +3743,7 @@ impl Workspace {
                     self.flush_bg_git_snapshot(&bg_id).await;
                 }
             }
+            self.refresh_tracked_if_bg_finished().await;
             return Ok(msg);
         }
         let explicit_timeout = args.get("timeout").and_then(Value::as_u64);
@@ -3791,6 +3818,7 @@ impl Workspace {
                             self.flush_bg_git_snapshot(&bg_id).await;
                         }
                     }
+                    self.refresh_tracked_if_bg_finished().await;
                     let pid_note = pid.map_or(String::new(), |p| format!("pid {p}, "));
                     let compacted = super::compact_command_output(&partial_output);
                     let trimmed = compacted.trim();
@@ -3844,6 +3872,7 @@ impl Workspace {
                             self.flush_bg_git_snapshot(&bg_id).await;
                         }
                     }
+                    self.refresh_tracked_if_bg_finished().await;
                     let pid_note = pid.map_or(String::new(), |p| format!("pid {p}, "));
                     let compacted = super::compact_command_output(&partial_output);
                     let trimmed = compacted.trim();
@@ -3889,6 +3918,7 @@ impl Workspace {
                             self.flush_bg_git_snapshot(&bg_id).await;
                         }
                     }
+                    self.refresh_tracked_if_bg_finished().await;
                     let pid_note = pid.map_or(String::new(), |p| format!("pid {p}, "));
                     let compacted = super::compact_command_output(&partial_output);
                     let trimmed = compacted.trim();
@@ -5293,10 +5323,16 @@ fn walk_files_in_workspace(
             {
                 return false;
             }
-            if let Some(rules) = &hidden_rules_for_filter
-                && rules.is_hidden(e.path(), &allowed_roots_for_filter)
-            {
-                return false;
+            if let Some(rules) = &hidden_rules_for_filter {
+                let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
+                let pruned = if is_dir {
+                    rules.is_hidden_dir(e.path(), &allowed_roots_for_filter)
+                } else {
+                    rules.is_hidden(e.path(), &allowed_roots_for_filter)
+                };
+                if pruned {
+                    return false;
+                }
             }
             if let Some(m) = &exclude_matcher {
                 let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
@@ -5635,6 +5671,66 @@ mod workspace_unit_tests {
             assert!(map.contains_key(&format!("bg-{i}")), "bg-{i} should remain");
         }
         drop(map);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bg_list_and_unknown_id_do_not_mask_external_edits_and_file_glob_does_not_prune_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-bg-refresh-walk-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("app.local/src")).unwrap();
+        let tracked = dir.join("tracked.txt");
+        std::fs::write(&tracked, "original\n").unwrap();
+        std::fs::write(dir.join("app.local/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(dir.join("notes.local"), "secret\n").unwrap();
+
+        let runner: Arc<dyn CommandRunner> = Arc::new(crate::LocalShellRunner::new(&dir));
+        let ws = Workspace::new(
+            &[WorkspaceFolder {
+                path: dir.clone(),
+                writable: true,
+            }],
+            Some(runner),
+            true,
+        )
+        .unwrap()
+        .with_path_rules(crate::path_rules::PathBoundaryRules::new(
+            vec!["*.local".into()],
+            vec![],
+        ));
+
+        let (_tx, rx) = watch::channel(false);
+        // 1. Read tracked file, modify it externally, then run `bg="list"` and `bg="output:bg_999"`.
+        let _ = ws.run("read", r#"{"path":"tracked.txt"}"#, rx.clone()).await;
+        std::fs::write(&tracked, "externally edited\n").unwrap();
+        let _ = ws.run("bash", r#"{"bg":"list"}"#, rx.clone()).await;
+        let _ = ws.run("bash", r#"{"bg":"output:bg_999"}"#, rx.clone()).await;
+        let edit_out = ws
+            .run(
+                "edit",
+                r#"{"path":"tracked.txt","old_text":"original","new_text":"clobber"}"#,
+                rx.clone(),
+            )
+            .await;
+        assert!(
+            edit_out.contains("modified on disk") || edit_out.contains("changed on disk") || edit_out.contains("Error:"),
+            "bg=\"list\"/unknown-id must not clear stale-file detection: {edit_out}"
+        );
+
+        // 2. Non-directory file glob `*.local` must hide `notes.local` without pruning `app.local/src/lib.rs`.
+        let glob_out = ws.run("glob", r#"{"pattern":"**/*.rs"}"#, rx).await;
+        assert!(
+            glob_out.contains("app.local/src/lib.rs"),
+            "file glob *.local must not prune directory app.local/: {glob_out}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
