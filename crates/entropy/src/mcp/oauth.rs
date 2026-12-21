@@ -352,7 +352,18 @@ fn acquire_token_store_file_lock_with_timeout(
         .open(&lock_path)
         .with_context(|| format!("opening token store lock {}", lock_path.display()))?;
     crate::fs_util::lock_file_exclusive_with_timeout(&file, timeout, TOKEN_STORE_LOCK_POLL_INTERVAL)
-        .with_context(|| format!("locking token store {}", lock_path.display()))?;
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::TimedOut {
+                anyhow::anyhow!(
+                    "timed out after {}ms waiting for lock {}",
+                    timeout.as_millis(),
+                    lock_path.display()
+                )
+            } else {
+                anyhow::Error::new(err)
+                    .context(format!("locking token store {}", lock_path.display()))
+            }
+        })?;
     Ok(TokenStoreFileLock { _file: file })
 }
 

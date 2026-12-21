@@ -3953,6 +3953,21 @@ impl PendingMcpProvider {
     pub fn ready_manager(&self) -> Option<Arc<McpManager>> {
         self.rx.borrow().clone()
     }
+
+    /// Waits until the background MCP connection finishes and yields the ready [`McpManager`]
+    /// (or `None` if connection failed/timed out or was cancelled).
+    pub async fn wait_ready(&self) -> Option<Arc<McpManager>> {
+        let mut rx = self.rx.clone();
+        if let Some(mgr) = rx.borrow().clone() {
+            return Some(mgr);
+        }
+        while rx.changed().await.is_ok() {
+            if let Some(mgr) = rx.borrow().clone() {
+                return Some(mgr);
+            }
+        }
+        rx.borrow().clone()
+    }
 }
 
 impl ToolProvider for PendingMcpProvider {
