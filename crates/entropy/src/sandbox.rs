@@ -857,6 +857,7 @@ fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
         && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn is_sensitive_sandbox_env_var(key: &str) -> bool {
     const EXACT_EXTRA: &[&str] = &[
         "PGPASSWORD",
@@ -4433,11 +4434,23 @@ mod tests {
             &rules,
         );
         // Raw SBPL regex literals (`#"..."`) must contain single `\.` escapes (never `\\.`),
-        // and the workspace root prefix must match case-insensitively on APFS.
+        // and the workspace root prefix must match case-insensitively on APFS. Check only regex
+        // lines because non-regex `subpath`/`literal` rules on Windows legitimately escape `\` as
+        // `\\` (e.g. `C:\\Users\\...\\.ssh`).
+        let regex_lines: Vec<&str> = sbpl
+            .lines()
+            .filter(|line| line.contains("(regex #\""))
+            .collect();
         assert!(
-            !sbpl.contains("\\\\."),
-            "raw SBPL regex literal double-escaped dots:\n{sbpl}"
+            !regex_lines.is_empty(),
+            "expected SBPL regex deny rules in:\n{sbpl}"
         );
+        for line in &regex_lines {
+            assert!(
+                !line.contains("\\\\."),
+                "raw SBPL regex literal double-escaped dots:\n{line}"
+            );
+        }
         assert!(
             sbpl.contains("[fF][iI][rR][sS][tT]\\.[lL][aA][sS][tT]/[mM][yY][rR][eE][pP][oO]"),
             "expected case-insensitive dotted workspace root in SBPL:\n{sbpl}"
