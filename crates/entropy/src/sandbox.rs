@@ -698,6 +698,25 @@ fn sbpl_escape(path: &Path) -> String {
     out
 }
 
+/// Escapes a POSIX ERE string for inclusion inside a macOS Seatbelt raw regex literal `#"..."`.
+///
+/// Unlike normal SBPL string literals (`"..."`), Seatbelt's `#"..."` regex literals pass
+/// backslashes directly to the regex engine (`\.` matches a literal dot, whereas `\\.` matches
+/// a literal backslash followed by any character). This helper preserves ERE backslashes while
+/// escaping `"` and stripping control characters so untrusted workspace paths cannot break out
+/// of the `#"..."` literal.
+fn sbpl_regex_literal_escape(regex: &str) -> String {
+    let mut out = String::with_capacity(regex.len());
+    for ch in regex.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Expands a configured `sandbox_writable_paths` entry (`~/...`, absolute, or workspace-relative).
 pub fn expand_sandbox_path(raw: &str, workspace_root: &Path) -> Option<PathBuf> {
     let trimmed = raw.trim();
@@ -838,8 +857,8 @@ fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
         && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
-fn is_sensitive_sandbox_env_var(key: &str) -> bool {
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn is_sensitive_sandbox_env_var(key: &str) -> bool {
     const EXACT_EXTRA: &[&str] = &[
         "PGPASSWORD",
         "MYSQL_PWD",
@@ -1444,12 +1463,12 @@ fn build_macos_seatbelt_profile_inner(
         }
         for ancestor in protected_ancestors {
             let re = crate::path_rules::seatbelt_exact_ci_regex(ws_posix, &ancestor);
-            let esc_re = sbpl_escape(Path::new(&re));
+            let esc_re = sbpl_regex_literal_escape(&re);
             rules.push_str(&format!("(deny file-write-unlink (regex #\"{esc_re}\"))\n"));
         }
         for rule in &path_rules.hidden_paths {
             if let Some(re) = crate::path_rules::seatbelt_regex_for_rule(ws_posix, rule) {
-                let esc_re = sbpl_escape(Path::new(&re));
+                let esc_re = sbpl_regex_literal_escape(&re);
                 rules.push_str(&format!(
                     "(deny file-read* file-write* (regex #\"{esc_re}\"))\n"
                 ));
@@ -1457,7 +1476,7 @@ fn build_macos_seatbelt_profile_inner(
         }
         for rule in &path_rules.write_protected_paths {
             if let Some(re) = crate::path_rules::seatbelt_regex_for_rule(ws_posix, rule) {
-                let esc_re = sbpl_escape(Path::new(&re));
+                let esc_re = sbpl_regex_literal_escape(&re);
                 rules.push_str(&format!("(deny file-write* (regex #\"{esc_re}\"))\n"));
             }
         }
@@ -4395,5 +4414,56 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn seatbelt_path_rule_regexes_preserve_single_backslashes_and_ci_root() {
+        let ws = PathBuf::from("/Users/first.last/MyRepo");
+        let tmp = PathBuf::from("/tmp");
+        let rules = crate::path_rules::PathBoundaryRules::new(
+            vec![".env".into(), ".env.*".into()],
+            vec![".github/workflows/".into(), "Cargo.lock".into()],
+        );
+        let sbpl = build_macos_seatbelt_profile_inner(
+            &ws,
+            None,
+            &tmp,
+            false,
+            &[],
+            &[],
+            &rules,
+        );
+        // Raw SBPL regex literals (`#"..."`) must contain single `\.` escapes (never `\\.`),
+        // and the workspace root prefix must match case-insensitively on APFS. Check only regex
+        // lines because non-regex `subpath`/`literal` rules on Windows legitimately escape `\` as
+        // `\\` (e.g. `C:\\Users\\...\\.ssh`).
+        let regex_lines: Vec<&str> = sbpl
+            .lines()
+            .filter(|line| line.contains("(regex #\""))
+            .collect();
+        assert!(
+            !regex_lines.is_empty(),
+            "expected SBPL regex deny rules in:\n{sbpl}"
+        );
+        for line in &regex_lines {
+            assert!(
+                !line.contains("\\\\."),
+                "raw SBPL regex literal double-escaped dots:\n{line}"
+            );
+        }
+        assert!(
+            sbpl.contains("[fF][iI][rR][sS][tT]\\.[lL][aA][sS][tT]/[mM][yY][rR][eE][pP][oO]"),
+            "expected case-insensitive dotted workspace root in SBPL:\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains("(deny file-read* file-write* (regex #\"^/")
+                && sbpl.contains("\\.[eE][nN][vV]$\"))"),
+            "expected `.env` raw regex deny rule in SBPL:\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains("(deny file-write-unlink (regex #\"^/")
+                && sbpl.contains("\\.[gG][iI][tT][hH][uU][bB]$\"))"),
+            "expected `.github` ancestor unlink guard in SBPL:\n{sbpl}"
+        );
     }
 }

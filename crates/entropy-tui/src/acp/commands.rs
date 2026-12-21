@@ -113,7 +113,8 @@ pub(super) async fn try_handle_acp_slash_command(
         Some((c, r)) => (c.trim(), r.trim()),
         None => (without.trim(), ""),
     };
-    match cmd {
+    let cmd_lower = cmd.to_ascii_lowercase();
+    match cmd_lower.as_str() {
         "doctor" | "audit" => {
             let project_name = sess
                 .cwd

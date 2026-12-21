@@ -303,9 +303,19 @@ fn slash_autosuggest_filters_commands_and_subargs() {
         state.answer_approval_allow_prefix();
         assert!(waiter.await.unwrap());
     });
-    assert_eq!(state.sessions.session_allowed_prefixes(), vec!["cargo fmt"]);
+    assert_eq!(
+        state
+            .sessions
+            .session_allowed_prefixes_for_chat(&state.chat.id),
+        vec!["cargo fmt"]
+    );
     assert!(matches!(state.handle_slash_command("/approvals reset"), CommandAction::None));
-    assert!(state.sessions.session_allowed_prefixes().is_empty());
+    assert!(
+        state
+            .sessions
+            .session_allowed_prefixes_for_chat(&state.chat.id)
+            .is_empty()
+    );
 
     // Sub-suggestions for `/model ` list loaded models.
     state.composer.clear();
@@ -1899,6 +1909,11 @@ fn mutate_global_config_refuses_corrupt_toml_and_reload_applies_settings() {
     assert_eq!(state.connection.stream_idle_timeout_secs, Some(240));
     assert_eq!(state.connection.cache_warming, entropy::CacheWarmingMode::Idle);
     assert_eq!(state.post_edit_check.as_deref(), Some("lsp"));
+    // Untrusted workspace must not auto-instantiate LSP servers from global config.
+    assert!(state.lsp_manager.is_none());
+    // Trusting the workspace enables LSP automatically.
+    state.cli_trust_workspace = true;
+    state.rebuild_lsp_manager();
     assert!(state.lsp_manager.is_some());
     assert_eq!(state.config.compaction.buffer.as_deref(), Some("15%"));
     assert_eq!(state.config.compaction.background, Some(false));
@@ -3212,4 +3227,31 @@ fn unsandboxed_retry_approval_mcp_ready_cache_invalidation_and_active_dangling_c
         "pre-/clear dangling calls must not warn on reload: {:?}",
         state.notices
     );
+}
+
+#[test]
+fn manual_minimal_context_toggle_survives_background_connected_sync() {
+    let mut state = test_state();
+    state.connection.profile = None;
+    state.enable_minimal_context(false);
+    assert!(state.minimal_context);
+    assert_eq!(state.minimal_context_user_override, Some(true));
+
+    // Background `Connected` sync with no profile-explicit `minimal_context` must keep it ON.
+    state.sync_minimal_context_for_active_profile();
+    assert!(state.minimal_context);
+
+    // Switching to a profile that explicitly sets `minimal_context = false` overrides it.
+    state.config.profiles.insert(
+        "full".into(),
+        entropy::ProfileConfig {
+            minimal_context: Some(false),
+            ..Default::default()
+        },
+    );
+    state.connection.profile = Some("full".into());
+    state.sync_minimal_context_for_active_profile();
+    assert!(!state.minimal_context);
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

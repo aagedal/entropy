@@ -943,6 +943,7 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
         let mut repetition_guard = StreamRepetitionGuard::new();
         let mut buffer: Vec<u8> = Vec::new();
         let mut saw_sse_event = false;
+        let mut saw_terminal = false;
         let mut emitted_delta = false;
         let mut last_emitted_content_len = 0usize;
         let mut last_emitted_reasoning_len = 0usize;
@@ -1094,6 +1095,7 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                         ) {
                             emitted_delta = true;
                         }
+                        saw_terminal = true;
                         buffer.drain(..consumed);
                         break 'stream_loop;
                     }
@@ -1117,7 +1119,7 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                     last = Instant::now();
                 }
             }
-            if !reply.is_repetition_aborted() && !buffer.is_empty() {
+            if !saw_terminal && !reply.is_repetition_aborted() && !buffer.is_empty() {
                 if !saw_sse_event {
                     if has_sse_field_line(&buffer) {
                         saw_sse_event = true;

@@ -614,22 +614,22 @@ fn read_delta_with_state(
     for part in delta["tool_calls"].as_array().into_iter().flatten() {
         let new_id = part["id"].as_str().filter(|s| !s.is_empty());
         let has_new_id = new_id.is_some();
+        let incoming_name = part["function"]["name"]
+            .as_str()
+            .filter(|s| !s.is_empty());
+        let slot_has_complete_json_args = |slot: &ToolCall| -> bool {
+            let trimmed = slot.arguments.trim();
+            !trimmed.is_empty()
+                && trimmed.starts_with('{')
+                && trimmed.ends_with('}')
+                && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
+        };
         let index = match part["index"].as_u64() {
             Some(i) if i <= 256 => {
                 let wire_idx = i as usize;
                 // Some OpenAI-compatible gateways (e.g., Gemini OpenAI-compat, Ollama/proxies)
                 // reuse `index: 0` across multiple distinct tool calls. Track `wire_idx -> slot`
                 // so continuation chunks (whether they omit or repeat `id`) land on the right call.
-                let incoming_name = part["function"]["name"]
-                    .as_str()
-                    .filter(|s| !s.is_empty());
-                let slot_has_complete_json_args = |slot: &ToolCall| -> bool {
-                    let trimmed = slot.arguments.trim();
-                    !trimmed.is_empty()
-                        && trimmed.starts_with('{')
-                        && trimmed.ends_with('}')
-                        && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
-                };
                 if let Some(id) = new_id {
                     if let Some(existing) = calls.iter().position(|c| c.id == id) {
                         state.index_to_slot.insert(wire_idx, existing);
@@ -692,7 +692,21 @@ fn read_delta_with_state(
                         continue;
                     }
                 } else if !has_new_id && !calls.is_empty() {
-                    calls.len() - 1
+                    let last_idx = calls.len() - 1;
+                    let starts_new_unnamed_call = !calls[last_idx].name.is_empty()
+                        && incoming_name.is_some_and(|n| {
+                            slot_has_complete_json_args(&calls[last_idx])
+                                || (n != calls[last_idx].name.as_str()
+                                    && !calls[last_idx].arguments.is_empty())
+                        });
+                    if starts_new_unnamed_call {
+                        if calls.len() > 256 {
+                            continue;
+                        }
+                        calls.len()
+                    } else {
+                        last_idx
+                    }
                 } else if calls.len() <= 256 {
                     calls.len()
                 } else {
@@ -777,6 +791,25 @@ mod tests {
 
         let call1 = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#;
         let call2 = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"grep","arguments":"{\"pattern\":\"foo\"}"}}]}}]}"#;
+
+        consume_sse_event_with_state(call1, &mut reply, &mut calls, &mut state).unwrap();
+        consume_sse_event_with_state(call2, &mut reply, &mut calls, &mut state).unwrap();
+
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(calls[0].arguments, r#"{"path":"a.rs"}"#);
+        assert_eq!(calls[1].name, "grep");
+        assert_eq!(calls[1].arguments, r#"{"pattern":"foo"}"#);
+    }
+
+    #[test]
+    fn unnamed_tool_calls_without_index_split_into_separate_slots() {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        let mut state = OpenAiStreamState::default();
+
+        let call1 = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"name":"read","arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#;
+        let call2 = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"name":"grep","arguments":"{\"pattern\":\"foo\"}"}}]}}]}"#;
 
         consume_sse_event_with_state(call1, &mut reply, &mut calls, &mut state).unwrap();
         consume_sse_event_with_state(call2, &mut reply, &mut calls, &mut state).unwrap();

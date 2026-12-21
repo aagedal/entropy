@@ -233,10 +233,10 @@ pub trait CommandRunner: Send + Sync {
         on_output: Option<OutputCallback>,
         bg_manager: &'a BackgroundProcessManager,
     ) -> Pin<Box<dyn Future<Output = Result<ForegroundOutcome, String>> + Send + 'a>> {
-        match self.build_command(command) {
-            Ok(cmd) => {
-                let cmd_label = command.to_string();
-                Box::pin(async move {
+        Box::pin(async move {
+            match build_command_blocking(self, command) {
+                Ok(cmd) => {
+                    let cmd_label = command.to_string();
                     let mut cleanup_guard: Option<Box<dyn Send + 'static>> = None;
                     run_process_or_background(
                         cmd,
@@ -251,14 +251,13 @@ pub trait CommandRunner: Send + Sync {
                         None,
                     )
                     .await
-                })
-            }
-            Err(_) => Box::pin(async move {
-                self.run_streaming(command, timeout, cancel, on_output)
+                }
+                Err(_) => self
+                    .run_streaming(command, timeout, cancel, on_output)
                     .await
-                    .map(ForegroundOutcome::Completed)
-            }),
-        }
+                    .map(ForegroundOutcome::Completed),
+            }
+        })
     }
 
     /// Optional hook constructing a raw `std::process::Command` for managed background execution.
@@ -286,6 +285,21 @@ pub trait CommandRunner: Send + Sync {
     /// runners (e.g. ACP `terminal/*`) are never silently downgraded or bypassed to a local shell.
     fn for_worktree(&self, _worktree_root: &Path) -> Option<Arc<dyn CommandRunner>> {
         None
+    }
+}
+
+/// Invokes `runner.build_command(command)` without stalling Tokio worker threads on multi-threaded
+/// runtimes (important when `runner` is `SandboxedShellRunner`, which walks `$HOME`/workspace dirs).
+pub(crate) fn build_command_blocking(
+    runner: &(impl CommandRunner + ?Sized),
+    command: &str,
+) -> Result<std::process::Command, String> {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(|| runner.build_command(command))
+    } else {
+        runner.build_command(command)
     }
 }
 
@@ -438,7 +452,7 @@ impl ToolProvider for CustomToolRegistry {
             let body = interpolate_custom_command(&tool.command, &args_val);
             let args_json = args_val.to_string();
             let timeout = Duration::from_secs(DEFAULT_TIMEOUT);
-            let res = match self.runner.build_command(&body) {
+            let res = match build_command_blocking(self.runner.as_ref(), &body) {
                 Ok(mut cmd) => {
                     cmd.env("ENTROPY_TOOL_ARGS", &args_json);
                     run_process_streaming(cmd, timeout, cancel, on_output).await
@@ -1639,6 +1653,15 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
     if val.contains('\0') || val.contains('\n') || val.contains('\r') {
         return false;
     }
+    // Never persist provider/service credentials into shell command lines (`-c "export ..."`),
+    // which would expose them via `ps` / `/proc/<pid>/cmdline` and re-inject stripped secrets.
+    if crate::sandbox::is_sensitive_sandbox_env_var(key)
+        || crate::secrets::PROVIDER_SECRET_ENV_VARS
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(key))
+    {
+        return false;
+    }
     // Explicitly allow common harmless developer runtime/logging env vars while keeping loader,
     // compiler-override, credential, and PATH hijacking variables blocked below.
     if matches!(
@@ -1843,7 +1866,7 @@ impl CommandRunner for PersistentShellRunner {
                 let Some(guard) = self.create_state_file_async().await else {
                     let mut wrapped = String::with_capacity(command.len() + 128);
                     self.prefix_with_state(command, &mut wrapped);
-                    let cmd_res = self.inner.build_command(&wrapped);
+                    let cmd_res = build_command_blocking(self.inner.as_ref(), &wrapped);
                     let cmd_label = command.to_string();
                     return match cmd_res {
                         Ok(cmd) => {
@@ -1870,7 +1893,7 @@ impl CommandRunner for PersistentShellRunner {
                     };
                 };
                 let wrapped = self.wrap_command(command, &guard.path);
-                let cmd_res = self.inner.build_command(&wrapped);
+                let cmd_res = build_command_blocking(self.inner.as_ref(), &wrapped);
                 let cmd_label = command.to_string();
                 match cmd_res {
                     Ok(cmd) => {
@@ -2329,7 +2352,7 @@ impl BackgroundProcessManager {
         let slot = self.reserve_slot()?;
 
         #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut std_cmd = runner.build_command(command)?;
+        let mut std_cmd = build_command_blocking(runner, command)?;
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);
 
@@ -2601,6 +2624,17 @@ impl BackgroundProcessManager {
             });
         }
         out
+    }
+
+    /// Returns a cheap monotonic byte counter for `id`'s output buffer without copying bytes,
+    /// allowing UI overlays to check cache freshness in O(1) before fetching tail text.
+    pub fn output_epoch_for(&self, id: &str) -> Option<usize> {
+        let state = {
+            let table = self.table.lock().ok()?;
+            table.entries.get(id)?.state.clone()
+        };
+        let g = state.lock().unwrap_or_else(|e| e.into_inner());
+        Some(g.total_bytes)
     }
 
     /// Returns up to `max_tail_bytes` of cleaned tail output for a single background job `id`
@@ -3918,6 +3952,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistent_shell_never_persists_credential_env_vars() {
+        for secret in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "STRIPE_SECRET_KEY",
+            "GITHUB_TOKEN",
+            "DATABASE_URL",
+            "PGPASSWORD",
+            "MY_SERVICE_API_KEY",
+            "DB_PASSWORD",
+        ] {
+            assert!(
+                !is_trackable_persistent_env(secret, "supersecretvalue"),
+                "expected `{secret}` to be excluded from persistent shell env"
+            );
+        }
+        assert!(is_trackable_persistent_env("MY_APP_MODE", "development"));
+        assert!(is_trackable_persistent_env("RUST_LOG", "debug"));
     }
 }
 

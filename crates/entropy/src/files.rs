@@ -8,18 +8,29 @@ const MAX_INDEXED_FILES: usize = 5_000;
 
 /// Walks `root` respecting `.gitignore` and returns sorted relative file paths (forward slashes).
 pub fn index_workspace_files(root: &Path) -> Vec<String> {
+    index_workspace_files_with_rules(root, &crate::path_rules::PathBoundaryRules::default())
+}
+
+/// Walks `root` respecting `.gitignore` and [`crate::path_rules::PathBoundaryRules::hidden_paths`],
+/// returning sorted relative file paths (forward slashes).
+pub fn index_workspace_files_with_rules(
+    root: &Path,
+    path_rules: &crate::path_rules::PathBoundaryRules,
+) -> Vec<String> {
     let mut files = Vec::new();
+    let hidden_rules = path_rules.clone();
+    let roots = vec![root.to_path_buf()];
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
-        .filter_entry(|e| {
+        .filter_entry(move |e| {
             if e.depth() == 0 {
                 return true;
             }
             let name = e.file_name().to_string_lossy();
-            !matches!(
+            if matches!(
                 name.as_ref(),
                 ".git"
                     | "target"
@@ -34,15 +45,28 @@ pub fn index_workspace_files(root: &Path) -> Vec<String> {
                     | "build"
                     | ".cache"
                     | "vendor"
-            )
+            ) {
+                return false;
+            }
+            if !hidden_rules.hidden_paths.is_empty()
+                && e.file_type().is_some_and(|ft| ft.is_dir())
+                && hidden_rules.is_hidden_dir(e.path(), &roots)
+            {
+                return false;
+            }
+            true
         })
         .build();
 
+    let roots = vec![root.to_path_buf()];
     for entry in walker.flatten() {
         if files.len() >= MAX_INDEXED_FILES {
             break;
         }
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        if !path_rules.hidden_paths.is_empty() && path_rules.is_hidden(entry.path(), &roots) {
             continue;
         }
         if let Ok(rel) = entry.path().strip_prefix(root) {
@@ -129,5 +153,31 @@ mod tests {
 
         let fuzzy = match_files(&files, "etui", 5);
         assert!(fuzzy.iter().any(|p| p == "crates/entropy-tui/src/connect.rs"));
+    }
+
+    #[test]
+    fn index_workspace_files_with_rules_excludes_hidden_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-files-hidden-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("secrets")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(dir.join("secrets/api.key"), "k\n").unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let rules = crate::path_rules::PathBoundaryRules::new(
+            vec![".env".into(), "secrets/".into()],
+            vec![],
+        );
+        let indexed = index_workspace_files_with_rules(&dir, &rules);
+        assert_eq!(indexed, vec!["src/main.rs".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

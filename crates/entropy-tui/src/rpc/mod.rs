@@ -263,21 +263,12 @@ where
         .effective_minimal_context_for_active_profile(cfg.connection.profile.as_deref())
         && cfg.capabilities.bash
         && cfg.capabilities.edits;
-    let mut mcp_active_configs = if initial_minimal {
-        std::collections::BTreeMap::new()
-    } else {
-        crate::filter_allowed_mcp_servers(&cfg.config.mcp, cfg.capabilities, cfg.sandbox)
-    };
-    let mut mcp_manager = if !mcp_active_configs.is_empty() {
-        Some(Arc::new(
-            McpManager::connect_all(&mcp_active_configs, &cfg.workspace_root).await,
-        ))
-    } else {
-        None
-    };
+    let mut mcp_active_configs: std::collections::BTreeMap<String, entropy::McpServerConfig> =
+        std::collections::BTreeMap::new();
+    let mut mcp_manager: Option<Arc<McpManager>> = None;
     let mut mcp_pending: Option<Arc<entropy::PendingMcpProvider>> = None;
     let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
-    let lsp_manager = if initial_minimal {
+    let lsp_manager = if initial_minimal || !cfg.workspace_trusted {
         None
     } else if lsp_auto || !cfg.config.lsp.is_empty() {
         let mgr = LspManager::new(&cfg.workspace_root, cfg.config.lsp.clone(), lsp_auto);
@@ -422,7 +413,7 @@ where
             "context_window": cfg.connection.context_window,
             "mode": if initial_minimal { "minimal" } else if plan_mode { "plan" } else { "build" },
             "minimal_context": initial_minimal,
-            "approvals": approval_policy_label(if sessions.is_auto_allow_session() { ApprovalPolicy::Never } else { cfg.approvals }),
+            "approvals": approval_policy_label(if sessions.is_auto_allow_session_for_chat(&chat.id) { ApprovalPolicy::Never } else { cfg.approvals }),
             "sandbox": cfg.sandbox.config_value(),
             "think": cfg.connection.reasoning_effort.config_value(),
             "mcp_servers": mcp_manager.as_ref().map_or(0, |m| m.statuses().len()),
@@ -438,6 +429,16 @@ where
     const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
     let mcp_sync_gen = Arc::new(AtomicU64::new(0));
+    // Connect configured MCP servers asynchronously with a 20s timeout and `PendingMcpProvider`
+    // so slow/hung MCP servers never block `ready` emission or stdin command handling.
+    sync_rpc_mcp_manager(
+        &cfg,
+        &mut mcp_active_configs,
+        &mut mcp_manager,
+        &mut mcp_pending,
+        &mcp_sync_gen,
+        &internal_tx,
+    );
     let mut line_reader = crate::acp::LimitedLineReader::new(reader, MAX_RPC_LINE_BYTES);
     let mut stdin_closed = false;
     let mut active_turn = false;
@@ -636,8 +637,26 @@ where
                                 continue;
                             }
                         };
+                        let expanded_text = if entropy::has_special_at_mentions(&text) {
+                            let raw = text.clone();
+                            let ws_root = cfg.workspace_root.clone();
+                            let lsp_opt = lsp_manager.clone();
+                            let path_rules = cfg.config.permissions.path_boundary_rules();
+                            tokio::task::spawn_blocking(move || {
+                                entropy::expand_special_at_mentions_with_rules(
+                                    &raw,
+                                    &ws_root,
+                                    lsp_opt.as_deref(),
+                                    &path_rules,
+                                )
+                            })
+                            .await
+                            .unwrap_or(text)
+                        } else {
+                            text
+                        };
                         let turn_message_index = chat.messages.len();
-                        let user_msg = build_user_message(&text, &loaded_imgs, None);
+                        let user_msg = build_user_message(&expanded_text, &loaded_imgs, None);
                         chat.messages.push(user_msg);
                         if let Err(e) = cfg.store.save(&mut chat) {
                             chat.messages.pop();
@@ -663,7 +682,7 @@ where
                             event_log.clone(),
                             &chat,
                             turn_message_index,
-                            &text,
+                            &expanded_text,
                             internal_tx.clone(),
                             host_runner,
                         ) {
@@ -824,7 +843,7 @@ where
                                 "context_window": cfg.connection.context_window,
                                 "mode": if minimal_context { "minimal" } else if plan_mode { "plan" } else { "build" },
                                 "minimal_context": minimal_context,
-                                "approvals": approval_policy_label(if sessions.is_auto_allow_session() { ApprovalPolicy::Never } else { cfg.approvals }),
+                                "approvals": approval_policy_label(if sessions.is_auto_allow_session_for_chat(&chat.id) { ApprovalPolicy::Never } else { cfg.approvals }),
                                 "sandbox": cfg.sandbox.config_value(),
                                 "think": cfg.connection.reasoning_effort.config_value(),
                                 "mcp_servers": mcp_manager.as_ref().map_or(0, |m| m.statuses().len()),
@@ -940,7 +959,7 @@ where
                                 "mode": if minimal_context { "minimal" } else if plan_mode { "plan" } else { "build" },
                                 "minimal_context": minimal_context,
                                 "goal": chat.goal,
-                                "approvals": approval_policy_label(if sessions.is_auto_allow_session() { ApprovalPolicy::Never } else { cfg.approvals }),
+                                "approvals": approval_policy_label(if sessions.is_auto_allow_session_for_chat(&chat.id) { ApprovalPolicy::Never } else { cfg.approvals }),
                                 "sandbox": cfg.sandbox.config_value(),
                             }),
                         )
@@ -1629,7 +1648,10 @@ where
                     }
 
                     RpcCommand::McpStatus => {
-                        if let Some(mcp) = &mcp_manager {
+                        let resolved = mcp_manager
+                            .clone()
+                            .or_else(|| mcp_pending.as_ref().and_then(|p| p.ready_manager()));
+                        if let Some(mcp) = resolved {
                             write_ok(
                                 &writer,
                                 req_id,
@@ -1658,7 +1680,10 @@ where
 
                     RpcCommand::McpResources { server } => {
                         let filter = server.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                        let resources: Vec<_> = mcp_manager
+                        let resolved = mcp_manager
+                            .clone()
+                            .or_else(|| mcp_pending.as_ref().and_then(|p| p.ready_manager()));
+                        let resources: Vec<_> = resolved
                             .as_ref()
                             .map(|m| {
                                 m.resources()
@@ -1672,20 +1697,17 @@ where
                     }
 
                     RpcCommand::McpReadResource { server, uri } => {
-                        let Some(mcp) = mcp_manager.clone() else {
+                        let mcp_now = mcp_manager.clone();
+                        let pending_now = mcp_pending.clone();
+                        if mcp_now.is_none() && pending_now.is_none() {
                             write_err(&writer, req_id, "no MCP servers connected").await;
                             continue;
-                        };
-                        let matched: Vec<&str> = mcp
-                            .resources()
-                            .iter()
-                            .filter(|r| r.uri == uri)
-                            .map(|r| r.server.as_str())
-                            .collect();
-                        if let Err(err) = check_rpc_mcp_allowed(&cfg, &mcp, server.as_deref(), &matched) {
-                            write_err(&writer, req_id, err).await;
-                            continue;
                         }
+                        let allowed_servers = crate::filter_allowed_mcp_servers(
+                            &cfg.config.mcp,
+                            cfg.capabilities,
+                            cfg.sandbox,
+                        );
                         pending_async_ops += 1;
                         let writer = writer.clone();
                         let done_tx = internal_tx.clone();
@@ -1698,6 +1720,44 @@ where
                                 }
                             }
                             let _guard = AsyncOpGuard(done_tx);
+                            let mcp = match mcp_now {
+                                Some(m) => Some(m),
+                                None => match pending_now {
+                                    Some(p) => tokio::select! {
+                                        m = p.wait_ready() => m,
+                                        _ = async {
+                                            while !*cancel_rx.borrow() {
+                                                if cancel_rx.changed().await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        } => {
+                                            write_err(&writer, req_id, "mcp_read_resource cancelled").await;
+                                            return;
+                                        }
+                                    },
+                                    None => None,
+                                },
+                            };
+                            let Some(mcp) = mcp else {
+                                write_err(&writer, req_id, "no MCP servers connected").await;
+                                return;
+                            };
+                            let matched: Vec<&str> = mcp
+                                .resources()
+                                .iter()
+                                .filter(|r| r.uri == uri)
+                                .map(|r| r.server.as_str())
+                                .collect();
+                            if let Err(err) = check_rpc_mcp_allowed_map(
+                                &allowed_servers,
+                                &mcp,
+                                server.as_deref(),
+                                &matched,
+                            ) {
+                                write_err(&writer, req_id, err).await;
+                                return;
+                            }
                             let res = tokio::select! {
                                 r = mcp.read_resource(server.as_deref(), &uri) => Some(r),
                                 _ = async {
@@ -1720,7 +1780,10 @@ where
 
                     RpcCommand::McpPrompts { server } => {
                         let filter = server.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                        let prompts: Vec<_> = mcp_manager
+                        let resolved = mcp_manager
+                            .clone()
+                            .or_else(|| mcp_pending.as_ref().and_then(|p| p.ready_manager()));
+                        let prompts: Vec<_> = resolved
                             .as_ref()
                             .map(|m| {
                                 m.prompts()
@@ -1734,20 +1797,17 @@ where
                     }
 
                     RpcCommand::McpGetPrompt { server, name, arguments } => {
-                        let Some(mcp) = mcp_manager.clone() else {
+                        let mcp_now = mcp_manager.clone();
+                        let pending_now = mcp_pending.clone();
+                        if mcp_now.is_none() && pending_now.is_none() {
                             write_err(&writer, req_id, "no MCP servers connected").await;
                             continue;
-                        };
-                        let matched: Vec<&str> = mcp
-                            .prompts()
-                            .iter()
-                            .filter(|p| p.name == name)
-                            .map(|p| p.server.as_str())
-                            .collect();
-                        if let Err(err) = check_rpc_mcp_allowed(&cfg, &mcp, server.as_deref(), &matched) {
-                            write_err(&writer, req_id, err).await;
-                            continue;
                         }
+                        let allowed_servers = crate::filter_allowed_mcp_servers(
+                            &cfg.config.mcp,
+                            cfg.capabilities,
+                            cfg.sandbox,
+                        );
                         let args_obj = if arguments.is_object() { arguments } else { json!({}) };
                         pending_async_ops += 1;
                         let writer = writer.clone();
@@ -1761,6 +1821,44 @@ where
                                 }
                             }
                             let _guard = AsyncOpGuard(done_tx);
+                            let mcp = match mcp_now {
+                                Some(m) => Some(m),
+                                None => match pending_now {
+                                    Some(p) => tokio::select! {
+                                        m = p.wait_ready() => m,
+                                        _ = async {
+                                            while !*cancel_rx.borrow() {
+                                                if cancel_rx.changed().await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        } => {
+                                            write_err(&writer, req_id, "mcp_get_prompt cancelled").await;
+                                            return;
+                                        }
+                                    },
+                                    None => None,
+                                },
+                            };
+                            let Some(mcp) = mcp else {
+                                write_err(&writer, req_id, "no MCP servers connected").await;
+                                return;
+                            };
+                            let matched: Vec<&str> = mcp
+                                .prompts()
+                                .iter()
+                                .filter(|p| p.name == name)
+                                .map(|p| p.server.as_str())
+                                .collect();
+                            if let Err(err) = check_rpc_mcp_allowed_map(
+                                &allowed_servers,
+                                &mcp,
+                                server.as_deref(),
+                                &matched,
+                            ) {
+                                write_err(&writer, req_id, err).await;
+                                return;
+                            }
                             let res = tokio::select! {
                                 r = mcp.get_prompt(server.as_deref(), &name, args_obj) => Some(r),
                                 _ = async {
@@ -1876,6 +1974,11 @@ where
         }
     }
 
+    sessions.stop_all();
+    sessions
+        .background_processes()
+        .stop_all_and_wait(std::time::Duration::from_secs(2))
+        .await;
     let _ = pump_shutdown_tx.send(true);
     if tokio::time::timeout(std::time::Duration::from_millis(200), &mut event_pump)
         .await
@@ -2127,6 +2230,7 @@ fn sync_rpc_mcp_manager(
     }
 }
 
+#[cfg(test)]
 fn check_rpc_mcp_allowed(
     cfg: &RpcConfig,
     mcp: &McpManager,
@@ -2134,6 +2238,15 @@ fn check_rpc_mcp_allowed(
     matched_servers: &[&str],
 ) -> Result<(), String> {
     let allowed = crate::filter_allowed_mcp_servers(&cfg.config.mcp, cfg.capabilities, cfg.sandbox);
+    check_rpc_mcp_allowed_map(&allowed, mcp, explicit_server, matched_servers)
+}
+
+fn check_rpc_mcp_allowed_map(
+    allowed: &std::collections::BTreeMap<String, entropy::McpServerConfig>,
+    mcp: &McpManager,
+    explicit_server: Option<&str>,
+    matched_servers: &[&str],
+) -> Result<(), String> {
     if allowed.is_empty() {
         return Err("MCP access is disabled by the active mode or sandbox".into());
     }

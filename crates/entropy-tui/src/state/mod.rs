@@ -586,6 +586,7 @@ impl AgentDetailCache {
 pub struct CommandDetailCache {
     pub valid: bool,
     pub id: String,
+    pub output_epoch: u64,
     pub output_len: usize,
     pub output_hash: u64,
     pub wrap_w: usize,
@@ -713,6 +714,10 @@ pub struct TranscriptCache {
     pub streaming_thinking: StreamingThinkingCache,
     /// Cached `Ctrl+F` transcript search line matches.
     pub search: TranscriptSearchCache,
+    /// Cached foldable turn spans (`(start_idx, final_asst_idx, tool_count, step_count)`),
+    /// keyed by `chat.messages.len()` so folded transcripts do not rescan all messages every 80ms.
+    pub foldable_spans_msg_len: usize,
+    pub foldable_spans: Vec<(usize, usize, usize, usize)>,
 }
 
 impl TranscriptCache {
@@ -737,6 +742,8 @@ impl TranscriptCache {
         self.streaming.clear();
         self.streaming_thinking.clear();
         self.search.clear();
+        self.foldable_spans_msg_len = 0;
+        self.foldable_spans.clear();
     }
 
     /// Stores a finalized message's rendered lines and updates line-count/memory accounting.
@@ -851,6 +858,8 @@ impl TranscriptCache {
         self.streaming.clear();
         self.streaming_thinking.clear();
         self.search.clear();
+        self.foldable_spans_msg_len = 0;
+        self.foldable_spans.clear();
     }
 
     /// Incrementally indexes newly appended chat messages (or resets if messages shrank).
@@ -1105,6 +1114,9 @@ pub enum TuiEvent {
     McpReady {
         seq: u64,
         manager: Arc<McpManager>,
+    },
+    McpAuthSucceeded {
+        seq: u64,
     },
     McpPromptResolved {
         seq: u64,
@@ -2280,6 +2292,9 @@ pub struct AppState {
     /// Minimal context (bash-only) mode: exposes only `bash` and turns off interactive approvals
     /// while keeping catastrophic + non-`/tmp` recursive `rm` safety guards active.
     pub minimal_context: bool,
+    /// Records an explicit interactive `/minimal on|off` toggle so background `Connected` events
+    /// do not silently revert the user's choice when no profile explicitly overrides it.
+    pub minimal_context_user_override: Option<bool>,
     /// Tracks whether `minimal_context` was active before entering Plan mode so exiting Plan mode
     /// cleanly restores it.
     pub was_minimal_before_plan: bool,
@@ -2526,13 +2541,10 @@ impl AppState {
         }
 
         let has_existing_messages = !initial_chat.messages.is_empty();
-        let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
-        let lsp_manager = if lsp_auto || !config.lsp.is_empty() {
-            let mgr = LspManager::new(&workspace_root, config.lsp.clone(), lsp_auto);
-            mgr.is_active().then(|| Arc::new(mgr))
-        } else {
-            None
-        };
+        // Workspace starts untrusted (`NoProjectConfig`, `cli_trust_workspace = false`);
+        // `rebuild_lsp_manager()` enables LSP once workspace trust is applied via
+        // `with_workspace_trust`, `with_cli_launch_flags`, or `/trust`.
+        let lsp_manager = None;
 
         let mut state = Self {
             workspace_root,
@@ -2552,6 +2564,7 @@ impl AppState {
             build_capabilities: capabilities,
             plan_mode,
             minimal_context,
+            minimal_context_user_override: None,
             was_minimal_before_plan: false,
             saved_approvals_before_minimal: None,
             approvals,
@@ -2736,6 +2749,7 @@ impl AppState {
     ) -> Self {
         self.cli_overrides = cli_overrides;
         self.cli_trust_workspace = cli_trust_workspace;
+        self.rebuild_lsp_manager();
         self
     }
 
@@ -2744,8 +2758,26 @@ impl AppState {
             || matches!(self.workspace_trust, WorkspaceTrustStatus::Trusted { .. })
     }
 
+    /// Rebuilds `lsp_manager` from the active config and workspace trust state.
+    /// Language servers (`rust-analyzer`, `typescript-language-server`, etc.) execute repo-controlled
+    /// build scripts/plugins unsandboxed on the host, so automatic LSP activation requires explicit
+    /// workspace trust (mirroring `post_edit_check = "auto"`).
+    pub(crate) fn rebuild_lsp_manager(&mut self) {
+        if !self.is_workspace_trusted() {
+            self.lsp_manager = None;
+            return;
+        }
+        let lsp_auto = entropy::is_lsp_post_edit_mode(self.post_edit_check.as_deref());
+        self.lsp_manager = if lsp_auto || !self.config.lsp.is_empty() {
+            let mgr = LspManager::new(&self.workspace_root, self.config.lsp.clone(), lsp_auto);
+            mgr.is_active().then(|| Arc::new(mgr))
+        } else {
+            None
+        };
+    }
+
     pub fn effective_approvals(&self) -> ApprovalPolicy {
-        if self.sessions.is_auto_allow_session() {
+        if self.sessions.is_auto_allow_session_for_chat(&self.chat.id) {
             ApprovalPolicy::Never
         } else {
             self.approvals
@@ -2817,6 +2849,7 @@ impl AppState {
             self.pending_trust = pending;
             self.overlay = Some(Overlay::TrustWorkspace);
         }
+        self.rebuild_lsp_manager();
         self
     }
 
@@ -3968,8 +4001,9 @@ impl AppState {
             .post_edit_check
             .clone()
             .filter(|s| !s.trim().is_empty());
+        let new_ws_trusted = matches!(loaded.trust, WorkspaceTrustStatus::Trusted { .. });
         let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
-        let lsp_manager = if lsp_auto || !new_config.lsp.is_empty() {
+        let lsp_manager = if new_ws_trusted && (lsp_auto || !new_config.lsp.is_empty()) {
             let mgr = LspManager::new(&self.workspace_root, new_config.lsp.clone(), lsp_auto);
             mgr.is_active().then(|| Arc::new(mgr))
         } else {
@@ -4004,6 +4038,7 @@ impl AppState {
         self.sandbox = next_sandbox;
         self.persistent_shell = self.config.persistent_shell.unwrap_or(false);
         self.minimal_context = next_minimal;
+        self.minimal_context_user_override = None;
         self.saved_approvals_before_minimal = next_minimal.then_some(base_approvals);
         self.post_edit_check = post_edit_check;
         self.lsp_manager = lsp_manager;
@@ -4227,6 +4262,34 @@ impl AppState {
     /// and switcher tab strips that do not render captured stdout/stderr.
     pub fn command_summaries(&self) -> Vec<CommandViewItem> {
         self.collect_command_items(false)
+    }
+
+    /// Returns a cheap O(1) output-change epoch for `id` (`"bg:<id>"` or tool call ID) without
+    /// cloning up to 64 KiB of output text on every 80ms frame tick.
+    pub fn command_output_epoch_for_id(&self, id: &str) -> u64 {
+        if let Some(bg_id) = id.strip_prefix("bg:") {
+            return self
+                .sessions
+                .background_processes()
+                .output_epoch_for(bg_id)
+                .unwrap_or(0) as u64;
+        }
+        let Some(cmd) = self.bash_commands.get(id) else {
+            return 0;
+        };
+        // Combine live output generation with output byte length and status discriminant so any
+        // streaming chunk or completion update invalidates the detail cache immediately.
+        let status_tag = match cmd.status {
+            BashCommandStatus::Running => 1u64,
+            BashCommandStatus::Done => 2u64,
+            BashCommandStatus::Failed => 3u64,
+            BashCommandStatus::Cancelled => 4u64,
+            BashCommandStatus::Backgrounded => 5u64,
+        };
+        self.live_tool_output_gen
+            .wrapping_mul(1_000_003)
+            ^ (cmd.output.len() as u64).wrapping_mul(31)
+            ^ status_tag
     }
 
     /// Fetches up to `max_bytes` of output for a single command ID (`"bg:<id>"` or tool call ID)
@@ -5150,6 +5213,7 @@ impl AppState {
             self.saved_approvals_before_minimal = Some(self.approvals);
         }
         self.minimal_context = true;
+        self.minimal_context_user_override = Some(true);
         self.approvals = ApprovalPolicy::Never;
         let sb_note = if self.sandbox.is_enabled() {
             format!(" OS sandbox: {}.", self.sandbox.config_value())
@@ -5172,6 +5236,7 @@ impl AppState {
             return;
         }
         self.minimal_context = false;
+        self.minimal_context_user_override = Some(false);
         let restored = self
             .saved_approvals_before_minimal
             .take()
@@ -5200,6 +5265,15 @@ impl AppState {
             return;
         }
         if !self.capabilities.bash || !self.capabilities.edits {
+            return;
+        }
+        let profile_explicit = self
+            .connection
+            .profile
+            .as_deref()
+            .and_then(|name| self.config.profiles.get(name))
+            .and_then(|p| p.minimal_context);
+        if self.minimal_context_user_override.is_some() && profile_explicit.is_none() {
             return;
         }
         let target = self

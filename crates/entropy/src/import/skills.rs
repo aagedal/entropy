@@ -1325,7 +1325,7 @@ pub fn discover_skill_imports(
 
 /// Builds the `git` CLI arguments for shallowly cloning a validated repository URL with only the
 /// validated scheme (`https` or `ssh`) permitted across redirects and `insteadOf` rewrites.
-fn git_clone_args(validated_url: &str) -> [&str; 19] {
+fn git_clone_args(validated_url: &str) -> [&str; 27] {
     let protocol_allow = if validated_url
         .get(..8)
         .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
@@ -1345,6 +1345,14 @@ fn git_clone_args(validated_url: &str) -> [&str; 19] {
         NO_HOOKS_PATH,
         "-c",
         "core.fsmonitor=false",
+        "-c",
+        "filter.lfs.smudge=",
+        "-c",
+        "filter.lfs.clean=",
+        "-c",
+        "filter.lfs.process=",
+        "-c",
+        "filter.lfs.required=false",
         "-c",
         "protocol.allow=never",
         "-c",
@@ -1369,11 +1377,11 @@ pub async fn discover_skill_imports_from_git(
 ) -> anyhow::Result<(SkillImportReport, TempGitClone)> {
     const MAX_GIT_CLONE_STDERR_BYTES: u64 = 64 * 1024;
     let url = normalize_and_validate_git_url(raw_url)?;
-    let clone_dir =
+    let mut clone_dir =
         tokio::task::spawn_blocking(|| create_private_temp_dir("entropy-skill-import"))
             .await
             .context("temp dir creation task panicked")??;
-    let guard = TempGitClone {
+    let mut guard = TempGitClone {
         dir: clone_dir.clone(),
     };
 
@@ -1477,10 +1485,16 @@ pub async fn discover_skill_imports_from_git(
         // Fallback for GitHub HTTPS URLs when `git` is missing or blocked: fetch the public
         // codeload archive tarball over HTTPS (bounded size) and extract safely into a clean dir.
         if let Some((owner, repo)) = extract_github_https_owner_repo(&url) {
-            let _ = tokio::fs::remove_dir_all(&clone_dir).await;
-            tokio::fs::create_dir_all(&clone_dir)
-                .await
-                .with_context(|| format!("recreating {}", clone_dir.display()))?;
+            let old_dir = clone_dir.clone();
+            let _ = tokio::fs::remove_dir_all(&old_dir).await;
+            // Allocate a fresh `0o700` temp directory instead of recreating `old_dir` with default
+            // umask (avoids both permission downgrade and `/tmp` name-reclaim TOCTOU).
+            clone_dir = tokio::task::spawn_blocking(|| {
+                create_private_temp_dir("entropy-skill-import-tar")
+            })
+            .await
+            .context("temp dir creation task panicked")??;
+            guard.dir = clone_dir.clone();
             if let Err(tar_err) = download_and_extract_github_tarball(owner, repo, &clone_dir).await {
                 bail!("{clone_err} (tarball fallback also failed: {tar_err:#})");
             }

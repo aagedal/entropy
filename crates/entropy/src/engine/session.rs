@@ -25,6 +25,13 @@ struct PendingApprovalEntry {
     tx: oneshot::Sender<bool>,
 }
 
+#[derive(Default)]
+struct ChatApprovalOverrides {
+    prefixes: Vec<String>,
+    tools: Vec<String>,
+    auto_allow: bool,
+}
+
 /// Manages active turns, cancellation, Pi-style mid-turn steering, queued follow-ups,
 /// per-subagent cancellation, and tool approvals (including dynamic session allowlists).
 #[derive(Default)]
@@ -33,6 +40,7 @@ pub struct SessionManager {
     deleted: Mutex<HashSet<String>>,
     approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
     subagent_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
+    chat_approvals: Mutex<HashMap<String, ChatApprovalOverrides>>,
     session_allow_prefixes: Mutex<Vec<String>>,
     session_allow_tools: Mutex<Vec<String>>,
     session_auto_allow: Mutex<bool>,
@@ -331,13 +339,13 @@ impl SessionManager {
         };
         if allow && entry.call.name != crate::SANDBOX_RETRY_TOOL_NAME {
             if let Some(prefix) = allow_prefix {
-                self.allow_command_prefix(prefix);
+                self.allow_command_prefix_for_chat(chat, prefix);
             }
             if let Some(tool) = allow_tool {
-                self.allow_tool(tool);
+                self.allow_tool_for_chat(chat, tool);
             }
             if auto_allow_session {
-                self.set_auto_allow_session(true);
+                self.set_auto_allow_session_for_chat(chat, true);
             }
         }
         let _ = entry.tx.send(allow);
@@ -353,6 +361,114 @@ impl SessionManager {
             .filter(|entry| entry.chat == chat)
             .map(|entry| entry.call.clone())
             .collect()
+    }
+
+    /// Grants a chat-scoped `bash` command prefix override (e.g. `"cargo fmt"`, `"git add"`).
+    /// Takes effect immediately for remaining calls in `chat` without leaking to other chats.
+    pub fn allow_command_prefix_for_chat(&self, chat: &str, prefix: impl Into<String>) {
+        let prefix = prefix.into().trim().to_string();
+        if prefix.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .chat_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(chat.to_string()).or_default();
+        if !entry.prefixes.contains(&prefix) {
+            entry.prefixes.push(prefix);
+        }
+    }
+
+    /// Grants a chat-scoped override for a specific non-bash tool name (e.g. an MCP/custom tool).
+    pub fn allow_tool_for_chat(&self, chat: &str, tool_name: impl Into<String>) {
+        let name = tool_name.into().trim().to_string();
+        if name.is_empty() || name == crate::SANDBOX_RETRY_TOOL_NAME {
+            return;
+        }
+        let mut guard = self
+            .chat_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(chat.to_string()).or_default();
+        if !entry.tools.contains(&name) {
+            entry.tools.push(name);
+        }
+    }
+
+    /// Enables or disables immediate auto-allow strictly for `chat`.
+    /// Hard safety deny rules in [`crate::ApprovalRules`] still apply.
+    pub fn set_auto_allow_session_for_chat(&self, chat: &str, enabled: bool) {
+        let mut guard = self
+            .chat_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if enabled {
+            guard.entry(chat.to_string()).or_default().auto_allow = true;
+        } else if let Some(entry) = guard.get_mut(chat) {
+            entry.auto_allow = false;
+        }
+    }
+
+    pub fn is_auto_allow_session_for_chat(&self, chat: &str) -> bool {
+        if *self.session_auto_allow.lock().unwrap_or_else(|e| e.into_inner()) {
+            return true;
+        }
+        self.chat_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(chat)
+            .is_some_and(|entry| entry.auto_allow)
+    }
+
+    pub fn session_allowed_prefixes_for_chat(&self, chat: &str) -> Vec<String> {
+        let mut out = self
+            .session_allow_prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(entry) = self
+            .chat_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(chat)
+        {
+            for p in &entry.prefixes {
+                if !out.contains(p) {
+                    out.push(p.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn session_allowed_tools_for_chat(&self, chat: &str) -> Vec<String> {
+        let mut out = self
+            .session_allow_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(entry) = self
+            .chat_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(chat)
+        {
+            for t in &entry.tools {
+                if !out.contains(t) {
+                    out.push(t.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Clears chat-scoped command prefixes, tool overrides, and auto-allow for `chat`.
+    pub fn clear_session_approvals_for_chat(&self, chat: &str) {
+        self.chat_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(chat);
     }
 
     /// Grants a session-scoped `bash` command prefix override (e.g. `"cargo fmt"`, `"git add"`).
@@ -410,8 +526,13 @@ impl SessionManager {
             .clone()
     }
 
-    /// Clears all session-scoped command prefixes, tool overrides, and session auto-allow.
+    /// Clears all session-scoped command prefixes, tool overrides, and session auto-allow
+    /// (both global and per-chat).
     pub fn clear_session_approvals(&self) {
+        self.chat_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.session_allow_prefixes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -483,6 +604,60 @@ impl SessionManager {
             answer = answered => answer.unwrap_or(false),
             _ = stopped.wait_for(|s| *s) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestNoopSink;
+    impl EventSink for TestNoopSink {
+        fn emit(&self, _event: HarnessEvent) {}
+    }
+
+    #[tokio::test]
+    async fn session_approval_overrides_are_isolated_per_chat() {
+        let mgr = Arc::new(SessionManager::new());
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"cargo fmt"}"#.into(),
+        };
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+
+        let mgr_wait = mgr.clone();
+        let call_wait = call.clone();
+        let waiter = tokio::spawn(async move {
+            mgr_wait
+                .wait_approval(&TestNoopSink, "chat-a", &call_wait, &mut stop_rx)
+                .await
+        });
+        while mgr.pending_approvals("chat-a").is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert!(mgr.answer_checked_with_overrides(
+            "chat-a",
+            "c1",
+            true,
+            Some("cargo fmt".into()),
+            Some("mcp:demo".into()),
+            true,
+        ));
+        assert!(waiter.await.unwrap());
+
+        assert!(mgr.is_auto_allow_session_for_chat("chat-a"));
+        assert_eq!(mgr.session_allowed_prefixes_for_chat("chat-a"), vec!["cargo fmt"]);
+        assert_eq!(mgr.session_allowed_tools_for_chat("chat-a"), vec!["mcp:demo"]);
+
+        // Chat B must never inherit Chat A's `[a]` / `[p]` overrides.
+        assert!(!mgr.is_auto_allow_session_for_chat("chat-b"));
+        assert!(mgr.session_allowed_prefixes_for_chat("chat-b").is_empty());
+        assert!(mgr.session_allowed_tools_for_chat("chat-b").is_empty());
+
+        mgr.clear_session_approvals_for_chat("chat-a");
+        assert!(!mgr.is_auto_allow_session_for_chat("chat-a"));
+        assert!(mgr.session_allowed_prefixes_for_chat("chat-a").is_empty());
     }
 }
 

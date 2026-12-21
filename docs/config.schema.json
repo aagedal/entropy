@@ -333,7 +333,6 @@
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["command"],
         "properties": {
           "command": { "type": "string" },
           "args": { "type": "array", "items": { "type": "string" } },

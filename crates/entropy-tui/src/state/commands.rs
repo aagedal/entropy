@@ -302,7 +302,9 @@ impl AppState {
             .clone()
             .filter(|s| !s.trim().is_empty());
         let lsp_auto = entropy::is_lsp_post_edit_mode(next_post_edit.as_deref());
-        self.lsp_manager = if lsp_auto || !merged.lsp.is_empty() {
+        let trusted_after_reload =
+            keep_session_trust || matches!(loaded.trust, WorkspaceTrustStatus::Trusted { .. });
+        self.lsp_manager = if trusted_after_reload && (lsp_auto || !merged.lsp.is_empty()) {
             let mgr = LspManager::new(&self.workspace_root, merged.lsp.clone(), lsp_auto);
             mgr.is_active().then(|| Arc::new(mgr))
         } else {
@@ -324,6 +326,7 @@ impl AppState {
             && !self.plan_mode;
         let approvals_specified =
             self.cli_overrides.approvals.is_some() || merged.approval_policy().is_some();
+        self.minimal_context_user_override = None;
         if next_minimal_context {
             self.saved_approvals_before_minimal = Some(next_approvals);
             self.minimal_context = true;
@@ -2415,10 +2418,12 @@ impl AppState {
             "approvals" | "approve" => {
                 match rest.to_ascii_lowercase().as_str() {
                     "" | "show" => {
-                        let prefixes = self.sessions.session_allowed_prefixes();
-                        let tools = self.sessions.session_allowed_tools();
+                        let prefixes = self
+                            .sessions
+                            .session_allowed_prefixes_for_chat(&self.chat.id);
+                        let tools = self.sessions.session_allowed_tools_for_chat(&self.chat.id);
                         let mut parts = Vec::new();
-                        if self.sessions.is_auto_allow_session() {
+                        if self.sessions.is_auto_allow_session_for_chat(&self.chat.id) {
                             parts.push("auto-allow-session=on".to_string());
                         }
                         if !prefixes.is_empty() {
@@ -2873,6 +2878,7 @@ impl AppState {
                                         config_sha256: entropy::WORKSPACE_GENERAL_TRUST_DIGEST
                                             .to_string(),
                                     };
+                                    self.rebuild_lsp_manager();
                                     self.refresh_skills();
                                     let note = match persisted {
                                         Some(Ok(())) => "saved to trusted-workspaces.json",

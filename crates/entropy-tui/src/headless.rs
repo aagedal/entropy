@@ -59,6 +59,10 @@ impl EventSink for StdoutSink {
             _ => {}
         }
     }
+
+    fn wants_deltas(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Default)]
@@ -157,6 +161,10 @@ impl JsonlSink {
 }
 
 impl EventSink for JsonlSink {
+    fn wants_deltas(&self) -> bool {
+        false
+    }
+
     fn emit(&self, event: HarnessEvent) {
         match &event {
             // Skip high-frequency partial text deltas so JSONL traces stay clean & compact.
@@ -247,7 +255,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     approvals: ApprovalPolicy,
     capabilities: WorkspaceCapabilities,
     mut chat: Chat,
-    prompt_text: String,
+    mut prompt_text: String,
     images: Vec<ImageAttachment>,
     jsonl_sink: Option<Arc<JsonlSink>>,
     max_steps: usize,
@@ -280,39 +288,47 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         config.effective_minimal_context_for_active_profile(connection.profile.as_deref())
             && capabilities.bash
             && capabilities.edits;
+    let sessions = Arc::new(SessionManager::new());
+    let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (startup_cancel_tx, mut startup_cancel_rx) = tokio::sync::watch::channel(false);
+    let ctrl_c_sessions = sessions.clone();
+    let ctrl_c_chat_id = chat_id.clone();
+    let interrupted_flag = Arc::clone(&interrupted);
+    let ctrl_c_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            interrupted_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = startup_cancel_tx.send(true);
+            ctrl_c_sessions.stop(&ctrl_c_chat_id);
+        }
+    });
+
     let mcp = if minimal_context {
         None
     } else {
         let allowed_mcp = filter_allowed_mcp_servers(&config.mcp, capabilities, sandbox);
         if !allowed_mcp.is_empty() {
-            Some(Arc::new(
-                McpManager::connect_all(&allowed_mcp, &workspace_root).await,
-            ))
+            tokio::select! {
+                res = tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    McpManager::connect_all(&allowed_mcp, &workspace_root),
+                ) => match res {
+                    Ok(mgr) => Some(Arc::new(mgr)),
+                    Err(_) => {
+                        eprintln!("entropy: MCP startup timed out after 20s; continuing without MCP tools.");
+                        None
+                    }
+                },
+                _ = startup_cancel_rx.wait_for(|v| *v) => {
+                    ctrl_c_task.abort();
+                    return Err(emit_early_err(anyhow::anyhow!("interrupted")));
+                }
+            }
         } else {
             None
         }
     };
 
-    let sessions = Arc::new(SessionManager::new());
-    let (stopped, steer_rx, follow_up_rx) = match sessions.begin_turn(&chat_id, &chat.project) {
-        Ok(chans) => chans,
-        Err(e) => return Err(emit_early_err(e)),
-    };
-    chat.messages
-        .push(build_user_message(&prompt_text, &images, None));
-    if let Err(e) = store.save(&mut chat) {
-        chat.messages.pop();
-        sessions.end_turn(&chat_id);
-        return Err(emit_early_err(e));
-    }
-
-    let project_name = workspace_root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("workspace")
-        .to_string();
-    let project_id = chat.project.clone();
-    let lsp = if minimal_context {
+    let lsp = if minimal_context || !workspace_trusted {
         None
     } else {
         let lsp_auto = entropy::is_lsp_post_edit_mode(config.post_edit_check.as_deref());
@@ -323,6 +339,48 @@ pub(crate) async fn run_headless_with_jsonl_sink(
             None
         }
     };
+
+    if entropy::has_special_at_mentions(&prompt_text) {
+        let raw = prompt_text.clone();
+        let ws_root = workspace_root.clone();
+        let lsp_opt = lsp.clone();
+        let path_rules = config.permissions.path_boundary_rules();
+        if let Ok(expanded) = tokio::task::spawn_blocking(move || {
+            entropy::expand_special_at_mentions_with_rules(
+                &raw,
+                &ws_root,
+                lsp_opt.as_deref(),
+                &path_rules,
+            )
+        })
+        .await
+        {
+            prompt_text = expanded;
+        }
+    }
+
+    let (stopped, steer_rx, follow_up_rx) = match sessions.begin_turn(&chat_id, &chat.project) {
+        Ok(chans) => chans,
+        Err(e) => {
+            ctrl_c_task.abort();
+            return Err(emit_early_err(e));
+        }
+    };
+    chat.messages
+        .push(build_user_message(&prompt_text, &images, None));
+    if let Err(e) = store.save(&mut chat) {
+        chat.messages.pop();
+        sessions.end_turn(&chat_id);
+        ctrl_c_task.abort();
+        return Err(emit_early_err(e));
+    }
+
+    let project_name = workspace_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workspace")
+        .to_string();
+    let project_id = chat.project.clone();
     let discovered_skills = if minimal_context {
         Vec::new()
     } else {
@@ -375,17 +433,6 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         None => Arc::new(StdoutSink),
     };
 
-    let ctrl_c_sessions = sessions.clone();
-    let ctrl_c_chat_id = chat_id.clone();
-    let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let interrupted_flag = Arc::clone(&interrupted);
-    let ctrl_c_task = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            interrupted_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            ctrl_c_sessions.stop(&ctrl_c_chat_id);
-        }
-    });
-
     let stopped_check = stopped.clone();
     let mut res = run_turn(
         &sessions,
@@ -399,6 +446,10 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     .await;
     ctrl_c_task.abort();
     sessions.end_turn(&chat_id);
+    sessions
+        .background_processes()
+        .stop_all_and_wait(std::time::Duration::from_secs(2))
+        .await;
     if (interrupted.load(std::sync::atomic::Ordering::SeqCst) || *stopped_check.borrow()) && res.is_ok() {
         res = Err(anyhow::anyhow!("interrupted"));
     }

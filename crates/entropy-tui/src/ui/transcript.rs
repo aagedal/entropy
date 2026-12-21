@@ -278,13 +278,20 @@ fn build_transcript_segments(
         notice_cursor += 1;
     }
 
-    // Build lookup of active whole-turn folds (only when the user has folded >= 1 turn).
+    // Build lookup of active whole-turn folds (only when the user has folded >= 1 turn),
+    // caching `foldable_turn_spans()` across 80ms ticks while `messages.len()` is unchanged.
     let active_folds: HashMap<usize, (usize, usize, usize)> = if state.folded_turns.is_empty() {
         HashMap::new()
     } else {
-        state
-            .foldable_turn_spans()
-            .into_iter()
+        let msg_len = state.chat.messages.len();
+        if cache.foldable_spans_msg_len != msg_len {
+            cache.foldable_spans = state.foldable_turn_spans();
+            cache.foldable_spans_msg_len = msg_len;
+        }
+        cache
+            .foldable_spans
+            .iter()
+            .copied()
             .filter(|(start, _, _, _)| state.folded_turns.contains(start))
             .map(|(start, final_asst, tools, steps)| (start, (final_asst, tools, steps)))
             .collect()

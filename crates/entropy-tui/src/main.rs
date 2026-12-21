@@ -625,6 +625,7 @@ async fn main() -> anyhow::Result<()> {
         let workspace_trusted = cli.trust_workspace
             || matches!(loaded.trust, entropy::WorkspaceTrustStatus::Trusted { .. });
         rules.allow_trusted_verify = workspace_trusted || sandbox != SandboxMode::Off;
+        rules.sandbox_enforces_path_rules = sandbox != SandboxMode::Off;
         if minimal_active {
             rules.default_deny_dangerous = true;
             rules.ask_on_recursive_rm = true;
@@ -1225,6 +1226,7 @@ pub(crate) fn build_turn_config_with_host(
 
     let mut effective_rules = config.permissions.clone();
     effective_rules.allow_trusted_verify = host.workspace_trusted || sandbox.is_enabled();
+    effective_rules.sandbox_enforces_path_rules = sandbox.is_enabled();
     if minimal_context {
         effective_rules.default_deny_dangerous = true;
         effective_rules.ask_on_recursive_rm = true;
@@ -1852,10 +1854,11 @@ async fn tui_event_loop<W: io::Write>(
     }
     {
         let root = state.workspace_root.clone();
+        let path_rules = state.config.permissions.path_boundary_rules();
         let ws_seq = state.workspace_seq;
         let tx = tx.clone();
         tokio::task::spawn_blocking(move || {
-            let indexed = files::index_workspace_files(&root);
+            let indexed = files::index_workspace_files_with_rules(&root, &path_rules);
             let _ = tx.send(TuiEvent::FilesIndexed {
                 seq: ws_seq,
                 files: indexed,
@@ -2256,6 +2259,10 @@ async fn tui_event_loop<W: io::Write>(
                     &ev,
                     TuiEvent::McpPromptResolved { seq, .. } if *seq == state.mcp_seq
                 );
+                let mut reconnect_mcp = matches!(
+                    &ev,
+                    TuiEvent::McpAuthSucceeded { seq } if *seq == state.workspace_seq
+                );
                 state.apply_event(ev);
                 if is_turn_finished && state.last_turn_may_have_mutated_files {
                     refresh_git = true;
@@ -2269,6 +2276,12 @@ async fn tui_event_loop<W: io::Write>(
                     drained += 1;
                     if !is_streaming_chunk(&next) {
                         urgent_draw = true;
+                    }
+                    if matches!(
+                        &next,
+                        TuiEvent::McpAuthSucceeded { seq } if *seq == state.workspace_seq
+                    ) {
+                        reconnect_mcp = true;
                     }
                     if matches!(
                         &next,
@@ -2312,9 +2325,10 @@ async fn tui_event_loop<W: io::Write>(
                         let ws_seq = state.workspace_seq;
                         spawn_git_probe(&state.workspace_root, ws_seq, &tx);
                         let root = state.workspace_root.clone();
+                        let path_rules = state.config.permissions.path_boundary_rules();
                         let tx_idx = tx.clone();
                         tokio::task::spawn_blocking(move || {
-                            let indexed = files::index_workspace_files(&root);
+                            let indexed = files::index_workspace_files_with_rules(&root, &path_rules);
                             let _ = tx_idx.send(TuiEvent::FilesIndexed {
                                 seq: ws_seq,
                                 files: indexed,
@@ -2327,6 +2341,9 @@ async fn tui_event_loop<W: io::Write>(
                 }
                 if check_queued {
                     flush_queued_prompt(&mut state, &tx);
+                }
+                if reconnect_mcp {
+                    spawn_mcp_connect_with_pending(&mut state, &tx);
                 }
             }
             _ = tokio::time::sleep(pending_frame_wait.unwrap_or(Duration::from_secs(3600))), if pending_frame_wait.is_some() => {
@@ -2452,7 +2469,31 @@ async fn tui_event_loop<W: io::Write>(
         osc7577.clear();
     }
     state.sessions.stop_all();
+    state
+        .sessions
+        .background_processes()
+        .stop_all_and_wait(Duration::from_secs(2))
+        .await;
     Ok(())
+}
+
+/// Builds a [`entropy::SecretMasker`] covering provider env vars, config secret env vars,
+/// direct config secrets, and the active endpoint's API key (for one-shot helpers like `/commit`
+/// and `/pr`).
+pub(crate) fn build_secret_masker(
+    config: &EntropyConfig,
+    endpoint: &entropy::ModelEndpoint,
+) -> entropy::SecretMasker {
+    let extra_env = entropy::collect_config_secret_env_vars(config);
+    let direct_owned = entropy::collect_config_direct_secrets(config);
+    let mut direct_refs: Vec<(&str, &str)> = direct_owned
+        .iter()
+        .map(|s| ("CONFIG_SECRET", s.as_str()))
+        .collect();
+    if !endpoint.api_key.trim().is_empty() {
+        direct_refs.push(("API_KEY", endpoint.api_key.as_str()));
+    }
+    entropy::SecretMasker::from_provider_env(&extra_env, &direct_refs)
 }
 
 /// Computes the exclusive upper message index safe to flush to native scrollback in `--inline`
@@ -2540,57 +2581,68 @@ fn enter_raw_scrollback_view<W: io::Write>(
     if had_kbd {
         let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
     }
-    disable_raw_mode()?;
-    execute!(
+    let _ = disable_raw_mode();
+    let _ = execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
         DisableMouseCapture,
         DisableBracketedPaste
-    )?;
-    terminal.show_cursor()?;
+    );
+    let _ = terminal.show_cursor();
 
     let plain = ui::format_plain_transcript(state);
-    let mut out = io::stdout();
-    writeln!(out, "\n--- Entropy Raw Scrollback (native select & copy active) ---")?;
-    if plain.trim().is_empty() {
-        writeln!(out, "(empty transcript)")?;
-    } else {
-        write!(out, "{plain}")?;
-    }
-    writeln!(
-        out,
-        "--- Press Enter, Esc, q, {}, or F4 to return to Entropy ---",
-        ui::ALT_R_LABEL
-    )?;
-    out.flush()?;
+    let write_res: io::Result<()> = (|| {
+        let out = terminal.backend_mut();
+        writeln!(
+            out,
+            "\n--- Entropy Raw Scrollback (native select & copy active) ---"
+        )?;
+        if plain.trim().is_empty() {
+            writeln!(out, "(empty transcript)")?;
+        } else {
+            write!(out, "{plain}")?;
+        }
+        writeln!(
+            out,
+            "--- Press Enter, Esc, q, {}, or F4 to return to Entropy ---",
+            ui::ALT_R_LABEL
+        )?;
+        out.flush()
+    })();
 
-    let macos_opt_chars = state.config.macos_option_shortcuts_enabled();
-    enable_raw_mode()?;
-    loop {
-        match crossterm::event::read() {
-            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
-                let exit = matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q'))
-                    || matches!(
+    if write_res.is_ok() {
+        let macos_opt_chars = state.config.macos_option_shortcuts_enabled();
+        let _ = enable_raw_mode();
+        loop {
+            match crossterm::event::read() {
+                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                    let exit = matches!(
+                        key.code,
+                        KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')
+                    ) || matches!(
                         match_alt_shortcut_with(key, macos_opt_chars),
                         Some(AltShortcut::RawScrollback)
-                    )
-                    || (key.modifiers.contains(KeyModifiers::CONTROL)
+                    ) || (key.modifiers.contains(KeyModifiers::CONTROL)
                         && key.code == KeyCode::Char('c'));
-                if exit {
-                    break;
+                    if exit {
+                        break;
+                    }
                 }
+                Ok(_) => {}
+                Err(_) => break,
             }
-            Ok(_) => {}
-            Err(_) => break,
         }
     }
 
-    execute!(
+    // Best-effort terminal restoration even if writing to stdout failed so raw mode / alternate
+    // screen / mouse capture never leak into the host shell.
+    let _ = enable_raw_mode();
+    let _ = execute!(
         terminal.backend_mut(),
         EnterAlternateScreen,
         EnableMouseCapture,
         EnableBracketedPaste
-    )?;
+    );
     if had_kbd
         && execute!(
             terminal.backend_mut(),
@@ -2600,7 +2652,7 @@ fn enter_raw_scrollback_view<W: io::Write>(
     {
         KBD_ENHANCED.store(true, Ordering::SeqCst);
     }
-    terminal.clear()?;
+    let _ = terminal.clear();
     Ok(())
 }
 
@@ -3119,6 +3171,9 @@ fn launch_turn_task(
         if save_before_run
             && let Err(e) = store.save_async(&mut chat_clone).await
         {
+            // Roll back the unsaved user message so the UI does not leave a ghost prompt in
+            // `state.chat.messages` (especially for a brand-new chat not yet on disk).
+            chat_clone.messages.pop();
             sessions.end_turn(&chat_id);
             guard.tx = None;
             let _ = tx.send(TuiEvent::TurnFinished {
@@ -3127,7 +3182,7 @@ fn launch_turn_task(
                 turn_id,
                 error: Some(format!("Couldn't save chat: {e:#}")),
                 checkpoint: None,
-                chat: None,
+                chat: Some(Box::new(chat_clone)),
             });
             return;
         }

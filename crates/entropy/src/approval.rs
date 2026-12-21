@@ -89,6 +89,13 @@ pub struct ApprovalRules {
     /// commands targeting non-`/tmp` paths (catastrophic `rm -rf` targets remain hard-denied).
     #[serde(skip)]
     pub ask_on_recursive_rm: bool,
+    /// Runtime-only flag: whether an OS sandbox (`workspace` / `workspace-net`) is actively
+    /// enforcing `hidden_paths` inside spawned `bash` shells. When `false` and `hidden_paths` is
+    /// non-empty, bulk directory-scanning commands (`rg`, `fd`, `tree`, `ls`, `diff`, `git grep`,
+    /// `git show`, `git log`, `git diff`, `git ls-files`, `git blame`) are not auto-allowed under
+    /// `ApprovalPolicy::Commands`.
+    #[serde(skip)]
+    pub sandbox_enforces_path_rules: bool,
 }
 
 fn default_true() -> bool {
@@ -106,6 +113,7 @@ impl Default for ApprovalRules {
             default_deny_dangerous: true,
             allow_trusted_verify: false,
             ask_on_recursive_rm: false,
+            sandbox_enforces_path_rules: false,
         }
     }
 }
@@ -283,6 +291,7 @@ impl ApprovalRules {
                     trimmed,
                     parsed.get("cwd").and_then(Value::as_str),
                 )
+                && !self.bash_command_unsandboxed_bulk_reader_with_hidden_paths(trimmed)
             {
                 if !has_shell_metacharacters(trimmed) {
                     if self.is_simple_command_allowed(trimmed, policy, session_prefixes) {
@@ -363,6 +372,8 @@ impl ApprovalRules {
                     "requires confirmation: empty command".into()
                 } else if self.bash_command_touches_hidden_path(trimmed, None) {
                     "requires confirmation: command references a path matched by `permissions.hidden_paths`".into()
+                } else if self.bash_command_unsandboxed_bulk_reader_with_hidden_paths(trimmed) {
+                    "requires confirmation: directory/repo-scanning command could read `permissions.hidden_paths` without OS sandboxing".into()
                 } else if has_meta {
                     "requires confirmation: command contains shell metacharacters outside safe pipelines".into()
                 } else {
@@ -1447,6 +1458,57 @@ impl ApprovalRules {
                 // Check `@path` syntax (e.g. `curl -d @.env`) and leading redirections (`<.env`).
                 let stripped = tok.trim_start_matches(['@', '<', '>']);
                 if stripped.len() < tok.len() && matches_hidden(stripped, effective_cwd.as_deref()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when `hidden_paths` is configured without OS sandbox enforcement and
+    /// `command` invokes a directory- or repository-scanning reader (`rg`, `fd`, `tree`, `ls`,
+    /// `diff`, `git grep`, `git show`, `git log`, `git diff`, `git ls-files`, `git blame`) that
+    /// could traverse or dump hidden files not explicitly named on argv.
+    fn bash_command_unsandboxed_bulk_reader_with_hidden_paths(&self, command: &str) -> bool {
+        if self.hidden_paths.is_empty() || self.sandbox_enforces_path_rules {
+            return false;
+        }
+        let (segments, _) = split_shell_segments_checked(command);
+        for seg in segments {
+            let tokens = shell_split_unquote_for_deny(&seg);
+            let mut idx = 0usize;
+            // Skip leading env assignments (`FOO=bar`).
+            while idx < tokens.len()
+                && tokens[idx]
+                    .split_once('=')
+                    .is_some_and(|(k, _)| !k.is_empty() && !k.starts_with('-'))
+            {
+                idx += 1;
+            }
+            let Some(first) = tokens.get(idx) else {
+                continue;
+            };
+            let bin = normalize_cmd_basename(first);
+            if matches!(bin.as_str(), "rg" | "grep" | "fd" | "fdfind" | "tree" | "ls" | "exa" | "eza" | "diff") {
+                return true;
+            }
+            if bin == "git" {
+                let mut g = idx + 1;
+                while g < tokens.len() && tokens[g].starts_with('-') {
+                    let f = tokens[g].as_str();
+                    g += 1;
+                    if matches!(f, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace")
+                        && g < tokens.len()
+                    {
+                        g += 1;
+                    }
+                }
+                if let Some(sub) = tokens.get(g)
+                    && matches!(
+                        sub.to_ascii_lowercase().as_str(),
+                        "grep" | "show" | "log" | "diff" | "ls-files" | "blame"
+                    )
+                {
                     return true;
                 }
             }
@@ -8852,6 +8914,32 @@ mod tests {
             report.reason.contains("hidden_paths"),
             "expected hidden_paths reason in policy report, got: {}",
             report.reason
+        );
+
+        // Unsandboxed directory-scanning commands (`rg .`, `fd -HI`, `ls -R`, `git grep`) must
+        // require confirmation when `hidden_paths` is set without OS sandbox enforcement, and
+        // become auto-allowed again once `sandbox_enforces_path_rules = true`.
+        for bulk in ["rg .", "rg -uu .", "fd -HI", "tree -a", "ls -R", "git grep secret"] {
+            let args = serde_json::json!({ "command": bulk }).to_string();
+            assert_eq!(
+                rules.evaluate("bash", &args, ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected Ask for unsandboxed bulk reader `{bulk}` with hidden_paths"
+            );
+        }
+        let mut sandboxed_rules = rules.clone();
+        sandboxed_rules.sandbox_enforces_path_rules = true;
+        assert_eq!(
+            sandboxed_rules.evaluate(
+                "bash",
+                r#"{"command":"rg ."}"#,
+                ApprovalPolicy::Commands,
+                None,
+                &[],
+                &[],
+                false
+            ),
+            ApprovalDecision::Allow
         );
     }
 

@@ -337,13 +337,8 @@ fn acquire_token_store_file_lock_with_timeout(
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)
+        crate::fs_util::create_private_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
     }
     let lock_path = lock_path_for(path);
     let mut opts = std::fs::OpenOptions::new();
@@ -356,28 +351,20 @@ fn acquire_token_store_file_lock_with_timeout(
     let file = opts
         .open(&lock_path)
         .with_context(|| format!("opening token store lock {}", lock_path.display()))?;
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(TokenStoreFileLock { _file: file }),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    bail!(
-                        "timed out after {}ms waiting for lock {}",
-                        timeout.as_millis(),
-                        lock_path.display()
-                    );
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                std::thread::sleep(remaining.min(TOKEN_STORE_LOCK_POLL_INTERVAL));
+    crate::fs_util::lock_file_exclusive_with_timeout(&file, timeout, TOKEN_STORE_LOCK_POLL_INTERVAL)
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::TimedOut {
+                anyhow::anyhow!(
+                    "timed out after {}ms waiting for lock {}",
+                    timeout.as_millis(),
+                    lock_path.display()
+                )
+            } else {
+                anyhow::Error::new(err)
+                    .context(format!("locking token store {}", lock_path.display()))
             }
-            Err(std::fs::TryLockError::Error(err)) => {
-                return Err(err)
-                    .with_context(|| format!("locking token store {}", lock_path.display()));
-            }
-        }
-    }
+        })?;
+    Ok(TokenStoreFileLock { _file: file })
 }
 
 impl McpTokenStore {
@@ -407,7 +394,8 @@ impl McpTokenStore {
     }
 
     fn load_unlocked(path: &Path) -> anyhow::Result<Self> {
-        match std::fs::read_to_string(path) {
+        const MAX_TOKEN_STORE_BYTES: usize = 1024 * 1024;
+        match crate::fs_util::read_bounded_utf8(path, MAX_TOKEN_STORE_BYTES, true) {
             Ok(raw) => serde_json::from_str(&raw)
                 .with_context(|| format!("parsing {}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
