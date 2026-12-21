@@ -44,7 +44,7 @@ entropy -p "Summarize Cargo.toml" --output jsonl       # Headless scripting
 
 ### Local-First & Cloud Providers
 - **Zero-config local discovery**: Probes Agent Superviser, `llama-server`, LM Studio, Ollama, oMLX, and Unsloth Studio in parallel at startup.
-- **4 native wire adapters + cloud presets**: Built-in support for OpenAI (Responses API), Anthropic (Messages API + prompt caching), Google Gemini (`streamGenerateContent`), OpenRouter, DeepSeek, Groq, xAI, Mistral, Together, and Fireworks.
+- **4 native wire adapters + 25+ cloud presets & custom headers**: Built-in support for OpenAI (Responses API), Anthropic (Messages API + prompt caching), Google Gemini (`streamGenerateContent`), OpenRouter, DeepSeek, Groq, Cerebras, xAI, Mistral, Moonshot (Kimi), Z.AI (GLM), MiniMax, Alibaba DashScope (Qwen), Together, Fireworks, NVIDIA NIM, SambaNova, DeepInfra, Nebius, Hugging Face, Vercel AI Gateway, GitHub Models, Chutes, Venice, Baseten, and Ollama Cloud — plus custom HTTP `[headers]` for enterprise gateways & proxies.
 - **Reusable profiles & per-repo pinning**: Switch providers with `Opt+P` / `Alt+P` (`/provider`) or pin a profile per project in `.entropy/config.toml`.
 - **Configurable timeouts for CPU / slow local models**: Adjust `stream_idle_timeout_secs` in `config.toml` or pass `--stream-idle-timeout <SECS>` (`0` disables).
 

@@ -8,11 +8,12 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Optional per-endpoint/profile sampling parameters and provider-specific extra JSON fields.
+/// Optional per-endpoint/profile sampling parameters, provider-specific extra JSON fields,
+/// and custom HTTP headers.
 ///
 /// Leaving fields unset (`None` / empty) preserves the model server's own recommended defaults
 /// (e.g. Unsloth Studio / `llama-server` / cloud defaults).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RequestOverrides {
     /// Sampling temperature override (typically `0.0..=2.0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -25,11 +26,31 @@ pub struct RequestOverrides {
     /// `input`, `contents`, `system`, `instructions`, `tools`, `stream`) are never overwritten.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_body: BTreeMap<String, Value>,
+    /// Optional custom HTTP headers sent on outgoing model API and `/models` requests (e.g.
+    /// `OpenAI-Organization`, `anthropic-beta`, `cf-aig-authorization`, `Helicone-Auth`,
+    /// `HTTP-Referer`, `X-Title`). Reserved hop-by-hop transport headers are ignored.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for RequestOverrides {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let header_keys: Vec<&String> = self.headers.keys().collect();
+        f.debug_struct("RequestOverrides")
+            .field("temperature", &self.temperature)
+            .field("top_p", &self.top_p)
+            .field("extra_body", &self.extra_body)
+            .field("header_keys", &header_keys)
+            .finish()
+    }
 }
 
 impl RequestOverrides {
     pub fn is_empty(&self) -> bool {
-        self.temperature.is_none() && self.top_p.is_none() && self.extra_body.is_empty()
+        self.temperature.is_none()
+            && self.top_p.is_none()
+            && self.extra_body.is_empty()
+            && self.headers.is_empty()
     }
 
     pub fn merge_from(&mut self, other: &Self) {
@@ -41,6 +62,9 @@ impl RequestOverrides {
         }
         for (k, v) in &other.extra_body {
             self.extra_body.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &other.headers {
+            self.headers.insert(k.clone(), v.clone());
         }
     }
 }
@@ -286,17 +310,43 @@ pub struct ProviderPreset {
     pub wire: WireProtocol,
     /// Standard environment variable holding the API key (`None` for local keyless servers).
     pub api_key_env: Option<&'static str>,
+    /// Alternate fallback environment variable names accepted for this provider (e.g.
+    /// `GOOGLE_API_KEY` for `gemini`, `KIMI_API_KEY` for `moonshot`, `ZHIPU_API_KEY` for `zai`).
+    pub alt_api_key_envs: &'static [&'static str],
     /// Suggested fallback model ID when `/v1/models` is empty or the user hasn't picked one yet.
     pub default_model: Option<&'static str>,
     /// Whether this preset targets a local inference server.
     pub is_local: bool,
 }
 
+impl ProviderPreset {
+    /// Returns the first non-empty API key found in `api_key_env` or `alt_api_key_envs`, along
+    /// with the environment variable name that supplied it.
+    pub fn resolve_api_key_from_env(&self) -> Option<(&'static str, String)> {
+        self.api_key_env
+            .into_iter()
+            .chain(self.alt_api_key_envs.iter().copied())
+            .find_map(|env| {
+                std::env::var(env)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .map(|v| (env, v))
+            })
+    }
+
+    /// Returns `true` when any of `api_key_env` or `alt_api_key_envs` is exported and non-empty.
+    pub fn has_env_api_key(&self) -> bool {
+        self.resolve_api_key_from_env().is_some()
+    }
+}
+
 /// Built-in local and cloud provider presets.
 ///
 /// Local servers are listed first (matching Entropy's local-model-first focus), followed by
-/// major cloud API providers. Anthropic uses native Messages API (with prompt caching) and
-/// OpenAI uses native Responses API by default; both can be overridden via `wire = ...`.
+/// major cloud API providers. Anthropic uses native Messages API (with prompt caching),
+/// OpenAI uses native Responses API, and Google Gemini uses native GenAI by default; all can be
+/// overridden via `wire = ...`.
 pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
     ProviderPreset {
         id: "superviser",
@@ -304,6 +354,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         base_url: "http://127.0.0.1:8787/v1",
         wire: WireProtocol::OpenAiCompletions,
         api_key_env: None,
+        alt_api_key_envs: &[],
         default_model: None,
         is_local: true,
     },
@@ -313,6 +364,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         base_url: "http://127.0.0.1:8080/v1",
         wire: WireProtocol::OpenAiCompletions,
         api_key_env: None,
+        alt_api_key_envs: &[],
         default_model: None,
         is_local: true,
     },
@@ -322,6 +374,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         base_url: "http://127.0.0.1:1234/v1",
         wire: WireProtocol::OpenAiCompletions,
         api_key_env: None,
+        alt_api_key_envs: &[],
         default_model: None,
         is_local: true,
     },
@@ -331,6 +384,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         base_url: "http://127.0.0.1:11434/v1",
         wire: WireProtocol::OpenAiCompletions,
         api_key_env: None,
+        alt_api_key_envs: &[],
         default_model: None,
         is_local: true,
     },
@@ -340,6 +394,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         base_url: "http://127.0.0.1:8000/v1",
         wire: WireProtocol::OpenAiCompletions,
         api_key_env: None,
+        alt_api_key_envs: &[],
         default_model: None,
         is_local: true,
     },
@@ -349,6 +404,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         base_url: "http://127.0.0.1:8888/v1",
         wire: WireProtocol::OpenAiCompletions,
         api_key_env: None,
+        alt_api_key_envs: &[],
         default_model: None,
         is_local: true,
     },
@@ -358,6 +414,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         base_url: "https://api.openai.com/v1",
         wire: WireProtocol::OpenAiResponses,
         api_key_env: Some("OPENAI_API_KEY"),
+        alt_api_key_envs: &[],
         default_model: Some("gpt-5"),
         is_local: false,
     },
@@ -367,6 +424,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         base_url: "https://api.anthropic.com/v1",
         wire: WireProtocol::AnthropicMessages,
         api_key_env: Some("ANTHROPIC_API_KEY"),
+        alt_api_key_envs: &[],
         default_model: Some("claude-sonnet-4-5"),
         is_local: false,
     },
@@ -376,6 +434,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         base_url: "https://openrouter.ai/api/v1",
         wire: WireProtocol::OpenAiCompletions,
         api_key_env: Some("OPENROUTER_API_KEY"),
+        alt_api_key_envs: &[],
         default_model: Some("anthropic/claude-sonnet-4.5"),
         is_local: false,
     },
@@ -385,6 +444,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         base_url: "https://generativelanguage.googleapis.com/v1beta",
         wire: WireProtocol::GoogleGenAi,
         api_key_env: Some("GEMINI_API_KEY"),
+        alt_api_key_envs: &["GOOGLE_API_KEY"],
         default_model: Some("gemini-2.5-pro"),
         is_local: false,
     },
@@ -394,6 +454,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         base_url: "https://api.deepseek.com/v1",
         wire: WireProtocol::OpenAiCompletions,
         api_key_env: Some("DEEPSEEK_API_KEY"),
+        alt_api_key_envs: &[],
         default_model: Some("deepseek-chat"),
         is_local: false,
     },
@@ -403,7 +464,18 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         base_url: "https://api.groq.com/openai/v1",
         wire: WireProtocol::OpenAiCompletions,
         api_key_env: Some("GROQ_API_KEY"),
+        alt_api_key_envs: &[],
         default_model: Some("llama-3.3-70b-versatile"),
+        is_local: false,
+    },
+    ProviderPreset {
+        id: "cerebras",
+        label: "Cerebras",
+        base_url: "https://api.cerebras.ai/v1",
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: Some("CEREBRAS_API_KEY"),
+        alt_api_key_envs: &[],
+        default_model: None,
         is_local: false,
     },
     ProviderPreset {
@@ -412,6 +484,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         base_url: "https://api.x.ai/v1",
         wire: WireProtocol::OpenAiCompletions,
         api_key_env: Some("XAI_API_KEY"),
+        alt_api_key_envs: &[],
         default_model: Some("grok-3"),
         is_local: false,
     },
@@ -421,7 +494,48 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         base_url: "https://api.mistral.ai/v1",
         wire: WireProtocol::OpenAiCompletions,
         api_key_env: Some("MISTRAL_API_KEY"),
+        alt_api_key_envs: &[],
         default_model: Some("codestral-latest"),
+        is_local: false,
+    },
+    ProviderPreset {
+        id: "moonshot",
+        label: "Moonshot AI (Kimi)",
+        base_url: "https://api.moonshot.ai/v1",
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: Some("MOONSHOT_API_KEY"),
+        alt_api_key_envs: &["KIMI_API_KEY"],
+        default_model: Some("kimi-k2.5"),
+        is_local: false,
+    },
+    ProviderPreset {
+        id: "zai",
+        label: "Z.AI (GLM)",
+        base_url: "https://api.z.ai/api/paas/v4",
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: Some("ZAI_API_KEY"),
+        alt_api_key_envs: &["ZHIPU_API_KEY"],
+        default_model: Some("glm-4.7"),
+        is_local: false,
+    },
+    ProviderPreset {
+        id: "minimax",
+        label: "MiniMax",
+        base_url: "https://api.minimax.io/v1",
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: Some("MINIMAX_API_KEY"),
+        alt_api_key_envs: &[],
+        default_model: Some("MiniMax-M2.5"),
+        is_local: false,
+    },
+    ProviderPreset {
+        id: "dashscope",
+        label: "Alibaba DashScope (Qwen)",
+        base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: Some("DASHSCOPE_API_KEY"),
+        alt_api_key_envs: &["QWEN_API_KEY"],
+        default_model: Some("qwen3-coder-plus"),
         is_local: false,
     },
     ProviderPreset {
@@ -430,6 +544,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         base_url: "https://api.together.xyz/v1",
         wire: WireProtocol::OpenAiCompletions,
         api_key_env: Some("TOGETHER_API_KEY"),
+        alt_api_key_envs: &[],
         default_model: None,
         is_local: false,
     },
@@ -439,6 +554,117 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         base_url: "https://api.fireworks.ai/inference/v1",
         wire: WireProtocol::OpenAiCompletions,
         api_key_env: Some("FIREWORKS_API_KEY"),
+        alt_api_key_envs: &[],
+        default_model: None,
+        is_local: false,
+    },
+    ProviderPreset {
+        id: "nvidia",
+        label: "NVIDIA NIM",
+        base_url: "https://integrate.api.nvidia.com/v1",
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: Some("NVIDIA_API_KEY"),
+        alt_api_key_envs: &[],
+        default_model: None,
+        is_local: false,
+    },
+    ProviderPreset {
+        id: "sambanova",
+        label: "SambaNova",
+        base_url: "https://api.sambanova.ai/v1",
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: Some("SAMBANOVA_API_KEY"),
+        alt_api_key_envs: &[],
+        default_model: None,
+        is_local: false,
+    },
+    ProviderPreset {
+        id: "deepinfra",
+        label: "DeepInfra",
+        base_url: "https://api.deepinfra.com/v1/openai",
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: Some("DEEPINFRA_API_KEY"),
+        alt_api_key_envs: &[],
+        default_model: None,
+        is_local: false,
+    },
+    ProviderPreset {
+        id: "nebius",
+        label: "Nebius",
+        base_url: "https://api.tokenfactory.nebius.com/v1",
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: Some("NEBIUS_API_KEY"),
+        alt_api_key_envs: &[],
+        default_model: None,
+        is_local: false,
+    },
+    ProviderPreset {
+        id: "huggingface",
+        label: "Hugging Face",
+        base_url: "https://router.huggingface.co/v1",
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: Some("HF_TOKEN"),
+        alt_api_key_envs: &["HUGGINGFACE_HUB_TOKEN"],
+        default_model: None,
+        is_local: false,
+    },
+    ProviderPreset {
+        id: "vercel",
+        label: "Vercel AI Gateway",
+        base_url: "https://ai-gateway.vercel.sh/v1",
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: Some("AI_GATEWAY_API_KEY"),
+        alt_api_key_envs: &["VERCEL_AI_GATEWAY_API_KEY"],
+        default_model: None,
+        is_local: false,
+    },
+    ProviderPreset {
+        id: "github-models",
+        label: "GitHub Models",
+        base_url: "https://models.github.ai/inference",
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: Some("GITHUB_TOKEN"),
+        alt_api_key_envs: &[],
+        default_model: Some("openai/gpt-4.1"),
+        is_local: false,
+    },
+    ProviderPreset {
+        id: "chutes",
+        label: "Chutes",
+        base_url: "https://llm.chutes.ai/v1",
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: Some("CHUTES_API_KEY"),
+        alt_api_key_envs: &[],
+        default_model: None,
+        is_local: false,
+    },
+    ProviderPreset {
+        id: "venice",
+        label: "Venice AI",
+        base_url: "https://api.venice.ai/api/v1",
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: Some("VENICE_API_KEY"),
+        alt_api_key_envs: &[],
+        default_model: None,
+        is_local: false,
+    },
+    ProviderPreset {
+        id: "baseten",
+        label: "Baseten",
+        base_url: "https://inference.baseten.co/v1",
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: Some("BASETEN_API_KEY"),
+        alt_api_key_envs: &[],
+        default_model: None,
+        is_local: false,
+    },
+    ProviderPreset {
+        id: "ollama-cloud",
+        label: "Ollama Cloud",
+        base_url: "https://ollama.com/v1",
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: Some("OLLAMA_API_KEY"),
+        alt_api_key_envs: &[],
         default_model: None,
         is_local: false,
     },
@@ -455,6 +681,21 @@ pub fn find_provider_preset(name: &str) -> Option<&'static ProviderPreset> {
         "agent-superviser" | "agent_superviser" => "superviser",
         "unsloth-studio" | "unsloth_studio" | "unsloth-desktop" => "unsloth",
         "grok" => "xai",
+        "cerebras-ai" => "cerebras",
+        "kimi" | "moonshot-ai" | "moonshotai" => "moonshot",
+        "z.ai" | "z-ai" | "zhipu" | "zhipuai" | "glm" => "zai",
+        "mini-max" => "minimax",
+        "qwen" | "alibaba" | "alibabacloud" | "modelstudio" => "dashscope",
+        "nim" | "nvidia-nim" => "nvidia",
+        "samba-nova" => "sambanova",
+        "deep-infra" => "deepinfra",
+        "nebius-ai" => "nebius",
+        "hf" | "hf-inference" | "hugging-face" => "huggingface",
+        "vercel-ai-gateway" | "ai-gateway" => "vercel",
+        "github" | "gh-models" => "github-models",
+        "chutes-ai" => "chutes",
+        "venice-ai" => "venice",
+        "ollama_cloud" => "ollama-cloud",
         other => other,
     };
     BUILTIN_PROVIDERS.iter().find(|p| p.id == canonical)
@@ -518,11 +759,29 @@ pub fn infer_context_window(model_id: &str) -> Option<u64> {
     if m.contains("grok-3") || m.contains("grok-4") {
         return Some(131_072);
     }
+    if m.contains("kimi-k2") {
+        return Some(262_144);
+    }
+    if m.contains("glm-5") || m.contains("glm-4.7") {
+        return Some(200_000);
+    }
+    if m.contains("glm-4.5") || m.contains("glm-4.6") {
+        return Some(131_072);
+    }
+    if m.contains("minimax-m2") {
+        return Some(204_800);
+    }
     if m.contains("codestral") || m.contains("devstral") || m.contains("mistral-large") {
         return Some(128_000);
     }
     if m.contains("qwen4") || m.contains("qwen-4") {
         return Some(1_048_576);
+    }
+    if m.contains("qwen3-coder") || m.contains("qwen3.5") || m.contains("qwen-3.5") {
+        return Some(262_144);
+    }
+    if m.contains("llama-4") {
+        return Some(131_072);
     }
     if m.contains("llama-3.3") || m.contains("llama-3.1") || m.contains("qwen3") {
         return Some(128_000);
@@ -725,12 +984,28 @@ pub fn endpoint_url(base_url: &str, wire: WireProtocol) -> String {
 }
 
 /// Returns the `/models` endpoint URL for `base_url`.
-/// Preserves Azure `?api-version=...` query parameters and appends `pageSize=1000` for native
-/// Google Gemini `/v1beta/models` listings so newer models aren't truncated at the 50-item default.
+/// Preserves Azure `?api-version=...` query parameters, maps GitHub Models (`models.github.ai`)
+/// to its `/catalog/models` endpoint, and appends `pageSize=1000` for native Google Gemini
+/// `/v1beta/models` listings so newer models aren't truncated at the 50-item default.
 pub fn models_url(base_url: &str) -> String {
     let trimmed = base_url.trim();
     let query = trimmed.split_once('?').map(|(_, q)| q).unwrap_or("");
     let root = strip_explicit_endpoint_root(trimmed);
+    if is_github_models_url(&root)
+        && let Ok(parsed) = reqwest::Url::parse(&root)
+        && let Some(host) = parsed.host_str()
+    {
+        let scheme = parsed.scheme();
+        let base = match parsed.port() {
+            Some(port) => format!("{scheme}://{host}:{port}/catalog/models"),
+            None => format!("{scheme}://{host}/catalog/models"),
+        };
+        return if query.is_empty() {
+            base
+        } else {
+            format!("{base}?{query}")
+        };
+    }
     let base = format!("{root}/models");
     if is_azure_openai_url(trimmed) && !query.is_empty() {
         format!("{base}?{query}")
@@ -769,6 +1044,26 @@ pub async fn fetch_models_for_wire_with_timeout(
     wire: Option<WireProtocol>,
     timeout: Duration,
 ) -> anyhow::Result<Vec<ModelInfo>> {
+    let empty_headers = BTreeMap::new();
+    fetch_models_for_wire_with_headers_and_timeout(
+        base_url,
+        api_key,
+        wire,
+        &empty_headers,
+        timeout,
+    )
+    .await
+}
+
+/// Queries `GET /models` using auth headers matching `wire` plus optional custom HTTP headers
+/// (for gateways such as Cloudflare AI Gateway, Portkey, Helicone, or corporate proxies).
+pub async fn fetch_models_for_wire_with_headers_and_timeout(
+    base_url: &str,
+    api_key: &str,
+    wire: Option<WireProtocol>,
+    custom_headers: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> anyhow::Result<Vec<ModelInfo>> {
     let mut url = models_url(base_url);
     if wire == Some(WireProtocol::GoogleGenAi) && !url.to_ascii_lowercase().contains("pagesize=") {
         if url.contains('?') {
@@ -778,34 +1073,15 @@ pub async fn fetch_models_for_wire_with_timeout(
         }
     }
     let client = crate::wire::http_client();
-    let mut req = client.get(&url).timeout(timeout);
+    let req = client.get(&url).timeout(timeout);
+    let req = crate::wire::apply_request_auth_and_headers(
+        req,
+        &url,
+        api_key,
+        wire,
+        custom_headers,
+    );
     let key = api_key.trim();
-    if !key.is_empty() {
-        let mut sensitive_key = reqwest::header::HeaderValue::from_str(key).ok();
-        if let Some(ref mut v) = sensitive_key {
-            v.set_sensitive(true);
-        }
-        // Google Gemini native `/v1beta/models` expects `x-goog-api-key` rather than Bearer auth.
-        if wire == Some(WireProtocol::GoogleGenAi) || is_native_gemini_url(&url) {
-            if let Some(v) = sensitive_key {
-                req = req.header("x-goog-api-key", v);
-            }
-        } else if wire == Some(WireProtocol::AnthropicMessages) || is_anthropic_api_url(&url) {
-            // Anthropic's `/v1/models` endpoint uses `x-api-key` + `anthropic-version`.
-            if let Some(v) = sensitive_key {
-                req = req
-                    .header("x-api-key", v)
-                    .header("anthropic-version", "2023-06-01");
-            }
-        } else if is_azure_openai_url(base_url) || is_azure_openai_url(&url) {
-            // Azure OpenAI deployment endpoints require `api-key: <key>` rather than Bearer JWT.
-            if let Some(v) = sensitive_key {
-                req = req.header("api-key", v);
-            }
-        } else {
-            req = req.bearer_auth(key);
-        }
-    }
     let resp = req
         .send()
         .await
@@ -1021,11 +1297,19 @@ pub async fn probe_ollama_model_context(
 }
 
 /// Returns `true` when `body` matches a supported model-list envelope (`{"data": [...]}`,
-/// `{"models": [...]}`, or OpenAI/Ollama's empty `{"object": "list", "data": null}`).
+/// `{"models": [...]}`, OpenAI/Ollama's empty `{"object": "list", "data": null}`, or a
+/// non-empty catalog JSON array of model objects such as GitHub Models `/catalog/models`).
 ///
-/// Rejects arbitrary JSON objects returned by unrelated local HTTP servers on common ports
-/// (e.g. `:8080` or `:8000`) so local auto-discovery never misidentifies them as model servers.
+/// Rejects arbitrary JSON objects and empty arrays returned by unrelated local HTTP servers on
+/// common ports (e.g. `:8080` or `:8000`) so local auto-discovery never misidentifies them.
 pub(crate) fn is_models_list_payload(body: &Value) -> bool {
+    if let Some(arr) = body.as_array() {
+        return arr.first().and_then(Value::as_object).is_some_and(|obj| {
+            obj.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        });
+    }
     let Some(obj) = body.as_object() else {
         return false;
     };
@@ -1035,8 +1319,9 @@ pub(crate) fn is_models_list_payload(body: &Value) -> bool {
             && obj.get("data").is_some_and(Value::is_null))
 }
 
-/// Parses OpenAI `/v1/models` (`{"data": [...]}`), llama.cpp (`{"models": [...]}`), and
-/// Google Gemini `/v1beta/models` (`{"models": [{"name": "models/...", "inputTokenLimit": ...}]}`) responses.
+/// Parses OpenAI `/v1/models` (`{"data": [...]}`), llama.cpp (`{"models": [...]}`),
+/// Google Gemini `/v1beta/models` (`{"models": [{"name": "models/...", "inputTokenLimit": ...}]}`),
+/// and GitHub Models `/catalog/models` (`[{"id": "...", "limits": {"max_input_tokens": ...}}]`).
 pub fn parse_models_response(body: &Value) -> Vec<ModelInfo> {
     parse_models_response_with_flags(body)
         .into_iter()
@@ -1047,7 +1332,8 @@ pub fn parse_models_response(body: &Value) -> Vec<ModelInfo> {
 fn parse_models_response_with_flags(body: &Value) -> Vec<(ModelInfo, bool)> {
     let items = body["data"]
         .as_array()
-        .or_else(|| body["models"].as_array());
+        .or_else(|| body["models"].as_array())
+        .or_else(|| body.as_array());
     let Some(items) = items else {
         return Vec::new();
     };
@@ -1086,7 +1372,8 @@ fn parse_models_response_with_flags(body: &Value) -> Vec<(ModelInfo, bool)> {
             .or_else(|| positive(&item["meta"]["n_ctx"]));
         let train_max = positive(&item["meta"]["n_ctx_train"])
             .or_else(|| positive(&item["max_context_length"]))
-            .or_else(|| positive(&item["inputTokenLimit"]));
+            .or_else(|| positive(&item["inputTokenLimit"]))
+            .or_else(|| positive(&item["limits"]["max_input_tokens"]));
         let inferred = infer_context_window(id);
         let context_window = runtime_ctx.or(train_max).or(inferred);
         let max_context_window = train_max
@@ -1270,7 +1557,7 @@ fn parsed_url_host(url: &str) -> Option<(String, String)> {
     Some((host, path))
 }
 
-fn is_native_gemini_url(url: &str) -> bool {
+pub(crate) fn is_native_gemini_url(url: &str) -> bool {
     let Some((host, path)) = parsed_url_host(url) else {
         return false;
     };
@@ -1278,8 +1565,16 @@ fn is_native_gemini_url(url: &str) -> bool {
         && !(path.contains("/openai/") || path.ends_with("/openai"))
 }
 
-fn is_anthropic_api_url(url: &str) -> bool {
+pub(crate) fn is_anthropic_api_url(url: &str) -> bool {
     parsed_url_host(url).is_some_and(|(host, _)| host == "api.anthropic.com")
+}
+
+pub(crate) fn is_openrouter_url(url: &str) -> bool {
+    parsed_url_host(url).is_some_and(|(host, _)| host == "openrouter.ai" || host.ends_with(".openrouter.ai"))
+}
+
+pub(crate) fn is_github_models_url(url: &str) -> bool {
+    parsed_url_host(url).is_some_and(|(host, _)| host == "models.github.ai")
 }
 
 /// Returns `true` for Azure OpenAI endpoints (`*.openai.azure.com` or `*.cognitiveservices.azure.com`)
@@ -1413,6 +1708,16 @@ pub fn estimate_model_pricing(model: &str, is_local: bool) -> Option<ModelPricin
         ModelPricing { input_per_mtok: 0.10, output_per_mtok: 0.30, cache_read_per_mtok: 0.10, cache_write_per_mtok: 0.10 }
     } else if m.contains("mistral-large") {
         ModelPricing { input_per_mtok: 2.0, output_per_mtok: 6.0, cache_read_per_mtok: 2.0, cache_write_per_mtok: 2.0 }
+    } else if m.contains("kimi-k2.5") || m.contains("kimi-k2") {
+        ModelPricing { input_per_mtok: 0.60, output_per_mtok: 2.50, cache_read_per_mtok: 0.15, cache_write_per_mtok: 0.60 }
+    } else if m.contains("glm-5") {
+        ModelPricing { input_per_mtok: 1.0, output_per_mtok: 3.20, cache_read_per_mtok: 0.20, cache_write_per_mtok: 1.0 }
+    } else if m.contains("glm-4.7") || m.contains("glm-4.6") || m.contains("glm-4.5") {
+        ModelPricing { input_per_mtok: 0.60, output_per_mtok: 2.20, cache_read_per_mtok: 0.11, cache_write_per_mtok: 0.60 }
+    } else if m.contains("minimax-m2") {
+        ModelPricing { input_per_mtok: 0.30, output_per_mtok: 1.20, cache_read_per_mtok: 0.03, cache_write_per_mtok: 0.30 }
+    } else if m.contains("qwen3-coder") {
+        ModelPricing { input_per_mtok: 1.0, output_per_mtok: 5.0, cache_read_per_mtok: 0.20, cache_write_per_mtok: 1.0 }
     } else {
         return None;
     };
@@ -1421,17 +1726,20 @@ pub fn estimate_model_pricing(model: &str, is_local: bool) -> Option<ModelPricin
 
 /// Returns a provider/model-aware default SSE idle timeout.
 ///
-/// DeepSeek and Google Gemini cloud thinking endpoints frequently spend >3 minutes reasoning or
-/// prefilling before emitting the first chunk, so they default to 10 minutes (matching OpenCode
-/// v2.4+); all other endpoints default to `crate::wire::DEFAULT_STREAM_IDLE_TIMEOUT` (300s).
+/// DeepSeek, Google Gemini, and Moonshot Kimi cloud thinking endpoints frequently spend >3 minutes
+/// reasoning or prefilling before emitting the first chunk, so they default to 10 minutes (matching
+/// OpenCode v2.4+); all other endpoints default to `crate::wire::DEFAULT_STREAM_IDLE_TIMEOUT` (300s).
 pub fn default_stream_idle_timeout(endpoint_url: &str, model: &str) -> Duration {
     if !is_local_url(endpoint_url) {
         let u = endpoint_url.to_ascii_lowercase();
         let m = model.to_ascii_lowercase();
         if u.contains("deepseek.com")
             || u.contains("generativelanguage.googleapis.com")
+            || u.contains("moonshot.ai")
             || m.contains("deepseek")
             || m.contains("gemini")
+            || m.contains("kimi-k2.5")
+            || m.contains("kimi-k2-thinking")
         {
             return Duration::from_secs(600);
         }
@@ -1844,5 +2152,103 @@ mod tests {
             serde_json::from_str::<WireProtocol>("\"google-gen-ai\"").unwrap(),
             WireProtocol::GoogleGenAi
         );
+    }
+
+    #[test]
+    fn expanded_cloud_providers_have_unique_ids_aliases_pricing_and_github_catalog() {
+        let mut seen = std::collections::BTreeSet::new();
+        for preset in BUILTIN_PROVIDERS {
+            assert!(
+                seen.insert(preset.id),
+                "duplicate provider preset id: {}",
+                preset.id
+            );
+            assert!(
+                reqwest::Url::parse(preset.base_url).is_ok(),
+                "invalid base_url for {}: {}",
+                preset.id,
+                preset.base_url
+            );
+        }
+
+        // Verify new cloud presets and aliases resolve cleanly.
+        for (alias, expected_id, expected_env) in [
+            ("cerebras", "cerebras", "CEREBRAS_API_KEY"),
+            ("kimi", "moonshot", "MOONSHOT_API_KEY"),
+            ("glm", "zai", "ZAI_API_KEY"),
+            ("zhipu", "zai", "ZAI_API_KEY"),
+            ("z.ai", "zai", "ZAI_API_KEY"),
+            ("minimax", "minimax", "MINIMAX_API_KEY"),
+            ("qwen", "dashscope", "DASHSCOPE_API_KEY"),
+            ("alibaba", "dashscope", "DASHSCOPE_API_KEY"),
+            ("nim", "nvidia", "NVIDIA_API_KEY"),
+            ("sambanova", "sambanova", "SAMBANOVA_API_KEY"),
+            ("deepinfra", "deepinfra", "DEEPINFRA_API_KEY"),
+            ("nebius", "nebius", "NEBIUS_API_KEY"),
+            ("hf", "huggingface", "HF_TOKEN"),
+            ("ai-gateway", "vercel", "AI_GATEWAY_API_KEY"),
+            ("github", "github-models", "GITHUB_TOKEN"),
+            ("chutes", "chutes", "CHUTES_API_KEY"),
+            ("venice", "venice", "VENICE_API_KEY"),
+            ("baseten", "baseten", "BASETEN_API_KEY"),
+            ("ollama-cloud", "ollama-cloud", "OLLAMA_API_KEY"),
+        ] {
+            let preset = find_provider_preset(alias)
+                .unwrap_or_else(|| panic!("expected preset for alias `{alias}`"));
+            assert_eq!(preset.id, expected_id);
+            assert_eq!(preset.api_key_env, Some(expected_env));
+            assert!(!preset.is_local);
+        }
+
+        // Alternate env vars are declared for providers with multiple common env conventions.
+        assert!(find_provider_preset("gemini").unwrap().alt_api_key_envs.contains(&"GOOGLE_API_KEY"));
+        assert!(find_provider_preset("moonshot").unwrap().alt_api_key_envs.contains(&"KIMI_API_KEY"));
+        assert!(find_provider_preset("zai").unwrap().alt_api_key_envs.contains(&"ZHIPU_API_KEY"));
+        assert!(find_provider_preset("huggingface").unwrap().alt_api_key_envs.contains(&"HUGGINGFACE_HUB_TOKEN"));
+
+        // GitHub Models maps `/inference` to `/catalog/models` and parses catalog arrays.
+        assert_eq!(
+            models_url("https://models.github.ai/inference"),
+            "https://models.github.ai/catalog/models"
+        );
+        let gh_catalog = json!([
+            {
+                "id": "openai/gpt-4.1",
+                "name": "OpenAI GPT-4.1",
+                "limits": { "max_input_tokens": 1_048_576 }
+            },
+            {
+                "id": "openai/text-embedding-3-large",
+                "limits": { "max_input_tokens": 8192 }
+            }
+        ]);
+        assert!(is_models_list_payload(&gh_catalog));
+        let parsed = parse_models_response(&gh_catalog);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "openai/gpt-4.1");
+        assert_eq!(parsed[0].context_window, Some(1_048_576));
+
+        // Context windows, pricing, and idle timeouts for newly supported model families.
+        assert_eq!(infer_context_window("kimi-k2.5"), Some(262_144));
+        assert_eq!(infer_context_window("glm-4.7"), Some(200_000));
+        assert_eq!(infer_context_window("glm-5"), Some(200_000));
+        assert_eq!(infer_context_window("MiniMax-M2.5"), Some(204_800));
+        assert_eq!(infer_context_window("qwen3-coder-plus"), Some(262_144));
+        assert!(estimate_model_pricing("kimi-k2.5", false).is_some());
+        assert!(estimate_model_pricing("glm-4.7", false).is_some());
+        assert!(estimate_model_pricing("MiniMax-M2.5", false).is_some());
+        assert!(estimate_model_pricing("qwen3-coder-plus", false).is_some());
+        assert_eq!(
+            default_stream_idle_timeout("https://api.moonshot.ai/v1/chat/completions", "kimi-k2.5"),
+            Duration::from_secs(600)
+        );
+
+        // RequestOverrides Debug must redact custom header values while retaining keys.
+        let mut ov = RequestOverrides::default();
+        ov.headers
+            .insert("cf-aig-authorization".into(), "Bearer super-secret-gateway-token".into());
+        let dbg = format!("{ov:?}");
+        assert!(dbg.contains("cf-aig-authorization"), "{dbg}");
+        assert!(!dbg.contains("super-secret-gateway-token"), "{dbg}");
     }
 }

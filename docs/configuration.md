@@ -2,7 +2,7 @@
 
 Entropy loads global settings from `~/.config/entropy/config.toml` and optional per-project overrides from `<workspace>/.entropy/config.toml`.
 
-Security-sensitive settings in a repository's `.entropy/config.toml` (MCP/LSP servers, hooks, custom tools, `post_edit_check`, `done_check`, `git_checkpoints = true`, `minimal_context`, `[modes]`, `[oracle]`, `[web_search]`, `[extra_body]`, approvals/sandbox overrides, custom endpoints, or `stream_idle_timeout_secs` outside `30..=600`) are withheld until you approve the workspace with `/trust` or `--trust-workspace`.
+Security-sensitive settings in a repository's `.entropy/config.toml` (MCP/LSP servers, hooks, custom tools, `post_edit_check`, `done_check`, `git_checkpoints = true`, `minimal_context`, `[modes]`, `[oracle]`, `[web_search]`, `[extra_body]`, `[headers]`, approvals/sandbox overrides, custom endpoints, or `stream_idle_timeout_secs` outside `30..=600`) are withheld until you approve the workspace with `/trust` or `--trust-workspace`.
 
 ---
 
@@ -50,9 +50,9 @@ profile = "claude"
 | :--- | :--- | :--- |
 | **Local** (auto-probed in parallel) | `superviser` (`:8787`), `llama-server` (`:8080`), `lmstudio` (`:1234`), `ollama` (`:11434`), `omlx` (`:8000`), `unsloth` (`:8888`) | Agent Superviser local API key is read automatically. |
 | **Cloud** (native wire adapters) | `openai` (Responses API), `anthropic` (Messages API), `gemini` (`streamGenerateContent`) | Automatic prompt caching / signed thinking blocks where supported. |
-| **Cloud** (OpenAI-compatible) | `openrouter`, `deepseek`, `groq`, `xai`, `mistral`, `together`, `fireworks` | Reads standard `<PROVIDER>_API_KEY` env vars automatically. |
+| **Cloud** (OpenAI-compatible) | `openrouter`, `deepseek`, `groq`, `cerebras`, `xai`, `mistral`, `moonshot` (`kimi`), `zai` (`glm`/`zhipu`), `minimax`, `dashscope` (`qwen`), `together`, `fireworks`, `nvidia` (`nim`), `sambanova`, `deepinfra`, `nebius`, `huggingface` (`hf`), `vercel` (`ai-gateway`), `github-models`, `chutes`, `venice`, `baseten`, `ollama-cloud` | Reads standard `<PROVIDER>_API_KEY` env vars (and common aliases such as `GOOGLE_API_KEY`, `KIMI_API_KEY`, `ZHIPU_API_KEY`, `QWEN_API_KEY`, `HUGGINGFACE_HUB_TOKEN`) automatically. |
 
-Per-profile options also include `base_url`, `wire`, `api_key_env`, `context_window`, `reasoning_effort`, `first_step_effort`, `reasoning_summary`, `cache_warming` (`"off"` | `"idle"`), `stream_idle_timeout_secs`, `temperature`, `top_p`, `minimal_context`, and `[profiles.<name>.extra_body]`.
+Per-profile options also include `base_url`, `wire`, `api_key_env`, `context_window`, `reasoning_effort`, `first_step_effort`, `reasoning_summary`, `cache_warming` (`"off"` | `"idle"`), `stream_idle_timeout_secs`, `temperature`, `top_p`, `minimal_context`, `[profiles.<name>.extra_body]`, and `[profiles.<name>.headers]` (for custom gateway/proxy headers such as `cf-aig-authorization`, `OpenAI-Organization`, `anthropic-beta`, `Helicone-Auth`, `HTTP-Referer`, or `X-Title`).
 
 ---
 

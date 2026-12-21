@@ -34,6 +34,7 @@ pub(crate) fn apply_connection_to_config(
         {
             to_save.api_key = None;
             to_save.api_key_env = None;
+            to_save.headers.clear();
         }
         to_save.profile = None;
         to_save.provider = None;
@@ -56,9 +57,10 @@ pub(crate) fn apply_connection_to_config(
         to_save.base_url = None;
         to_save.wire = None;
         if endpoint_changed {
-            // Never carry an old provider's secret key or env var over to a different endpoint.
+            // Never carry an old provider's secret key, env var, or custom headers over to a different endpoint.
             to_save.api_key = None;
             to_save.api_key_env = None;
+            to_save.headers.clear();
         }
         if let Some(profile) = &conn.profile {
             to_save.profile = Some(profile.clone());

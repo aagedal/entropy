@@ -39,6 +39,26 @@ pub const PROVIDER_SECRET_ENV_VARS: &[&str] = &[
     "MISTRAL_API_KEY",
     "TOGETHER_API_KEY",
     "FIREWORKS_API_KEY",
+    "CEREBRAS_API_KEY",
+    "MOONSHOT_API_KEY",
+    "KIMI_API_KEY",
+    "ZAI_API_KEY",
+    "ZHIPU_API_KEY",
+    "MINIMAX_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "QWEN_API_KEY",
+    "NVIDIA_API_KEY",
+    "SAMBANOVA_API_KEY",
+    "DEEPINFRA_API_KEY",
+    "NEBIUS_API_KEY",
+    "HF_TOKEN",
+    "HUGGINGFACE_HUB_TOKEN",
+    "AI_GATEWAY_API_KEY",
+    "VERCEL_AI_GATEWAY_API_KEY",
+    "CHUTES_API_KEY",
+    "VENICE_API_KEY",
+    "BASETEN_API_KEY",
+    "OLLAMA_API_KEY",
     "UNSLOTH_API_KEY",
     "ENTROPY_API_KEY",
     "BRAVE_API_KEY",
@@ -91,8 +111,26 @@ pub fn collect_config_direct_secrets(cfg: &crate::config::EntropyConfig) -> Vec<
     };
 
     insert(cfg.api_key.as_deref());
+    for (header_name, header_val) in &cfg.headers {
+        if is_auth_header_name(header_name) {
+            let trimmed = header_val.trim();
+            insert(Some(trimmed));
+            if let Some(token) = strip_auth_scheme_prefix(trimmed) {
+                insert(Some(token));
+            }
+        }
+    }
     for profile in cfg.profiles.values() {
         insert(profile.api_key.as_deref());
+        for (header_name, header_val) in &profile.headers {
+            if is_auth_header_name(header_name) {
+                let trimmed = header_val.trim();
+                insert(Some(trimmed));
+                if let Some(token) = strip_auth_scheme_prefix(trimmed) {
+                    insert(Some(token));
+                }
+            }
+        }
     }
     insert(cfg.subagent.api_key.as_deref());
     insert(cfg.web_search.api_key.as_deref());
@@ -129,7 +167,7 @@ pub fn collect_config_direct_secrets(cfg: &crate::config::EntropyConfig) -> Vec<
     secrets.into_iter().collect()
 }
 
-fn is_auth_header_name(name: &str) -> bool {
+pub(crate) fn is_auth_header_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -1240,6 +1278,33 @@ mod tests {
         );
         let collected = collect_config_direct_secrets(&cfg);
         assert!(collected.iter().any(|s| s == "lsp-secret-token-abcdef"));
+    }
+
+    #[test]
+    fn collects_auth_headers_from_config_and_profiles_and_preserves_github_token_policy() {
+        let mut cfg = crate::EntropyConfig::default();
+        cfg.headers
+            .insert("cf-aig-authorization".into(), "Bearer cf-top-secret-9999".into());
+        cfg.headers.insert("X-Title".into(), "Entropy-Public-Title".into());
+        let mut prof = crate::ProfileConfig::default();
+        prof.headers
+            .insert("x-portkey-api-key".into(), "pk-prof-secret-8888".into());
+        cfg.profiles.insert("gw".into(), prof);
+
+        let collected = collect_config_direct_secrets(&cfg);
+        assert!(collected.iter().any(|s| s == "cf-top-secret-9999"), "{collected:?}");
+        assert!(collected.iter().any(|s| s == "pk-prof-secret-8888"), "{collected:?}");
+        assert!(
+            !collected.iter().any(|s| s == "Entropy-Public-Title"),
+            "{collected:?}"
+        );
+
+        // New dedicated LLM provider env vars are stripped; general dev GitHub tokens are not.
+        for var in ["CEREBRAS_API_KEY", "MOONSHOT_API_KEY", "ZAI_API_KEY", "HF_TOKEN"] {
+            assert!(PROVIDER_SECRET_ENV_VARS.contains(&var), "missing {var}");
+        }
+        assert!(!PROVIDER_SECRET_ENV_VARS.contains(&"GITHUB_TOKEN"));
+        assert!(!PROVIDER_SECRET_ENV_VARS.contains(&"GH_TOKEN"));
     }
 
     #[test]

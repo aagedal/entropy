@@ -91,6 +91,10 @@ pub struct ProfileConfig {
     /// Optional provider-specific extra top-level JSON request fields (e.g. `top_k`, `min_p`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_body: BTreeMap<String, Value>,
+    /// Optional custom HTTP headers sent on outgoing model API requests (e.g.
+    /// `OpenAI-Organization`, `anthropic-beta`, `cf-aig-authorization`, `HTTP-Referer`, `X-Title`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
     /// Optional per-profile minimal context (bash-only) override (`true` / `false`).
     /// Overrides top-level `minimal_context` when this profile is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -260,6 +264,7 @@ impl std::fmt::Debug for ProfileConfig {
             .field("temperature", &self.temperature)
             .field("top_p", &self.top_p)
             .field("extra_body", &self.extra_body)
+            .field("header_keys", &self.headers.keys().collect::<Vec<_>>())
             .field("minimal_context", &self.minimal_context)
             .finish()
     }
@@ -990,6 +995,9 @@ pub struct EntropyConfig {
     /// Optional provider-specific extra top-level JSON request fields (`[extra_body]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_body: BTreeMap<String, Value>,
+    /// Optional custom HTTP headers sent on outgoing model API requests (`[headers]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for SubagentConfig {
@@ -1100,6 +1108,7 @@ impl std::fmt::Debug for EntropyConfig {
             hooks,
             subagent,
             extra_body,
+            headers,
         } = self;
         f.debug_struct("EntropyConfig")
             .field("profile", profile)
@@ -1151,6 +1160,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("hooks", hooks)
             .field("subagent", subagent)
             .field("extra_body", extra_body)
+            .field("header_keys", &headers.keys().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -1641,6 +1651,10 @@ impl EntropyConfig {
                 self.extra_body.len()
             ));
         }
+        if !self.headers.is_empty() {
+            let keys: Vec<&str> = self.headers.keys().map(String::as_str).collect();
+            sensitive.push(format!("[headers] (keys=[{}])", keys.join(", ")));
+        }
         if let Some(secs) = self.post_edit_check_timeout_secs {
             if (1..=120).contains(&secs) {
                 safe.post_edit_check_timeout_secs = Some(secs);
@@ -1788,6 +1802,10 @@ impl EntropyConfig {
             }
             if let Some(e) = prof.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 details.push(format!("api_key_env={e}"));
+            }
+            if !prof.headers.is_empty() {
+                let keys: Vec<&str> = prof.headers.keys().map(String::as_str).collect();
+                details.push(format!("headers=[{}]", keys.join(", ")));
             }
             if prof.minimal_context == Some(true) {
                 details.push("minimal_context=true".into());
@@ -2294,6 +2312,7 @@ impl EntropyConfig {
             self.temperature = None;
             self.top_p = None;
             self.extra_body.clear();
+            self.headers.clear();
         }
         if other_profile.is_some() {
             self.profile = other_profile;
@@ -2345,6 +2364,9 @@ impl EntropyConfig {
         }
         for (k, v) in other.extra_body {
             self.extra_body.insert(k, v);
+        }
+        for (k, v) in other.headers {
+            self.headers.insert(k, v);
         }
         if other.persistent_shell.is_some() {
             self.persistent_shell = other.persistent_shell;
@@ -2649,6 +2671,7 @@ impl EntropyConfig {
             temperature: self.temperature,
             top_p: self.top_p,
             extra_body: self.extra_body.clone(),
+            headers: self.headers.clone(),
         }
     }
 
@@ -2998,13 +3021,11 @@ fn apply_preset(out: &mut ResolvedEndpointConfig, preset: &crate::models::Provid
     // never leak across providers.
     out.api_key = None;
     out.api_key_env = None;
-    if let Some(env_name) = preset.api_key_env {
+    if let Some((env_name, val)) = preset.resolve_api_key_from_env() {
         out.api_key_env = Some(env_name.to_string());
-        if let Ok(val) = std::env::var(env_name)
-            && !val.trim().is_empty()
-        {
-            out.api_key = Some(val.trim().to_string());
-        }
+        out.api_key = Some(val);
+    } else if let Some(env_name) = preset.api_key_env {
+        out.api_key_env = Some(env_name.to_string());
     }
     if let Some(default_model) = preset.default_model {
         out.model = Some(default_model.to_string());
@@ -3061,6 +3082,7 @@ fn apply_profile(out: &mut ResolvedEndpointConfig, prof: &ProfileConfig, name: &
         temperature: prof.temperature,
         top_p: prof.top_p,
         extra_body: prof.extra_body.clone(),
+        headers: prof.headers.clone(),
     });
     out.label = Some(match &out.label {
         Some(provider_label) => format!("{name} ({provider_label})"),
@@ -4453,5 +4475,59 @@ disabled = true
             .iter()
             .any(|s| s.contains("subagent.max_depth")));
         assert!(format!("{:?}", sensitive_proj.subagent).contains("max_depth: Some(2)"));
+    }
+
+    #[test]
+    fn custom_headers_parse_merge_redact_in_debug_and_require_workspace_trust() {
+        let toml_src = r#"
+[headers]
+X-Tenant = "acme"
+
+[profiles.gateway]
+provider = "openrouter"
+model = "anthropic/claude-sonnet-4.5"
+
+[profiles.gateway.headers]
+cf-aig-authorization = "Bearer secret-cf-token-12345"
+X-Title = "My Custom App"
+"#;
+        let cfg: EntropyConfig = toml::from_str(toml_src).expect("parse headers config");
+        let resolved = cfg.resolve_endpoint(Some("gateway"), None);
+        assert_eq!(
+            resolved
+                .request_overrides
+                .headers
+                .get("cf-aig-authorization")
+                .map(String::as_str),
+            Some("Bearer secret-cf-token-12345")
+        );
+        assert_eq!(
+            resolved
+                .request_overrides
+                .headers
+                .get("X-Title")
+                .map(String::as_str),
+            Some("My Custom App")
+        );
+
+        // Debug output must redact header values while keeping keys visible.
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(cfg_dbg.contains("cf-aig-authorization"), "{cfg_dbg}");
+        assert!(!cfg_dbg.contains("secret-cf-token-12345"), "{cfg_dbg}");
+        let resolved_dbg = format!("{resolved:?}");
+        assert!(!resolved_dbg.contains("secret-cf-token-12345"), "{resolved_dbg}");
+
+        // Project-local `[headers]` and `[profiles.*.headers]` must require workspace trust
+        // and never leak header values in trust prompts.
+        let split = cfg.split_safe_and_sensitive();
+        assert!(split.has_sensitive());
+        assert!(split.safe.headers.is_empty());
+        let joined = split.sensitive_items.join("\n");
+        assert!(joined.contains("[headers] (keys=[X-Tenant])"), "{joined}");
+        assert!(
+            joined.contains("headers=[X-Title, cf-aig-authorization]"),
+            "{joined}"
+        );
+        assert!(!joined.contains("secret-cf-token-12345"), "{joined}");
     }
 }
