@@ -946,6 +946,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                     .first()
                     .map(|f| f.path.as_path())
                     .ok_or_else(|| anyhow::anyhow!("workspace has no root folder"))?;
+                let resume_path_rules = caps.rules.path_boundary_rules();
                 let wt = tokio::select! {
                     biased;
                     _ = wait_cancelled(&mut parent_cancel) => {
@@ -954,12 +955,15 @@ async fn run_subagent_loop_with_capabilities_inner(
                     _ = wait_cancelled(&mut subagent_cancel) => {
                         return Ok(Err("Stopped by user.".to_string()));
                     }
-                    res = EphemeralWorktree::create(main_folder, &req.id) => res?,
+                    res = EphemeralWorktree::create_with_rules(
+                        main_folder,
+                        &req.id,
+                        &resume_path_rules,
+                    ) => res?,
                 };
                 // When resuming a previous `worktree` sub-agent, re-apply its saved patch into the
                 // fresh worktree so prior edits remain present on disk, enforcing subdirectory
                 // containment and configured workspace path boundary rules.
-                let resume_path_rules = caps.rules.path_boundary_rules();
                 if let Some(patch_file) = prior_patch_path.as_deref()
                     && let Err(err) = crate::git::apply_patch_file_with_rules(
                         &wt.workspace_path,

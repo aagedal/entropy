@@ -3363,9 +3363,9 @@ async fn authorize_call(
     provider_needs_approval: Option<bool>,
     stopped: &mut watch::Receiver<bool>,
 ) -> Result<crate::approval::ApprovalOrigin, String> {
-    let session_prefixes = sessions.session_allowed_prefixes();
-    let session_tools = sessions.session_allowed_tools();
-    let session_auto = sessions.is_auto_allow_session();
+    let session_prefixes = sessions.session_allowed_prefixes_for_chat(chat_id);
+    let session_tools = sessions.session_allowed_tools_for_chat(chat_id);
+    let session_auto = sessions.is_auto_allow_session_for_chat(chat_id);
 
     match cfg.approval_rules.evaluate(
         &call.name,

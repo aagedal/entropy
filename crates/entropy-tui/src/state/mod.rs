@@ -2526,13 +2526,10 @@ impl AppState {
         }
 
         let has_existing_messages = !initial_chat.messages.is_empty();
-        let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
-        let lsp_manager = if lsp_auto || !config.lsp.is_empty() {
-            let mgr = LspManager::new(&workspace_root, config.lsp.clone(), lsp_auto);
-            mgr.is_active().then(|| Arc::new(mgr))
-        } else {
-            None
-        };
+        // Workspace starts untrusted (`NoProjectConfig`, `cli_trust_workspace = false`);
+        // `rebuild_lsp_manager()` enables LSP once workspace trust is applied via
+        // `with_workspace_trust`, `with_cli_launch_flags`, or `/trust`.
+        let lsp_manager = None;
 
         let mut state = Self {
             workspace_root,
@@ -2736,6 +2733,7 @@ impl AppState {
     ) -> Self {
         self.cli_overrides = cli_overrides;
         self.cli_trust_workspace = cli_trust_workspace;
+        self.rebuild_lsp_manager();
         self
     }
 
@@ -2744,8 +2742,26 @@ impl AppState {
             || matches!(self.workspace_trust, WorkspaceTrustStatus::Trusted { .. })
     }
 
+    /// Rebuilds `lsp_manager` from the active config and workspace trust state.
+    /// Language servers (`rust-analyzer`, `typescript-language-server`, etc.) execute repo-controlled
+    /// build scripts/plugins unsandboxed on the host, so automatic LSP activation requires explicit
+    /// workspace trust (mirroring `post_edit_check = "auto"`).
+    pub(crate) fn rebuild_lsp_manager(&mut self) {
+        if !self.is_workspace_trusted() {
+            self.lsp_manager = None;
+            return;
+        }
+        let lsp_auto = entropy::is_lsp_post_edit_mode(self.post_edit_check.as_deref());
+        self.lsp_manager = if lsp_auto || !self.config.lsp.is_empty() {
+            let mgr = LspManager::new(&self.workspace_root, self.config.lsp.clone(), lsp_auto);
+            mgr.is_active().then(|| Arc::new(mgr))
+        } else {
+            None
+        };
+    }
+
     pub fn effective_approvals(&self) -> ApprovalPolicy {
-        if self.sessions.is_auto_allow_session() {
+        if self.sessions.is_auto_allow_session_for_chat(&self.chat.id) {
             ApprovalPolicy::Never
         } else {
             self.approvals
@@ -2817,6 +2833,7 @@ impl AppState {
             self.pending_trust = pending;
             self.overlay = Some(Overlay::TrustWorkspace);
         }
+        self.rebuild_lsp_manager();
         self
     }
 
@@ -3968,8 +3985,9 @@ impl AppState {
             .post_edit_check
             .clone()
             .filter(|s| !s.trim().is_empty());
+        let new_ws_trusted = matches!(loaded.trust, WorkspaceTrustStatus::Trusted { .. });
         let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
-        let lsp_manager = if lsp_auto || !new_config.lsp.is_empty() {
+        let lsp_manager = if new_ws_trusted && (lsp_auto || !new_config.lsp.is_empty()) {
             let mgr = LspManager::new(&self.workspace_root, new_config.lsp.clone(), lsp_auto);
             mgr.is_active().then(|| Arc::new(mgr))
         } else {

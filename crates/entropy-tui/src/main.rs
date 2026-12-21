@@ -625,6 +625,7 @@ async fn main() -> anyhow::Result<()> {
         let workspace_trusted = cli.trust_workspace
             || matches!(loaded.trust, entropy::WorkspaceTrustStatus::Trusted { .. });
         rules.allow_trusted_verify = workspace_trusted || sandbox != SandboxMode::Off;
+        rules.sandbox_enforces_path_rules = sandbox != SandboxMode::Off;
         if minimal_active {
             rules.default_deny_dangerous = true;
             rules.ask_on_recursive_rm = true;
@@ -1225,6 +1226,7 @@ pub(crate) fn build_turn_config_with_host(
 
     let mut effective_rules = config.permissions.clone();
     effective_rules.allow_trusted_verify = host.workspace_trusted || sandbox.is_enabled();
+    effective_rules.sandbox_enforces_path_rules = sandbox.is_enabled();
     if minimal_context {
         effective_rules.default_deny_dangerous = true;
         effective_rules.ask_on_recursive_rm = true;
@@ -1852,10 +1854,11 @@ async fn tui_event_loop<W: io::Write>(
     }
     {
         let root = state.workspace_root.clone();
+        let path_rules = state.config.permissions.path_boundary_rules();
         let ws_seq = state.workspace_seq;
         let tx = tx.clone();
         tokio::task::spawn_blocking(move || {
-            let indexed = files::index_workspace_files(&root);
+            let indexed = files::index_workspace_files_with_rules(&root, &path_rules);
             let _ = tx.send(TuiEvent::FilesIndexed {
                 seq: ws_seq,
                 files: indexed,
@@ -2312,9 +2315,10 @@ async fn tui_event_loop<W: io::Write>(
                         let ws_seq = state.workspace_seq;
                         spawn_git_probe(&state.workspace_root, ws_seq, &tx);
                         let root = state.workspace_root.clone();
+                        let path_rules = state.config.permissions.path_boundary_rules();
                         let tx_idx = tx.clone();
                         tokio::task::spawn_blocking(move || {
-                            let indexed = files::index_workspace_files(&root);
+                            let indexed = files::index_workspace_files_with_rules(&root, &path_rules);
                             let _ = tx_idx.send(TuiEvent::FilesIndexed {
                                 seq: ws_seq,
                                 files: indexed,
@@ -2453,6 +2457,25 @@ async fn tui_event_loop<W: io::Write>(
     }
     state.sessions.stop_all();
     Ok(())
+}
+
+/// Builds a [`entropy::SecretMasker`] covering provider env vars, config secret env vars,
+/// direct config secrets, and the active endpoint's API key (for one-shot helpers like `/commit`
+/// and `/pr`).
+pub(crate) fn build_secret_masker(
+    config: &EntropyConfig,
+    endpoint: &entropy::ModelEndpoint,
+) -> entropy::SecretMasker {
+    let extra_env = entropy::collect_config_secret_env_vars(config);
+    let direct_owned = entropy::collect_config_direct_secrets(config);
+    let mut direct_refs: Vec<(&str, &str)> = direct_owned
+        .iter()
+        .map(|s| ("CONFIG_SECRET", s.as_str()))
+        .collect();
+    if !endpoint.api_key.trim().is_empty() {
+        direct_refs.push(("API_KEY", endpoint.api_key.as_str()));
+    }
+    entropy::SecretMasker::from_provider_env(&extra_env, &direct_refs)
 }
 
 /// Computes the exclusive upper message index safe to flush to native scrollback in `--inline`

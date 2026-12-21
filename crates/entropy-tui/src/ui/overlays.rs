@@ -3443,7 +3443,9 @@ fn draw_status_overlay(
             let approval_str = match state.effective_approvals() {
                 entropy::ApprovalPolicy::Commands => "commands (ask shell; auto-allow safe reads)",
                 entropy::ApprovalPolicy::Everything => "everything (ask edits + shell)",
-                entropy::ApprovalPolicy::Never if state.sessions.is_auto_allow_session() => {
+                entropy::ApprovalPolicy::Never
+                    if state.sessions.is_auto_allow_session_for_chat(&state.chat.id) =>
+                {
                     "auto-allow for session"
                 }
                 entropy::ApprovalPolicy::Never => "never (auto-run; denylist active)",
@@ -3530,7 +3532,9 @@ fn draw_status_overlay(
                 },
                 "config.toml: [permissions].deny_commands ([e])",
             ));
-            let sess_prefixes = state.sessions.session_allowed_prefixes();
+            let sess_prefixes = state
+                .sessions
+                .session_allowed_prefixes_for_chat(&state.chat.id);
             if !sess_prefixes.is_empty() {
                 lines.push(kv_hint(
                     "Session prefixes",

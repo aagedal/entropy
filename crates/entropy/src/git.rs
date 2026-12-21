@@ -126,6 +126,18 @@ const MAX_WORKTREE_INCLUDE_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 ///   synced (preventing untracked non-ignored files from leaking into worktree patches).
 /// - Caps file count, single-file size, and total copied bytes to avoid hangs or disk bloat.
 pub(crate) fn sync_worktree_includes_sync(repo_root: &Path, worktree_root: &Path) -> usize {
+    sync_worktree_includes_sync_with_rules(
+        repo_root,
+        worktree_root,
+        &crate::path_rules::PathBoundaryRules::default(),
+    )
+}
+
+pub(crate) fn sync_worktree_includes_sync_with_rules(
+    repo_root: &Path,
+    worktree_root: &Path,
+    path_rules: &crate::path_rules::PathBoundaryRules,
+) -> usize {
     use std::collections::HashSet;
     use std::io::Read as _;
 
@@ -225,6 +237,11 @@ pub(crate) fn sync_worktree_includes_sync(repo_root: &Path, worktree_root: &Path
             continue;
         };
         if rel == Path::new(WORKTREE_INCLUDE_FILE) {
+            continue;
+        }
+        if !path_rules.hidden_paths.is_empty()
+            && path_rules.is_hidden(path, std::slice::from_ref(&canon_repo))
+        {
             continue;
         }
         if !matcher.matched_path_or_any_parents(rel, false).is_ignore() {
@@ -403,15 +420,26 @@ fn copy_regular_file_bounded_no_follow(
     max_bytes: u64,
 ) -> Option<u64> {
     use std::io::Read as _;
-    let src_file = crate::fs_util::open_regular_file_nonblocking(canon_src, true).ok()?;
+    let (src_file, src_meta) =
+        crate::fs_util::open_regular_file_nonblocking_with_meta(canon_src, true).ok()?;
     let mut dst_opts = std::fs::OpenOptions::new();
     dst_opts.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
+    let src_mode = {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mode = src_meta.permissions().mode() & 0o777;
+        dst_opts.mode(mode);
         dst_opts.custom_flags(libc::O_NOFOLLOW);
-    }
+        mode
+    };
+    #[cfg(not(unix))]
+    let _ = src_meta;
     let mut dst_file = dst_opts.open(dst).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = dst_file.set_permissions(std::fs::Permissions::from_mode(src_mode));
+    }
     let mut limited = src_file.take(max_bytes.saturating_add(1));
     match std::io::copy(&mut limited, &mut dst_file) {
         Ok(n) if n <= max_bytes => Some(n),
@@ -529,6 +557,21 @@ pub async fn repo_root_for(dir: &Path) -> Option<PathBuf> {
 impl EphemeralWorktree {
     /// Creates a detached worktree at `HEAD` for `repo_dir`.
     pub async fn create(repo_dir: &Path, id: &str) -> anyhow::Result<Self> {
+        Self::create_with_rules(
+            repo_dir,
+            id,
+            &crate::path_rules::PathBoundaryRules::default(),
+        )
+        .await
+    }
+
+    /// Creates a detached worktree at `HEAD` for `repo_dir` while excluding `path_rules.hidden_paths`
+    /// from `.worktreeinclude` syncing.
+    pub async fn create_with_rules(
+        repo_dir: &Path,
+        id: &str,
+        path_rules: &crate::path_rules::PathBoundaryRules,
+    ) -> anyhow::Result<Self> {
         let top = run_cmd(
             "git",
             &["rev-parse", "--show-toplevel"],
@@ -628,8 +671,11 @@ impl EphemeralWorktree {
         {
             let rr = repo_root.clone();
             let wt = canonical.clone();
-            let _ = tokio::task::spawn_blocking(move || sync_worktree_includes_sync(&rr, &wt))
-                .await;
+            let rules = path_rules.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                sync_worktree_includes_sync_with_rules(&rr, &wt, &rules)
+            })
+            .await;
         }
         let workspace_path = if rel_subdir.as_os_str().is_empty() {
             canonical.clone()
@@ -2439,7 +2485,33 @@ pub async fn generate_commit_message_for_scope(
     root: &Path,
     staged_only: bool,
 ) -> anyhow::Result<String> {
-    let summary = working_diff_summary(root, MAX_DIFF_CHARS, staged_only).await?;
+    generate_commit_message_for_scope_with_rules(
+        endpoint,
+        root,
+        staged_only,
+        &crate::path_rules::PathBoundaryRules::default(),
+        None,
+    )
+    .await
+}
+
+/// Like [`generate_commit_message_for_scope`], stripping `path_rules.hidden_paths` and applying
+/// optional [`crate::secrets::SecretMasker`] before sending any diff context to `endpoint`.
+pub async fn generate_commit_message_for_scope_with_rules(
+    endpoint: &ModelEndpoint,
+    root: &Path,
+    staged_only: bool,
+    path_rules: &crate::path_rules::PathBoundaryRules,
+    masker: Option<&crate::secrets::SecretMasker>,
+) -> anyhow::Result<String> {
+    let summary = working_diff_summary_with_rules(
+        root,
+        MAX_DIFF_CHARS,
+        staged_only,
+        path_rules,
+        masker,
+    )
+    .await?;
     let system = "Write a single concise Git commit message subject line (max 72 characters, imperative mood, no trailing period, no quotes, no markdown fences) describing these changes. Return only the commit message line.";
     let raw = complete_short(endpoint, system, &summary, 96).await?;
     let cleaned = clean_single_line(&raw);
@@ -2452,7 +2524,36 @@ pub async fn generate_commit_message_for_scope(
 /// Drafts a PR title and bullet-point summary from branch commits and diff stat (using `endpoint`
 /// when available, otherwise falling back deterministically to the commit log).
 pub async fn generate_pr_draft(endpoint: Option<&ModelEndpoint>, root: &Path) -> PrDraft {
-    let (commits, stat) = branch_summary(root).await;
+    generate_pr_draft_with_rules(
+        endpoint,
+        root,
+        &crate::path_rules::PathBoundaryRules::default(),
+        None,
+    )
+    .await
+}
+
+/// Like [`generate_pr_draft`], stripping `path_rules.hidden_paths` and applying optional
+/// [`crate::secrets::SecretMasker`] before sending branch metadata to `endpoint`.
+pub async fn generate_pr_draft_with_rules(
+    endpoint: Option<&ModelEndpoint>,
+    root: &Path,
+    path_rules: &crate::path_rules::PathBoundaryRules,
+    masker: Option<&crate::secrets::SecretMasker>,
+) -> PrDraft {
+    let (commits, raw_stat) = branch_summary(root).await;
+    let ws_prefix = if path_rules.hidden_paths.is_empty() {
+        None
+    } else {
+        repo_root_for(root)
+            .await
+            .and_then(|rr| workspace_repo_rel_prefix(root, &rr))
+    };
+    let stat = if path_rules.hidden_paths.is_empty() {
+        raw_stat
+    } else {
+        filter_git_stat_hidden_paths(&raw_stat, path_rules, ws_prefix.as_deref())
+    };
     let fallback_title = commits
         .first()
         .cloned()
@@ -2474,7 +2575,7 @@ pub async fn generate_pr_draft(endpoint: Option<&ModelEndpoint>, root: &Path) ->
         };
     };
 
-    let prompt = format!(
+    let raw_prompt = format!(
         "Commits on this branch:\n{}\n\nDiff stat:\n{}",
         if commits.is_empty() {
             "(no commits listed)".into()
@@ -2483,6 +2584,10 @@ pub async fn generate_pr_draft(endpoint: Option<&ModelEndpoint>, root: &Path) ->
         },
         truncate_chars(&stat, 3_000)
     );
+    let prompt = match masker {
+        Some(m) => m.mask(&raw_prompt).into_owned(),
+        None => raw_prompt,
+    };
     let system = "Draft a GitHub pull request title and concise bullet-point summary from these commits and diff stat. Respond in exactly this format:\nTITLE: <concise title under 72 chars>\nBODY:\n- <bullet 1>\n- <bullet 2>";
     let Ok(raw) = complete_short(endpoint, system, &prompt, 260).await else {
         return PrDraft {
@@ -2493,10 +2598,52 @@ pub async fn generate_pr_draft(endpoint: Option<&ModelEndpoint>, root: &Path) ->
     parse_pr_draft(&raw, &fallback_title, &fallback_body)
 }
 
-async fn working_diff_summary(
+fn filter_status_lines_hidden_paths(
+    lines: &str,
+    path_rules: &crate::path_rules::PathBoundaryRules,
+    ws_prefix: Option<&str>,
+) -> String {
+    if path_rules.hidden_paths.is_empty() {
+        return lines.to_string();
+    }
+    let kept: Vec<&str> = lines
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            // Handles both `git status --short` (`XY path` / `XY old -> new`) and
+            // `git diff --name-status` (`M\tpath` / `R100\told\tnew`).
+            let paths_part = if let Some((_, rest)) = trimmed.split_once('\t') {
+                rest
+            } else if trimmed.len() > 3 && trimmed.as_bytes()[2] == b' ' {
+                trimmed[3..].trim()
+            } else {
+                trimmed.split_once(' ').map_or(trimmed, |(_, r)| r.trim())
+            };
+            !paths_part
+                .split('\t')
+                .flat_map(|seg| seg.split(" -> "))
+                .any(|p| {
+                    let clean = crate::subagent::unescape_git_diff_path(p.trim());
+                    is_hidden_git_rel_path(&clean, path_rules, ws_prefix)
+                })
+        })
+        .collect();
+    if kept.is_empty() {
+        "(hidden paths omitted)".to_string()
+    } else {
+        kept.join("\n")
+    }
+}
+
+async fn working_diff_summary_with_rules(
     root: &Path,
     max_chars: usize,
     staged_only: bool,
+    path_rules: &crate::path_rules::PathBoundaryRules,
+    masker: Option<&crate::secrets::SecretMasker>,
 ) -> anyhow::Result<String> {
     let (short_txt, diff) = if staged_only {
         let staged_names = run_cmd(
@@ -2585,12 +2732,30 @@ async fn working_diff_summary(
         };
         (short_txt, diff)
     };
-    let combined = if diff.is_empty() {
-        format!("Changed files:\n{short_txt}")
+    let ws_prefix = if path_rules.hidden_paths.is_empty() {
+        None
     } else {
-        format!("Changed files:\n{short_txt}\n\nDiff:\n{diff}")
+        repo_root_for(root)
+            .await
+            .and_then(|rr| workspace_repo_rel_prefix(root, &rr))
     };
-    Ok(truncate_chars(&combined, max_chars))
+    let filtered_short =
+        filter_status_lines_hidden_paths(&short_txt, path_rules, ws_prefix.as_deref());
+    let filtered_diff = if path_rules.hidden_paths.is_empty() || diff.is_empty() {
+        diff
+    } else {
+        filter_git_diff_hidden_paths_with_prefix(&diff, path_rules, ws_prefix.as_deref())
+    };
+    let combined = if filtered_diff.trim().is_empty() {
+        format!("Changed files:\n{filtered_short}")
+    } else {
+        format!("Changed files:\n{filtered_short}\n\nDiff:\n{filtered_diff}")
+    };
+    let masked = match masker {
+        Some(m) => m.mask(&combined).into_owned(),
+        None => combined,
+    };
+    Ok(truncate_chars(&masked, max_chars))
 }
 
 async fn branch_summary(root: &Path) -> (Vec<String>, String) {

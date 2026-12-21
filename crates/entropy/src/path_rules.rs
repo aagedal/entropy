@@ -391,20 +391,20 @@ fn matching_rule_for_roots<'a, P: AsRef<Path>>(
 pub(crate) fn seatbelt_regex_for_rule(root_posix: &str, rule: &str) -> Option<String> {
     let norm = normalize_path_rule(rule)?;
     let root = root_posix.trim_end_matches('/');
-    let root_esc = escape_posix_ere(root);
+    let root_re = literal_to_ci_ere(root);
     let body = if let Some(dir_rule) = norm.strip_suffix('/') {
         let dir_re = glob_to_ci_ere(dir_rule);
         if !dir_rule.contains('/') && !dir_rule.contains(['*', '?']) {
-            format!("^({root_esc})(/.*)?/{dir_re}(/.*)?$")
+            format!("^({root_re})(/.*)?/{dir_re}(/.*)?$")
         } else {
-            format!("^{root_esc}/{dir_re}(/.*)?$")
+            format!("^{root_re}/{dir_re}(/.*)?$")
         }
     } else if !norm.contains('/') {
         let base_re = glob_to_ci_ere(&norm);
-        format!("^{root_esc}(/.*)?/{base_re}$")
+        format!("^{root_re}(/.*)?/{base_re}$")
     } else {
         let full_re = glob_to_ci_ere(&norm);
-        format!("^{root_esc}/{full_re}$")
+        format!("^{root_re}/{full_re}$")
     };
     Some(body)
 }
@@ -413,20 +413,31 @@ pub(crate) fn seatbelt_regex_for_rule(root_posix: &str, rule: &str) -> Option<St
 /// into an APFS-safe case-insensitive POSIX ERE regex matching that exact path.
 pub(crate) fn seatbelt_exact_ci_regex(root_posix: &str, rel_posix: &str) -> String {
     let root = root_posix.trim_end_matches('/');
-    let root_esc = escape_posix_ere(root);
-    let rel_re = glob_to_ci_ere(rel_posix);
-    format!("^{root_esc}/{rel_re}$")
+    let root_re = literal_to_ci_ere(root);
+    let rel_re = literal_to_ci_ere(rel_posix);
+    format!("^{root_re}/{rel_re}$")
 }
 
-fn escape_posix_ere(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+/// Converts a literal path segment/prefix into an APFS-safe case-insensitive POSIX ERE,
+/// escaping all regex metacharacters (including `*` and `?`) and matching ASCII letters
+/// case-insensitively (`[aA]`).
+fn literal_to_ci_ere(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
     for ch in raw.chars() {
-        match ch {
-            '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\' => {
-                out.push('\\');
-                out.push(ch);
+        if ch.is_ascii_alphabetic() {
+            out.push('[');
+            out.push(ch.to_ascii_lowercase());
+            out.push(ch.to_ascii_uppercase());
+            out.push(']');
+        } else {
+            match ch {
+                '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+                | '\\' => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                _ => out.push(ch),
             }
-            _ => out.push(ch),
         }
     }
     out
@@ -440,10 +451,11 @@ fn glob_to_ci_ere(glob: &str) -> String {
         let ch = chars[i];
         if ch == '*' {
             if i + 1 < chars.len() && chars[i + 1] == '*' {
+                let start = i;
                 while i < chars.len() && chars[i] == '*' {
                     i += 1;
                 }
-                if i < chars.len() && chars[i] == '/' {
+                if (start == 0 || chars[start - 1] == '/') && i < chars.len() && chars[i] == '/' {
                     out.push_str("(.*/)?");
                     i += 1;
                 } else {
@@ -562,12 +574,16 @@ mod tests {
 
     #[test]
     fn seatbelt_regex_compiles_for_hidden_and_protected_patterns() {
-        let r1 = seatbelt_regex_for_rule("/Users/me/proj", ".env.*").unwrap();
-        let r2 = seatbelt_regex_for_rule("/Users/me/proj", ".github/workflows/").unwrap();
-        let r3 = seatbelt_regex_for_rule("/Users/me/proj", "secrets/").unwrap();
+        let r1 = seatbelt_regex_for_rule("/Users/first.last/proj", ".env.*").unwrap();
+        let r2 = seatbelt_regex_for_rule("/Users/first.last/proj", ".github/workflows/").unwrap();
+        let r3 = seatbelt_regex_for_rule("/Users/first.last/proj", "secrets/").unwrap();
         assert!(r1.contains("\\.[eE][nN][vV]\\.[^/]*$"), "{r1}");
+        assert!(r1.contains("[fF][iI][rR][sS][tT]\\.[lL][aA][sS][tT]"), "{r1}");
         assert!(r2.contains("\\.[gG][iI][tT][hH][uU][bB]"), "{r2}");
         assert!(r3.contains("[sS][eE][cC][rR][eE][tT][sS]"), "{r3}");
+        // Non-segment `a**/b` must require `/` rather than matching `ab`.
+        let r4 = seatbelt_regex_for_rule("/tmp/ws", "a**/b").unwrap();
+        assert!(r4.contains("[aA].*/[bB]$"), "{r4}");
     }
 
     #[test]

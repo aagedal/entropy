@@ -1639,6 +1639,15 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
     if val.contains('\0') || val.contains('\n') || val.contains('\r') {
         return false;
     }
+    // Never persist provider/service credentials into shell command lines (`-c "export ..."`),
+    // which would expose them via `ps` / `/proc/<pid>/cmdline` and re-inject stripped secrets.
+    if crate::sandbox::is_sensitive_sandbox_env_var(key)
+        || crate::secrets::PROVIDER_SECRET_ENV_VARS
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(key))
+    {
+        return false;
+    }
     // Explicitly allow common harmless developer runtime/logging env vars while keeping loader,
     // compiler-override, credential, and PATH hijacking variables blocked below.
     if matches!(
@@ -3918,6 +3927,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistent_shell_never_persists_credential_env_vars() {
+        for secret in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "STRIPE_SECRET_KEY",
+            "GITHUB_TOKEN",
+            "DATABASE_URL",
+            "PGPASSWORD",
+            "MY_SERVICE_API_KEY",
+            "DB_PASSWORD",
+        ] {
+            assert!(
+                !is_trackable_persistent_env(secret, "supersecretvalue"),
+                "expected `{secret}` to be excluded from persistent shell env"
+            );
+        }
+        assert!(is_trackable_persistent_env("MY_APP_MODE", "development"));
+        assert!(is_trackable_persistent_env("RUST_LOG", "debug"));
     }
 }
 

@@ -312,7 +312,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         .unwrap_or("workspace")
         .to_string();
     let project_id = chat.project.clone();
-    let lsp = if minimal_context {
+    let lsp = if minimal_context || !workspace_trusted {
         None
     } else {
         let lsp_auto = entropy::is_lsp_post_edit_mode(config.post_edit_check.as_deref());

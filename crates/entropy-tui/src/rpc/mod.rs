@@ -277,7 +277,7 @@ where
     };
     let mut mcp_pending: Option<Arc<entropy::PendingMcpProvider>> = None;
     let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
-    let lsp_manager = if initial_minimal {
+    let lsp_manager = if initial_minimal || !cfg.workspace_trusted {
         None
     } else if lsp_auto || !cfg.config.lsp.is_empty() {
         let mgr = LspManager::new(&cfg.workspace_root, cfg.config.lsp.clone(), lsp_auto);
@@ -422,7 +422,7 @@ where
             "context_window": cfg.connection.context_window,
             "mode": if initial_minimal { "minimal" } else if plan_mode { "plan" } else { "build" },
             "minimal_context": initial_minimal,
-            "approvals": approval_policy_label(if sessions.is_auto_allow_session() { ApprovalPolicy::Never } else { cfg.approvals }),
+            "approvals": approval_policy_label(if sessions.is_auto_allow_session_for_chat(&chat.id) { ApprovalPolicy::Never } else { cfg.approvals }),
             "sandbox": cfg.sandbox.config_value(),
             "think": cfg.connection.reasoning_effort.config_value(),
             "mcp_servers": mcp_manager.as_ref().map_or(0, |m| m.statuses().len()),
@@ -824,7 +824,7 @@ where
                                 "context_window": cfg.connection.context_window,
                                 "mode": if minimal_context { "minimal" } else if plan_mode { "plan" } else { "build" },
                                 "minimal_context": minimal_context,
-                                "approvals": approval_policy_label(if sessions.is_auto_allow_session() { ApprovalPolicy::Never } else { cfg.approvals }),
+                                "approvals": approval_policy_label(if sessions.is_auto_allow_session_for_chat(&chat.id) { ApprovalPolicy::Never } else { cfg.approvals }),
                                 "sandbox": cfg.sandbox.config_value(),
                                 "think": cfg.connection.reasoning_effort.config_value(),
                                 "mcp_servers": mcp_manager.as_ref().map_or(0, |m| m.statuses().len()),
@@ -940,7 +940,7 @@ where
                                 "mode": if minimal_context { "minimal" } else if plan_mode { "plan" } else { "build" },
                                 "minimal_context": minimal_context,
                                 "goal": chat.goal,
-                                "approvals": approval_policy_label(if sessions.is_auto_allow_session() { ApprovalPolicy::Never } else { cfg.approvals }),
+                                "approvals": approval_policy_label(if sessions.is_auto_allow_session_for_chat(&chat.id) { ApprovalPolicy::Never } else { cfg.approvals }),
                                 "sandbox": cfg.sandbox.config_value(),
                             }),
                         )

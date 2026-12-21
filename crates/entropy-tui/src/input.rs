@@ -3939,6 +3939,7 @@ pub(crate) fn dispatch_action(
             let mut sub_rules = state.config.permissions.clone();
             sub_rules.allow_trusted_verify =
                 state.is_workspace_trusted() || state.sandbox.is_enabled();
+            sub_rules.sandbox_enforces_path_rules = state.sandbox.is_enabled();
             let sub_caps = entropy::SubagentCapabilities {
                 runner,
                 sandbox: state.sandbox,
@@ -4080,6 +4081,10 @@ pub(crate) fn dispatch_action(
             let root = state.workspace_root.clone();
             let ws_seq = state.workspace_seq;
             let endpoint = state.connection.is_ready().then(|| state.connection.endpoint());
+            let commit_path_rules = state.config.permissions.path_boundary_rules();
+            let commit_masker = endpoint
+                .as_ref()
+                .map(|ep| crate::build_secret_masker(&state.config, ep));
             let tx = tx.clone();
             tokio::spawn(async move {
                 let effective_stage_all = match stage_all {
@@ -4096,10 +4101,12 @@ pub(crate) fn dispatch_action(
                             });
                             return;
                         };
-                        match git::generate_commit_message_for_scope(
+                        match git::generate_commit_message_for_scope_with_rules(
                             &ep,
                             &root,
                             !effective_stage_all,
+                            &commit_path_rules,
+                            commit_masker.as_ref(),
                         )
                         .await
                         {
@@ -4178,6 +4185,10 @@ pub(crate) fn dispatch_action(
             let root = state.workspace_root.clone();
             let ws_seq = state.workspace_seq;
             let endpoint = state.connection.is_ready().then(|| state.connection.endpoint());
+            let pr_path_rules = state.config.permissions.path_boundary_rules();
+            let pr_masker = endpoint
+                .as_ref()
+                .map(|ep| crate::build_secret_masker(&state.config, ep));
             let tx = tx.clone();
             tokio::spawn(async move {
                 if let Some(existing) = git::current_pr(&root).await {
@@ -4191,7 +4202,13 @@ pub(crate) fn dispatch_action(
                     });
                     return;
                 }
-                let pr_draft = git::generate_pr_draft(endpoint.as_ref(), &root).await;
+                let pr_draft = git::generate_pr_draft_with_rules(
+                    endpoint.as_ref(),
+                    &root,
+                    &pr_path_rules,
+                    pr_masker.as_ref(),
+                )
+                .await;
                 let final_title = title.unwrap_or(pr_draft.title);
                 match git::create_pr(&root, &final_title, &pr_draft.body, draft).await {
                     Ok(pr) => {
@@ -4473,9 +4490,11 @@ pub(crate) fn dispatch_action(
             }
             {
                 let root_idx = root.clone();
+                let path_rules = state.config.permissions.path_boundary_rules();
                 let tx_idx = tx.clone();
                 tokio::task::spawn_blocking(move || {
-                    let indexed = entropy::files::index_workspace_files(&root_idx);
+                    let indexed =
+                        entropy::files::index_workspace_files_with_rules(&root_idx, &path_rules);
                     let _ = tx_idx.send(TuiEvent::FilesIndexed {
                         seq: ws_seq,
                         files: indexed,

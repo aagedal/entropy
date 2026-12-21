@@ -77,6 +77,9 @@ const MAX_LOCATION_PREVIEW_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Configuration for one stdio Language Server Protocol server (`[lsp.<name>]` in `config.toml`).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LspServerConfig {
+    /// Executable command for the language server (may be omitted when `disabled = true`
+    /// to disable a built-in auto-detected server such as `[lsp.rust]\ndisabled = true`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
@@ -1352,7 +1355,11 @@ impl LspManager {
     /// built-in LSP server binary is resolvable in `PATH`, keeping idle `lsp` schema overhead at 0
     /// tokens on machines without installed language servers.
     pub fn is_active(&self) -> bool {
-        if self.configured.values().any(|s| !s.disabled) {
+        if self
+            .configured
+            .values()
+            .any(|s| !s.disabled && !s.command.trim().is_empty())
+        {
             return true;
         }
         if !self.auto_detect {
@@ -1365,7 +1372,11 @@ impl LspManager {
     }
 
     pub(crate) async fn is_active_async(&self) -> bool {
-        if self.configured.values().any(|s| !s.disabled) {
+        if self
+            .configured
+            .values()
+            .any(|s| !s.disabled && !s.command.trim().is_empty())
+        {
             return true;
         }
         if !self.auto_detect {
@@ -1472,6 +1483,9 @@ impl LspManager {
             {
                 if cfg.disabled {
                     had_disabled_configured = true;
+                    continue;
+                }
+                if cfg.command.trim().is_empty() {
                     continue;
                 }
                 return Some((name.clone(), cfg.clone()));

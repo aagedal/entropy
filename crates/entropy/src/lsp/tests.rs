@@ -1723,3 +1723,15 @@ while True:
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lsp_server_config_allows_disabled_without_command() {
+    let cfg: crate::config::EntropyConfig =
+        toml::from_str("[lsp.rust]\ndisabled = true\n").expect("disabled LSP entry should parse");
+    let rust_cfg = cfg.lsp.get("rust").expect("rust entry");
+    assert!(rust_cfg.disabled);
+    assert!(rust_cfg.command.is_empty());
+
+    let mgr = LspManager::new(Path::new("/tmp"), cfg.lsp, false);
+    assert!(!mgr.is_active());
+}
