@@ -1106,6 +1106,9 @@ pub enum TuiEvent {
         seq: u64,
         manager: Arc<McpManager>,
     },
+    McpAuthSucceeded {
+        seq: u64,
+    },
     McpPromptResolved {
         seq: u64,
         label: String,
@@ -2280,6 +2283,9 @@ pub struct AppState {
     /// Minimal context (bash-only) mode: exposes only `bash` and turns off interactive approvals
     /// while keeping catastrophic + non-`/tmp` recursive `rm` safety guards active.
     pub minimal_context: bool,
+    /// Records an explicit interactive `/minimal on|off` toggle so background `Connected` events
+    /// do not silently revert the user's choice when no profile explicitly overrides it.
+    pub minimal_context_user_override: Option<bool>,
     /// Tracks whether `minimal_context` was active before entering Plan mode so exiting Plan mode
     /// cleanly restores it.
     pub was_minimal_before_plan: bool,
@@ -2549,6 +2555,7 @@ impl AppState {
             build_capabilities: capabilities,
             plan_mode,
             minimal_context,
+            minimal_context_user_override: None,
             was_minimal_before_plan: false,
             saved_approvals_before_minimal: None,
             approvals,
@@ -4022,6 +4029,7 @@ impl AppState {
         self.sandbox = next_sandbox;
         self.persistent_shell = self.config.persistent_shell.unwrap_or(false);
         self.minimal_context = next_minimal;
+        self.minimal_context_user_override = None;
         self.saved_approvals_before_minimal = next_minimal.then_some(base_approvals);
         self.post_edit_check = post_edit_check;
         self.lsp_manager = lsp_manager;
@@ -5168,6 +5176,7 @@ impl AppState {
             self.saved_approvals_before_minimal = Some(self.approvals);
         }
         self.minimal_context = true;
+        self.minimal_context_user_override = Some(true);
         self.approvals = ApprovalPolicy::Never;
         let sb_note = if self.sandbox.is_enabled() {
             format!(" OS sandbox: {}.", self.sandbox.config_value())
@@ -5190,6 +5199,7 @@ impl AppState {
             return;
         }
         self.minimal_context = false;
+        self.minimal_context_user_override = Some(false);
         let restored = self
             .saved_approvals_before_minimal
             .take()
@@ -5218,6 +5228,15 @@ impl AppState {
             return;
         }
         if !self.capabilities.bash || !self.capabilities.edits {
+            return;
+        }
+        let profile_explicit = self
+            .connection
+            .profile
+            .as_deref()
+            .and_then(|name| self.config.profiles.get(name))
+            .and_then(|p| p.minimal_context);
+        if self.minimal_context_user_override.is_some() && profile_explicit.is_none() {
             return;
         }
         let target = self

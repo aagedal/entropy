@@ -326,6 +326,7 @@ impl AppState {
             && !self.plan_mode;
         let approvals_specified =
             self.cli_overrides.approvals.is_some() || merged.approval_policy().is_some();
+        self.minimal_context_user_override = None;
         if next_minimal_context {
             self.saved_approvals_before_minimal = Some(next_approvals);
             self.minimal_context = true;

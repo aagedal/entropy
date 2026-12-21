@@ -4395,14 +4395,7 @@ pub(crate) fn dispatch_action(
                 state.push_notice(format!("Unknown MCP server `{server}`."), true);
                 return LoopEffect::None;
             };
-            state.mcp_seq = state.mcp_seq.wrapping_add(1);
-            let mcp_seq = state.mcp_seq;
-            let all_mcp = crate::filter_allowed_mcp_servers(
-                &state.config.mcp,
-                state.capabilities,
-                state.sandbox,
-            );
-            let root = state.workspace_root.clone();
+            let ws_seq = state.workspace_seq;
             let tx = tx.clone();
             tokio::spawn(async move {
                 let tx_url = tx.clone();
@@ -4425,11 +4418,10 @@ pub(crate) fn dispatch_action(
                             ),
                             is_error: false,
                         });
-                        let mgr = entropy::McpManager::connect_all(&all_mcp, &root).await;
-                        let _ = tx.send(TuiEvent::McpReady {
-                            seq: mcp_seq,
-                            manager: std::sync::Arc::new(mgr),
-                        });
+                        // Defer `mcp_seq` bump + reconnect to the main TUI loop so `minimal_context`,
+                        // `mcp_pending`, and workspace changes stay consistent (and a failed OAuth
+                        // attempt never drops an in-flight startup `McpReady`).
+                        let _ = tx.send(TuiEvent::McpAuthSucceeded { seq: ws_seq });
                     }
                     Err(e) => {
                         let _ = tx.send(TuiEvent::Notice {

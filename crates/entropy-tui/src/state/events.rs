@@ -883,6 +883,7 @@ impl AppState {
                     }
                 }
             }
+            TuiEvent::McpAuthSucceeded { .. } => {}
             TuiEvent::McpReady { seq, manager: mgr } => {
                 if seq != self.mcp_seq {
                     return;

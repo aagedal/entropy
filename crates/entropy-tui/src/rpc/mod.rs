@@ -263,18 +263,9 @@ where
         .effective_minimal_context_for_active_profile(cfg.connection.profile.as_deref())
         && cfg.capabilities.bash
         && cfg.capabilities.edits;
-    let mut mcp_active_configs = if initial_minimal {
-        std::collections::BTreeMap::new()
-    } else {
-        crate::filter_allowed_mcp_servers(&cfg.config.mcp, cfg.capabilities, cfg.sandbox)
-    };
-    let mut mcp_manager = if !mcp_active_configs.is_empty() {
-        Some(Arc::new(
-            McpManager::connect_all(&mcp_active_configs, &cfg.workspace_root).await,
-        ))
-    } else {
-        None
-    };
+    let mut mcp_active_configs: std::collections::BTreeMap<String, entropy::McpServerConfig> =
+        std::collections::BTreeMap::new();
+    let mut mcp_manager: Option<Arc<McpManager>> = None;
     let mut mcp_pending: Option<Arc<entropy::PendingMcpProvider>> = None;
     let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
     let lsp_manager = if initial_minimal || !cfg.workspace_trusted {
@@ -438,6 +429,16 @@ where
     const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
     let mcp_sync_gen = Arc::new(AtomicU64::new(0));
+    // Connect configured MCP servers asynchronously with a 20s timeout and `PendingMcpProvider`
+    // so slow/hung MCP servers never block `ready` emission or stdin command handling.
+    sync_rpc_mcp_manager(
+        &cfg,
+        &mut mcp_active_configs,
+        &mut mcp_manager,
+        &mut mcp_pending,
+        &mcp_sync_gen,
+        &internal_tx,
+    );
     let mut line_reader = crate::acp::LimitedLineReader::new(reader, MAX_RPC_LINE_BYTES);
     let mut stdin_closed = false;
     let mut active_turn = false;
@@ -636,8 +637,26 @@ where
                                 continue;
                             }
                         };
+                        let expanded_text = if entropy::has_special_at_mentions(&text) {
+                            let raw = text.clone();
+                            let ws_root = cfg.workspace_root.clone();
+                            let lsp_opt = lsp_manager.clone();
+                            let path_rules = cfg.config.permissions.path_boundary_rules();
+                            tokio::task::spawn_blocking(move || {
+                                entropy::expand_special_at_mentions_with_rules(
+                                    &raw,
+                                    &ws_root,
+                                    lsp_opt.as_deref(),
+                                    &path_rules,
+                                )
+                            })
+                            .await
+                            .unwrap_or(text)
+                        } else {
+                            text
+                        };
                         let turn_message_index = chat.messages.len();
-                        let user_msg = build_user_message(&text, &loaded_imgs, None);
+                        let user_msg = build_user_message(&expanded_text, &loaded_imgs, None);
                         chat.messages.push(user_msg);
                         if let Err(e) = cfg.store.save(&mut chat) {
                             chat.messages.pop();
@@ -663,7 +682,7 @@ where
                             event_log.clone(),
                             &chat,
                             turn_message_index,
-                            &text,
+                            &expanded_text,
                             internal_tx.clone(),
                             host_runner,
                         ) {
@@ -1876,6 +1895,11 @@ where
         }
     }
 
+    sessions.stop_all();
+    sessions
+        .background_processes()
+        .stop_all_and_wait(std::time::Duration::from_secs(2))
+        .await;
     let _ = pump_shutdown_tx.send(true);
     if tokio::time::timeout(std::time::Duration::from_millis(200), &mut event_pump)
         .await

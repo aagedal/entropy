@@ -3228,3 +3228,30 @@ fn unsandboxed_retry_approval_mcp_ready_cache_invalidation_and_active_dangling_c
         state.notices
     );
 }
+
+#[test]
+fn manual_minimal_context_toggle_survives_background_connected_sync() {
+    let mut state = test_state();
+    state.connection.profile = None;
+    state.enable_minimal_context(false);
+    assert!(state.minimal_context);
+    assert_eq!(state.minimal_context_user_override, Some(true));
+
+    // Background `Connected` sync with no profile-explicit `minimal_context` must keep it ON.
+    state.sync_minimal_context_for_active_profile();
+    assert!(state.minimal_context);
+
+    // Switching to a profile that explicitly sets `minimal_context = false` overrides it.
+    state.config.profiles.insert(
+        "full".into(),
+        entropy::ProfileConfig {
+            minimal_context: Some(false),
+            ..Default::default()
+        },
+    );
+    state.connection.profile = Some("full".into());
+    state.sync_minimal_context_for_active_profile();
+    assert!(!state.minimal_context);
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

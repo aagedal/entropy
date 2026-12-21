@@ -424,6 +424,15 @@ where
         }
     }
 
+    // Stop and reap any background child processes across all ACP sessions before exiting.
+    for sess in acp_sessions.values() {
+        sess.sessions.stop_all();
+        sess.sessions
+            .background_processes()
+            .stop_all_and_wait(std::time::Duration::from_secs(2))
+            .await;
+    }
+
     drop(writer);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer_task).await;
     Ok(())
@@ -647,7 +656,14 @@ async fn handle_client_message(
                     emit_plan_update(writer, session_id, &session.chat.tasks).await;
                 }
             }
-            acp_sessions.insert(session_id.to_string(), session);
+            if let Some(old_sess) = acp_sessions.insert(session_id.to_string(), session) {
+                old_sess.sessions.stop_all();
+                old_sess
+                    .sessions
+                    .background_processes()
+                    .stop_all_and_wait(std::time::Duration::from_secs(2))
+                    .await;
+            }
             emit_available_commands(writer, session_id, &skills).await;
             write_rpc_result(
                 writer,
@@ -1142,6 +1158,26 @@ async fn handle_client_message(
             // Expand `/skill_name [args]` if matching a discovered SKILL.md.
             if let Some(expanded) = expand_acp_skill_prompt(prompt_text.trim(), &sess.skills) {
                 prompt_text = expanded;
+            }
+
+            // Expand special `@` context mentions (`@diff`, `@staged`, `@problems`, `@git:<ref>`).
+            if entropy::has_special_at_mentions(&prompt_text) {
+                let raw = prompt_text.clone();
+                let ws_root = sess.cwd.clone();
+                let lsp_opt = sess.lsp_manager.clone();
+                let path_rules = sess.config.permissions.path_boundary_rules();
+                if let Ok(expanded) = tokio::task::spawn_blocking(move || {
+                    entropy::expand_special_at_mentions_with_rules(
+                        &raw,
+                        &ws_root,
+                        lsp_opt.as_deref(),
+                        &path_rules,
+                    )
+                })
+                .await
+                {
+                    prompt_text = expanded;
+                }
             }
 
             if !sess.connection.is_ready() {
