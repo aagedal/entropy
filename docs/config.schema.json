@@ -12,7 +12,7 @@
     },
     "provider": {
       "type": "string",
-      "description": "Active built-in provider preset (e.g. openai, anthropic, openrouter, gemini, llama-server, mlx, lmstudio, ollama)."
+      "description": "Active built-in provider preset (e.g. openai, anthropic, openrouter, gemini, deepseek, groq, cerebras, xai, mistral, moonshot, zai, minimax, dashscope, together, fireworks, nvidia, sambanova, deepinfra, nebius, huggingface, vercel, github-models, chutes, venice, baseten, ollama-cloud, superviser, llama-server, lmstudio, ollama, omlx, unsloth)."
     },
     "wire": {
       "type": "string",
@@ -70,6 +70,11 @@
     "extra_body": {
       "type": "object",
       "description": "Provider-specific extra top-level JSON request fields (e.g. top_k, min_p, repeat_penalty, presence_penalty)."
+    },
+    "headers": {
+      "type": "object",
+      "additionalProperties": { "type": "string" },
+      "description": "Optional custom HTTP headers sent on outgoing model API and /models requests (e.g. OpenAI-Organization, anthropic-beta, cf-aig-authorization, Helicone-Auth, HTTP-Referer, X-Title)."
     },
     "approvals": {
       "type": "string",
@@ -280,6 +285,10 @@
           "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
           "top_p": { "type": "number", "minimum": 0, "maximum": 1 },
           "extra_body": { "type": "object" },
+          "headers": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
           "minimal_context": { "type": "boolean" }
         }
       }
