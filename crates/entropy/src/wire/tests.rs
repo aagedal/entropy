@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::*;
 use crate::engine::StopReason;
 
@@ -3157,6 +3159,7 @@ fn applies_endpoint_sampling_and_extra_body_without_overwriting_structural_keys(
             temperature: Some(0.6),
             top_p: Some(0.95),
             extra_body: extra.clone(),
+            headers: Default::default(),
         });
     let mut oai_body = build_stream_request(
         WireProtocol::OpenAiCompletions,
@@ -3379,6 +3382,7 @@ fn request_overrides_skip_incompatible_sampling_params_for_anthropic_thinking_an
         temperature: Some(0.3),
         top_p: Some(0.9),
         extra_body: Default::default(),
+        headers: Default::default(),
     };
 
     // Anthropic with thinking enabled: drop temperature != 1.0 and top_p.
@@ -3656,6 +3660,7 @@ fn request_overrides_inspect_serialized_body_and_responses_supports_gpt6_off() {
         temperature: Some(0.2),
         top_p: Some(0.85),
         extra_body: Default::default(),
+        headers: Default::default(),
     };
 
     // o3 with ReasoningEffort::Off does NOT emit `reasoning.effort = "none"`, so reasoning stays
@@ -5230,4 +5235,90 @@ fn inkling2_unclosed_call_followed_by_closed_call_extracts_both() {
     assert_eq!(calls2.len(), 2, "expected both calls with repair: {calls2:?}");
     assert_eq!(calls2[0].arguments, r#"{"path":"a.rs"}"#);
     assert_eq!(calls2[1].arguments, r#"{"path":"b.rs"}"#);
+}
+
+#[test]
+fn apply_request_auth_and_headers_sets_provider_auth_openrouter_defaults_and_blocks_hop_by_hop() {
+    let client = reqwest::Client::new();
+    let empty = std::collections::BTreeMap::new();
+
+    // Anthropic: x-api-key + anthropic-version, sensitive key.
+    let anth = apply_request_auth_and_headers(
+        client.post("https://api.anthropic.com/v1/messages"),
+        "https://api.anthropic.com/v1/messages",
+        "sk-ant-test",
+        Some(WireProtocol::AnthropicMessages),
+        &empty,
+    )
+    .build()
+    .unwrap();
+    assert_eq!(anth.headers().get("anthropic-version").unwrap(), ANTHROPIC_VERSION);
+    assert_eq!(anth.headers().get("x-api-key").unwrap(), "sk-ant-test");
+    assert!(anth.headers().get("x-api-key").unwrap().is_sensitive());
+
+    // Google Gemini: x-goog-api-key.
+    let gem = apply_request_auth_and_headers(
+        client.get("https://generativelanguage.googleapis.com/v1beta/models"),
+        "https://generativelanguage.googleapis.com/v1beta/models",
+        "AIza-test",
+        Some(WireProtocol::GoogleGenAi),
+        &empty,
+    )
+    .build()
+    .unwrap();
+    assert_eq!(gem.headers().get("x-goog-api-key").unwrap(), "AIza-test");
+    assert!(gem.headers().get("x-goog-api-key").unwrap().is_sensitive());
+
+    // Azure OpenAI: api-key header instead of Bearer.
+    let azure = apply_request_auth_and_headers(
+        client.post("https://res.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"),
+        "https://res.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01",
+        "az-secret",
+        Some(WireProtocol::OpenAiCompletions),
+        &empty,
+    )
+    .build()
+    .unwrap();
+    assert_eq!(azure.headers().get("api-key").unwrap(), "az-secret");
+    assert!(azure.headers().get("authorization").is_none());
+
+    // OpenRouter defaults + custom override + sensitive auth header + blocked hop-by-hop headers.
+    let mut custom = std::collections::BTreeMap::new();
+    custom.insert("X-Title".into(), "CustomApp".into());
+    custom.insert("cf-aig-authorization".into(), "Bearer cf-tok".into());
+    custom.insert("Host".into(), "evil.example.com".into());
+    custom.insert("Content-Length".into(), "99999".into());
+    let or_req = apply_request_auth_and_headers(
+        client.post("https://openrouter.ai/api/v1/chat/completions"),
+        "https://openrouter.ai/api/v1/chat/completions",
+        "sk-or-test",
+        Some(WireProtocol::OpenAiCompletions),
+        &custom,
+    )
+    .build()
+    .unwrap();
+    assert_eq!(or_req.headers().get("http-referer").unwrap(), OPENROUTER_REFERER);
+    assert_eq!(or_req.headers().get("x-title").unwrap(), "CustomApp");
+    assert_eq!(or_req.headers().get("cf-aig-authorization").unwrap(), "Bearer cf-tok");
+    assert!(or_req.headers().get("cf-aig-authorization").unwrap().is_sensitive());
+    assert!(or_req.headers().get("host").is_none());
+    assert!(or_req.headers().get("content-length").is_none());
+
+    // Reasoning-content preservation covers DeepSeek, Moonshot Kimi K2.5, and GLM-4.7/GLM-5.
+    assert!(requires_reasoning_content_in_tool_turns(
+        "https://api.moonshot.ai/v1/chat/completions",
+        "kimi-k2.5"
+    ));
+    assert!(requires_reasoning_content_in_tool_turns(
+        "https://openrouter.ai/api/v1/chat/completions",
+        "z-ai/glm-5"
+    ));
+    assert!(requires_reasoning_content_in_tool_turns(
+        "https://api.z.ai/api/paas/v4/chat/completions",
+        "glm-4.7"
+    ));
+    assert!(!requires_reasoning_content_in_tool_turns(
+        "https://api.openai.com/v1/chat/completions",
+        "gpt-4o"
+    ));
 }

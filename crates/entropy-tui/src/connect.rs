@@ -87,8 +87,11 @@ impl ConnectionSpec {
                 .as_deref()
                 .map(models::normalize_base_url)
                 .is_some_and(|u| u == models::normalize_base_url(&base_url));
-            let api_key_env = preset
-                .and_then(|p| p.api_key_env.map(str::to_string))
+            let preset_env = preset.and_then(|p| p.resolve_api_key_from_env());
+            let api_key_env = preset_env
+                .as_ref()
+                .map(|(env, _)| (*env).to_string())
+                .or_else(|| preset.and_then(|p| p.api_key_env.map(str::to_string)))
                 .or_else(|| {
                     same_configured_host
                         .then(|| config.api_key_env.clone())
@@ -105,6 +108,7 @@ impl ConnectionSpec {
                 );
             let api_key = cli_api_key
                 .filter(|s| !s.trim().is_empty())
+                .or_else(|| preset_env.map(|(_, val)| val))
                 .or_else(|| {
                     api_key_env
                         .as_deref()
@@ -161,8 +165,10 @@ impl ConnectionSpec {
         let url = resolved.raw_endpoint_url.or(resolved.base_url).or(env_url);
         let preset_from_url = url.as_deref().and_then(find_provider_by_url);
 
+        let preset_env = preset_from_url.and_then(|p| p.resolve_api_key_from_env());
         let api_key_env = resolved
             .api_key_env
+            .or_else(|| preset_env.as_ref().map(|(env, _)| (*env).to_string()))
             .or_else(|| preset_from_url.and_then(|p| p.api_key_env.map(str::to_string)));
 
         let wire = resolved
@@ -177,6 +183,7 @@ impl ConnectionSpec {
                     .and_then(|env| std::env::var(env).ok())
                     .filter(|s| !s.trim().is_empty())
             })
+            .or_else(|| preset_env.map(|(_, val)| val))
             .or_else(|| {
                 // Only fall back to OPENAI_API_KEY for actual OpenAI cloud hosts so we never
                 // leak OPENAI_API_KEY to arbitrary custom URLs, LAN IPs, or local servers.
@@ -271,14 +278,13 @@ impl ConnectionSpec {
         preset: &entropy::ProviderPreset,
         key_override: Option<String>,
     ) -> Self {
-        let api_key_env = preset.api_key_env.map(str::to_string);
+        let preset_env = preset.resolve_api_key_from_env();
+        let api_key_env = preset_env
+            .as_ref()
+            .map(|(env, _)| (*env).to_string())
+            .or_else(|| preset.api_key_env.map(str::to_string));
         let api_key = key_override
-            .or_else(|| {
-                api_key_env
-                    .as_deref()
-                    .and_then(|env| std::env::var(env).ok())
-                    .filter(|s| !s.trim().is_empty())
-            })
+            .or_else(|| preset_env.map(|(_, val)| val))
             .or_else(|| {
                 (config.provider.as_deref() == Some(preset.id))
                     .then(|| config.api_key.clone())
@@ -371,14 +377,13 @@ impl ConnectionSpec {
 
         let base_url = normalize_or_keep_query_endpoint(raw);
         let preset = find_provider_by_url(&base_url);
-        let api_key_env = preset.and_then(|p| p.api_key_env.map(str::to_string));
+        let preset_env = preset.and_then(|p| p.resolve_api_key_from_env());
+        let api_key_env = preset_env
+            .as_ref()
+            .map(|(env, _)| (*env).to_string())
+            .or_else(|| preset.and_then(|p| p.api_key_env.map(str::to_string)));
         let api_key = key_override
-            .or_else(|| {
-                api_key_env
-                    .as_deref()
-                    .and_then(|env| std::env::var(env).ok())
-                    .filter(|s| !s.trim().is_empty())
-            })
+            .or_else(|| preset_env.map(|(_, val)| val))
             .or_else(|| {
                 preset
                     .is_some_and(|p| config.provider.as_deref() == Some(p.id))
@@ -901,25 +906,27 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
         }
     }
 
-    // If no local server is running, check for exported mainstream cloud API keys so cloud users
-    // connect out of the box instead of landing offline. Prefer the first reachable provider; if
-    // all exported keys fail discovery (e.g. expired key), surface the first failure warning
-    // instead of masking it as a successful auto-connect.
+    // If no local server is running, check for exported cloud API keys so cloud users connect out
+    // of the box instead of landing offline. Prioritize flagship providers first, then remaining
+    // dedicated cloud presets (skipping `github-models` so a developer's `GITHUB_TOKEN` for git/gh
+    // doesn't unexpectedly auto-connect without explicit selection). Prefer the first reachable
+    // provider; if all exported keys fail discovery (e.g. expired key), surface the first failure
+    // warning instead of masking it as a successful auto-connect.
     let mut first_unreachable_cloud: Option<Connection> = None;
-    for (preset_id, env_var) in [
-        ("anthropic", "ANTHROPIC_API_KEY"),
-        ("openai", "OPENAI_API_KEY"),
-        ("gemini", "GEMINI_API_KEY"),
-        ("gemini", "GOOGLE_API_KEY"),
-        ("openrouter", "OPENROUTER_API_KEY"),
-    ] {
-        if let Ok(key) = std::env::var(env_var)
-            && !key.trim().is_empty()
-            && let Some(preset) = entropy::find_provider_preset(preset_id)
-        {
+    let priority_ids = ["anthropic", "openai", "gemini", "openrouter"];
+    let cloud_presets = priority_ids
+        .into_iter()
+        .filter_map(entropy::find_provider_preset)
+        .chain(
+            entropy::BUILTIN_PROVIDERS
+                .iter()
+                .filter(|p| !p.is_local && p.id != "github-models" && !priority_ids.contains(&p.id)),
+        );
+    for preset in cloud_presets {
+        if let Some((env_var, key)) = preset.resolve_api_key_from_env() {
             let mut conn = finalize_connection(
                 preset.base_url.to_string(),
-                key.trim().to_string(),
+                key,
                 spec.model
                     .clone()
                     .or_else(|| preset.default_model.map(str::to_string)),
@@ -1003,7 +1010,15 @@ async fn finalize_connection(
     api_key_env: Option<String>,
     timeout: Duration,
 ) -> Connection {
-    match models::fetch_models_for_wire_with_timeout(&base_url, &api_key, Some(wire), timeout).await {
+    match models::fetch_models_for_wire_with_headers_and_timeout(
+        &base_url,
+        &api_key,
+        Some(wire),
+        &request_overrides.headers,
+        timeout,
+    )
+    .await
+    {
         Ok(mut found) => {
             let picked = pick_model(model_arg.as_deref(), &found);
             let is_ollama =

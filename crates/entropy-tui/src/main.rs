@@ -2766,12 +2766,14 @@ pub(crate) fn spawn_model_refresh(state: &mut AppState, tx: &mpsc::UnboundedSend
     }
     let api_key = state.connection.api_key.clone();
     let wire = state.connection.wire;
+    let headers = state.connection.request_overrides.headers.clone();
     let tx = tx.clone();
     tokio::spawn(async move {
-        let res = models::fetch_models_for_wire_with_timeout(
+        let res = models::fetch_models_for_wire_with_headers_and_timeout(
             &base_url,
             &api_key,
             Some(wire),
+            &headers,
             Duration::from_secs(5),
         )
         .await

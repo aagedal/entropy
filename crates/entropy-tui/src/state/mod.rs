@@ -4891,7 +4891,12 @@ impl AppState {
             let is_active = self.connection.profile.as_deref() == Some(name.as_str());
             let has_active_key = is_active && !self.connection.api_key.trim().is_empty();
             let has_key = prof.api_key.as_deref().is_some_and(|k| !k.trim().is_empty())
-                || env_name.is_some_and(|e| std::env::var(e).is_ok_and(|v| !v.trim().is_empty()))
+                || prof
+                    .api_key_env
+                    .as_deref()
+                    .is_some_and(|e| std::env::var(e).is_ok_and(|v| !v.trim().is_empty()))
+                || (prof.api_key_env.is_none()
+                    && preset.is_some_and(|p| p.has_env_api_key()))
                 || has_active_key;
             let is_local = preset.is_some_and(|p| p.is_local)
                 || (env_name.is_none()
@@ -4953,9 +4958,7 @@ impl AppState {
 
         // 3. Built-in local & cloud presets.
         for preset in BUILTIN_PROVIDERS {
-            let has_env_key = preset.api_key_env.is_some_and(|env| {
-                std::env::var(env).is_ok_and(|v| !v.trim().is_empty())
-            });
+            let has_env_key = preset.has_env_api_key();
             let has_saved_key = self.config.provider.as_deref() == Some(preset.id)
                 && self
                     .config

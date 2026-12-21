@@ -16,7 +16,9 @@
 
 
 mod anthropic;
+mod capabilities;
 mod gemini;
+mod recovery;
 mod repair;
 mod repetition;
 mod responses;
@@ -27,10 +29,37 @@ pub use anthropic::{
     AnthropicStreamState, build_anthropic_request, build_anthropic_request_for_window,
     build_anthropic_request_with_effort, consume_anthropic_sse,
 };
+pub use capabilities::{
+    cached_local_server_n_ctx, cached_local_thinking_levels, cached_local_total_slots,
+    clear_endpoint_capability_caches, parse_llama_props_n_ctx, parse_llama_props_thinking_levels,
+    probe_local_total_slots, record_local_server_n_ctx, record_local_total_slots,
+};
+use capabilities::{
+    LocalCacheSupport, is_endpoint_text_only, is_likely_slot_or_field_error,
+    is_single_slot_rejection_error, is_stream_options_unsupported, local_cache_support,
+    mark_endpoint_text_only, mark_stream_options_unsupported, set_local_cache_support,
+};
 pub use gemini::{
     build_gemini_request, build_gemini_request_for_model_and_window,
     build_gemini_request_for_window, build_gemini_request_with_effort, consume_gemini_sse,
 };
+pub use recovery::{is_context_overflow_error, is_context_overflow_message};
+#[cfg(test)]
+pub(crate) use recovery::parse_strict_window_room;
+pub(crate) use recovery::{
+    clamp_reply_limit_in_body, is_image_unsupported_error, is_max_tokens_window_error,
+    strip_images_from_body,
+};
+use recovery::{
+    MAX_AUTO_RETRY_AFTER_SECS, body_has_images, extract_json_error, format_rate_limit_reset,
+    format_structured_json_error, is_model_lacks_vision_error, is_non_retryable_error_message,
+    is_transient_status, is_transient_stream_error_message, parse_retry_after,
+    parse_retry_after_raw_secs, read_bounded_error_text, retry_backoff,
+};
+#[cfg(test)]
+use capabilities::{get_cached_ttl, insert_cached_ttl};
+#[cfg(test)]
+use recovery::parse_http_date_unix_secs;
 #[allow(unused_imports)]
 pub(crate) use repair::find_inline_code_span_ranges;
 pub use repair::{
@@ -48,9 +77,9 @@ pub use responses::{
 };
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -177,473 +206,6 @@ fn normalize_cache_key(prefix: &str, raw_id: &str) -> Option<String> {
             end -= 1;
         }
         Some(full[..end].to_string())
-    }
-}
-
-const CAPABILITY_CACHE_MAX_ENTRIES: usize = 256;
-const CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
-
-fn get_cached_ttl<V: Clone>(
-    map: &mut HashMap<String, (V, Instant)>,
-    key: &str,
-    now: Instant,
-    ttl: Duration,
-) -> Option<V> {
-    if let Some((val, inserted_at)) = map.get(key) {
-        if now.saturating_duration_since(*inserted_at) < ttl {
-            return Some(val.clone());
-        }
-        map.remove(key);
-    }
-    None
-}
-
-fn insert_cached_ttl<V>(
-    map: &mut HashMap<String, (V, Instant)>,
-    key: String,
-    val: V,
-    now: Instant,
-    max_entries: usize,
-    ttl: Duration,
-) {
-    if max_entries == 0 {
-        return;
-    }
-    if map.len() >= max_entries && !map.contains_key(&key) {
-        map.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < ttl);
-        if map.len() >= max_entries
-            && let Some(oldest_key) = map
-                .iter()
-                .min_by_key(|(_, (_, ts))| *ts)
-                .map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest_key);
-        }
-    }
-    map.insert(key, (val, now));
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LocalCacheSupport {
-    Full,
-    PromptOnly,
-    None,
-}
-
-fn local_cache_table() -> &'static Mutex<HashMap<String, (LocalCacheSupport, Instant)>> {
-    static TABLE: OnceLock<Mutex<HashMap<String, (LocalCacheSupport, Instant)>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn local_cache_support(url: &str) -> LocalCacheSupport {
-    let mut table = local_cache_table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    get_cached_ttl(&mut table, url, Instant::now(), CAPABILITY_CACHE_TTL)
-        .unwrap_or(LocalCacheSupport::Full)
-}
-
-fn set_local_cache_support(url: &str, support: LocalCacheSupport) {
-    let mut table = local_cache_table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    insert_cached_ttl(
-        &mut table,
-        url.to_string(),
-        support,
-        Instant::now(),
-        CAPABILITY_CACHE_MAX_ENTRIES,
-        CAPABILITY_CACHE_TTL,
-    );
-}
-
-/// Returns `true` when an HTTP 400/422 error specifically indicates a single-slot / slot-ID
-/// range rejection (e.g. `llama-server -np 1` returning `"Invalid slot ID"`) rather than a
-/// non-`llama-server` backend rejecting `id_slot` as an unknown/extra request parameter.
-fn is_single_slot_rejection_error(lower_msg: &str) -> bool {
-    lower_msg.contains("slot")
-        && ![
-            "unknown",
-            "extra",
-            "unrecognized",
-            "unexpected",
-            "not allowed",
-            "not permitted",
-            "unsupported",
-        ]
-        .iter()
-        .any(|k| lower_msg.contains(k))
-}
-
-/// Returns `true` when an HTTP 400/422 error message specifically indicates a rejected local
-/// KV-cache slot or unknown/extra request field (avoiding broad words like bare `"invalid"`
-/// that falsely match unrelated errors such as `"invalid model"` or `"invalid JSON"`).
-fn is_likely_slot_or_field_error(lower_msg: &str) -> bool {
-    [
-        "slot",
-        "id_slot",
-        "cache_prompt",
-        "unknown field",
-        "extra_forbidden",
-        "unrecognized",
-        "unexpected keyword",
-        "additional properties",
-        "not permitted",
-    ]
-    .iter()
-    .any(|k| lower_msg.contains(k))
-}
-
-fn local_slots_table() -> &'static Mutex<HashMap<String, (usize, Instant)>> {
-    static TABLE: OnceLock<Mutex<HashMap<String, (usize, Instant)>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn local_n_ctx_table() -> &'static Mutex<HashMap<String, (u64, Instant)>> {
-    static TABLE: OnceLock<Mutex<HashMap<String, (u64, Instant)>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn stream_options_unsupported_table() -> &'static Mutex<HashMap<String, (bool, Instant)>> {
-    static TABLE: OnceLock<Mutex<HashMap<String, (bool, Instant)>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn is_stream_options_unsupported(url: &str) -> bool {
-    let mut table = stream_options_unsupported_table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    get_cached_ttl(&mut table, url, Instant::now(), CAPABILITY_CACHE_TTL).unwrap_or(false)
-}
-
-fn mark_stream_options_unsupported(url: &str) {
-    let mut table = stream_options_unsupported_table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    insert_cached_ttl(
-        &mut table,
-        url.to_string(),
-        true,
-        Instant::now(),
-        CAPABILITY_CACHE_MAX_ENTRIES,
-        CAPABILITY_CACHE_TTL,
-    );
-}
-
-/// Returns the cached runtime per-slot context window (`default_generation_settings.n_ctx`)
-/// discovered from a local `llama-server` `/props` endpoint, if known and not expired.
-pub fn cached_local_server_n_ctx(url: &str) -> Option<u64> {
-    if !is_local_url(url) {
-        return None;
-    }
-    let key = local_origin_key(url)?;
-    let mut table = local_n_ctx_table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    get_cached_ttl(&mut table, &key, Instant::now(), CAPABILITY_CACHE_TTL)
-}
-
-/// Records the known runtime per-slot context window (`n_ctx`) for a local server origin.
-pub fn record_local_server_n_ctx(url: &str, n_ctx: u64) {
-    if !is_local_url(url) || n_ctx == 0 {
-        return;
-    }
-    if let Some(key) = local_origin_key(url) {
-        let mut table = local_n_ctx_table()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        insert_cached_ttl(
-            &mut table,
-            key,
-            n_ctx,
-            Instant::now(),
-            CAPABILITY_CACHE_MAX_ENTRIES,
-            CAPABILITY_CACHE_TTL,
-        );
-    }
-}
-
-/// Extracts the active runtime per-slot context window (`default_generation_settings.n_ctx` or
-/// top-level `n_ctx`) from a `llama-server` `GET /props` JSON payload.
-pub fn parse_llama_props_n_ctx(body: &Value) -> Option<u64> {
-    body.pointer("/default_generation_settings/n_ctx")
-        .or_else(|| body.get("n_ctx"))
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0)
-}
-
-fn local_origin_key(url: &str) -> Option<String> {
-    let parsed = reqwest::Url::parse(url.trim())
-        .or_else(|_| reqwest::Url::parse(&format!("http://{}", url.trim())))
-        .ok()?;
-    let host = parsed.host_str()?;
-    let scheme = parsed.scheme();
-    let origin = match parsed.port() {
-        Some(port) => format!("{scheme}://{host}:{port}"),
-        None => format!("{scheme}://{host}"),
-    };
-    Some(origin.to_ascii_lowercase())
-}
-
-/// Returns the cached KV-cache slot count (`total_slots`) discovered for a local inference server
-/// (e.g. `llama-server` `/props`), if known and not expired.
-pub fn cached_local_total_slots(url: &str) -> Option<usize> {
-    if !is_local_url(url) {
-        return None;
-    }
-    let key = local_origin_key(url)?;
-    let mut table = local_slots_table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    get_cached_ttl(&mut table, &key, Instant::now(), CAPABILITY_CACHE_TTL)
-}
-
-/// Records the known KV-cache slot count (`total_slots`) for a local inference server origin.
-pub fn record_local_total_slots(url: &str, total_slots: usize) {
-    if !is_local_url(url) || total_slots == 0 {
-        return;
-    }
-    if let Some(key) = local_origin_key(url) {
-        let mut table = local_slots_table()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        insert_cached_ttl(
-            &mut table,
-            key,
-            total_slots,
-            Instant::now(),
-            CAPABILITY_CACHE_MAX_ENTRIES,
-            CAPABILITY_CACHE_TTL,
-        );
-    }
-}
-
-type LocalThinkingLevelsMap = HashMap<String, (Vec<ReasoningEffort>, Instant)>;
-
-fn local_thinking_levels_table() -> &'static Mutex<LocalThinkingLevelsMap> {
-    static TABLE: OnceLock<Mutex<LocalThinkingLevelsMap>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Returns cached thinking effort levels advertised by a local `llama-server` `/props` chat
-/// template for `url`, when discovered.
-pub fn cached_local_thinking_levels(url: &str) -> Option<Vec<ReasoningEffort>> {
-    let key = local_origin_key(url)?;
-    let mut table = local_thinking_levels_table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    get_cached_ttl(&mut table, &key, Instant::now(), CAPABILITY_CACHE_TTL)
-}
-
-fn record_local_thinking_levels(url: &str, levels: Vec<ReasoningEffort>) {
-    if levels.is_empty() {
-        return;
-    }
-    if let Some(key) = local_origin_key(url) {
-        let mut table = local_thinking_levels_table()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        insert_cached_ttl(
-            &mut table,
-            key,
-            levels,
-            Instant::now(),
-            CAPABILITY_CACHE_MAX_ENTRIES,
-            CAPABILITY_CACHE_TTL,
-        );
-    }
-}
-
-/// Extracts supported reasoning effort levels from a `llama-server` `GET /props` JSON payload.
-///
-/// Inspects explicit `effort_levels` / `reasoning_efforts` arrays when provided, or scans the
-/// model's Jinja `chat_template` for explicit `reasoning_effort` comparisons (e.g. Qwen3.8
-/// templates exposing `low`, `medium`, `xhigh`) or `enable_thinking` support.
-pub fn parse_llama_props_thinking_levels(body: &Value) -> Option<Vec<ReasoningEffort>> {
-    let mut found: Vec<ReasoningEffort> = Vec::new();
-    fn push_unique(found: &mut Vec<ReasoningEffort>, e: ReasoningEffort) {
-        if !matches!(e, ReasoningEffort::Auto | ReasoningEffort::Off) && !found.contains(&e) {
-            found.push(e);
-        }
-    }
-
-    for ptr in [
-        "/reasoning_efforts",
-        "/effort_levels",
-        "/chat_template_caps/reasoning_efforts",
-        "/default_generation_settings/reasoning_efforts",
-    ] {
-        if let Some(arr) = body.pointer(ptr).and_then(Value::as_array) {
-            for item in arr {
-                if let Some(effort) = item.as_str().and_then(ReasoningEffort::parse) {
-                    push_unique(&mut found, effort);
-                }
-            }
-        }
-    }
-    if !found.is_empty() {
-        return Some(found);
-    }
-
-    let tpl = body
-        .get("chat_template")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if tpl.is_empty() {
-        return None;
-    }
-    let lower = tpl.to_ascii_lowercase();
-    if lower.contains("reasoning_effort") {
-        for (needle, effort) in [
-            ("low", ReasoningEffort::Low),
-            ("medium", ReasoningEffort::Medium),
-            ("high", ReasoningEffort::High),
-            ("xhigh", ReasoningEffort::XHigh),
-        ] {
-            let quoted_double = format!("\"{needle}\"");
-            let quoted_single = format!("'{needle}'");
-            if lower.contains(&quoted_double) || lower.contains(&quoted_single) {
-                push_unique(&mut found, effort);
-            }
-        }
-        if !found.is_empty() {
-            return Some(found);
-        }
-    }
-    if lower.contains("enable_thinking") {
-        return Some(vec![
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ]);
-    }
-    None
-}
-
-/// Best-effort probe of `GET <origin>/props` on a local `llama-server`-compatible endpoint to learn
-/// its configured `total_slots` (`-np N`) and advertised chat-template thinking effort levels
-/// without stalling startup or turns. Results are cached per local server origin.
-pub async fn probe_local_total_slots(url: &str, api_key: &str) -> Option<usize> {
-    if !is_local_url(url) {
-        return None;
-    }
-    if let Some(cached) = cached_local_total_slots(url) {
-        return Some(cached);
-    }
-    let origin = local_origin_key(url)?;
-    let props_url = format!("{origin}/props");
-    let mut req = http_client()
-        .get(&props_url)
-        .timeout(Duration::from_millis(350));
-    let key = api_key.trim();
-    if !key.is_empty() {
-        req = req.bearer_auth(key);
-    }
-    let resp = req.send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    const MAX_PROPS_BYTES: usize = 256 * 1024;
-    let body: Value = read_bounded_json_response(resp, MAX_PROPS_BYTES, Duration::from_millis(350))
-        .await
-        .ok()?;
-    if let Some(levels) = parse_llama_props_thinking_levels(&body) {
-        record_local_thinking_levels(url, levels);
-    }
-    if let Some(n_ctx) = parse_llama_props_n_ctx(&body) {
-        record_local_server_n_ctx(url, n_ctx);
-    }
-    let slots = body
-        .get("total_slots")
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|&n| n > 0)?;
-    record_local_total_slots(url, slots);
-    Some(slots)
-}
-
-fn text_only_endpoints() -> &'static Mutex<HashMap<String, ((), Instant)>> {
-    static TABLE: OnceLock<Mutex<HashMap<String, ((), Instant)>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn endpoint_model_key(url: &str, model: &str) -> String {
-    format!("{url}\0{model}")
-}
-
-fn is_endpoint_text_only(url: &str, model: &str) -> bool {
-    let key = endpoint_model_key(url, model);
-    let mut table = text_only_endpoints()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    get_cached_ttl(&mut table, &key, Instant::now(), CAPABILITY_CACHE_TTL).is_some()
-}
-
-fn mark_endpoint_text_only(url: &str, model: &str) {
-    let key = endpoint_model_key(url, model);
-    let mut table = text_only_endpoints()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    insert_cached_ttl(
-        &mut table,
-        key,
-        (),
-        Instant::now(),
-        CAPABILITY_CACHE_MAX_ENTRIES,
-        CAPABILITY_CACHE_TTL,
-    );
-}
-
-/// Clears cached local KV-cache support, `total_slots`, and text-only vision capability flags for
-/// `url` (and for all paths sharing the same local origin when `url` is a local endpoint), so
-/// restarting `llama-server` with `-np 4` or loading `mmproj` takes effect immediately.
-pub fn clear_endpoint_capability_caches(url: &str) {
-    let local = is_local_url(url);
-    let origin = local.then(|| local_origin_key(url)).flatten();
-
-    {
-        let mut table = local_thinking_levels_table()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        table.retain(|k, _| {
-            k != url && !(origin.is_some() && local_origin_key(k) == origin)
-        });
-    }
-    {
-        let mut table = local_cache_table()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        table.retain(|k, _| {
-            k != url && !(origin.is_some() && local_origin_key(k) == origin)
-        });
-    }
-    if let Some(ref orig) = origin {
-        let mut table = local_slots_table()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        table.remove(orig);
-        let mut n_ctx_table = local_n_ctx_table()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        n_ctx_table.remove(orig);
-    }
-    {
-        let mut table = text_only_endpoints()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        table.retain(|k, _| {
-            let entry_url = k.split('\0').next().unwrap_or(k.as_str());
-            entry_url != url
-                && !(origin.is_some() && local_origin_key(entry_url) == origin)
-        });
-    }
-    {
-        let mut table = stream_options_unsupported_table()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        table.retain(|k, _| {
-            k != url && !(origin.is_some() && local_origin_key(k) == origin)
-        });
     }
 }
 
@@ -1351,7 +913,7 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
         obj.remove("stream_options");
     }
     if wire == WireProtocol::OpenAiCompletions
-        && is_deepseek_endpoint(&endpoint.completions_url, &endpoint.model)
+        && requires_reasoning_content_in_tool_turns(&endpoint.completions_url, &endpoint.model)
     {
         fill_missing_reasoning_content_in_body(&mut body, true);
     }
@@ -1867,42 +1429,6 @@ async fn execute_json_completion_with_retry(
     }
 }
 
-fn format_structured_json_error(err: &Value) -> String {
-    let code = err
-        .get("code")
-        .and_then(|v| {
-            v.as_str()
-                .map(str::to_string)
-                .or_else(|| v.as_i64().map(|n| format!("status {n}")))
-        })
-        .or_else(|| err.get("type").and_then(Value::as_str).map(str::to_string))
-        .or_else(|| err.get("status").and_then(Value::as_str).map(str::to_string))
-        .filter(|s| !s.trim().is_empty());
-    let msg = err
-        .get("message")
-        .and_then(Value::as_str)
-        .or_else(|| err.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| err.to_string());
-    match code {
-        Some(c) if !msg.to_ascii_lowercase().contains(&c.to_ascii_lowercase()) => {
-            format!("({c}) {msg}")
-        }
-        _ => msg,
-    }
-}
-
-fn extract_json_error(val: &Value) -> Option<&Value> {
-    val.get("error")
-        .filter(|v| !v.is_null())
-        .or_else(|| {
-            val.as_array()
-                .and_then(|arr| arr.first())
-                .and_then(|item| item.get("error"))
-                .filter(|v| !v.is_null())
-        })
-}
-
 pub(crate) fn is_gemini_thinking_model(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     lower.contains("2.5")
@@ -1996,7 +1522,7 @@ pub fn build_cached_prefix_text_request(
                     obj.insert("tool_choice".into(), json!("none"));
                 }
             }
-            if is_deepseek_endpoint(&endpoint.completions_url, &endpoint.model) {
+            if requires_reasoning_content_in_tool_turns(&endpoint.completions_url, &endpoint.model) {
                 fill_missing_reasoning_content_in_body(&mut body, true);
             }
             apply_cache_hints(&mut body, endpoint, wire, cache_hint);
@@ -2121,281 +1647,6 @@ pub async fn complete_cached_prefix_text(
     Ok(extract_text_response(wire, &payload))
 }
 
-fn is_transient_status(status: reqwest::StatusCode) -> bool {
-    matches!(
-        status.as_u16(),
-        408 | 429 | 500 | 502 | 503 | 504 | 520 | 522 | 524 | 529
-    )
-}
-
-/// Maximum `Retry-After` duration (in seconds) that we will automatically wait and retry on a
-/// transient HTTP 429/503. Longer values (e.g. multi-minute/hour plan resets) fail fast and
-/// surface the reset window to the user instead of retrying blindly.
-const MAX_AUTO_RETRY_AFTER_SECS: u64 = 120;
-
-/// Returns true when an error message indicates a permanent / non-retryable client, auth,
-/// billing, or hard plan-quota failure that should fail fast instead of retrying.
-fn is_non_retryable_error_message(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    const NON_RETRYABLE: &[&str] = &[
-        "invalid_api_key",
-        "invalid api key",
-        "unauthorized",
-        "authentication",
-        "permission",
-        "forbidden",
-        "invalid_request_error",
-        "invalid request",
-        "bad request",
-        "billing",
-        "insufficient_quota",
-        "credit balance",
-        "out of credits",
-        "plan limit",
-        "usage limit",
-        "monthly limit",
-        "weekly limit",
-        "daily limit",
-        "hard limit",
-        "model_not_found",
-        "does not exist",
-    ];
-    NON_RETRYABLE.iter().any(|p| lower.contains(p))
-}
-
-/// Returns true when an HTTP 200 SSE/JSON error payload represents a transient upstream failure
-/// (overloaded, rate-limited, gateway/server error, or dropped upstream stream) that is safe to
-/// retry automatically. Never retries context-window overflow or client/auth errors.
-fn is_transient_stream_error_message(msg: &str) -> bool {
-    if is_context_overflow_message(msg) || is_non_retryable_error_message(msg) {
-        return false;
-    }
-    let lower = msg.to_ascii_lowercase();
-    const TRANSIENT: &[&str] = &[
-        "overloaded",
-        "rate limit",
-        "rate_limit",
-        "resource_exhausted",
-        "too many requests",
-        "service unavailable",
-        "temporarily unavailable",
-        "unavailable",
-        "bad gateway",
-        "gateway timeout",
-        "internal server error",
-        "server_error",
-        "api_error",
-        "upstream error",
-        "upstream timeout",
-        "upstream reset",
-        "upstream unavailable",
-        "connection reset",
-        "broken pipe",
-        "unexpected eof",
-        "stream closed",
-        "status 429",
-        "status 500",
-        "status 502",
-        "status 503",
-        "status 504",
-        "status 529",
-        "http 429",
-        "http 500",
-        "http 502",
-        "http 503",
-        "http 504",
-        "http 529",
-        " 502 ",
-        " 503 ",
-        " 504 ",
-        " 529 ",
-    ];
-    TRANSIENT.iter().any(|p| lower.contains(p))
-}
-
-/// Parses an RFC 9110 IMF-fixdate (`Wed, 21 Oct 2026 07:28:00 GMT`) into a UTC Unix timestamp.
-fn parse_http_date_unix_secs(raw: &str) -> Option<i64> {
-    let parts: Vec<&str> = raw.split_whitespace().collect();
-    if parts.len() != 6 || !parts[5].eq_ignore_ascii_case("GMT") {
-        return None;
-    }
-    if !parts[1].bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let day: i64 = parts[1].parse().ok()?;
-    let month: i64 = match parts[2].to_ascii_lowercase().as_str() {
-        "jan" => 1,
-        "feb" => 2,
-        "mar" => 3,
-        "apr" => 4,
-        "may" => 5,
-        "jun" => 6,
-        "jul" => 7,
-        "aug" => 8,
-        "sep" => 9,
-        "oct" => 10,
-        "nov" => 11,
-        "dec" => 12,
-        _ => return None,
-    };
-    if !parts[3].bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let year: i64 = parts[3].parse().ok()?;
-    if !(1970..=9999).contains(&year) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let mut hms = parts[4].split(':');
-    let hour_str = hms.next()?;
-    let min_str = hms.next()?;
-    let sec_str = hms.next()?;
-    if hms.next().is_some()
-        || !hour_str.bytes().all(|b| b.is_ascii_digit())
-        || !min_str.bytes().all(|b| b.is_ascii_digit())
-        || !sec_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let hour: i64 = hour_str.parse().ok()?;
-    let min: i64 = min_str.parse().ok()?;
-    let sec: i64 = sec_str.parse().ok()?;
-    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
-        return None;
-    }
-    // Howard Hinnant's civil-from-date days since 1970-01-01.
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = month + if month > 2 { -3 } else { 9 };
-    let doy = (153 * m + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
-}
-
-fn parse_retry_after_raw_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
-    if let Ok(secs) = raw.parse::<u64>() {
-        return Some(secs);
-    }
-    if let Ok(secs_f) = raw.parse::<f64>()
-        && secs_f.is_finite()
-        && secs_f >= 0.0
-    {
-        return Some(secs_f.ceil() as u64);
-    }
-    if let Some(target_unix) = parse_http_date_unix_secs(raw) {
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_secs() as i64;
-        return Some(target_unix.saturating_sub(now_unix).max(0) as u64);
-    }
-    None
-}
-
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let secs = parse_retry_after_raw_secs(headers)?;
-    Some(Duration::from_secs(secs.min(MAX_AUTO_RETRY_AFTER_SECS)))
-}
-
-fn format_duration_brief(secs: u64) -> String {
-    if secs >= 3_600 {
-        let h = secs / 3_600;
-        let m = (secs % 3_600) / 60;
-        if m > 0 { format!("{h}h {m}m") } else { format!("{h}h") }
-    } else if secs >= 60 {
-        let m = secs / 60;
-        let s = secs % 60;
-        if s > 0 { format!("{m}m {s}s") } else { format!("{m}m") }
-    } else {
-        format!("{secs}s")
-    }
-}
-
-/// Extracts a human-readable rate-limit/quota reset hint from response headers when available.
-fn format_rate_limit_reset(headers: &reqwest::header::HeaderMap) -> Option<String> {
-    for name in [
-        "anthropic-ratelimit-unified-reset",
-        "anthropic-ratelimit-requests-reset",
-        "anthropic-ratelimit-tokens-reset",
-        "x-ratelimit-reset-requests",
-        "x-ratelimit-reset-tokens",
-        "x-ratelimit-reset",
-    ] {
-        if let Some(val) = headers.get(name).and_then(|h| h.to_str().ok()) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                if let Ok(secs) = trimmed.parse::<u64>()
-                    && secs < 1_000_000_000
-                {
-                    return Some(format!("resets in {}", format_duration_brief(secs)));
-                }
-                return Some(format!("resets at {trimmed}"));
-            }
-        }
-    }
-    if let Some(secs) = parse_retry_after_raw_secs(headers) {
-        return Some(format!("resets in {}", format_duration_brief(secs)));
-    }
-    if let Some(raw) = headers
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|h| h.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(format!("retry after {raw}"));
-    }
-    None
-}
-
-fn retry_backoff(base: Duration, attempt: usize) -> Duration {
-    if base.is_zero() {
-        return Duration::ZERO;
-    }
-    let mult = 1u32.checked_shl((attempt.saturating_sub(1)).min(4) as u32).unwrap_or(16);
-    let raw = base.saturating_mul(mult).min(MAX_RETRY_AFTER);
-    // Apply bounded ±20% jitter so concurrent subagents / background compaction don't retry in lockstep.
-    let mut byte = [0u8; 1];
-    let _ = getrandom::fill(&mut byte);
-    // Scale in [0.80, 1.20] using integer millis.
-    let jitter_pct = 80u128 + (u128::from(byte[0]) * 41) / 256;
-    let ms = (raw.as_millis().saturating_mul(jitter_pct) / 100).max(1);
-    Duration::from_millis(ms.min(u64::MAX as u128) as u64).min(MAX_RETRY_AFTER)
-}
-
-/// Returns true when an error indicates the model server rejected the request because the prompt
-/// exceeded its context window (across llama.cpp, Ollama, vLLM, OpenAI, Anthropic, and gateways).
-pub fn is_context_overflow_error(err: &anyhow::Error) -> bool {
-    is_context_overflow_message(&format!("{err:#}"))
-}
-
-/// String-level matcher for context-window overflow errors.
-pub fn is_context_overflow_message(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    const PATTERNS: &[&str] = &[
-        "context_length_exceeded",
-        "maximum context length",
-        "exceeds the available context",
-        "exceed context limit",
-        "prompt is too long",
-        "input is too long",
-        "too many tokens",
-        "context window",
-        "n_ctx",
-        "context size",
-        "reduce the length of the messages",
-        "token limit exceeded",
-        "prompt too long",
-        "exceeds the maximum number of tokens",
-        "input token count",
-        "token count exceeds",
-        "request_too_large",
-        "request too large",
-    ];
-    PATTERNS.iter().any(|p| lower.contains(p))
-}
-
 /// Resolves the concrete POST URL for `endpoint` and `wire`.
 ///
 /// For [`WireProtocol::GoogleGenAi`], appends `/models/{model}:streamGenerateContent?alt=sse`
@@ -2482,6 +1733,120 @@ async fn send_request_with_retry<'a, 'b>(
     .await
 }
 
+const OPENROUTER_REFERER: &str = "https://github.com/aagedal/entropy";
+const OPENROUTER_TITLE: &str = "Entropy";
+
+fn is_reserved_transport_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "upgrade"
+    )
+}
+
+/// Applies provider-appropriate authentication headers, default gateway attribution headers
+/// (e.g. OpenRouter `HTTP-Referer`/`X-Title`), and user-configured custom HTTP headers onto an
+/// outgoing model API or `/models` discovery request.
+///
+/// Reserved hop-by-hop transport headers and invalid HTTP header names/values are skipped.
+/// Credentials and auth-looking custom header values are marked sensitive in `reqwest`.
+pub(crate) fn apply_request_auth_and_headers(
+    req: reqwest::RequestBuilder,
+    url: &str,
+    api_key: &str,
+    wire: Option<WireProtocol>,
+    custom_headers: &BTreeMap<String, String>,
+) -> reqwest::RequestBuilder {
+    let mut headers = reqwest::header::HeaderMap::new();
+    let key = api_key.trim();
+    let mut sensitive_key = (!key.is_empty())
+        .then(|| reqwest::header::HeaderValue::from_str(key).ok())
+        .flatten();
+    if let Some(ref mut v) = sensitive_key {
+        v.set_sensitive(true);
+    }
+
+    let effective_wire = wire.or_else(|| {
+        if crate::models::is_native_gemini_url(url) {
+            Some(WireProtocol::GoogleGenAi)
+        } else if crate::models::is_anthropic_api_url(url) {
+            Some(WireProtocol::AnthropicMessages)
+        } else {
+            None
+        }
+    });
+
+    match effective_wire {
+        Some(WireProtocol::AnthropicMessages) => {
+            if wire == Some(WireProtocol::AnthropicMessages) || !key.is_empty() {
+                headers.insert(
+                    reqwest::header::HeaderName::from_static("anthropic-version"),
+                    reqwest::header::HeaderValue::from_static(ANTHROPIC_VERSION),
+                );
+            }
+            if let Some(v) = sensitive_key {
+                headers.insert(reqwest::header::HeaderName::from_static("x-api-key"), v);
+            }
+        }
+        Some(WireProtocol::GoogleGenAi) => {
+            if let Some(v) = sensitive_key {
+                headers.insert(reqwest::header::HeaderName::from_static("x-goog-api-key"), v);
+            }
+        }
+        Some(WireProtocol::OpenAiCompletions | WireProtocol::OpenAiResponses) | None => {
+            if !key.is_empty() {
+                if crate::models::is_azure_openai_url(url) {
+                    if let Some(v) = sensitive_key {
+                        headers.insert(reqwest::header::HeaderName::from_static("api-key"), v);
+                    }
+                } else if let Ok(mut bearer) =
+                    reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
+                {
+                    bearer.set_sensitive(true);
+                    headers.insert(reqwest::header::AUTHORIZATION, bearer);
+                }
+            }
+        }
+    }
+
+    if crate::models::is_openrouter_url(url) {
+        headers.insert(
+            reqwest::header::HeaderName::from_static("http-referer"),
+            reqwest::header::HeaderValue::from_static(OPENROUTER_REFERER),
+        );
+        headers.insert(
+            reqwest::header::HeaderName::from_static("x-title"),
+            reqwest::header::HeaderValue::from_static(OPENROUTER_TITLE),
+        );
+    }
+
+    for (raw_name, raw_val) in custom_headers {
+        let name = raw_name.trim();
+        let val = raw_val.trim();
+        if name.is_empty() || val.is_empty() || is_reserved_transport_header(name) {
+            continue;
+        }
+        let Ok(header_name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        let Ok(mut header_val) = reqwest::header::HeaderValue::from_str(val) else {
+            continue;
+        };
+        if crate::secrets::is_auth_header_name(name) {
+            header_val.set_sensitive(true);
+        }
+        headers.insert(header_name, header_val);
+    }
+    req.headers(headers)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_request_with_retry_budget<'a, 'b>(
     client: &reqwest::Client,
@@ -2510,38 +1875,13 @@ async fn send_request_with_retry_budget<'a, 'b>(
         images_stripped = true;
     }
     loop {
-        let mut req = client.post(&url).json(outgoing.as_ref());
-        let key = endpoint.api_key.trim();
-        let mut sensitive_key = (!key.is_empty())
-            .then(|| reqwest::header::HeaderValue::from_str(key).ok())
-            .flatten();
-        if let Some(ref mut v) = sensitive_key {
-            v.set_sensitive(true);
-        }
-        match wire {
-            WireProtocol::AnthropicMessages => {
-                req = req.header("anthropic-version", ANTHROPIC_VERSION);
-                if let Some(v) = sensitive_key {
-                    req = req.header("x-api-key", v);
-                }
-            }
-            WireProtocol::GoogleGenAi => {
-                if let Some(v) = sensitive_key {
-                    req = req.header("x-goog-api-key", v);
-                }
-            }
-            WireProtocol::OpenAiCompletions | WireProtocol::OpenAiResponses => {
-                if !key.is_empty() {
-                    if crate::models::is_azure_openai_url(&url) {
-                        if let Some(v) = sensitive_key {
-                            req = req.header("api-key", v);
-                        }
-                    } else {
-                        req = req.bearer_auth(key);
-                    }
-                }
-            }
-        }
+        let req = apply_request_auth_and_headers(
+            client.post(&url).json(outgoing.as_ref()),
+            &url,
+            &endpoint.api_key,
+            Some(wire),
+            &endpoint.request_overrides.headers,
+        );
         match with_optional_timeout(options.idle_timeout, req.send()).await {
             Ok(Ok(response)) if response.status().is_success() => {
                 if let Some(level) = pending_downgrade {
@@ -3011,7 +2351,7 @@ pub fn build_stream_request_for_window_with_summary(
                     body["chat_template_kwargs"] = json!({ "enable_thinking": true });
                 }
             }
-            if is_deepseek_thinking_model(model) {
+            if is_reasoning_content_required_model(model) {
                 fill_missing_reasoning_content_in_body(&mut body, true);
             }
             body
@@ -3453,16 +2793,21 @@ fn strip_reasoning_content_from_body(body: &mut Value) -> bool {
     removed
 }
 
-fn is_deepseek_thinking_model(model: &str) -> bool {
+fn is_reasoning_content_required_model(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     lower.contains("deepseek-reasoner")
         || lower.contains("deepseek-r1")
         || lower.contains("deepseek-v3.2")
         || lower.contains("deepseek-v4")
+        || lower.contains("kimi-k2.5")
+        || lower.contains("kimi-k2-thinking")
+        || lower.contains("glm-4.7")
+        || lower.contains("glm-5")
 }
 
-fn is_deepseek_endpoint(url: &str, model: &str) -> bool {
-    url.to_ascii_lowercase().contains("deepseek") || is_deepseek_thinking_model(model)
+fn requires_reasoning_content_in_tool_turns(url: &str, model: &str) -> bool {
+    let u = url.to_ascii_lowercase();
+    u.contains("deepseek") || u.contains("moonshot.ai") || is_reasoning_content_required_model(model)
 }
 
 /// Populates `"reasoning_content": ""` on OpenAI Chat Completions assistant `tool_calls`
@@ -3501,553 +2846,6 @@ pub(crate) fn fill_missing_reasoning_content_in_body(
         }
     }
     changed
-}
-
-const IMAGE_OMITTED_NOTE: &str =
-    "[Image omitted: active model/server does not accept image inputs]";
-
-/// Returns `true` when an HTTP error indicates the server rejected multimodal image content
-/// (text-only model/server rejecting image parts with 400/422, or oversized image payload 413).
-pub(crate) fn is_image_unsupported_error(status: reqwest::StatusCode, msg: &str) -> bool {
-    match status.as_u16() {
-        413 => true,
-        400 | 422 => {
-            let lower = msg.to_ascii_lowercase();
-            let mentions_media = [
-                "image",
-                "vision",
-                "multimodal",
-                "mmproj",
-                "inline_data",
-                "inlinedata",
-            ]
-            .iter()
-            .any(|k| lower.contains(k));
-            let mentions_rejection = [
-                "not supported",
-                "unsupported",
-                "does not support",
-                "doesn't support",
-                "do not support",
-                "not enabled",
-                "text only",
-                "text-only",
-                "no mmproj",
-                "cannot read",
-                "can't read",
-                "cannot process",
-                "invalid",
-                "unknown variant",
-                "expected a string",
-                "expected string",
-                "must be a string",
-                "not a multimodal",
-            ]
-            .iter()
-            .any(|k| lower.contains(k));
-            mentions_media && mentions_rejection
-        }
-        _ => false,
-    }
-}
-
-/// Returns `true` when a 400/422 image error indicates the endpoint/model fundamentally lacks
-/// vision support (safe to cache as text-only), rather than a single invalid/corrupt image.
-fn is_model_lacks_vision_error(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    [
-        "not supported",
-        "unsupported",
-        "does not support",
-        "doesn't support",
-        "do not support",
-        "not enabled",
-        "text only",
-        "text-only",
-        "no mmproj",
-        "unknown variant",
-        "expected a string",
-        "expected string",
-        "must be a string",
-        "not a multimodal",
-    ]
-    .iter()
-    .any(|k| lower.contains(k))
-}
-
-async fn read_bounded_error_text(mut response: reqwest::Response, max_bytes: usize) -> String {
-    let mut buf = Vec::with_capacity(
-        response
-            .content_length()
-            .map(|n| (n as usize).min(max_bytes))
-            .unwrap_or(0),
-    );
-    while let Ok(Some(chunk)) = response.chunk().await {
-        let remaining = max_bytes.saturating_sub(buf.len());
-        if remaining == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-        if buf.len() >= max_bytes {
-            break;
-        }
-    }
-    String::from_utf8_lossy(&buf).into_owned()
-}
-
-/// Read-only check matching [`strip_images_from_body`] so callers avoid cloning an entire
-/// outgoing request payload via `Cow::to_mut()` when no image parts are present.
-fn body_has_images(wire: WireProtocol, body: &Value) -> bool {
-    match wire {
-        WireProtocol::OpenAiCompletions => body
-            .get("messages")
-            .and_then(Value::as_array)
-            .is_some_and(|messages| {
-                messages.iter().any(|msg| {
-                    msg.get("content")
-                        .and_then(Value::as_array)
-                        .is_some_and(|parts| {
-                            parts.iter().any(|p| {
-                                matches!(
-                                    p.get("type").and_then(Value::as_str),
-                                    Some("image_url" | "input_image" | "image")
-                                )
-                            })
-                        })
-                })
-            }),
-        WireProtocol::OpenAiResponses => body
-            .get("input")
-            .and_then(Value::as_array)
-            .is_some_and(|input| {
-                input.iter().any(|item| {
-                    ["content", "output"].into_iter().any(|field| {
-                        item.get(field)
-                            .and_then(Value::as_array)
-                            .is_some_and(|parts| {
-                                parts.iter().any(|p| {
-                                    matches!(
-                                        p.get("type").and_then(Value::as_str),
-                                        Some("input_image" | "image_url" | "image")
-                                    )
-                                })
-                            })
-                    })
-                })
-            }),
-        WireProtocol::AnthropicMessages => body
-            .get("messages")
-            .and_then(Value::as_array)
-            .is_some_and(|messages| {
-                messages.iter().any(|msg| {
-                    msg.get("content")
-                        .and_then(Value::as_array)
-                        .is_some_and(|parts| {
-                            parts.iter().any(|p| match p.get("type").and_then(Value::as_str) {
-                                Some("image") => true,
-                                Some("tool_result") => p
-                                    .get("content")
-                                    .and_then(Value::as_array)
-                                    .is_some_and(|inner| {
-                                        inner.iter().any(|sub| {
-                                            sub.get("type").and_then(Value::as_str) == Some("image")
-                                        })
-                                    }),
-                                _ => false,
-                            })
-                        })
-                })
-            }),
-        WireProtocol::GoogleGenAi => body
-            .get("contents")
-            .and_then(Value::as_array)
-            .is_some_and(|contents| {
-                contents.iter().any(|c| {
-                    c.get("parts")
-                        .and_then(Value::as_array)
-                        .is_some_and(|parts| {
-                            parts.iter().any(|p| {
-                                p.get("inlineData").is_some() || p.get("inline_data").is_some()
-                            })
-                        })
-                })
-            }),
-    }
-}
-
-/// Replaces multimodal image parts in an outgoing request payload with a plain-text omission note
-/// across all four wire protocols. Returns `true` when at least one image part was stripped.
-pub(crate) fn strip_images_from_body(wire: WireProtocol, body: &mut Value) -> bool {
-    let mut stripped = false;
-    match wire {
-        WireProtocol::OpenAiCompletions => {
-            if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
-                for msg in messages {
-                    if let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) {
-                        let mut changed = false;
-                        for part in parts.iter_mut() {
-                            if matches!(
-                                part.get("type").and_then(Value::as_str),
-                                Some("image_url" | "input_image" | "image")
-                            ) {
-                                *part = json!({ "type": "text", "text": IMAGE_OMITTED_NOTE });
-                                changed = true;
-                                stripped = true;
-                            }
-                        }
-                        if changed {
-                            // Collapse text-only content arrays back to a plain string for maximal
-                            // compatibility with strict text-only OpenAI-compatible servers.
-                            let all_text = parts.iter().all(|p| {
-                                p.get("type").and_then(Value::as_str) == Some("text")
-                                    && p.get("text").and_then(Value::as_str).is_some()
-                            });
-                            if all_text {
-                                let joined = parts
-                                    .iter()
-                                    .filter_map(|p| p.get("text").and_then(Value::as_str))
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                msg["content"] = Value::String(joined);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        WireProtocol::OpenAiResponses => {
-            if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
-                for item in input {
-                    for field in ["content", "output"] {
-                        if let Some(parts) = item.get_mut(field).and_then(Value::as_array_mut) {
-                            for part in parts.iter_mut() {
-                                if matches!(
-                                    part.get("type").and_then(Value::as_str),
-                                    Some("input_image" | "image_url" | "image")
-                                ) {
-                                    *part = json!({ "type": "input_text", "text": IMAGE_OMITTED_NOTE });
-                                    stripped = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        WireProtocol::AnthropicMessages => {
-            if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
-                for msg in messages {
-                    if let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) {
-                        for part in parts.iter_mut() {
-                            match part.get("type").and_then(Value::as_str) {
-                                Some("image") => {
-                                    *part = json!({ "type": "text", "text": IMAGE_OMITTED_NOTE });
-                                    stripped = true;
-                                }
-                                Some("tool_result") => {
-                                    if let Some(inner) =
-                                        part.get_mut("content").and_then(Value::as_array_mut)
-                                    {
-                                        for sub in inner.iter_mut() {
-                                            if sub.get("type").and_then(Value::as_str) == Some("image")
-                                            {
-                                                *sub = json!({ "type": "text", "text": IMAGE_OMITTED_NOTE });
-                                                stripped = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        WireProtocol::GoogleGenAi => {
-            if let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) {
-                for content in contents {
-                    if let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) {
-                        for part in parts.iter_mut() {
-                            if part.get("inlineData").is_some() || part.get("inline_data").is_some()
-                            {
-                                *part = json!({ "text": IMAGE_OMITTED_NOTE });
-                                stripped = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    stripped
-}
-
-/// Returns `true` when an HTTP 400/422 message indicates the combined `input + max_tokens`
-/// exceeded the server's context window (so clamping the reply limit can recover without
-/// discarding conversation history).
-pub(crate) fn is_max_tokens_window_error(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    let mentions_limit = [
-        "max_tokens",
-        "max_completion_tokens",
-        "max_output_tokens",
-        "maxoutputtokens",
-        "in the completion",
-        "completion tokens",
-    ]
-    .iter()
-    .any(|k| lower.contains(k));
-    if !mentions_limit {
-        return false;
-    }
-    is_context_overflow_message(&lower)
-        || [
-            "exceed",
-            "exceeds",
-            "too large",
-            "must be <=",
-            "must be less",
-            "at most",
-            "maximum",
-        ]
-        .iter()
-        .any(|k| lower.contains(k))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ParsedStrictRoom {
-    Enough(u64),
-    Insufficient,
-    Unknown,
-}
-
-fn parse_strict_window_room_status(msg: &str) -> ParsedStrictRoom {
-    let lower = msg.to_ascii_lowercase();
-    let extract_first_num = |slice: &str| -> Option<u64> {
-        let mut digits = String::new();
-        for ch in slice.chars() {
-            if ch.is_ascii_digit() {
-                digits.push(ch);
-            } else if ch == ',' && !digits.is_empty() {
-                continue;
-            } else if !digits.is_empty() {
-                break;
-            }
-        }
-        digits.parse::<u64>().ok()
-    };
-    let extract_last_num = |slice: &str| -> Option<u64> {
-        let mut digits_rev = String::new();
-        for ch in slice.chars().rev() {
-            if ch.is_ascii_digit() {
-                digits_rev.push(ch);
-            } else if ch == ',' && !digits_rev.is_empty() {
-                continue;
-            } else if !digits_rev.is_empty() {
-                break;
-            }
-        }
-        let digits: String = digits_rev.chars().rev().collect();
-        digits.parse::<u64>().ok()
-    };
-
-    // Pattern A (SGLang / vLLM / OpenAI):
-    // "... maximum context length is 262144 tokens. However, you requested 262500 tokens (200000 in the messages, 62500 in the completion)"
-    if let Some(win_pos) = lower.find("maximum context length is ")
-        && let Some(window) = extract_first_num(&lower[win_pos + "maximum context length is ".len()..])
-        && let Some(msg_pos) = lower.find(" in the messages")
-        && let Some(input) = extract_last_num(&lower[..msg_pos])
-    {
-        let room = window.saturating_sub(input).saturating_sub(256);
-        return if room >= 1_024 {
-            ParsedStrictRoom::Enough(room)
-        } else {
-            ParsedStrictRoom::Insufficient
-        };
-    }
-
-    // Pattern B (Anthropic / strict gateways):
-    // "input length and `max_tokens` exceed context limit: 195000 + 16384 > 200000"
-    if let Some(gt_pos) = lower.find(" > ")
-        && let Some(plus_pos) = lower[..gt_pos].rfind(" + ")
-        && let Some(input) = extract_last_num(&lower[..plus_pos])
-        && let Some(window) = extract_first_num(&lower[gt_pos + 3..])
-        && window > 0
-    {
-        let room = window.saturating_sub(input).saturating_sub(256);
-        return if room >= 1_024 {
-            ParsedStrictRoom::Enough(room)
-        } else {
-            ParsedStrictRoom::Insufficient
-        };
-    }
-
-    ParsedStrictRoom::Unknown
-}
-
-/// Parses exact remaining output-token room (`window - input - 256`) from common strict-server
-/// overflow errors (SGLang, vLLM, OpenAI, Anthropic). Returns `None` if no counts can be parsed
-/// or if fewer than `1,024` tokens of room remain (meaning the prompt itself fills the window).
-#[cfg(test)]
-pub(crate) fn parse_strict_window_room(msg: &str) -> Option<u64> {
-    match parse_strict_window_room_status(msg) {
-        ParsedStrictRoom::Enough(room) => Some(room),
-        ParsedStrictRoom::Insufficient | ParsedStrictRoom::Unknown => None,
-    }
-}
-
-/// Lowers an explicit reply-token limit in `body` (or inserts one when the server reported exact
-/// remaining context room and the request omitted an explicit ceiling) after a strict-server
-/// HTTP 400/422 window rejection, keeping Anthropic/Gemini thinking budgets strictly below the
-/// new ceiling. Returns `true` if `body` was updated with a strictly smaller or newly bounded limit.
-pub(crate) fn clamp_reply_limit_in_body(
-    wire: WireProtocol,
-    body: &mut Value,
-    server_msg: &str,
-) -> bool {
-    const MIN_CLAMPED_MAX: u64 = 1_024;
-    let parsed_room = parse_strict_window_room_status(server_msg);
-    if parsed_room == ParsedStrictRoom::Insufficient {
-        return false;
-    }
-    let compute_new = |current: u64| -> Option<u64> {
-        if current <= MIN_CLAMPED_MAX {
-            return None;
-        }
-        let target = match parsed_room {
-            ParsedStrictRoom::Enough(room) => room.clamp(MIN_CLAMPED_MAX, current.saturating_sub(1)),
-            ParsedStrictRoom::Unknown => (current / 2).max(MIN_CLAMPED_MAX),
-            ParsedStrictRoom::Insufficient => return None,
-        };
-        (target < current).then_some(target)
-    };
-
-    match wire {
-        WireProtocol::OpenAiCompletions => {
-            let mut has_explicit = false;
-            for field in ["max_completion_tokens", "max_tokens"] {
-                if let Some(cur) = body.get(field).and_then(Value::as_u64) {
-                    has_explicit = true;
-                    if let Some(next) = compute_new(cur) {
-                        body[field] = json!(next);
-                        return true;
-                    }
-                }
-            }
-            if !has_explicit
-                && let ParsedStrictRoom::Enough(room) = parsed_room
-            {
-                let target = room.max(MIN_CLAMPED_MAX);
-                let field = if body
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_openai_reasoning_model)
-                {
-                    "max_completion_tokens"
-                } else {
-                    "max_tokens"
-                };
-                body[field] = json!(target);
-                return true;
-            }
-            false
-        }
-        WireProtocol::OpenAiResponses => {
-            if let Some(cur) = body.get("max_output_tokens").and_then(Value::as_u64) {
-                if let Some(next) = compute_new(cur) {
-                    body["max_output_tokens"] = json!(next);
-                    return true;
-                }
-                return false;
-            }
-            if let ParsedStrictRoom::Enough(room) = parsed_room {
-                body["max_output_tokens"] = json!(room.max(MIN_CLAMPED_MAX));
-                return true;
-            }
-            false
-        }
-        WireProtocol::AnthropicMessages => {
-            if let Some(cur) = body.get("max_tokens").and_then(Value::as_u64)
-                && let Some(next) = compute_new(cur)
-            {
-                body["max_tokens"] = json!(next);
-                // Keep Anthropic's `thinking.budget_tokens < max_tokens` invariant valid.
-                if let Some(budget) = body
-                    .get("thinking")
-                    .and_then(|t| t.get("budget_tokens"))
-                    .and_then(Value::as_u64)
-                {
-                    let headroom = u64::from(answer_headroom_tokens(next.min(u32::MAX as u64) as u32));
-                    let max_budget = next.saturating_sub(headroom);
-                    if max_budget < 1_024 {
-                        if let Some(obj) = body.as_object_mut() {
-                            obj.remove("thinking");
-                        }
-                    } else if budget > max_budget {
-                        body["thinking"]["budget_tokens"] = json!(max_budget);
-                    }
-                }
-                return true;
-            }
-            false
-        }
-        WireProtocol::GoogleGenAi => {
-            let reconcile_gemini_thinking =
-                |gen_cfg: &mut serde_json::Map<String, Value>, next: u64| {
-                    let mut remove_thinking_cfg = false;
-                    if let Some(tcfg) = gen_cfg
-                        .get_mut("thinkingConfig")
-                        .and_then(Value::as_object_mut)
-                        && let Some(budget) = tcfg.get("thinkingBudget").and_then(Value::as_u64)
-                        && budget > 0
-                    {
-                        let headroom =
-                            u64::from(answer_headroom_tokens(next.min(u32::MAX as u64) as u32));
-                        let max_budget = next.saturating_sub(headroom);
-                        if max_budget < 512 {
-                            remove_thinking_cfg = true;
-                        } else if budget > max_budget {
-                            tcfg.insert("thinkingBudget".into(), json!(max_budget));
-                        }
-                    }
-                    if remove_thinking_cfg {
-                        gen_cfg.remove("thinkingConfig");
-                    }
-                };
-            if let Some(cur) = body
-                .get("generationConfig")
-                .and_then(|g| g.get("maxOutputTokens"))
-                .and_then(Value::as_u64)
-            {
-                if let Some(next) = compute_new(cur)
-                    && let Some(gen_cfg) = body
-                        .get_mut("generationConfig")
-                        .and_then(Value::as_object_mut)
-                {
-                    gen_cfg.insert("maxOutputTokens".into(), json!(next));
-                    reconcile_gemini_thinking(gen_cfg, next);
-                    return true;
-                }
-                return false;
-            }
-            if let ParsedStrictRoom::Enough(room) = parsed_room {
-                let next = room.max(MIN_CLAMPED_MAX);
-                if !body.get("generationConfig").is_some_and(Value::is_object) {
-                    body["generationConfig"] = json!({});
-                }
-                if let Some(gen_cfg) = body
-                    .get_mut("generationConfig")
-                    .and_then(Value::as_object_mut)
-                {
-                    gen_cfg.insert("maxOutputTokens".into(), json!(next));
-                    reconcile_gemini_thinking(gen_cfg, next);
-                    return true;
-                }
-            }
-            false
-        }
-    }
 }
 
 /// Sends a minimal non-streaming cache-warming ping (`max_tokens: 1`) on Anthropic Messages
