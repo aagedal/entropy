@@ -322,8 +322,15 @@ impl ChatStore {
 
     pub fn save(&self, chat: &mut Chat) -> anyhow::Result<()> {
         let path = self.prepare_chat_for_save(chat)?;
-        let lock = chat_write_lock(&path);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = chat_write_gate(&path);
+        let my_seq = gate.reserve_seq();
+        let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_seq = guard.last_seq.max(my_seq);
+        guard.absorb_metrics(
+            chat.session_prompt_tokens,
+            chat.session_completion_tokens,
+            chat.session_cost_usd,
+        );
         write_private_json(&path, chat)?;
         Ok(())
     }
@@ -333,8 +340,19 @@ impl ChatStore {
     /// contiguous JSON buffer (avoiding an expensive deep clone of every `serde_json::Value`
     /// node), and offloads atomic temp-file write, `sync_all`, and rename onto Tokio's blocking
     /// pool so async worker threads are never stalled by `fsync`.
+    ///
+    /// Coordinates per-chat write ordering via a monotonic sequence counter so an older queued
+    /// `save_async` task cannot clobber a newer save or a concurrent `update_session_metrics`
+    /// flush.
     pub async fn save_async(&self, chat: &mut Chat) -> anyhow::Result<()> {
         let path = self.prepare_chat_for_save(chat)?;
+        let gate = chat_write_gate(&path);
+        let my_seq = gate.reserve_seq();
+        let (snap_prompt, snap_completion, snap_cost) = (
+            chat.session_prompt_tokens,
+            chat.session_completion_tokens,
+            chat.session_cost_usd,
+        );
         let bytes = if tokio::runtime::Handle::try_current()
             .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
         {
@@ -343,9 +361,33 @@ impl ChatStore {
             serde_json::to_vec(chat)?
         };
         tokio::task::spawn_blocking(move || {
-            let lock = chat_write_lock(&path);
-            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            crate::fs_util::atomic_write_private(&path, &bytes).map_err(anyhow::Error::from)
+            let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            if my_seq < guard.last_seq {
+                return Ok(());
+            }
+            guard.last_seq = my_seq;
+            guard.absorb_metrics(snap_prompt, snap_completion, snap_cost);
+            // If a concurrent `update_session_metrics` advanced monotonic session totals after we
+            // serialized `bytes`, merge those higher totals before writing so metrics aren't lost.
+            let final_bytes = if guard.max_prompt_tokens > snap_prompt
+                || guard.max_completion_tokens > snap_completion
+                || guard.max_cost_usd > snap_cost + f64::EPSILON
+            {
+                if let Ok(mut parsed) = serde_json::from_slice::<Chat>(&bytes) {
+                    parsed.session_prompt_tokens =
+                        parsed.session_prompt_tokens.max(guard.max_prompt_tokens);
+                    parsed.session_completion_tokens = parsed
+                        .session_completion_tokens
+                        .max(guard.max_completion_tokens);
+                    parsed.session_cost_usd = parsed.session_cost_usd.max(guard.max_cost_usd);
+                    serde_json::to_vec(&parsed).unwrap_or(bytes)
+                } else {
+                    bytes
+                }
+            } else {
+                bytes
+            };
+            crate::fs_util::atomic_write_private(&path, &final_bytes).map_err(anyhow::Error::from)
         })
         .await
         .map_err(|e| anyhow::anyhow!("chat save task failed: {e}"))?
@@ -366,17 +408,20 @@ impl ChatStore {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(valid_id(id), "bad chat id");
         let path = self.folder(project)?.join(format!("{id}.json"));
-        let lock = chat_write_lock(&path);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = chat_write_gate(&path);
+        let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.absorb_metrics(prompt_tokens, completion_tokens, cost_usd);
         let raw = match std::fs::read_to_string(&path) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(anyhow::anyhow!("{}: {e}", path.display())),
         };
         let mut on_disk: Chat = serde_json::from_str(&raw)?;
-        let new_prompt = on_disk.session_prompt_tokens.max(prompt_tokens);
-        let new_completion = on_disk.session_completion_tokens.max(completion_tokens);
-        let new_cost = on_disk.session_cost_usd.max(cost_usd);
+        let new_prompt = on_disk.session_prompt_tokens.max(guard.max_prompt_tokens);
+        let new_completion = on_disk
+            .session_completion_tokens
+            .max(guard.max_completion_tokens);
+        let new_cost = on_disk.session_cost_usd.max(guard.max_cost_usd);
         if on_disk.session_prompt_tokens == new_prompt
             && on_disk.session_completion_tokens == new_completion
             && (on_disk.session_cost_usd - new_cost).abs() <= f64::EPSILON
@@ -1427,73 +1472,66 @@ where
     deserializer.deserialize_seq(LenVisitor)
 }
 
-fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
+#[derive(Default)]
+struct ChatWriteState {
+    last_seq: u64,
+    max_prompt_tokens: u64,
+    max_completion_tokens: u64,
+    max_cost_usd: f64,
 }
 
-fn chat_write_lock(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+impl ChatWriteState {
+    fn absorb_metrics(&mut self, prompt: u64, completion: u64, cost_usd: f64) {
+        self.max_prompt_tokens = self.max_prompt_tokens.max(prompt);
+        self.max_completion_tokens = self.max_completion_tokens.max(completion);
+        if cost_usd.is_finite() {
+            self.max_cost_usd = self.max_cost_usd.max(cost_usd);
+        }
+    }
+}
+
+struct ChatWriteGate {
+    next_seq: std::sync::atomic::AtomicU64,
+    state: std::sync::Mutex<ChatWriteState>,
+}
+
+impl ChatWriteGate {
+    fn new() -> Self {
+        Self {
+            next_seq: std::sync::atomic::AtomicU64::new(1),
+            state: std::sync::Mutex::new(ChatWriteState::default()),
+        }
+    }
+
+    fn reserve_seq(&self) -> u64 {
+        self.next_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn chat_write_gate(path: &Path) -> std::sync::Arc<ChatWriteGate> {
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock, Weak};
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+    use std::sync::{Arc, Mutex, OnceLock};
+    // Retain strong `Arc<ChatWriteGate>` entries (pruned when exceeding 256 idle paths) so
+    // monotonic `last_seq` and `max_*` metrics survive between `update_session_metrics` and a
+    // subsequent `save_async` call on the same chat file.
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<ChatWriteGate>>>> = OnceLock::new();
     let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = map.get(path).and_then(Weak::upgrade) {
-        return existing;
+    if let Some(existing) = map.get(path) {
+        return Arc::clone(existing);
     }
-    if map.len() > 64 {
-        map.retain(|_, v| v.strong_count() > 0);
+    if map.len() >= 256 {
+        map.retain(|_, v| Arc::strong_count(v) > 1);
     }
-    let lock = Arc::new(Mutex::new(()));
-    map.insert(path.to_path_buf(), Arc::downgrade(&lock));
-    lock
+    let gate = Arc::new(ChatWriteGate::new());
+    map.insert(path.to_path_buf(), Arc::clone(&gate));
+    gate
 }
 
 fn write_private_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> anyhow::Result<()> {
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
-    let write_res: anyhow::Result<()> = (|| {
-        #[cfg(unix)]
-        let mut f = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&tmp)?
-        };
-        #[cfg(not(unix))]
-        let mut f = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)?;
-        {
-            let mut writer = std::io::BufWriter::new(&mut f);
-            serde_json::to_writer(&mut writer, value)?;
-            writer.flush()?;
-        }
-        #[cfg(unix)]
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    write_res
+    let bytes = serde_json::to_vec(value)?;
+    crate::fs_util::atomic_write_private(path, &bytes).map_err(anyhow::Error::from)
 }
 
 /// Deterministic alphanumeric project ID derived from a workspace folder path (for standalone CLI/TUI).
@@ -2422,6 +2460,40 @@ mod tests {
         assert_eq!(reloaded.session_prompt_tokens, 1200);
         assert_eq!(reloaded.session_completion_tokens, 400);
         assert!((reloaded.session_cost_usd - 0.05).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_async_preserves_higher_concurrent_session_metrics() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-chat-async-metrics-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ChatStore::at(&dir);
+        let mut chat = Chat::new("Async metrics test");
+        chat.project = "proj1".into();
+        chat.messages.push(json!({"role": "user", "content": "turn 1"}));
+        store.save(&mut chat).unwrap();
+
+        store
+            .update_session_metrics("proj1", &chat.id, 3000, 900, 0.12)
+            .unwrap();
+
+        // Now save a chat clone whose in-memory metrics are still 0 — `save_async` must retain
+        // the higher monotonic totals tracked in the per-chat write gate.
+        chat.messages.push(json!({"role": "user", "content": "turn 2"}));
+        store.save_async(&mut chat).await.unwrap();
+
+        let reloaded = store.load("proj1", &chat.id).unwrap();
+        assert_eq!(reloaded.messages.len(), 2);
+        assert_eq!(reloaded.session_prompt_tokens, 3000);
+        assert_eq!(reloaded.session_completion_tokens, 900);
+        assert!((reloaded.session_cost_usd - 0.12).abs() < 1e-9);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

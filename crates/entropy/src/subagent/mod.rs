@@ -795,9 +795,32 @@ pub async fn run_subagent_loop_with_capabilities(
         sub_budget,
         lsp,
         caps,
+        None,
     ))
     .await
     .0
+}
+
+/// Combines a parent sub-agent cancel receiver with a nested child's individual cancel receiver,
+/// returning `(combined_rx, forwarder_handle)` so either cancelling the parent or cancelling the
+/// nested child individually immediately cancels the child.
+fn combine_nested_cancel(
+    mut parent_sub_cancel: watch::Receiver<bool>,
+    mut own_cancel: watch::Receiver<bool>,
+) -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {
+    let initial = *parent_sub_cancel.borrow() || *own_cancel.borrow();
+    let (tx, rx) = watch::channel(initial);
+    let handle = tokio::spawn(async move {
+        if initial {
+            return;
+        }
+        tokio::select! {
+            _ = wait_cancelled(&mut parent_sub_cancel) => { let _ = tx.send(true); }
+            _ = wait_cancelled(&mut own_cancel) => { let _ = tx.send(true); }
+            _ = tx.closed() => {}
+        }
+    });
+    (rx, handle)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -815,6 +838,7 @@ async fn run_subagent_loop_with_capabilities_inner(
     sub_budget: SubagentBudget,
     lsp: Option<Arc<LspManager>>,
     caps: SubagentCapabilities,
+    sessions: Option<&SessionManager>,
 ) -> (String, Option<TokenUsage>) {
     let started_at = Instant::now();
     let max_steps = sub_budget.max_steps.max(1);
@@ -1055,6 +1079,11 @@ async fn run_subagent_loop_with_capabilities_inner(
         &direct_keys,
     );
     let masked_prompt = secret_masker.mask(&req.prompt).into_owned();
+    let initial_user_prompt = if req.role.trim().is_empty() {
+        masked_prompt.clone()
+    } else {
+        format!("[Role: {}]\n{}", req.role.trim(), masked_prompt)
+    };
     let mut prior_elapsed_ms: u64 = 0;
     let mut prior_usage = TokenUsage::default();
     let mut has_prior_usage = false;
@@ -1105,8 +1134,10 @@ async fn run_subagent_loop_with_capabilities_inner(
         if let Some(meta) = chat.subagent.as_mut() {
             meta.mode = Some(req.mode.label().to_string());
         }
+        // Persist the exact `[Role: ...]`-framed first prompt sent to the model so `resume`
+        // preserves KV-cache prefix parity and role framing on message 0.
         chat.messages
-            .push(json!({ "role": "user", "content": masked_prompt }));
+            .push(json!({ "role": "user", "content": initial_user_prompt }));
         let _ = p.store.save_async(&mut chat).await;
         Some(chat)
     } else {
@@ -1288,11 +1319,6 @@ async fn run_subagent_loop_with_capabilities_inner(
         let mut last_reported_prompt_tokens: Option<u64> = None;
         let mut doom_guard = DoomLoopGuard::default();
         let system = json!({ "role": "system", "content": system_text });
-        let initial_user_prompt = if req.role.trim().is_empty() {
-            masked_prompt.clone()
-        } else {
-            format!("[Role: {}]\n{}", req.role.trim(), masked_prompt)
-        };
         let mut messages = if prior_messages.is_empty() {
             vec![json!({ "role": "user", "content": initial_user_prompt })]
         } else {
@@ -1775,6 +1801,10 @@ async fn run_subagent_loop_with_capabilities_inner(
                 }
                 let reply_ref = &reply;
                 let worktree_ws_path = worktree.as_ref().map(|wt| wt.workspace_path.clone());
+                let nested_concurrency = crate::profile::RuntimeProfile::detect(endpoint)
+                    .subagent_max_concurrency
+                    .max(1);
+                let nested_sem = Arc::new(tokio::sync::Semaphore::new(nested_concurrency));
                 let futs = reply.calls.iter().map(|sub_call| {
                     let ws_ref = &workspace;
                     let masker_ref = &secret_masker;
@@ -1782,6 +1812,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                     let sub_cancel_rx = subagent_cancel.clone();
                     let wt_path = worktree_ws_path.clone();
                     let caps_ref = &caps;
+                    let nested_sem = nested_sem.clone();
                     async move {
                         if crate::engine::sse::is_truncated_tool_call(reply_ref, sub_call) {
                             return (false, truncated_tool_call_error(&sub_call.name), None);
@@ -1790,6 +1821,9 @@ async fn run_subagent_loop_with_capabilities_inner(
                             match SubagentRequest::from_call(sub_call) {
                                 Err(err_msg) => return (false, err_msg, None),
                                 Ok(mut child_req) => {
+                                    // Bound nested parallel sub-agent concurrency to match the
+                                    // endpoint's RuntimeProfile / local KV-cache slot count.
+                                    let _permit = nested_sem.acquire_owned().await.ok();
                                     // Namespace nested child IDs under the parent subagent ID so
                                     // local servers that reset tool call IDs per conversation
                                     // (`call_0`, `call_1`, ...) never overwrite parent/sibling
@@ -1827,6 +1861,51 @@ async fn run_subagent_loop_with_capabilities_inner(
                                         } else {
                                             folders
                                         };
+                                    struct NestedCancelCleanup<'a> {
+                                        sessions: Option<&'a SessionManager>,
+                                        chat_id: &'a str,
+                                        id: String,
+                                        fwd: Option<tokio::task::JoinHandle<()>>,
+                                    }
+                                    impl Drop for NestedCancelCleanup<'_> {
+                                        fn drop(&mut self) {
+                                            if let Some(h) = self.fwd.take() {
+                                                h.abort();
+                                            }
+                                            if let Some(s) = self.sessions {
+                                                if self.chat_id.is_empty() {
+                                                    s.unregister_subagent_cancel(&self.id);
+                                                } else {
+                                                    s.unregister_subagent_cancel_for_chat(
+                                                        self.chat_id,
+                                                        &self.id,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let (effective_child_cancel, fwd_handle) =
+                                        if let Some(s) = sessions {
+                                            let own_rx = if parent_chat_id.is_empty() {
+                                                s.register_subagent_cancel(&child_req.id)
+                                            } else {
+                                                s.register_subagent_cancel_for_chat(
+                                                    parent_chat_id,
+                                                    &child_req.id,
+                                                )
+                                            };
+                                            let (combined, h) =
+                                                combine_nested_cancel(sub_cancel_rx, own_rx);
+                                            (combined, Some(h))
+                                        } else {
+                                            (sub_cancel_rx, None)
+                                        };
+                                    let _child_cancel_guard = NestedCancelCleanup {
+                                        sessions,
+                                        chat_id: parent_chat_id,
+                                        id: child_req.id.clone(),
+                                        fwd: fwd_handle,
+                                    };
                                     let (out, nested_usage) = Box::pin(
                                         run_subagent_loop_with_capabilities_inner(
                                             project_name,
@@ -1836,12 +1915,13 @@ async fn run_subagent_loop_with_capabilities_inner(
                                             model_label,
                                             &child_req,
                                             cancel_rx,
-                                            sub_cancel_rx,
+                                            effective_child_cancel,
                                             observer,
                                             persistence,
                                             child_budget,
                                             None,
                                             child_caps,
+                                            sessions,
                                         ),
                                     )
                                     .await;
@@ -1885,21 +1965,27 @@ async fn run_subagent_loop_with_capabilities_inner(
                         .into_iter()
                         .map(|(executed, out, child_usage)| {
                             if let Some(u) = child_usage {
-                                has_usage = true;
-                                cumulative_usage.prompt_tokens =
-                                    cumulative_usage.prompt_tokens.saturating_add(u.prompt_tokens);
-                                cumulative_usage.completion_tokens = cumulative_usage
-                                    .completion_tokens
-                                    .saturating_add(u.completion_tokens);
-                                cumulative_usage.total_tokens =
-                                    cumulative_usage.total_tokens.saturating_add(u.total_tokens);
-                                cumulative_usage.cached_tokens =
-                                    cumulative_usage.cached_tokens.saturating_add(u.cached_tokens);
-                                cumulative_usage.cache_write_tokens = cumulative_usage
-                                    .cache_write_tokens
-                                    .saturating_add(u.cache_write_tokens);
+                                // Always charge nested child tokens against the parent's token
+                                // budget, but only fold into `cumulative_usage` when there is no
+                                // shared `observer` (otherwise the child already emitted its own
+                                // `Usage`/`Completed` events and folding would double-count cost).
                                 est_cumulative_tokens =
                                     est_cumulative_tokens.saturating_add(u.total_tokens);
+                                if observer.is_none() {
+                                    has_usage = true;
+                                    cumulative_usage.prompt_tokens =
+                                        cumulative_usage.prompt_tokens.saturating_add(u.prompt_tokens);
+                                    cumulative_usage.completion_tokens = cumulative_usage
+                                        .completion_tokens
+                                        .saturating_add(u.completion_tokens);
+                                    cumulative_usage.total_tokens =
+                                        cumulative_usage.total_tokens.saturating_add(u.total_tokens);
+                                    cumulative_usage.cached_tokens =
+                                        cumulative_usage.cached_tokens.saturating_add(u.cached_tokens);
+                                    cumulative_usage.cache_write_tokens = cumulative_usage
+                                        .cache_write_tokens
+                                        .saturating_add(u.cache_write_tokens);
+                                }
                             }
                             (executed, out)
                         })
@@ -2027,6 +2113,51 @@ async fn run_subagent_loop_with_capabilities_inner(
                                     } else {
                                         folders
                                     };
+                                struct SeqNestedCancelCleanup<'a> {
+                                    sessions: Option<&'a SessionManager>,
+                                    chat_id: &'a str,
+                                    id: String,
+                                    fwd: Option<tokio::task::JoinHandle<()>>,
+                                }
+                                impl Drop for SeqNestedCancelCleanup<'_> {
+                                    fn drop(&mut self) {
+                                        if let Some(h) = self.fwd.take() {
+                                            h.abort();
+                                        }
+                                        if let Some(s) = self.sessions {
+                                            if self.chat_id.is_empty() {
+                                                s.unregister_subagent_cancel(&self.id);
+                                            } else {
+                                                s.unregister_subagent_cancel_for_chat(
+                                                    self.chat_id,
+                                                    &self.id,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                let (effective_child_cancel, fwd_handle) =
+                                    if let Some(s) = sessions {
+                                        let own_rx = if parent_chat_id.is_empty() {
+                                            s.register_subagent_cancel(&child_req.id)
+                                        } else {
+                                            s.register_subagent_cancel_for_chat(
+                                                parent_chat_id,
+                                                &child_req.id,
+                                            )
+                                        };
+                                        let (combined, h) =
+                                            combine_nested_cancel(subagent_cancel.clone(), own_rx);
+                                        (combined, Some(h))
+                                    } else {
+                                        (subagent_cancel.clone(), None)
+                                    };
+                                let _child_cancel_guard = SeqNestedCancelCleanup {
+                                    sessions,
+                                    chat_id: parent_chat_id,
+                                    id: child_req.id.clone(),
+                                    fwd: fwd_handle,
+                                };
                                 let child_fut =
                                     Box::pin(run_subagent_loop_with_capabilities_inner(
                                         project_name,
@@ -2036,12 +2167,13 @@ async fn run_subagent_loop_with_capabilities_inner(
                                         model_label,
                                         &child_req,
                                         tool_cancel_rx.clone(),
-                                        subagent_cancel.clone(),
+                                        effective_child_cancel,
                                         observer,
                                         persistence,
                                         child_budget,
                                         None,
                                         child_caps,
+                                        sessions,
                                     ));
                                 match run_tool_future_with_grace(
                                     child_fut,
@@ -2055,24 +2187,26 @@ async fn run_subagent_loop_with_capabilities_inner(
                                 {
                                     ToolWaitOutcome::Completed((r, child_usage)) => {
                                         if let Some(u) = child_usage {
-                                            has_usage = true;
-                                            cumulative_usage.prompt_tokens = cumulative_usage
-                                                .prompt_tokens
-                                                .saturating_add(u.prompt_tokens);
-                                            cumulative_usage.completion_tokens = cumulative_usage
-                                                .completion_tokens
-                                                .saturating_add(u.completion_tokens);
-                                            cumulative_usage.total_tokens = cumulative_usage
-                                                .total_tokens
-                                                .saturating_add(u.total_tokens);
-                                            cumulative_usage.cached_tokens = cumulative_usage
-                                                .cached_tokens
-                                                .saturating_add(u.cached_tokens);
-                                            cumulative_usage.cache_write_tokens = cumulative_usage
-                                                .cache_write_tokens
-                                                .saturating_add(u.cache_write_tokens);
                                             est_cumulative_tokens = est_cumulative_tokens
                                                 .saturating_add(u.total_tokens);
+                                            if observer.is_none() {
+                                                has_usage = true;
+                                                cumulative_usage.prompt_tokens = cumulative_usage
+                                                    .prompt_tokens
+                                                    .saturating_add(u.prompt_tokens);
+                                                cumulative_usage.completion_tokens = cumulative_usage
+                                                    .completion_tokens
+                                                    .saturating_add(u.completion_tokens);
+                                                cumulative_usage.total_tokens = cumulative_usage
+                                                    .total_tokens
+                                                    .saturating_add(u.total_tokens);
+                                                cumulative_usage.cached_tokens = cumulative_usage
+                                                    .cached_tokens
+                                                    .saturating_add(u.cached_tokens);
+                                                cumulative_usage.cache_write_tokens = cumulative_usage
+                                                    .cache_write_tokens
+                                                    .saturating_add(u.cache_write_tokens);
+                                            }
                                         }
                                         (true, r)
                                     }
@@ -3161,7 +3295,7 @@ impl SubagentHandler for DefaultSubagentHandler {
                     .max(1);
                 sub_budget.max_steps = req_steps.clamp(1, ceiling);
             }
-            run_subagent_loop_with_capabilities(
+            Box::pin(run_subagent_loop_with_capabilities_inner(
                 &self.project_name,
                 &chat_id,
                 &self.folders,
@@ -3175,8 +3309,10 @@ impl SubagentHandler for DefaultSubagentHandler {
                 sub_budget,
                 self.lsp.clone(),
                 self.capabilities.clone(),
-            )
+                self.sessions.as_deref(),
+            ))
             .await
+            .0
         })
     }
 }

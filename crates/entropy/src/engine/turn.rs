@@ -622,8 +622,15 @@ pub async fn run_turn(
 
 /// Executes a synchronous Stage 2 compaction plan (with `PreCompact` hook, cancellation handling,
 /// extractive fallback, read/instruction cache invalidation, persistence, and post-compaction
-/// steering drain). Returns `Ok(true)` when compaction completed, or `Ok(false)` when `stopped`
-/// fired and pending steering/follow-up messages were drained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage2Outcome {
+    Completed,
+    CompletedWithSteer,
+    Stopped,
+}
+
+/// Runs synchronous Stage 2 compaction (PreCompact hooks, LLM summary with extractive fallback,
+/// cache/tracker invalidation, persistence, and post-compaction steering drain).
 #[allow(clippy::too_many_arguments)]
 async fn execute_stage2_compaction(
     sessions: &SessionManager,
@@ -642,7 +649,7 @@ async fn execute_stage2_compaction(
     stopped: &mut watch::Receiver<bool>,
     steer_rx: &mut mpsc::UnboundedReceiver<Value>,
     follow_up_rx: &mut mpsc::UnboundedReceiver<Value>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Stage2Outcome> {
     let pre_compact_focus = if let Some(hooks) = cfg.hooks.as_ref()
         && hooks.has_event(HookEvent::PreCompact)
     {
@@ -683,7 +690,7 @@ async fn execute_stage2_compaction(
             follow_up_rx,
         )
         .await;
-        return Ok(false);
+        return Ok(Stage2Outcome::Stopped);
     };
     let summary = match compact_res {
         Ok(s) => s,
@@ -716,8 +723,9 @@ async fn execute_stage2_compaction(
     // the very next inference call reflects the user's updated direction immediately.
     if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, steer_rx).await? > 0 {
         recovery.reset_on_user_input(wire, doom_guard);
+        return Ok(Stage2Outcome::CompletedWithSteer);
     }
-    Ok(true)
+    Ok(Stage2Outcome::Completed)
 }
 
 async fn run_turn_inner(
@@ -1355,7 +1363,7 @@ async fn run_turn_inner(
                     2,
                 )
             {
-                if !execute_stage2_compaction(
+                if execute_stage2_compaction(
                     sessions,
                     &sink,
                     &cfg,
@@ -1374,6 +1382,7 @@ async fn run_turn_inner(
                     &mut follow_up_rx,
                 )
                 .await?
+                    == Stage2Outcome::Stopped
                 {
                     return Ok(());
                 }
@@ -1564,7 +1573,7 @@ async fn run_turn_inner(
                                 .min(budget.keep_recent_tokens / 2)
                                 .max(1_024);
                             if let Some(plan) = context::plan_compaction(chat, emergency_keep, 2) {
-                                if !execute_stage2_compaction(
+                                if execute_stage2_compaction(
                                     sessions,
                                     &sink,
                                     &cfg,
@@ -1583,6 +1592,7 @@ async fn run_turn_inner(
                                     &mut follow_up_rx,
                                 )
                                 .await?
+                                    == Stage2Outcome::Stopped
                                 {
                                     return Ok(());
                                 }
@@ -1914,7 +1924,7 @@ async fn run_turn_inner(
                                 .min(budget.keep_recent_tokens / 2)
                                 .max(1_024);
                             if let Some(plan) = context::plan_compaction(chat, emergency_keep, 2) {
-                                if !execute_stage2_compaction(
+                                match execute_stage2_compaction(
                                     sessions,
                                     &sink,
                                     &cfg,
@@ -1934,7 +1944,12 @@ async fn run_turn_inner(
                                 )
                                 .await?
                                 {
-                                    return Ok(());
+                                    Stage2Outcome::Stopped => return Ok(()),
+                                    Stage2Outcome::CompletedWithSteer => {
+                                        recovery.last_reported_prompt_tokens = None;
+                                        continue;
+                                    }
+                                    Stage2Outcome::Completed => {}
                                 }
                                 recovery.last_reported_prompt_tokens = None;
                                 freed_note = Some("compacted earlier turns".to_string());
