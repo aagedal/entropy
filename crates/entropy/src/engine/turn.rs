@@ -1469,6 +1469,7 @@ async fn run_turn_inner(
             let mut overflow_pruned = false;
             let mut overflow_compacted = false;
             loop {
+                let wants_deltas = sink.wants_deltas();
                 let chat_id_for_delta = chat.id.clone();
                 let sink_for_delta = sink.clone();
                 let mut emit_delta = |content: &str, reasoning: &str| {
@@ -1503,7 +1504,7 @@ async fn run_turn_inner(
                         crate::wire::StreamOptions::for_endpoint(step_endpoint.as_ref())
                             .with_precomputed_prompt_tokens(precomputed_prompt_tokens),
                         Some(&cache_hint),
-                        Some(&mut emit_delta),
+                        if wants_deltas { Some(&mut emit_delta) } else { None },
                         Some(&mut emit_retry),
                     ) => r,
                     _ = wait_stopped(&mut stopped) => {

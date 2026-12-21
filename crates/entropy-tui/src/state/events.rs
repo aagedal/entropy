@@ -1462,19 +1462,31 @@ impl AppState {
                     {
                         // User switched away from `chat_id` (or switched workspaces via `/cd`)
                         // while its turn was finishing; persist its checkpoint against the
-                        // originating project + chat so `/undo` isn't lost or cross-wired.
-                        let mut existing =
-                            self.store.load_checkpoints(&turn_project_id, &chat_id);
-                        existing.push(ckpt);
-                        if existing.len() > MAX_PERSISTED_CHECKPOINTS {
-                            let excess = existing.len() - MAX_PERSISTED_CHECKPOINTS;
-                            existing.drain(..excess);
+                        // originating project + chat off the UI thread so disk I/O never stalls drawing.
+                        let persist_ckpts = |store: &entropy::ChatStore, proj: &str, cid: &str, ckpt: entropy::TurnCheckpoint| {
+                            let mut existing = store.load_checkpoints(proj, cid);
+                            existing.push(ckpt);
+                            if existing.len() > MAX_PERSISTED_CHECKPOINTS {
+                                let excess = existing.len() - MAX_PERSISTED_CHECKPOINTS;
+                                existing.drain(..excess);
+                            }
+                            let _ = store.save_checkpoints(proj, cid, &existing);
+                        };
+                        let same_chat_idle = turn_project_id == self.project_id
+                            && chat_id == self.chat.id
+                            && !self.busy;
+                        if !same_chat_idle
+                            && let Ok(handle) = tokio::runtime::Handle::try_current()
+                        {
+                            let store = self.store.clone();
+                            let proj = turn_project_id.clone();
+                            let cid = chat_id.clone();
+                            handle.spawn_blocking(move || {
+                                persist_ckpts(&store, &proj, &cid, ckpt);
+                            });
+                        } else {
+                            persist_ckpts(&self.store, &turn_project_id, &chat_id, ckpt);
                         }
-                        let _ = self.store.save_checkpoints(
-                            &turn_project_id,
-                            &chat_id,
-                            &existing,
-                        );
                     }
                     // If the user switched away and immediately back to this same chat before the
                     // stopping turn finished, reload persisted chat + checkpoints once idle so the

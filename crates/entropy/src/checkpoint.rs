@@ -566,15 +566,38 @@ pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
 
     let filter_args = collect_git_filter_override_args(repo_root).ok()?;
 
-    // Confirm `repo_root` is inside a git work-tree first.
-    let inside = hardened_git_cmd_with_overrides(repo_root, &filter_args)
-        .args(["rev-parse", "--is-inside-work-tree"])
+    // Confirm `repo_root` is inside a git work-tree first and resolve the real index path so we
+    // can seed `tmp_index` with its existing stat-cache entries (avoiding re-reading and re-hashing
+    // every unchanged tracked file in large repositories on each snapshot).
+    let probe = hardened_git_cmd_with_overrides(repo_root, &filter_args)
+        .args(["rev-parse", "--is-inside-work-tree", "--git-path", "index"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+    if !probe.status.success() {
         return None;
+    }
+    let probe_out = String::from_utf8_lossy(&probe.stdout);
+    let mut probe_lines = probe_out.lines();
+    if probe_lines.next().map(str::trim) != Some("true") {
+        return None;
+    }
+    if let Some(index_rel) = probe_lines.next().map(str::trim).filter(|s| !s.is_empty()) {
+        let real_index = {
+            let p = Path::new(index_rel);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                repo_root.join(p)
+            }
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&real_index)
+            && meta.is_file()
+            && !meta.file_type().is_symlink()
+        {
+            let _ = std::fs::copy(&real_index, tmp_index);
+        }
     }
 
     // Stage the entire working tree into the temporary index file without line-ending translation

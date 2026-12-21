@@ -59,6 +59,10 @@ impl EventSink for StdoutSink {
             _ => {}
         }
     }
+
+    fn wants_deltas(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Default)]
@@ -157,6 +161,10 @@ impl JsonlSink {
 }
 
 impl EventSink for JsonlSink {
+    fn wants_deltas(&self) -> bool {
+        false
+    }
+
     fn emit(&self, event: HarnessEvent) {
         match &event {
             // Skip high-frequency partial text deltas so JSONL traces stay clean & compact.

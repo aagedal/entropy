@@ -440,6 +440,13 @@ pub(crate) fn run_tasks_tool(
 /// Receives [`HarnessEvent`]s from the engine.
 pub trait EventSink: Send + Sync {
     fn emit(&self, event: HarnessEvent);
+
+    /// Whether this sink consumes high-frequency streaming [`HarnessEvent::Delta`] snapshots.
+    /// Returning `false` (e.g. headless/batch sinks) lets the engine skip periodic full-buffer
+    /// visibility scans and string clones during streaming.
+    fn wants_deltas(&self) -> bool {
+        true
+    }
 }
 
 /// A parsed tool call from the model.

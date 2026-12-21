@@ -621,7 +621,7 @@ impl HookRunner {
         let path_str = strip_nul(path.unwrap_or(""));
         let args_owned = truncate_hook_args(raw_args);
         let body = interpolate_hook_template(&hook.command, &tool, &path_str, &args_owned);
-        match self.runner.build_command(&body) {
+        match crate::tools::build_command_blocking(self.runner.as_ref(), &body) {
             Ok(mut cmd) => {
                 cmd.env("ENTROPY_HOOK_EVENT", hook.event.label());
                 cmd.env("ENTROPY_TOOL_NAME", tool.as_ref());

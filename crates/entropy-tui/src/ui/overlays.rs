@@ -2179,35 +2179,47 @@ fn draw_command_detail_overlay(
 
     let content_w = inner.width.saturating_sub(1) as usize;
     let cmd_lines = build_command_lines(cmd, content_w);
-    let output_text = state.command_output_for_id(&cmd.id, 64 * 1024);
-    let output_hash = fast_str_hash(&output_text);
+    let output_epoch = state.command_output_epoch_for_id(&cmd.id);
     let theme_gen = super::theme_generation();
     {
         let mut cache = state.command_detail_cache.borrow_mut();
-        let hit = cache.valid
+        // Fast O(1) cache-hit check before copying or hashing up to 64 KiB of command output.
+        let fast_hit = cache.valid
             && cache.id == cmd.id
-            && cache.output_len == output_text.len()
-            && cache.output_hash == output_hash
+            && cache.output_epoch == output_epoch
             && cache.wrap_w == content_w
             && cache.theme_gen == theme_gen
             && cache.awaiting_approval == cmd.awaiting_approval
             && cache.is_ongoing == cmd.is_ongoing();
-        if !hit {
-            cache.lines = build_command_output_lines(
-                &output_text,
-                cmd.awaiting_approval,
-                cmd.is_ongoing(),
-                content_w,
-            );
-            cache.id.clear();
-            cache.id.push_str(&cmd.id);
-            cache.output_len = output_text.len();
-            cache.output_hash = output_hash;
-            cache.wrap_w = content_w;
-            cache.theme_gen = theme_gen;
-            cache.awaiting_approval = cmd.awaiting_approval;
-            cache.is_ongoing = cmd.is_ongoing();
-            cache.valid = true;
+        if !fast_hit {
+            let output_text = state.command_output_for_id(&cmd.id, 64 * 1024);
+            let output_hash = fast_str_hash(&output_text);
+            let content_hit = cache.valid
+                && cache.id == cmd.id
+                && cache.output_len == output_text.len()
+                && cache.output_hash == output_hash
+                && cache.wrap_w == content_w
+                && cache.theme_gen == theme_gen
+                && cache.awaiting_approval == cmd.awaiting_approval
+                && cache.is_ongoing == cmd.is_ongoing();
+            if !content_hit {
+                cache.lines = build_command_output_lines(
+                    &output_text,
+                    cmd.awaiting_approval,
+                    cmd.is_ongoing(),
+                    content_w,
+                );
+                cache.id.clear();
+                cache.id.push_str(&cmd.id);
+                cache.output_len = output_text.len();
+                cache.output_hash = output_hash;
+                cache.wrap_w = content_w;
+                cache.theme_gen = theme_gen;
+                cache.awaiting_approval = cmd.awaiting_approval;
+                cache.is_ongoing = cmd.is_ongoing();
+                cache.valid = true;
+            }
+            cache.output_epoch = output_epoch;
         }
     }
     let cache_borrow = state.command_detail_cache.borrow();

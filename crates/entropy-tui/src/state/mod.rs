@@ -586,6 +586,7 @@ impl AgentDetailCache {
 pub struct CommandDetailCache {
     pub valid: bool,
     pub id: String,
+    pub output_epoch: u64,
     pub output_len: usize,
     pub output_hash: u64,
     pub wrap_w: usize,
@@ -713,6 +714,10 @@ pub struct TranscriptCache {
     pub streaming_thinking: StreamingThinkingCache,
     /// Cached `Ctrl+F` transcript search line matches.
     pub search: TranscriptSearchCache,
+    /// Cached foldable turn spans (`(start_idx, final_asst_idx, tool_count, step_count)`),
+    /// keyed by `chat.messages.len()` so folded transcripts do not rescan all messages every 80ms.
+    pub foldable_spans_msg_len: usize,
+    pub foldable_spans: Vec<(usize, usize, usize, usize)>,
 }
 
 impl TranscriptCache {
@@ -737,6 +742,8 @@ impl TranscriptCache {
         self.streaming.clear();
         self.streaming_thinking.clear();
         self.search.clear();
+        self.foldable_spans_msg_len = 0;
+        self.foldable_spans.clear();
     }
 
     /// Stores a finalized message's rendered lines and updates line-count/memory accounting.
@@ -851,6 +858,8 @@ impl TranscriptCache {
         self.streaming.clear();
         self.streaming_thinking.clear();
         self.search.clear();
+        self.foldable_spans_msg_len = 0;
+        self.foldable_spans.clear();
     }
 
     /// Incrementally indexes newly appended chat messages (or resets if messages shrank).
@@ -4253,6 +4262,34 @@ impl AppState {
     /// and switcher tab strips that do not render captured stdout/stderr.
     pub fn command_summaries(&self) -> Vec<CommandViewItem> {
         self.collect_command_items(false)
+    }
+
+    /// Returns a cheap O(1) output-change epoch for `id` (`"bg:<id>"` or tool call ID) without
+    /// cloning up to 64 KiB of output text on every 80ms frame tick.
+    pub fn command_output_epoch_for_id(&self, id: &str) -> u64 {
+        if let Some(bg_id) = id.strip_prefix("bg:") {
+            return self
+                .sessions
+                .background_processes()
+                .output_epoch_for(bg_id)
+                .unwrap_or(0) as u64;
+        }
+        let Some(cmd) = self.bash_commands.get(id) else {
+            return 0;
+        };
+        // Combine live output generation with output byte length and status discriminant so any
+        // streaming chunk or completion update invalidates the detail cache immediately.
+        let status_tag = match cmd.status {
+            BashCommandStatus::Running => 1u64,
+            BashCommandStatus::Done => 2u64,
+            BashCommandStatus::Failed => 3u64,
+            BashCommandStatus::Cancelled => 4u64,
+            BashCommandStatus::Backgrounded => 5u64,
+        };
+        self.live_tool_output_gen
+            .wrapping_mul(1_000_003)
+            ^ (cmd.output.len() as u64).wrapping_mul(31)
+            ^ status_tag
     }
 
     /// Fetches up to `max_bytes` of output for a single command ID (`"bg:<id>"` or tool call ID)

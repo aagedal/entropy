@@ -334,7 +334,48 @@ fn probe_host_memory_uncached() -> Option<HostMemorySnapshot> {
     })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "windows")]
+fn probe_host_memory_uncached() -> Option<HostMemorySnapshot> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: `status` is properly initialized with `dw_length == size_of::<MemoryStatusEx>()`,
+    // and `GlobalMemoryStatusEx` writes strictly within `lp_buffer`.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 || status.ull_total_phys == 0 {
+        return None;
+    }
+    Some(HostMemorySnapshot {
+        total_bytes: status.ull_total_phys,
+        available_bytes: status.ull_avail_phys.min(status.ull_total_phys),
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn probe_host_memory_uncached() -> Option<HostMemorySnapshot> {
     None
 }
