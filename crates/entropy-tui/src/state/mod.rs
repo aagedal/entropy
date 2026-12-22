@@ -3136,8 +3136,19 @@ impl AppState {
                     | "reasoning"
                     | "subagents"
                     | "minimal-context"
+                    | "bash"
+                    | "bg"
+                    | "audit"
+                    | "side"
             )
             || self.skills.iter().any(|s| s.name.eq_ignore_ascii_case(&lower))
+            || lower.split_once(':').is_some_and(|(srv, name)| {
+                self.mcp_manager.as_ref().is_some_and(|mcp| {
+                    mcp.prompts().iter().any(|p| {
+                        p.server.eq_ignore_ascii_case(srv) && p.name.eq_ignore_ascii_case(name)
+                    })
+                })
+            })
     }
 
     /// Reconciles orphaned sub-agents, restores persisted per-turn file checkpoints, and flags
