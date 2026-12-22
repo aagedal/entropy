@@ -91,7 +91,7 @@ pub use engine::{
     ToolCall, TurnConfig, TurnMetrics, compact_chat, compact_chat_with_config,
     compact_chat_with_focus, contains_unparsed_tool_call, handoff_chat,
     is_short_intent_without_action, normalize_inline_thinking, normalize_side_chat_history,
-    run_turn, side_chat_reply,
+    run_turn, side_chat_reply, side_chat_reply_with_masker,
 };
 pub use events::{DEFAULT_EVENT_LOG_CAPACITY, EventLog, SequencedEvent};
 pub use explain::{CommandExplanation, CommandRisk, explain_shell_command};
@@ -148,7 +148,8 @@ pub use profile::{HostMemorySnapshot, RuntimeProfile, RuntimeTier, probe_host_me
 pub use prompt::{
     LearnMemoryResult, MAX_GLOBAL_MEMORY_CHARS, MAX_MEMORY_CHARS, PROJECT_MEMORY_FILE,
     PromptBreakdown, PromptConfig, append_project_memory, append_project_memory_bullets_capped,
-    clear_project_memory, distill_project_memory, global_memory_path, load_global_memory,
+    clear_project_memory, distill_project_memory, distill_project_memory_with_masker,
+    global_memory_path, load_global_memory,
     load_project_memory, parse_learned_memory_bullets, parse_memory_notes, project_memory_path,
     remove_project_memory_note_at, save_raw_project_memory, update_project_memory_note_at,
 };
@@ -159,7 +160,8 @@ pub use sandbox::{
 };
 pub use secrets::{
     MIN_MASKABLE_SECRET_LEN, PROVIDER_SECRET_ENV_VARS, SecretMasker, StreamingSecretMasker,
-    collect_config_direct_secrets, collect_config_secret_env_vars, strip_provider_env,
+    collect_config_direct_secrets, collect_config_secret_env_vars,
+    collect_endpoint_direct_secrets, strip_provider_env,
 };
 pub use skills::{Skill, SkillScope, format_skill_index, save_edited_skill_in};
 pub use subagent::{

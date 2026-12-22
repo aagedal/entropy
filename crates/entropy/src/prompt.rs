@@ -118,11 +118,17 @@ pub(crate) fn collect_subdirectory_instruction_chain(
 }
 
 /// Reads instruction files (`AGENTS.md` / `CLAUDE.md` / ...) in `dirs` without holding any lock.
+/// Refuses symlinked instruction files (`O_NOFOLLOW`) and skips any path matched by `hidden_paths`
+/// so an OS-sandboxed symlink (`ln -s .env sub/AGENTS.md`) or hidden instruction file can never be
+/// leaked via lazy subdirectory instruction loading.
 pub(crate) fn read_subdirectory_instructions_in_dirs(
     canon_root: &Path,
     canon_target: &Path,
     dirs: &[PathBuf],
+    path_rules: Option<(&crate::path_rules::PathBoundaryRules, &[PathBuf])>,
 ) -> Option<String> {
+    use std::io::Read as _;
+
     if dirs.is_empty() {
         return None;
     }
@@ -131,6 +137,19 @@ pub(crate) fn read_subdirectory_instructions_in_dirs(
     for dir in dirs {
         for name in INSTRUCTION_FILES {
             let candidate = dir.join(name);
+            if let Some((rules, roots)) = path_rules
+                && rules.is_hidden(&candidate, roots)
+            {
+                continue;
+            }
+            // Refuse symlinked instruction files before canonicalizing or opening so a sandboxed
+            // `ln -s .env sub/AGENTS.md` can never redirect host-side instruction reads.
+            let Ok(sym_meta) = std::fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+                continue;
+            }
             let Ok(canon_cand) = std::fs::canonicalize(&candidate) else {
                 continue;
             };
@@ -139,7 +158,9 @@ pub(crate) fn read_subdirectory_instructions_in_dirs(
             if !canon_cand.starts_with(dir) {
                 continue;
             }
-            if !std::fs::metadata(&canon_cand).is_ok_and(|m| m.is_file()) {
+            if let Some((rules, roots)) = path_rules
+                && rules.is_hidden(&canon_cand, roots)
+            {
                 continue;
             }
             // If the model is directly reading/editing this instruction file itself, don't
@@ -150,20 +171,42 @@ pub(crate) fn read_subdirectory_instructions_in_dirs(
             if !seen_files.insert(canon_cand.clone()) {
                 break;
             }
-            if let Some(raw) = read_canonical_regular_file(&canon_cand) {
-                let trimmed = raw.trim();
-                if !trimmed.is_empty() {
-                    let rel = canon_cand
-                        .strip_prefix(canon_root)
-                        .unwrap_or(&canon_cand)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    sections.push(format!(
-                        "[Directory instructions ({rel}):]\n{}",
-                        clip(trimmed, MAX_SUBDIR_INSTRUCTIONS)
-                    ));
-                    break;
+            let Ok(file) = crate::fs_util::open_regular_file_nonblocking(&candidate, true) else {
+                continue;
+            };
+            let mut buf = Vec::new();
+            if file
+                .take(MAX_PROJECT_PROMPT_FILE_BYTES as u64)
+                .read_to_end(&mut buf)
+                .is_err()
+            {
+                continue;
+            }
+            let raw = match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(err) if err.utf8_error().error_len().is_none() => {
+                    let valid = err.utf8_error().valid_up_to();
+                    let mut bytes = err.into_bytes();
+                    bytes.truncate(valid);
+                    match String::from_utf8(bytes) {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    }
                 }
+                Err(_) => continue,
+            };
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let rel = canon_cand
+                    .strip_prefix(canon_root)
+                    .unwrap_or(&canon_cand)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                sections.push(format!(
+                    "[Directory instructions ({rel}):]\n{}",
+                    clip(trimmed, MAX_SUBDIR_INSTRUCTIONS)
+                ));
+                break;
             }
         }
     }
@@ -189,7 +232,7 @@ pub fn load_subdirectory_instructions(
         .into_iter()
         .filter(|dir| loaded_dirs.insert(dir.clone()))
         .collect();
-    read_subdirectory_instructions_in_dirs(&canon_root, &canon_target, &unseen)
+    read_subdirectory_instructions_in_dirs(&canon_root, &canon_target, &unseen, None)
 }
 
 /// Verifies `.entropy` and `.entropy/MEMORY.md` are not symlinks escaping `workspace_root` before
@@ -616,6 +659,19 @@ pub async fn distill_project_memory(
     workspace_root: &Path,
     focus: Option<&str>,
 ) -> anyhow::Result<LearnMemoryResult> {
+    distill_project_memory_with_masker(endpoint, chat, workspace_root, focus, None).await
+}
+
+/// Like [`distill_project_memory`], using an optional caller-provided
+/// [`crate::secrets::SecretMasker`] (falling back to provider env vars + endpoint API key /
+/// custom auth headers when `None`) to scrub secrets from outbound prompts and persisted notes.
+pub async fn distill_project_memory_with_masker(
+    endpoint: &crate::engine::ModelEndpoint,
+    chat: &crate::chat::Chat,
+    workspace_root: &Path,
+    focus: Option<&str>,
+    masker: Option<&crate::secrets::SecretMasker>,
+) -> anyhow::Result<LearnMemoryResult> {
     let clear_start = chat.clear_before_index.unwrap_or(0).min(chat.messages.len());
     anyhow::ensure!(
         clear_start < chat.messages.len(),
@@ -632,6 +688,20 @@ pub async fn distill_project_memory(
         remaining_budget >= 40,
         "{PROJECT_MEMORY_FILE} is already near its {MAX_MEMORY_CHARS}-char cap; trim it with `/memory edit` first"
     );
+
+    let default_masker;
+    let effective_masker = match masker {
+        Some(m) => m,
+        None => {
+            let endpoint_secrets = crate::secrets::collect_endpoint_direct_secrets(endpoint);
+            let direct_keys: Vec<(&str, &str)> = endpoint_secrets
+                .iter()
+                .map(|s| ("API_KEY", s.as_str()))
+                .collect();
+            default_masker = crate::secrets::SecretMasker::from_provider_env(&[], &direct_keys);
+            &default_masker
+        }
+    };
 
     let mut transcript = String::new();
     let start = chat.messages.len().saturating_sub(24).max(clear_start);
@@ -653,7 +723,8 @@ pub async fn distill_project_memory(
             }
             _ => continue,
         };
-        let snippet = clip(&text, if role == "tool" { 350 } else { 700 });
+        let masked = effective_masker.mask(&text);
+        let snippet = clip(masked.as_ref(), if role == "tool" { 350 } else { 700 });
         transcript.push_str(&format!("[{role}]\n{snippet}\n\n"));
     }
     let transcript = clip(&transcript, 6_500);
@@ -666,19 +737,24 @@ pub async fn distill_project_memory(
 
     let mut user = String::new();
     if !existing.is_empty() {
+        let masked_existing = effective_masker.mask(&existing);
         user.push_str("Existing `.entropy/MEMORY.md` (do NOT repeat these):\n");
-        user.push_str(&existing);
+        user.push_str(masked_existing.as_ref());
         user.push_str("\n\n");
     }
     if let Some(f) = focus.map(str::trim).filter(|s| !s.is_empty()) {
-        user.push_str(&format!("User focus for `/learn`: {f}\n\n"));
+        let masked_focus = effective_masker.mask(f);
+        user.push_str(&format!("User focus for `/learn`: {masked_focus}\n\n"));
     }
     user.push_str("Recent session transcript:\n");
     user.push_str(&transcript);
 
     let client = crate::wire::short_http_client_for_endpoint(endpoint);
     let raw = crate::wire::complete_text(&client, endpoint, system, &user, 350, Some(0.1)).await?;
-    let bullets = parse_learned_memory_bullets(&raw);
+    let bullets: Vec<String> = parse_learned_memory_bullets(&raw)
+        .into_iter()
+        .map(|b| effective_masker.mask(&b).into_owned())
+        .collect();
     let root_for_save = workspace_root.to_path_buf();
     tokio::task::spawn_blocking(move || {
         append_project_memory_bullets_capped(&root_for_save, &bullets)
@@ -1687,6 +1763,65 @@ mod tests {
             err.to_string().contains("conversation is empty"),
             "unexpected error: {err:#}"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subdir_instructions_refuse_symlinks_and_respect_hidden_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "entropy-subdir-instr-sec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sub_hidden = root.join("sub_hidden");
+        let sub_sym = root.join("sub_sym");
+        std::fs::create_dir_all(&sub_hidden).unwrap();
+        std::fs::create_dir_all(&sub_sym).unwrap();
+        std::fs::write(sub_hidden.join("AGENTS.md"), "SECRET_HIDDEN_INSTRUCTIONS").unwrap();
+        std::fs::write(sub_hidden.join("lib.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(sub_sym.join(".env"), "TOP_SECRET_ENV=12345").unwrap();
+        std::fs::write(sub_sym.join("lib.rs"), "pub fn b() {}\n").unwrap();
+
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+        let rules = crate::path_rules::PathBoundaryRules {
+            hidden_paths: vec!["AGENTS.md".into(), ".env".into()],
+            write_protected_paths: Vec::new(),
+        };
+        let roots = [canon_root.clone()];
+
+        let (_, canon_target_hidden, chain_hidden) =
+            collect_subdirectory_instruction_chain(&root, &sub_hidden.join("lib.rs")).unwrap();
+        assert!(
+            read_subdirectory_instructions_in_dirs(
+                &canon_root,
+                &canon_target_hidden,
+                &chain_hidden,
+                Some((&rules, &roots)),
+            )
+            .is_none(),
+            "hidden AGENTS.md must not be loaded via lazy subdirectory instructions"
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(sub_sym.join(".env"), sub_sym.join("AGENTS.md")).unwrap();
+            let (_, canon_target_sym, chain_sym) =
+                collect_subdirectory_instruction_chain(&root, &sub_sym.join("lib.rs")).unwrap();
+            assert!(
+                read_subdirectory_instructions_in_dirs(
+                    &canon_root,
+                    &canon_target_sym,
+                    &chain_sym,
+                    None,
+                )
+                .is_none(),
+                "symlinked sub/AGENTS.md -> sub/.env must never be followed"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -790,6 +790,10 @@ pub struct Workspace {
     /// Call IDs of sandboxed `bash` runs that failed due to OS sandbox restrictions, tracked
     /// structurally so stdout cannot spoof one-shot `bash:unsandboxed` retry prompts.
     sandbox_denied_calls: Mutex<HashSet<String>>,
+    /// Workspace-relative paths modified by mutating `lsp` calls (`rename` / applied
+    /// `code_action`), keyed by `call_id` so post-edit hooks and `FileReadTracker` refreshes
+    /// cover every file touched by a multi-file `WorkspaceEdit`.
+    lsp_edit_paths: Mutex<HashMap<String, Vec<String>>>,
     /// Last observed `background_processes.finished_epoch()` refreshed into `read_tracker`, so
     /// read-only `bg="list"` / unknown-ID queries never mask unrelated external edits.
     last_bg_refresh_epoch: AtomicU64,
@@ -851,6 +855,7 @@ impl Workspace {
             max_bash_timeout: MAX_TIMEOUT,
             cached_defs: OnceLock::new(),
             sandbox_denied_calls: Mutex::new(HashSet::new()),
+            lsp_edit_paths: Mutex::new(HashMap::new()),
             last_bg_refresh_epoch: AtomicU64::new(0),
         })
     }
@@ -1025,6 +1030,18 @@ impl Workspace {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(call_id)
+    }
+
+    /// Consumes and returns the workspace-relative paths modified by a mutating `lsp` tool call.
+    pub(crate) fn take_lsp_edit_paths_for_call(&self, call_id: &str) -> Vec<String> {
+        if call_id.is_empty() {
+            return Vec::new();
+        }
+        self.lsp_edit_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(call_id)
+            .unwrap_or_default()
     }
 
     /// Returns the workspace's configured [`crate::path_rules::PathBoundaryRules`].
@@ -1470,7 +1487,7 @@ impl Workspace {
             "glob" => self.glob(&args, cancel.clone()).await,
             "grep" => self.grep(&args, cancel.clone()).await,
             "lsp" if self.lsp.is_some() => {
-                self.lsp_query(&args, read_budget, defer_post_edit, cancel.clone())
+                self.lsp_query(call_id, &args, read_budget, defer_post_edit, cancel.clone())
                     .await
             }
             "write" if self.edits => self.write(&args).await,
@@ -1765,10 +1782,15 @@ impl Workspace {
                         .collect()
                 };
                 // Mutex is dropped before any disk reads occur.
+                let rule_roots: Vec<PathBuf> =
+                    resolver.folders.iter().map(|f| f.path.clone()).collect();
+                let path_rules = (!resolver.path_rules.is_empty())
+                    .then_some((&resolver.path_rules, rule_roots.as_slice()));
                 if let Some(note) = crate::prompt::read_subdirectory_instructions_in_dirs(
                     &canon_root,
                     &canon_target,
                     &unseen,
+                    path_rules,
                 ) {
                     notes.push(note);
                 }
@@ -2587,6 +2609,7 @@ impl Workspace {
 
     async fn lsp_query(
         &self,
+        call_id: &str,
         args: &Value,
         byte_budget: usize,
         defer_post_edit: bool,
@@ -2896,8 +2919,15 @@ impl Workspace {
                         let label = format!(
                             "Renamed symbol at {shown}:{resolved_line}:{resolved_col} to `{new_name}`"
                         );
-                        self.apply_lsp_workspace_edit(&label, &ws_edit, byte_budget, defer_post_edit, cancel)
-                            .await
+                        self.apply_lsp_workspace_edit_for_call(
+                            call_id,
+                            &label,
+                            &ws_edit,
+                            byte_budget,
+                            defer_post_edit,
+                            cancel,
+                        )
+                        .await
                     }
                     None => Ok(format!(
                         "LSP rename at {shown}:{resolved_line}:{resolved_col} to `{new_name}` produced no edits."
@@ -2964,8 +2994,15 @@ impl Workspace {
                         ));
                     };
                     let label = format!("Applied LSP code action `{}` at {range_label}", chosen.title);
-                    self.apply_lsp_workspace_edit(&label, &ws_edit, byte_budget, defer_post_edit, cancel)
-                        .await
+                    self.apply_lsp_workspace_edit_for_call(
+                        call_id,
+                        &label,
+                        &ws_edit,
+                        byte_budget,
+                        defer_post_edit,
+                        cancel,
+                    )
+                    .await
                 } else if actions.is_empty() {
                     Ok(format!("No code actions available at {range_label}."))
                 } else {
@@ -2983,8 +3020,22 @@ impl Workspace {
 
     /// Validates, checkpoints, and applies an [`crate::lsp::LspWorkspaceEdit`] across one or more
     /// writable workspace files atomically in memory before writing to disk.
+    #[cfg(test)]
     pub(super) async fn apply_lsp_workspace_edit(
         &self,
+        label: &str,
+        ws_edit: &crate::lsp::LspWorkspaceEdit,
+        byte_budget: usize,
+        defer_post_edit: bool,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<String, String> {
+        self.apply_lsp_workspace_edit_for_call("", label, ws_edit, byte_budget, defer_post_edit, cancel)
+            .await
+    }
+
+    pub(super) async fn apply_lsp_workspace_edit_for_call(
+        &self,
+        call_id: &str,
         label: &str,
         ws_edit: &crate::lsp::LspWorkspaceEdit,
         byte_budget: usize,
@@ -3182,6 +3233,12 @@ impl Workspace {
         }
 
         let file_count = changed.len();
+        if !call_id.is_empty() && !touched_shown.is_empty() {
+            self.lsp_edit_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(call_id.to_string(), touched_shown.clone());
+        }
         let file_list = touched_shown.join(", ");
         let llm_summary = format!(
             "{label} ({total_edits} edit{} across {file_count} file{}: {file_list}).",
@@ -4224,8 +4281,27 @@ async fn git_porcelain_paths(
     canon_workspace: &Path,
 ) -> Option<(HashSet<String>, HashSet<String>)> {
     let scope_rel = canon_workspace.strip_prefix(git_root).ok()?;
+    // Neutralize any custom `filter.<name>.*` drivers configured in `.git/config` before
+    // running `git status` on the host (prevents a sandboxed command from escaping via a custom
+    // `.git/config` + `.gitattributes` clean/process filter). Fail closed on inspection error.
+    let filter_root = git_root.to_path_buf();
+    let filter_args = tokio::task::spawn_blocking(move || {
+        crate::checkpoint::collect_git_filter_override_args(&filter_root)
+    })
+    .await
+    .ok()?
+    .ok()?;
     let mut cmd = hardened_git_tokio_command(git_root);
-    cmd.args(["status", "--porcelain=v1", "-z", "-uall"]);
+    if !filter_args.is_empty() {
+        cmd.args(&filter_args);
+    }
+    cmd.args([
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "-uall",
+        "--ignore-submodules=all",
+    ]);
     if !scope_rel.as_os_str().is_empty() {
         cmd.arg("--").arg(scope_rel);
     }

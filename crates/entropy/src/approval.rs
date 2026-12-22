@@ -1464,23 +1464,41 @@ impl ApprovalRules {
                 effective_cwd = (!next_dir.is_empty()).then_some(next_dir);
             }
             for tok in tokens.iter().chain(redir_targets.iter()) {
-                if matches_hidden(tok, effective_cwd.as_deref()) {
+                let check_with_braces = |cand: &str, base_dir: Option<&str>| -> bool {
+                    if matches_hidden(cand, base_dir) {
+                        return true;
+                    }
+                    if cand.contains('{') && cand.contains('}') {
+                        match expand_brace_candidates(cand, 64, 4) {
+                            None => return true,
+                            Some(expanded) => {
+                                if expanded.iter().any(|c| matches_hidden(c, base_dir)) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    false
+                };
+                if check_with_braces(tok, effective_cwd.as_deref()) {
                     return true;
                 }
                 if let Some((_, rhs)) = tok.split_once('=')
-                    && matches_hidden(rhs, effective_cwd.as_deref())
+                    && check_with_braces(rhs, effective_cwd.as_deref())
                 {
                     return true;
                 }
                 // Check git `rev:path` syntax (e.g. `git show HEAD:.env`, `git show :config/secrets.json`).
                 if let Some((_, rhs)) = tok.split_once(':')
-                    && matches_hidden(rhs, effective_cwd.as_deref())
+                    && check_with_braces(rhs, effective_cwd.as_deref())
                 {
                     return true;
                 }
                 // Check `@path` syntax (e.g. `curl -d @.env`) and leading redirections (`<.env`).
                 let stripped = tok.trim_start_matches(['@', '<', '>']);
-                if stripped.len() < tok.len() && matches_hidden(stripped, effective_cwd.as_deref()) {
+                if stripped.len() < tok.len()
+                    && check_with_braces(stripped, effective_cwd.as_deref())
+                {
                     return true;
                 }
             }
@@ -1571,7 +1589,7 @@ impl ApprovalRules {
                         let sub_lower = sub.to_ascii_lowercase();
                         if matches!(
                             sub_lower.as_str(),
-                            "grep" | "show" | "log" | "diff" | "ls-files" | "blame"
+                            "grep" | "show" | "log" | "diff" | "ls-files" | "blame" | "stash"
                         ) {
                             return true;
                         }
@@ -9307,6 +9325,22 @@ mod tests {
                     ApprovalDecision::Deny { .. }
                 ),
                 "expected hard Deny for `{cmd}`"
+            );
+        }
+
+        // `git stash list -p` and unquoted brace-expanded hidden paths must require confirmation
+        // when `hidden_paths` is configured without OS sandbox enforcement.
+        for cmd in ["git stash list -p", "cat .{e,x}nv", "cat {.env,README.md}"] {
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            assert_eq!(
+                hidden_rules.evaluate("bash", &args, ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected Ask for `{cmd}` under Commands policy with hidden_paths"
+            );
+            assert_eq!(
+                hidden_rules.evaluate("bash", &args, ApprovalPolicy::Never, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected Ask in minimal mode for `{cmd}` with hidden_paths"
             );
         }
     }

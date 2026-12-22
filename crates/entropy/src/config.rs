@@ -2848,12 +2848,12 @@ impl EntropyConfig {
             stream_idle_timeout_secs: resolved
                 .stream_idle_timeout_secs
                 .or(parent.stream_idle_timeout_secs),
-            request_overrides: if !resolved.request_overrides.is_empty() {
-                resolved.request_overrides
-            } else if !switched_base {
-                parent.request_overrides.clone()
+            request_overrides: if !switched_base {
+                let mut merged = parent.request_overrides.clone();
+                merged.merge_from(&resolved.request_overrides);
+                merged
             } else {
-                RequestOverrides::default()
+                resolved.request_overrides
             },
         })
     }
@@ -2945,12 +2945,12 @@ impl EntropyConfig {
             stream_idle_timeout_secs: resolved
                 .stream_idle_timeout_secs
                 .or(parent.stream_idle_timeout_secs),
-            request_overrides: if !resolved.request_overrides.is_empty() {
-                resolved.request_overrides
-            } else if !switched_base {
-                parent.request_overrides.clone()
+            request_overrides: if !switched_base {
+                let mut merged = parent.request_overrides.clone();
+                merged.merge_from(&resolved.request_overrides);
+                merged
             } else {
-                RequestOverrides::default()
+                resolved.request_overrides
             },
         })
     }
@@ -3024,10 +3024,11 @@ fn apply_preset(out: &mut ResolvedEndpointConfig, preset: &crate::models::Provid
     out.label = Some(preset.label.to_string());
     out.base_url = Some(preset.base_url.to_string());
     out.raw_endpoint_url = None;
-    // Always clear any prior provider's credentials before applying the new preset so keys
-    // never leak across providers.
+    // Always clear any prior provider's credentials and custom headers before applying the new
+    // preset so keys/tokens never leak across providers.
     out.api_key = None;
     out.api_key_env = None;
+    out.request_overrides.headers.clear();
     if let Some((env_name, val)) = preset.resolve_api_key_from_env() {
         out.api_key_env = Some(env_name.to_string());
         out.api_key = Some(val);
@@ -4536,5 +4537,71 @@ X-Title = "My Custom App"
             "{joined}"
         );
         assert!(!joined.contains("secret-cf-token-12345"), "{joined}");
+    }
+
+    #[test]
+    fn partial_subagent_and_oracle_profiles_inherit_parent_gateway_headers_and_provider_switch_clears_them() {
+        let toml_src = r#"
+[profiles.fast_model]
+model = "claude-haiku-4-5"
+temperature = 0.2
+
+[profiles.gw_profile]
+base_url = "https://gateway.example.com/v1"
+[profiles.gw_profile.headers]
+cf-aig-authorization = "Bearer secret-gw-token"
+
+[subagent]
+profile = "fast_model"
+
+[oracle]
+profile = "fast_model"
+"#;
+        let cfg: EntropyConfig = toml::from_str(toml_src).unwrap();
+        let mut parent = crate::ModelEndpoint::new(
+            "https://gateway.example.com/v1/messages",
+            "sk-parent",
+            "claude-sonnet-4-5",
+            200_000,
+        );
+        parent
+            .request_overrides
+            .headers
+            .insert("cf-aig-authorization".into(), "Bearer parent-gw-token".into());
+
+        // Partial `[subagent]` and `[oracle]` profiles overriding only `model`/`temperature`
+        // must preserve the parent gateway's `[headers]`.
+        let sub_ep = cfg.resolve_subagent_endpoint(&parent).unwrap();
+        assert_eq!(sub_ep.model, "claude-haiku-4-5");
+        assert_eq!(sub_ep.request_overrides.temperature, Some(0.2));
+        assert_eq!(
+            sub_ep
+                .request_overrides
+                .headers
+                .get("cf-aig-authorization")
+                .map(String::as_str),
+            Some("Bearer parent-gw-token")
+        );
+
+        let oracle_ep = cfg.resolve_oracle_endpoint(&parent).unwrap();
+        assert_eq!(
+            oracle_ep
+                .request_overrides
+                .headers
+                .get("cf-aig-authorization")
+                .map(String::as_str),
+            Some("Bearer parent-gw-token")
+        );
+
+        // Switching `[subagent]` from `gw_profile` to a different `provider` must clear `gw_profile`'s headers.
+        let mut switch_cfg = cfg.clone();
+        switch_cfg.subagent.profile = Some("gw_profile".into());
+        switch_cfg.subagent.provider = Some("openai".into());
+        let switched = switch_cfg.resolve_subagent_endpoint(&parent).unwrap();
+        assert!(
+            switched.request_overrides.headers.is_empty(),
+            "switching provider must clear prior profile headers: {:?}",
+            switched.request_overrides.headers
+        );
     }
 }

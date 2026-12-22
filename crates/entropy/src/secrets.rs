@@ -167,6 +167,30 @@ pub fn collect_config_direct_secrets(cfg: &crate::config::EntropyConfig) -> Vec<
     secrets.into_iter().collect()
 }
 
+/// Collects literal secret values carried directly on a resolved [`crate::engine::ModelEndpoint`]
+/// (`endpoint.api_key` and auth-looking custom HTTP headers in `endpoint.request_overrides.headers`,
+/// including stripped scheme tokens such as `Bearer <token>`).
+pub fn collect_endpoint_direct_secrets(endpoint: &crate::engine::ModelEndpoint) -> Vec<String> {
+    let mut secrets = BTreeSet::new();
+    let mut insert = |raw: &str| {
+        let trimmed = raw.trim();
+        if is_maskable_secret(trimmed) {
+            secrets.insert(trimmed.to_string());
+        }
+    };
+    insert(&endpoint.api_key);
+    for (header_name, header_val) in &endpoint.request_overrides.headers {
+        if is_auth_header_name(header_name) {
+            let trimmed = header_val.trim();
+            insert(trimmed);
+            if let Some(token) = strip_auth_scheme_prefix(trimmed) {
+                insert(token);
+            }
+        }
+    }
+    secrets.into_iter().collect()
+}
+
 pub(crate) fn is_auth_header_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     matches!(
@@ -1340,5 +1364,28 @@ mod tests {
             rebuilt.push_str(&stream.finish());
             assert_eq!(rebuilt, expected, "chunk_size={chunk_size}");
         }
+    }
+
+    #[test]
+    fn collect_endpoint_direct_secrets_extracts_api_key_and_auth_headers_only() {
+        let mut ep = crate::engine::ModelEndpoint::new(
+            "https://gateway.example/v1/chat/completions",
+            "sk-endpoint-secret-1234",
+            "m",
+            8192,
+        );
+        ep.request_overrides.headers.insert(
+            "cf-aig-authorization".into(),
+            "Bearer cf-gateway-token-9876".into(),
+        );
+        ep.request_overrides
+            .headers
+            .insert("X-Title".into(), "Entropy CLI App".into());
+
+        let secrets = collect_endpoint_direct_secrets(&ep);
+        assert!(secrets.contains(&"sk-endpoint-secret-1234".to_string()));
+        assert!(secrets.contains(&"Bearer cf-gateway-token-9876".to_string()));
+        assert!(secrets.contains(&"cf-gateway-token-9876".to_string()));
+        assert!(!secrets.iter().any(|s| s.contains("Entropy CLI App")));
     }
 }

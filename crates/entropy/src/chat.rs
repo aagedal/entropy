@@ -325,7 +325,7 @@ impl ChatStore {
         let gate = chat_write_gate(&path);
         let my_seq = gate.reserve_seq();
         let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        if my_seq < guard.last_seq {
+        if guard.deleted || my_seq < guard.last_seq {
             return Ok(());
         }
         guard.last_seq = my_seq;
@@ -350,12 +350,30 @@ impl ChatStore {
     /// pool so async worker threads are never stalled by `fsync`.
     ///
     /// Coordinates per-chat write ordering via a monotonic sequence counter so an older queued
-    /// `save_async` task cannot clobber a newer save or a concurrent `update_session_metrics`
-    /// flush.
+    /// `save_async` task cannot clobber a newer save, a concurrent `update_session_metrics` flush,
+    /// or a concurrent `delete`.
     pub async fn save_async(&self, chat: &mut Chat) -> anyhow::Result<()> {
         let path = self.prepare_chat_for_save(chat)?;
         let gate = chat_write_gate(&path);
         let my_seq = gate.reserve_seq();
+        // Sync monotonic session metrics before serializing (no I/O under the lock) so
+        // subsequent turns don't repeatedly re-parse and re-serialize the full transcript JSON.
+        {
+            let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.deleted {
+                return Ok(());
+            }
+            guard.absorb_metrics(
+                chat.session_prompt_tokens,
+                chat.session_completion_tokens,
+                chat.session_cost_usd,
+            );
+            chat.session_prompt_tokens = chat.session_prompt_tokens.max(guard.max_prompt_tokens);
+            chat.session_completion_tokens = chat
+                .session_completion_tokens
+                .max(guard.max_completion_tokens);
+            chat.session_cost_usd = chat.session_cost_usd.max(guard.max_cost_usd);
+        }
         let (snap_prompt, snap_completion, snap_cost) = (
             chat.session_prompt_tokens,
             chat.session_completion_tokens,
@@ -370,13 +388,13 @@ impl ChatStore {
         };
         tokio::task::spawn_blocking(move || {
             let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
-            if my_seq < guard.last_seq {
+            if guard.deleted || my_seq < guard.last_seq {
                 return Ok(());
             }
             guard.last_seq = my_seq;
             guard.absorb_metrics(snap_prompt, snap_completion, snap_cost);
-            // If a concurrent `update_session_metrics` advanced monotonic session totals after we
-            // serialized `bytes`, merge those higher totals before writing so metrics aren't lost.
+            // Fallback only for a genuine concurrent `update_session_metrics` race between
+            // serialization and acquiring the write lock above.
             let final_bytes = if guard.max_prompt_tokens > snap_prompt
                 || guard.max_completion_tokens > snap_completion
                 || guard.max_cost_usd > snap_cost + f64::EPSILON
@@ -405,7 +423,7 @@ impl ChatStore {
     ///
     /// Acquires the per-chat write lock and re-reads the latest on-disk chat before writing so
     /// a background metrics flush (e.g., on `TurnFinished`) can never race with and clobber
-    /// messages written by a subsequent turn, `/clear`, or `/rewind`.
+    /// messages written by a subsequent turn, `/clear`, `/rewind`, or `delete`.
     pub fn update_session_metrics(
         &self,
         project: &str,
@@ -418,6 +436,9 @@ impl ChatStore {
         let path = self.folder(project)?.join(format!("{id}.json"));
         let gate = chat_write_gate(&path);
         let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.deleted {
+            return Ok(());
+        }
         guard.absorb_metrics(prompt_tokens, completion_tokens, cost_usd);
         let raw = match std::fs::read_to_string(&path) {
             Ok(s) => s,
@@ -851,7 +872,14 @@ impl ChatStore {
     pub fn delete(&self, project: &str, id: &str) -> anyhow::Result<()> {
         anyhow::ensure!(valid_id(id), "bad chat id");
         let dir = self.folder(project)?;
-        std::fs::remove_file(dir.join(format!("{id}.json")))?;
+        let main_path = dir.join(format!("{id}.json"));
+        {
+            let gate = chat_write_gate(&main_path);
+            let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.deleted = true;
+            guard.last_seq = u64::MAX;
+            std::fs::remove_file(&main_path)?;
+        }
         let _ = std::fs::remove_file(dir.join(format!("{id}.checkpoints.json")));
         // Also remove persisted child sub-agent transcripts belonging to this chat using only
         // the 8 KiB prefix header instead of deserializing entire multi-MB child transcripts.
@@ -874,7 +902,12 @@ impl ChatStore {
                 && valid_id(stem)
             {
                 drop(file);
+                let child_gate = chat_write_gate(&path);
+                let mut child_guard = child_gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                child_guard.deleted = true;
+                child_guard.last_seq = u64::MAX;
                 let _ = std::fs::remove_file(&path);
+                drop(child_guard);
                 let _ = std::fs::remove_file(dir.join(format!("{stem}.checkpoints.json")));
             }
         }
@@ -1483,6 +1516,7 @@ where
 #[derive(Default)]
 struct ChatWriteState {
     last_seq: u64,
+    deleted: bool,
     max_prompt_tokens: u64,
     max_completion_tokens: u64,
     max_cost_usd: f64,
@@ -2516,6 +2550,43 @@ mod tests {
         assert_eq!(reloaded_sync.session_prompt_tokens, 3000);
         assert_eq!(reloaded_sync.session_completion_tokens, 900);
         assert!((reloaded_sync.session_cost_usd - 0.12).abs() < 1e-9);
+        // `save_async` must also sync monotonic metrics back onto `&mut Chat` before serializing.
+        assert_eq!(chat.session_prompt_tokens, 3000);
+        assert_eq!(chat.session_completion_tokens, 900);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delete_tombstone_prevents_resurrection_from_late_saves_or_metrics() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-chat-delete-tombstone-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ChatStore::at(&dir);
+        let mut chat = Chat::new("Delete tombstone test");
+        chat.project = "proj1".into();
+        chat.messages.push(json!({"role": "user", "content": "hi"}));
+        store.save(&mut chat).unwrap();
+
+        store.delete("proj1", &chat.id).unwrap();
+        assert!(store.load("proj1", &chat.id).is_err());
+
+        // Late save / save_async / update_session_metrics on the deleted chat must be no-ops.
+        chat.messages.push(json!({"role": "assistant", "content": "late"}));
+        store.save_async(&mut chat).await.unwrap();
+        store.save(&mut chat).unwrap();
+        store
+            .update_session_metrics("proj1", &chat.id, 500, 100, 0.02)
+            .unwrap();
+        assert!(
+            store.load("proj1", &chat.id).is_err(),
+            "deleted chat must never be resurrected on disk"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

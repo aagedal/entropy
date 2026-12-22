@@ -2657,10 +2657,13 @@ pub struct McpManager {
     http_pool: Option<McpHttpPool>,
     server_configs: HashMap<String, McpServerConfig>,
     cwd: PathBuf,
+    cache_path: Option<PathBuf>,
     tools: Vec<McpToolInfo>,
-    /// Dynamically recovered tools from HTTP MCP servers that failed transiently at startup
-    /// and succeeded on a subsequent `mcp_discover` / `mcp_call` retry.
-    recovered_tools: RwLock<Vec<McpToolInfo>>,
+    /// Dynamically recovered tools (keyed by server name) from HTTP MCP servers that failed
+    /// transiently at startup and succeeded on a subsequent `mcp_discover` / `mcp_call` retry.
+    /// Replaces any stale startup-cached tools for those servers and keeps `live_statuses()`,
+    /// `tool_count()`, and `definitions()` accurate.
+    recovered_servers: std::sync::RwLock<HashMap<String, Vec<McpToolInfo>>>,
     resources: Vec<McpResourceInfo>,
     prompts: Vec<McpPromptInfo>,
     statuses: Vec<McpServerStatus>,
@@ -2975,8 +2978,9 @@ impl McpManager {
             http_pool: http_pool.cloned(),
             server_configs,
             cwd: cwd.to_path_buf(),
+            cache_path: cache_path.map(Path::to_path_buf),
             tools,
-            recovered_tools: RwLock::new(Vec::new()),
+            recovered_servers: std::sync::RwLock::new(HashMap::new()),
             resources,
             prompts,
             statuses,
@@ -3029,12 +3033,75 @@ impl McpManager {
         &self.statuses
     }
 
+    /// Returns server statuses updated with any remote HTTP MCP servers that recovered via
+    /// mid-session retries (`retry_failed_http_servers`).
+    pub fn live_statuses(&self) -> Vec<McpServerStatus> {
+        let recovered = self
+            .recovered_servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if recovered.is_empty() {
+            return self.statuses.clone();
+        }
+        self.statuses
+            .iter()
+            .map(|status| {
+                if let Some(rec_tools) = recovered.get(&status.name) {
+                    let mut updated = status.clone();
+                    updated.connected = true;
+                    updated.error = None;
+                    updated.tools = rec_tools.iter().map(|t| t.qualified_name.clone()).collect();
+                    updated
+                } else {
+                    status.clone()
+                }
+            })
+            .collect()
+    }
+
     pub fn tools(&self) -> &[McpToolInfo] {
         &self.tools
     }
 
+    /// Returns the merged live tool catalog: startup tools for non-recovered servers plus fresh
+    /// recovered tools for any HTTP server that reconnected after startup.
+    fn merged_tools(&self) -> Vec<McpToolInfo> {
+        let recovered = self
+            .recovered_servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if recovered.is_empty() {
+            return self.tools.clone();
+        }
+        let mut out: Vec<McpToolInfo> = self
+            .tools
+            .iter()
+            .filter(|t| !recovered.contains_key(&t.server))
+            .cloned()
+            .collect();
+        for status in &self.statuses {
+            if let Some(rec_tools) = recovered.get(&status.name) {
+                out.extend(rec_tools.iter().cloned());
+            }
+        }
+        out
+    }
+
     pub fn tool_count(&self) -> usize {
-        self.tools.len()
+        let recovered = self
+            .recovered_servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if recovered.is_empty() {
+            return self.tools.len();
+        }
+        let base_count = self
+            .tools
+            .iter()
+            .filter(|t| !recovered.contains_key(&t.server))
+            .count();
+        let rec_count: usize = recovered.values().map(Vec::len).sum();
+        base_count + rec_count
     }
 
     pub fn resources(&self) -> &[McpResourceInfo] {
@@ -3223,16 +3290,13 @@ impl McpManager {
 
     #[cfg(test)]
     fn discover_tools(&self, args: &Value) -> String {
-        let extra = self
-            .recovered_tools
-            .try_read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        self.discover_tools_with_extra(args, &extra)
+        let all = self.merged_tools();
+        self.discover_tools_in_slice(args, &all)
     }
 
-    /// Retries any remote HTTP MCP servers that failed transiently during initial startup and
-    /// caches their newly discovered tools into `self.recovered_tools`.
+    /// Retries any remote HTTP MCP servers that failed transiently during initial startup,
+    /// replacing any stale startup-cached tools for recovered servers, disambiguating colliding
+    /// `qualified_name`s, and refreshing the on-disk [`McpToolCache`].
     async fn retry_failed_http_servers(&self) {
         let missing_http: Vec<(String, McpServerConfig)> = {
             let clients = self.clients.read().await;
@@ -3248,6 +3312,12 @@ impl McpManager {
             return;
         }
         let futs = missing_http.into_iter().map(|(name, cfg)| async move {
+            let remote_url = cfg
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let fut = async {
                 let client = self.ensure_client(&name).await.ok()?;
                 match client.list_tools(&name).await {
@@ -3263,8 +3333,8 @@ impl McpManager {
                 }
             };
             match tokio::time::timeout(Duration::from_secs(5), fut).await {
-                Ok(Some(tools)) => tools,
-                Ok(None) => Vec::new(),
+                Ok(Some(tools)) => Some((name, remote_url, tools)),
+                Ok(None) => None,
                 Err(_) => {
                     // Timeout after `ensure_client` inserted a client would otherwise lock out
                     // subsequent recovery attempts.
@@ -3272,28 +3342,79 @@ impl McpManager {
                     if let Some(pool) = self.http_pool.as_ref() {
                         pool.remove(&name, &cfg).await;
                     }
-                    Vec::new()
+                    None
                 }
             }
         });
-        let newly_discovered: Vec<McpToolInfo> = futures_util::future::join_all(futs)
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
-        if !newly_discovered.is_empty() {
-            let mut guard = self.recovered_tools.write().await;
-            for tool in newly_discovered {
-                if !self.tools.iter().any(|t| t.qualified_name == tool.qualified_name)
-                    && !guard.iter().any(|t| t.qualified_name == tool.qualified_name)
-                {
-                    guard.push(tool);
+        let mut recovered_batch: Vec<(String, Option<String>, Vec<McpToolInfo>)> =
+            futures_util::future::join_all(futs)
+                .await
+                .into_iter()
+                .flatten()
+                .collect();
+        if recovered_batch.is_empty() {
+            return;
+        }
+        recovered_batch.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut cache_updates: Vec<(String, String, Vec<McpToolInfo>)> = Vec::new();
+        {
+            let mut guard = self
+                .recovered_servers
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let batch_servers: std::collections::HashSet<&str> = recovered_batch
+                .iter()
+                .map(|(name, _, _)| name.as_str())
+                .collect();
+            let mut used_tool_names: std::collections::HashSet<String> = self
+                .tools
+                .iter()
+                .filter(|t| {
+                    !guard.contains_key(&t.server) && !batch_servers.contains(t.server.as_str())
+                })
+                .map(|t| t.qualified_name.clone())
+                .collect();
+            for (srv, existing_tools) in guard.iter() {
+                if !batch_servers.contains(srv.as_str()) {
+                    for t in existing_tools {
+                        used_tool_names.insert(t.qualified_name.clone());
+                    }
                 }
             }
+            for (name, remote_url, mut server_tools) in recovered_batch {
+                if let Some(url) = remote_url {
+                    cache_updates.push((name.clone(), url, server_tools.clone()));
+                }
+                for tool in &mut server_tools {
+                    if !used_tool_names.insert(tool.qualified_name.clone()) {
+                        let base = tool.qualified_name.clone();
+                        let mut suffix = 2usize;
+                        while !used_tool_names.insert(format!("{base}_{suffix}")) {
+                            suffix += 1;
+                        }
+                        tool.qualified_name = format!("{base}_{suffix}");
+                    }
+                }
+                guard.insert(name, server_tools);
+            }
+        }
+
+        if !cache_updates.is_empty()
+            && let Some(path) = self.cache_path.clone()
+        {
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut cache = McpToolCache::load(&path);
+                for (name, url, tools) in cache_updates {
+                    cache.put_tools(&name, &url, &tools);
+                }
+                cache.save(&path);
+            })
+            .await;
         }
     }
 
-    fn discover_tools_with_extra(&self, args: &Value, extra_tools: &[McpToolInfo]) -> String {
+    fn discover_tools_in_slice(&self, args: &Value, all_tools: &[McpToolInfo]) -> String {
         let query = args
             .get("query")
             .and_then(Value::as_str)
@@ -3305,11 +3426,10 @@ impl McpManager {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
-        let all_tools: Vec<&McpToolInfo> = self.tools.iter().chain(extra_tools.iter()).collect();
         let total_configured = all_tools.len();
 
         let mut scored: Vec<(u8, &McpToolInfo)> = all_tools
-            .into_iter()
+            .iter()
             .filter_map(|t| {
                 if let Some(sf) = &server_filter
                     && !t.server.to_ascii_lowercase().contains(sf)
@@ -3421,69 +3541,16 @@ impl McpManager {
         if req.is_empty() {
             return None;
         }
-        // 1. Exact qualified name (`mcp__<server>__<tool>`).
-        if let Some(t) = self.tools.iter().find(|t| t.qualified_name == req) {
-            return Some(t.clone());
+        let has_recovered = !self
+            .recovered_servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        if !has_recovered {
+            return resolve_tool_in_slice(&self.tools, req);
         }
-        // 2. Case-insensitive qualified name (e.g. `MCP__Github__GetIssue`).
-        if let Some(t) = self
-            .tools
-            .iter()
-            .find(|t| t.qualified_name.eq_ignore_ascii_case(req))
-        {
-            return Some(t.clone());
-        }
-        // 3. Explicit server/tool separators: `server:tool`, `server/tool`, `server__tool`,
-        //    or `mcp__server__tool` with alternate casing/punctuation.
-        let split_pair = req
-            .strip_prefix("mcp__")
-            .or_else(|| req.strip_prefix("MCP__"))
-            .and_then(|rest| rest.split_once("__"))
-            .or_else(|| req.split_once(':'))
-            .or_else(|| req.split_once('/'))
-            .or_else(|| req.split_once("__"));
-        if let Some((srv, tool)) = split_pair {
-            let srv = srv.trim();
-            let tool = tool.trim();
-            if !srv.is_empty() && !tool.is_empty() {
-                if let Some(t) = self
-                    .tools
-                    .iter()
-                    .find(|t| t.server == srv && t.remote_name == tool)
-                {
-                    return Some(t.clone());
-                }
-                let normalized_qual = qualify_tool_name(srv, tool);
-                if let Some(t) = self.tools.iter().find(|t| {
-                    t.qualified_name.eq_ignore_ascii_case(&normalized_qual)
-                        || (t.server.eq_ignore_ascii_case(srv)
-                            && t.remote_name.eq_ignore_ascii_case(tool))
-                }) {
-                    return Some(t.clone());
-                }
-            }
-        }
-        // 4. Unique `remote_name` match (exact first, then case-insensitive).
-        let by_remote: Vec<&McpToolInfo> = self
-            .tools
-            .iter()
-            .filter(|t| t.remote_name == req)
-            .collect();
-        if by_remote.len() == 1 {
-            return Some(by_remote[0].clone());
-        }
-        let by_remote_ci: Vec<&McpToolInfo> = self
-            .tools
-            .iter()
-            .filter(|t| t.remote_name.eq_ignore_ascii_case(req))
-            .collect();
-        if by_remote_ci.len() == 1 {
-            return Some(by_remote_ci[0].clone());
-        }
-        if let Ok(extra) = self.recovered_tools.try_read() {
-            return resolve_tool_in_slice(&extra, req);
-        }
-        None
+        let merged = self.merged_tools();
+        resolve_tool_in_slice(&merged, req)
     }
 
     /// Resolves a direct (non-`mcp_call`) tool invocation name safely without colliding with
@@ -3494,19 +3561,31 @@ impl McpManager {
         if req.is_empty() {
             return None;
         }
-        if let Some(t) = self
-            .tools
-            .iter()
-            .find(|t| t.qualified_name.eq_ignore_ascii_case(req))
-        {
-            return Some(t.clone());
-        }
-        if let Ok(extra) = self.recovered_tools.try_read()
-            && let Some(t) = extra
+        let has_recovered = !self
+            .recovered_servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        if !has_recovered {
+            if let Some(t) = self
+                .tools
                 .iter()
                 .find(|t| t.qualified_name.eq_ignore_ascii_case(req))
-        {
-            return Some(t.clone());
+            {
+                return Some(t.clone());
+            }
+        } else {
+            let merged = self.merged_tools();
+            if let Some(t) = merged
+                .iter()
+                .find(|t| t.qualified_name.eq_ignore_ascii_case(req))
+            {
+                return Some(t.clone());
+            }
+            if req.contains("__") || req.contains(':') || req.contains('/') {
+                return resolve_tool_in_slice(&merged, req);
+            }
+            return None;
         }
         if req.contains("__") || req.contains(':') || req.contains('/') {
             return self.resolve_tool(req);
@@ -3530,16 +3609,16 @@ fn bounded_tool_schema(schema: &Value) -> Value {
 
 impl ToolProvider for McpManager {
     fn definitions(&self) -> Vec<Value> {
+        let live_statuses = self.live_statuses();
+        let live_tool_count = self.tool_count();
         let mut defs = if self.is_lazy() {
-            let connected_names: Vec<&str> = self
-                .statuses
+            let connected_names: Vec<&str> = live_statuses
                 .iter()
                 .filter(|s| s.connected)
                 .map(|s| s.name.as_str())
                 .take(8)
                 .collect();
-            let offline_http_names: Vec<&str> = self
-                .statuses
+            let offline_http_names: Vec<&str> = live_statuses
                 .iter()
                 .filter(|s| {
                     !s.connected
@@ -3559,16 +3638,15 @@ impl ToolProvider for McpManager {
                     offline_http_names.join(", ")
                 ),
                 (true, false) => format!("offline/retryable: {}", offline_http_names.join(", ")),
-                (true, true) => format!("{} server(s)", self.statuses.len().max(1)),
+                (true, true) => format!("{} server(s)", live_statuses.len().max(1)),
             };
-            let discover_desc = if self.tools.is_empty() && !offline_http_names.is_empty() {
+            let discover_desc = if live_tool_count == 0 && !offline_http_names.is_empty() {
                 format!(
                     "Discover and reconnect MCP tools ({servers_label}) and get their schemas."
                 )
             } else {
                 format!(
-                    "Search {} MCP tools ({servers_label}) and get their schemas.",
-                    self.tools.len()
+                    "Search {live_tool_count} MCP tools ({servers_label}) and get their schemas."
                 )
             };
             vec![
@@ -3757,8 +3835,8 @@ impl ToolProvider for McpManager {
                 if cancelled {
                     return "Not run: the user stopped the agent.".into();
                 }
-                let extra = self.recovered_tools.read().await.clone();
-                return self.discover_tools_with_extra(&parsed_args, &extra);
+                let all = self.merged_tools();
+                return self.discover_tools_in_slice(&parsed_args, &all);
             }
 
             if name == "mcp_resource" {
@@ -3876,10 +3954,7 @@ impl ToolProvider for McpManager {
                 (name.clone(), parsed_args)
             };
 
-            let resolved = self.resolve_tool(&target_name).or_else(|| {
-                let extra = self.recovered_tools.try_read().ok()?;
-                resolve_tool_in_slice(&extra, &target_name)
-            });
+            let resolved = self.resolve_tool(&target_name);
             let Some(info) = resolved else {
                 // One-shot retry for transiently offline HTTP MCP servers before failing.
                 let cancelled = tokio::select! {
@@ -3890,9 +3965,7 @@ impl ToolProvider for McpManager {
                 if cancelled {
                     return "Not run: the user stopped the agent.".into();
                 }
-                let extra = self.recovered_tools.read().await;
-                if let Some(info) = resolve_tool_in_slice(&extra, &target_name) {
-                    drop(extra);
+                if let Some(info) = self.resolve_tool(&target_name) {
                     let mut call_args = call_args;
                     if call_args.is_object() {
                         crate::wire::coerce_value_with_schema(&mut call_args, &info.input_schema);

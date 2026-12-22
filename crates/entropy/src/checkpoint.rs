@@ -382,12 +382,13 @@ fn hardened_git_cmd(repo_root: &Path) -> std::process::Command {
 }
 
 /// Discovers any configured `filter.<name>.{clean,smudge,process,required}` keys across effective
-/// Git config scopes (repo-local `.git/config`, worktree config, `[include]`, global config) and
-/// returns `-c` override arguments that neutralize every custom filter so `.gitattributes`
-/// `filter=<name>` entries can never execute arbitrary commands during `git add` or
-/// `git checkout-index`. Fails closed if `git config` errors or a filter subsection contains
-/// characters (`=`, `\n`, `\r`, or invalid UTF-8) that cannot be safely overridden via `-c`.
-fn collect_git_filter_override_args(repo_root: &Path) -> anyhow::Result<Vec<String>> {
+/// Inspects all effective Git config scopes (repo-local `.git/config`, worktree config,
+/// `[include]`, global config) and returns `-c` override arguments that neutralize every custom
+/// filter so `.gitattributes` `filter=<name>` entries can never execute arbitrary commands during
+/// `git status`, `git add`, or `git checkout-index`. Fails closed if `git config` errors or a
+/// filter subsection contains characters (`=`, `\n`, `\r`, or invalid UTF-8) that cannot be safely
+/// overridden via `-c`.
+pub(crate) fn collect_git_filter_override_args(repo_root: &Path) -> anyhow::Result<Vec<String>> {
     use std::collections::BTreeSet;
     use std::process::Stdio;
 
@@ -527,16 +528,14 @@ impl PrivateTempIndex {
                 "entropy-git-{kind}-{}-{seq}-{rand_hex}",
                 std::process::id()
             ));
-            match std::fs::create_dir(&dir) {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
                 Ok(()) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt as _;
-                        let _ = std::fs::set_permissions(
-                            &dir,
-                            std::fs::Permissions::from_mode(0o700),
-                        );
-                    }
                     let index_path = dir.join("index");
                     return Some(Self { dir, index_path });
                 }
@@ -1251,13 +1250,14 @@ impl CheckpointRecorder {
 
     /// Returns `true` if `path` has already been captured or skipped during this turn.
     pub fn has_recorded(&self, path: &Path) -> bool {
+        let key = crate::fs_util::strip_windows_verbatim_prefix(path.to_path_buf());
         let guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.contains_key(path) {
+        if guard.contains_key(&key) {
             return true;
         }
         drop(guard);
         let skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
-        skipped.contains(path)
+        skipped.contains(&key)
     }
 
     /// Captures the current on-disk state of `path` if not already captured during this turn.
@@ -1265,10 +1265,11 @@ impl CheckpointRecorder {
     /// Never holds the recorder mutexes across filesystem metadata or file-read I/O so concurrent
     /// tool workers do not block one another while snapshotting large files.
     pub fn record_before_write(&self, path: &Path) {
+        let key = crate::fs_util::strip_windows_verbatim_prefix(path.to_path_buf());
         {
             let guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
             let skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.contains_key(path) || skipped.contains(path) {
+            if guard.contains_key(&key) || skipped.contains(&key) {
                 return;
             }
         }
@@ -1301,15 +1302,15 @@ impl CheckpointRecorder {
 
         let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let mut skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.contains_key(path) || skipped.contains(path) {
+        if guard.contains_key(&key) || skipped.contains(&key) {
             return;
         }
         match captured {
             Captured::Snapshot(bytes) => {
-                guard.insert(path.to_path_buf(), bytes);
+                guard.insert(key, bytes);
             }
             Captured::Skip => {
-                skipped.insert(path.to_path_buf());
+                skipped.insert(key);
             }
         }
     }
@@ -1317,19 +1318,20 @@ impl CheckpointRecorder {
     /// Records an explicit pre-change snapshot for `path` (e.g. `HEAD` bytes or `None` for newly
     /// created untracked files detected after a `bash` command) if not already recorded this turn.
     pub fn record_initial_bytes(&self, path: &Path, original: Option<Vec<u8>>) {
+        let key = crate::fs_util::strip_windows_verbatim_prefix(path.to_path_buf());
         let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let mut skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.contains_key(path) || skipped.contains(path) {
+        if guard.contains_key(&key) || skipped.contains(&key) {
             return;
         }
         if original
             .as_ref()
             .is_some_and(|b| b.len() as u64 > MAX_CHECKPOINT_FILE_BYTES)
         {
-            skipped.insert(path.to_path_buf());
+            skipped.insert(key);
             return;
         }
-        guard.insert(path.to_path_buf(), original);
+        guard.insert(key, original);
     }
 
     /// Clones the recorded snapshots into a [`TurnCheckpoint`], or `None` if no files changed.

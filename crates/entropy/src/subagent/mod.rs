@@ -931,13 +931,19 @@ async fn run_subagent_loop_with_capabilities_inner(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from);
+    let mut prior_patch_missing: Option<std::path::PathBuf> = None;
     let prior_patch_path: Option<std::path::PathBuf> = match prior_patch_candidate {
         Some(path) => {
             let check = path.clone();
             let valid = tokio::task::spawn_blocking(move || is_worktree_patch_file(&check))
                 .await
                 .unwrap_or(false);
-            valid.then_some(path)
+            if valid {
+                Some(path)
+            } else {
+                prior_patch_missing = Some(path);
+                None
+            }
         }
         None => None,
     };
@@ -1007,23 +1013,33 @@ async fn run_subagent_loop_with_capabilities_inner(
                 // When resuming a previous `worktree` sub-agent, re-apply its saved patch into the
                 // fresh worktree so prior edits remain present on disk, enforcing subdirectory
                 // containment and configured workspace path boundary rules.
-                if let Some(patch_file) = prior_patch_path.as_deref()
-                    && let Err(err) = crate::git::apply_patch_file_with_rules(
+                if let Some(patch_file) = prior_patch_path.as_deref() {
+                    if let Err(err) = crate::git::apply_patch_file_with_rules(
                         &wt.workspace_path,
                         patch_file,
                         true,
                         Some(&resume_path_rules),
                     )
                     .await
-                {
+                    {
+                        tracing::warn!(
+                            patch = %patch_file.display(),
+                            error = %err,
+                            "failed to re-apply prior worktree patch on subagent resume"
+                        );
+                        resume_patch_warning = Some(format!(
+                            "[Worktree resume warning: failed to re-apply prior patch `{}` ({err}). Your worktree is currently at clean HEAD without those earlier edits — inspect disk state before continuing.]",
+                            patch_file.display()
+                        ));
+                    }
+                } else if let Some(missing_patch) = prior_patch_missing.as_deref() {
                     tracing::warn!(
-                        patch = %patch_file.display(),
-                        error = %err,
-                        "failed to re-apply prior worktree patch on subagent resume"
+                        patch = %missing_patch.display(),
+                        "prior worktree patch file missing or unavailable on subagent resume"
                     );
                     resume_patch_warning = Some(format!(
-                        "[Worktree resume warning: failed to re-apply prior patch `{}` ({err}). Your worktree is currently at clean HEAD without those earlier edits — inspect disk state before continuing.]",
-                        patch_file.display()
+                        "[Worktree resume warning: prior patch `{}` is missing or unavailable. Your worktree is currently at clean HEAD without those earlier edits — inspect disk state before continuing.]",
+                        missing_patch.display()
                     ));
                 }
                 // Delegate worktree runner construction to `caps.runner.for_worktree(...)` so
@@ -1086,9 +1102,11 @@ async fn run_subagent_loop_with_capabilities_inner(
         }
     };
 
-    let mut direct_keys: Vec<(&str, &str)> = Vec::with_capacity(caps.direct_secrets.len() + 1);
-    if !endpoint.api_key.trim().is_empty() {
-        direct_keys.push(("ENDPOINT_API_KEY", endpoint.api_key.as_str()));
+    let endpoint_secrets = crate::secrets::collect_endpoint_direct_secrets(endpoint);
+    let mut direct_keys: Vec<(&str, &str)> =
+        Vec::with_capacity(caps.direct_secrets.len() + endpoint_secrets.len());
+    for s in &endpoint_secrets {
+        direct_keys.push(("ENDPOINT_SECRET", s.as_str()));
     }
     for s in &caps.direct_secrets {
         direct_keys.push(("CONFIG_SECRET", s.as_str()));
@@ -1134,6 +1152,17 @@ async fn run_subagent_loop_with_capabilities_inner(
             if req.mode == SubagentMode::Worktree || (!has_worktree_patch && !was_worktree) {
                 meta.mode = Some(req.mode.label().to_string());
             }
+        }
+        // Strip an unanswered trailing harness synthesis prompt (from a previously failed or
+        // cancelled budget-limit synthesis pass) so wire adapters do not merge `"Do not call any
+        // more tools..."` into the resumed prompt.
+        while loaded.messages.last().is_some_and(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Do not call any more tools. Synthesize all findings gathered so far"))
+        }) {
+            loaded.messages.pop();
         }
         loaded
             .messages
