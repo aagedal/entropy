@@ -3255,3 +3255,44 @@ fn manual_minimal_context_toggle_survives_background_connected_sync() {
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn check_commands_respect_workspace_trust_and_exact_slash_aliases_include_bash_and_side() {
+    let mut state = test_state();
+    state.workspace_trust = entropy::WorkspaceTrustStatus::Untrusted {
+        config_path: entropy::EntropyConfig::project_path(&state.workspace_root),
+        config_sha256: "deadbeef".into(),
+        sensitive_items: vec!["untrusted".into()],
+        changed_since_trusted: false,
+    };
+    state.lsp_manager = None;
+    state.config.lsp.insert(
+        "rust".into(),
+        entropy::LspServerConfig {
+            command: "rust-analyzer".into(),
+            args: Vec::new(),
+            extensions: vec!["rs".into()],
+            env: Default::default(),
+            disabled: false,
+        },
+    );
+
+    // `/check off`, `/check auto`, and `/check <cmd>` must keep `lsp_manager` disabled on
+    // untrusted workspaces even when global `[lsp.<name>]` servers are configured.
+    std::fs::write(state.workspace_root.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+    state.handle_slash_command("/check off");
+    assert!(state.lsp_manager.is_none());
+    state.handle_slash_command("/check auto");
+    assert!(state.lsp_manager.is_none());
+    state.handle_slash_command("/check cargo test");
+    assert!(state.lsp_manager.is_none());
+
+    // Exact slash-command aliases must not be hijacked by substring suggestions like `/minimal`
+    // or `/sidebar` when pressing Enter.
+    assert!(state.is_exact_slash_command("/bash"));
+    assert!(state.is_exact_slash_command("/bg"));
+    assert!(state.is_exact_slash_command("/audit"));
+    assert!(state.is_exact_slash_command("/side"));
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

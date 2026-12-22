@@ -4021,3 +4021,19 @@ fn stream_reply_detects_thinking_only_and_malformed_tool_call_stops() {
     };
     assert!(malformed.is_malformed_tool_call_stop());
 }
+
+#[test]
+fn inline_triple_backtick_span_at_line_start_does_not_swallow_think_or_unparsed_tool_call() {
+    // 1. Prompt-prefilled closing `</think>` after a line starting with inline triple backticks.
+    let mut r = StreamReply {
+        content: "```foo``` note\n</think>\nFinal visible answer.".into(),
+        ..Default::default()
+    };
+    normalize_inline_thinking(&mut r);
+    assert_eq!(r.reasoning, "```foo``` note");
+    assert_eq!(r.content, "Final visible answer.");
+
+    // 2. Unparsed tool-call detection after a line starting with inline triple backticks.
+    let leaked = "```foo``` note\n<tool_call>\n{\"name\":\"read\",\"arguments\":{\"path\":\"Cargo.toml\"}}\n</tool_call>";
+    assert!(contains_unparsed_tool_call(leaked, &["read"]));
+}

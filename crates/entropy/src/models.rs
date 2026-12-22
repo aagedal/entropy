@@ -1010,12 +1010,25 @@ pub fn models_url(base_url: &str) -> String {
     if is_azure_openai_url(trimmed) && !query.is_empty() {
         format!("{base}?{query}")
     } else if is_native_gemini_url(&base) {
-        if query.is_empty() {
+        let filtered_pairs: Vec<&str> = query
+            .split('&')
+            .filter(|pair| {
+                !pair.is_empty()
+                    && !pair.split_once('=').is_some_and(|(k, v)| {
+                        k.eq_ignore_ascii_case("alt") && v.eq_ignore_ascii_case("sse")
+                    })
+            })
+            .collect();
+        let filtered_query = filtered_pairs.join("&");
+        if filtered_query.is_empty() {
             format!("{base}?pageSize=1000")
-        } else if query.to_ascii_lowercase().contains("pagesize=") {
-            format!("{base}?{query}")
+        } else if filtered_pairs.iter().any(|pair| {
+            pair.split_once('=')
+                .is_some_and(|(k, _)| k.eq_ignore_ascii_case("pagesize"))
+        }) {
+            format!("{base}?{filtered_query}")
         } else {
-            format!("{base}?{query}&pageSize=1000")
+            format!("{base}?{filtered_query}&pageSize=1000")
         }
     } else {
         base
@@ -2250,5 +2263,20 @@ mod tests {
         let dbg = format!("{ov:?}");
         assert!(dbg.contains("cf-aig-authorization"), "{dbg}");
         assert!(!dbg.contains("super-secret-gateway-token"), "{dbg}");
+
+        // Native Gemini `/v1beta/models` URLs must strip `alt=sse` from explicit streaming URLs
+        // while preserving other query parameters like `key=...` or `pageSize=...`.
+        assert_eq!(
+            models_url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"),
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
+        );
+        assert_eq!(
+            models_url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?key=AIzaTest&alt=sse"),
+            "https://generativelanguage.googleapis.com/v1beta/models?key=AIzaTest&pageSize=1000"
+        );
+        assert_eq!(
+            models_url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&pageSize=200"),
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200"
+        );
     }
 }

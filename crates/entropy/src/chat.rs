@@ -325,12 +325,20 @@ impl ChatStore {
         let gate = chat_write_gate(&path);
         let my_seq = gate.reserve_seq();
         let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.last_seq = guard.last_seq.max(my_seq);
+        if my_seq < guard.last_seq {
+            return Ok(());
+        }
+        guard.last_seq = my_seq;
         guard.absorb_metrics(
             chat.session_prompt_tokens,
             chat.session_completion_tokens,
             chat.session_cost_usd,
         );
+        chat.session_prompt_tokens = chat.session_prompt_tokens.max(guard.max_prompt_tokens);
+        chat.session_completion_tokens = chat
+            .session_completion_tokens
+            .max(guard.max_completion_tokens);
+        chat.session_cost_usd = chat.session_cost_usd.max(guard.max_cost_usd);
         write_private_json(&path, chat)?;
         Ok(())
     }
@@ -2494,6 +2502,20 @@ mod tests {
         assert_eq!(reloaded.session_prompt_tokens, 3000);
         assert_eq!(reloaded.session_completion_tokens, 900);
         assert!((reloaded.session_cost_usd - 0.12).abs() < 1e-9);
+
+        // Synchronous `save` must likewise retain higher monotonic metrics tracked in the write gate.
+        let mut stale_sync = Chat::new("Async metrics test");
+        stale_sync.id = chat.id.clone();
+        stale_sync.project = "proj1".into();
+        stale_sync.messages = chat.messages.clone();
+        stale_sync.messages.push(json!({"role": "user", "content": "turn 3"}));
+        store.save(&mut stale_sync).unwrap();
+
+        let reloaded_sync = store.load("proj1", &chat.id).unwrap();
+        assert_eq!(reloaded_sync.messages.len(), 3);
+        assert_eq!(reloaded_sync.session_prompt_tokens, 3000);
+        assert_eq!(reloaded_sync.session_completion_tokens, 900);
+        assert!((reloaded_sync.session_cost_usd - 0.12).abs() < 1e-9);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

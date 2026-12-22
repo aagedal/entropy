@@ -1916,14 +1916,7 @@ impl AppState {
                     }
                 } else if matches!(rest.to_ascii_lowercase().as_str(), "off" | "none" | "disable") {
                     self.post_edit_check = None;
-                    self.lsp_manager = (!self.config.lsp.is_empty()).then(|| {
-                        let mgr = LspManager::new(
-                            &self.workspace_root,
-                            self.config.lsp.clone(),
-                            false,
-                        );
-                        mgr.is_active().then(|| Arc::new(mgr))
-                    }).flatten();
+                    self.rebuild_lsp_manager();
                     self.push_notice("Post-edit checker disabled.", false);
                 } else if rest.eq_ignore_ascii_case("lsp") {
                     self.post_edit_check = Some("lsp".to_string());
@@ -1940,12 +1933,7 @@ impl AppState {
                     match entropy::detect_post_edit_check(&self.workspace_root) {
                         Some(detected) => {
                             self.post_edit_check = Some(detected.clone());
-                            self.lsp_manager = if !self.config.lsp.is_empty() {
-                                let mgr = LspManager::new(&self.workspace_root, self.config.lsp.clone(), false);
-                                mgr.is_active().then(|| Arc::new(mgr))
-                            } else {
-                                None
-                            };
+                            self.rebuild_lsp_manager();
                             self.push_notice(
                                 format!("Post-edit checker auto-detected: `{detected}`."),
                                 false,
@@ -1960,12 +1948,7 @@ impl AppState {
                     }
                 } else {
                     self.post_edit_check = Some(rest.to_string());
-                    self.lsp_manager = if !self.config.lsp.is_empty() {
-                        let mgr = LspManager::new(&self.workspace_root, self.config.lsp.clone(), false);
-                        mgr.is_active().then(|| Arc::new(mgr))
-                    } else {
-                        None
-                    };
+                    self.rebuild_lsp_manager();
                     self.push_notice(format!("Post-edit checker set to `{rest}`."), false);
                 }
                 CommandAction::None

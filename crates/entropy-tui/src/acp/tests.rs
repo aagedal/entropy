@@ -2703,3 +2703,148 @@ fn acp_session_for_different_cwd_refreshes_connection_overrides_without_bleed() 
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn acp_uppercase_plan_and_build_slash_commands_switch_mode() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::AtomicU64;
+
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "entropy-acp-upper-mode-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let (closed_tx, closed_rx) = watch::channel(false);
+    let (internal_tx, _internal_rx) = mpsc::unbounded_channel();
+    let cfg = AcpConfig {
+        store: ChatStore::at(root.join("chats")),
+        workspace_root: root.clone(),
+        connection: Connection {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key: String::new(),
+            model: "mock-model".into(),
+            context_window: 32_768,
+            available_models: Vec::new(),
+            source_label: "mock".into(),
+            profile: None,
+            provider: Some("mock".into()),
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: entropy::ReasoningEffort::Off,
+            reasoning_summary: entropy::ReasoningSummary::Auto,
+            cache_warming: entropy::CacheWarmingMode::Off,
+            stream_idle_timeout_secs: Some(90),
+            request_overrides: entropy::RequestOverrides::default(),
+            first_step_effort: None,
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            auto_detected: false,
+            startup_warning: None,
+        },
+        config: entropy::EntropyConfig::default(),
+        approvals: ApprovalPolicy::Commands,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        start_in_plan_mode: false,
+        max_steps: 2,
+        workspace_trusted: true,
+        cli_overrides: crate::state::CliConfigOverrides::default(),
+    };
+    let project_id = project_id_for_path(&root);
+    let mut session = build_acp_session(
+        Chat::new(&project_id),
+        root.clone(),
+        project_id,
+        "sess-upper".into(),
+        &json!({ "mcpServers": [] }),
+        &cfg,
+        AcpClientCapabilities::default(),
+        closed_rx,
+        None,
+        &internal_tx,
+    );
+
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (writer, _writer_closed, writer_done) = crate::stdio_writer::AsyncFrameWriter::spawn(
+        Box::new(SharedBuf(Arc::clone(&out_buf))),
+        32,
+        closed_tx,
+    );
+    let pending: PendingClientRequests = Arc::new(Mutex::new(HashMap::new()));
+    let next_id = Arc::new(AtomicU64::new(1));
+
+    assert!(
+        commands::try_handle_acp_slash_command(
+            &mut session,
+            "sess-upper",
+            json!(1),
+            "/PLAN",
+            &cfg,
+            &writer,
+            &pending,
+            &next_id,
+            &internal_tx,
+        )
+        .await
+    );
+    assert_eq!(session.mode, "plan");
+
+    assert!(
+        commands::try_handle_acp_slash_command(
+            &mut session,
+            "sess-upper",
+            json!(2),
+            "/Build",
+            &cfg,
+            &writer,
+            &pending,
+            &next_id,
+            &internal_tx,
+        )
+        .await
+    );
+    assert_eq!(session.mode, "build");
+
+    drop(writer);
+    let _ = writer_done.await;
+    let raw = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+    let frames: Vec<Value> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(
+        frames
+            .iter()
+            .any(|m| m.get("id") == Some(&json!(1)) && m.get("error").is_none()),
+        "expected /PLAN to succeed: {frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|m| m.get("id") == Some(&json!(2)) && m.get("error").is_none()),
+        "expected /Build to succeed: {frames:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

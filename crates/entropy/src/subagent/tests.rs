@@ -2383,3 +2383,113 @@ async fn nested_subagent_namespaces_call_id_and_drop_guard_emits_cancelled() {
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn resumed_subagent_emits_only_run_usage_while_persisting_lifetime_totals() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-sub-resume-usage-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let store = ChatStore::at(dir.join("chats"));
+    let mut child = Chat::new_subagent("proj", "parent_u", "sub_u1", "Explore", "Run 1", "local");
+    {
+        let meta = child.subagent.as_mut().unwrap();
+        meta.status = Some("done".into());
+        meta.prompt_tokens = Some(1000);
+        meta.completion_tokens = Some(200);
+        meta.total_tokens = Some(1200);
+    }
+    child.messages.push(json!({"role": "user", "content": "first task"}));
+    child.messages.push(json!({"role": "assistant", "content": "first result"}));
+    store.save(&mut child).unwrap();
+
+    let resume_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"second result\"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":50,\"total_tokens\":350,\"prompt_tokens_details\":{\"cached_tokens\":100}}}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let (url, _captured) = spawn_mock_sse_server(vec![resume_sse]).await;
+
+    let persistence = SubagentPersistence {
+        store: store.clone(),
+        project_id: "proj".into(),
+    };
+    let endpoint = ModelEndpoint::new(url, "", "local", 32_768);
+    let (_ptx, prx) = watch::channel(false);
+    let (_stx, srx) = watch::channel(false);
+    struct CollectObs(std::sync::Mutex<Vec<SubagentEvent>>);
+    impl SubagentObserver for CollectObs {
+        fn on_event(&self, event: SubagentEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+    let obs = CollectObs(std::sync::Mutex::new(Vec::new()));
+    let req = SubagentRequest {
+        id: "call_resume_2".into(),
+        role: "Explore".into(),
+        title: "Run 2".into(),
+        prompt: "follow-up".into(),
+        mode: SubagentMode::ReadOnly,
+        resume: Some(child.id.clone()),
+        max_steps: Some(2),
+    };
+
+    let _text = run_subagent_loop_with_capabilities(
+        "proj",
+        "parent_u",
+        &[WorkspaceFolder {
+            path: dir.clone(),
+            writable: false,
+        }],
+        &endpoint,
+        "local",
+        &req,
+        prx,
+        srx,
+        Some(&obs),
+        Some(&persistence),
+        SubagentBudget::for_endpoint(&endpoint),
+        None,
+        SubagentCapabilities::default(),
+    )
+    .await;
+
+    // Observer events must report ONLY the resumed run's tokens (not prior 1200).
+    let events = obs.0.lock().unwrap().clone();
+    let usage_event = events
+        .iter()
+        .find_map(|e| match e {
+            SubagentEvent::Usage { usage, .. } => Some(*usage),
+            _ => None,
+        })
+        .expect("expected Usage event for resumed run");
+    assert_eq!(usage_event.prompt_tokens, 300);
+    assert_eq!(usage_event.completion_tokens, 50);
+    assert_eq!(usage_event.total_tokens, 350);
+    assert_eq!(usage_event.cached_tokens, 100);
+
+    let completed_usage = events
+        .iter()
+        .find_map(|e| match e {
+            SubagentEvent::Completed { usage, .. } => *usage,
+            _ => None,
+        })
+        .expect("expected Completed usage for resumed run");
+    assert_eq!(completed_usage, usage_event);
+
+    // Persisted child chat metadata must accumulate lifetime tokens across runs (1000+300, 200+50, 1200+350).
+    let saved = store.load("proj", &child.id).unwrap();
+    let meta = saved.subagent.as_ref().unwrap();
+    assert_eq!(meta.prompt_tokens, Some(1300));
+    assert_eq!(meta.completion_tokens, Some(250));
+    assert_eq!(meta.total_tokens, Some(1550));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

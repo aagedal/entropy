@@ -1426,10 +1426,12 @@ pub fn contains_unparsed_tool_call(content: &str, tool_names: &[&str]) -> bool {
             let count = raw_trimmed.chars().take_while(|&c| c == ch).count();
             if count >= 3 {
                 if !in_code_fence {
-                    in_code_fence = true;
-                    fence_char = ch;
-                    fence_len = count;
-                    continue;
+                    if ch == '~' || !raw_trimmed[count..].contains('`') {
+                        in_code_fence = true;
+                        fence_char = ch;
+                        fence_len = count;
+                        continue;
+                    }
                 } else if ch == fence_char
                     && count >= fence_len
                     && raw_trimmed[count..].trim().is_empty()
@@ -1637,7 +1639,7 @@ fn split_prose_and_json_candidates(text: &str) -> (usize, Vec<String>) {
             let count = trimmed.chars().take_while(|&c| c == ch).count();
             if count >= 3 {
                 match fence_marker {
-                    None => {
+                    None if ch == '~' || !trimmed[count..].contains('`') => {
                         if capturing_bare && !bare_json.trim().is_empty() {
                             candidates.push(std::mem::take(&mut bare_json));
                             capturing_bare = false;

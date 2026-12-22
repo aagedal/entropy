@@ -345,17 +345,23 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         let ws_root = workspace_root.clone();
         let lsp_opt = lsp.clone();
         let path_rules = config.permissions.path_boundary_rules();
-        if let Ok(expanded) = tokio::task::spawn_blocking(move || {
-            entropy::expand_special_at_mentions_with_rules(
-                &raw,
-                &ws_root,
-                lsp_opt.as_deref(),
-                &path_rules,
-            )
-        })
-        .await
-        {
-            prompt_text = expanded;
+        tokio::select! {
+            res = tokio::task::spawn_blocking(move || {
+                entropy::expand_special_at_mentions_with_rules(
+                    &raw,
+                    &ws_root,
+                    lsp_opt.as_deref(),
+                    &path_rules,
+                )
+            }) => {
+                if let Ok(expanded) = res {
+                    prompt_text = expanded;
+                }
+            }
+            _ = startup_cancel_rx.wait_for(|v| *v) => {
+                ctrl_c_task.abort();
+                return Err(emit_early_err(anyhow::anyhow!("interrupted")));
+            }
         }
     }
 
@@ -366,6 +372,11 @@ pub(crate) async fn run_headless_with_jsonl_sink(
             return Err(emit_early_err(e));
         }
     };
+    if interrupted.load(std::sync::atomic::Ordering::SeqCst) {
+        sessions.end_turn(&chat_id);
+        ctrl_c_task.abort();
+        return Err(emit_early_err(anyhow::anyhow!("interrupted")));
+    }
     chat.messages
         .push(build_user_message(&prompt_text, &images, None));
     if let Err(e) = store.save(&mut chat) {

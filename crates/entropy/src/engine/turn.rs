@@ -381,10 +381,12 @@ fn detect_goal_marker(text: &str) -> GoalMarker {
             let run = trimmed.chars().take_while(|&c| c == ch).count();
             if run >= 3 {
                 if !in_fence {
-                    in_fence = true;
-                    fence_char = ch;
-                    fence_len = run;
-                    continue;
+                    if ch == '~' || !trimmed[run..].contains('`') {
+                        in_fence = true;
+                        fence_char = ch;
+                        fence_len = run;
+                        continue;
+                    }
                 } else if ch == fence_char
                     && run >= fence_len
                     && trimmed[run..].trim().is_empty()

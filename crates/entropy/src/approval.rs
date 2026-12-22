@@ -1374,6 +1374,18 @@ impl ApprovalRules {
         if self.hidden_paths.is_empty() {
             return false;
         }
+        self.bash_command_touches_hidden_path_depth(command, cwd, 0)
+    }
+
+    fn bash_command_touches_hidden_path_depth(
+        &self,
+        command: &str,
+        cwd: Option<&str>,
+        depth: usize,
+    ) -> bool {
+        if depth > 4 {
+            return true;
+        }
         let normalize_candidate = |raw: &str| -> String {
             let cleaned = raw
                 .trim()
@@ -1422,9 +1434,19 @@ impl ApprovalRules {
         {
             return true;
         }
-        let (segments, _) = split_shell_segments_checked(command);
+        let (segments, seg_depth_exceeded) = split_shell_segments_checked(command);
+        if seg_depth_exceeded {
+            return true;
+        }
         for seg in segments {
-            let tokens = shell_split_unquote_for_deny(&seg);
+            let mut herestrings = Vec::new();
+            let mut redir_targets = Vec::new();
+            let tokens = shell_split_unquote_impl(
+                &seg,
+                true,
+                Some(&mut herestrings),
+                Some(&mut redir_targets),
+            );
             // Track `cd <dir>` across chained segments (e.g. `cd config && rg . secrets.json`).
             if let Some(first) = tokens.first()
                 && normalize_cmd_basename(first) == "cd"
@@ -1441,8 +1463,8 @@ impl ApprovalRules {
                 }
                 effective_cwd = (!next_dir.is_empty()).then_some(next_dir);
             }
-            for tok in tokens {
-                if matches_hidden(&tok, effective_cwd.as_deref()) {
+            for tok in tokens.iter().chain(redir_targets.iter()) {
+                if matches_hidden(tok, effective_cwd.as_deref()) {
                     return true;
                 }
                 if let Some((_, rhs)) = tok.split_once('=')
@@ -1462,6 +1484,24 @@ impl ApprovalRules {
                     return true;
                 }
             }
+            let lower_tokens: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
+            let stripped_start = tokens.len() - strip_env_and_wrappers(&tokens).len();
+            let orig_tokens = &tokens[stripped_start..];
+            let lower_slice = &lower_tokens[stripped_start..];
+            let mut nested = extract_embedded_shell_commands(orig_tokens, &herestrings);
+            if let Some(idx) = xargs_command_start(orig_tokens) {
+                nested.push(reconstruct_shell_command(&orig_tokens[idx..]));
+            }
+            nested.extend(find_exec_commands(orig_tokens, lower_slice));
+            for embedded in nested {
+                if self.bash_command_touches_hidden_path_depth(
+                    &embedded,
+                    effective_cwd.as_deref(),
+                    depth + 1,
+                ) {
+                    return true;
+                }
+            }
         }
         false
     }
@@ -1474,59 +1514,93 @@ impl ApprovalRules {
         if self.hidden_paths.is_empty() || self.sandbox_enforces_path_rules {
             return false;
         }
-        let (segments, _) = split_shell_segments_checked(command);
+        self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(command, 0)
+    }
+
+    fn bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(
+        &self,
+        command: &str,
+        depth: usize,
+    ) -> bool {
+        if depth > 4 {
+            return true;
+        }
+        let (segments, seg_depth_exceeded) = split_shell_segments_checked(command);
+        if seg_depth_exceeded {
+            return true;
+        }
         for seg in segments {
             if segment_has_unquoted_glob(&seg) {
                 return true;
             }
-            let tokens = shell_split_unquote_for_deny(&seg);
-            let mut idx = 0usize;
-            // Skip leading env assignments (`FOO=bar`).
-            while idx < tokens.len()
-                && tokens[idx]
-                    .split_once('=')
-                    .is_some_and(|(k, _)| !k.is_empty() && !k.starts_with('-'))
-            {
-                idx += 1;
-            }
-            let Some(first) = tokens.get(idx) else {
-                continue;
-            };
-            let bin = normalize_cmd_basename(first);
-            if matches!(bin.as_str(), "rg" | "grep" | "fd" | "fdfind" | "tree" | "ls" | "exa" | "eza" | "diff") {
-                return true;
-            }
-            if bin == "git" {
-                let mut g = idx + 1;
-                while g < tokens.len() && tokens[g].starts_with('-') {
-                    let f = tokens[g].as_str();
-                    g += 1;
-                    if matches!(f, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace")
-                        && g < tokens.len()
-                    {
+            let (raw_tokens, herestrings) = shell_split_unquote_for_deny_with_herestrings(&seg);
+            let lower_tokens: Vec<String> =
+                raw_tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
+            let stripped_start = raw_tokens.len() - strip_env_and_wrappers(&raw_tokens).len();
+            let orig_tokens = &raw_tokens[stripped_start..];
+            let lower_slice = &lower_tokens[stripped_start..];
+            if let Some(first) = orig_tokens.first() {
+                let bin = normalize_cmd_basename(first);
+                if matches!(
+                    bin.as_str(),
+                    "rg" | "grep" | "fd" | "fdfind" | "tree" | "ls" | "exa" | "eza" | "diff"
+                ) {
+                    return true;
+                }
+                if bin == "git" {
+                    let mut g = 1usize;
+                    while g < orig_tokens.len() && orig_tokens[g].starts_with('-') {
+                        let f = orig_tokens[g].as_str();
                         g += 1;
+                        if matches!(
+                            f,
+                            "-C" | "-c"
+                                | "--git-dir"
+                                | "--work-tree"
+                                | "--namespace"
+                                | "--config-env"
+                                | "--exec-path"
+                                | "--super-prefix"
+                                | "--attr-source"
+                        ) && g < orig_tokens.len()
+                        {
+                            g += 1;
+                        }
+                    }
+                    if let Some(sub) = orig_tokens.get(g) {
+                        let sub_lower = sub.to_ascii_lowercase();
+                        if matches!(
+                            sub_lower.as_str(),
+                            "grep" | "show" | "log" | "diff" | "ls-files" | "blame"
+                        ) {
+                            return true;
+                        }
+                        if sub_lower == "status"
+                            && orig_tokens[g + 1..].iter().any(|t| {
+                                t == "-u"
+                                    || t.starts_with("-u")
+                                    || t == "--untracked-files"
+                                    || t.starts_with("--untracked-files=")
+                                    || t == "--ignored"
+                                    || t.starts_with("--ignored=")
+                            })
+                        {
+                            return true;
+                        }
                     }
                 }
-                if let Some(sub) = tokens.get(g) {
-                    let sub_lower = sub.to_ascii_lowercase();
-                    if matches!(
-                        sub_lower.as_str(),
-                        "grep" | "show" | "log" | "diff" | "ls-files" | "blame"
-                    ) {
-                        return true;
-                    }
-                    if sub_lower == "status"
-                        && tokens[g + 1..].iter().any(|t| {
-                            t == "-u"
-                                || t.starts_with("-u")
-                                || t == "--untracked-files"
-                                || t.starts_with("--untracked-files=")
-                                || t == "--ignored"
-                                || t.starts_with("--ignored=")
-                        })
-                    {
-                        return true;
-                    }
+            }
+            let mut nested = extract_embedded_shell_commands(orig_tokens, &herestrings);
+            if let Some(idx) = xargs_command_start(orig_tokens) {
+                nested.push(reconstruct_shell_command(&orig_tokens[idx..]));
+            }
+            nested.extend(find_exec_commands(orig_tokens, lower_slice));
+            for embedded in nested {
+                if self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(
+                    &embedded,
+                    depth + 1,
+                ) {
+                    return true;
                 }
             }
         }
@@ -2004,16 +2078,17 @@ const BUILTIN_VERIFY_PREFIXES: &[&str] = &[
 /// quotes plus backslash escapes so quoted/escaped tokens (`'rm'`, `r\m`, `$'\x72\x6d'`, `'-x'`,
 /// `'--force'`) cannot bypass allow/deny inspection.
 fn shell_split_unquote(input: &str) -> Vec<String> {
-    shell_split_unquote_impl(input, false, None)
+    shell_split_unquote_impl(input, false, None, None)
 }
 
 /// Like [`shell_split_unquote`], but also treats unquoted redirection operators (`<`, `>`, `>>`,
-/// `<>`, `>|`, `<<`, `<<<`, `<&`, `>&`, `&>`, `&>>`, with optional leading fd digits) as word
-/// boundaries and strips both the redirection operator and its target word anywhere in the simple
-/// command so attached redirections like `sudo</dev/null id` or `rm</dev/null -rf /</dev/null`
-/// cannot smuggle denied commands or targets.
+/// `<>`, `>|`, `>!`, `>>|`, `>>!`, `<<`, `<<-`, `<<<`, `<&`, `>&`, `>&|`, `>&!`, `&>`, `&>|`,
+/// `&>!`, `&>>`, `&>>|`, `&>>!`, with optional leading fd digits) as word boundaries and strips
+/// both the redirection operator and its target word anywhere in the simple command so attached
+/// redirections like `sudo</dev/null id` or `rm</dev/null -rf /</dev/null` cannot smuggle denied
+/// commands or targets.
 fn shell_split_unquote_for_deny(input: &str) -> Vec<String> {
-    shell_split_unquote_impl(input, true, None)
+    shell_split_unquote_impl(input, true, None, None)
 }
 
 /// Like [`shell_split_unquote_for_deny`], but also captures unquoted `<<<` here-string target
@@ -2021,7 +2096,7 @@ fn shell_split_unquote_for_deny(input: &str) -> Vec<String> {
 /// inspected recursively.
 fn shell_split_unquote_for_deny_with_herestrings(input: &str) -> (Vec<String>, Vec<String>) {
     let mut herestrings = Vec::new();
-    let tokens = shell_split_unquote_impl(input, true, Some(&mut herestrings));
+    let tokens = shell_split_unquote_impl(input, true, Some(&mut herestrings), None);
     (tokens, herestrings)
 }
 
@@ -2078,7 +2153,8 @@ fn decode_ansi_c_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) ->
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingRedirTarget {
     None,
-    Discard,
+    FileTarget,
+    HereDoc,
     HereString,
 }
 
@@ -2086,6 +2162,7 @@ fn shell_split_unquote_impl(
     input: &str,
     strip_redirections: bool,
     mut herestrings: Option<&mut Vec<String>>,
+    mut redir_targets: Option<&mut Vec<String>>,
 ) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -2100,6 +2177,7 @@ fn shell_split_unquote_impl(
 
     let flush_word = |tokens: &mut Vec<String>,
                       herestrings: &mut Option<&mut Vec<String>>,
+                      redir_targets: &mut Option<&mut Vec<String>>,
                       cur: &mut String,
                       in_token: &mut bool,
                       cur_all_unquoted: &mut bool,
@@ -2109,7 +2187,15 @@ fn shell_split_unquote_impl(
             let word = std::mem::take(cur);
             match *pending_redir {
                 PendingRedirTarget::None => tokens.push(word),
-                PendingRedirTarget::Discard => *pending_redir = PendingRedirTarget::None,
+                PendingRedirTarget::FileTarget => {
+                    *pending_redir = PendingRedirTarget::None;
+                    if let Some(targets) = redir_targets.as_mut()
+                        && !word.is_empty()
+                    {
+                        targets.push(word);
+                    }
+                }
+                PendingRedirTarget::HereDoc => *pending_redir = PendingRedirTarget::None,
                 PendingRedirTarget::HereString => {
                     *pending_redir = PendingRedirTarget::None;
                     if let Some(hs) = herestrings.as_mut()
@@ -2205,6 +2291,7 @@ fn shell_split_unquote_impl(
                 flush_word(
                     &mut tokens,
                     &mut herestrings,
+                    &mut redir_targets,
                     &mut cur,
                     &mut in_token,
                     &mut cur_all_unquoted,
@@ -2212,16 +2299,26 @@ fn shell_split_unquote_impl(
                     &mut pending_redir,
                 );
             }
-            // Consume multi-character redirection operator (`>>`, `>|`, `>&`, `<>`, `<<`, `<<<`,
-            // `<&`, `&>`, `&>>`).
-            let mut is_herestring = false;
+            // Consume multi-character redirection operator (`>>`, `>|`, `>!`, `>>|`, `>>!`,
+            // `>&`, `>&|`, `>&!`, `<>`, `<<`, `<<-`, `<<<`, `<&`, `&>`, `&>|`, `&>!`, `&>>`,
+            // `&>>|`, `&>>!`).
+            let mut next_target = PendingRedirTarget::FileTarget;
             match ch {
                 '<' => match chars.peek().copied() {
                     Some('<') => {
                         chars.next();
-                        if matches!(chars.peek(), Some(&'<')) {
-                            chars.next();
-                            is_herestring = true;
+                        match chars.peek().copied() {
+                            Some('<') => {
+                                chars.next();
+                                next_target = PendingRedirTarget::HereString;
+                            }
+                            Some('-') => {
+                                chars.next();
+                                next_target = PendingRedirTarget::HereDoc;
+                            }
+                            _ => {
+                                next_target = PendingRedirTarget::HereDoc;
+                            }
                         }
                     }
                     Some('>' | '&') => {
@@ -2229,27 +2326,33 @@ fn shell_split_unquote_impl(
                     }
                     _ => {}
                 },
-                '>' => {
-                    if matches!(chars.peek(), Some(&('>' | '|' | '&'))) {
+                '>' => match chars.peek().copied() {
+                    Some('>' | '&') => {
+                        chars.next();
+                        if matches!(chars.peek(), Some(&('|' | '!'))) {
+                            chars.next();
+                        }
+                    }
+                    Some('|' | '!') => {
                         chars.next();
                     }
-                }
+                    _ => {}
+                },
                 '&' => {
-                    // Consume '>' (and optional second '>' for `&>>`).
+                    // Consume `>` (optional second `>` for `&>>`, and optional Zsh clobber `|`/`!`).
                     if matches!(chars.peek(), Some(&'>')) {
                         chars.next();
                         if matches!(chars.peek(), Some(&'>')) {
+                            chars.next();
+                        }
+                        if matches!(chars.peek(), Some(&('|' | '!'))) {
                             chars.next();
                         }
                     }
                 }
                 _ => {}
             }
-            pending_redir = if is_herestring {
-                PendingRedirTarget::HereString
-            } else {
-                PendingRedirTarget::Discard
-            };
+            pending_redir = next_target;
             continue;
         }
         match ch {
@@ -2304,6 +2407,7 @@ fn shell_split_unquote_impl(
                 flush_word(
                     &mut tokens,
                     &mut herestrings,
+                    &mut redir_targets,
                     &mut cur,
                     &mut in_token,
                     &mut cur_all_unquoted,
@@ -2323,6 +2427,7 @@ fn shell_split_unquote_impl(
     flush_word(
         &mut tokens,
         &mut herestrings,
+        &mut redir_targets,
         &mut cur,
         &mut in_token,
         &mut cur_all_unquoted,
@@ -2751,7 +2856,25 @@ fn is_bare_redirection_operator(t: &str) -> bool {
     let trimmed = t.trim_start_matches(|c: char| c.is_ascii_digit());
     matches!(
         trimmed,
-        "<" | ">" | ">>" | "<>" | ">|" | "&>" | "&>>" | "<<" | "<<<"
+        "<" | ">"
+            | ">>"
+            | "<>"
+            | ">|"
+            | ">!"
+            | ">>|"
+            | ">>!"
+            | ">&"
+            | ">&|"
+            | ">&!"
+            | "&>"
+            | "&>|"
+            | "&>!"
+            | "&>>"
+            | "&>>|"
+            | "&>>!"
+            | "<<"
+            | "<<-"
+            | "<<<"
     )
 }
 
@@ -4942,23 +5065,37 @@ fn split_shell_segments_into(
             }
         }
 
-        // Preserve unquoted redirection operators containing `&` or `|` (`>&`, `<&`, `>|`, `&>`,
-        // `&>>`) within the current command segment so `shell_split_unquote_for_deny` can strip
-        // them cleanly instead of tearing `2>&1 rm -rf /` into two bogus segments.
-        if (b == b'>' || b == b'<') && i + 1 < len && bytes[i + 1] == b'&' {
+        // Preserve unquoted redirection operators containing `&`, `|`, or `!` (`>&`, `>&|`, `>&!`,
+        // `<&`, `>|`, `>!`, `>>|`, `>>!`, `&>`, `&>|`, `&>!`, `&>>`, `&>>|`, `&>>!`) within the
+        // current command segment so `shell_split_unquote_for_deny` can strip them cleanly instead
+        // of tearing `2>&1 rm -rf /` or `&>|/dev/null sudo id` into bogus segments.
+        if b == b'<' && i + 1 < len && bytes[i + 1] == b'&' {
             i += 2;
             continue;
         }
-        if b == b'>' && i + 1 < len && bytes[i + 1] == b'|' {
-            i += 2;
-            continue;
+        if b == b'>' && i + 1 < len {
+            let next = bytes[i + 1];
+            if next == b'&' || next == b'>' {
+                i += if i + 2 < len && matches!(bytes[i + 2], b'|' | b'!') {
+                    3
+                } else {
+                    2
+                };
+                continue;
+            }
+            if next == b'|' || next == b'!' {
+                i += 2;
+                continue;
+            }
         }
         if b == b'&' && i + 1 < len && bytes[i + 1] == b'>' {
-            i += if i + 2 < len && bytes[i + 2] == b'>' {
-                3
-            } else {
-                2
-            };
+            i += 2;
+            if i < len && bytes[i] == b'>' {
+                i += 1;
+            }
+            if i < len && matches!(bytes[i], b'|' | b'!') {
+                i += 1;
+            }
             continue;
         }
 
@@ -9129,12 +9266,47 @@ mod tests {
         }
         // Minimal mode (`ApprovalPolicy::Never` + `ask_on_recursive_rm`) must also guard unsandboxed
         // bulk readers and globs when `hidden_paths` is configured.
-        for cmd in ["rg .", "cat .en?"] {
+        for cmd in [
+            "rg .",
+            "cat .en?",
+            "cat < .env",
+            "cat <.env",
+            "0<.env cat",
+            "echo x > .env",
+            "bash -c 'cat .env'",
+            "sh -c 'rg .'",
+            "eval 'cat .env'",
+            "env rg .",
+            "command ls",
+            "git --attr-source HEAD grep secret",
+        ] {
             let args = serde_json::json!({ "command": cmd }).to_string();
             assert_eq!(
                 hidden_rules.evaluate("bash", &args, ApprovalPolicy::Never, None, &[], &[], false),
                 ApprovalDecision::Ask,
                 "expected Ask in minimal mode for `{cmd}` with hidden_paths"
+            );
+        }
+
+        // POSIX `<<-` heredoc with space and Zsh clobber redirections must not bypass hard-deny rules.
+        for cmd in [
+            "<<- EOF rm -rf /\nEOF",
+            "<<- EOF sudo id\nEOF",
+            "<<- 'EOF' sh\nrm -rf /\nEOF",
+            "&>|/dev/null sudo id",
+            ">&|/dev/null rm -rf /",
+            ">>| /dev/null sudo id",
+            ">! /dev/null rm -rf /",
+            "&>! /dev/null sudo id",
+            "&>>| /dev/null rm -rf /",
+        ] {
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &args, ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected hard Deny for `{cmd}`"
             );
         }
     }

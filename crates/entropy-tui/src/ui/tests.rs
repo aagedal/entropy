@@ -4520,3 +4520,22 @@ fn transcript_selection_and_markdown_wrapping_preserve_zwj_emoji_graphemes() {
         "ZWJ emoji grapheme must not be torn across wrap boundary: {wrapped:?}"
     );
 }
+
+#[test]
+fn markdown_inline_triple_backtick_at_line_start_does_not_open_unclosed_fence() {
+    let md = "```foo``` is an inline code span\nNext paragraph stays normal prose.";
+    let rows = super::markdown::render_markdown_rows(md, 80);
+    let plain: Vec<String> = rows
+        .iter()
+        .map(|spans| spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect();
+    let joined = plain.join("\n");
+    assert!(
+        !joined.contains("┌─"),
+        "inline triple-backtick span must not open a fenced code block:\n{joined}"
+    );
+    assert!(
+        joined.contains("Next paragraph stays normal prose."),
+        "following paragraph should render cleanly:\n{joined}"
+    );
+}

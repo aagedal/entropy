@@ -54,9 +54,16 @@ pub(super) fn parse_markdown_block_step(
     let trimmed = raw_line.trim_start();
 
     // Fenced code blocks (supports 3+ backticks ```` ``` ```` / ```` ```` ```` and `~~~`).
+    // CommonMark §4.5: backtick info strings cannot contain backticks (prevents inline
+    // spans like ```` ```foo``` ```` at line start from opening an unclosed code block).
     let fence_marker = if trimmed.starts_with("```") {
         let count = trimmed.bytes().take_while(|&b| b == b'`').count();
-        Some(('`', count, &trimmed[count..]))
+        let rest = &trimmed[count..];
+        if active_fence.is_none() && rest.contains('`') {
+            None
+        } else {
+            Some(('`', count, rest))
+        }
     } else if trimmed.starts_with("~~~") {
         let count = trimmed.bytes().take_while(|&b| b == b'~').count();
         Some(('~', count, &trimmed[count..]))

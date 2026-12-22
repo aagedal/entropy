@@ -130,6 +130,7 @@ pub(crate) fn sync_worktree_includes_sync_with_rules(
     repo_root: &Path,
     worktree_root: &Path,
     path_rules: &crate::path_rules::PathBoundaryRules,
+    workspace_subdir: Option<&Path>,
 ) -> usize {
     use std::collections::HashSet;
     use std::io::Read as _;
@@ -142,6 +143,10 @@ pub(crate) fn sync_worktree_includes_sync_with_rules(
     };
     if canon_repo == canon_wt {
         return 0;
+    }
+    let mut hidden_roots = vec![canon_repo.clone()];
+    if let Some(sub) = workspace_subdir.filter(|s| !s.as_os_str().is_empty()) {
+        hidden_roots.push(canon_repo.join(sub));
     }
 
     let spec_path = canon_repo.join(WORKTREE_INCLUDE_FILE);
@@ -232,9 +237,7 @@ pub(crate) fn sync_worktree_includes_sync_with_rules(
         if rel == Path::new(WORKTREE_INCLUDE_FILE) {
             continue;
         }
-        if !path_rules.hidden_paths.is_empty()
-            && path_rules.is_hidden(path, std::slice::from_ref(&canon_repo))
-        {
+        if !path_rules.hidden_paths.is_empty() && path_rules.is_hidden(path, &hidden_roots) {
             continue;
         }
         if !matcher.matched_path_or_any_parents(rel, false).is_ignore() {
@@ -665,8 +668,9 @@ impl EphemeralWorktree {
             let rr = repo_root.clone();
             let wt = canonical.clone();
             let rules = path_rules.clone();
+            let sub = (!rel_subdir.as_os_str().is_empty()).then(|| rel_subdir.clone());
             let _ = tokio::task::spawn_blocking(move || {
-                sync_worktree_includes_sync_with_rules(&rr, &wt, &rules)
+                sync_worktree_includes_sync_with_rules(&rr, &wt, &rules, sub.as_deref())
             })
             .await;
         }
@@ -1179,8 +1183,9 @@ pub(crate) async fn create_or_attach_session_worktree_under_with_rules(
         let rr = repo_root.clone();
         let wt = wt_dir.clone();
         let rules = path_rules.clone();
+        let sub = (!rel_subdir.as_os_str().is_empty()).then(|| rel_subdir.clone());
         let _ = tokio::task::spawn_blocking(move || {
-            sync_worktree_includes_sync_with_rules(&rr, &wt, &rules)
+            sync_worktree_includes_sync_with_rules(&rr, &wt, &rules, sub.as_deref())
         })
         .await;
     }
@@ -4635,5 +4640,59 @@ diff --git a/note.txt b/note.txt
             filtered.contains("[omitted 2 diff section(s) matching hidden_paths]"),
             "{filtered}"
         );
+    }
+
+    #[test]
+    fn sync_worktree_includes_respects_workspace_subdir_hidden_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-wt-include-subdir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let wt = base.join("wt");
+        std::fs::create_dir_all(repo.join("apps/web/config")).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join(".gitignore"), "*.json\n").unwrap();
+        std::fs::write(repo.join(".worktreeinclude"), "*.json\n").unwrap();
+        std::fs::write(repo.join("apps/web/config/secrets.json"), "{\"k\":\"v\"}\n").unwrap();
+        std::fs::write(repo.join("apps/web/config/public.json"), "{\"ok\":true}\n").unwrap();
+        git(&["add", ".gitignore", ".worktreeinclude"]);
+        git(&["commit", "-m", "init"]);
+
+        let rules = crate::path_rules::PathBoundaryRules::new(
+            vec!["config/secrets.json".into()],
+            vec![],
+        );
+        let subdir = Path::new("apps").join("web");
+        let copied = sync_worktree_includes_sync_with_rules(
+            &repo,
+            &wt,
+            &rules,
+            Some(subdir.as_path()),
+        );
+        assert_eq!(copied, 1);
+        assert!(wt.join("apps/web/config/public.json").exists());
+        assert!(
+            !wt.join("apps/web/config/secrets.json").exists(),
+            "workspace-relative hidden_paths rule must block syncing into worktree"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

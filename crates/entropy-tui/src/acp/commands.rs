@@ -262,12 +262,12 @@ pub(super) async fn try_handle_acp_slash_command(
             true
         }
         "plan" | "build" => {
-            if !apply_session_mode(sess, cmd) {
+            if !apply_session_mode(sess, &cmd_lower) {
                 write_rpc_error(
                     writer,
                     Some(req_id),
                     JSONRPC_INVALID_PARAMS,
-                    &format!("mode `{cmd}` is disabled by CLI restrictions"),
+                    &format!("mode `{cmd_lower}` is disabled by CLI restrictions"),
                 )
                 .await;
                 return true;

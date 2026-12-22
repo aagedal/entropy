@@ -4693,3 +4693,72 @@ async fn list_dir_hides_symlink_targeting_hidden_path() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn relative_path_hint_respects_path_rules_and_tasks_empty_items_is_unsafe() {
+    // 1. `tasks({"items": []})` clears the checklist and must be classified as Unsafe for replay.
+    assert_eq!(
+        replay_policy_for_args("tasks", r#"{"items": []}"#),
+        ReplayPolicy::Unsafe
+    );
+    assert_eq!(
+        replay_policy_for_args("tasks", r#"{"update": []}"#),
+        ReplayPolicy::Safe
+    );
+
+    // 2. Leading-slash outside paths must not leak hidden-file existence or suggest blocked paths.
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-rel-hint-rules-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    std::fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+    std::fs::write(dir.join("tests/unit.rs"), "fn t() {}\n").unwrap();
+    std::fs::write(dir.join("public.txt"), "ok\n").unwrap();
+
+    let rules = crate::path_rules::PathBoundaryRules::new(
+        vec![".env".into()],
+        vec!["tests/".into()],
+    );
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        None,
+        false,
+    )
+    .unwrap()
+    .with_path_rules(rules);
+
+    let (_tx, cancel) = watch::channel(false);
+    let hidden_err = ws.run("read", r#"{"path":"/.env"}"#, cancel.clone()).await;
+    assert!(
+        !hidden_err.contains("did you mean relative path"),
+        "hidden file must not produce a relative-path existence hint: {hidden_err}"
+    );
+
+    let protected_err = ws
+        .run(
+            "write",
+            r#"{"path":"/tests/unit.rs","content":"hack"}"#,
+            cancel.clone(),
+        )
+        .await;
+    assert!(
+        !protected_err.contains("did you mean relative path"),
+        "write-protected file must not be suggested for write: {protected_err}"
+    );
+
+    let public_err = ws.run("read", r#"{"path":"/public.txt"}"#, cancel).await;
+    assert!(
+        public_err.contains("did you mean relative path 'public.txt'?"),
+        "non-hidden file should still receive a helpful hint: {public_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

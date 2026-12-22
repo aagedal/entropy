@@ -1131,7 +1131,7 @@ fn find_markdown_fence_ranges(content: &str) -> Vec<(usize, usize)> {
             let count = trimmed.chars().take_while(|&c| c == ch).count();
             if count >= 3 {
                 match fence_start {
-                    None => {
+                    None if ch == '~' || !trimmed[count..].contains('`') => {
                         fence_start = Some((offset, ch, count));
                     }
                     Some((start, open_ch, open_count))
