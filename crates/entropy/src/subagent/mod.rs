@@ -1226,8 +1226,11 @@ async fn run_subagent_loop_with_capabilities_inner(
     let started_at = run_started_at
         .checked_sub(Duration::from_millis(prior_elapsed_ms))
         .unwrap_or(run_started_at);
-    let mut cumulative_usage = prior_usage;
-    let mut has_usage = has_prior_usage;
+    // Track this invocation's token usage separately from `prior_usage` so observers and parent
+    // callers count only the new work on resume, while persisted `SubagentMeta` totals accumulate
+    // lifetime tokens across resumes.
+    let mut run_usage = TokenUsage::default();
+    let mut has_run_usage = false;
     let mut est_cumulative_tokens: u64 = 0;
     let inline_cap = subagent_inline_output_cap(endpoint.context_window);
     let mut saved_patch_path: Option<std::path::PathBuf> = None;
@@ -1459,8 +1462,8 @@ async fn run_subagent_loop_with_capabilities_inner(
             record_usage(
                 &req.id,
                 reply.usage,
-                &mut cumulative_usage,
-                &mut has_usage,
+                &mut run_usage,
+                &mut has_run_usage,
                 observer,
             );
             if let Some(u) = reply.usage {
@@ -1567,7 +1570,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                 &mut child_chat,
                 persisted_msg,
                 "running",
-                has_usage.then_some(cumulative_usage),
+                combine_persisted_usage(prior_usage, has_prior_usage, run_usage, has_run_usage),
                 started_at,
             )
             .await;
@@ -1613,7 +1616,12 @@ async fn run_subagent_loop_with_capabilities_inner(
                             &mut child_chat,
                             retry_prompt,
                             "running",
-                            has_usage.then_some(cumulative_usage),
+                            combine_persisted_usage(
+                                prior_usage,
+                                has_prior_usage,
+                                run_usage,
+                                has_run_usage,
+                            ),
                             started_at,
                         )
                         .await;
@@ -1663,7 +1671,12 @@ async fn run_subagent_loop_with_capabilities_inner(
                             &mut child_chat,
                             retry_prompt,
                             "running",
-                            has_usage.then_some(cumulative_usage),
+                            combine_persisted_usage(
+                                prior_usage,
+                                has_prior_usage,
+                                run_usage,
+                                has_run_usage,
+                            ),
                             started_at,
                         )
                         .await;
@@ -1703,7 +1716,12 @@ async fn run_subagent_loop_with_capabilities_inner(
                         &mut child_chat,
                         retry_prompt,
                         "running",
-                        has_usage.then_some(cumulative_usage),
+                        combine_persisted_usage(
+                            prior_usage,
+                            has_prior_usage,
+                            run_usage,
+                            has_run_usage,
+                        ),
                         started_at,
                     )
                     .await;
@@ -1730,7 +1748,12 @@ async fn run_subagent_loop_with_capabilities_inner(
                         &mut child_chat,
                         retry_prompt,
                         "running",
-                        has_usage.then_some(cumulative_usage),
+                        combine_persisted_usage(
+                            prior_usage,
+                            has_prior_usage,
+                            run_usage,
+                            has_run_usage,
+                        ),
                         started_at,
                     )
                     .await;
@@ -1758,7 +1781,12 @@ async fn run_subagent_loop_with_capabilities_inner(
                         &mut child_chat,
                         retry_prompt,
                         "running",
-                        has_usage.then_some(cumulative_usage),
+                        combine_persisted_usage(
+                            prior_usage,
+                            has_prior_usage,
+                            run_usage,
+                            has_run_usage,
+                        ),
                         started_at,
                     )
                     .await;
@@ -1991,23 +2019,23 @@ async fn run_subagent_loop_with_capabilities_inner(
                         .map(|(executed, out, child_usage)| {
                             if let Some(u) = child_usage {
                                 // Always charge nested child tokens against the parent's token
-                                // budget, but only fold into `cumulative_usage` when there is no
+                                // budget, but only fold into `run_usage` when there is no
                                 // shared `observer` (otherwise the child already emitted its own
                                 // `Usage`/`Completed` events and folding would double-count cost).
                                 est_cumulative_tokens =
                                     est_cumulative_tokens.saturating_add(u.total_tokens);
                                 if observer.is_none() {
-                                    has_usage = true;
-                                    cumulative_usage.prompt_tokens =
-                                        cumulative_usage.prompt_tokens.saturating_add(u.prompt_tokens);
-                                    cumulative_usage.completion_tokens = cumulative_usage
+                                    has_run_usage = true;
+                                    run_usage.prompt_tokens =
+                                        run_usage.prompt_tokens.saturating_add(u.prompt_tokens);
+                                    run_usage.completion_tokens = run_usage
                                         .completion_tokens
                                         .saturating_add(u.completion_tokens);
-                                    cumulative_usage.total_tokens =
-                                        cumulative_usage.total_tokens.saturating_add(u.total_tokens);
-                                    cumulative_usage.cached_tokens =
-                                        cumulative_usage.cached_tokens.saturating_add(u.cached_tokens);
-                                    cumulative_usage.cache_write_tokens = cumulative_usage
+                                    run_usage.total_tokens =
+                                        run_usage.total_tokens.saturating_add(u.total_tokens);
+                                    run_usage.cached_tokens =
+                                        run_usage.cached_tokens.saturating_add(u.cached_tokens);
+                                    run_usage.cache_write_tokens = run_usage
                                         .cache_write_tokens
                                         .saturating_add(u.cache_write_tokens);
                                 }
@@ -2221,20 +2249,20 @@ async fn run_subagent_loop_with_capabilities_inner(
                                             est_cumulative_tokens = est_cumulative_tokens
                                                 .saturating_add(u.total_tokens);
                                             if observer.is_none() {
-                                                has_usage = true;
-                                                cumulative_usage.prompt_tokens = cumulative_usage
+                                                has_run_usage = true;
+                                                run_usage.prompt_tokens = run_usage
                                                     .prompt_tokens
                                                     .saturating_add(u.prompt_tokens);
-                                                cumulative_usage.completion_tokens = cumulative_usage
+                                                run_usage.completion_tokens = run_usage
                                                     .completion_tokens
                                                     .saturating_add(u.completion_tokens);
-                                                cumulative_usage.total_tokens = cumulative_usage
+                                                run_usage.total_tokens = run_usage
                                                     .total_tokens
                                                     .saturating_add(u.total_tokens);
-                                                cumulative_usage.cached_tokens = cumulative_usage
+                                                run_usage.cached_tokens = run_usage
                                                     .cached_tokens
                                                     .saturating_add(u.cached_tokens);
-                                                cumulative_usage.cache_write_tokens = cumulative_usage
+                                                run_usage.cache_write_tokens = run_usage
                                                     .cache_write_tokens
                                                     .saturating_add(u.cache_write_tokens);
                                             }
@@ -2435,7 +2463,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                 persistence,
                 &mut child_chat,
                 "running",
-                has_usage.then_some(cumulative_usage),
+                combine_persisted_usage(prior_usage, has_prior_usage, run_usage, has_run_usage),
                 started_at,
             )
             .await;
@@ -2481,7 +2509,7 @@ async fn run_subagent_loop_with_capabilities_inner(
             &mut child_chat,
             synthesis_prompt,
             "synthesizing",
-            has_usage.then_some(cumulative_usage),
+            combine_persisted_usage(prior_usage, has_prior_usage, run_usage, has_run_usage),
             started_at,
         )
         .await;
@@ -2562,8 +2590,8 @@ async fn run_subagent_loop_with_capabilities_inner(
                             record_usage(
                                 &req.id,
                                 r.usage,
-                                &mut cumulative_usage,
-                                &mut has_usage,
+                                &mut run_usage,
+                                &mut has_run_usage,
                                 observer,
                             );
                             no_tools_fallback_used = true;
@@ -2607,7 +2635,12 @@ async fn run_subagent_loop_with_capabilities_inner(
                                 main_ws_root,
                                 persistence,
                                 &mut child_chat,
-                                has_usage.then_some(cumulative_usage),
+                                combine_persisted_usage(
+                                    prior_usage,
+                                    has_prior_usage,
+                                    run_usage,
+                                    has_run_usage,
+                                ),
                                 started_at,
                                 &secret_masker,
                             )
@@ -2631,7 +2664,12 @@ async fn run_subagent_loop_with_capabilities_inner(
                                 main_ws_root,
                                 persistence,
                                 &mut child_chat,
-                                has_usage.then_some(cumulative_usage),
+                                combine_persisted_usage(
+                                    prior_usage,
+                                    has_prior_usage,
+                                    run_usage,
+                                    has_run_usage,
+                                ),
                                 started_at,
                                 &secret_masker,
                             )
@@ -2649,8 +2687,8 @@ async fn run_subagent_loop_with_capabilities_inner(
         record_usage(
             &req.id,
             synth_reply.usage,
-            &mut cumulative_usage,
-            &mut has_usage,
+            &mut run_usage,
+            &mut has_run_usage,
             observer,
         );
         if let Some(u) = synth_reply.usage {
@@ -2685,7 +2723,7 @@ async fn run_subagent_loop_with_capabilities_inner(
             &mut child_chat,
             synth_msg,
             "done",
-            has_usage.then_some(cumulative_usage),
+            combine_persisted_usage(prior_usage, has_prior_usage, run_usage, has_run_usage),
             started_at,
         )
         .await;
@@ -2720,7 +2758,9 @@ async fn run_subagent_loop_with_capabilities_inner(
     if let Some(wt) = worktree.take() {
         wt.cleanup().await;
     }
-    let final_usage = has_usage.then_some(cumulative_usage);
+    let final_usage = has_run_usage.then_some(run_usage);
+    let persisted_usage =
+        combine_persisted_usage(prior_usage, has_prior_usage, run_usage, has_run_usage);
 
     match outcome {
         Ok(SubagentOutcome::Completed(mut text)) => {
@@ -2738,8 +2778,14 @@ async fn run_subagent_loop_with_capabilities_inner(
                     meta.patch_path = None;
                 }
             }
-            finalize_child_meta(persistence, &mut child_chat, "done", final_usage, started_at)
-                .await;
+            finalize_child_meta(
+                persistence,
+                &mut child_chat,
+                "done",
+                persisted_usage,
+                started_at,
+            )
+            .await;
             terminal_event_guard.armed = false;
             if let Some(obs) = observer {
                 obs.on_event(SubagentEvent::Completed {
@@ -2769,7 +2815,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                 persistence,
                 &mut child_chat,
                 "cancelled",
-                final_usage,
+                persisted_usage,
                 started_at,
             )
             .await;
@@ -2791,7 +2837,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                 persistence,
                 &mut child_chat,
                 &format!("failed: {masked_detail}"),
-                final_usage,
+                persisted_usage,
                 started_at,
             )
             .await;
@@ -3121,6 +3167,26 @@ fn build_assistant_message(
         );
     }
     msg
+}
+
+fn combine_persisted_usage(
+    prior: TokenUsage,
+    has_prior: bool,
+    run: TokenUsage,
+    has_run: bool,
+) -> Option<TokenUsage> {
+    if !has_prior && !has_run {
+        return None;
+    }
+    Some(TokenUsage {
+        prompt_tokens: prior.prompt_tokens.saturating_add(run.prompt_tokens),
+        completion_tokens: prior.completion_tokens.saturating_add(run.completion_tokens),
+        total_tokens: prior.total_tokens.saturating_add(run.total_tokens),
+        cached_tokens: prior.cached_tokens.saturating_add(run.cached_tokens),
+        cache_write_tokens: prior
+            .cache_write_tokens
+            .saturating_add(run.cache_write_tokens),
+    })
 }
 
 fn record_usage(

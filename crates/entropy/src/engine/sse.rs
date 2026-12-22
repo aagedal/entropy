@@ -254,13 +254,22 @@ pub(crate) fn find_unopened_closing_think_tag(raw: &str) -> Option<(usize, usize
                             }
                         }
                     } else {
-                        fence = Some((ch, run));
-                        while k < bytes.len() && bytes[k] != b'\n' {
-                            k += 1;
+                        let mut line_end = k;
+                        while line_end < bytes.len() && bytes[line_end] != b'\n' {
+                            line_end += 1;
                         }
-                        i = if k < bytes.len() { k + 1 } else { k };
-                        at_line_start = true;
-                        continue;
+                        // CommonMark §4.5: a backtick fence info string cannot contain backticks
+                        // (prevents inline spans like ```` ```foo``` ```` from opening a fence).
+                        if ch == b'~' || !bytes[k..line_end].contains(&b'`') {
+                            fence = Some((ch, run));
+                            i = if line_end < bytes.len() {
+                                line_end + 1
+                            } else {
+                                line_end
+                            };
+                            at_line_start = true;
+                            continue;
+                        }
                     }
                 }
             }

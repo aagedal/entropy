@@ -2886,3 +2886,30 @@ fn pending_mcp_provider_tracks_all_http_and_token_store_saves_atomically() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn server_capabilities_treats_null_and_false_entries_as_disabled() {
+    let caps = ServerCapabilities::from_init_result(&json!({
+        "protocolVersion": "2025-03-26",
+        "capabilities": {
+            "tools": null,
+            "resources": {},
+            "prompts": false
+        }
+    }));
+    assert!(!caps.tools);
+    assert!(caps.resources);
+    assert!(!caps.prompts);
+
+    // When all capabilities are absent/null/false, tools still defaults to true for minimal servers.
+    let empty_caps = ServerCapabilities::from_init_result(&json!({
+        "capabilities": {
+            "tools": null,
+            "resources": null,
+            "prompts": null
+        }
+    }));
+    assert!(empty_caps.tools);
+    assert!(!empty_caps.resources);
+    assert!(!empty_caps.prompts);
+}

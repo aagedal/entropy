@@ -5389,3 +5389,20 @@ fn openai_completions_reasoning_text_requests_set_low_reasoning_effort() {
     assert_eq!(cached["max_completion_tokens"], 1536);
     assert_eq!(cached["reasoning_effort"], "low");
 }
+
+#[test]
+fn inline_triple_backtick_span_at_line_start_does_not_swallow_following_tool_call() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "description": "Read a file",
+            "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+        }
+    })];
+    let content = "```example``` is an inline code span.\n<tool_call>\n{\"name\":\"read\",\"arguments\":{\"path\":\"Cargo.toml\"}}\n</tool_call>";
+    let (cleaned, calls) = extract_text_tool_calls(content, &tools);
+    assert_eq!(cleaned, "```example``` is an inline code span.");
+    assert_eq!(calls.len(), 1, "expected tool call after inline code span: {calls:?}");
+    assert_eq!(calls[0].name, "read");
+}

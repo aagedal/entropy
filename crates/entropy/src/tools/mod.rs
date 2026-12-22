@@ -167,7 +167,7 @@ pub fn replay_policy_for_args(name: &str, raw_args: &str) -> ReplayPolicy {
             obj.get(*k).is_some_and(|v| match v {
                 serde_json::Value::Null => false,
                 serde_json::Value::Bool(b) => *b,
-                serde_json::Value::Array(a) => !a.is_empty(),
+                serde_json::Value::Array(a) => *k == "items" || !a.is_empty(),
                 _ => true,
             })
         });

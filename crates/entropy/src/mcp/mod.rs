@@ -147,9 +147,13 @@ impl ServerCapabilities {
         let Some(caps) = result.get("capabilities").and_then(Value::as_object) else {
             return Self::default();
         };
-        let resources = caps.contains_key("resources");
-        let prompts = caps.contains_key("prompts");
-        let tools = caps.contains_key("tools") || (!resources && !prompts);
+        let enabled = |key: &str| {
+            caps.get(key)
+                .is_some_and(|v| !v.is_null() && *v != Value::Bool(false))
+        };
+        let resources = enabled("resources");
+        let prompts = enabled("prompts");
+        let tools = enabled("tools") || (!resources && !prompts);
         Self {
             tools,
             resources,

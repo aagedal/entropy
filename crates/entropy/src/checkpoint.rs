@@ -371,7 +371,9 @@ fn hardened_git_cmd(repo_root: &Path) -> std::process::Command {
         "-c",
         "protocol.ext.allow=never",
     ])
-    .current_dir(repo_root)
+    .current_dir(crate::fs_util::strip_windows_verbatim_prefix(
+        repo_root.to_path_buf(),
+    ))
     .env("GIT_TERMINAL_PROMPT", "0")
     .env("GIT_CONFIG_NOSYSTEM", "1")
     .env("GIT_ATTR_NOSYSTEM", "1")
@@ -406,7 +408,9 @@ fn collect_git_filter_override_args(repo_root: &Path) -> anyhow::Result<Vec<Stri
             "--get-regexp",
             r"^filter\..*\.(clean|smudge|process|required)$",
         ])
-        .current_dir(repo_root)
+        .current_dir(crate::fs_util::strip_windows_verbatim_prefix(
+            repo_root.to_path_buf(),
+        ))
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_ATTR_NOSYSTEM", "1")
@@ -589,7 +593,7 @@ pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
             if p.is_absolute() {
                 p.to_path_buf()
             } else {
-                repo_root.join(p)
+                crate::fs_util::join_git_rel_path(repo_root, index_rel)
             }
         };
         if let Ok(meta) = std::fs::symlink_metadata(&real_index)
@@ -755,9 +759,9 @@ fn restore_git_tree_snapshot_with_current(
             continue;
         }
         if status.starts_with('A') {
-            to_remove.push(repo_root.join(&rel));
+            to_remove.push(crate::fs_util::join_git_rel_path(repo_root, &rel));
         } else {
-            to_restore.push(repo_root.join(&rel));
+            to_restore.push(crate::fs_util::join_git_rel_path(repo_root, &rel));
             to_restore_rel.push(rel);
         }
     }
