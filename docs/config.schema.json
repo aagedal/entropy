@@ -113,6 +113,7 @@
     "max_conversation_width": {
       "type": "integer",
       "minimum": 0,
+      "maximum": 65535,
       "description": "Max conversation column width on wide terminals (default 120; 0 = full width)."
     },
     "macos_option_shortcuts": { "type": "boolean" },
@@ -153,7 +154,7 @@
         "enabled": { "type": "boolean" },
         "provider": {
           "type": "string",
-          "enum": ["duckduckgo", "searxng", "firecrawl", "kagi", "brave", "tavily", "exa"]
+          "enum": ["duckduckgo", "ddg", "searxng", "firecrawl", "kagi", "brave", "tavily", "exa"]
         },
         "url": { "type": "string" },
         "api_key": { "type": "string" },
@@ -311,7 +312,10 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
-              "flow": { "type": "string", "enum": ["pkce", "client_credentials"] },
+              "flow": {
+                "type": "string",
+                "enum": ["pkce", "authorization_code", "interactive", "client_credentials"]
+              },
               "authorization_url": { "type": "string" },
               "token_url": { "type": "string" },
               "registration_url": { "type": "string" },
@@ -379,7 +383,7 @@
           },
           "command": { "type": "string" },
           "tools": { "type": "array", "items": { "type": "string" } },
-          "timeout_secs": { "type": "integer", "minimum": 1 },
+          "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120 },
           "enabled": { "type": "boolean" }
         }
       }

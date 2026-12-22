@@ -93,7 +93,7 @@ pub struct RepetitionDetector {
     channel: RepetitionChannel,
     scanned_bytes: usize,
     newline_scan_offset: usize,
-    in_code_fence: bool,
+    code_fence: Option<(u8, usize)>,
     recent_lines: VecDeque<(Arc<str>, usize)>,
     recent_counts: HashMap<Arc<str>, usize>,
     last_norm_line: Option<Arc<str>>,
@@ -108,7 +108,7 @@ impl RepetitionDetector {
             channel,
             scanned_bytes: 0,
             newline_scan_offset: 0,
-            in_code_fence: false,
+            code_fence: None,
             recent_lines: VecDeque::with_capacity(RECENT_LINE_WINDOW + 1),
             recent_counts: HashMap::new(),
             last_norm_line: None,
@@ -153,11 +153,24 @@ impl RepetitionDetector {
                 // Blank lines between repeated paragraphs should not reset a consecutive streak.
                 continue;
             }
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                self.in_code_fence = !self.in_code_fence;
-                self.last_norm_line = None;
-                self.consecutive_count = 0;
-                continue;
+            if let Some((marker, open_len)) = self.code_fence {
+                let run_len = trimmed.bytes().take_while(|&b| b == marker).count();
+                if run_len >= open_len && trimmed[run_len..].trim().is_empty() {
+                    self.code_fence = None;
+                    self.last_norm_line = None;
+                    self.consecutive_count = 0;
+                    continue;
+                }
+            } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                let marker = trimmed.as_bytes()[0];
+                let run_len = trimmed.bytes().take_while(|&b| b == marker).count();
+                // CommonMark: backtick info strings cannot contain backticks.
+                if marker == b'~' || !trimmed[run_len..].contains('`') {
+                    self.code_fence = Some((marker, run_len));
+                    self.last_norm_line = None;
+                    self.consecutive_count = 0;
+                    continue;
+                }
             }
             if is_ignored_line(trimmed) {
                 // Benign structural lines (short code lines, fences, markdown tables) reset
@@ -216,7 +229,7 @@ impl RepetitionDetector {
             let window_len = self.recent_lines.len();
             let unique_len = self.recent_counts.len();
             let low_diversity = unique_len * 2 <= window_len;
-            let hard_outside_code = !self.in_code_fence
+            let hard_outside_code = self.code_fence.is_none()
                 && count >= WINDOW_LINE_REPEAT_HARD
                 && unique_len * 3 <= window_len * 2;
             if hard_outside_code || (count >= WINDOW_LINE_REPEAT_LOW_DIVERSITY && low_diversity) {
@@ -506,5 +519,16 @@ mod unit_tests {
         assert_eq!(probes_70[0], Some(expected_short_p0.as_str()));
         assert_eq!(probes_70[1], None);
         assert_eq!(probes_70[2], None);
+    }
+
+    #[test]
+    fn mismatched_tilde_fence_inside_backtick_fence_does_not_close_code_block() {
+        let mut det = RepetitionDetector::new(RepetitionChannel::Content);
+        let text = "```markdown\n~~~\n";
+        assert!(det.check(text).is_none());
+        assert_eq!(det.code_fence, Some((b'`', 3)));
+        let closed = format!("{text}```\n");
+        assert!(det.check(&closed).is_none());
+        assert_eq!(det.code_fence, None);
     }
 }

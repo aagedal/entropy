@@ -1122,11 +1122,31 @@ impl HttpMcpClient {
         };
         let mut custom_headers = reqwest::header::HeaderMap::new();
         for (k, v) in &cfg.headers {
+            let trimmed_k = k.trim();
+            if trimmed_k.is_empty() || crate::wire::is_reserved_transport_header(trimmed_k) {
+                tracing::warn!(
+                    server = %name,
+                    header = %k,
+                    "ignoring reserved or empty custom HTTP header in MCP server config"
+                );
+                continue;
+            }
             match (
-                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                reqwest::header::HeaderName::from_bytes(trimmed_k.as_bytes()),
                 reqwest::header::HeaderValue::from_str(v),
             ) {
-                (Ok(hname), Ok(hval)) => {
+                (Ok(hname), Ok(mut hval)) => {
+                    let lower = trimmed_k.to_ascii_lowercase();
+                    if lower == "authorization"
+                        || lower == "proxy-authorization"
+                        || lower == "cookie"
+                        || lower.contains("key")
+                        || lower.contains("token")
+                        || lower.contains("secret")
+                        || lower.contains("auth")
+                    {
+                        hval.set_sensitive(true);
+                    }
                     custom_headers.insert(hname, hval);
                 }
                 _ => {
@@ -1452,29 +1472,53 @@ impl HttpMcpClient {
         failed_token: Option<&str>,
     ) -> anyhow::Result<(reqwest::RequestBuilder, Option<String>, Option<String>)> {
         let proto = self.protocol_version.lock().await.clone();
-        let mut req = self.http.post(&self.url).timeout(MCP_REQUEST_TIMEOUT);
-        if !self.custom_headers.is_empty() {
-            req = req.headers(self.custom_headers.clone());
+        // Build a single `HeaderMap` seeded from `custom_headers` and use `.insert(...)` so
+        // protocol, session, and auth headers replace any conflicting custom entries instead of
+        // appending duplicate HTTP headers.
+        let mut headers = self.custom_headers.clone();
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        if let Ok(proto_val) = reqwest::header::HeaderValue::from_str(&proto) {
+            headers.insert(
+                reqwest::header::HeaderName::from_static("mcp-protocol-version"),
+                proto_val,
+            );
         }
-        req = req
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .header("MCP-Protocol-Version", proto)
-            .json(payload);
         let sid = if !include_session_id || self.stateless.load(Ordering::SeqCst) {
             None
         } else {
             self.session_id.lock().await.clone()
         };
-        if let Some(ref sid_val) = sid {
-            req = req.header("Mcp-Session-Id", sid_val);
+        if let Some(ref sid_val) = sid
+            && let Ok(hval) = reqwest::header::HeaderValue::from_str(sid_val)
+        {
+            headers.insert(
+                reqwest::header::HeaderName::from_static("mcp-session-id"),
+                hval,
+            );
         }
         let sent_token = self
             .resolve_auth_token(force_refresh_auth, failed_token)
             .await?;
-        if let Some(ref token) = sent_token {
-            req = req.bearer_auth(token);
+        if let Some(ref token) = sent_token
+            && let Ok(mut auth_val) =
+                reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+        {
+            auth_val.set_sensitive(true);
+            headers.insert(reqwest::header::AUTHORIZATION, auth_val);
         }
+        let req = self
+            .http
+            .post(&self.url)
+            .timeout(MCP_REQUEST_TIMEOUT)
+            .headers(headers)
+            .json(payload);
         Ok((req, sid, sent_token))
     }
 

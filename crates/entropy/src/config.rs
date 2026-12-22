@@ -2447,7 +2447,14 @@ impl EntropyConfig {
         for (k, v) in other.mcp {
             self.mcp.insert(k, v);
         }
-        for (k, v) in other.lsp {
+        for (k, mut v) in other.lsp {
+            if v.disabled
+                && v.extensions.is_empty()
+                && let Some(prev) = self.lsp.get(&k)
+                && !prev.extensions.is_empty()
+            {
+                v.extensions = prev.extensions.clone();
+            }
             self.lsp.insert(k, v);
         }
         for tool in other.tools {

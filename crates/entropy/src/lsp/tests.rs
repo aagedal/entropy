@@ -1732,6 +1732,22 @@ fn lsp_server_config_allows_disabled_without_command() {
     assert!(rust_cfg.disabled);
     assert!(rust_cfg.command.is_empty());
 
-    let mgr = LspManager::new(Path::new("/tmp"), cfg.lsp, false);
-    assert!(!mgr.is_active());
+    let mgr = LspManager::new(Path::new("/tmp"), cfg.lsp.clone(), true);
+    assert!(
+        mgr.is_builtin_disabled("rust-analyzer", &["rust"], &["rs"]),
+        "[lsp.rust] disabled = true must disable built-in rust-analyzer"
+    );
+
+    // Merging project `[lsp.custom] disabled = true` over global `[lsp.custom] extensions = ["rs"]`
+    // must preserve `extensions` so auto-detection remains disabled for `.rs`.
+    let mut global_cfg: crate::config::EntropyConfig =
+        toml::from_str("[lsp.custom]\ncommand = \"my-lsp\"\nextensions = [\"rs\"]\n").unwrap();
+    let project_cfg: crate::config::EntropyConfig =
+        toml::from_str("[lsp.custom]\ndisabled = true\n").unwrap();
+    global_cfg.merge(project_cfg);
+    let merged = global_cfg.lsp.get("custom").unwrap();
+    assert!(merged.disabled);
+    assert_eq!(merged.extensions, vec!["rs".to_string()]);
+    let merged_mgr = LspManager::new(Path::new("/tmp"), global_cfg.lsp, true);
+    assert!(merged_mgr.is_builtin_disabled("rust-analyzer", &["rust"], &["rs"]));
 }

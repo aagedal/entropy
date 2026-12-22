@@ -657,6 +657,30 @@ impl LspClient {
                             let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
                         }
                     }
+                } else if msg.get("method").is_none()
+                    && let Some(err) = msg.get("error").filter(|v| !v.is_null())
+                {
+                    // JSON-RPC error response with `id: null` (e.g. parse/invalid-request error):
+                    // if there is a sole in-flight waiter, fail it promptly instead of waiting for
+                    // the full request timeout.
+                    let sole_tx = {
+                        let mut pending = reader_shared
+                            .pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if pending.len() == 1 {
+                            pending.drain().next().map(|(_, tx)| tx)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(tx) = sole_tx {
+                        let emsg = err["message"]
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| err.to_string());
+                        let _ = tx.send(Err(emsg));
+                    }
                 } else if msg["method"].as_str() == Some("textDocument/publishDiagnostics")
                     && let Some(params) = msg.get("params")
                     && let Some(uri) = params["uri"].as_str()
@@ -1305,13 +1329,23 @@ pub struct LspManager {
     path_lookup_cache: std::sync::Mutex<HashMap<String, Option<PathBuf>>>,
 }
 
-const BUILTIN_LSP_BINS: &[(&str, &str)] = &[
-    ("rust-analyzer", "rust-analyzer"),
-    ("typescript-language-server", "typescript-language-server"),
-    ("pyright", "pyright-langserver"),
-    ("ruff", "ruff"),
-    ("gopls", "gopls"),
-    ("clangd", "clangd"),
+const BUILTIN_LSP_BINS: &[(&str, &str, &[&str], &[&str])] = &[
+    ("rust-analyzer", "rust-analyzer", &["rust"], &["rs"]),
+    (
+        "typescript-language-server",
+        "typescript-language-server",
+        &["typescript", "ts"],
+        &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"],
+    ),
+    ("pyright", "pyright-langserver", &["python", "py"], &["py", "pyi"]),
+    ("ruff", "ruff", &["python", "py"], &["py", "pyi"]),
+    ("gopls", "gopls", &["go"], &["go"]),
+    (
+        "clangd",
+        "clangd",
+        &["c", "cpp", "c++"],
+        &["c", "cc", "cpp", "cxx", "h", "hpp"],
+    ),
 ];
 
 impl LspManager {
@@ -1351,6 +1385,37 @@ impl LspManager {
         self
     }
 
+    fn is_builtin_disabled(&self, builtin_name: &str, aliases: &[&str], exts: &[&str]) -> bool {
+        if self
+            .configured
+            .get(builtin_name)
+            .is_some_and(|c| c.disabled)
+        {
+            return true;
+        }
+        if aliases.iter().any(|alias| {
+            self.configured
+                .get(*alias)
+                .is_some_and(|c| c.disabled && c.extensions.is_empty())
+        }) {
+            return true;
+        }
+        if !exts.is_empty()
+            && exts.iter().all(|ext| {
+                self.configured.values().any(|cfg| {
+                    cfg.disabled
+                        && cfg
+                            .extensions
+                            .iter()
+                            .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(ext))
+                })
+            })
+        {
+            return true;
+        }
+        false
+    }
+
     /// Returns whether any explicit server is enabled or (when `auto_detect` is on) at least one
     /// built-in LSP server binary is resolvable in `PATH`, keeping idle `lsp` schema overhead at 0
     /// tokens on machines without installed language servers.
@@ -1365,8 +1430,8 @@ impl LspManager {
         if !self.auto_detect {
             return false;
         }
-        BUILTIN_LSP_BINS.iter().any(|(name, bin)| {
-            !self.configured.get(*name).is_some_and(|c| c.disabled)
+        BUILTIN_LSP_BINS.iter().any(|&(name, bin, aliases, exts)| {
+            !self.is_builtin_disabled(name, aliases, exts)
                 && self.resolve_command_in_path(bin).is_some()
         })
     }
@@ -1388,8 +1453,8 @@ impl LspManager {
                 .path_lookup_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for &(name, bin) in BUILTIN_LSP_BINS {
-                if self.configured.get(name).is_some_and(|c| c.disabled) {
+            for &(name, bin, aliases, exts) in BUILTIN_LSP_BINS {
+                if self.is_builtin_disabled(name, aliases, exts) {
                     continue;
                 }
                 match cache.get(bin) {
@@ -1495,7 +1560,12 @@ impl LspManager {
             return None;
         }
         for &(name, bin, args, exts) in builtin_candidates_for_ext(&ext_lower) {
-            if self.configured.get(name).is_some_and(|c| c.disabled) {
+            let aliases = BUILTIN_LSP_BINS
+                .iter()
+                .find(|&&(bname, _, _, _)| bname == name)
+                .map(|&(_, _, aliases, _)| aliases)
+                .unwrap_or(&[]);
+            if self.is_builtin_disabled(name, aliases, exts) {
                 continue;
             }
             if let Some(resolved) = self.resolve_command_in_path_async(bin).await {
@@ -2047,7 +2117,7 @@ impl LspManager {
             if clients.is_empty() {
                 let mut candidates: Vec<(String, LspServerConfig)> = Vec::new();
                 for (name, cfg) in &self.configured {
-                    if !cfg.disabled {
+                    if !cfg.disabled && !cfg.command.trim().is_empty() {
                         candidates.push((name.clone(), cfg.clone()));
                     }
                 }

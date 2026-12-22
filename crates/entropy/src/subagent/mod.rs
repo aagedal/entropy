@@ -902,6 +902,25 @@ async fn run_subagent_loop_with_capabilities_inner(
         None
     };
 
+    // Prevent silently downgrading a resumed `worktree` or `verify` sub-agent to `read_only`
+    // when the model omits `mode` (which would load a worktree transcript into a read-only
+    // workspace without recreating the worktree or re-applying its prior patch).
+    if req.mode == SubagentMode::ReadOnly
+        && let Some(saved_mode) = loaded_resume_chat
+            .as_ref()
+            .and_then(|c| c.subagent.as_ref())
+            .and_then(|m| m.mode.as_deref())
+        && matches!(saved_mode, "worktree" | "verify")
+    {
+        let cid = req.resume.as_deref().unwrap_or("");
+        return (
+            format!(
+                "Error: sub-agent `{cid}` was created in `{saved_mode}` mode; pass `mode: \"{saved_mode}\"` alongside `resume: \"{cid}\"` to continue it."
+            ),
+            None,
+        );
+    }
+
     // Validate mode capabilities and set up the workspace / ephemeral worktree BEFORE mutating or
     // persisting `child_chat` or emitting `SubagentEvent::Started`, so pre-flight failures leave
     // any resumed child transcript untouched and avoid orphan failed chats on disk.
@@ -1842,13 +1861,19 @@ async fn run_subagent_loop_with_capabilities_inner(
                                         max_depth: 1,
                                     };
                                     let max_steps_ceiling = sub_budget.max_steps.clamp(1, 8);
+                                    let remaining_dur = deadline.map(|dl| {
+                                        dl.saturating_duration_since(tokio::time::Instant::now())
+                                    });
                                     let child_budget = SubagentBudget {
                                         max_steps: child_req
                                             .max_steps
                                             .map(|s| s.clamp(1, max_steps_ceiling))
                                             .unwrap_or(max_steps_ceiling),
-                                        max_tokens: sub_budget.max_tokens.map(|t| t / 2),
-                                        max_duration: sub_budget.max_duration.map(|d| d / 2),
+                                        max_tokens: sub_budget.max_tokens.map(|t| (t / 2).max(1)),
+                                        max_duration: sub_budget.max_duration.map(|d| {
+                                            let half = d / 2;
+                                            remaining_dur.map_or(half, |rem| half.min(rem))
+                                        }),
                                     };
                                     let child_folders_storage: Vec<WorkspaceFolder>;
                                     let child_folders: &[WorkspaceFolder] =
@@ -2094,13 +2119,19 @@ async fn run_subagent_loop_with_capabilities_inner(
                                     max_depth: 1,
                                 };
                                 let max_steps_ceiling = sub_budget.max_steps.clamp(1, 8);
+                                let remaining_dur = deadline.map(|dl| {
+                                    dl.saturating_duration_since(tokio::time::Instant::now())
+                                });
                                 let child_budget = SubagentBudget {
                                     max_steps: child_req
                                         .max_steps
                                         .map(|s| s.clamp(1, max_steps_ceiling))
                                         .unwrap_or(max_steps_ceiling),
-                                    max_tokens: sub_budget.max_tokens.map(|t| t / 2),
-                                    max_duration: sub_budget.max_duration.map(|d| d / 2),
+                                    max_tokens: sub_budget.max_tokens.map(|t| (t / 2).max(1)),
+                                    max_duration: sub_budget.max_duration.map(|d| {
+                                        let half = d / 2;
+                                        remaining_dur.map_or(half, |rem| half.min(rem))
+                                    }),
                                 };
                                 let child_folders_storage: Vec<WorkspaceFolder>;
                                 let child_folders: &[WorkspaceFolder] =
@@ -2722,8 +2753,13 @@ async fn run_subagent_loop_with_capabilities_inner(
             if let Some(cid) = &child_chat_id
                 && !text.contains("[subagent_id:")
             {
+                let mode_hint = match req.mode {
+                    SubagentMode::ReadOnly => String::new(),
+                    SubagentMode::Verify => " and mode=\"verify\"".to_string(),
+                    SubagentMode::Worktree => " and mode=\"worktree\"".to_string(),
+                };
                 text.push_str(&format!(
-                    "\n\n[subagent_id: {cid} — pass resume=\"{cid}\" to continue with this sub-agent's context]"
+                    "\n\n[subagent_id: {cid} — pass resume=\"{cid}\"{mode_hint} to continue with this sub-agent's context]"
                 ));
             }
             (text, final_usage)

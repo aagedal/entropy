@@ -1513,6 +1513,9 @@ pub fn build_cached_prefix_text_request(
                 obj.remove("stream_options");
                 if is_openai_reasoning {
                     obj.insert("max_completion_tokens".into(), json!(max_tokens.saturating_add(1_024)));
+                    if !local_endpoint {
+                        obj.insert("reasoning_effort".into(), json!("low"));
+                    }
                 } else if local_endpoint && endpoint.reasoning_effort != ReasoningEffort::Off {
                     // Grant thinking headroom on local endpoints when thinking stays enabled so
                     // models like Qwen3/Qwen4/DeepSeek don't exhaust `max_tokens` inside `<think>`.
@@ -1738,7 +1741,7 @@ async fn send_request_with_retry<'a, 'b>(
 const OPENROUTER_REFERER: &str = "https://github.com/aagedal/entropy";
 const OPENROUTER_TITLE: &str = "Entropy";
 
-fn is_reserved_transport_header(name: &str) -> bool {
+pub(crate) fn is_reserved_transport_header(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
         "host"
@@ -2413,6 +2416,7 @@ pub fn build_text_request(
             });
             if is_reasoning_model {
                 body["max_completion_tokens"] = json!(max_tokens.saturating_add(1_024));
+                body["reasoning_effort"] = json!("low");
             } else {
                 body["max_tokens"] = json!(max_tokens);
                 if let Some(t) = temperature {

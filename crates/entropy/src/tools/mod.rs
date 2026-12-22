@@ -142,8 +142,17 @@ pub fn replay_policy_for_args(name: &str, raw_args: &str) -> ReplayPolicy {
             ReplayPolicy::Unsafe
         };
     }
-    if name == "lsp" && crate::lsp::is_lsp_mutating_args(raw_args) {
-        return ReplayPolicy::Unsafe;
+    if name == "lsp" {
+        if raw_args.trim().is_empty()
+            || crate::wire::parse_tool_args_object(raw_args)
+                .and_then(|v| v.as_object().cloned())
+                .is_none()
+        {
+            return ReplayPolicy::Unsafe;
+        }
+        if crate::lsp::is_lsp_mutating_args(raw_args) {
+            return ReplayPolicy::Unsafe;
+        }
     }
     if name == "tasks" {
         let trimmed = raw_args.trim();

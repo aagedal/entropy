@@ -4154,8 +4154,45 @@ fn hardened_git_tokio_command(git_root: &Path) -> tokio::process::Command {
     .env("GIT_ATTR_NOSYSTEM", "1")
     .env_remove("OSC7577_TOKEN")
     .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     crate::secrets::strip_provider_env(cmd.as_std_mut(), &[]);
     cmd
+}
+
+/// Cap on `git status --porcelain` / `git ls-tree` stdout buffered in memory for bash checkpoints.
+const MAX_BASH_GIT_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+
+async fn read_bounded_child_stdout(
+    mut child: tokio::process::Child,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+
+    let pid = child.id();
+    let stdout = child.stdout.take()?;
+    let fut = async move {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take(max_bytes.saturating_add(1));
+        if limited.read_to_end(&mut buf).await.is_err() {
+            return None;
+        }
+        if (buf.len() as u64) > max_bytes {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return None;
+        }
+        let status = child.wait().await.ok()?;
+        status.success().then_some(buf)
+    };
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            crate::tools::kill_process_group_async(pid).await;
+            None
+        }
+    }
 }
 
 async fn git_porcelain_paths(
@@ -4172,16 +4209,12 @@ async fn git_porcelain_paths(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     let child = crate::tools::spawn_tokio_command(&mut cmd).ok()?;
-    let out = tokio::time::timeout(Duration::from_secs(3), child.wait_with_output())
-        .await
-        .ok()?
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
+    let stdout =
+        read_bounded_child_stdout(child, MAX_BASH_GIT_METADATA_BYTES, Duration::from_secs(3))
+            .await?;
     let mut dirty = HashSet::new();
     let mut untracked = HashSet::new();
-    let mut entries = out.stdout.split(|&b| b == 0).peekable();
+    let mut entries = stdout.split(|&b| b == 0).peekable();
     while let Some(rec) = entries.next() {
         if rec.len() < 4 {
             continue;
@@ -4242,48 +4275,58 @@ async fn read_git_head_blobs_bounded_batch(
         return Vec::new();
     }
 
-    let mut ls_cmd = hardened_git_tokio_command(git_root);
-    ls_cmd
-        .args(["--literal-pathspecs", "ls-tree", "-z", "-l", "HEAD", "--"])
-        .args(rel_paths)
-        .env("LC_ALL", "C")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let Ok(ls_child) = crate::tools::spawn_tokio_command(&mut ls_cmd) else {
-        return Vec::new();
-    };
-    let Ok(Ok(ls_out)) =
-        tokio::time::timeout(Duration::from_secs(5), ls_child.wait_with_output()).await
-    else {
-        return Vec::new();
-    };
-    if !ls_out.status.success() {
-        // Unborn `HEAD` or git error: fail safe instead of marking files for deletion.
-        return Vec::new();
-    }
-
-    // Parse `<mode> <type> <oid> <size>\t<path>\0` entries from `git ls-tree -z -l`.
-    let ls_stdout = String::from_utf8_lossy(&ls_out.stdout);
-    let mut ls_entries: HashMap<&str, (&str, &str, &str)> = HashMap::with_capacity(rel_paths.len());
-    for rec in ls_stdout.split('\0') {
-        if rec.is_empty() {
-            continue;
-        }
-        let Some((meta, path)) = rec.split_once('\t') else {
-            continue;
+    // Chunk `ls-tree` arguments (128 paths per call) to stay safely under Windows' 32 KiB argv
+    // limit and bound stdout per invocation.
+    let mut ls_entries: HashMap<String, (String, String, String)> =
+        HashMap::with_capacity(rel_paths.len());
+    for chunk in rel_paths.chunks(128) {
+        let mut ls_cmd = hardened_git_tokio_command(git_root);
+        ls_cmd
+            .args(["--literal-pathspecs", "ls-tree", "-z", "-l", "HEAD", "--"])
+            .args(chunk)
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let Ok(ls_child) = crate::tools::spawn_tokio_command(&mut ls_cmd) else {
+            return Vec::new();
         };
-        let mut parts = meta.split_whitespace();
-        let (Some(mode), Some(_obj_type), Some(oid), Some(size_str)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
+        let Some(ls_stdout_bytes) = read_bounded_child_stdout(
+            ls_child,
+            MAX_BASH_GIT_METADATA_BYTES,
+            Duration::from_secs(5),
+        )
+        .await
         else {
-            continue;
+            // Unborn `HEAD` or git error/timeout: fail safe instead of marking files for deletion.
+            return Vec::new();
         };
-        ls_entries.insert(path, (mode, oid, size_str));
+
+        // Parse `<mode> <type> <oid> <size>\t<path>\0` entries from `git ls-tree -z -l`.
+        let ls_stdout = String::from_utf8_lossy(&ls_stdout_bytes);
+        for rec in ls_stdout.split('\0') {
+            if rec.is_empty() {
+                continue;
+            }
+            let Some((meta, path)) = rec.split_once('\t') else {
+                continue;
+            };
+            let mut parts = meta.split_whitespace();
+            let (Some(mode), Some(_obj_type), Some(oid), Some(size_str)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            ls_entries.insert(
+                path.to_string(),
+                (mode.to_string(), oid.to_string(), size_str.to_string()),
+            );
+        }
     }
 
     let mut results: Vec<(String, Option<Vec<u8>>)> = Vec::with_capacity(rel_paths.len());
     let mut regular_blobs: Vec<(String, String)> = Vec::new();
+    let mut planned_bytes: usize = 0;
     for rel in rel_paths {
         match ls_entries.get(rel.as_str()) {
             None => {
@@ -4291,8 +4334,8 @@ async fn read_git_head_blobs_bounded_batch(
                 // (newly staged or rename destination).
                 results.push((rel.clone(), None));
             }
-            Some(&(mode, oid, size_str)) => {
-                if !matches!(mode, "100644" | "100755") {
+            Some((mode, oid, size_str)) => {
+                if !matches!(mode.as_str(), "100644" | "100755") {
                     // Skip symlinks (`120000`), gitlinks (`160000`), and trees (`040000`).
                     continue;
                 }
@@ -4302,7 +4345,12 @@ async fn read_git_head_blobs_bounded_batch(
                 if size > crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES {
                     continue;
                 }
-                regular_blobs.push((rel.clone(), oid.to_string()));
+                let size_usize = size as usize;
+                if planned_bytes.saturating_add(size_usize) > MAX_BASH_CHECKPOINT_TOTAL_BYTES {
+                    continue;
+                }
+                planned_bytes = planned_bytes.saturating_add(size_usize);
+                regular_blobs.push((rel.clone(), oid.clone()));
             }
         }
     }
@@ -4321,6 +4369,7 @@ async fn read_git_head_blobs_bounded_batch(
     let Ok(mut child) = crate::tools::spawn_tokio_command(&mut cat_cmd) else {
         return results;
     };
+    let cat_pid = child.id();
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return results;
     };
@@ -4340,6 +4389,7 @@ async fn read_git_head_blobs_bounded_batch(
         let read_fut = async {
             let mut reader = tokio::io::BufReader::new(stdout);
             let mut fetched = Vec::with_capacity(regular_blobs.len());
+            let mut total_bytes: usize = 0;
             let mut header = String::new();
             for (rel, expected_oid) in &regular_blobs {
                 header.clear();
@@ -4369,7 +4419,11 @@ async fn read_git_head_blobs_bounded_batch(
                 if size > crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES {
                     break;
                 }
-                let mut buf = vec![0u8; size as usize];
+                let size_usize = size as usize;
+                if total_bytes.saturating_add(size_usize) > MAX_BASH_CHECKPOINT_TOTAL_BYTES {
+                    break;
+                }
+                let mut buf = vec![0u8; size_usize];
                 if reader.read_exact(&mut buf).await.is_err() {
                     break;
                 }
@@ -4377,6 +4431,7 @@ async fn read_git_head_blobs_bounded_batch(
                 if reader.read_exact(&mut lf).await.is_err() {
                     break;
                 }
+                total_bytes = total_bytes.saturating_add(size_usize);
                 fetched.push((rel.clone(), Some(buf)));
             }
             fetched
@@ -4386,8 +4441,11 @@ async fn read_git_head_blobs_bounded_batch(
         fetched
     };
 
-    if let Ok(fetched) = tokio::time::timeout(Duration::from_secs(5), batch_fut).await {
-        results.extend(fetched);
+    match tokio::time::timeout(Duration::from_secs(5), batch_fut).await {
+        Ok(fetched) => results.extend(fetched),
+        Err(_) => {
+            crate::tools::kill_process_group_async(cat_pid).await;
+        }
     }
     results
 }
