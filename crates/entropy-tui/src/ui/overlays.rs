@@ -75,6 +75,10 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         | Overlay::Context { .. }
         | Overlay::Skills { detail_scroll: Some(_), .. } => centered_rect(88, 82, area),
         Overlay::Providers {
+            endpoint_editor: Some(_),
+            ..
+        } => centered_rect(84, 72, area),
+        Overlay::Providers {
             api_key_prompt: Some(_),
             ..
         } => centered_rect(72, 42, area),
@@ -608,24 +612,58 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             filter,
             selected,
             api_key_prompt,
+            endpoint_editor,
+            confirm_delete_profile,
         } => {
+            if let Some(editor) = endpoint_editor {
+                super::draw_endpoint_editor(frame, popup, editor);
+                return;
+            }
             if let Some(prompt) = api_key_prompt {
                 draw_provider_api_key_prompt(frame, popup, prompt);
                 return;
             }
             let filtered = filtered_providers(items, filter);
+            let sel_idx = (*selected).min(filtered.len().saturating_sub(1));
+            let sel_item = filtered.get(sel_idx).copied();
             let title_pos = if filtered.is_empty() {
                 " Providers & Profiles ".to_string()
             } else {
                 format!(
                     " Providers & Profiles ({}/{}) ",
-                    (*selected).min(filtered.len() - 1) + 1,
+                    sel_idx + 1,
                     filtered.len()
                 )
             };
+            let bottom_hint = if let Some(pending_del) = confirm_delete_profile.as_deref() {
+                format!(
+                    " Press Ctrl+D again to delete profile `{}` · Esc cancel ",
+                    sanitize_terminal_text(pending_del)
+                )
+            } else {
+                match sel_item.map(|p| &p.kind) {
+                    Some(crate::state::ProviderTarget::AddCustom) => {
+                        " Enter add custom endpoint · Esc close ".to_string()
+                    }
+                    Some(crate::state::ProviderTarget::Profile(_)) => {
+                        " Enter switch · Ctrl+A add · Ctrl+E edit · Ctrl+D del · Ctrl+K key · Ctrl+S pin · Esc close ".to_string()
+                    }
+                    _ => {
+                        " Enter switch · Ctrl+A add · Ctrl+E customize · Ctrl+K key · Ctrl+S pin · Esc close ".to_string()
+                    }
+                }
+            };
+            let bottom_style = if confirm_delete_profile.is_some() {
+                Style::default().fg(c_warn()).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(c_muted())
+            };
             let block = Block::default()
                 .title(Span::styled(title_pos, Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
-                .title_bottom(Span::styled(" Enter switch/set key · Ctrl+K key · Ctrl+S pin · Esc close ", Style::default().fg(c_muted())))
+                .title_bottom(Span::styled(
+                    truncate_display(&bottom_hint, popup.width.saturating_sub(2) as usize),
+                    bottom_style,
+                ))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_border_focus()))
@@ -639,14 +677,15 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             draw_filter_bar(frame, chunks[0], filter, items.len(), filtered.len());
             if filtered.is_empty() {
                 frame.render_widget(
-                    Paragraph::new("No providers or profiles match the filter.")
+                    Paragraph::new(
+                        "No providers or profiles match the filter.\nPress Ctrl+A to add a custom local or remote API endpoint.",
+                    )
                         .style(Style::default().fg(c_muted())),
                     chunks[1],
                 );
                 return;
             }
             let inner_w = chunks[1].width.saturating_sub(2) as usize;
-            let sel_idx = (*selected).min(filtered.len().saturating_sub(1));
             let (win_start, win_end) =
                 super::centered_scroll_window(filtered.len(), sel_idx, chunks[1].height as usize);
             let list_items: Vec<ListItem> = filtered[win_start..win_end]
@@ -655,10 +694,17 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     let active = if p.is_active { "● " } else { "  " };
                     let cat_color = match p.category {
                         "Profile" => c_branch(),
+                        "Custom" => c_accent(),
                         "Local" => c_ok(),
                         _ => c_accent_alt(),
                     };
-                    let status_color = if p.key_ready { c_ok() } else { c_warn() };
+                    let status_color = if p.category == "Custom" {
+                        c_accent()
+                    } else if p.key_ready {
+                        c_ok()
+                    } else {
+                        c_warn()
+                    };
                     let clean_label = sanitize_terminal_text(&p.label);
                     let status_text = format!(" [{}]", sanitize_terminal_text(&p.status));
                     let detail_budget = inner_w
@@ -1183,7 +1229,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             };
             let lines = vec![
                 Line::from(Span::styled("Backend & Modes", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD))),
-                help_row("/provider [name]", "Switch local server, cloud API preset, or profile"),
+                help_row("/provider [name|add|edit]", "Switch provider/profile, or add/edit custom endpoints"),
                 help_row("/model [id]", "Pick or filter active model"),
                 help_row("/connect [tgt] [key]", "Auto-detect local servers or connect to preset/URL"),
                 help_row("/plan · /build", "Toggle read-only Plan mode vs Build mode"),

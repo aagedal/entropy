@@ -922,7 +922,7 @@ pub(super) fn is_builtin_slash_command(lower: &str) -> bool {
 }
 
 const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
-    ("provider", "[name]", PROVIDER_CMD_DESC, false),
+    ("provider", "[name|add|edit|delete]", PROVIDER_CMD_DESC, false),
     ("model", "[id]", MODEL_CMD_DESC, false),
     ("plan", "", "Toggle read-only Plan mode vs Build mode (Shift+Tab)", false),
     ("minimal", "[on|off]", "Toggle minimal context (bash-only) mode with auto-approvals (shows security warning)", false),
@@ -1711,10 +1711,36 @@ impl AppState {
                         })
                         .collect();
                 }
-                "connect" | "provider" | "providers" | "profile" => {
+                "connect" | "provider" | "providers" | "profile" | "profiles" => {
                     let prefix_cmd = if cmd == "connect" { "/connect" } else { "/provider" };
                     let mut out = Vec::new();
+                    if cmd != "connect" {
+                        let subcmds = [
+                            ("add", "[name] [url]", "Add a custom local or remote API endpoint", false),
+                            ("edit", "[name]", "Edit a saved endpoint profile (or save active URL)", false),
+                            ("delete", "<name>", "Delete a saved custom endpoint profile", true),
+                        ];
+                        for (sub, hint, desc, needs_more) in subcmds {
+                            if arg_q.is_empty() || sub.contains(&arg_q) || desc.to_ascii_lowercase().contains(&arg_q) {
+                                out.push(SlashSuggestion {
+                                    insert: if needs_more {
+                                        format!("{prefix_cmd} {sub} ")
+                                    } else {
+                                        format!("{prefix_cmd} {sub}")
+                                    },
+                                    label: format!("{prefix_cmd} {sub}"),
+                                    arg_hint: hint.into(),
+                                    description: desc.into(),
+                                    badge: Some("Custom".into()),
+                                    needs_more_input: needs_more,
+                                });
+                            }
+                        }
+                    }
                     for opt in self.provider_options() {
+                        if matches!(opt.kind, super::ProviderTarget::AddCustom) {
+                            continue;
+                        }
                         let hay = format!("{} {} {}", opt.target, opt.label, opt.detail).to_ascii_lowercase();
                         if arg_q.is_empty() || hay.contains(&arg_q) {
                             out.push(SlashSuggestion {
@@ -2050,9 +2076,54 @@ impl AppState {
 
 /// Strips inline API keys from `/connect`, `/provider`, `/providers`, `/profile`, and `/profiles`
 /// commands before storing them in prompt history.
+/// Splits a command string into raw quote-preserving tokens (so `"Authorization: Bearer abc"`
+/// stays a single token for redaction). If a quote is unclosed, the entire trailing slice is kept
+/// as one token so partial/mid-typing secrets are still stripped atomically.
+fn split_raw_tokens_preserving_quotes(input: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(q) => {
+                    if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == q {
+                        quote = None;
+                    }
+                    i += 1;
+                }
+                None => {
+                    if b.is_ascii_whitespace() {
+                        break;
+                    }
+                    if b == b'"' || b == b'\'' {
+                        quote = Some(b);
+                    }
+                    i += 1;
+                }
+            }
+        }
+        out.push(&input[start..i]);
+    }
+    out
+}
+
 fn redact_sensitive_command_for_history(submitted: &str) -> String {
-    let mut parts = submitted.split_whitespace();
-    let Some(cmd) = parts.next() else {
+    let tokens = split_raw_tokens_preserving_quotes(submitted);
+    let Some(&cmd) = tokens.first() else {
         return submitted.to_string();
     };
     let lower = cmd.to_ascii_lowercase();
@@ -2060,12 +2131,45 @@ fn redact_sensitive_command_for_history(submitted: &str) -> String {
         lower.as_str(),
         "/connect" | "/provider" | "/providers" | "/profile" | "/profiles"
     ) {
-        let target = parts.next();
-        let has_key = parts.next().is_some();
-        if let Some(t) = target
-            && has_key
+        let Some(&first) = tokens.get(1) else {
+            return submitted.to_string();
+        };
+        if lower != "/connect"
+            && matches!(
+                first.to_ascii_lowercase().as_str(),
+                "add" | "new" | "edit" | "delete" | "remove" | "rm"
+            )
         {
-            return format!("{cmd} {t}");
+            // Keep non-secret `/provider add <name> <url>` args in history, but strip any
+            // inline `--key` / `--api-key` value or `--header` / `-H` value (preserving quotes).
+            let mut kept = vec![cmd, first];
+            let mut skip_next = false;
+            for &tok in &tokens[2..] {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                let tok_lower = tok.to_ascii_lowercase();
+                if matches!(tok_lower.as_str(), "--key" | "--api-key") {
+                    skip_next = true;
+                    continue;
+                }
+                if tok_lower.starts_with("--key=") || tok_lower.starts_with("--api-key=") {
+                    continue;
+                }
+                if tok_lower == "--header" || tok == "-H" {
+                    skip_next = true;
+                    continue;
+                }
+                if tok_lower.starts_with("--header=") || tok.starts_with("-H=") {
+                    continue;
+                }
+                kept.push(tok);
+            }
+            return kept.join(" ");
+        }
+        if tokens.len() > 2 {
+            return format!("{cmd} {first}");
         }
     }
     submitted.to_string()

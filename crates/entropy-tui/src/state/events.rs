@@ -1051,6 +1051,18 @@ impl AppState {
                     self.persist_global_api_key();
                 }
             }
+            TuiEvent::EndpointProbed { seq, result } => {
+                if seq != self.endpoint_probe_seq {
+                    return;
+                }
+                if let Some(Overlay::Providers {
+                    endpoint_editor: Some(editor),
+                    ..
+                }) = &mut self.overlay
+                {
+                    editor.apply_probe_result(seq, result);
+                }
+            }
             TuiEvent::ModelsLoaded { seq, result: res } => {
                 if seq != self.models_seq {
                     return;

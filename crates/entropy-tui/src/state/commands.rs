@@ -1668,21 +1668,74 @@ impl AppState {
                     CommandAction::None
                 } else {
                     let mut parts = rest.split_whitespace();
-                    let target = parts.next();
-                    let api_key = parts.next();
-                    let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key)
-                        .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
-                    self.connection.connecting = true;
-                    self.pin_after_connect = false;
-                    self.persist_after_connect = true;
-                    self.persist_api_key_after_connect = false;
-                    let label = spec
-                        .label
-                        .clone()
-                        .or_else(|| target.map(str::to_string))
-                        .unwrap_or_else(|| "local servers".into());
-                    self.push_notice(format!("Switching to {label}…"), false);
-                    CommandAction::Connect(spec)
+                    let first = parts.next().unwrap_or("");
+                    match first.to_ascii_lowercase().as_str() {
+                        "add" | "new" => {
+                            let tail = rest[first.len()..].trim();
+                            self.handle_provider_add_command(tail)
+                        }
+                        "edit" => {
+                            let target = parts.next();
+                            self.open_edit_endpoint_overlay(target, false);
+                            CommandAction::None
+                        }
+                        "delete" | "remove" | "rm" => {
+                            let Some(name) = parts.next() else {
+                                self.push_notice(
+                                    "Usage: `/provider delete <profile-name>` (or press `Ctrl+D` twice inside `/provider`).",
+                                    true,
+                                );
+                                return CommandAction::None;
+                            };
+                            match self.delete_custom_endpoint_profile(name) {
+                                Ok(true) => {
+                                    self.push_notice(
+                                        format!("Deleted endpoint profile `{name}` from global config."),
+                                        false,
+                                    );
+                                }
+                                Ok(false) => {
+                                    if self.config.profiles.contains_key(name) {
+                                        self.push_notice(
+                                            format!(
+                                                "Profile `{name}` is defined in `.entropy/config.toml` rather than global config; edit that file to remove it."
+                                            ),
+                                            true,
+                                        );
+                                    } else {
+                                        self.push_notice(
+                                            format!("No saved endpoint profile named `{name}`."),
+                                            true,
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    self.push_notice(
+                                        format!("Couldn't delete profile `{name}`: {err}"),
+                                        true,
+                                    );
+                                }
+                            }
+                            CommandAction::None
+                        }
+                        _ => {
+                            let target = Some(first);
+                            let api_key = parts.next();
+                            let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key)
+                                .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
+                            self.connection.connecting = true;
+                            self.pin_after_connect = false;
+                            self.persist_after_connect = true;
+                            self.persist_api_key_after_connect = false;
+                            let label = spec
+                                .label
+                                .clone()
+                                .or_else(|| target.map(str::to_string))
+                                .unwrap_or_else(|| "local servers".into());
+                            self.push_notice(format!("Switching to {label}…"), false);
+                            CommandAction::Connect(spec)
+                        }
+                    }
                 }
             }
             "agents" | "subagents" => {
@@ -3159,4 +3212,295 @@ impl AppState {
         }
         CommandAction::ImportSkills { options: opts }
     }
+
+    /// Handles `/provider add [name] [url] [model] [--wire ...] [--key-env ...] [--api-key ...] [--context ...] [--header ...]`.
+    ///
+    /// - No args -> opens the interactive Add Custom Endpoint modal.
+    /// - Single URL arg -> opens the modal prefilled with the URL and an auto-suggested name.
+    /// - `<name> <url> [...]` -> validates, saves `[profiles.<name>]` to global config, and connects.
+    fn handle_provider_add_command(&mut self, tail: &str) -> CommandAction {
+        let trimmed = tail.trim();
+        if trimmed.is_empty() {
+            self.open_add_endpoint_overlay(None, false);
+            return CommandAction::None;
+        }
+        let tokens = match split_quoted_args(trimmed) {
+            Ok(t) => t,
+            Err(err) => {
+                self.push_notice(err, true);
+                return CommandAction::None;
+            }
+        };
+        if tokens.len() == 1 && !tokens[0].starts_with('-') {
+            let single = &tokens[0];
+            if single.contains("://")
+                || single.starts_with(':')
+                || single.contains(':')
+                || single.contains('.')
+            {
+                self.open_add_endpoint_overlay(Some(single), false);
+            } else {
+                // Single non-URL token -> open form with name prefilled so user can enter Base URL.
+                self.open_add_endpoint_overlay(None, false);
+                if let Some(Overlay::Providers {
+                    endpoint_editor: Some(ed),
+                    ..
+                }) = &mut self.overlay
+                {
+                    ed.name = single.clone();
+                    ed.active_field = crate::ui::EndpointField::BaseUrl;
+                }
+            }
+            return CommandAction::None;
+        }
+
+        let mut positionals: Vec<String> = Vec::new();
+        let mut wire: Option<WireProtocol> = None;
+        let mut api_key_env: Option<String> = None;
+        let mut api_key: Option<String> = None;
+        let mut model: Option<String> = None;
+        let mut context_window: Option<u64> = None;
+        let mut headers = std::collections::BTreeMap::new();
+
+        let mut i = 0usize;
+        while i < tokens.len() {
+            let tok = &tokens[i];
+            let (flag, inline_val) = match tok.split_once('=') {
+                Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+                _ => (tok.as_str(), None),
+            };
+            let take_val = |idx: &mut usize, inline: Option<String>, flag_name: &str| -> Result<String, String> {
+                if let Some(v) = inline {
+                    return Ok(v);
+                }
+                if *idx + 1 >= tokens.len() {
+                    return Err(format!("Missing value after `{flag_name}`."));
+                }
+                *idx += 1;
+                Ok(tokens[*idx].clone())
+            };
+            match flag {
+                "--wire" => {
+                    let val = match take_val(&mut i, inline_val, "--wire") {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.push_notice(e, true);
+                            return CommandAction::None;
+                        }
+                    };
+                    let Some(parsed) = WireProtocol::parse(&val) else {
+                        self.push_notice(
+                            format!(
+                                "Unknown `--wire` value `{val}` (expected `openai-completions`, `openai-responses`, `anthropic-messages`, or `google-genai`)."
+                            ),
+                            true,
+                        );
+                        return CommandAction::None;
+                    };
+                    wire = Some(parsed);
+                }
+                "--key-env" | "--api-key-env" => {
+                    let val = match take_val(&mut i, inline_val, flag) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.push_notice(e, true);
+                            return CommandAction::None;
+                        }
+                    };
+                    let env_trimmed = val.trim();
+                    if env_trimmed.is_empty()
+                        || !env_trimmed
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        || env_trimmed.as_bytes()[0].is_ascii_digit()
+                    {
+                        self.push_notice(
+                            format!("Invalid environment variable name `{env_trimmed}`."),
+                            true,
+                        );
+                        return CommandAction::None;
+                    }
+                    api_key_env = Some(env_trimmed.to_string());
+                    api_key = None;
+                }
+                "--key" | "--api-key" => {
+                    let val = match take_val(&mut i, inline_val, flag) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.push_notice(e, true);
+                            return CommandAction::None;
+                        }
+                    };
+                    let key_trimmed = val.trim();
+                    if key_trimmed.is_empty() {
+                        self.push_notice("API key value cannot be empty.", true);
+                        return CommandAction::None;
+                    }
+                    api_key = Some(key_trimmed.to_string());
+                    api_key_env = None;
+                }
+                "--model" | "-m" => {
+                    let val = match take_val(&mut i, inline_val, flag) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.push_notice(e, true);
+                            return CommandAction::None;
+                        }
+                    };
+                    if !val.trim().is_empty() {
+                        model = Some(val.trim().to_string());
+                    }
+                }
+                "--context" => {
+                    let val = match take_val(&mut i, inline_val, "--context") {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.push_notice(e, true);
+                            return CommandAction::None;
+                        }
+                    };
+                    let Some(parsed) = super::parse_context_window_arg(&val) else {
+                        self.push_notice(
+                            format!("Invalid `--context` value `{val}` (examples: `32k`, `128k`, `1m`, `65536`)."),
+                            true,
+                        );
+                        return CommandAction::None;
+                    };
+                    context_window = Some(parsed);
+                }
+                "--header" | "-H" => {
+                    let val = match take_val(&mut i, inline_val, flag) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.push_notice(e, true);
+                            return CommandAction::None;
+                        }
+                    };
+                    match entropy::parse_header_entry(&val) {
+                        Ok((k, v)) => {
+                            headers.insert(k, v);
+                        }
+                        Err(e) => {
+                            self.push_notice(e, true);
+                            return CommandAction::None;
+                        }
+                    }
+                }
+                other if other.starts_with('-') => {
+                    self.push_notice(
+                        format!(
+                            "Unknown option `{other}`. Usage: `/provider add <name> <url> [model] [--wire ...] [--key-env VAR] [--context 128k] [--header \"K: V\"]`"
+                        ),
+                        true,
+                    );
+                    return CommandAction::None;
+                }
+                _ => positionals.push(tok.clone()),
+            }
+            i += 1;
+        }
+
+        if positionals.len() < 2 {
+            self.push_notice(
+                "Usage: `/provider add` (interactive form) or `/provider add <name> <url> [model] [--wire ...] [--key-env VAR] [--context 128k]`.",
+                true,
+            );
+            return CommandAction::None;
+        }
+        let name = match entropy::validate_profile_name(&positionals[0]) {
+            Ok(n) => n,
+            Err(e) => {
+                self.push_notice(e, true);
+                return CommandAction::None;
+            }
+        };
+        if self.config.profiles.contains_key(&name) {
+            self.push_notice(
+                format!("Profile `{name}` already exists. Run `/provider edit {name}` to update it."),
+                true,
+            );
+            return CommandAction::None;
+        }
+        let base_url = match entropy::validate_and_normalize_endpoint_url(&positionals[1]) {
+            Ok(u) => u,
+            Err(e) => {
+                self.push_notice(e, true);
+                return CommandAction::None;
+            }
+        };
+        if model.is_none()
+            && let Some(m) = positionals.get(2).map(|s| s.trim()).filter(|s| !s.is_empty())
+        {
+            model = Some(m.to_string());
+        }
+        let effective_wire = wire
+            .or_else(|| WireProtocol::explicit_from_endpoint_url(&base_url))
+            .filter(|&w| w != WireProtocol::OpenAiCompletions);
+        let prof = entropy::ProfileConfig {
+            base_url: Some(base_url.clone()),
+            wire: effective_wire,
+            api_key,
+            api_key_env,
+            model,
+            context_window,
+            headers,
+            ..Default::default()
+        };
+        if let Err(err) = self.save_custom_endpoint_profile(None, name.clone(), prof) {
+            self.push_notice(format!("Couldn't save profile `{name}`: {err}"), true);
+            return CommandAction::None;
+        }
+        let spec = ConnectionSpec::from_provider_target(
+            &self.config,
+            &super::ProviderTarget::Profile(name.clone()),
+        )
+        .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
+        self.connection.connecting = true;
+        self.pin_after_connect = false;
+        self.persist_after_connect = true;
+        self.persist_api_key_after_connect = false;
+        self.push_notice(
+            format!("Saved custom endpoint `{name}` ({base_url}) — connecting…"),
+            false,
+        );
+        CommandAction::Connect(spec)
+    }
+}
+
+fn split_quoted_args(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if ch == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(ch),
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err("Unterminated quote in `/provider add` arguments.".into());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    Ok(out)
 }

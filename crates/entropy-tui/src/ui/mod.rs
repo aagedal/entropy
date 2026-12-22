@@ -2,6 +2,7 @@
 //! dark/light/ANSI/NO_COLOR themes, colored diffs, rich Markdown formatting, rounded composer
 //! & modals, inline approval banner, and live context gauge.
 
+pub(crate) mod endpoint_editor;
 pub(crate) mod entropy_3d;
 pub(crate) mod format;
 mod markdown;
@@ -12,6 +13,10 @@ mod transcript;
 #[cfg(test)]
 mod tests;
 
+pub use endpoint_editor::{
+    CustomEndpointEditor, EndpointEditorOutcome, EndpointField, EndpointProbeRequest,
+    EndpointProbeState, draw_endpoint_editor,
+};
 #[cfg(test)]
 pub use theme::THEME_PRESETS;
 pub use theme::{

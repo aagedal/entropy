@@ -1065,6 +1065,10 @@ pub enum TuiEvent {
         seq: u64,
         result: Result<Vec<ModelInfo>, String>,
     },
+    EndpointProbed {
+        seq: u64,
+        result: Result<(Vec<String>, Option<u64>), String>,
+    },
     Connected {
         seq: u64,
         connection: Connection,
@@ -2018,6 +2022,7 @@ pub struct QueuedPrompt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderTarget {
     Profile(String),
+    AddCustom,
     AutoLocal,
     Preset(&'static str),
 }
@@ -2103,6 +2108,10 @@ pub enum Overlay {
         selected: usize,
         /// Inline API key entry dialog opened when selecting a provider/profile that lacks a key.
         api_key_prompt: Option<ProviderApiKeyPrompt>,
+        /// Interactive form for creating or editing a custom local/remote API endpoint profile.
+        endpoint_editor: Option<Box<crate::ui::CustomEndpointEditor>>,
+        /// Two-press `Ctrl+D` confirmation target for deleting a saved profile.
+        confirm_delete_profile: Option<String>,
     },
     Agents {
         selected: usize,
@@ -2195,6 +2204,10 @@ pub enum CommandAction {
     SendPrompt(String),
     ContinueTurn,
     RefreshModels,
+    ProbeEndpoint {
+        seq: u64,
+        request: crate::ui::EndpointProbeRequest,
+    },
     Connect(ConnectionSpec),
     ConnectAndMcpReconnect(ConnectionSpec),
     GitStatus,
@@ -2441,6 +2454,7 @@ pub struct AppState {
     pub search_cancel_gen: Arc<AtomicU64>,
     pub connect_seq: u64,
     pub models_seq: u64,
+    pub endpoint_probe_seq: u64,
     pub mcp_seq: u64,
     pub compact_seq: u64,
     /// When true, the next matching `TuiEvent::Connected` will pin the resolved connection to `.entropy/config.toml`.
@@ -2668,6 +2682,7 @@ impl AppState {
             search_cancel_gen: Arc::new(AtomicU64::new(0)),
             connect_seq: 0,
             models_seq: 0,
+            endpoint_probe_seq: 0,
             mcp_seq: 0,
             compact_seq: 0,
             pin_after_connect: false,
@@ -4949,10 +4964,203 @@ impl AppState {
             filter: String::new(),
             selected,
             api_key_prompt: None,
+            endpoint_editor: None,
+            confirm_delete_profile: None,
         });
     }
 
-    /// Builds the ordered list of switchable targets for `/provider` (profiles, local auto/servers, cloud APIs).
+    /// Opens the interactive Add Custom Endpoint modal (optionally prefilled with `initial_url`).
+    pub fn open_add_endpoint_overlay(&mut self, initial_url: Option<&str>, return_to_picker: bool) {
+        let items = self.provider_options();
+        let selected = items.iter().position(|p| p.is_active).unwrap_or(0);
+        let existing_names: Vec<String> = self.config.profiles.keys().cloned().collect();
+        let editor = match initial_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(url) => crate::ui::CustomEndpointEditor::new_with_url(
+                url,
+                existing_names,
+                return_to_picker,
+            ),
+            None => {
+                crate::ui::CustomEndpointEditor::new_empty(existing_names, return_to_picker)
+            }
+        };
+        self.overlay = Some(Overlay::Providers {
+            items,
+            filter: String::new(),
+            selected,
+            api_key_prompt: None,
+            endpoint_editor: Some(Box::new(editor)),
+            confirm_delete_profile: None,
+        });
+    }
+
+    /// Opens the Custom Endpoint editor for an existing profile, preset, or the active connection.
+    pub fn open_edit_endpoint_overlay(&mut self, target: Option<&str>, return_to_picker: bool) {
+        let items = self.provider_options();
+        let selected = items.iter().position(|p| p.is_active).unwrap_or(0);
+        let existing_names: Vec<String> = self.config.profiles.keys().cloned().collect();
+        let target_name = target
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.connection.profile.clone());
+
+        let editor = if let Some(name) = target_name {
+            if let Some(prof) = self.config.profiles.get(&name).cloned() {
+                let project_only = self.is_profile_project_only(&name);
+                crate::ui::CustomEndpointEditor::from_profile(
+                    &name,
+                    &prof,
+                    existing_names,
+                    project_only,
+                    return_to_picker,
+                )
+            } else if let Some(preset) = find_provider_preset(&name) {
+                crate::ui::CustomEndpointEditor::from_preset(
+                    preset,
+                    existing_names,
+                    return_to_picker,
+                )
+            } else {
+                self.push_notice(
+                    format!(
+                        "No saved endpoint profile named `{name}`. Run `/provider add` to create one."
+                    ),
+                    true,
+                );
+                return;
+            }
+        } else if !self.connection.base_url.trim().is_empty() && !self.connection.auto_detected {
+            crate::ui::CustomEndpointEditor::from_connection(
+                &self.connection,
+                existing_names,
+                return_to_picker,
+            )
+        } else {
+            crate::ui::CustomEndpointEditor::new_empty(existing_names, return_to_picker)
+        };
+
+        self.overlay = Some(Overlay::Providers {
+            items,
+            filter: String::new(),
+            selected,
+            api_key_prompt: None,
+            endpoint_editor: Some(Box::new(editor)),
+            confirm_delete_profile: None,
+        });
+    }
+
+    /// Returns `true` when `name` exists in `self.config.profiles` but is not defined in global
+    /// `~/.config/entropy/config.toml` (i.e. it came only from project `.entropy/config.toml`).
+    pub(crate) fn is_profile_project_only(&self, name: &str) -> bool {
+        if cfg!(test) {
+            return false;
+        }
+        let Some(path) = EntropyConfig::global_path() else {
+            return false;
+        };
+        if !path.exists() {
+            return self.config.profiles.contains_key(name);
+        }
+        EntropyConfig::load_file(&path)
+            .map(|g| !g.profiles.contains_key(name))
+            .unwrap_or(false)
+    }
+
+    /// Saves a created or edited `[profiles.<name>]` entry to `path` and updates `self.config`.
+    pub fn save_custom_endpoint_profile_to(
+        &mut self,
+        path: &Path,
+        original_name: Option<&str>,
+        name: String,
+        profile: entropy::ProfileConfig,
+    ) -> Result<(), String> {
+        mutate_global_config_file(path, |global| {
+            if let Some(orig) = original_name
+                && orig != name
+            {
+                let was_default = global.profile.as_deref() == Some(orig);
+                global.remove_profile(orig);
+                if was_default {
+                    global.profile = Some(name.clone());
+                }
+            }
+            global.upsert_profile(name.clone(), profile.clone());
+        })?;
+        self.apply_profile_mutation_in_memory(original_name, name, profile);
+        Ok(())
+    }
+
+    /// Saves a created or edited `[profiles.<name>]` entry to `~/.config/entropy/config.toml`
+    /// (skipped in unit tests unless using [`Self::save_custom_endpoint_profile_to`]) and updates
+    /// `self.config` in memory.
+    pub fn save_custom_endpoint_profile(
+        &mut self,
+        original_name: Option<&str>,
+        name: String,
+        profile: entropy::ProfileConfig,
+    ) -> Result<(), String> {
+        if !cfg!(test)
+            && let Some(path) = EntropyConfig::global_path()
+        {
+            return self.save_custom_endpoint_profile_to(&path, original_name, name, profile);
+        }
+        self.apply_profile_mutation_in_memory(original_name, name, profile);
+        Ok(())
+    }
+
+    fn apply_profile_mutation_in_memory(
+        &mut self,
+        original_name: Option<&str>,
+        name: String,
+        profile: entropy::ProfileConfig,
+    ) {
+        if let Some(orig) = original_name
+            && orig != name
+        {
+            self.config.remove_profile(orig);
+            if self.connection.profile.as_deref() == Some(orig) {
+                self.connection.profile = Some(name.clone());
+            }
+        }
+        self.config.upsert_profile(name, profile);
+    }
+
+    /// Removes `[profiles.<name>]` from `path` and updates `self.config`. Returns `Ok(false)` if
+    /// `name` was not present in `path` (e.g. defined only in project `.entropy/config.toml`).
+    pub fn delete_custom_endpoint_profile_from(
+        &mut self,
+        path: &Path,
+        name: &str,
+    ) -> Result<bool, String> {
+        let mut removed = false;
+        mutate_global_config_file(path, |global| {
+            removed = global.remove_profile(name).is_some();
+        })?;
+        if removed {
+            self.config.remove_profile(name);
+            if self.connection.profile.as_deref() == Some(name) {
+                self.connection.profile = None;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Removes `[profiles.<name>]` from `~/.config/entropy/config.toml` and `self.config`.
+    pub fn delete_custom_endpoint_profile(&mut self, name: &str) -> Result<bool, String> {
+        if !cfg!(test)
+            && let Some(path) = EntropyConfig::global_path()
+        {
+            return self.delete_custom_endpoint_profile_from(&path, name);
+        }
+        let removed = self.config.remove_profile(name).is_some();
+        if removed && self.connection.profile.as_deref() == Some(name) {
+            self.connection.profile = None;
+        }
+        Ok(removed)
+    }
+
+    /// Builds the ordered list of switchable targets for `/provider` (profiles, add custom, local auto/servers, cloud APIs).
     pub fn provider_options(&self) -> Vec<ProviderOption> {
         let mut out = Vec::new();
 
@@ -4981,9 +5189,10 @@ impl AppState {
                 || has_active_key;
             let is_local = preset.is_some_and(|p| p.is_local)
                 || (env_name.is_none()
-                    && prof.base_url.as_deref().is_some_and(|u| {
-                        u.contains("127.0.0.1") || u.contains("localhost")
-                    }));
+                    && prof
+                        .base_url
+                        .as_deref()
+                        .is_some_and(entropy::is_local_url));
             let status = if is_local {
                 "local".into()
             } else if has_key {
@@ -4991,15 +5200,23 @@ impl AppState {
             } else if let Some(env) = env_name {
                 format!("set {env}")
             } else {
-                "configured".into()
+                "custom".into()
             };
-            let detail = match (&prof.model, &prof.provider, &prof.base_url) {
+            let wire_tag = prof
+                .wire
+                .filter(|w| *w != WireProtocol::OpenAiCompletions)
+                .map(|w| w.label());
+            let base_detail = match (&prof.model, &prof.provider, &prof.base_url) {
                 (Some(m), Some(p), _) => format!("{p} · {m}"),
                 (Some(m), None, Some(u)) => format!("{m} · {u}"),
                 (Some(m), None, None) => m.clone(),
                 (None, Some(p), _) => p.clone(),
                 (None, None, Some(u)) => u.clone(),
                 (None, None, None) => "profile".into(),
+            };
+            let detail = match wire_tag {
+                Some(wt) => format!("{wt} · {base_detail}"),
+                None => base_detail,
             };
             out.push(ProviderOption {
                 target: name.clone(),
@@ -5012,6 +5229,18 @@ impl AppState {
                 is_active,
             });
         }
+
+        // 2. Built-in custom endpoint creator shortcut (local, LAN, or remote API).
+        out.push(ProviderOption {
+            target: "add".into(),
+            kind: ProviderTarget::AddCustom,
+            label: "+ Add custom endpoint…".into(),
+            category: "Custom",
+            detail: "Local, LAN, or remote OpenAI / Anthropic / Gemini API".into(),
+            status: "Ctrl+A".into(),
+            key_ready: true,
+            is_active: false,
+        });
 
         // 2. Local auto-discovery shortcut.
         let auto_active = self.connection.auto_detected && self.connection.profile.is_none();

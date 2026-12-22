@@ -251,6 +251,14 @@ pub enum WireProtocol {
 }
 
 impl WireProtocol {
+    /// All supported wire protocols in UI selection order.
+    pub const ALL: &'static [Self] = &[
+        Self::OpenAiCompletions,
+        Self::OpenAiResponses,
+        Self::AnthropicMessages,
+        Self::GoogleGenAi,
+    ];
+
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "openai-completions" | "completions" | "chat" | "chat-completions" => {
@@ -263,6 +271,15 @@ impl WireProtocol {
         }
     }
 
+    pub fn config_value(self) -> &'static str {
+        match self {
+            Self::OpenAiCompletions => "openai-completions",
+            Self::AnthropicMessages => "anthropic-messages",
+            Self::OpenAiResponses => "openai-responses",
+            Self::GoogleGenAi => "google-genai",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::OpenAiCompletions => "chat/completions",
@@ -270,6 +287,16 @@ impl WireProtocol {
             Self::OpenAiResponses => "openai/responses",
             Self::GoogleGenAi => "google/genai",
         }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&w| w == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&w| w == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 
     /// Returns the wire protocol when `url` explicitly names a protocol-specific endpoint path
@@ -1529,6 +1556,209 @@ impl ModelPricing {
     }
 }
 
+/// Validates and normalizes a user-entered custom API endpoint URL (local, LAN, or remote).
+///
+/// Supports full `http://` / `https://` URLs as well as convenient shorthands:
+/// - `:8001` or `:8001/v1` → `http://127.0.0.1:8001/v1`
+/// - `localhost:8001`, `127.0.0.1:8080`, `192.168.1.50:8080`, `mybox.local:11434` → `http://.../v1`
+/// - `api.example.com/v1` → `https://api.example.com/v1`
+///
+/// Explicit query strings (e.g. Azure `?api-version=...`) and explicit protocol endpoint suffixes
+/// (`/chat/completions`, `/messages`, `/responses`, `:streamGenerateContent`) are preserved
+/// verbatim; otherwise `/v1` is appended when the path is empty.
+pub fn validate_and_normalize_endpoint_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Endpoint URL cannot be empty.".into());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Endpoint URL must not contain whitespace or control characters.".into());
+    }
+
+    let expanded = if let Some(rest) = trimmed.strip_prefix(':') {
+        let port_str = rest.split(['/', '?']).next().unwrap_or("");
+        if port_str.parse::<u16>().ok().is_none_or(|p| p == 0) {
+            return Err(format!("Invalid local port shorthand `{trimmed}` (expected e.g. `:8001`)."));
+        }
+        format!("http://127.0.0.1{trimmed}")
+    } else if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        let authority = trimmed.split(['/', '?']).next().unwrap_or("");
+        let host_only = strip_port_from_authority(authority);
+        if host_only.is_empty() {
+            return Err("Endpoint URL is missing a hostname.".into());
+        }
+        let lower = host_only.trim_matches(['[', ']']).to_ascii_lowercase();
+        let is_ip = lower.parse::<std::net::IpAddr>().is_ok();
+        let is_local_name = matches!(lower.as_str(), "localhost" | "host.docker.internal")
+            || lower.ends_with(".local");
+        if is_ip || is_local_name {
+            format!("http://{trimmed}")
+        } else if lower.contains('.') {
+            format!("https://{trimmed}")
+        } else {
+            return Err(
+                "Include `http://` or `https://` (or use `localhost:PORT`, `:PORT`, or a domain)."
+                    .into(),
+            );
+        }
+    };
+
+    let parsed = reqwest::Url::parse(&expanded)
+        .map_err(|e| format!("Invalid endpoint URL `{trimmed}`: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "Unsupported URL scheme `{}` (expected `http://` or `https://`).",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        return Err("Endpoint URL is missing a host.".into());
+    }
+
+    let cleaned = expanded.trim_end_matches('/');
+    if cleaned.contains('?') || WireProtocol::explicit_from_endpoint_url(cleaned).is_some() {
+        Ok(cleaned.to_string())
+    } else {
+        Ok(normalize_base_url(cleaned))
+    }
+}
+
+fn strip_port_from_authority(authority: &str) -> &str {
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        if let Some(end) = after_bracket.find(']') {
+            return &authority[..=end + 1];
+        }
+        return authority;
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => host,
+        _ => authority,
+    }
+}
+
+/// Suggests a clean, unique profile name derived from an endpoint URL (e.g. `local-8001`,
+/// `lan-50-8080`, `litellm`, `my-mac`).
+pub fn suggest_profile_name_from_url<S: AsRef<str>>(
+    raw_url: &str,
+    existing: impl IntoIterator<Item = S>,
+) -> String {
+    let existing_lower: std::collections::HashSet<String> = existing
+        .into_iter()
+        .map(|s| s.as_ref().trim().to_ascii_lowercase())
+        .collect();
+
+    let base = derive_base_profile_name(raw_url);
+    if !existing_lower.contains(&base) {
+        return base;
+    }
+    for n in 2..=999 {
+        let candidate = format!("{base}-{n}");
+        if !existing_lower.contains(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}-custom")
+}
+
+fn derive_base_profile_name(raw_url: &str) -> String {
+    let normalized = validate_and_normalize_endpoint_url(raw_url)
+        .unwrap_or_else(|_| raw_url.trim().to_string());
+    let Ok(parsed) = reqwest::Url::parse(&normalized) else {
+        return "custom-api".to_string();
+    };
+    let Some(host) = parsed.host_str() else {
+        return "custom-api".to_string();
+    };
+    let lower = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+
+    let candidate = if let Some(preset) = find_provider_by_url(&normalized) {
+        format!("{}-custom", preset.id)
+    } else if is_local_url(&normalized) {
+        if lower.ends_with(".local") {
+            let stem = lower.trim_end_matches(".local");
+            match parsed.port() {
+                Some(p) => format!("{stem}-{p}"),
+                None => stem.to_string(),
+            }
+        } else {
+            match parsed.port() {
+                Some(p) => format!("local-{p}"),
+                None => "local-api".to_string(),
+            }
+        }
+    } else if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        match (ip, parsed.port()) {
+            (std::net::IpAddr::V4(v4), Some(p)) => format!("lan-{}-{p}", v4.octets()[3]),
+            (std::net::IpAddr::V4(v4), None) => format!("lan-{}", v4.octets()[3]),
+            (_, Some(p)) => format!("lan-{p}"),
+            (_, None) => "lan-api".to_string(),
+        }
+    } else {
+        let stripped = lower
+            .strip_prefix("api.")
+            .or_else(|| lower.strip_prefix("llm."))
+            .or_else(|| lower.strip_prefix("ai."))
+            .or_else(|| lower.strip_prefix("inference."))
+            .unwrap_or(&lower);
+        let parts: Vec<&str> = stripped.split('.').filter(|s| !s.is_empty()).collect();
+        let core = match parts.as_slice() {
+            [first, last]
+                if matches!(
+                    *last,
+                    "com" | "ai" | "io" | "dev" | "org" | "net" | "co" | "sh" | "xyz" | "app"
+                ) =>
+            {
+                (*first).to_string()
+            }
+            [first, second, last]
+                if matches!(
+                    *last,
+                    "com" | "ai" | "io" | "dev" | "org" | "net" | "co" | "sh" | "xyz" | "app"
+                ) =>
+            {
+                format!("{first}-{second}")
+            }
+            [first, ..] => (*first).to_string(),
+            [] => "custom-api".to_string(),
+        };
+        if let Some(p) = parsed.port() {
+            format!("{core}-{p}")
+        } else {
+            core
+        }
+    };
+
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in candidate.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if matches!(ch, '-' | '_' | '.') && !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty()
+        || matches!(
+            slug.as_str(),
+            "add" | "new" | "edit" | "delete" | "remove" | "rm"
+        )
+    {
+        "custom-api".to_string()
+    } else if slug.len() > 48 {
+        slug[..48].trim_end_matches('-').to_string()
+    } else {
+        slug
+    }
+}
+
 /// Returns `true` when `url` targets a local / loopback inference server (`localhost`,
 /// `127.0.0.1`, `[::1]`, `0.0.0.0`, `host.docker.internal`, or `*.local`).
 pub fn is_local_url(url: &str) -> bool {
@@ -2286,5 +2516,86 @@ mod tests {
             models_url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&pageSize=200"),
             "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200"
         );
+    }
+
+    #[test]
+    fn custom_endpoint_url_validation_normalization_and_name_suggestion() {
+        // Local shorthands
+        assert_eq!(
+            validate_and_normalize_endpoint_url(":8001").unwrap(),
+            "http://127.0.0.1:8001/v1"
+        );
+        assert_eq!(
+            validate_and_normalize_endpoint_url(":8001/v1/").unwrap(),
+            "http://127.0.0.1:8001/v1"
+        );
+        assert_eq!(
+            validate_and_normalize_endpoint_url("localhost:11434").unwrap(),
+            "http://localhost:11434/v1"
+        );
+        assert_eq!(
+            validate_and_normalize_endpoint_url("192.168.1.50:8080").unwrap(),
+            "http://192.168.1.50:8080/v1"
+        );
+        assert_eq!(
+            validate_and_normalize_endpoint_url("mybox.local:8080").unwrap(),
+            "http://mybox.local:8080/v1"
+        );
+
+        // Remote domains & explicit protocol / query URLs
+        assert_eq!(
+            validate_and_normalize_endpoint_url("api.example.com/v1").unwrap(),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
+            validate_and_normalize_endpoint_url("https://proxy.example.com/v1/messages").unwrap(),
+            "https://proxy.example.com/v1/messages"
+        );
+        assert_eq!(
+            validate_and_normalize_endpoint_url(
+                "https://my-azure.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"
+            )
+            .unwrap(),
+            "https://my-azure.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"
+        );
+
+        // Invalid inputs
+        assert!(validate_and_normalize_endpoint_url("").is_err());
+        assert!(validate_and_normalize_endpoint_url("http://host with space/v1").is_err());
+        assert!(validate_and_normalize_endpoint_url("ftp://example.com/v1").is_err());
+        assert!(validate_and_normalize_endpoint_url(":0").is_err());
+        assert!(validate_and_normalize_endpoint_url("not-a-url").is_err());
+
+        // Name suggestions + deduplication
+        assert_eq!(
+            suggest_profile_name_from_url("http://127.0.0.1:8001/v1", Vec::<String>::new()),
+            "local-8001"
+        );
+        assert_eq!(
+            suggest_profile_name_from_url("http://127.0.0.1:8001/v1", ["local-8001"]),
+            "local-8001-2"
+        );
+        assert_eq!(
+            suggest_profile_name_from_url("http://192.168.1.50:8080/v1", Vec::<String>::new()),
+            "lan-50-8080"
+        );
+        assert_eq!(
+            suggest_profile_name_from_url("http://studio.local:8000/v1", Vec::<String>::new()),
+            "studio-8000"
+        );
+        assert_eq!(
+            suggest_profile_name_from_url("https://litellm.acme.dev/v1", Vec::<String>::new()),
+            "litellm-acme"
+        );
+
+        // WireProtocol cycling & config values
+        assert_eq!(WireProtocol::ALL.len(), 4);
+        assert_eq!(
+            WireProtocol::OpenAiCompletions.next().prev(),
+            WireProtocol::OpenAiCompletions
+        );
+        for &w in WireProtocol::ALL {
+            assert_eq!(WireProtocol::parse(w.config_value()), Some(w));
+        }
     }
 }

@@ -191,7 +191,7 @@ pub fn collect_endpoint_direct_secrets(endpoint: &crate::engine::ModelEndpoint) 
     secrets.into_iter().collect()
 }
 
-pub(crate) fn is_auth_header_name(name: &str) -> bool {
+pub fn is_auth_header_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
