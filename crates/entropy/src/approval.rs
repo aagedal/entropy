@@ -228,7 +228,8 @@ impl ApprovalRules {
             if self.bash_command_touches_hidden_path(
                 trimmed,
                 parsed.get("cwd").and_then(Value::as_str),
-            ) {
+            ) || self.bash_command_unsandboxed_bulk_reader_with_hidden_paths(trimmed)
+            {
                 return ApprovalDecision::Ask;
             }
         }
@@ -1475,6 +1476,9 @@ impl ApprovalRules {
         }
         let (segments, _) = split_shell_segments_checked(command);
         for seg in segments {
+            if segment_has_unquoted_glob(&seg) {
+                return true;
+            }
             let tokens = shell_split_unquote_for_deny(&seg);
             let mut idx = 0usize;
             // Skip leading env assignments (`FOO=bar`).
@@ -1503,18 +1507,73 @@ impl ApprovalRules {
                         g += 1;
                     }
                 }
-                if let Some(sub) = tokens.get(g)
-                    && matches!(
-                        sub.to_ascii_lowercase().as_str(),
+                if let Some(sub) = tokens.get(g) {
+                    let sub_lower = sub.to_ascii_lowercase();
+                    if matches!(
+                        sub_lower.as_str(),
                         "grep" | "show" | "log" | "diff" | "ls-files" | "blame"
-                    )
-                {
-                    return true;
+                    ) {
+                        return true;
+                    }
+                    if sub_lower == "status"
+                        && tokens[g + 1..].iter().any(|t| {
+                            t == "-u"
+                                || t.starts_with("-u")
+                                || t == "--untracked-files"
+                                || t.starts_with("--untracked-files=")
+                                || t == "--ignored"
+                                || t.starts_with("--ignored=")
+                        })
+                    {
+                        return true;
+                    }
                 }
             }
         }
         false
     }
+}
+
+fn segment_has_unquoted_glob(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'*' | b'?' | b'[' => return true,
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 fn contains_sql_phrase(lower: &str, phrase: &str) -> bool {
@@ -2756,7 +2815,12 @@ fn has_dangerous_builtin_exec_flags(command: &str) -> bool {
                     && !t.starts_with("--")
                     && (t.contains('x') || t.contains('X')))
         }),
-        "rg" => args.iter().any(|t| t == "--pre" || t.starts_with("--pre=")),
+        "rg" => args.iter().any(|t| {
+            t == "--pre"
+                || t.starts_with("--pre=")
+                || t == "--hostname-bin"
+                || t.starts_with("--hostname-bin=")
+        }),
         "git" => {
             let mut subcmd = "";
             let mut skip_next = false;
@@ -2948,6 +3012,41 @@ fn has_dangerous_builtin_exec_flags(command: &str) -> bool {
             let flag = t.split('=').next().unwrap_or(t.as_str());
             matches!(flag, "--use-yarnrc" | "--cwd")
         }),
+        "make" | "gmake" => args.iter().any(|t| {
+            let flag = t.split('=').next().unwrap_or(t.as_str());
+            matches!(
+                flag,
+                "-f" | "--file"
+                    | "--makefile"
+                    | "-E"
+                    | "--eval"
+                    | "-C"
+                    | "--directory"
+                    | "-I"
+                    | "--include-dir"
+            ) || (t.starts_with('-')
+                && !t.starts_with("--")
+                && t[1..].chars().any(|c| matches!(c, 'f' | 'E' | 'C' | 'I')))
+                || t.split_once('=')
+                    .is_some_and(|(k, _)| matches!(k, "SHELL" | ".SHELLFLAGS" | "MAKE" | "MAKEFLAGS"))
+        }),
+        "just" => args.iter().any(|t| {
+            let flag = t.split('=').next().unwrap_or(t.as_str());
+            matches!(
+                flag,
+                "-f" | "--justfile"
+                    | "-d"
+                    | "--working-directory"
+                    | "--shell"
+                    | "--shell-arg"
+                    | "--set"
+                    | "--dotenv-filename"
+                    | "--dotenv-path"
+                    | "-E"
+            ) || (t.starts_with('-')
+                && !t.starts_with("--")
+                && t[1..].chars().any(|c| matches!(c, 'f' | 'd' | 'E')))
+        }),
         _ => false,
     }
 }
@@ -3019,6 +3118,8 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
             !args.iter().any(|t| {
                 t == "--pre"
                     || t.starts_with("--pre=")
+                    || t == "--hostname-bin"
+                    || t.starts_with("--hostname-bin=")
                     || t == "-f"
                     || t == "--file"
                     || t.starts_with("--file=")
@@ -8966,5 +9067,75 @@ mod tests {
         }
         assert!(contains_non_tmp_recursive_rm("a+=1 rm -rf ./build"));
         assert!(contains_non_tmp_recursive_rm("{fd}>/dev/null rm -rf ./build"));
+    }
+
+    #[test]
+    fn rg_hostname_bin_make_just_flags_and_hidden_path_globs_require_approval() {
+        let rules = ApprovalRules::default();
+        for cmd in [
+            "rg --hostname-bin ./evil --hyperlink-format=default .",
+            "rg --hostname-bin=./evil --hyperlink-format=default .",
+        ] {
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            assert_eq!(
+                rules.evaluate("bash", &args, ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected Ask for `{cmd}`"
+            );
+        }
+
+        let make_prefixes = vec!["make test".to_string(), "just check".to_string()];
+        for cmd in [
+            "make test --eval='$(shell id)'",
+            "make test -f evil.mk",
+            "make test SHELL=/tmp/evil",
+            "just check --shell /bin/sh",
+            "just check -f evil.just",
+        ] {
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            assert_eq!(
+                rules.evaluate(
+                    "bash",
+                    &args,
+                    ApprovalPolicy::Commands,
+                    None,
+                    &make_prefixes,
+                    &[],
+                    false
+                ),
+                ApprovalDecision::Ask,
+                "expected Ask for prefix escalation `{cmd}`"
+            );
+        }
+
+        let hidden_rules = ApprovalRules {
+            hidden_paths: vec![".env".into(), "secrets/".into()],
+            ask_on_recursive_rm: true,
+            ..Default::default()
+        };
+        for cmd in [
+            "file .en?",
+            "wc -c .en[v]",
+            "stat .en*",
+            "git status --ignored",
+            "git status -uall",
+        ] {
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            assert_eq!(
+                hidden_rules.evaluate("bash", &args, ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected Ask for unsandboxed glob/status `{cmd}` with hidden_paths"
+            );
+        }
+        // Minimal mode (`ApprovalPolicy::Never` + `ask_on_recursive_rm`) must also guard unsandboxed
+        // bulk readers and globs when `hidden_paths` is configured.
+        for cmd in ["rg .", "cat .en?"] {
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            assert_eq!(
+                hidden_rules.evaluate("bash", &args, ApprovalPolicy::Never, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected Ask in minimal mode for `{cmd}` with hidden_paths"
+            );
+        }
     }
 }

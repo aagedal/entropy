@@ -125,14 +125,7 @@ const MAX_WORKTREE_INCLUDE_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 /// - Verifies candidates with `git check-ignore --stdin -z` so only truly gitignored files are
 ///   synced (preventing untracked non-ignored files from leaking into worktree patches).
 /// - Caps file count, single-file size, and total copied bytes to avoid hangs or disk bloat.
-pub(crate) fn sync_worktree_includes_sync(repo_root: &Path, worktree_root: &Path) -> usize {
-    sync_worktree_includes_sync_with_rules(
-        repo_root,
-        worktree_root,
-        &crate::path_rules::PathBoundaryRules::default(),
-    )
-}
-
+/// - Skips any paths matched by `path_rules.hidden_paths`.
 pub(crate) fn sync_worktree_includes_sync_with_rules(
     repo_root: &Path,
     worktree_root: &Path,
@@ -939,16 +932,48 @@ pub async fn create_or_attach_session_worktree(
     repo_dir: &Path,
     name: Option<&str>,
 ) -> anyhow::Result<SessionWorktreeInfo> {
+    create_or_attach_session_worktree_with_rules(
+        repo_dir,
+        name,
+        &crate::path_rules::PathBoundaryRules::default(),
+    )
+    .await
+}
+
+/// Variant of [`create_or_attach_session_worktree`] that filters `.worktreeinclude` synced files
+/// through `path_rules.hidden_paths`.
+pub async fn create_or_attach_session_worktree_with_rules(
+    repo_dir: &Path,
+    name: Option<&str>,
+    path_rules: &crate::path_rules::PathBoundaryRules,
+) -> anyhow::Result<SessionWorktreeInfo> {
     let base_root = directories::BaseDirs::new()
         .map(|b| b.data_local_dir().join("entropy").join("worktrees"))
         .unwrap_or_else(|| std::env::temp_dir().join("entropy-worktrees"));
-    create_or_attach_session_worktree_under(repo_dir, &base_root, name).await
+    create_or_attach_session_worktree_under_with_rules(repo_dir, &base_root, name, path_rules)
+        .await
 }
 
+#[cfg(test)]
 pub(crate) async fn create_or_attach_session_worktree_under(
     repo_dir: &Path,
     base_root: &Path,
     name: Option<&str>,
+) -> anyhow::Result<SessionWorktreeInfo> {
+    create_or_attach_session_worktree_under_with_rules(
+        repo_dir,
+        base_root,
+        name,
+        &crate::path_rules::PathBoundaryRules::default(),
+    )
+    .await
+}
+
+pub(crate) async fn create_or_attach_session_worktree_under_with_rules(
+    repo_dir: &Path,
+    base_root: &Path,
+    name: Option<&str>,
+    path_rules: &crate::path_rules::PathBoundaryRules,
 ) -> anyhow::Result<SessionWorktreeInfo> {
     let top = run_cmd(
         "git",
@@ -1153,7 +1178,11 @@ pub(crate) async fn create_or_attach_session_worktree_under(
     {
         let rr = repo_root.clone();
         let wt = wt_dir.clone();
-        let _ = tokio::task::spawn_blocking(move || sync_worktree_includes_sync(&rr, &wt)).await;
+        let rules = path_rules.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            sync_worktree_includes_sync_with_rules(&rr, &wt, &rules)
+        })
+        .await;
     }
 
     let workspace_path = if rel_subdir.as_os_str().is_empty() {
