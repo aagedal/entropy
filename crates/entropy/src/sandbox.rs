@@ -698,23 +698,38 @@ fn sbpl_escape(path: &Path) -> String {
     out
 }
 
-/// Escapes a POSIX ERE string for inclusion inside a macOS Seatbelt raw regex literal `#"..."`.
+/// Formats a POSIX ERE string as a macOS Seatbelt `(regex ...)` operand.
 ///
-/// Unlike normal SBPL string literals (`"..."`), Seatbelt's `#"..."` regex literals pass
-/// backslashes directly to the regex engine (`\.` matches a literal dot, whereas `\\.` matches
-/// a literal backslash followed by any character). This helper preserves ERE backslashes while
-/// escaping `"` and stripping control characters so untrusted workspace paths cannot break out
-/// of the `#"..."` literal.
-fn sbpl_regex_literal_escape(regex: &str) -> String {
-    let mut out = String::with_capacity(regex.len());
-    for ch in regex.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            c if c.is_control() => {}
-            c => out.push(c),
+/// Prefers Seatbelt's `#"..."` raw regex literal (which passes backslashes directly to the regex
+/// engine so `\.` matches a literal dot) whenever the regex contains no `"`. Because macOS
+/// `/usr/bin/sandbox-exec` does **not** recognize `\"` inside `#"..."` raw literals, any regex
+/// containing `"` falls back to a standard SBPL `"..."` string literal with `\` and `"` escaped.
+/// Control characters are always stripped.
+fn sbpl_regex_expr(regex: &str) -> String {
+    if !regex.contains('"') {
+        let mut out = String::with_capacity(regex.len() + 3);
+        out.push_str("#\"");
+        for ch in regex.chars() {
+            if !ch.is_control() {
+                out.push(ch);
+            }
         }
+        out.push('"');
+        out
+    } else {
+        let mut out = String::with_capacity(regex.len() + 8);
+        out.push('"');
+        for ch in regex.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                c if c.is_control() => {}
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
     }
-    out
 }
 
 /// Expands a configured `sandbox_writable_paths` entry (`~/...`, absolute, or workspace-relative).
@@ -1302,8 +1317,13 @@ fn sensitive_targets_with_env(
             let raw = home.join(rel);
             push_unique(&mut out, raw.clone());
             push_unique(&mut out, canon_home.join(rel));
-            if let Ok(canon) = std::fs::canonicalize(&raw) {
-                push_unique(&mut out, canon);
+            let resolved = resolve_best_effort(&raw);
+            if !is_system_denylisted_path(&raw, &resolved)
+                && !path_eq_fs(&resolved, home)
+                && !path_eq_fs(&resolved, canon_home)
+                && !path_starts_with_fs(canon_home, &resolved)
+            {
+                push_unique(&mut out, resolved);
             }
         }
     }
@@ -1429,10 +1449,10 @@ fn build_macos_seatbelt_profile_inner(
         let esc = sbpl_escape(target);
         let target_posix = target.to_string_lossy().replace('\\', "/");
         let ci_re = crate::path_rules::seatbelt_abs_subpath_ci_regex(&target_posix);
-        let esc_re = sbpl_regex_literal_escape(&ci_re);
+        let re_expr = sbpl_regex_expr(&ci_re);
         rules.push_str(&format!(
-            "(deny file-read* (subpath \"{esc}\") (literal \"{esc}\") (regex #\"{esc_re}\"))\n\
-             (deny file-write* (subpath \"{esc}\") (literal \"{esc}\") (regex #\"{esc_re}\"))\n"
+            "(deny file-read* (subpath \"{esc}\") (literal \"{esc}\") (regex {re_expr}))\n\
+             (deny file-write* (subpath \"{esc}\") (literal \"{esc}\") (regex {re_expr}))\n"
         ));
     }
     if !path_rules.is_empty() {
@@ -1456,7 +1476,12 @@ fn build_macos_seatbelt_profile_inner(
             if segs.len() > 1 {
                 for seg in &segs[..segs.len() - 1] {
                     if *seg == "**" {
-                        break;
+                        has_wild = true;
+                        if !prefix.is_empty() {
+                            prefix.push('/');
+                        }
+                        prefix.push_str(seg);
+                        continue;
                     }
                     if seg.contains('*') || seg.contains('?') {
                         has_wild = true;
@@ -1475,26 +1500,26 @@ fn build_macos_seatbelt_profile_inner(
         }
         for ancestor in protected_ancestors {
             let re = crate::path_rules::seatbelt_exact_ci_regex(ws_posix, &ancestor);
-            let esc_re = sbpl_regex_literal_escape(&re);
-            rules.push_str(&format!("(deny file-write-unlink (regex #\"{esc_re}\"))\n"));
+            let re_expr = sbpl_regex_expr(&re);
+            rules.push_str(&format!("(deny file-write-unlink (regex {re_expr}))\n"));
         }
         for ancestor in protected_glob_ancestors {
             let re = crate::path_rules::seatbelt_glob_exact_ci_regex(ws_posix, &ancestor);
-            let esc_re = sbpl_regex_literal_escape(&re);
-            rules.push_str(&format!("(deny file-write-unlink (regex #\"{esc_re}\"))\n"));
+            let re_expr = sbpl_regex_expr(&re);
+            rules.push_str(&format!("(deny file-write-unlink (regex {re_expr}))\n"));
         }
         for rule in &path_rules.hidden_paths {
             if let Some(re) = crate::path_rules::seatbelt_regex_for_rule(ws_posix, rule) {
-                let esc_re = sbpl_regex_literal_escape(&re);
+                let re_expr = sbpl_regex_expr(&re);
                 rules.push_str(&format!(
-                    "(deny file-read* file-write* (regex #\"{esc_re}\"))\n"
+                    "(deny file-read* file-write* (regex {re_expr}))\n"
                 ));
             }
         }
         for rule in &path_rules.write_protected_paths {
             if let Some(re) = crate::path_rules::seatbelt_regex_for_rule(ws_posix, rule) {
-                let esc_re = sbpl_regex_literal_escape(&re);
-                rules.push_str(&format!("(deny file-write* (regex #\"{esc_re}\"))\n"));
+                let re_expr = sbpl_regex_expr(&re);
+                rules.push_str(&format!("(deny file-write* (regex {re_expr}))\n"));
             }
         }
     }
@@ -4509,5 +4534,77 @@ mod tests {
             wild_sbpl.contains("[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]\\.[tT][oO][mM][lL]"),
             "expected case-insensitive sensitive cache credential regex in SBPL:\n{wild_sbpl}"
         );
+
+        // Rules with `**` before a concrete directory must still emit `file-write-unlink`
+        // protection for that descendant directory (preventing directory-rename bypasses).
+        let deep_rules = crate::path_rules::PathBoundaryRules::new(
+            vec!["**/secrets/key.pem".into()],
+            vec![],
+        );
+        let deep_sbpl = build_macos_seatbelt_profile_inner(
+            &ws,
+            None,
+            &tmp,
+            false,
+            &[],
+            &[],
+            &deep_rules,
+        );
+        assert!(
+            deep_sbpl.contains("(deny file-write-unlink (regex #\"^/")
+                && deep_sbpl.contains("(.*/)?[sS][eE][cC][rR][eE][tT][sS]$\"))"),
+            "expected `**/secrets` ancestor unlink guard in SBPL:\n{deep_sbpl}"
+        );
+
+        // Paths or rules containing `"` must fall back from `#"..."` raw regex literals to
+        // standard escaped SBPL string literals `"..."` because macOS `sandbox-exec` does not
+        // unescape `\"` inside `#"..."`.
+        let quoted_ws = PathBuf::from("/tmp/ws\"quoted");
+        let quoted_sbpl = build_macos_seatbelt_profile_inner(
+            &quoted_ws,
+            None,
+            &tmp,
+            false,
+            &[],
+            &[],
+            &rules,
+        );
+        assert!(
+            !quoted_sbpl.contains("#\"^/"),
+            "regex containing `\"` must not use raw `#\"...\"` literal:\n{quoted_sbpl}"
+        );
+        assert!(
+            quoted_sbpl.contains("(regex \"^/")
+                && quoted_sbpl.contains("\\\"[qQ][uU][oO][tT][eE][dD]"),
+            "expected escaped standard SBPL regex literal for quoted workspace:\n{quoted_sbpl}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sensitive_targets_resolve_nonexistent_credentials_under_symlinked_cargo_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-sandbox-symlink-cargo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let fake_home = base.join("home");
+        let real_cargo = base.join("real-cargo");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&real_cargo).unwrap();
+        std::os::unix::fs::symlink(&real_cargo, fake_home.join(".cargo")).unwrap();
+
+        let targets = sensitive_targets_with_env(Some(&fake_home), None, |_| None);
+        let expected = resolve_best_effort(&real_cargo).join("credentials.toml");
+        assert!(
+            targets.contains(&expected),
+            "expected non-existent credentials.toml under symlinked ~/.cargo to resolve to {} in {targets:?}",
+            expected.display()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

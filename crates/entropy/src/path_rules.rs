@@ -148,8 +148,11 @@ impl PathBoundaryRules {
                             return true;
                         }
                     } else if let Some(prefix) = norm.strip_suffix("/**") {
-                        let as_dir = format!("{prefix}/");
-                        if path_matches_rule(&rel_posix, &as_dir) {
+                        let rel_trimmed = rel_posix.trim_matches('/');
+                        if !rel_trimmed.is_empty()
+                            && (glob_match_ci(prefix, rel_trimmed)
+                                || glob_match_ci(norm, rel_trimmed))
+                        {
                             return true;
                         }
                     }
@@ -608,5 +611,18 @@ mod tests {
         assert!(!path_matches_rule("a\0b", "a\0b"));
         assert!(!path_matches_rule("a\nb", "a\nb"));
         assert!(!path_matches_rule("a\tb", "a\tb"));
+    }
+
+    #[test]
+    fn is_hidden_dir_keeps_root_anchored_globstar_rules_anchored() {
+        let root = PathBuf::from("/workspace");
+        let rules = PathBoundaryRules::new(vec!["secrets/**".into()], vec![]);
+        let roots = std::slice::from_ref(&root);
+        assert!(rules.is_hidden_dir(&root.join("secrets"), roots));
+        assert!(rules.is_hidden_dir(&root.join("secrets/nested"), roots));
+        assert!(
+            !rules.is_hidden_dir(&root.join("nested/secrets"), roots),
+            "root-anchored `secrets/**` must not prune `nested/secrets`"
+        );
     }
 }

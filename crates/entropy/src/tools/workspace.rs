@@ -606,6 +606,30 @@ impl PathResolver {
         if !candidate_real.starts_with(self.main()) {
             return None;
         }
+        if !self.path_rules.is_empty() {
+            let roots = self.roots();
+            let lexical = crate::path_rules::lexical_normalize(&candidate);
+            if self
+                .path_rules
+                .matching_hidden_rule(&candidate_real, &roots)
+                .is_some()
+                || self.path_rules.matching_hidden_rule(&lexical, &roots).is_some()
+            {
+                return None;
+            }
+            if access == Access::Write
+                && (self
+                    .path_rules
+                    .matching_write_protected_rule(&candidate_real, &roots)
+                    .is_some()
+                    || self
+                        .path_rules
+                        .matching_write_protected_rule(&lexical, &roots)
+                        .is_some())
+            {
+                return None;
+            }
+        }
         Some(self.show(&candidate_real))
     }
 
