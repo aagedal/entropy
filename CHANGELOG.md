@@ -2,6 +2,12 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [0.16.1] - 2026-12-22
+
+### Built-In Custom API Endpoints (Local, LAN & Remote)
+- **Interactive Custom Endpoint Creator & Editor in `/provider`**: Added a built-in `+ Add custom endpoint…` row and `Ctrl+A` shortcut inside `Opt+P` / `Alt+P` (`/provider`), plus `Ctrl+E` to edit existing `[profiles.<name>]` entries (preserving untouched advanced TOML fields and supporting profile renames) or fork built-in presets, and two-press `Ctrl+D` deletion. Supports local/LAN shorthands (`:8001`, `localhost:8001`, `192.168.1.50:8080`, `*.local`) and remote HTTPS URLs with live normalized endpoint preview, automatic wire-protocol inference (`chat/completions`, `openai/responses`, `anthropic/messages`, `google/genai`), 3-way auth selection (`None`, `Env var` with live shell detection, or `API key` saved to `0600` config), optional model/context/custom headers (with masked secrets and `Ctrl+R` toggle), and live non-blocking `Ctrl+T` `/models` connection testing.
+- **Slash commands & CLI profile management**: Added `/provider add [name] [url] [model] [--wire ...] [--key-env VAR] [--context ...] [--header "K: V"]`, `/provider edit [name]` (also pre-fills from an active ad-hoc `/connect <url>` or `--url` session), and `/provider delete <name>` with `/` autocomplete and quote-aware secret redaction in composer history/undo stacks; added CLI flags `--wire`, `--api-key-env`, `--header`, `--save-profile <NAME>`, `--list-profiles`, and `--remove-profile <NAME>` (with `--output jsonl` support) alongside core validation and normalization helpers in `crates/entropy`.
+
 ## [0.16.0] - 2026-12-22
 
 ### Expanded Cloud Providers, Custom HTTP Headers & Wire Architecture

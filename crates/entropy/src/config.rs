@@ -41,6 +41,89 @@ fn redacted_opt(val: &Option<String>) -> &'static str {
     }
 }
 
+const RESERVED_PROFILE_NAMES: &[&str] = &["add", "new", "edit", "delete", "remove", "rm"];
+
+/// Validates a custom endpoint / profile name for `[profiles.<name>]` in `config.toml`.
+pub fn validate_profile_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Endpoint name cannot be empty.".into());
+    }
+    if trimmed.len() > 64 {
+        return Err("Endpoint name must be at most 64 characters.".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if RESERVED_PROFILE_NAMES.contains(&lower.as_str()) {
+        return Err(format!(
+            "`{trimmed}` is a reserved `/provider` action name; choose another name."
+        ));
+    }
+    let mut chars = trimmed.chars();
+    let first = chars.next().unwrap();
+    if !first.is_ascii_alphanumeric() {
+        return Err("Endpoint name must start with a letter or digit.".into());
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        return Err(
+            "Endpoint name may only contain ASCII letters, digits, `-`, `_`, and `.`.".into(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Parses a single HTTP header entry (`Name: Value` or `Name=Value`).
+pub fn parse_header_entry(raw: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Header entry cannot be empty.".into());
+    }
+    let (name_raw, val_raw) = trimmed
+        .split_once(':')
+        .or_else(|| trimmed.split_once('='))
+        .ok_or_else(|| {
+            format!("Invalid header `{trimmed}` (expected `Header-Name: value`).")
+        })?;
+    let name = name_raw.trim();
+    let val = val_raw.trim();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("Invalid HTTP header name `{name}`."));
+    }
+    if val.is_empty() {
+        return Err(format!("Header `{name}` value cannot be empty."));
+    }
+    if val.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+        return Err(format!("Header `{name}` value contains invalid control characters."));
+    }
+    Ok((name.to_string(), val.to_string()))
+}
+
+/// Parses semicolon- or newline-separated custom HTTP headers (`Name: Value; Name2: Value2`).
+pub fn parse_headers_spec(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for segment in raw.split([';', '\n']) {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let (k, v) = parse_header_entry(seg)?;
+        out.insert(k, v);
+    }
+    Ok(out)
+}
+
+/// Formats a header map as a compact single-line `Name: Value; Name2: Value2` string.
+pub fn format_headers_spec(headers: &BTreeMap<String, String>) -> String {
+    headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// A named model/provider profile (`[profiles.<name>]` in `config.toml`).
 ///
 /// Profiles make it effortless to keep local servers and cloud APIs side by side and switch
@@ -2973,6 +3056,20 @@ impl EntropyConfig {
         )
     }
 
+    /// Inserts or replaces `[profiles.<name>]` in this config.
+    pub fn upsert_profile(&mut self, name: String, profile: ProfileConfig) {
+        self.profiles.insert(name, profile);
+    }
+
+    /// Removes `[profiles.<name>]` from this config, clearing `self.profile` if it pointed to it.
+    pub fn remove_profile(&mut self, name: &str) -> Option<ProfileConfig> {
+        let removed = self.profiles.remove(name);
+        if removed.is_some() && self.profile.as_deref() == Some(name) {
+            self.profile = None;
+        }
+        removed
+    }
+
     fn apply_top_level_refinements(&self, out: &mut ResolvedEndpointConfig) {
         if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             out.model = Some(m.to_string());
@@ -4603,5 +4700,47 @@ profile = "fast_model"
             "switching provider must clear prior profile headers: {:?}",
             switched.request_overrides.headers
         );
+    }
+
+    #[test]
+    fn custom_profile_validation_headers_and_upsert_remove() {
+        assert_eq!(validate_profile_name("my-vllm_1.0").unwrap(), "my-vllm_1.0");
+        assert_eq!(validate_profile_name("local").unwrap(), "local");
+        assert!(validate_profile_name("").is_err());
+        assert!(validate_profile_name("add").is_err());
+        assert!(validate_profile_name("delete").is_err());
+        assert!(validate_profile_name("-bad").is_err());
+        assert!(validate_profile_name("has space").is_err());
+
+        let hdrs = parse_headers_spec("X-Title: Entropy; OpenAI-Organization=org_123").unwrap();
+        assert_eq!(hdrs.get("X-Title").map(String::as_str), Some("Entropy"));
+        assert_eq!(
+            hdrs.get("OpenAI-Organization").map(String::as_str),
+            Some("org_123")
+        );
+        assert_eq!(
+            format_headers_spec(&hdrs),
+            "OpenAI-Organization: org_123; X-Title: Entropy"
+        );
+        assert!(parse_header_entry("MalformedHeader").is_err());
+        assert!(parse_header_entry("X-Test: ").is_err());
+        assert!(parse_header_entry("X-Test: bad\r\nvalue").is_err());
+
+        let mut cfg = EntropyConfig {
+            profile: Some("my-vllm".into()),
+            ..Default::default()
+        };
+        cfg.upsert_profile(
+            "my-vllm".into(),
+            ProfileConfig {
+                base_url: Some("http://127.0.0.1:8001/v1".into()),
+                model: Some("qwen3-coder".into()),
+                ..Default::default()
+            },
+        );
+        assert!(cfg.profiles.contains_key("my-vllm"));
+        assert!(cfg.remove_profile("my-vllm").is_some());
+        assert!(!cfg.profiles.contains_key("my-vllm"));
+        assert!(cfg.profile.is_none());
     }
 }

@@ -66,6 +66,47 @@ impl ConnectionSpec {
         self
     }
 
+    /// Applies an explicit CLI/env `--wire` protocol override on top of config/profile resolution.
+    pub fn with_wire_override(mut self, wire: Option<WireProtocol>) -> Self {
+        if let Some(wire) = wire {
+            self.wire = Some(wire);
+        }
+        self
+    }
+
+    /// Applies an explicit CLI/env `--api-key-env` override (resolving it when no explicit
+    /// `--api-key` was passed).
+    pub fn with_api_key_env_override(
+        mut self,
+        api_key_env: Option<String>,
+        has_explicit_api_key: bool,
+    ) -> Self {
+        if let Some(env_name) = api_key_env
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            self.api_key_env = Some(env_name.clone());
+            if !has_explicit_api_key {
+                self.api_key = std::env::var(&env_name)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty());
+            }
+        }
+        self
+    }
+
+    /// Merges explicit CLI `--header` entries into outgoing request overrides.
+    pub fn with_header_overrides(
+        mut self,
+        headers: std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        for (k, v) in headers {
+            self.request_overrides.headers.insert(k, v);
+        }
+        self
+    }
+
     /// Builds a [`ConnectionSpec`] from CLI overrides, environment variables, and merged config.
     #[allow(clippy::too_many_arguments)]
     pub fn from_cli_and_config(
@@ -255,7 +296,8 @@ impl ConnectionSpec {
                 spec.profile = Some(name.clone());
                 spec
             }
-            crate::state::ProviderTarget::AutoLocal => Self {
+            crate::state::ProviderTarget::AutoLocal
+            | crate::state::ProviderTarget::AddCustom => Self {
                 first_step_effort: config.first_step_effort,
                 reasoning_summary: config.reasoning_summary,
                 cache_warming: config.cache_warming,

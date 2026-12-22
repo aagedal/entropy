@@ -935,6 +935,26 @@ fn handle_overlay_key(
                 state.overlay = Some(overlay);
                 return LoopEffect::None;
             }
+            Overlay::Providers {
+                endpoint_editor, ..
+            } if endpoint_editor.is_some() => {
+                let return_to_picker = endpoint_editor
+                    .as_ref()
+                    .is_some_and(|e| e.return_to_picker);
+                *endpoint_editor = None;
+                if return_to_picker {
+                    state.overlay = Some(overlay);
+                }
+                return LoopEffect::None;
+            }
+            Overlay::Providers {
+                confirm_delete_profile,
+                ..
+            } if confirm_delete_profile.is_some() => {
+                *confirm_delete_profile = None;
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
             Overlay::Providers { api_key_prompt, .. } if api_key_prompt.is_some() => {
                 *api_key_prompt = None;
                 state.overlay = Some(overlay);
@@ -2300,8 +2320,73 @@ fn handle_overlay_key(
             filter,
             selected,
             api_key_prompt,
+            endpoint_editor,
+            confirm_delete_profile,
         } => {
-            if let Some(prompt) = api_key_prompt.as_mut() {
+            if let Some(editor) = endpoint_editor.as_mut() {
+                match editor.handle_key(key) {
+                    crate::ui::EndpointEditorOutcome::Continue => {}
+                    crate::ui::EndpointEditorOutcome::Cancel { return_to_picker } => {
+                        *endpoint_editor = None;
+                        if return_to_picker {
+                            *items = state.provider_options();
+                            state.overlay = Some(overlay);
+                        }
+                        return LoopEffect::None;
+                    }
+                    crate::ui::EndpointEditorOutcome::TestConnection(req) => {
+                        state.endpoint_probe_seq = state.endpoint_probe_seq.wrapping_add(1);
+                        let seq = state.endpoint_probe_seq;
+                        editor.probe = crate::ui::EndpointProbeState::Probing { seq };
+                        state.overlay = Some(overlay);
+                        return dispatch_action(
+                            state,
+                            CommandAction::ProbeEndpoint { seq, request: req },
+                            tx,
+                        );
+                    }
+                    crate::ui::EndpointEditorOutcome::Save {
+                        original_name,
+                        name,
+                        profile,
+                    } => {
+                        let action_verb = if original_name.is_some() {
+                            "Updated"
+                        } else {
+                            "Added"
+                        };
+                        match state.save_custom_endpoint_profile(
+                            original_name.as_deref(),
+                            name.clone(),
+                            *profile,
+                        ) {
+                            Ok(()) => {
+                                let spec = ConnectionSpec::from_provider_target(
+                                    &state.config,
+                                    &crate::state::ProviderTarget::Profile(name.clone()),
+                                )
+                                .with_stream_idle_timeout_override(
+                                    state.cli_overrides.stream_idle_timeout_secs,
+                                );
+                                state.connection.connecting = true;
+                                state.pin_after_connect = false;
+                                state.persist_after_connect = true;
+                                state.persist_api_key_after_connect = false;
+                                state.push_notice(
+                                    format!(
+                                        "{action_verb} custom endpoint profile `{name}` — connecting…"
+                                    ),
+                                    false,
+                                );
+                                return dispatch_action(state, CommandAction::Connect(spec), tx);
+                            }
+                            Err(err) => {
+                                editor.error = Some(format!("Couldn't save config: {err}"));
+                            }
+                        }
+                    }
+                }
+            } else if let Some(prompt) = api_key_prompt.as_mut() {
                 if is_ctrl_shortcut(key.modifiers) {
                     match key.code {
                         KeyCode::Char('u') => {
@@ -2374,6 +2459,11 @@ fn handle_overlay_key(
                     _ => {}
                 }
                 let filtered_len = filtered_providers(items, filter).len();
+                let is_ctrl_d = is_ctrl_shortcut(key.modifiers)
+                    && matches!(key.code, KeyCode::Char('d'));
+                if !is_ctrl_d {
+                    *confirm_delete_profile = None;
+                }
                 if is_ctrl_shortcut(key.modifiers) {
                     match key.code {
                         KeyCode::Char('p') => {
@@ -2390,12 +2480,107 @@ fn handle_overlay_key(
                             pop_filter_word(filter);
                             *selected = 0;
                         }
+                        KeyCode::Char('a') => {
+                            let existing_names: Vec<String> =
+                                state.config.profiles.keys().cloned().collect();
+                            *endpoint_editor = Some(Box::new(
+                                crate::ui::CustomEndpointEditor::new_empty(existing_names, true),
+                            ));
+                        }
+                        KeyCode::Char('e') => {
+                            let chosen = filtered_providers(items, filter)
+                                .get((*selected).min(filtered_len.saturating_sub(1)))
+                                .map(|p| (*p).clone());
+                            if let Some(opt) = chosen {
+                                let existing_names: Vec<String> =
+                                    state.config.profiles.keys().cloned().collect();
+                                match opt.kind {
+                                    crate::state::ProviderTarget::Profile(name) => {
+                                        if let Some(prof) =
+                                            state.config.profiles.get(&name).cloned()
+                                        {
+                                            let project_only =
+                                                state.is_profile_project_only(&name);
+                                            *endpoint_editor = Some(Box::new(
+                                                crate::ui::CustomEndpointEditor::from_profile(
+                                                    &name,
+                                                    &prof,
+                                                    existing_names,
+                                                    project_only,
+                                                    true,
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                    crate::state::ProviderTarget::Preset(id) => {
+                                        if let Some(preset) = entropy::find_provider_preset(id) {
+                                            *endpoint_editor = Some(Box::new(
+                                                crate::ui::CustomEndpointEditor::from_preset(
+                                                    preset,
+                                                    existing_names,
+                                                    true,
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                    crate::state::ProviderTarget::AddCustom
+                                    | crate::state::ProviderTarget::AutoLocal => {
+                                        *endpoint_editor = Some(Box::new(
+                                            crate::ui::CustomEndpointEditor::new_empty(
+                                                existing_names,
+                                                true,
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::Char('d') => {
+                            let chosen = filtered_providers(items, filter)
+                                .get((*selected).min(filtered_len.saturating_sub(1)))
+                                .map(|p| (*p).clone());
+                            if let Some(opt) = chosen
+                                && let crate::state::ProviderTarget::Profile(name) = opt.kind
+                            {
+                                if confirm_delete_profile.as_deref() == Some(name.as_str()) {
+                                    *confirm_delete_profile = None;
+                                    match state.delete_custom_endpoint_profile(&name) {
+                                        Ok(true) => {
+                                            *items = state.provider_options();
+                                            let new_len = filtered_providers(items, filter).len();
+                                            if *selected >= new_len {
+                                                *selected = new_len.saturating_sub(1);
+                                            }
+                                            state.set_toast(format!(
+                                                "Deleted endpoint profile `{name}`."
+                                            ));
+                                        }
+                                        Ok(false) => {
+                                            state.set_toast(format!(
+                                                "`{name}` is defined in .entropy/config.toml (edit it there)."
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            state.set_toast(format!(
+                                                "Couldn't delete `{name}`: {err}"
+                                            ));
+                                        }
+                                    }
+                                } else {
+                                    *confirm_delete_profile = Some(name);
+                                }
+                            }
+                        }
                         KeyCode::Char('k') => {
                             let chosen = filtered_providers(items, filter)
                                 .get((*selected).min(filtered_len.saturating_sub(1)))
                                 .map(|p| (*p).clone());
                             if let Some(opt) = chosen
-                                && !matches!(opt.kind, crate::state::ProviderTarget::AutoLocal)
+                                && !matches!(
+                                    opt.kind,
+                                    crate::state::ProviderTarget::AutoLocal
+                                        | crate::state::ProviderTarget::AddCustom
+                                )
                                 && opt.category != "Local"
                             {
                                 let spec = ConnectionSpec::from_provider_target(
@@ -2417,7 +2602,11 @@ fn handle_overlay_key(
                                 .get((*selected).min(filtered_len.saturating_sub(1)))
                                 .map(|p| (*p).clone());
                             if let Some(opt) = chosen {
-                                if matches!(opt.kind, crate::state::ProviderTarget::AutoLocal) {
+                                if matches!(
+                                    opt.kind,
+                                    crate::state::ProviderTarget::AutoLocal
+                                        | crate::state::ProviderTarget::AddCustom
+                                ) {
                                     state.push_notice(
                                         "Auto-detect local servers cannot be pinned directly — pick a specific server preset or connect first and run `/config project`.",
                                         true,
@@ -2477,35 +2666,58 @@ fn handle_overlay_key(
                                 .get((*selected).min(filtered_len.saturating_sub(1)))
                                 .map(|p| (*p).clone());
                             if let Some(opt) = chosen {
-                                let mut spec =
-                                    ConnectionSpec::from_provider_target(&state.config, &opt.kind)
-                                        .with_stream_idle_timeout_override(
-                                            state.cli_overrides.stream_idle_timeout_secs,
-                                        );
-                                if spec.api_key.as_deref().is_none_or(|k| k.trim().is_empty())
-                                    && opt.is_active
-                                    && !state.connection.api_key.trim().is_empty()
-                                {
-                                    spec.api_key = Some(state.connection.api_key.clone());
-                                }
-                                let missing_key = !opt.key_ready
-                                    && spec.api_key.as_deref().is_none_or(|k| k.trim().is_empty());
-                                if missing_key {
-                                    *api_key_prompt = Some(crate::state::ProviderApiKeyPrompt {
-                                        env_var: spec.api_key_env,
-                                        option: opt,
-                                        input: String::new(),
-                                        save_to_global: false,
-                                        reveal: false,
-                                        error: None,
-                                    });
+                                if matches!(opt.kind, crate::state::ProviderTarget::AddCustom) {
+                                    let existing_names: Vec<String> =
+                                        state.config.profiles.keys().cloned().collect();
+                                    *endpoint_editor = Some(Box::new(
+                                        crate::ui::CustomEndpointEditor::new_empty(
+                                            existing_names,
+                                            true,
+                                        ),
+                                    ));
                                 } else {
-                                    state.connection.connecting = true;
-                                    state.pin_after_connect = false;
-                                    state.persist_after_connect = true;
-                                    state.persist_api_key_after_connect = false;
-                                    state.push_notice(format!("Switching to {}…", opt.label), false);
-                                    return dispatch_action(state, CommandAction::Connect(spec), tx);
+                                    let mut spec = ConnectionSpec::from_provider_target(
+                                        &state.config,
+                                        &opt.kind,
+                                    )
+                                    .with_stream_idle_timeout_override(
+                                        state.cli_overrides.stream_idle_timeout_secs,
+                                    );
+                                    if spec.api_key.as_deref().is_none_or(|k| k.trim().is_empty())
+                                        && opt.is_active
+                                        && !state.connection.api_key.trim().is_empty()
+                                    {
+                                        spec.api_key = Some(state.connection.api_key.clone());
+                                    }
+                                    let missing_key = !opt.key_ready
+                                        && spec
+                                            .api_key
+                                            .as_deref()
+                                            .is_none_or(|k| k.trim().is_empty());
+                                    if missing_key {
+                                        *api_key_prompt = Some(crate::state::ProviderApiKeyPrompt {
+                                            env_var: spec.api_key_env,
+                                            option: opt,
+                                            input: String::new(),
+                                            save_to_global: false,
+                                            reveal: false,
+                                            error: None,
+                                        });
+                                    } else {
+                                        state.connection.connecting = true;
+                                        state.pin_after_connect = false;
+                                        state.persist_after_connect = true;
+                                        state.persist_api_key_after_connect = false;
+                                        state.push_notice(
+                                            format!("Switching to {}…", opt.label),
+                                            false,
+                                        );
+                                        return dispatch_action(
+                                            state,
+                                            CommandAction::Connect(spec),
+                                            tx,
+                                        );
+                                    }
                                 }
                             } else {
                                 return LoopEffect::None;
@@ -3014,8 +3226,10 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
             filter,
             selected,
             api_key_prompt,
+            endpoint_editor,
+            ..
         } => {
-            if api_key_prompt.is_none() {
+            if api_key_prompt.is_none() && endpoint_editor.is_none() {
                 let len = filtered_providers(items, filter).len();
                 if up {
                     *selected = selected.saturating_sub(1);
@@ -3453,6 +3667,10 @@ pub(crate) fn handle_overlay_paste(
     };
     let handled = match &mut overlay {
         Overlay::Providers {
+            endpoint_editor: Some(editor),
+            ..
+        } => editor.handle_paste(pasted),
+        Overlay::Providers {
             api_key_prompt: Some(prompt),
             ..
         } => {
@@ -3471,6 +3689,7 @@ pub(crate) fn handle_overlay_paste(
             filter,
             selected,
             api_key_prompt: None,
+            endpoint_editor: None,
             ..
         }
         | Overlay::Copy { filter, selected, .. } => {
@@ -3520,6 +3739,31 @@ pub(crate) fn dispatch_action(
         CommandAction::SendPrompt(prompt) => submit_user_message(state, prompt, tx),
         CommandAction::ContinueTurn => resume_interrupted_turn(state, tx),
         CommandAction::RefreshModels => spawn_model_refresh(state, tx),
+        CommandAction::ProbeEndpoint { seq, request } => {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let timeout = if entropy::is_local_url(&request.base_url) {
+                    std::time::Duration::from_secs(3)
+                } else {
+                    std::time::Duration::from_secs(6)
+                };
+                let result = entropy::models::fetch_models_for_wire_with_headers_and_timeout(
+                    &request.base_url,
+                    &request.api_key,
+                    Some(request.wire),
+                    &request.headers,
+                    timeout,
+                )
+                .await
+                .map(|models| {
+                    let detected_ctx = models.iter().find_map(|m| m.context_window);
+                    let ids: Vec<String> = models.into_iter().map(|m| m.id).collect();
+                    (ids, detected_ctx)
+                })
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(TuiEvent::EndpointProbed { seq, result });
+            });
+        }
         CommandAction::Connect(spec) => {
             state.connect_seq = state.connect_seq.wrapping_add(1);
             state.models_seq = state.models_seq.wrapping_add(1);

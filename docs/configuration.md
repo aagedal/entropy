@@ -44,6 +44,32 @@ Pin a repository to a named profile in `.entropy/config.toml` (safe to commit �
 profile = "claude"
 ```
 
+### Built-in Custom API Endpoints (Local, LAN, or Remote)
+
+You don't need to hand-edit TOML to add a custom local server (vLLM, SGLang, TabbyAPI, LAN `llama-server`, etc.) or remote gateway (LiteLLM, Cloudflare AI Gateway, Azure OpenAI, self-hosted proxies):
+
+- **Interactive TUI form**: Press `Opt+P` / `Alt+P` (`/provider`) and choose **`+ Add custom endpoint…`** (or press `Ctrl+A`, or run `/provider add`). Enter a name, base URL (supports shorthands like `:8001` or `192.168.1.50:8080`), wire protocol (`chat/completions`, `openai/responses`, `anthropic/messages`, `google/genai`), auth mode (`None`, `Env var`, or `API key` saved to `0600` config), optional model, context window, and custom HTTP headers — press `Ctrl+T` to live-test `/models` before saving, `Ctrl+E` on any saved profile to edit (or on any preset to fork), and `Ctrl+D` twice to delete.
+- **Quick slash commands**:
+  - `/provider add` (or `/provider add <url>`) — open the interactive form
+  - `/provider add <name> <url> [model] [--wire ...] [--key-env VAR] [--context 128k] [--header "K: V"]` — save and connect directly
+  - `/provider edit [name]` — edit a saved profile (or save your active `/connect <url>` session as a reusable profile)
+  - `/provider delete <name>` — remove a saved profile from global config
+- **CLI flags (for scripts & dotfiles)**:
+  ```sh
+  # Save a local or LAN endpoint
+  entropy --url http://192.168.1.50:8080/v1 --model qwen3-coder --save-profile lan-box
+
+  # Save a remote gateway with custom wire protocol, env-var auth, and header
+  entropy --url https://gateway.example.com/v1 --wire anthropic-messages \
+    --api-key-env GATEWAY_API_KEY --header "X-Title: Entropy" --save-profile work
+
+  # List or remove saved profiles
+  entropy --list-profiles
+  entropy --remove-profile lan-box
+  ```
+
+All custom endpoints are stored as standard `[profiles.<name>]` entries in `~/.config/entropy/config.toml` (`0600`), so they work everywhere (`--profile`, `/provider`, `.entropy/config.toml` pinning, `[modes]`, `[subagent]`, and `[oracle]`).
+
 ### Built-in Provider Presets
 
 | Category | Preset IDs | Notes |
@@ -190,7 +216,13 @@ Remote Streamable HTTP MCP servers also support OAuth 2.0 (`client_credentials` 
 | `--profile <NAME>` | `ENTROPY_PROFILE` | Named profile from `[profiles.<name>]`. |
 | `--provider <ID>` | `ENTROPY_PROVIDER` | Built-in provider preset (`ollama`, `llama-server`, `anthropic`, etc.). |
 | `--url <URL>` | `ENTROPY_BASE_URL` | API base URL (overrides profile/provider URL). |
+| `--wire <PROTO>` | `ENTROPY_WIRE` | Wire protocol override (`openai-completions`, `openai-responses`, `anthropic-messages`, `google-genai`). |
 | `--api-key <KEY>` | `ENTROPY_API_KEY` | Explicit API key. |
+| `--api-key-env <VAR>` | `ENTROPY_API_KEY_ENV` | Environment variable name holding the API key. |
+| `--header <K:V>` | — | Custom HTTP header for model requests (repeatable). |
+| `--save-profile <NAME>` | — | Save the `--url`/`--provider`/`--wire`/`--model`/`--api-key-env`/`--header` flags as `[profiles.<NAME>]` in global `config.toml` and exit. |
+| `--list-profiles` | — | List configured endpoint profiles (`--output jsonl` supported) and exit. |
+| `--remove-profile <NAME>` | — | Remove `[profiles.<NAME>]` from global `config.toml` and exit. |
 | `-m, --model <ID>` | `ENTROPY_MODEL` | Model ID (auto-selected from `/v1/models` when omitted). |
 | `--context <TOKENS>` | `ENTROPY_CONTEXT_WINDOW` | Context window override. |
 | `--think <LEVEL>` | `ENTROPY_THINK` | Reasoning budget: `auto`, `off`, `low`, `medium`, `high`, `xhigh`. |

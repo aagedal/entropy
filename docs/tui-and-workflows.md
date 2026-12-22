@@ -66,7 +66,7 @@
 | Shortcut | Action |
 | :--- | :--- |
 | `Shift+Tab` | Toggle Plan / Build mode |
-| `Opt+P` / `Alt+P` *(or `F2`)* | Switch provider / profile (`/provider`; prompts inline for missing API keys, `Ctrl+K` to set/rotate key) |
+| `Opt+P` / `Alt+P` *(or `F2`)* | Switch provider / profile, or manage custom API endpoints (`/provider`; `+ Add custom endpoint…` / `Ctrl+A` add with live `Ctrl+T` test, `Ctrl+E` edit/fork, `Ctrl+D` delete, `Ctrl+K` set/rotate key) |
 | `Opt+M` / `Alt+M` *(or `F3`)* | Switch model (`/model`) |
 | `Enter` *(while busy)* | Send mid-turn steer |
 | `Opt+Enter` / `Alt+Enter` | Queue follow-up message *(while busy)* / insert newline *(idle)* |

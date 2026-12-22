@@ -124,6 +124,29 @@ impl From<ThinkArg> for ReasoningEffort {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum WireArg {
+    #[value(name = "openai-completions", alias = "completions", alias = "chat")]
+    OpenAiCompletions,
+    #[value(name = "openai-responses", alias = "responses")]
+    OpenAiResponses,
+    #[value(name = "anthropic-messages", alias = "anthropic", alias = "messages")]
+    AnthropicMessages,
+    #[value(name = "google-genai", alias = "google", alias = "gemini", alias = "genai")]
+    GoogleGenAi,
+}
+
+impl From<WireArg> for entropy::WireProtocol {
+    fn from(value: WireArg) -> Self {
+        match value {
+            WireArg::OpenAiCompletions => Self::OpenAiCompletions,
+            WireArg::OpenAiResponses => Self::OpenAiResponses,
+            WireArg::AnthropicMessages => Self::AnthropicMessages,
+            WireArg::GoogleGenAi => Self::GoogleGenAi,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum EditModeArg {
     Replace,
     Hashline,
@@ -168,9 +191,21 @@ struct Cli {
     #[arg(long, env = "ENTROPY_BASE_URL")]
     url: Option<String>,
 
+    /// Wire protocol override for custom endpoints: `openai-completions`, `openai-responses`, `anthropic-messages`, or `google-genai`.
+    #[arg(long, value_enum, env = "ENTROPY_WIRE")]
+    wire: Option<WireArg>,
+
     /// API key for the model server (optional for local servers; cloud presets read their standard env var).
     #[arg(long, env = "ENTROPY_API_KEY")]
     api_key: Option<String>,
+
+    /// Environment variable name holding the API key for this endpoint (e.g. `LITELLM_API_KEY`).
+    #[arg(long = "api-key-env", env = "ENTROPY_API_KEY_ENV", value_name = "VAR")]
+    api_key_env: Option<String>,
+
+    /// Custom HTTP header to send with model requests (`Name: Value`; repeatable).
+    #[arg(long = "header", value_name = "NAME:VALUE")]
+    headers: Vec<String>,
 
     /// Model ID to use (auto-selected from /v1/models when omitted).
     #[arg(short, long, env = "ENTROPY_MODEL")]
@@ -333,6 +368,19 @@ struct Cli {
     /// Force reinstall when using `--update` even if already up to date or managed by Homebrew/Cargo dev build.
     #[arg(long = "force-update")]
     force_update: bool,
+
+    /// Save the endpoint specified by `--url` / `--provider` / `--wire` / `--model` / `--api-key-env` / `--header`
+    /// as `[profiles.<NAME>]` in `~/.config/entropy/config.toml` and exit (supports `--output jsonl`).
+    #[arg(long = "save-profile", value_name = "NAME")]
+    save_profile: Option<String>,
+
+    /// List configured custom endpoint profiles from config.toml and exit (supports `--output jsonl`).
+    #[arg(long = "list-profiles")]
+    list_profiles: bool,
+
+    /// Remove a saved `[profiles.<NAME>]` entry from `~/.config/entropy/config.toml` and exit.
+    #[arg(long = "remove-profile", value_name = "NAME")]
+    remove_profile: Option<String>,
 }
 
 #[tokio::main]
@@ -521,6 +569,91 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let mut cli_headers = std::collections::BTreeMap::new();
+    for raw_hdr in &cli.headers {
+        let (k, v) = entropy::parse_header_entry(raw_hdr).map_err(anyhow::Error::msg)?;
+        cli_headers.insert(k, v);
+    }
+
+    if let Some(profile_name) = cli.save_profile.as_deref() {
+        let path = EntropyConfig::global_path()
+            .ok_or_else(|| anyhow::anyhow!("Could not determine global config directory"))?;
+        let saved = save_profile_cli_to(
+            &path,
+            profile_name,
+            cli.provider.as_deref(),
+            cli.url.as_deref(),
+            cli.wire.map(Into::into),
+            cli.api_key.as_deref(),
+            cli.api_key_env.as_deref(),
+            cli.model.as_deref(),
+            cli.context,
+            cli.think.map(Into::into),
+            cli.stream_idle_timeout,
+            cli_headers,
+        )?;
+        if cli.output == OutputFormat::Jsonl {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "event": "profile_saved",
+                    "name": saved.name,
+                    "base_url": saved.base_url,
+                    "provider": saved.provider,
+                    "wire": saved.wire.config_value(),
+                    "model": saved.model,
+                    "api_key_env": saved.api_key_env,
+                    "has_api_key": saved.has_api_key,
+                    "config_path": path.display().to_string(),
+                }))?
+            );
+        } else {
+            let target_desc = saved
+                .base_url
+                .as_deref()
+                .or(saved.provider.as_deref())
+                .unwrap_or("(custom)");
+            println!(
+                "Saved endpoint profile `{}` ({}, wire: {}) to {}.\nUse it anytime with `entropy --profile {}` or `/provider {}`.",
+                saved.name,
+                target_desc,
+                saved.wire.label(),
+                path.display(),
+                saved.name,
+                saved.name,
+            );
+        }
+        return Ok(());
+    }
+
+    if let Some(profile_name) = cli.remove_profile.as_deref() {
+        let path = EntropyConfig::global_path()
+            .ok_or_else(|| anyhow::anyhow!("Could not determine global config directory"))?;
+        let removed = remove_profile_cli_from(&path, profile_name)?;
+        if cli.output == OutputFormat::Jsonl {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "event": "profile_removed",
+                    "name": profile_name,
+                    "removed": removed,
+                    "config_path": path.display().to_string(),
+                }))?
+            );
+        } else if removed {
+            println!(
+                "Removed endpoint profile `{profile_name}` from {}.",
+                path.display()
+            );
+        } else {
+            anyhow::bail!(
+                "No endpoint profile named `{profile_name}` found in {}.",
+                path.display()
+            );
+        }
+        return Ok(());
+    }
+
     let raw_workspace_root = match cli.dir {
         Some(d) => state::canonicalize_workspace_path(&d)
             .with_context(|| format!("workspace folder not found: {}", d.display()))?,
@@ -537,6 +670,105 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let trust_store_path = WorkspaceTrustStore::default_path();
+
+    if cli.list_profiles {
+        let loaded = EntropyConfig::load_with_trust(
+            Some(&raw_workspace_root),
+            trust_store_path.as_deref(),
+            cli.trust_workspace,
+        );
+        let cfg = &loaded.config;
+        if cli.output == OutputFormat::Jsonl {
+            let items: Vec<serde_json::Value> = cfg
+                .profiles
+                .iter()
+                .map(|(name, prof)| {
+                    let wire = prof
+                        .wire
+                        .or_else(|| {
+                            prof.base_url
+                                .as_deref()
+                                .and_then(entropy::WireProtocol::explicit_from_endpoint_url)
+                        })
+                        .or_else(|| {
+                            prof.provider
+                                .as_deref()
+                                .and_then(entropy::find_provider_preset)
+                                .map(|p| p.wire)
+                        })
+                        .unwrap_or_default();
+                    serde_json::json!({
+                        "name": name,
+                        "active": cfg.profile.as_deref() == Some(name.as_str()),
+                        "provider": prof.provider,
+                        "base_url": prof.base_url,
+                        "wire": wire.config_value(),
+                        "model": prof.model,
+                        "context_window": prof.context_window,
+                        "api_key_env": prof.api_key_env,
+                        "has_api_key": prof.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
+                        "header_keys": prof.headers.keys().collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "default_profile": cfg.profile,
+                    "profiles": items,
+                }))?
+            );
+        } else if cfg.profiles.is_empty() {
+            println!(
+                "No custom endpoint profiles configured yet.\nAdd one with `entropy --url http://127.0.0.1:8001/v1 --save-profile my-local` or inside the TUI via `/provider add`."
+            );
+        } else {
+            for (name, prof) in &cfg.profiles {
+                let marker = if cfg.profile.as_deref() == Some(name.as_str()) {
+                    "●"
+                } else {
+                    " "
+                };
+                let wire = prof
+                    .wire
+                    .or_else(|| {
+                        prof.base_url
+                            .as_deref()
+                            .and_then(entropy::WireProtocol::explicit_from_endpoint_url)
+                    })
+                    .or_else(|| {
+                        prof.provider
+                            .as_deref()
+                            .and_then(entropy::find_provider_preset)
+                            .map(|p| p.wire)
+                    })
+                    .unwrap_or_default();
+                let target = prof
+                    .base_url
+                    .as_deref()
+                    .or(prof.provider.as_deref())
+                    .unwrap_or("(default)");
+                let model = prof
+                    .model
+                    .as_deref()
+                    .map(|m| format!(" · model={m}"))
+                    .unwrap_or_default();
+                let auth = if prof.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+                    " · key=saved"
+                } else if let Some(env) = prof.api_key_env.as_deref() {
+                    if std::env::var(env).is_ok_and(|v| !v.trim().is_empty()) {
+                        " · key=env(set)"
+                    } else {
+                        " · key=env(unset)"
+                    }
+                } else {
+                    ""
+                };
+                println!("{marker} {name:<18} {target}  [{}]{model}{auth}", wire.label());
+            }
+        }
+        return Ok(());
+    }
 
     if cli.doctor {
         let loaded = EntropyConfig::load_with_trust(
@@ -773,6 +1005,10 @@ async fn main() -> anyhow::Result<()> {
     };
     cli_overrides.apply(&mut config);
 
+    let has_explicit_api_key = cli
+        .api_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
     let spec = ConnectionSpec::from_cli_and_config(
         &config,
         cli.profile,
@@ -783,6 +1019,9 @@ async fn main() -> anyhow::Result<()> {
         cli.context,
         cli.think.map(Into::into),
     )
+    .with_wire_override(cli.wire.map(Into::into))
+    .with_api_key_env_override(cli.api_key_env, has_explicit_api_key)
+    .with_header_overrides(cli_headers)
     .with_stream_idle_timeout_override(cli.stream_idle_timeout);
     let minimal_active = (cli.minimal
         || config.effective_minimal_context_for_active_profile(spec.profile.as_deref()))
@@ -3266,5 +3505,156 @@ fn launch_turn_task(
         });
     });
     true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SavedProfileSummary {
+    pub name: String,
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
+    pub wire: entropy::WireProtocol,
+    pub model: Option<String>,
+    pub api_key_env: Option<String>,
+    pub has_api_key: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_profile_cli_to(
+    path: &std::path::Path,
+    raw_name: &str,
+    provider: Option<&str>,
+    url: Option<&str>,
+    wire: Option<entropy::WireProtocol>,
+    api_key: Option<&str>,
+    api_key_env: Option<&str>,
+    model: Option<&str>,
+    context_window: Option<u64>,
+    reasoning_effort: Option<ReasoningEffort>,
+    stream_idle_timeout_secs: Option<u64>,
+    headers: std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<SavedProfileSummary> {
+    let name = entropy::validate_profile_name(raw_name).map_err(anyhow::Error::msg)?;
+    let url_trimmed = url.map(str::trim).filter(|s| !s.is_empty());
+    let provider_trimmed = provider.map(str::trim).filter(|s| !s.is_empty());
+    if url_trimmed.is_none() && provider_trimmed.is_none() {
+        anyhow::bail!(
+            "Pass `--url <URL>` (e.g. `http://127.0.0.1:8001/v1`) or `--provider <PRESET>` with `--save-profile {name}`."
+        );
+    }
+    let normalized_url = match url_trimmed {
+        Some(u) => Some(entropy::validate_and_normalize_endpoint_url(u).map_err(anyhow::Error::msg)?),
+        None => None,
+    };
+    let preset = match provider_trimmed {
+        Some(p) => Some(
+            entropy::find_provider_preset(p)
+                .ok_or_else(|| anyhow::anyhow!("Unknown built-in provider preset `{p}`"))?,
+        ),
+        None => None,
+    };
+    let api_key_env_clean = match api_key_env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(env_name) => {
+            if !env_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || env_name.as_bytes()[0].is_ascii_digit()
+            {
+                anyhow::bail!("Invalid `--api-key-env` variable name `{env_name}`");
+            }
+            Some(env_name.to_string())
+        }
+        None => None,
+    };
+    let api_key_clean = api_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let effective_wire = wire
+        .or_else(|| {
+            normalized_url
+                .as_deref()
+                .and_then(entropy::WireProtocol::explicit_from_endpoint_url)
+        })
+        .or_else(|| preset.map(|p| p.wire))
+        .unwrap_or_default();
+
+    let mut cfg = if path.exists() {
+        EntropyConfig::load_file(path)?
+    } else {
+        EntropyConfig::default()
+    };
+    let mut prof = cfg.profiles.get(&name).cloned().unwrap_or_default();
+    if let Some(p) = preset {
+        prof.provider = Some(p.id.to_string());
+    } else if normalized_url.is_some() {
+        prof.provider = None;
+    }
+    if let Some(u) = normalized_url.clone() {
+        prof.base_url = Some(u);
+    }
+    if wire.is_some() {
+        prof.wire = if effective_wire == entropy::WireProtocol::OpenAiCompletions {
+            None
+        } else {
+            Some(effective_wire)
+        };
+    } else if normalized_url.is_some()
+        && let Some(explicit) = normalized_url
+            .as_deref()
+            .and_then(entropy::WireProtocol::explicit_from_endpoint_url)
+    {
+        prof.wire = (explicit != entropy::WireProtocol::OpenAiCompletions).then_some(explicit);
+    }
+    if let Some(k) = api_key_clean.clone() {
+        prof.api_key = Some(k);
+        prof.api_key_env = None;
+    } else if let Some(env_name) = api_key_env_clean.clone() {
+        prof.api_key_env = Some(env_name);
+        prof.api_key = None;
+    }
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        prof.model = Some(m.to_string());
+    }
+    if let Some(ctx) = context_window {
+        prof.context_window = Some(ctx);
+    }
+    if let Some(re) = reasoning_effort {
+        prof.reasoning_effort = Some(re);
+    }
+    if let Some(timeout) = stream_idle_timeout_secs {
+        prof.stream_idle_timeout_secs = Some(timeout);
+    }
+    for (k, v) in headers {
+        prof.headers.insert(k, v);
+    }
+
+    let summary = SavedProfileSummary {
+        name: name.clone(),
+        provider: prof.provider.clone(),
+        base_url: prof.base_url.clone(),
+        wire: effective_wire,
+        model: prof.model.clone(),
+        api_key_env: prof.api_key_env.clone(),
+        has_api_key: prof.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
+    };
+    cfg.upsert_profile(name, prof);
+    cfg.save_file(path)?;
+    Ok(summary)
+}
+
+pub(crate) fn remove_profile_cli_from(
+    path: &std::path::Path,
+    raw_name: &str,
+) -> anyhow::Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut cfg = EntropyConfig::load_file(path)?;
+    let removed = cfg.remove_profile(raw_name.trim()).is_some();
+    if removed {
+        cfg.save_file(path)?;
+    }
+    Ok(removed)
 }
 

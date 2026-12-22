@@ -72,7 +72,8 @@ pub use config::{
     McpServerConfig, ModesConfig, OracleConfig, ProfileConfig, ProjectConfigSplit,
     ResolvedEndpointConfig, SubagentConfig, TrustedWorkspaceEntry, WORKSPACE_GENERAL_TRUST_DIGEST,
     WebSearchConfig, WebSearchProviderKind, WorkspaceTrustStatus, WorkspaceTrustStore,
-    config_sha256_hex,
+    config_sha256_hex, format_headers_spec, parse_header_entry, parse_headers_spec,
+    validate_profile_name,
 };
 pub use context::{
     ANTHROPIC_1M_SOFT_COMPACT_TOKENS, COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget,
@@ -138,7 +139,8 @@ pub use models::{
     ReasoningEffort, ReasoningSummary, RequestOverrides, WireProtocol, completions_url,
     default_stream_idle_timeout, endpoint_url, estimate_cost_usd, estimate_model_pricing,
     fetch_models, find_provider_by_url, find_provider_preset, format_usd, infer_context_window,
-    is_local_url, normalize_base_url,
+    is_local_url, normalize_base_url, suggest_profile_name_from_url,
+    validate_and_normalize_endpoint_url,
 };
 pub use path_rules::{
     PathBoundaryRules, SUGGESTED_HIDDEN_PATHS, SUGGESTED_WRITE_PROTECTED_PATHS, glob_match_ci,

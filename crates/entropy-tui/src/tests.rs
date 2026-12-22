@@ -2446,3 +2446,353 @@ fn per_chat_auto_allow_cleared_and_plan_toggle_and_compact_usage_reset() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn custom_endpoint_editor_tui_overlay_slash_commands_and_cli_persistence() {
+    let root = std::env::temp_dir().join(format!(
+        "entropy-custom-endpoint-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let cfg_path = root.join("global-config.toml");
+
+    let store = ChatStore::at(root.join("chats"));
+    let project_id = project_id_for_path(&root);
+    let mut cfg = EntropyConfig::default();
+    cfg.profiles.insert(
+        "existing-local".into(),
+        entropy::ProfileConfig {
+            base_url: Some("http://127.0.0.1:8080/v1".into()),
+            model: Some("qwen3-coder".into()),
+            temperature: Some(0.35),
+            stream_idle_timeout_secs: Some(900),
+            ..Default::default()
+        },
+    );
+    cfg.save_file(&cfg_path).unwrap();
+
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        Connection {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            api_key: String::new(),
+            model: "qwen3-coder".into(),
+            context_window: 65_536,
+            available_models: Vec::new(),
+            source_label: "existing-local".into(),
+            profile: Some("existing-local".into()),
+            provider: None,
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: ReasoningEffort::Auto,
+            first_step_effort: None,
+            reasoning_summary: entropy::ReasoningSummary::Auto,
+            cache_warming: entropy::CacheWarmingMode::Off,
+            stream_idle_timeout_secs: None,
+            request_overrides: entropy::RequestOverrides::default(),
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            auto_detected: false,
+            startup_warning: None,
+        },
+        cfg,
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new(&project_id),
+    );
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. `/provider` includes `+ Add custom endpoint…`, and Enter opens CustomEndpointEditor.
+    state.open_providers_overlay();
+    if let Some(Overlay::Providers {
+        items, selected, ..
+    }) = &mut state.overlay
+    {
+        *selected = items
+            .iter()
+            .position(|p| p.kind == crate::state::ProviderTarget::AddCustom)
+            .expect("+ Add custom endpoint row should be listed");
+    }
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(matches!(
+        &state.overlay,
+        Some(Overlay::Providers {
+            endpoint_editor: Some(ed),
+            ..
+        }) if ed.original_name.is_none() && ed.active_field == crate::ui::EndpointField::Name
+    ));
+
+    // 2. Typing Name -> Enter advances to BaseUrl; pasting Anthropic URL auto-infers wire protocol.
+    for ch in "work-gw".chars() {
+        let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
+    }
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(handle_overlay_paste(
+        &mut state,
+        "https://gateway.example.com/v1/messages",
+        &tx
+    ));
+    if let Some(Overlay::Providers {
+        endpoint_editor: Some(ed),
+        ..
+    }) = &state.overlay
+    {
+        assert_eq!(ed.wire, entropy::WireProtocol::AnthropicMessages);
+    } else {
+        panic!("expected endpoint editor to remain open");
+    }
+
+    // 3. Switch Auth to ApiKey, paste secret key, add auth header, verify masking + Debug redaction.
+    // Tab: BaseUrl -> Wire -> AuthMode
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    // Left on AuthMode: None -> ApiKey
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &tx);
+    // Tab -> AuthValue
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    assert!(handle_overlay_paste(&mut state, "sk-custom-endpoint-secret", &tx));
+    // Tab -> Model -> ContextWindow -> Headers
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    assert!(handle_overlay_paste(&mut state, "claude-sonnet-4-5", &tx));
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    assert!(handle_overlay_paste(&mut state, "200k", &tx));
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    assert!(handle_overlay_paste(
+        &mut state,
+        "cf-aig-authorization: Bearer gw-secret-token\nX-Title: Entropy",
+        &tx
+    ));
+
+    let dbg_str = format!("{:?}", state.overlay);
+    assert!(
+        !dbg_str.contains("sk-custom-endpoint-secret")
+            && !dbg_str.contains("gw-secret-token")
+            && dbg_str.contains("[REDACTED]"),
+        "CustomEndpointEditor Debug must redact secrets: {dbg_str}"
+    );
+
+    let mut term = Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
+    term.draw(|f| crate::ui::draw(f, &state)).unwrap();
+    let masked_screen: String = {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        masked_screen.contains("Add Custom API Endpoint")
+            && !masked_screen.contains("sk-custom-endpoint-secret")
+            && !masked_screen.contains("gw-secret-token")
+            && masked_screen.contains("X-Title: Entropy"),
+        "API key and auth header values must be masked by default:\n{masked_screen}"
+    );
+
+    // Ctrl+R reveals masked secrets in the preview.
+    let _ = handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    term.draw(|f| crate::ui::draw(f, &state)).unwrap();
+    let revealed_screen: String = {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(revealed_screen.contains("sk-custom-endpoint-secret"));
+
+    // 4. Probe event updates live status inside the editor.
+    state.endpoint_probe_seq = 42;
+    if let Some(Overlay::Providers {
+        endpoint_editor: Some(ed),
+        ..
+    }) = &mut state.overlay
+    {
+        ed.probe = crate::ui::EndpointProbeState::Probing { seq: 42 };
+    }
+    state.apply_event(crate::state::TuiEvent::EndpointProbed {
+        seq: 42,
+        result: Ok((vec!["claude-sonnet-4-5".into()], Some(200_000))),
+    });
+    assert!(matches!(
+        &state.overlay,
+        Some(Overlay::Providers {
+            endpoint_editor: Some(ed),
+            ..
+        }) if matches!(ed.probe, crate::ui::EndpointProbeState::Ok { model_count: 1, .. })
+    ));
+
+    // 5. Ctrl+S saves profile into state.config and starts connection without leaking key to notices.
+    let _ = handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    assert!(state.overlay.is_none());
+    assert!(state.connection.connecting);
+    let saved_prof = state
+        .config
+        .profiles
+        .get("work-gw")
+        .expect("saved profile should exist");
+    assert_eq!(
+        saved_prof.base_url.as_deref(),
+        Some("https://gateway.example.com/v1/messages")
+    );
+    assert_eq!(saved_prof.wire, Some(entropy::WireProtocol::AnthropicMessages));
+    assert_eq!(saved_prof.api_key.as_deref(), Some("sk-custom-endpoint-secret"));
+    assert_eq!(saved_prof.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(saved_prof.context_window, Some(204_800));
+    assert_eq!(
+        saved_prof.headers.get("X-Title").map(String::as_str),
+        Some("Entropy")
+    );
+    assert!(
+        state
+            .notices
+            .iter()
+            .all(|n| !n.text.contains("sk-custom-endpoint-secret")
+                && !n.text.contains("gw-secret-token")),
+        "secrets must never appear in notices"
+    );
+
+    // 6. Editing an existing profile preserves untouched advanced TOML fields (`temperature`, `stream_idle_timeout_secs`)
+    //    and persists cleanly on rename to disk.
+    state.save_custom_endpoint_profile_to(
+        &cfg_path,
+        Some("existing-local"),
+        "renamed-local".into(),
+        {
+            let orig = state.config.profiles.get("existing-local").unwrap();
+            let mut ed = crate::ui::CustomEndpointEditor::from_profile(
+                "existing-local",
+                orig,
+                state.config.profiles.keys().cloned().collect(),
+                false,
+                true,
+            );
+            ed.name = "renamed-local".into();
+            ed.base_url = ":8009".into();
+            ed.build_profile().unwrap().1
+        },
+    )
+    .unwrap();
+    let reloaded = EntropyConfig::load_file(&cfg_path).unwrap();
+    assert!(!reloaded.profiles.contains_key("existing-local"));
+    let renamed = reloaded.profiles.get("renamed-local").unwrap();
+    assert_eq!(renamed.base_url.as_deref(), Some("http://127.0.0.1:8009/v1"));
+    assert_eq!(renamed.temperature, Some(0.35));
+    assert_eq!(renamed.stream_idle_timeout_secs, Some(900));
+
+    // 7. Two-press Ctrl+D inside `/provider` deletes a profile after confirmation.
+    state.open_providers_overlay();
+    if let Some(Overlay::Providers {
+        items, selected, ..
+    }) = &mut state.overlay
+    {
+        *selected = items
+            .iter()
+            .position(|p| p.kind == crate::state::ProviderTarget::Profile("work-gw".into()))
+            .unwrap();
+    }
+    let _ = handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    assert!(state.config.profiles.contains_key("work-gw"));
+    assert!(matches!(
+        &state.overlay,
+        Some(Overlay::Providers {
+            confirm_delete_profile: Some(n),
+            ..
+        }) if n == "work-gw"
+    ));
+    let _ = handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    assert!(!state.config.profiles.contains_key("work-gw"));
+
+    // 8. Slash commands: `/provider add <name> <url> [model] --context 128k --header "X-Env: dev"`
+    let act = state.handle_slash_command(
+        "/provider add lan-vllm 192.168.1.40:8001 qwen3 --context 128k --header \"X-Env: dev\"",
+    );
+    assert!(matches!(act, crate::state::CommandAction::Connect(_)));
+    let lan_prof = state.config.profiles.get("lan-vllm").unwrap();
+    assert_eq!(lan_prof.base_url.as_deref(), Some("http://192.168.1.40:8001/v1"));
+    assert_eq!(lan_prof.model.as_deref(), Some("qwen3"));
+    assert_eq!(lan_prof.context_window, Some(131_072));
+    assert_eq!(lan_prof.headers.get("X-Env").map(String::as_str), Some("dev"));
+
+    // Duplicate `/provider add` refuses without clobbering.
+    let dup = state.handle_slash_command("/provider add lan-vllm :9000");
+    assert!(matches!(dup, crate::state::CommandAction::None));
+    assert_eq!(
+        state.config.profiles.get("lan-vllm").unwrap().base_url.as_deref(),
+        Some("http://192.168.1.40:8001/v1")
+    );
+
+    // `/provider add <url>` opens modal prefilled with suggested name & URL.
+    let open_url = state.handle_slash_command("/provider add :8123");
+    assert!(matches!(open_url, crate::state::CommandAction::None));
+    assert!(matches!(
+        &state.overlay,
+        Some(Overlay::Providers {
+            endpoint_editor: Some(ed),
+            ..
+        }) if ed.name == "local-8123" && ed.base_url == ":8123"
+    ));
+
+    // Composer history redacts `--api-key` and `--header` on `/provider add` while preserving safe args.
+    state.composer.clear();
+    state
+        .composer
+        .insert_str("/provider add corp https://api.corp.dev/v1 --api-key sk-secret-xyz --header \"Authorization: Bearer abc\"");
+    let _ = state.composer.take_and_record();
+    let hist = state.composer.history.last().map(String::as_str).unwrap_or("");
+    assert!(
+        hist.contains("/provider add corp https://api.corp.dev/v1")
+            && !hist.contains("sk-secret-xyz")
+            && !hist.contains("Bearer"),
+        "history must strip secrets while keeping safe /provider add args: {hist:?}"
+    );
+
+    // 9. CLI `--save-profile` & `--remove-profile` helpers persist and remove cleanly.
+    let mut cli_hdrs = std::collections::BTreeMap::new();
+    cli_hdrs.insert("X-Team".into(), "infra".into());
+    let summary = crate::save_profile_cli_to(
+        &cfg_path,
+        "cli-box",
+        None,
+        Some(":9090"),
+        Some(entropy::WireProtocol::OpenAiResponses),
+        None,
+        Some("CLI_BOX_KEY"),
+        Some("gpt-5"),
+        Some(128_000),
+        Some(ReasoningEffort::Medium),
+        Some(600),
+        cli_hdrs,
+    )
+    .unwrap();
+    assert_eq!(summary.name, "cli-box");
+    assert_eq!(summary.base_url.as_deref(), Some("http://127.0.0.1:9090/v1"));
+    assert_eq!(summary.wire, entropy::WireProtocol::OpenAiResponses);
+    assert_eq!(summary.api_key_env.as_deref(), Some("CLI_BOX_KEY"));
+    assert!(!summary.has_api_key);
+    assert!(crate::remove_profile_cli_from(&cfg_path, "cli-box").unwrap());
+    assert!(!crate::remove_profile_cli_from(&cfg_path, "cli-box").unwrap());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
