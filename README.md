@@ -30,12 +30,13 @@ entropy --update
 Run `entropy` in any repository—it opens immediately and discovers local servers in the background:
 
 ```sh
-entropy                                                # Auto-detect local server
-entropy --url http://127.0.0.1:8080/v1 --model qwen3   # Explicit endpoint
-entropy --provider ollama --stream-idle-timeout 1800   # Slow / CPU local model
-entropy --profile claude --plan --think medium         # Cloud profile in Plan mode
-entropy --sandbox workspace                            # OS-sandboxed shell
-entropy -p "Summarize Cargo.toml" --output jsonl       # Headless scripting
+entropy                                                        # Auto-detect local server
+entropy --url http://127.0.0.1:8080/v1 --model qwen3           # Explicit endpoint
+entropy --url http://192.168.1.50:8080/v1 --save-profile lan   # Save custom endpoint profile
+entropy --provider ollama --stream-idle-timeout 1800           # Slow / CPU local model
+entropy --profile claude --plan --think medium                 # Cloud profile in Plan mode
+entropy --sandbox workspace                                    # OS-sandboxed shell
+entropy -p "Summarize Cargo.toml" --output jsonl               # Headless scripting
 ```
 
 ---
@@ -45,7 +46,7 @@ entropy -p "Summarize Cargo.toml" --output jsonl       # Headless scripting
 ### Local-First & Cloud Providers
 - **Zero-config local discovery**: Probes Agent Superviser, `llama-server`, LM Studio, Ollama, oMLX, and Unsloth Studio in parallel at startup.
 - **4 native wire adapters + 25+ cloud presets & custom headers**: Built-in support for OpenAI (Responses API), Anthropic (Messages API + prompt caching), Google Gemini (`streamGenerateContent`), OpenRouter, DeepSeek, Groq, Cerebras, xAI, Mistral, Moonshot (Kimi), Z.AI (GLM), MiniMax, Alibaba DashScope (Qwen), Together, Fireworks, NVIDIA NIM, SambaNova, DeepInfra, Nebius, Hugging Face, Vercel AI Gateway, GitHub Models, Chutes, Venice, Baseten, and Ollama Cloud — plus custom HTTP `[headers]` for enterprise gateways & proxies.
-- **Reusable profiles & per-repo pinning**: Switch providers with `Opt+P` / `Alt+P` (`/provider`) or pin a profile per project in `.entropy/config.toml`.
+- **Built-in custom API endpoints & reusable profiles**: Add, live-test (`Ctrl+T`), edit (`Ctrl+E`), or delete (`Ctrl+D`) custom local, LAN, or remote API endpoints directly inside `Opt+P` / `Alt+P` (`/provider` → `+ Add custom endpoint…` or `/provider add`), or via CLI (`entropy --url ... --save-profile <name>`) — plus per-repo pinning in `.entropy/config.toml`.
 - **Configurable timeouts for CPU / slow local models**: Adjust `stream_idle_timeout_secs` in `config.toml` or pass `--stream-idle-timeout <SECS>` (`0` disables).
 
 > Details: [Configuration, Providers & Timeouts →](docs/configuration.md)
@@ -84,7 +85,7 @@ entropy -p "Summarize Cargo.toml" --output jsonl       # Headless scripting
 
 ## Configuration
 
-Create `~/.config/entropy/config.toml` to save default profiles and preferences (or press `[e]` in `/status` to edit and hot-reload):
+Add custom local, LAN, or remote API endpoints directly inside the TUI (`Opt+P` / `Alt+P` → **`+ Add custom endpoint…`**, or `/provider add` with live `Ctrl+T` connection testing), via CLI (`entropy --url ... --wire ... --api-key-env ... --save-profile <name>`, `--list-profiles`, `--remove-profile`), or by editing `~/.config/entropy/config.toml` (press `[e]` in `/status` to edit and hot-reload):
 
 ```toml
 profile = "local"
@@ -95,6 +96,10 @@ post_edit_check = "lsp"   # "lsp" | "auto" | shell command
 [profiles.local]
 provider = "superviser"   # superviser | llama-server | lmstudio | ollama | omlx | unsloth
 model = "gemma-4-12b-it"
+
+[profiles.lan-vllm]
+base_url = "http://192.168.1.50:8001/v1" # custom local/LAN or remote gateway URL
+model = "qwen3-coder"                    # omit to auto-detect from /models
 
 [profiles.ollama-cpu]
 provider = "ollama"
@@ -195,7 +200,7 @@ Add `entropy` as a git dependency in your `Cargo.toml` (see [docs/automation-and
 
 ```toml
 [dependencies]
-entropy = { git = "https://github.com/aagedal/entropy", tag = "v0.16.0" }
+entropy = { git = "https://github.com/aagedal/entropy", tag = "v0.16.1" }
 ```
 
 ## License
