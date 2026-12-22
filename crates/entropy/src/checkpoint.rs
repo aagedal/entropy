@@ -528,13 +528,20 @@ impl PrivateTempIndex {
                 "entropy-git-{kind}-{}-{seq}-{rand_hex}",
                 std::process::id()
             ));
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt as _;
-                builder.mode(0o700);
-            }
-            match builder.create(&dir) {
+            let create_res = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt as _;
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.mode(0o700);
+                    builder.create(&dir)
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::create_dir(&dir)
+                }
+            };
+            match create_res {
                 Ok(()) => {
                     let index_path = dir.join("index");
                     return Some(Self { dir, index_path });
