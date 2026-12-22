@@ -13,7 +13,8 @@ use ratatui::widgets::{
     Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 use serde_json::Value;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::state::{
     AppState, NoticeEntry, SelectionPoint, StreamingRenderCache, StreamingThinkingCache,
@@ -1312,7 +1313,7 @@ fn decorative_gutter_cols(line_text: &str) -> Option<(usize, bool)> {
     }
 }
 
-/// Slices characters overlapping display columns `[start_col, end_col)`.
+/// Slices grapheme clusters overlapping display columns `[start_col, end_col)`.
 fn slice_by_display_cols(s: &str, start_col: usize, end_col: usize) -> String {
     if start_col >= end_col || s.is_empty() {
         return String::new();
@@ -1320,23 +1321,23 @@ fn slice_by_display_cols(s: &str, start_col: usize, end_col: usize) -> String {
     let mut out = String::new();
     let mut col = 0usize;
     let mut last_selected = false;
-    for ch in s.chars() {
-        let cw = ch.width().unwrap_or(0);
-        if cw == 0 {
+    for g in s.graphemes(true) {
+        let gw = g.width();
+        if gw == 0 {
             if last_selected {
-                out.push(ch);
+                out.push_str(g);
             }
             continue;
         }
         if col >= end_col {
             break;
         }
-        let selected = col + cw > start_col && col < end_col;
+        let selected = col + gw > start_col && col < end_col;
         if selected {
-            out.push(ch);
+            out.push_str(g);
         }
         last_selected = selected;
-        col += cw;
+        col += gw;
     }
     out
 }
@@ -1369,14 +1370,14 @@ pub(super) fn highlight_selection_in_line(
         let mut run = String::new();
         let mut run_sel: Option<bool> = None;
 
-        for ch in span.content.chars() {
-            let cw = ch.width().unwrap_or(0);
-            let is_sel = if cw == 0 {
+        for g in span.content.graphemes(true) {
+            let gw = g.width();
+            let is_sel = if gw == 0 {
                 last_selected
             } else {
-                let s = col + cw > col_start && col < col_end;
+                let s = col + gw > col_start && col < col_end;
                 last_selected = s;
-                col += cw;
+                col += gw;
                 s
             };
             if run_sel.is_some_and(|prev| prev != is_sel) && !run.is_empty() {
@@ -1387,7 +1388,7 @@ pub(super) fn highlight_selection_in_line(
                 };
                 out_spans.push(Span::styled(std::mem::take(&mut run), st));
             }
-            run.push(ch);
+            run.push_str(g);
             run_sel = Some(is_sel);
         }
         if !run.is_empty() {
@@ -1544,13 +1545,17 @@ pub fn select_transcript_word(
         transcript_line_plain_at(&mut segments, &seg_starts, state, &mut cache, width, pt.line)?;
     let mut spans: Vec<(usize, usize, WordCharClass)> = Vec::new();
     let mut col = 0usize;
-    for ch in plain.chars() {
-        let cw = ch.width().unwrap_or(0);
-        if cw == 0 {
+    for g in plain.graphemes(true) {
+        let gw = g.width();
+        if gw == 0 {
             continue;
         }
-        spans.push((col, col + cw, classify_word_char(ch)));
-        col += cw;
+        let class = g
+            .chars()
+            .next()
+            .map_or(WordCharClass::Punct, classify_word_char);
+        spans.push((col, col + gw, class));
+        col += gw;
     }
     if spans.is_empty() {
         return None;

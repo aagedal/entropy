@@ -420,6 +420,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     ) {
         Ok(c) => c,
         Err(e) => {
+            ctrl_c_task.abort();
             chat.messages.pop();
             let _ = store.save(&mut chat);
             sessions.end_turn(&chat_id);

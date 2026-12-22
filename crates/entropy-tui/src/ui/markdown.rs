@@ -6,7 +6,8 @@ use std::collections::HashMap;
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use super::format::{sanitize_terminal_text, sanitize_terminal_text_cow};
 use super::{
@@ -283,20 +284,20 @@ pub(super) fn wrap_with_continuation_prefix(
         let mut take_bytes = 0usize;
         let mut used_w = 0usize;
         let mut last_ws_bytes: Option<usize> = None;
-        for (bi, ch) in rest.char_indices() {
-            let cw = ch.width().unwrap_or(0);
-            if used_w + cw > budget && take_bytes > 0 {
+        for (bi, g) in rest.grapheme_indices(true) {
+            let gw = g.width();
+            if used_w + gw > budget && take_bytes > 0 {
                 break;
             }
-            take_bytes = bi + ch.len_utf8();
-            used_w += cw;
-            if ch.is_whitespace() {
+            take_bytes = bi + g.len();
+            used_w += gw;
+            if g.chars().all(char::is_whitespace) {
                 last_ws_bytes = Some(take_bytes);
             }
         }
         if take_bytes == 0 {
-            if let Some(ch) = rest.chars().next() {
-                take_bytes = ch.len_utf8();
+            if let Some(g) = rest.graphemes(true).next() {
+                take_bytes = g.len();
             } else {
                 break;
             }
@@ -337,17 +338,17 @@ fn wrap_highlighted_code_spans(
     for span in spans {
         let style = span.style;
         let mut seg = String::new();
-        for ch in span.content.chars() {
-            let cw = ch.width().unwrap_or(0);
-            if cur_w + cw > max_width && (cur_w > 0 || !seg.is_empty()) {
+        for g in span.content.graphemes(true) {
+            let gw = g.width();
+            if cur_w + gw > max_width && (cur_w > 0 || !seg.is_empty()) {
                 if !seg.is_empty() {
                     cur_row.push(Span::styled(std::mem::take(&mut seg), style));
                 }
                 rows.push(std::mem::take(&mut cur_row));
                 cur_w = 0;
             }
-            seg.push(ch);
-            cur_w += cw;
+            seg.push_str(g);
+            cur_w += gw;
         }
         if !seg.is_empty() {
             cur_row.push(Span::styled(seg, style));
@@ -486,13 +487,13 @@ fn truncate_styled_spans_to_width(spans: Vec<Span<'static>>, max_w: usize) -> (V
             if rem > 0 {
                 let mut part = String::new();
                 let mut pw = 0usize;
-                for ch in span.content.chars() {
-                    let cw = ch.width().unwrap_or(0);
-                    if pw + cw > rem {
+                for g in span.content.graphemes(true) {
+                    let gw = g.width();
+                    if pw + gw > rem {
                         break;
                     }
-                    part.push(ch);
-                    pw += cw;
+                    part.push_str(g);
+                    pw += gw;
                 }
                 if !part.is_empty() {
                     used += pw;

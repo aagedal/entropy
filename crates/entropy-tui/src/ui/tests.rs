@@ -4492,3 +4492,31 @@ fn header_and_slash_popup_sanitize_escapes_and_md_link_is_linear_on_whitespace()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn transcript_selection_and_markdown_wrapping_preserve_zwj_emoji_graphemes() {
+    use ratatui::style::Style;
+    use ratatui::text::{Line, Span};
+    use unicode_width::UnicodeWidthStr as _;
+
+    // `👨‍👩‍👧‍👦` renders as 2 display columns (`UnicodeWidthStr::width`), not 8 scalar columns.
+    let s = "  👨‍👩‍👧‍👦 hello";
+    assert_eq!(s.width(), 10);
+    let line = Line::from(Span::styled(s.to_string(), Style::default()));
+    let highlighted = super::transcript::highlight_selection_in_line(line, 2, s.width());
+    let joined: String = highlighted.spans.iter().map(|sp| sp.content.as_ref()).collect();
+    assert_eq!(joined, s);
+    let rev_text: String = highlighted
+        .spans
+        .iter()
+        .filter(|sp| sp.style.add_modifier.contains(ratatui::style::Modifier::REVERSED))
+        .map(|sp| sp.content.as_ref())
+        .collect();
+    assert_eq!(rev_text, "👨‍👩‍👧‍👦 hello");
+
+    let wrapped = super::markdown::wrap_with_continuation_prefix("prefix 👨‍👩‍👧‍👦 suffix", 10, "  ");
+    assert!(
+        wrapped.iter().any(|l| l.contains("👨‍👩‍👧‍👦")),
+        "ZWJ emoji grapheme must not be torn across wrap boundary: {wrapped:?}"
+    );
+}

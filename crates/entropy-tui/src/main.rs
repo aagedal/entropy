@@ -706,7 +706,22 @@ async fn main() -> anyhow::Result<()> {
 
     let worktree_info = if let Some(ref wt_arg) = cli.worktree {
         let name = (!wt_arg.trim().is_empty()).then_some(wt_arg.as_str());
-        Some(entropy::create_or_attach_session_worktree(&raw_workspace_root, name).await?)
+        let pre_rules = EntropyConfig::load_with_trust(
+            Some(&raw_workspace_root),
+            trust_store_path.as_deref(),
+            cli.trust_workspace,
+        )
+        .config
+        .permissions
+        .path_boundary_rules();
+        Some(
+            entropy::create_or_attach_session_worktree_with_rules(
+                &raw_workspace_root,
+                name,
+                &pre_rules,
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -1534,12 +1549,22 @@ async fn run_tui(
     impl Drop for TerminalGuard {
         fn drop(&mut self) {
             if self.active {
+                let already_restored = self.restored.load(Ordering::SeqCst);
                 Self::restore_raw(
                     self.inline_mode,
                     self.entered_alt,
                     self.enabled_paste,
                     &self.restored,
                 );
+                if already_restored {
+                    // `terminal` drops *before* `term_guard`, so a mid-frame panic after the
+                    // panic hook ran `restore_raw` can flush a buffered `BeginSynchronizedUpdate`
+                    // from `terminal`'s `BufWriter`. Emit `EndSynchronizedUpdate` again here so
+                    // sync-capable terminals never stay wedged buffering output.
+                    let mut out = io::stdout();
+                    let _ = execute!(out, EndSynchronizedUpdate);
+                    let _ = out.flush();
+                }
                 self.active = false;
             }
         }
@@ -1583,6 +1608,7 @@ async fn run_tui(
     }));
 
     enable_raw_mode()?;
+    let setup_tui_scope = TuiLoopScopeGuard(ON_TUI_LOOP.with(|flag| flag.replace(true)));
     let mut term_guard = TerminalGuard {
         inline_mode,
         entered_alt: false,
@@ -1685,6 +1711,10 @@ async fn run_tui(
         );
         app_state.worktree_info = Some(wt);
     }
+
+    // Drop the synchronous setup scope guard before awaiting `TuiScopedFuture` (which tracks
+    // `ON_TUI_LOOP` across every poll on any Tokio worker thread).
+    drop(setup_tui_scope);
 
     // Ensure terminal is always restored even on error or panic.
     let result =
@@ -2724,7 +2754,18 @@ pub(crate) fn spawn_mcp_connect_with_pending(
     let root = state.workspace_root.clone();
     let tx = tx.clone();
     tokio::spawn(async move {
-        let mgr = Arc::new(McpManager::connect_all(&allowed_mcp, &root).await);
+        let mgr = match tokio::time::timeout(
+            Duration::from_secs(20),
+            McpManager::connect_all(&allowed_mcp, &root),
+        )
+        .await
+        {
+            Ok(m) => Arc::new(m),
+            Err(_) => {
+                let empty = std::collections::BTreeMap::new();
+                Arc::new(McpManager::connect_all(&empty, &root).await)
+            }
+        };
         let _ = mcp_watch_tx.send(Some(mgr.clone()));
         let _ = tx.send(TuiEvent::McpReady {
             seq: mcp_seq,
