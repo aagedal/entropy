@@ -1021,7 +1021,7 @@ fn outline_markdown(text: &str) -> Vec<(usize, usize, String)> {
         }
         let hashes = t.bytes().take_while(|b| *b == b'#').count();
         if (1..=3).contains(&hashes) && t.as_bytes().get(hashes) == Some(&b' ') {
-            out.push((idx + 1, hashes - 1, trim_signature(t)));
+            out.push((idx + 1, hashes - 1, truncate_chars(t, 100)));
         }
     }
     out
@@ -1134,5 +1134,13 @@ fn helper_one() {}
             "unexpected BaseNode hash in {:?}",
             pre.defined_ident_hashes
         );
+    }
+
+    #[test]
+    fn outline_markdown_preserves_braces_in_headings() {
+        let md = "# Title\n## Using {{path}} placeholders\n";
+        let items = outline_markdown(md);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].2, "## Using {{path}} placeholders");
     }
 }

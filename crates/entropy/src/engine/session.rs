@@ -273,15 +273,33 @@ impl SessionManager {
                 .insert(chat.to_string());
             let _ = turn.stop.send(true);
         }
+        drop(running);
+        self.chat_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(chat);
     }
 
     pub fn stop_project(&self, project: &str) {
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         let mut deleted = self.deleted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed_chats = Vec::new();
         for (chat, turn) in running.iter() {
             if turn.project == project {
                 deleted.insert(chat.clone());
+                removed_chats.push(chat.clone());
                 let _ = turn.stop.send(true);
+            }
+        }
+        drop(deleted);
+        drop(running);
+        if !removed_chats.is_empty() {
+            let mut approvals = self
+                .chat_approvals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for chat in removed_chats {
+                approvals.remove(&chat);
             }
         }
     }

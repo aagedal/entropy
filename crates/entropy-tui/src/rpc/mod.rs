@@ -1713,13 +1713,40 @@ where
                         let done_tx = internal_tx.clone();
                         let mut cancel_rx = async_cancel_rx.clone();
                         tokio::spawn(async move {
-                            struct AsyncOpGuard(mpsc::UnboundedSender<InternalEvent>);
-                            impl Drop for AsyncOpGuard {
+                            struct McpAsyncGuard {
+                                done_tx: mpsc::UnboundedSender<InternalEvent>,
+                                writer: AsyncFrameWriter,
+                                req_id: Option<Option<Value>>,
+                                op_name: &'static str,
+                            }
+                            impl Drop for McpAsyncGuard {
                                 fn drop(&mut self) {
-                                    let _ = self.0.send(InternalEvent::AsyncOpDone);
+                                    if let Some(req_id) = self.req_id.take() {
+                                        let w = self.writer.clone();
+                                        let done_tx = self.done_tx.clone();
+                                        let op_name = self.op_name;
+                                        if let Ok(h) = tokio::runtime::Handle::try_current() {
+                                            h.spawn(async move {
+                                                write_err(
+                                                    &w,
+                                                    req_id,
+                                                    format!("{op_name} task terminated unexpectedly"),
+                                                )
+                                                .await;
+                                                let _ = done_tx.send(InternalEvent::AsyncOpDone);
+                                            });
+                                            return;
+                                        }
+                                    }
+                                    let _ = self.done_tx.send(InternalEvent::AsyncOpDone);
                                 }
                             }
-                            let _guard = AsyncOpGuard(done_tx);
+                            let mut guard = McpAsyncGuard {
+                                done_tx,
+                                writer: writer.clone(),
+                                req_id: Some(req_id.clone()),
+                                op_name: "mcp_read_resource",
+                            };
                             let mcp = match mcp_now {
                                 Some(m) => Some(m),
                                 None => match pending_now {
@@ -1732,6 +1759,7 @@ where
                                                 }
                                             }
                                         } => {
+                                            guard.req_id = None;
                                             write_err(&writer, req_id, "mcp_read_resource cancelled").await;
                                             return;
                                         }
@@ -1740,6 +1768,7 @@ where
                                 },
                             };
                             let Some(mcp) = mcp else {
+                                guard.req_id = None;
                                 write_err(&writer, req_id, "no MCP servers connected").await;
                                 return;
                             };
@@ -1755,6 +1784,7 @@ where
                                 server.as_deref(),
                                 &matched,
                             ) {
+                                guard.req_id = None;
                                 write_err(&writer, req_id, err).await;
                                 return;
                             }
@@ -1768,6 +1798,7 @@ where
                                     }
                                 } => None,
                             };
+                            guard.req_id = None;
                             match res {
                                 None => write_err(&writer, req_id, "mcp_read_resource cancelled").await,
                                 Some(Ok(content)) => {
@@ -1814,13 +1845,40 @@ where
                         let done_tx = internal_tx.clone();
                         let mut cancel_rx = async_cancel_rx.clone();
                         tokio::spawn(async move {
-                            struct AsyncOpGuard(mpsc::UnboundedSender<InternalEvent>);
-                            impl Drop for AsyncOpGuard {
+                            struct McpAsyncGuard {
+                                done_tx: mpsc::UnboundedSender<InternalEvent>,
+                                writer: AsyncFrameWriter,
+                                req_id: Option<Option<Value>>,
+                                op_name: &'static str,
+                            }
+                            impl Drop for McpAsyncGuard {
                                 fn drop(&mut self) {
-                                    let _ = self.0.send(InternalEvent::AsyncOpDone);
+                                    if let Some(req_id) = self.req_id.take() {
+                                        let w = self.writer.clone();
+                                        let done_tx = self.done_tx.clone();
+                                        let op_name = self.op_name;
+                                        if let Ok(h) = tokio::runtime::Handle::try_current() {
+                                            h.spawn(async move {
+                                                write_err(
+                                                    &w,
+                                                    req_id,
+                                                    format!("{op_name} task terminated unexpectedly"),
+                                                )
+                                                .await;
+                                                let _ = done_tx.send(InternalEvent::AsyncOpDone);
+                                            });
+                                            return;
+                                        }
+                                    }
+                                    let _ = self.done_tx.send(InternalEvent::AsyncOpDone);
                                 }
                             }
-                            let _guard = AsyncOpGuard(done_tx);
+                            let mut guard = McpAsyncGuard {
+                                done_tx,
+                                writer: writer.clone(),
+                                req_id: Some(req_id.clone()),
+                                op_name: "mcp_get_prompt",
+                            };
                             let mcp = match mcp_now {
                                 Some(m) => Some(m),
                                 None => match pending_now {
@@ -1833,6 +1891,7 @@ where
                                                 }
                                             }
                                         } => {
+                                            guard.req_id = None;
                                             write_err(&writer, req_id, "mcp_get_prompt cancelled").await;
                                             return;
                                         }
@@ -1841,6 +1900,7 @@ where
                                 },
                             };
                             let Some(mcp) = mcp else {
+                                guard.req_id = None;
                                 write_err(&writer, req_id, "no MCP servers connected").await;
                                 return;
                             };
@@ -1856,6 +1916,7 @@ where
                                 server.as_deref(),
                                 &matched,
                             ) {
+                                guard.req_id = None;
                                 write_err(&writer, req_id, err).await;
                                 return;
                             }
@@ -1869,6 +1930,7 @@ where
                                     }
                                 } => None,
                             };
+                            guard.req_id = None;
                             match res {
                                 None => write_err(&writer, req_id, "mcp_get_prompt cancelled").await,
                                 Some(Ok(messages)) => {

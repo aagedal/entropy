@@ -5322,3 +5322,70 @@ fn apply_request_auth_and_headers_sets_provider_auth_openrouter_defaults_and_blo
         "gpt-4o"
     ));
 }
+
+#[test]
+fn extract_text_tool_calls_parses_multiple_xml_functions_in_one_tool_call_block() {
+    let tools = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read",
+                "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "grep",
+                "parameters": { "type": "object", "properties": { "pattern": { "type": "string" } } }
+            }
+        }),
+    ];
+    let content = "Checking both:\n<tool_call>\n<function=read>\n<parameter=path>\nCargo.toml\n</parameter>\n</function>\n<function=grep>\n<parameter=pattern>\nfn main\n</parameter>\n</function>\n</tool_call>";
+    let (cleaned, calls) = extract_text_tool_calls(content, &tools);
+    assert_eq!(cleaned, "Checking both:");
+    assert_eq!(calls.len(), 2, "expected both XML functions, got: {calls:?}");
+    assert_eq!(calls[0].name, "read");
+    assert_eq!(
+        serde_json::from_str::<Value>(&calls[0].arguments).unwrap()["path"],
+        "Cargo.toml"
+    );
+    assert_eq!(calls[1].name, "grep");
+    assert_eq!(
+        serde_json::from_str::<Value>(&calls[1].arguments).unwrap()["pattern"],
+        "fn main"
+    );
+}
+
+#[test]
+fn openai_completions_reasoning_text_requests_set_low_reasoning_effort() {
+    let body = build_text_request(
+        WireProtocol::OpenAiCompletions,
+        "o3",
+        "sys",
+        "hi",
+        512,
+        Some(0.2),
+    );
+    assert_eq!(body["max_completion_tokens"], 1536);
+    assert_eq!(body["reasoning_effort"], "low");
+
+    let mut ep = ModelEndpoint::new(
+        "https://api.openai.com/v1/chat/completions",
+        "sk-test",
+        "gpt-5",
+        128_000,
+    );
+    ep.wire = Some(WireProtocol::OpenAiCompletions);
+    let cached = build_cached_prefix_text_request(
+        &ep,
+        WireProtocol::OpenAiCompletions,
+        "sys",
+        &[json!({"role": "user", "content": "summarize"})],
+        &[],
+        512,
+        None,
+    );
+    assert_eq!(cached["max_completion_tokens"], 1536);
+    assert_eq!(cached["reasoning_effort"], "low");
+}

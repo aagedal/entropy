@@ -1427,9 +1427,12 @@ fn build_macos_seatbelt_profile_inner(
     rules.push_str("(deny file-read* (literal \"/dev/tty\"))\n");
     for target in sensitive {
         let esc = sbpl_escape(target);
+        let target_posix = target.to_string_lossy().replace('\\', "/");
+        let ci_re = crate::path_rules::seatbelt_abs_subpath_ci_regex(&target_posix);
+        let esc_re = sbpl_regex_literal_escape(&ci_re);
         rules.push_str(&format!(
-            "(deny file-read* (subpath \"{esc}\") (literal \"{esc}\"))\n\
-             (deny file-write* (subpath \"{esc}\") (literal \"{esc}\"))\n"
+            "(deny file-read* (subpath \"{esc}\") (literal \"{esc}\") (regex #\"{esc_re}\"))\n\
+             (deny file-write* (subpath \"{esc}\") (literal \"{esc}\") (regex #\"{esc_re}\"))\n"
         ));
     }
     if !path_rules.is_empty() {
@@ -1437,6 +1440,7 @@ fn build_macos_seatbelt_profile_inner(
         let ws_posix = ws_resolved.to_string_lossy().replace('\\', "/");
         let ws_posix = ws_posix.trim_end_matches('/');
         let mut protected_ancestors = std::collections::BTreeSet::new();
+        let mut protected_glob_ancestors = std::collections::BTreeSet::new();
         for rule in path_rules
             .hidden_paths
             .iter()
@@ -1447,22 +1451,35 @@ fn build_macos_seatbelt_profile_inner(
             };
             let trimmed = norm.trim_matches('/');
             let mut prefix = String::new();
+            let mut has_wild = false;
             let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
             if segs.len() > 1 {
                 for seg in &segs[..segs.len() - 1] {
-                    if seg.contains('*') || seg.contains('?') {
+                    if *seg == "**" {
                         break;
+                    }
+                    if seg.contains('*') || seg.contains('?') {
+                        has_wild = true;
                     }
                     if !prefix.is_empty() {
                         prefix.push('/');
                     }
                     prefix.push_str(seg);
-                    protected_ancestors.insert(prefix.clone());
+                    if has_wild {
+                        protected_glob_ancestors.insert(prefix.clone());
+                    } else {
+                        protected_ancestors.insert(prefix.clone());
+                    }
                 }
             }
         }
         for ancestor in protected_ancestors {
             let re = crate::path_rules::seatbelt_exact_ci_regex(ws_posix, &ancestor);
+            let esc_re = sbpl_regex_literal_escape(&re);
+            rules.push_str(&format!("(deny file-write-unlink (regex #\"{esc_re}\"))\n"));
+        }
+        for ancestor in protected_glob_ancestors {
+            let re = crate::path_rules::seatbelt_glob_exact_ci_regex(ws_posix, &ancestor);
             let esc_re = sbpl_regex_literal_escape(&re);
             rules.push_str(&format!("(deny file-write-unlink (regex #\"{esc_re}\"))\n"));
         }
@@ -4464,6 +4481,33 @@ mod tests {
             sbpl.contains("(deny file-write-unlink (regex #\"^/")
                 && sbpl.contains("\\.[gG][iI][tT][hH][uU][bB]$\"))"),
             "expected `.github` ancestor unlink guard in SBPL:\n{sbpl}"
+        );
+
+        // Wildcard ancestor rules (e.g. `crates/*/secrets/`) must also guard intermediate
+        // directories (`crates/[^/]*`) against rename, and sensitive targets must emit
+        // APFS-safe case-insensitive regex rules.
+        let wild_rules = crate::path_rules::PathBoundaryRules::new(
+            vec!["crates/*/secrets/".into()],
+            vec![],
+        );
+        let home = PathBuf::from("/Users/alice");
+        let sensitive = vec![home.join(".cargo/credentials.toml")];
+        let wild_sbpl = build_macos_seatbelt_profile_inner(
+            &ws,
+            Some(&home),
+            &tmp,
+            false,
+            &[],
+            &sensitive,
+            &wild_rules,
+        );
+        assert!(
+            wild_sbpl.contains("[cC][rR][aA][tT][eE][sS]/[^/]*$\"))"),
+            "expected wildcard ancestor unlink guard in SBPL:\n{wild_sbpl}"
+        );
+        assert!(
+            wild_sbpl.contains("[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]\\.[tT][oO][mM][lL]"),
+            "expected case-insensitive sensitive cache credential regex in SBPL:\n{wild_sbpl}"
         );
     }
 }

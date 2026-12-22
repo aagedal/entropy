@@ -715,6 +715,10 @@ impl CommandRunner for AcpTerminalRunner {
                     });
                 }
                 Err(e) => {
+                    if !self.bridge.is_closed() {
+                        self.kill_terminal_with_timeout(&terminal_id, Duration::from_secs(2))
+                            .await;
+                    }
                     self.release_terminal(&terminal_id).await;
                     term_guard.terminal_id = None;
                     return Err(e.into_message());

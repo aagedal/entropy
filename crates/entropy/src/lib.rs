@@ -98,6 +98,7 @@ pub use explain::{CommandExplanation, CommandRisk, explain_shell_command};
 pub use git::{
     CommitResult, EphemeralWorktree, GitSummary, PrDraft, PullRequestInfo, PushResult, ReviewDiff,
     ReviewTarget, SessionWorktreeInfo, WorktreeChanges, create_or_attach_session_worktree,
+    create_or_attach_session_worktree_with_rules,
 };
 pub use hooks::{
     HookConfig, HookEvent, HookRunner, PreToolHookOutcome, StopHookOutcome, UserPromptHookOutcome,

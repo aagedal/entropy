@@ -877,14 +877,7 @@ fn retain_git_ignored_files(
     }
     let mut rel_to_orig: Vec<(String, PathBuf)> = Vec::with_capacity(files.len());
     for p in files.keys() {
-        let canon = std::fs::canonicalize(p)
-            .or_else(|_| {
-                p.parent()
-                    .and_then(|par| std::fs::canonicalize(par).ok())
-                    .map(|par| p.file_name().map_or(par.clone(), |name| par.join(name)))
-                    .ok_or_else(|| std::io::Error::other("unresolvable"))
-            })
-            .unwrap_or_else(|_| p.clone());
+        let canon = crate::fs_util::resolve_real_path(p).unwrap_or_else(|| p.clone());
         if let Ok(rel) = canon.strip_prefix(repo_root) {
             let rel_posix = rel.to_string_lossy().replace('\\', "/");
             if !rel_posix.is_empty() {
@@ -1365,17 +1358,7 @@ impl CheckpointRecorder {
                 let mut in_repo = BTreeMap::new();
                 let mut outside_repo = BTreeMap::new();
                 for (p, contents) in files {
-                    let canon = std::fs::canonicalize(&p)
-                        .or_else(|_| {
-                            p.parent()
-                                .and_then(|par| std::fs::canonicalize(par).ok())
-                                .map(|par| {
-                                    p.file_name()
-                                        .map_or(par.clone(), |name| par.join(name))
-                                })
-                                .ok_or_else(|| std::io::Error::other("unresolvable"))
-                        })
-                        .unwrap_or_else(|_| p.clone());
+                    let canon = crate::fs_util::resolve_real_path(&p).unwrap_or_else(|| p.clone());
                     if canon.starts_with(repo_root) {
                         in_repo.insert(p, contents);
                     } else {

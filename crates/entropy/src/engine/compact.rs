@@ -346,7 +346,10 @@ fn effective_cached_compaction_max_tokens(
     let bumped = max_tokens.saturating_add(1_024);
     match wire {
         WireProtocol::AnthropicMessages => {
-            if endpoint.reasoning_effort != ReasoningEffort::Off {
+            if !matches!(
+                endpoint.reasoning_effort,
+                ReasoningEffort::Auto | ReasoningEffort::Off
+            ) {
                 bumped.max(1_536)
             } else {
                 max_tokens
@@ -510,6 +513,30 @@ mod tests {
 
     #[test]
     fn effective_cached_compaction_max_tokens_accounts_for_thinking_headroom() {
+        // Explicit Anthropic thinking levels (`Low`/`Medium`/`High`/`XHigh`) attach `thinking`
+        // and bump `max_tokens` by +1024 (min 1536); `Auto` and `Off` leave `thinking` omitted.
+        let anthropic_med = endpoint_for(
+            "https://api.anthropic.com/v1/messages",
+            "claude-sonnet-4-5",
+            ReasoningEffort::Medium,
+        );
+        assert_eq!(
+            effective_cached_compaction_max_tokens(
+                &anthropic_med,
+                WireProtocol::AnthropicMessages,
+                1_024
+            ),
+            2_048
+        );
+        assert_eq!(
+            effective_cached_compaction_max_tokens(
+                &anthropic_med,
+                WireProtocol::AnthropicMessages,
+                256
+            ),
+            1_536
+        );
+
         let anthropic_auto = endpoint_for(
             "https://api.anthropic.com/v1/messages",
             "claude-sonnet-4-5",
@@ -521,15 +548,7 @@ mod tests {
                 WireProtocol::AnthropicMessages,
                 1_024
             ),
-            2_048
-        );
-        assert_eq!(
-            effective_cached_compaction_max_tokens(
-                &anthropic_auto,
-                WireProtocol::AnthropicMessages,
-                256
-            ),
-            1_536
+            1_024
         );
 
         let anthropic_off = endpoint_for(

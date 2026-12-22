@@ -418,6 +418,23 @@ pub(crate) fn seatbelt_exact_ci_regex(root_posix: &str, rel_posix: &str) -> Stri
     format!("^{root_re}/{rel_re}$")
 }
 
+/// Converts a workspace-relative ancestor glob prefix (`rel_glob`, e.g. `crates/*`) under
+/// `root_posix` into an APFS-safe case-insensitive POSIX ERE regex matching that exact ancestor.
+pub(crate) fn seatbelt_glob_exact_ci_regex(root_posix: &str, rel_glob: &str) -> String {
+    let root = root_posix.trim_end_matches('/');
+    let root_re = literal_to_ci_ere(root);
+    let rel_re = glob_to_ci_ere(rel_glob);
+    format!("^{root_re}/{rel_re}$")
+}
+
+/// Converts an absolute path (`abs_posix`, e.g. `/Users/alice/.cargo/credentials.toml`) into an
+/// APFS-safe case-insensitive POSIX ERE regex matching both the path and any descendants.
+pub(crate) fn seatbelt_abs_subpath_ci_regex(abs_posix: &str) -> String {
+    let trimmed = abs_posix.trim_end_matches('/');
+    let re = literal_to_ci_ere(trimmed);
+    format!("^{re}(/.*)?$")
+}
+
 /// Converts a literal path segment/prefix into an APFS-safe case-insensitive POSIX ERE,
 /// escaping all regex metacharacters (including `*` and `?`) and matching ASCII letters
 /// case-insensitively (`[aA]`).

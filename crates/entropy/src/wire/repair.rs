@@ -522,62 +522,90 @@ fn repair_unclosed_delimiters(s: &str) -> Option<String> {
 }
 
 /// Extracts Hermes/Qwen/Llama-style `<tool_call>{"name": "...", "arguments": {...}}</tool_call>`
-/// Parses Qwen3/Hermes XML function syntax (`<function=name><parameter=k>v</parameter></function>`)
-/// into `(name, repaired_json_args)` if `name` is in `allowed_names`.
-fn parse_xml_function_call(
+/// Parses all Qwen3/Hermes XML function calls (`<function=name><parameter=k>v</parameter></function>`)
+/// inside `raw` into `(name, repaired_json_args)` for each `name` in `allowed_names`.
+fn parse_xml_function_calls(
     raw: &str,
     allowed_names: &std::collections::HashSet<&str>,
     allowed_tools: &[Value],
-) -> Option<(String, String)> {
+) -> Vec<(String, String)> {
     const FN_OPEN: &str = "<function=";
     const FN_CLOSE: &str = "</function>";
     const PARAM_OPEN: &str = "<parameter=";
     const PARAM_CLOSE: &str = "</parameter>";
 
-    let start = raw.find(FN_OPEN)?;
-    let after_eq = start + FN_OPEN.len();
-    let name_end = after_eq + raw[after_eq..].find('>')?;
-    let name = raw[after_eq..name_end].trim().trim_matches('"').trim_matches('\'');
-    if !allowed_names.contains(name) {
-        return None;
-    }
-    let body_start = name_end + 1;
-    let body_end = raw[body_start..]
-        .find(FN_CLOSE)
-        .map(|rel| body_start + rel)
-        .unwrap_or(raw.len());
-    let body = &raw[body_start..body_end];
-
-    let mut map = serde_json::Map::new();
-    let mut cursor = 0usize;
-    while let Some(p_rel) = body[cursor..].find(PARAM_OPEN) {
-        let p_start = cursor + p_rel + PARAM_OPEN.len();
-        let k_rel = body[p_start..].find('>')?;
-        let key = body[p_start..p_start + k_rel]
+    let mut parsed = Vec::new();
+    let mut scan = 0usize;
+    while let Some(rel_start) = raw[scan..].find(FN_OPEN) {
+        let start = scan + rel_start;
+        let after_eq = start + FN_OPEN.len();
+        let Some(name_rel_end) = raw[after_eq..].find('>') else {
+            break;
+        };
+        let name_end = after_eq + name_rel_end;
+        let name = raw[after_eq..name_end]
             .trim()
             .trim_matches('"')
             .trim_matches('\'');
-        let v_start = p_start + k_rel + 1;
-        let v_end_rel = body[v_start..].find(PARAM_CLOSE)?;
-        let mut val_str = &body[v_start..v_start + v_end_rel];
-        // Strip single surrounding newline commonly emitted by Qwen3 XML templates while
-        // preserving internal indentation/newlines of code parameters.
-        if let Some(s) = val_str.strip_prefix("\r\n").or_else(|| val_str.strip_prefix('\n')) {
-            val_str = s;
+        let body_start = name_end + 1;
+        let (body_end, next_scan) = match raw[body_start..].find(FN_CLOSE) {
+            Some(rel) => (body_start + rel, body_start + rel + FN_CLOSE.len()),
+            None => (raw.len(), raw.len()),
+        };
+        scan = next_scan;
+        if !allowed_names.contains(name) {
+            continue;
         }
-        if let Some(s) = val_str.strip_suffix("\r\n").or_else(|| val_str.strip_suffix('\n')) {
-            val_str = s;
-        }
-        if !key.is_empty() {
-            map.insert(key.to_string(), Value::String(val_str.to_string()));
-        }
-        cursor = v_start + v_end_rel + PARAM_CLOSE.len();
-    }
+        let body = &raw[body_start..body_end];
 
-    let schema = find_tool_parameters_schema(allowed_tools, name);
-    let raw_obj = Value::Object(map).to_string();
-    let repaired = repair_tool_arguments_with_schema(&raw_obj, schema);
-    Some((name.to_string(), repaired))
+        let mut map = serde_json::Map::new();
+        let mut cursor = 0usize;
+        let mut param_malformed = false;
+        while let Some(p_rel) = body[cursor..].find(PARAM_OPEN) {
+            let p_start = cursor + p_rel + PARAM_OPEN.len();
+            let Some(k_rel) = body[p_start..].find('>') else {
+                param_malformed = true;
+                break;
+            };
+            let key = body[p_start..p_start + k_rel]
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            let v_start = p_start + k_rel + 1;
+            let Some(v_end_rel) = body[v_start..].find(PARAM_CLOSE) else {
+                param_malformed = true;
+                break;
+            };
+            let mut val_str = &body[v_start..v_start + v_end_rel];
+            // Strip single surrounding newline commonly emitted by Qwen3 XML templates while
+            // preserving internal indentation/newlines of code parameters.
+            if let Some(s) = val_str
+                .strip_prefix("\r\n")
+                .or_else(|| val_str.strip_prefix('\n'))
+            {
+                val_str = s;
+            }
+            if let Some(s) = val_str
+                .strip_suffix("\r\n")
+                .or_else(|| val_str.strip_suffix('\n'))
+            {
+                val_str = s;
+            }
+            if !key.is_empty() {
+                map.insert(key.to_string(), Value::String(val_str.to_string()));
+            }
+            cursor = v_start + v_end_rel + PARAM_CLOSE.len();
+        }
+        if param_malformed {
+            continue;
+        }
+
+        let schema = find_tool_parameters_schema(allowed_tools, name);
+        let raw_obj = Value::Object(map).to_string();
+        let repaired = repair_tool_arguments_with_schema(&raw_obj, schema);
+        parsed.push((name.to_string(), repaired));
+    }
+    parsed
 }
 
 fn parse_json_tool_call_value(
@@ -591,12 +619,8 @@ fn parse_json_tool_call_value(
     }
     let schema = find_tool_parameters_schema(allowed_tools, name);
     let args = match v.get("arguments").or_else(|| v.get("parameters")) {
-        Some(Value::Object(_)) => {
-            let raw_obj = v
-                .get("arguments")
-                .or_else(|| v.get("parameters"))
-                .unwrap()
-                .to_string();
+        Some(obj @ Value::Object(_)) => {
+            let raw_obj = obj.to_string();
             repair_tool_arguments_with_schema(&raw_obj, schema)
         }
         Some(Value::String(s)) => {
@@ -764,27 +788,32 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
                 .ok()
                 .and_then(|v| parse_json_tool_call_value(&v, &allowed_names, allowed_tools))
         };
-        let parsed_call = if raw_inner.starts_with('{') {
-            parse_json().or_else(|| {
-                raw_inner
-                    .contains("<function=")
-                    .then(|| parse_xml_function_call(raw_inner, &allowed_names, allowed_tools))
-                    .flatten()
-            })
-        } else if raw_inner.contains("<function=") {
-            parse_xml_function_call(raw_inner, &allowed_names, allowed_tools)
-        } else {
+        let parsed_calls: Vec<(String, String)> = if raw_inner.starts_with('{') {
             parse_json()
+                .map(|c| vec![c])
+                .unwrap_or_else(|| {
+                    if raw_inner.contains("<function=") {
+                        parse_xml_function_calls(raw_inner, &allowed_names, allowed_tools)
+                    } else {
+                        Vec::new()
+                    }
+                })
+        } else if raw_inner.contains("<function=") {
+            parse_xml_function_calls(raw_inner, &allowed_names, allowed_tools)
+        } else {
+            parse_json().into_iter().collect()
         };
 
-        if let Some((name, arguments)) = parsed_call {
+        if !parsed_calls.is_empty() {
             cleaned.push_str(&content[cursor..start]);
-            let id = super::next_synthetic_call_id("call_text");
-            calls.push(ToolCall {
-                id,
-                name,
-                arguments,
-            });
+            for (name, arguments) in parsed_calls {
+                let id = super::next_synthetic_call_id("call_text");
+                calls.push(ToolCall {
+                    id,
+                    name,
+                    arguments,
+                });
+            }
             cursor = body_end + CLOSE.len();
         } else if content[body_start..body_end].contains(OPEN) {
             cleaned.push_str(&content[cursor..body_start]);
@@ -819,7 +848,9 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
             };
             let end = start + rel_end + FN_CLOSE.len();
             if let Some((name, arguments)) =
-                parse_xml_function_call(&content[start..end], &allowed_names, allowed_tools)
+                parse_xml_function_calls(&content[start..end], &allowed_names, allowed_tools)
+                    .into_iter()
+                    .next()
             {
                 cleaned.push_str(&content[cursor..start]);
                 calls.push(ToolCall {
