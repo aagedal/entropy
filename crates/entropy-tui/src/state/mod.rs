@@ -4050,6 +4050,7 @@ impl AppState {
         self.persistent_shell = self.config.persistent_shell.unwrap_or(false);
         self.minimal_context = next_minimal;
         self.minimal_context_user_override = None;
+        self.was_minimal_before_plan = false;
         self.saved_approvals_before_minimal = next_minimal.then_some(base_approvals);
         self.post_edit_check = post_edit_check;
         self.lsp_manager = lsp_manager;
@@ -4964,6 +4965,11 @@ impl AppState {
                 .or_else(|| preset.and_then(|p| p.api_key_env));
             let is_active = self.connection.profile.as_deref() == Some(name.as_str());
             let has_active_key = is_active && !self.connection.api_key.trim().is_empty();
+            let has_auth_header = entropy::RequestOverrides {
+                headers: prof.headers.clone(),
+                ..Default::default()
+            }
+            .has_auth_header();
             let has_key = prof.api_key.as_deref().is_some_and(|k| !k.trim().is_empty())
                 || prof
                     .api_key_env
@@ -4971,6 +4977,7 @@ impl AppState {
                     .is_some_and(|e| std::env::var(e).is_ok_and(|v| !v.trim().is_empty()))
                 || (prof.api_key_env.is_none()
                     && preset.is_some_and(|p| p.has_env_api_key()))
+                || has_auth_header
                 || has_active_key;
             let is_local = preset.is_some_and(|p| p.is_local)
                 || (env_name.is_none()
@@ -5120,11 +5127,15 @@ impl AppState {
             );
         } else {
             self.capabilities = self.build_capabilities;
+            let config_wants_minimal = self.minimal_context_user_override != Some(false)
+                && self
+                    .config
+                    .effective_minimal_context_for_active_profile(
+                        self.connection.profile.as_deref(),
+                    );
             let restore_minimal = (self.was_minimal_before_plan
                 || self.cli_overrides.minimal_context
-                || self
-                    .config
-                    .effective_minimal_context_for_active_profile(self.connection.profile.as_deref()))
+                || config_wants_minimal)
                 && self.capabilities.bash
                 && self.capabilities.edits;
             self.was_minimal_before_plan = false;
@@ -5225,6 +5236,7 @@ impl AppState {
         }
         self.minimal_context = true;
         self.minimal_context_user_override = Some(true);
+        self.was_minimal_before_plan = false;
         self.approvals = ApprovalPolicy::Never;
         let sb_note = if self.sandbox.is_enabled() {
             format!(" OS sandbox: {}.", self.sandbox.config_value())
@@ -5320,6 +5332,9 @@ impl AppState {
                 && let Some(prev) = self.saved_approvals_before_minimal.take()
             {
                 self.approvals = prev;
+                if prev != ApprovalPolicy::Never {
+                    self.sessions.set_auto_allow_session(false);
+                }
             }
             let policy_label = match self.effective_approvals() {
                 ApprovalPolicy::Commands => "commands",

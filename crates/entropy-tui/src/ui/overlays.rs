@@ -929,13 +929,18 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 "MCP Servers",
                 Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
             )));
-            if state.mcp_statuses.is_empty() {
+            let mcp_statuses = state
+                .mcp_manager
+                .as_ref()
+                .map(|m| m.live_statuses())
+                .unwrap_or_else(|| state.mcp_statuses.clone());
+            if mcp_statuses.is_empty() {
                 lines.push(Line::from(Span::styled(
                     "  None configured. Add `[mcp.<name>]` to ~/.config/entropy/config.toml or .entropy/config.toml.",
                     Style::default().fg(c_muted()),
                 )));
             } else {
-                for st in &state.mcp_statuses {
+                for st in &mcp_statuses {
                     let (mark, col) = if st.connected { ("●", c_ok()) } else { ("✖", c_err()) };
                     let detail = if st.connected {
                         let mut parts = vec![format!("{} tool(s)", st.tools.len())];
@@ -3697,13 +3702,18 @@ fn draw_status_overlay(
             } else {
                 "MCP Servers"
             }));
-            if state.mcp_statuses.is_empty() {
+            let mcp_statuses = state
+                .mcp_manager
+                .as_ref()
+                .map(|m| m.live_statuses())
+                .unwrap_or_else(|| state.mcp_statuses.clone());
+            if mcp_statuses.is_empty() {
                 lines.push(Line::from(Span::styled(
                     "  None configured — run `/import` or add `[mcp.<name>]` in config.toml ([e]).",
                     Style::default().fg(c_muted()),
                 )));
             } else {
-                for st in &state.mcp_statuses {
+                for st in &mcp_statuses {
                     let (mark, col) = if st.connected { ("●", c_ok()) } else { ("✖", c_err()) };
                     let proto = st
                         .protocol

@@ -35,6 +35,7 @@ pub(crate) fn apply_connection_to_config(
             to_save.api_key = None;
             to_save.api_key_env = None;
             to_save.headers.clear();
+            to_save.extra_body.clear();
         }
         to_save.profile = None;
         to_save.provider = None;
@@ -57,10 +58,11 @@ pub(crate) fn apply_connection_to_config(
         to_save.base_url = None;
         to_save.wire = None;
         if endpoint_changed {
-            // Never carry an old provider's secret key, env var, or custom headers over to a different endpoint.
+            // Never carry an old provider's secret key, env var, custom headers, or extra_body over to a different endpoint.
             to_save.api_key = None;
             to_save.api_key_env = None;
             to_save.headers.clear();
+            to_save.extra_body.clear();
         }
         if let Some(profile) = &conn.profile {
             to_save.profile = Some(profile.clone());
@@ -327,6 +329,7 @@ impl AppState {
         let approvals_specified =
             self.cli_overrides.approvals.is_some() || merged.approval_policy().is_some();
         self.minimal_context_user_override = None;
+        self.was_minimal_before_plan = false;
         if next_minimal_context {
             self.saved_approvals_before_minimal = Some(next_approvals);
             self.minimal_context = true;
@@ -463,6 +466,15 @@ impl AppState {
             );
             return;
         }
+        let endpoint_changed = if self.connection.profile.is_some() {
+            proj.profile != self.connection.profile
+        } else if self.connection.provider.is_some() {
+            proj.profile.is_some() || proj.provider != self.connection.provider
+        } else {
+            proj.profile.is_some()
+                || proj.provider.is_some()
+                || proj.base_url.as_deref() != Some(self.connection.base_url.as_str())
+        };
         // Clear previous endpoint overrides so the newly pinned target is unambiguous.
         proj.profile = None;
         proj.provider = None;
@@ -470,6 +482,10 @@ impl AppState {
         proj.base_url = None;
         proj.api_key = None;
         proj.api_key_env = None;
+        if endpoint_changed {
+            proj.headers.clear();
+            proj.extra_body.clear();
+        }
 
         if let Some(profile) = &self.connection.profile {
             proj.profile = Some(profile.clone());

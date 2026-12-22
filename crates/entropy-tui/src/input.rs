@@ -3691,14 +3691,21 @@ pub(crate) fn dispatch_action(
         }
         CommandAction::SideChat { question } => {
             let endpoint = state.connection.endpoint();
+            let masker = crate::build_secret_masker(&state.config, &endpoint);
             let chat_snapshot = state.chat.clone();
             let chat_id = state.chat.id.clone();
             let workspace_seq = state.workspace_seq;
             let tx = tx.clone();
             tokio::spawn(async move {
-                let res = entropy::side_chat_reply(&endpoint, &chat_snapshot, &[], &question)
-                    .await
-                    .map_err(|e| format!("{e:#}"));
+                let res = entropy::side_chat_reply_with_masker(
+                    &endpoint,
+                    &chat_snapshot,
+                    &[],
+                    &question,
+                    Some(&masker),
+                )
+                .await
+                .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(TuiEvent::SideChatFinished {
                     chat_id,
                     workspace_seq,
@@ -4359,14 +4366,21 @@ pub(crate) fn dispatch_action(
         }
         CommandAction::LearnMemory { focus } => {
             let endpoint = state.connection.endpoint();
+            let masker = crate::build_secret_masker(&state.config, &endpoint);
             let chat = state.chat.clone();
             let root = state.workspace_root.clone();
             let ws_seq = state.workspace_seq;
             let tx = tx.clone();
             tokio::spawn(async move {
-                let res = entropy::distill_project_memory(&endpoint, &chat, &root, focus.as_deref())
-                    .await
-                    .map_err(|e| format!("{e:#}"));
+                let res = entropy::distill_project_memory_with_masker(
+                    &endpoint,
+                    &chat,
+                    &root,
+                    focus.as_deref(),
+                    Some(&masker),
+                )
+                .await
+                .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(TuiEvent::LearnMemoryFinished {
                     seq: ws_seq,
                     result: res,

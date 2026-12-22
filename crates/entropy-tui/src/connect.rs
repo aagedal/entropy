@@ -260,7 +260,11 @@ impl ConnectionSpec {
                 reasoning_summary: config.reasoning_summary,
                 cache_warming: config.cache_warming,
                 stream_idle_timeout_secs: config.stream_idle_timeout_secs,
-                request_overrides: config.top_level_request_overrides(),
+                request_overrides: if config_targets_local_top_level(config) {
+                    config.top_level_request_overrides()
+                } else {
+                    RequestOverrides::default()
+                },
                 ..Default::default()
             },
             crate::state::ProviderTarget::Preset(id) => {
@@ -292,11 +296,7 @@ impl ConnectionSpec {
                     .filter(|s| !s.trim().is_empty())
             });
         let inherit_top_overrides = config.provider.as_deref() == Some(preset.id)
-            || (preset.is_local
-                && config
-                    .base_url
-                    .as_deref()
-                    .is_none_or(is_local_url));
+            || (preset.is_local && config_targets_local_top_level(config));
         Self {
             profile: None,
             provider: Some(preset.id.to_string()),
@@ -337,7 +337,11 @@ impl ConnectionSpec {
                 reasoning_summary: config.reasoning_summary,
                 cache_warming: config.cache_warming,
                 stream_idle_timeout_secs: config.stream_idle_timeout_secs,
-                request_overrides: config.top_level_request_overrides(),
+                request_overrides: if config_targets_local_top_level(config) {
+                    config.top_level_request_overrides()
+                } else {
+                    RequestOverrides::default()
+                },
                 ..Default::default()
             };
         };
@@ -366,7 +370,11 @@ impl ConnectionSpec {
                 reasoning_summary: config.reasoning_summary,
                 cache_warming: config.cache_warming,
                 stream_idle_timeout_secs: config.stream_idle_timeout_secs,
-                request_overrides: config.top_level_request_overrides(),
+                request_overrides: if config_targets_local_top_level(config) {
+                    config.top_level_request_overrides()
+                } else {
+                    RequestOverrides::default()
+                },
                 ..Default::default()
             };
         }
@@ -397,9 +405,8 @@ impl ConnectionSpec {
             || config
                 .base_url
                 .as_deref()
-                .is_some_and(|u| models::normalize_base_url(u).eq_ignore_ascii_case(&base_url))
-            || (is_local_url(&base_url)
-                && config.base_url.as_deref().is_none_or(is_local_url));
+                .is_some_and(|u| normalize_or_keep_query_endpoint(u).eq_ignore_ascii_case(&base_url))
+            || (is_local_url(&base_url) && config_targets_local_top_level(config));
         Self {
             profile: None,
             provider: preset.map(|p| p.id.to_string()),
@@ -600,13 +607,16 @@ impl Connection {
 
     /// True if this connection points at a known non-local API endpoint that requires a missing API key.
     pub fn missing_required_key(&self) -> bool {
-        self.api_key.trim().is_empty() && self.api_key_env.is_some()
+        self.api_key.trim().is_empty()
+            && self.api_key_env.is_some()
+            && !self.request_overrides.has_auth_header()
     }
 
     /// Refreshes endpoint override fields (`request_overrides`, `cache_warming`,
     /// `reasoning_summary`, `first_step_effort`, `stream_idle_timeout_secs`, and optionally
     /// `reasoning_effort`) from `config` for this active connection without bleeding an unrelated
-    /// default `[profiles.<name>]` into a non-profile provider or raw-URL connection.
+    /// default `[profiles.<name>]` or another endpoint's `[headers]`/`[extra_body]` into this
+    /// connection.
     pub fn apply_config_overrides(
         &mut self,
         config: &EntropyConfig,
@@ -622,26 +632,52 @@ impl Connection {
             reasoning_effort,
             request_overrides,
         ) = if let Some(active_profile) = self.profile.as_deref() {
-            let profile_arg = (config.profile.as_deref().map(str::trim)
-                != Some(active_profile.trim()))
-            .then_some(active_profile);
-            let resolved = config.resolve_endpoint(profile_arg, None);
-            (
-                resolved.cache_warming,
-                resolved.reasoning_summary,
-                resolved.first_step_effort,
-                resolved.stream_idle_timeout_secs,
-                resolved.reasoning_effort,
-                resolved.request_overrides,
-            )
+            if config.profiles.contains_key(active_profile)
+                || find_provider_preset(active_profile).is_some()
+            {
+                let profile_arg = (config.profile.as_deref().map(str::trim)
+                    != Some(active_profile.trim()))
+                .then_some(active_profile);
+                let resolved = config.resolve_endpoint(profile_arg, None);
+                (
+                    resolved.cache_warming,
+                    resolved.reasoning_summary,
+                    resolved.first_step_effort,
+                    resolved.stream_idle_timeout_secs,
+                    resolved.reasoning_effort,
+                    resolved.request_overrides,
+                )
+            } else {
+                (
+                    config.cache_warming,
+                    config.reasoning_summary,
+                    config.first_step_effort,
+                    config.stream_idle_timeout_secs,
+                    config.reasoning_effort,
+                    RequestOverrides::default(),
+                )
+            }
         } else {
+            let matches_top_level_endpoint = config.profile.is_none()
+                && (config
+                    .provider
+                    .as_deref()
+                    .is_some_and(|p| self.provider.as_deref() == Some(p))
+                    || config.base_url.as_deref().is_some_and(|u| {
+                        normalize_or_keep_query_endpoint(u).eq_ignore_ascii_case(&self.base_url)
+                    })
+                    || (is_local_url(&self.base_url) && config_targets_local_top_level(config)));
             (
                 config.cache_warming,
                 config.reasoning_summary,
                 config.first_step_effort,
                 config.stream_idle_timeout_secs,
                 config.reasoning_effort,
-                config.top_level_request_overrides(),
+                if matches_top_level_endpoint {
+                    config.top_level_request_overrides()
+                } else {
+                    RequestOverrides::default()
+                },
             )
         };
 
@@ -712,8 +748,13 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
         let stream_idle_timeout_secs = spec.stream_idle_timeout_secs;
         let request_overrides = spec.request_overrides;
 
-        // If a cloud provider preset needs an API key and none is set, return fast with a clear hint.
-        if !is_local && api_key.trim().is_empty() && let Some(env_name) = &spec.api_key_env {
+        // If a cloud provider preset needs an API key and none is set (nor a custom auth header
+        // such as `cf-aig-authorization` / `Authorization` / `x-api-key`), return fast with a clear hint.
+        if !is_local
+            && api_key.trim().is_empty()
+            && !request_overrides.has_auth_header()
+            && let Some(env_name) = &spec.api_key_env
+        {
             let model = spec.model.unwrap_or_default();
             let ctx = spec
                 .context_window
@@ -800,13 +841,22 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
     ];
 
     let total = candidates.len();
+    let probe_headers = spec.request_overrides.headers.clone();
     let mut probes: tokio::task::JoinSet<(usize, anyhow::Result<Vec<ModelInfo>>)> =
         tokio::task::JoinSet::new();
     for (idx, (_, base, key, _)) in candidates.iter().enumerate() {
         let base = (*base).to_string();
         let key = key.clone();
+        let headers = probe_headers.clone();
         probes.spawn(async move {
-            let res = models::fetch_models_with_timeout(&base, &key, probe_timeout).await;
+            let res = models::fetch_models_for_wire_with_headers_and_timeout(
+                &base,
+                &key,
+                Some(WireProtocol::OpenAiCompletions),
+                &headers,
+                probe_timeout,
+            )
+            .await;
             (idx, res)
         });
     }
@@ -1236,12 +1286,30 @@ fn is_local_superviser_url(base_url: &str) -> bool {
         || authority.eq_ignore_ascii_case("[::1]:8787")
 }
 
-/// Preserves explicit endpoint URLs that include required query parameters (e.g. Azure OpenAI
-/// `.../chat/completions?api-version=...`), while normalizing ordinary base URLs normally.
+/// Returns `true` only when top-level `config` targets a local endpoint (no active profile,
+/// no non-local provider preset, and no non-local `base_url`) so cloud `[headers]` / `[extra_body]`
+/// never leak onto local auto-discovered servers or local presets.
+fn config_targets_local_top_level(config: &EntropyConfig) -> bool {
+    config.profile.is_none()
+        && config
+            .provider
+            .as_deref()
+            .is_none_or(|id| find_provider_preset(id).is_some_and(|p| p.is_local))
+        && config.base_url.as_deref().is_none_or(is_local_url)
+}
+
+/// Preserves endpoint URLs that include required query parameters (e.g. Azure OpenAI
+/// `.../deployments/gpt4?api-version=...` or `.../chat/completions?api-version=...`), while
+/// normalizing ordinary base URLs normally.
 fn normalize_or_keep_query_endpoint(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.contains('?') && WireProtocol::explicit_from_endpoint_url(trimmed).is_some() {
-        trimmed.to_string()
+    if let Some((path, query)) = trimmed.split_once('?') {
+        if WireProtocol::explicit_from_endpoint_url(trimmed).is_some() {
+            trimmed.to_string()
+        } else {
+            let norm_path = models::normalize_base_url(path);
+            format!("{norm_path}?{query}")
+        }
     } else {
         models::normalize_base_url(trimmed)
     }
@@ -1331,5 +1399,108 @@ mod tests {
         let preset = entropy::find_provider_preset("anthropic").unwrap();
         let preset_spec = ConnectionSpec::from_preset(&cfg, preset, Some("sk-ant".into()));
         assert!(preset_spec.request_overrides.is_empty());
+    }
+
+    #[test]
+    fn cloud_headers_do_not_leak_across_endpoints_or_into_local_connections() {
+        let mut cloud_cfg = EntropyConfig {
+            provider: Some("openrouter".into()),
+            ..Default::default()
+        };
+        cloud_cfg
+            .headers
+            .insert("cf-aig-authorization".into(), "Bearer corp-secret-123".into());
+        cloud_cfg
+            .extra_body
+            .insert("provider".into(), serde_json::json!({"order": ["Anthropic"]}));
+
+        // 1. Switching to local preset / raw local URL / AutoLocal must NOT inherit cloud headers.
+        let ollama = entropy::find_provider_preset("ollama").unwrap();
+        assert!(
+            ConnectionSpec::from_preset(&cloud_cfg, ollama, None)
+                .request_overrides
+                .is_empty()
+        );
+        assert!(
+            ConnectionSpec::from_connect_target(&cloud_cfg, Some("http://127.0.0.1:8080"), None)
+                .request_overrides
+                .is_empty()
+        );
+        assert!(
+            ConnectionSpec::from_connect_target(&cloud_cfg, Some("local"), None)
+                .request_overrides
+                .is_empty()
+        );
+        assert!(
+            ConnectionSpec::from_provider_target(
+                &cloud_cfg,
+                &crate::state::ProviderTarget::AutoLocal,
+            )
+            .request_overrides
+            .is_empty()
+        );
+
+        // 2. `apply_config_overrides` on an unrelated non-profile endpoint (e.g. Anthropic) must
+        //    NOT copy top-level OpenRouter headers onto it.
+        let anthropic_spec = ConnectionSpec::from_connect_target(
+            &EntropyConfig::default(),
+            Some("anthropic"),
+            Some("sk-ant-test"),
+        );
+        let mut anthropic_conn = Connection::pending(&anthropic_spec);
+        anthropic_conn.apply_config_overrides(&cloud_cfg, None, false, false);
+        assert!(anthropic_conn.request_overrides.headers.is_empty());
+        assert!(anthropic_conn.request_overrides.extra_body.is_empty());
+
+        // 3. `apply_config_overrides` on a stale workspace profile absent from `cloud_cfg` must
+        //    not fall through to Step 3 top-level headers.
+        let mut stale_prof = anthropic_conn.clone();
+        stale_prof.profile = Some("deleted_workspace_profile".into());
+        stale_prof.apply_config_overrides(&cloud_cfg, None, false, false);
+        assert!(stale_prof.request_overrides.headers.is_empty());
+    }
+
+    #[test]
+    fn azure_base_url_preserves_query_params_and_gateway_auth_header_satisfies_key_check() {
+        let azure_base = "https://myres.openai.azure.com/openai/deployments/gpt4?api-version=2024-06-01";
+        let normalized = normalize_or_keep_query_endpoint(azure_base);
+        assert!(
+            normalized.ends_with("?api-version=2024-06-01"),
+            "query string must be preserved: {normalized}"
+        );
+        assert_eq!(
+            entropy::endpoint_url(&normalized, WireProtocol::OpenAiCompletions),
+            "https://myres.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"
+        );
+
+        let mut cfg = EntropyConfig::default();
+        let mut prof = entropy::ProfileConfig {
+            provider: Some("anthropic".into()),
+            base_url: Some("https://gateway.ai.cloudflare.com/v1/acct/gw/anthropic".into()),
+            model: Some("claude-sonnet-4-5".into()),
+            ..Default::default()
+        };
+        prof.headers
+            .insert("cf-aig-authorization".into(), "Bearer cf-byok-token".into());
+        cfg.profiles.insert("cf-claude".into(), prof);
+
+        let spec = ConnectionSpec::from_cli_and_config(
+            &cfg,
+            Some("cf-claude".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut conn = Connection::pending(&spec);
+        conn.api_key.clear();
+        conn.api_key_env = Some("ANTHROPIC_API_KEY".into());
+        assert!(
+            !conn.missing_required_key(),
+            "configured auth header must satisfy key requirement for gateway BYOK profiles"
+        );
+        assert!(conn.is_ready());
     }
 }

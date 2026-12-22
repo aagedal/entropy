@@ -2516,12 +2516,13 @@ pub(crate) fn build_secret_masker(
 ) -> entropy::SecretMasker {
     let extra_env = entropy::collect_config_secret_env_vars(config);
     let direct_owned = entropy::collect_config_direct_secrets(config);
+    let endpoint_owned = entropy::collect_endpoint_direct_secrets(endpoint);
     let mut direct_refs: Vec<(&str, &str)> = direct_owned
         .iter()
         .map(|s| ("CONFIG_SECRET", s.as_str()))
         .collect();
-    if !endpoint.api_key.trim().is_empty() {
-        direct_refs.push(("API_KEY", endpoint.api_key.as_str()));
+    for s in &endpoint_owned {
+        direct_refs.push(("ENDPOINT_SECRET", s.as_str()));
     }
     entropy::SecretMasker::from_provider_env(&extra_env, &direct_refs)
 }
