@@ -36,8 +36,9 @@ fn fake_manager(count: usize) -> McpManager {
         http_pool: None,
         server_configs: HashMap::new(),
         cwd: PathBuf::from("."),
+        cache_path: None,
         tools,
-        recovered_tools: RwLock::new(Vec::new()),
+        recovered_servers: std::sync::RwLock::new(HashMap::new()),
         resources: Vec::new(),
         prompts: Vec::new(),
         statuses: vec![McpServerStatus {
@@ -641,6 +642,7 @@ fn validates_mcp_http_urls_and_bounds_definitions_and_list_outputs() {
         http_pool: None,
         server_configs: HashMap::new(),
         cwd: PathBuf::from("."),
+        cache_path: None,
         tools: vec![McpToolInfo {
             qualified_name: "mcp__srv__big".into(),
             server: "srv".into(),
@@ -650,7 +652,7 @@ fn validates_mcp_http_urls_and_bounds_definitions_and_list_outputs() {
             read_only_hint: None,
             destructive_hint: None,
         }],
-        recovered_tools: RwLock::new(Vec::new()),
+        recovered_servers: std::sync::RwLock::new(HashMap::new()),
         resources: (0..40)
             .map(|i| McpResourceInfo {
                 server: "srv".into(),
@@ -2568,8 +2570,9 @@ done
         http_pool: None,
         server_configs,
         cwd: dir.clone(),
+        cache_path: None,
         tools: Vec::new(),
-        recovered_tools: RwLock::new(Vec::new()),
+        recovered_servers: std::sync::RwLock::new(HashMap::new()),
         resources: Vec::new(),
         prompts: Vec::new(),
         statuses: Vec::new(),

@@ -2824,32 +2824,57 @@ pub fn resolve_symbol_position(
             if l == 0 || l > total {
                 return Err(format!("line {l} is out of range (file has {total} lines)"));
             }
-            // 1. Exact line first.
-            if let Some(c) = find_symbol_utf16_col(lines[(l - 1) as usize], needle) {
+            // 1. Exact line whole-word match first.
+            if let Some(c) = find_symbol_utf16_col_mode(lines[(l - 1) as usize], needle, true) {
                 return Ok((l, c));
             }
-            // 2. Nearby lines (±1..=±5) to tolerate minor line-number drift.
+            // 2. Nearby lines (±1..=±5) whole-word match to tolerate minor line-number drift
+            //    without accidentally matching a substring (e.g. `foo` inside `foo_bar` on `l`).
             for delta in 1..=5u32 {
                 if let Some(prev) = l.checked_sub(delta).filter(|&p| p >= 1)
-                    && let Some(c) = find_symbol_utf16_col(lines[(prev - 1) as usize], needle)
+                    && let Some(c) =
+                        find_symbol_utf16_col_mode(lines[(prev - 1) as usize], needle, true)
                 {
                     return Ok((prev, c));
                 }
                 let next = l.saturating_add(delta);
                 if next <= total
-                    && let Some(c) = find_symbol_utf16_col(lines[(next - 1) as usize], needle)
+                    && let Some(c) =
+                        find_symbol_utf16_col_mode(lines[(next - 1) as usize], needle, true)
                 {
                     return Ok((next, c));
                 }
             }
         }
-        // 3. Full-file scan fallback: prefer a whole-word match anywhere in the file before
-        //    falling back to a substring match (so `foo_bar` in line 1 never beats `fn foo()` on line 10).
+        // 3. Full-file whole-word scan before any substring fallback so `foo_bar` never beats
+        //    an actual whole-word `fn foo()` elsewhere in the file.
         for (idx, line_text) in lines.iter().enumerate() {
             if let Some(c) = find_symbol_utf16_col_mode(line_text, needle, true) {
                 return Ok(((idx + 1) as u32, c));
             }
         }
+        // 4. Local substring fallback on `line` and `line ± 1..=±5` when no whole-word match exists.
+        if let Some(l) = line {
+            if let Some(c) = find_symbol_utf16_col_mode(lines[(l - 1) as usize], needle, false) {
+                return Ok((l, c));
+            }
+            for delta in 1..=5u32 {
+                if let Some(prev) = l.checked_sub(delta).filter(|&p| p >= 1)
+                    && let Some(c) =
+                        find_symbol_utf16_col_mode(lines[(prev - 1) as usize], needle, false)
+                {
+                    return Ok((prev, c));
+                }
+                let next = l.saturating_add(delta);
+                if next <= total
+                    && let Some(c) =
+                        find_symbol_utf16_col_mode(lines[(next - 1) as usize], needle, false)
+                {
+                    return Ok((next, c));
+                }
+            }
+        }
+        // 5. Full-file substring fallback.
         for (idx, line_text) in lines.iter().enumerate() {
             if let Some(c) = find_symbol_utf16_col_mode(line_text, needle, false) {
                 return Ok(((idx + 1) as u32, c));
@@ -2907,11 +2932,6 @@ fn col_lands_on_symbol(line_text: &str, col_1based: u32, symbol: &str) -> bool {
         start = abs + step;
     }
     false
-}
-
-fn find_symbol_utf16_col(line_text: &str, symbol: &str) -> Option<u32> {
-    find_symbol_utf16_col_mode(line_text, symbol, true)
-        .or_else(|| find_symbol_utf16_col_mode(line_text, symbol, false))
 }
 
 fn find_symbol_utf16_col_mode(line_text: &str, symbol: &str, whole_word_only: bool) -> Option<u32> {

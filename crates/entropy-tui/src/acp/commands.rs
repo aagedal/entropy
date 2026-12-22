@@ -186,6 +186,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 cancel_tx,
             });
             let endpoint = sess.connection.endpoint();
+            let masker = crate::build_secret_masker(&sess.config, &endpoint);
             let chat_snapshot = sess.chat.clone();
             let writer_side = writer.clone();
             let sid = session_id.to_string();
@@ -218,7 +219,7 @@ pub(super) async fn try_handle_acp_slash_command(
                     req_id: Some(req_id.clone()),
                 };
                 let res = tokio::select! {
-                    r = entropy::side_chat_reply(&endpoint, &chat_snapshot, &[], &q) => Some(r),
+                    r = entropy::side_chat_reply_with_masker(&endpoint, &chat_snapshot, &[], &q, Some(&masker)) => Some(r),
                     _ = async {
                         while !*cancel_rx.borrow() {
                             if cancel_rx.changed().await.is_err() {

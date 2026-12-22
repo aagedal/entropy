@@ -749,9 +749,11 @@ async fn run_turn_inner(
     let system = json!({ "role": "system", "content": cfg.system_prompt });
     let client = crate::wire::http_client();
     let wire = cfg.endpoint.wire_protocol();
-    let mut direct_keys: Vec<(&str, &str)> = Vec::with_capacity(cfg.workspace.direct_secrets().len() + 1);
-    if !cfg.endpoint.api_key.trim().is_empty() {
-        direct_keys.push(("ENDPOINT_API_KEY", cfg.endpoint.api_key.as_str()));
+    let endpoint_secrets = crate::secrets::collect_endpoint_direct_secrets(&cfg.endpoint);
+    let mut direct_keys: Vec<(&str, &str)> =
+        Vec::with_capacity(cfg.workspace.direct_secrets().len() + endpoint_secrets.len());
+    for s in &endpoint_secrets {
+        direct_keys.push(("ENDPOINT_SECRET", s.as_str()));
     }
     for s in cfg.workspace.direct_secrets() {
         direct_keys.push(("CONFIG_SECRET", s.as_str()));
@@ -2905,6 +2907,14 @@ async fn run_turn_inner(
                 }
             };
 
+            // Always consume recorded multi-file LSP edit paths for this call so entries never
+            // linger in `Workspace::lsp_edit_paths` when `PostEdit` hooks are disabled.
+            let lsp_touched_paths = if is_lsp_mutating {
+                cfg.workspace.take_lsp_edit_paths_for_call(&call.id)
+            } else {
+                Vec::new()
+            };
+
             // Run `post-edit` hooks for mutating `lsp` calls (`rename`, applied `code_action`).
             // Multi-file `post_edit_check` / LSP diagnostics already ran inside `Workspace` over
             // every file touched by the `WorkspaceEdit`.
@@ -2915,7 +2925,11 @@ async fn run_turn_inner(
                 && let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PostEdit)
             {
-                let hook_paths: Vec<String> = call_path.iter().cloned().collect();
+                let hook_paths: Vec<String> = if !lsp_touched_paths.is_empty() {
+                    lsp_touched_paths
+                } else {
+                    call_path.iter().cloned().collect()
+                };
                 if let Some(diag) = hooks
                     .run_post_edit(&call.name, &hook_paths, stopped.clone())
                     .await

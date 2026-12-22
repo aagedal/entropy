@@ -53,6 +53,14 @@ impl RequestOverrides {
             && self.headers.is_empty()
     }
 
+    /// Returns `true` if any configured custom HTTP header carries a non-empty authentication
+    /// value (e.g. `Authorization`, `x-api-key`, `cf-aig-authorization`, `Helicone-Auth`).
+    pub fn has_auth_header(&self) -> bool {
+        self.headers
+            .iter()
+            .any(|(k, v)| crate::secrets::is_auth_header_name(k) && !v.trim().is_empty())
+    }
+
     pub fn merge_from(&mut self, other: &Self) {
         if let Some(t) = other.temperature.filter(|v| v.is_finite()) {
             self.temperature = Some(t);

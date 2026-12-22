@@ -1076,6 +1076,7 @@ where
                         }
                         pending_async_ops += 1;
                         let endpoint = cfg.connection.endpoint();
+                        let masker = crate::build_secret_masker(&cfg.config, &endpoint);
                         let chat_snapshot = chat.clone();
                         let writer_side = writer.clone();
                         let done_tx = internal_tx.clone();
@@ -1114,7 +1115,7 @@ where
                                 req_id: Some(req_id.clone()),
                             };
                             let res = tokio::select! {
-                                r = entropy::side_chat_reply(&endpoint, &chat_snapshot, &history, &q) => Some(r),
+                                r = entropy::side_chat_reply_with_masker(&endpoint, &chat_snapshot, &history, &q, Some(&masker)) => Some(r),
                                 _ = async {
                                     while !*cancel_rx.borrow() {
                                         if cancel_rx.changed().await.is_err() {
@@ -1504,11 +1505,19 @@ where
                                     &mcp_sync_gen,
                                     &internal_tx,
                                 );
+                                let minimal_context = cfg
+                                    .config
+                                    .effective_minimal_context_for_active_profile(
+                                        cfg.connection.profile.as_deref(),
+                                    )
+                                    && cfg.capabilities.bash
+                                    && cfg.capabilities.edits;
                                 write_ok(
                                     &writer,
                                     req_id,
                                     json!({
-                                        "mode": "build",
+                                        "mode": if minimal_context { "minimal" } else { "build" },
+                                        "minimal_context": minimal_context,
                                         "edits": cfg.capabilities.edits,
                                         "bash": cfg.capabilities.bash,
                                     }),
@@ -1656,7 +1665,7 @@ where
                                 &writer,
                                 req_id,
                                 json!({
-                                    "servers": mcp.statuses(),
+                                    "servers": mcp.live_statuses(),
                                     "tool_count": mcp.tool_count(),
                                     "resource_count": mcp.resources().len(),
                                     "prompt_count": mcp.prompts().len(),

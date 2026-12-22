@@ -521,9 +521,20 @@ impl SessionManager {
     }
 
     /// Enables or disables immediate session-wide auto-allow (e.g. when pressing `[a]` mid-turn).
-    /// Hard safety deny rules in [`crate::ApprovalRules`] still apply.
+    /// When disabling (`enabled == false`), also clears any per-chat `[a]` auto-allow flags so
+    /// tightening approvals via `/approvals`, `/minimal off`, `/config edit`, or `/trust` takes
+    /// effect immediately. Hard safety deny rules in [`crate::ApprovalRules`] still apply.
     pub fn set_auto_allow_session(&self, enabled: bool) {
         *self.session_auto_allow.lock().unwrap_or_else(|e| e.into_inner()) = enabled;
+        if !enabled {
+            let mut chats = self
+                .chat_approvals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for entry in chats.values_mut() {
+                entry.auto_allow = false;
+            }
+        }
     }
 
     pub fn is_auto_allow_session(&self) -> bool {

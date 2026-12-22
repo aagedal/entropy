@@ -50,6 +50,18 @@ pub async fn side_chat_reply(
     history: &[(String, String)],
     question: &str,
 ) -> anyhow::Result<String> {
+    side_chat_reply_with_masker(endpoint, chat, history, question, None).await
+}
+
+/// Like [`side_chat_reply`], using an optional caller-provided [`crate::secrets::SecretMasker`]
+/// (falling back to provider env vars + endpoint API key / custom auth headers when `None`).
+pub async fn side_chat_reply_with_masker(
+    endpoint: &ModelEndpoint,
+    chat: &Chat,
+    history: &[(String, String)],
+    question: &str,
+    masker: Option<&crate::secrets::SecretMasker>,
+) -> anyhow::Result<String> {
     let q = question.trim();
     anyhow::ensure!(!q.is_empty(), "Enter a question after `/btw`.");
 
@@ -95,14 +107,20 @@ pub async fn side_chat_reply(
     for (role, text) in recent_turns {
         excerpt.push_str(&format!("[{role}]\n{}\n\n", crate::tools::clip(&text, 600)));
     }
-    let api_key = endpoint.api_key.trim();
-    let direct_keys: Vec<(&str, &str)> = if api_key.is_empty() {
-        Vec::new()
-    } else {
-        vec![("API_KEY", api_key)]
+    let default_masker;
+    let effective_masker = match masker {
+        Some(m) => m,
+        None => {
+            let endpoint_secrets = crate::secrets::collect_endpoint_direct_secrets(endpoint);
+            let direct_keys: Vec<(&str, &str)> = endpoint_secrets
+                .iter()
+                .map(|s| ("API_KEY", s.as_str()))
+                .collect();
+            default_masker = crate::secrets::SecretMasker::from_provider_env(&[], &direct_keys);
+            &default_masker
+        }
     };
-    let masker = crate::secrets::SecretMasker::from_provider_env(&[], &direct_keys);
-    let masked_excerpt = masker.mask(excerpt.trim());
+    let masked_excerpt = effective_masker.mask(excerpt.trim());
     let excerpt = crate::tools::clip(masked_excerpt.as_ref(), 5_500);
 
     let system = if excerpt.is_empty() {
@@ -118,11 +136,13 @@ pub async fn side_chat_reply(
     if !norm.is_empty() {
         user_prompt.push_str("Prior side-chat exchange:\n");
         for (role, text) in norm {
-            user_prompt.push_str(&format!("[{role}] {text}\n"));
+            let masked = effective_masker.mask(text);
+            user_prompt.push_str(&format!("[{role}] {masked}\n"));
         }
         user_prompt.push('\n');
     }
-    user_prompt.push_str(q);
+    let masked_q = effective_masker.mask(q);
+    user_prompt.push_str(masked_q.as_ref());
 
     let client = crate::wire::short_http_client_for_endpoint(endpoint);
     let reply =

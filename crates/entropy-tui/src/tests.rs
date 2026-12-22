@@ -2372,3 +2372,77 @@ fn minimal_mode_defers_mcp_and_omits_headless_bash_description() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn per_chat_auto_allow_cleared_and_plan_toggle_and_compact_usage_reset() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-tui-state-fixes-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = entropy::ChatStore::at(dir.join("chats"));
+    let conn = crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    let mut cfg = entropy::EntropyConfig {
+        minimal_context: Some(true),
+        ..Default::default()
+    };
+    cfg.headers
+        .insert("cf-aig-authorization".into(), "Bearer old-gateway-token".into());
+    let mut state = crate::state::AppState::new(
+        dir.clone(),
+        store,
+        conn,
+        cfg,
+        entropy::ApprovalPolicy::Commands,
+        crate::state::WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        entropy::Chat::new("p1"),
+    );
+
+    // 1. Per-chat `[a]` auto-allow must be cleared when `set_auto_allow_session(false)` runs
+    //    (e.g. `/approvals everything`, `/approvals commands`, `/minimal off`).
+    let chat_id = state.chat.id.clone();
+    state.sessions.set_auto_allow_session_for_chat(&chat_id, true);
+    assert!(state.sessions.is_auto_allow_session_for_chat(&chat_id));
+    state.sessions.set_auto_allow_session(false);
+    assert!(!state.sessions.is_auto_allow_session_for_chat(&chat_id));
+
+    // 2. Explicit `/minimal off` must NOT be silently re-enabled by Plan -> Build toggle even
+    //    when `config.minimal_context = true`.
+    state.minimal_context = true;
+    state.disable_minimal_context();
+    assert!(!state.minimal_context);
+    assert_eq!(state.approvals, entropy::ApprovalPolicy::Commands);
+    state.toggle_plan_mode();
+    assert!(state.plan_mode);
+    state.toggle_plan_mode();
+    assert!(!state.plan_mode);
+    assert!(
+        !state.minimal_context,
+        "Plan -> Build must honor explicit `/minimal off`"
+    );
+    assert_eq!(state.approvals, entropy::ApprovalPolicy::Commands);
+
+    // 3. `TuiEvent::CompactFinished` must reset stale `usage_used` / `usage_cached` / `usage_cache_write`.
+    state.usage_used = 95_000;
+    state.usage_cached = 70_000;
+    state.usage_cache_write = 12_000;
+    let seq = state.compact_seq;
+    state.apply_event(crate::state::TuiEvent::CompactFinished {
+        seq,
+        chat_id: state.chat.id.clone(),
+        result: Ok(Some("summary".into())),
+    });
+    assert_eq!(state.usage_used, 0);
+    assert_eq!(state.usage_cached, 0);
+    assert_eq!(state.usage_cache_write, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

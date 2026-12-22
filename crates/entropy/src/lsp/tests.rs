@@ -1751,3 +1751,13 @@ fn lsp_server_config_allows_disabled_without_command() {
     let merged_mgr = LspManager::new(Path::new("/tmp"), global_cfg.lsp, true);
     assert!(merged_mgr.is_builtin_disabled("rust-analyzer", &["rust"], &["rs"]));
 }
+
+#[test]
+fn resolve_symbol_position_prefers_nearby_whole_word_over_same_line_substring() {
+    let src = "let foo_bar = 1;\nfn foo() {}\n";
+    // Line 1 has only a substring match (`foo_bar`), while line 2 has the whole-word symbol `foo`.
+    assert_eq!(
+        resolve_symbol_position(src, Some(1), None, Some("foo")).unwrap(),
+        (2, 4)
+    );
+}

@@ -1114,6 +1114,9 @@ impl AppState {
                         }
                         self.sessions.file_tracker().clear_read_ranges();
                         self.sessions.file_tracker().clear_loaded_instructions();
+                        self.usage_used = 0;
+                        self.usage_cached = 0;
+                        self.usage_cache_write = 0;
                         self.push_notice("Compacted earlier turns into a summary checkpoint.", false);
                     }
                     Ok(None) => {
