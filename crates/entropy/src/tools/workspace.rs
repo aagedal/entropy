@@ -4271,24 +4271,31 @@ async fn read_bounded_child_stdout(
 
     let pid = child.id();
     let stdout = child.stdout.take()?;
-    let fut = async move {
+    // Keep `child` owned outside the timeout future so on timeout or oversized abort we kill the
+    // entire process group BEFORE dropping/reaping `child` (preventing PID-reuse races).
+    let read_fut = async {
         let mut buf = Vec::new();
         let mut limited = stdout.take(max_bytes.saturating_add(1));
         if limited.read_to_end(&mut buf).await.is_err() {
             return None;
         }
         if (buf.len() as u64) > max_bytes {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
             return None;
         }
+        Some(buf)
+    };
+    let timed = tokio::time::timeout(timeout, async {
+        let buf = read_fut.await?;
         let status = child.wait().await.ok()?;
         status.success().then_some(buf)
-    };
-    match tokio::time::timeout(timeout, fut).await {
-        Ok(res) => res,
-        Err(_) => {
+    })
+    .await;
+    match timed {
+        Ok(Some(buf)) => Some(buf),
+        Ok(None) | Err(_) => {
             crate::tools::kill_process_group_async(pid).await;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
             None
         }
     }
@@ -4498,7 +4505,7 @@ async fn read_git_head_blobs_bounded_batch(
         stdin_payload.push('\n');
     }
 
-    let batch_fut = async move {
+    let batch_fut = async {
         let write_fut = async move {
             let _ = stdin.write_all(stdin_payload.as_bytes()).await;
             let _ = stdin.shutdown().await;
@@ -4563,6 +4570,8 @@ async fn read_git_head_blobs_bounded_batch(
         Ok(fetched) => results.extend(fetched),
         Err(_) => {
             crate::tools::kill_process_group_async(cat_pid).await;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
         }
     }
     results

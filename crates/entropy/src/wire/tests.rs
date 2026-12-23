@@ -5014,7 +5014,7 @@ async fn complete_text_retries_transient_http_200_error() {
         max_retries: 2,
         ..StreamOptions::default()
     };
-    let body = build_text_request(
+    let mut body = build_text_request(
         WireProtocol::OpenAiCompletions,
         "test-model",
         "sys",
@@ -5026,7 +5026,7 @@ async fn complete_text_retries_transient_http_200_error() {
         &client,
         &ep,
         WireProtocol::OpenAiCompletions,
-        &body,
+        &mut body,
         opts,
     )
     .await
@@ -5405,4 +5405,163 @@ fn inline_triple_backtick_span_at_line_start_does_not_swallow_following_tool_cal
     assert_eq!(cleaned, "```example``` is an inline code span.");
     assert_eq!(calls.len(), 1, "expected tool call after inline code span: {calls:?}");
     assert_eq!(calls[0].name, "read");
+}
+
+#[test]
+fn cloud_reasoning_models_and_gemini_cached_compaction_respect_thinking_budget() {
+    // DeepSeek Reasoner gets +1,024 headroom on both text and cached-prefix requests.
+    let text_req = build_text_request(
+        WireProtocol::OpenAiCompletions,
+        "deepseek-reasoner",
+        "sys",
+        "summarize",
+        512,
+        Some(0.2),
+    );
+    assert_eq!(text_req["max_tokens"], 1536);
+
+    let mut ds = ModelEndpoint::new(
+        "https://api.deepseek.com/v1/chat/completions",
+        "sk-test",
+        "deepseek-reasoner",
+        128_000,
+    );
+    ds.wire = Some(WireProtocol::OpenAiCompletions);
+    let ds_cached = build_cached_prefix_text_request(
+        &ds,
+        WireProtocol::OpenAiCompletions,
+        "sys",
+        &[json!({"role": "user", "content": "summarize"})],
+        &[],
+        512,
+        None,
+    );
+    assert_eq!(ds_cached["max_tokens"], 1536);
+
+    // Gemini cached-prefix compaction respects `reasoning_effort = Off` on Gemini 2.5 Flash
+    // and caps active `thinkingBudget` to 1,024 when thinking is enabled.
+    let mut gem_off = ModelEndpoint::new(
+        "https://generativelanguage.googleapis.com/v1beta",
+        "key",
+        "gemini-2.5-flash",
+        1_000_000,
+    );
+    gem_off.wire = Some(WireProtocol::GoogleGenAi);
+    gem_off.reasoning_effort = ReasoningEffort::Off;
+    let gem_off_req = build_cached_prefix_text_request(
+        &gem_off,
+        WireProtocol::GoogleGenAi,
+        "sys",
+        &[json!({"role": "user", "content": "summarize"})],
+        &[],
+        512,
+        None,
+    );
+    assert_eq!(gem_off_req["generationConfig"]["maxOutputTokens"], 512);
+    assert_eq!(
+        gem_off_req["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        0
+    );
+
+    let mut gem_high = gem_off;
+    gem_high.reasoning_effort = ReasoningEffort::High;
+    let gem_high_req = build_cached_prefix_text_request(
+        &gem_high,
+        WireProtocol::GoogleGenAi,
+        "sys",
+        &[json!({"role": "user", "content": "summarize"})],
+        &[],
+        2_048,
+        None,
+    );
+    assert_eq!(gem_high_req["generationConfig"]["maxOutputTokens"], 3_072);
+    assert_eq!(
+        gem_high_req["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        1024
+    );
+}
+
+#[test]
+fn responses_sse_ignores_placeholder_empty_object_and_adopts_authoritative_done_args() {
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    let mut state = ResponsesStreamState::default();
+
+    let added = br#"event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"}}"#;
+    let delta = br#"event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\":\"src/lib.rs\"}"}"#;
+    let done = br#"event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","output_index":0,"arguments":"{\"path\":\"src/lib.rs\"}"}"#;
+
+    consume_responses_sse(added, &mut reply, &mut calls, &mut state).unwrap();
+    consume_responses_sse(delta, &mut reply, &mut calls, &mut state).unwrap();
+    consume_responses_sse(done, &mut reply, &mut calls, &mut state).unwrap();
+
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].arguments, r#"{"path":"src/lib.rs"}"#);
+}
+
+#[tokio::test]
+async fn premature_empty_clean_sse_eof_retries_instead_of_returning_empty_reply() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = std::sync::Arc::clone(&hits);
+
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut req_buf = vec![0u8; 4096];
+            let _ = sock.read(&mut req_buf).await;
+            let n = hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                // Clean HTTP 200 SSE EOF with zero events.
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: keepalive\n\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            } else {
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let ep = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "sk-test",
+        "mock-model",
+        32_000,
+    );
+    let opts = StreamOptions {
+        max_retries: 2,
+        base_backoff: std::time::Duration::from_millis(5),
+        idle_timeout: std::time::Duration::from_secs(5),
+        precomputed_prompt_tokens: None,
+    };
+    let reply = stream_chat_with_options(
+        &client,
+        &ep,
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        std::time::Duration::from_millis(20),
+        opts,
+        None,
+        None,
+    )
+    .await
+    .expect("should recover on retry after premature clean SSE EOF");
+    assert_eq!(reply.content, "recovered");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let _ = server.await;
 }

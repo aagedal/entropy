@@ -964,9 +964,9 @@ impl ChatStore {
         {
             let gate = chat_write_gate(&main_path);
             let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            std::fs::remove_file(&main_path)?;
             guard.deleted = true;
             guard.last_seq = u64::MAX;
-            std::fs::remove_file(&main_path)?;
         }
         let _ = std::fs::remove_file(dir.join(format!("{id}.checkpoints.json")));
         // Also remove persisted child sub-agent transcripts belonging to this chat using only
@@ -1005,6 +1005,7 @@ impl ChatStore {
     /// Removes all of a project's chats (when the project is deleted).
     pub fn delete_all(&self, project: &str) {
         if let Ok(dir) = self.folder(project) {
+            tombstone_chat_write_gates_under(&dir);
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -1957,14 +1958,20 @@ impl ChatWriteGate {
     }
 }
 
-fn chat_write_gate(path: &Path) -> std::sync::Arc<ChatWriteGate> {
+fn chat_write_gates_table()
+-> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<ChatWriteGate>>> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
     // Retain strong `Arc<ChatWriteGate>` entries (pruned when exceeding 256 idle paths) so
     // monotonic `last_seq` and `max_*` metrics survive between `update_session_metrics` and a
     // subsequent `save_async` call on the same chat file.
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<ChatWriteGate>>>> = OnceLock::new();
-    let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn chat_write_gate(path: &Path) -> std::sync::Arc<ChatWriteGate> {
+    use std::sync::Arc;
+    let table = chat_write_gates_table();
     let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = map.get(path) {
         return Arc::clone(existing);
@@ -1975,6 +1982,33 @@ fn chat_write_gate(path: &Path) -> std::sync::Arc<ChatWriteGate> {
     let gate = Arc::new(ChatWriteGate::new());
     map.insert(path.to_path_buf(), Arc::clone(&gate));
     gate
+}
+
+/// Tombstones every tracked and on-disk chat write gate inside `dir` so any in-flight `save_async`
+/// or `update_session_metrics` task on the blocking pool observes `deleted = true` instead of
+/// recreating `dir` after `delete_all`.
+fn tombstone_chat_write_gates_under(dir: &Path) {
+    use std::sync::Arc;
+    let mut gates: Vec<Arc<ChatWriteGate>> = {
+        let map = chat_write_gates_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .filter(|(p, _)| p.starts_with(dir))
+            .map(|(_, g)| Arc::clone(g))
+            .collect()
+    };
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if is_chat_json_path(&path) {
+            gates.push(chat_write_gate(&path));
+        }
+    }
+    for gate in gates {
+        let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.deleted = true;
+        guard.last_seq = u64::MAX;
+    }
 }
 
 fn write_private_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> anyhow::Result<()> {
@@ -3109,6 +3143,33 @@ mod tests {
         assert_eq!(reloaded_orig.messages.len(), 2);
         let reloaded_fork = store.load("newproject", &forked.id).unwrap();
         assert_eq!(reloaded_fork.messages.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_delete_does_not_poison_write_gate_and_delete_all_tombstones_gates() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-chat-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ChatStore::at(&dir);
+        let mut unsaved = Chat::new("proj");
+        unsaved.messages.push(json!({"role": "user", "content": "hi"}));
+        // Deleting an unsaved chat returns NotFound and must NOT permanently tombstone its gate.
+        assert!(store.delete("proj", &unsaved.id).is_err());
+        store.save(&mut unsaved).unwrap();
+        assert!(store.load("proj", &unsaved.id).is_ok());
+
+        // `delete_all` must tombstone tracked write gates so stale saves do not resurrect files.
+        let gate_path = store.folder("proj").unwrap().join(format!("{}.json", unsaved.id));
+        let gate = chat_write_gate(&gate_path);
+        store.delete_all("proj");
+        assert!(gate.state.lock().unwrap().deleted);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

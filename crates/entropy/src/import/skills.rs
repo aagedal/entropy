@@ -71,6 +71,13 @@ impl SkillImportSource {
     /// Returns `None` for unrecognized bare words (which callers may interpret as skill name
     /// filters or invalid flags).
     pub fn parse(raw: &str) -> Option<Self> {
+        Self::parse_in(raw, None)
+    }
+
+    /// Parses a harness name, git URL / `github:owner/repo`, or local filesystem path, resolving
+    /// bare two-segment paths like `skills/deploy` against `workspace_root` (when provided) before
+    /// classifying them as GitHub `owner/repo` shorthand.
+    pub fn parse_in(raw: &str, workspace_root: Option<&Path>) -> Option<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Some(Self::All);
@@ -86,7 +93,7 @@ impl SkillImportSource {
             "cursor" => return Some(Self::Cursor),
             _ => {}
         }
-        if looks_like_git_url(trimmed) || looks_like_github_shorthand(trimmed) {
+        if looks_like_git_url(trimmed) || looks_like_github_shorthand_in(trimmed, workspace_root) {
             return Some(Self::GitRepo(trimmed.to_string()));
         }
         if looks_like_local_path(trimmed) {
@@ -234,7 +241,7 @@ fn parse_github_owner_repo(raw: &str) -> Option<(&str, &str)> {
 }
 
 /// Returns true for bare `owner/repo` GitHub shorthand (when no local filesystem path exists there).
-fn looks_like_github_shorthand(s: &str) -> bool {
+fn looks_like_github_shorthand_in(s: &str, workspace_root: Option<&Path>) -> bool {
     if s.starts_with('/')
         || s.starts_with('.')
         || s.starts_with('~')
@@ -243,7 +250,15 @@ fn looks_like_github_shorthand(s: &str) -> bool {
     {
         return false;
     }
-    parse_github_owner_repo(s).is_some() && !Path::new(s).exists()
+    if parse_github_owner_repo(s).is_none() {
+        return false;
+    }
+    if let Some(ws) = workspace_root
+        && ws.join(s).exists()
+    {
+        return false;
+    }
+    !Path::new(s).exists()
 }
 
 fn looks_like_git_url(s: &str) -> bool {
@@ -483,7 +498,18 @@ pub async fn execute_skill_import(
 ) -> SkillImportRunOutcome {
     let mut _git_guard: Option<TempGitClone> = None;
 
-    let mut report = match &opts.source {
+    // If the parser classified a bare two-segment relative path like `skills/deploy` as GitHub
+    // `owner/repo` shorthand before `workspace_root` was known, prefer the existing workspace path.
+    let resolved_source = match &opts.source {
+        SkillImportSource::GitRepo(raw)
+            if !looks_like_git_url(raw) && workspace_root.join(raw).exists() =>
+        {
+            SkillImportSource::Path(PathBuf::from(raw))
+        }
+        other => other.clone(),
+    };
+
+    let mut report = match &resolved_source {
         SkillImportSource::GitRepo(url) => match discover_skill_imports_from_git(url).await {
             Ok((r, guard)) => {
                 _git_guard = Some(guard);
@@ -500,7 +526,7 @@ pub async fn execute_skill_import(
         SkillImportSource::Path(_) => {
             let ws = workspace_root.clone();
             let home = home_dir.clone();
-            let src = opts.source.clone();
+            let src = resolved_source.clone();
             match tokio::task::spawn_blocking(move || {
                 discover_skill_imports(Some(&ws), home.as_deref(), &src)
             })
@@ -4157,5 +4183,22 @@ mod tests {
         let bomb_entry =
             "-rw-r--r-- root/root 200000000 2025-01-01 00:00 repo-main/bomb.bin\n";
         assert!(validate_tar_verbose_listing(bomb_entry).is_err());
+
+        // Relative two-segment paths inside `workspace_root` must not be misclassified as GitHub.
+        let ws = std::env::temp_dir().join(format!(
+            "entropy-import-rel-ws-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("skills/deploy")).unwrap();
+        assert_eq!(
+            SkillImportSource::parse_in("skills/deploy", Some(&ws)),
+            Some(SkillImportSource::Path(PathBuf::from("skills/deploy")))
+        );
+        assert_eq!(
+            SkillImportSource::parse_in("owner/nonexistent-repo-xyz", Some(&ws)),
+            Some(SkillImportSource::GitRepo("owner/nonexistent-repo-xyz".into()))
+        );
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

@@ -377,7 +377,8 @@ fn effective_cached_compaction_max_tokens(
         }
         WireProtocol::OpenAiCompletions => {
             if crate::wire::is_openai_reasoning_model(&endpoint.model)
-                || (crate::models::is_local_url(&endpoint.completions_url)
+                || ((crate::models::is_local_url(&endpoint.completions_url)
+                    || crate::wire::is_reasoning_content_required_model(&endpoint.model))
                     && endpoint.reasoning_effort != ReasoningEffort::Off)
             {
                 bumped
@@ -393,7 +394,10 @@ fn effective_cached_compaction_max_tokens(
             }
         }
         WireProtocol::GoogleGenAi => {
-            if crate::wire::is_gemini_thinking_model(&endpoint.model) {
+            if crate::wire::is_gemini_thinking_model(&endpoint.model)
+                && (endpoint.reasoning_effort != ReasoningEffort::Off
+                    || crate::wire::gemini::is_always_thinking_gemini_model(&endpoint.model))
+            {
                 bumped
             } else {
                 max_tokens
@@ -423,12 +427,18 @@ fn compaction_output_max_tokens(
     let shares_reasoning_budget = match wire {
         WireProtocol::OpenAiCompletions => {
             crate::wire::is_openai_reasoning_model(&endpoint.model)
+                || (crate::wire::is_reasoning_content_required_model(&endpoint.model)
+                    && endpoint.reasoning_effort != ReasoningEffort::Off)
                 || (is_cached_prefix
                     && crate::models::is_local_url(&endpoint.completions_url)
                     && endpoint.reasoning_effort != ReasoningEffort::Off)
         }
         WireProtocol::OpenAiResponses => crate::wire::is_openai_reasoning_model(&endpoint.model),
-        WireProtocol::GoogleGenAi => crate::wire::is_gemini_thinking_model(&endpoint.model),
+        WireProtocol::GoogleGenAi => {
+            crate::wire::is_gemini_thinking_model(&endpoint.model)
+                && (endpoint.reasoning_effort != ReasoningEffort::Off
+                    || crate::wire::gemini::is_always_thinking_gemini_model(&endpoint.model))
+        }
         // Anthropic's cached-prefix path caps `thinking.budget_tokens` at 1,024 explicitly, and
         // its flattened `complete_text` path omits `thinking`.
         WireProtocol::AnthropicMessages => false,

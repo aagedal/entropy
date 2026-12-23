@@ -556,7 +556,14 @@ pub fn consume_responses_sse(
                         .unwrap_or("")
                         .to_string();
                     let name = item["name"].as_str().unwrap_or("").to_string();
-                    let arguments = item["arguments"].as_str().unwrap_or("").to_string();
+                    // Ignore empty or placeholder `"{}"` initial arguments emitted by some
+                    // Responses-compatible gateways before streaming `function_call_arguments.delta`.
+                    let raw_args = item["arguments"].as_str().unwrap_or("");
+                    let arguments = if raw_args.trim().is_empty() || raw_args.trim() == "{}" {
+                        String::new()
+                    } else {
+                        raw_args.to_string()
+                    };
                     calls.push(ToolCall { id, name, arguments });
                     state.output_to_call.insert(out_idx, call_idx);
                 }
@@ -576,8 +583,10 @@ pub fn consume_responses_sse(
                         {
                             call.name = name.to_string();
                         }
-                        if call.arguments.is_empty()
-                            && let Some(args) = item["arguments"].as_str().filter(|s| !s.is_empty())
+                        if let Some(args) = item["arguments"].as_str().filter(|s| !s.is_empty())
+                            && (call.arguments.is_empty()
+                                || (!is_valid_json_object_str(&call.arguments)
+                                    && is_valid_json_object_str(args)))
                         {
                             call.arguments = args.to_string();
                         }
@@ -651,10 +660,12 @@ pub fn consume_responses_sse(
             }
             "response.function_call_arguments.done" => {
                 let out_idx = value["output_index"].as_u64().unwrap_or(0) as usize;
-                if let Some(args) = value["arguments"].as_str()
+                if let Some(args) = value["arguments"].as_str().filter(|s| !s.is_empty())
                     && let Some(&call_idx) = state.output_to_call.get(&out_idx)
                     && let Some(call) = calls.get_mut(call_idx)
-                    && call.arguments.is_empty()
+                    && (call.arguments.is_empty()
+                        || (!is_valid_json_object_str(&call.arguments)
+                            && is_valid_json_object_str(args)))
                 {
                     call.arguments = args.to_string();
                 }
@@ -712,5 +723,9 @@ pub fn consume_responses_sse(
         }
     }
     Ok(())
+}
+
+fn is_valid_json_object_str(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw.trim()).is_ok_and(|v| v.is_object())
 }
 

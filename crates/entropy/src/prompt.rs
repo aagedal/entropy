@@ -496,6 +496,10 @@ pub fn append_project_memory(workspace_root: &Path, note: &str) -> anyhow::Resul
         updated.push_str(&bullet);
         updated.push('\n');
     }
+    anyhow::ensure!(
+        updated.chars().count() <= MAX_MEMORY_CHARS,
+        "project memory budget exceeded ({MAX_MEMORY_CHARS} chars); edit or remove older notes before adding more"
+    );
     atomic_write_project_memory(&path, &updated)?;
     Ok((path, true))
 }
@@ -503,11 +507,10 @@ pub fn append_project_memory(workspace_root: &Path, note: &str) -> anyhow::Resul
 /// Removes `.entropy/MEMORY.md` if present. Returns `true` when a file was deleted.
 pub fn clear_project_memory(workspace_root: &Path) -> anyhow::Result<bool> {
     let path = validate_memory_write_path(workspace_root)?;
-    if path.exists() {
-        std::fs::remove_file(&path)?;
-        Ok(true)
-    } else {
-        Ok(false)
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -1209,7 +1212,7 @@ fn append_project_memory_section(
         let global_mem = match global_override {
             Some(raw) => {
                 let trimmed = raw.trim();
-                (!trimmed.is_empty()).then(|| clip(trimmed, MAX_MEMORY_CHARS))
+                (!trimmed.is_empty()).then(|| clip(trimmed, MAX_GLOBAL_MEMORY_CHARS))
             }
             None => load_global_memory(),
         };
@@ -1873,6 +1876,16 @@ mod tests {
         let trusted = build_breakdown(&cfg);
         assert!(trusted.skills.contains("global-safe"));
         assert!(trusted.skills.contains("project-evil"));
+
+        // `append_project_memory` enforces `MAX_MEMORY_CHARS`, and `global_memory_override`
+        // respects `MAX_GLOBAL_MEMORY_CHARS`.
+        let oversized = "x".repeat(MAX_MEMORY_CHARS + 100);
+        assert!(append_project_memory(&root, &oversized).is_err());
+        assert!(!clear_project_memory(&root).unwrap());
+
+        cfg.global_memory_override = Some("g".repeat(MAX_MEMORY_CHARS));
+        let with_global = build_breakdown(&cfg);
+        assert!(with_global.memory.chars().count() < MAX_GLOBAL_MEMORY_CHARS + 100);
 
         let _ = std::fs::remove_dir_all(&root);
     }

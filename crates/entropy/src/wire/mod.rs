@@ -17,7 +17,7 @@
 
 mod anthropic;
 mod capabilities;
-mod gemini;
+pub(crate) mod gemini;
 mod recovery;
 mod repair;
 mod repetition;
@@ -927,7 +927,7 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
             client,
             endpoint,
             wire,
-            &body,
+            &mut body,
             true,
             options,
             &mut remaining_retries,
@@ -1196,6 +1196,18 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                 .then(|| "transient HTTP 200 error response".to_string());
                 break 'attempt Err((anyhow::anyhow!("the model server said: {msg}"), retry_reason));
             }
+            if !saw_terminal
+                && reply.stop_reason.is_none()
+                && reply.content.is_empty()
+                && reply.reasoning.is_empty()
+                && calls.is_empty()
+                && reply.refusal.is_empty()
+            {
+                break 'attempt Err((
+                    anyhow::anyhow!("model stream closed before producing a response"),
+                    Some("empty stream closed before completion".to_string()),
+                ));
+            }
             Ok(())
         };
 
@@ -1332,7 +1344,7 @@ pub async fn complete_text(
     }
     apply_extra_body_overrides(&mut body, endpoint);
     let opts = StreamOptions::for_endpoint(endpoint);
-    let payload = execute_json_completion_with_retry(client, endpoint, wire, &body, opts).await?;
+    let payload = execute_json_completion_with_retry(client, endpoint, wire, &mut body, opts).await?;
     Ok(extract_text_response(wire, &payload))
 }
 
@@ -1342,7 +1354,7 @@ async fn execute_json_completion_with_retry(
     client: &reqwest::Client,
     endpoint: &ModelEndpoint,
     wire: WireProtocol,
-    body: &Value,
+    body: &mut Value,
     opts: StreamOptions,
 ) -> anyhow::Result<Value> {
     const MAX_JSON_COMPLETION_BYTES: usize = 32 * 1024 * 1024;
@@ -1516,9 +1528,12 @@ pub fn build_cached_prefix_text_request(
                     if !local_endpoint {
                         obj.insert("reasoning_effort".into(), json!("low"));
                     }
-                } else if local_endpoint && endpoint.reasoning_effort != ReasoningEffort::Off {
-                    // Grant thinking headroom on local endpoints when thinking stays enabled so
-                    // models like Qwen3/Qwen4/DeepSeek don't exhaust `max_tokens` inside `<think>`.
+                } else if (local_endpoint || is_reasoning_content_required_model(&endpoint.model))
+                    && endpoint.reasoning_effort != ReasoningEffort::Off
+                {
+                    // Grant thinking headroom on local and cloud OpenAI-compatible thinking models
+                    // (Qwen3/Qwen4, DeepSeek-Reasoner, Kimi-K2-Thinking, GLM-4.7/5) when thinking
+                    // stays enabled so reasoning tokens don't exhaust `max_tokens`.
                     obj.insert("max_tokens".into(), json!(max_tokens.saturating_add(1_024)));
                 } else {
                     obj.insert("max_tokens".into(), json!(max_tokens));
@@ -1600,19 +1615,30 @@ pub fn build_cached_prefix_text_request(
             body
         }
         WireProtocol::GoogleGenAi => {
-            let effective_max = if is_gemini_thinking_model(&endpoint.model) {
+            let thinking_active = is_gemini_thinking_model(&endpoint.model)
+                && (endpoint.reasoning_effort != ReasoningEffort::Off
+                    || gemini::is_always_thinking_gemini_model(&endpoint.model));
+            let effective_max = if thinking_active {
                 max_tokens.saturating_add(1_024)
             } else {
                 max_tokens
             };
-            let mut body = build_gemini_request_with_effort(
+            let mut body = build_gemini_request_for_model_and_window(
+                &endpoint.model,
                 system_prompt,
                 messages,
                 tools,
                 Some(effective_max),
                 None,
-                ReasoningEffort::Auto,
+                endpoint.reasoning_effort,
+                None,
             );
+            if let Some(budget) = body
+                .pointer_mut("/generationConfig/thinkingConfig/thinkingBudget")
+                && budget.as_u64().is_some_and(|b| b > 1_024)
+            {
+                *budget = json!(1_024);
+            }
             if !tools.is_empty() {
                 body["toolConfig"] = json!({
                     "functionCallingConfig": { "mode": "NONE" }
@@ -1638,7 +1664,7 @@ pub async fn complete_cached_prefix_text(
     cache_hint: Option<&CacheHint>,
 ) -> anyhow::Result<String> {
     let wire = endpoint.wire_protocol();
-    let body = build_cached_prefix_text_request(
+    let mut body = build_cached_prefix_text_request(
         endpoint,
         wire,
         system_prompt,
@@ -1648,7 +1674,7 @@ pub async fn complete_cached_prefix_text(
         cache_hint,
     );
     let opts = StreamOptions::for_endpoint(endpoint);
-    let payload = execute_json_completion_with_retry(client, endpoint, wire, &body, opts).await?;
+    let payload = execute_json_completion_with_retry(client, endpoint, wire, &mut body, opts).await?;
     Ok(extract_text_response(wire, &payload))
 }
 
@@ -1725,11 +1751,12 @@ async fn send_request_with_retry<'a, 'b>(
     on_retry: Option<BorrowedRetryCallback<'a, 'b>>,
 ) -> anyhow::Result<reqwest::Response> {
     let mut remaining_retries = options.max_retries;
+    let mut body_owned = body.clone();
     send_request_with_retry_budget(
         client,
         endpoint,
         wire,
-        body,
+        &mut body_owned,
         streaming,
         options,
         &mut remaining_retries,
@@ -1857,7 +1884,7 @@ async fn send_request_with_retry_budget<'a, 'b>(
     client: &reqwest::Client,
     endpoint: &ModelEndpoint,
     wire: WireProtocol,
-    body: &Value,
+    body: &mut Value,
     streaming: bool,
     options: StreamOptions,
     remaining_retries: &mut usize,
@@ -1889,6 +1916,11 @@ async fn send_request_with_retry_budget<'a, 'b>(
         );
         match with_optional_timeout(options.idle_timeout, req.send()).await {
             Ok(Ok(response)) if response.status().is_success() => {
+                // Persist any HTTP 400/422 payload repairs into `body` so subsequent mid-stream
+                // retries don't repeat the same rejected payload and 400/422 round-trips.
+                if let Cow::Owned(repaired) = outgoing {
+                    *body = repaired;
+                }
                 if let Some(level) = pending_downgrade {
                     set_local_cache_support(&endpoint.completions_url, level);
                     if level == LocalCacheSupport::PromptOnly && pending_single_slot {
@@ -2417,6 +2449,11 @@ pub fn build_text_request(
             if is_reasoning_model {
                 body["max_completion_tokens"] = json!(max_tokens.saturating_add(1_024));
                 body["reasoning_effort"] = json!("low");
+            } else if is_reasoning_content_required_model(model) {
+                body["max_tokens"] = json!(max_tokens.saturating_add(1_024));
+                if let Some(t) = temperature {
+                    body["temperature"] = json!(t);
+                }
             } else {
                 body["max_tokens"] = json!(max_tokens);
                 if let Some(t) = temperature {
@@ -2799,7 +2836,7 @@ fn strip_reasoning_content_from_body(body: &mut Value) -> bool {
     removed
 }
 
-fn is_reasoning_content_required_model(model: &str) -> bool {
+pub(crate) fn is_reasoning_content_required_model(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     lower.contains("deepseek-reasoner")
         || lower.contains("deepseek-r1")

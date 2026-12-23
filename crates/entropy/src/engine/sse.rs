@@ -666,7 +666,23 @@ fn read_delta_with_state(
                         }
                     }
                 } else {
-                    let mapped = state.index_to_slot.get(&wire_idx).copied().unwrap_or(wire_idx);
+                    let mapped = match state.index_to_slot.get(&wire_idx).copied() {
+                        Some(slot) => slot,
+                        None if wire_idx < calls.len()
+                            && state.index_to_slot.values().any(|&s| s == wire_idx) =>
+                        {
+                            // Slot `wire_idx` was already claimed by an earlier redirected wire
+                            // index; allocate a fresh slot so a new unnamed call doesn't collide
+                            // and concatenate tool names.
+                            if calls.len() > 256 {
+                                continue;
+                            }
+                            let new_slot = calls.len();
+                            state.index_to_slot.insert(wire_idx, new_slot);
+                            new_slot
+                        }
+                        None => wire_idx,
+                    };
                     // Even when a gateway omits `id` entirely and reuses `index: 0`, a chunk
                     // carrying a new `function.name` after the current slot already has a
                     // complete JSON arguments object (or a different name with arguments) begins
@@ -844,6 +860,28 @@ mod tests {
         assert_eq!(usage.completion_tokens, 85);
         assert_eq!(usage.total_tokens, 1285);
         assert_eq!(usage.cached_tokens, 400);
+    }
+
+    #[test]
+    fn unnamed_tool_call_index_does_not_collide_with_redirected_slot() {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        let mut state = OpenAiStreamState::default();
+
+        // Call 0 completes on index 0; call 1 reuses index 0 and redirects to slot 1 (empty args).
+        let c1 = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#;
+        let c2 = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":""}}]}}]}"#;
+        // Call 2 arrives unnamed on index 1 (which previously redirected slot 1 already occupies).
+        let c3 = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"name":"grep","arguments":"{\"pattern\":\"x\"}"}}]}}]}"#;
+
+        consume_sse_event_with_state(c1, &mut reply, &mut calls, &mut state).unwrap();
+        consume_sse_event_with_state(c2, &mut reply, &mut calls, &mut state).unwrap();
+        consume_sse_event_with_state(c3, &mut reply, &mut calls, &mut state).unwrap();
+
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(calls[1].name, "read");
+        assert_eq!(calls[2].name, "grep");
     }
 }
 
