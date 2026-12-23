@@ -917,8 +917,11 @@ fn draw_subagent_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                     Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
                 )));
             } else if sub.is_running()
-                && let Some(live) = sub.live_text.as_deref()
-                && let Some(last_line) = live.lines().rev().find(|l| !l.trim().is_empty())
+                && let Some(last_line) = sub.live_text_preview.as_deref().or_else(|| {
+                    sub.live_text
+                        .as_deref()
+                        .and_then(|live| live.lines().rev().find(|l| !l.trim().is_empty()))
+                })
             {
                 lines.push(Line::from(Span::styled(
                     format!(
@@ -928,8 +931,11 @@ fn draw_subagent_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                     Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
                 )));
             } else if sub.is_running()
-                && let Some(thinking) = sub.live_thinking.as_deref()
-                && let Some(last_line) = thinking.lines().rev().find(|l| !l.trim().is_empty())
+                && let Some(last_line) = sub.live_thinking_preview.as_deref().or_else(|| {
+                    sub.live_thinking
+                        .as_deref()
+                        .and_then(|thinking| thinking.lines().rev().find(|l| !l.trim().is_empty()))
+                })
             {
                 lines.push(Line::from(Span::styled(
                     format!(

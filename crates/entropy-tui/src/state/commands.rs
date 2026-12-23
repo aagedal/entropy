@@ -2269,6 +2269,7 @@ impl AppState {
                     return CommandAction::None;
                 }
                 self.chat.clear_context();
+                self.transcript_selection = None;
                 self.queued_compact = None;
                 self.sessions.file_tracker().clear();
                 self.usage_used = 0;
@@ -2769,6 +2770,7 @@ impl AppState {
             }
             "thinking" | "reasoning" => {
                 self.show_thinking = !self.show_thinking;
+                self.transcript_selection = None;
                 self.push_notice(
                     if self.show_thinking {
                         "Reasoning blocks: visible."
@@ -2783,6 +2785,7 @@ impl AppState {
                 let arg = rest.trim();
                 if arg.is_empty() {
                     self.expand_tools = !self.expand_tools;
+                    self.transcript_selection = None;
                     self.push_notice(
                         if self.expand_tools {
                             format!(
@@ -2799,6 +2802,7 @@ impl AppState {
                     );
                 } else if let Some(vis) = super::ToolVisibility::parse(arg) {
                     self.tool_visibility = vis;
+                    self.transcript_selection = None;
                     self.set_toast(format!("Tool visibility: {}", vis.label()));
                 } else if let Some(call_id) = arg.strip_prefix("expand ").map(str::trim).filter(|s| !s.is_empty()) {
                     let expanded = self.toggle_tool_call_expanded(call_id);

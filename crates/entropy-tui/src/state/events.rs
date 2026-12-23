@@ -186,6 +186,17 @@ impl AppState {
                             .remove(id)
                             .map(|started| started.elapsed().as_millis() as u64);
                         if let Some(ms) = dur_ms {
+                            const MAX_TRACKED_TOOL_DURATIONS: usize = 2_000;
+                            if self.tool_durations_ms.len() >= MAX_TRACKED_TOOL_DURATIONS
+                                && !self.tool_durations_ms.contains_key(id)
+                            {
+                                let cache = self.transcript_cache.borrow();
+                                self.tool_durations_ms
+                                    .retain(|k, _| cache.call_owner.contains_key(k));
+                                if self.tool_durations_ms.len() >= MAX_TRACKED_TOOL_DURATIONS {
+                                    self.tool_durations_ms.clear();
+                                }
+                            }
                             self.tool_durations_ms.insert(id.to_string(), ms);
                         }
                         if let Some(cmd) = self.bash_commands.get_mut(id) {
@@ -357,12 +368,15 @@ impl AppState {
                             ..ActiveSubagent::default()
                         },
                     );
+                    self.evict_excess_completed_subagents();
                 }
                 SubagentEvent::StepStarted { id, step_id, verb, subject } => {
                     if let Some(sub) = self.active_subagents.get_mut(&id) {
                         sub.live_thinking = None;
+                        sub.live_thinking_preview = None;
                         sub.live_thinking_gen = sub.live_thinking_gen.wrapping_add(1);
                         sub.live_text = None;
+                        sub.live_text_preview = None;
                         sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
                         sub.live_stream_started_at = None;
                         sub.live_stream_chars = 0;
@@ -437,6 +451,7 @@ impl AppState {
                         const MAX_SUBAGENT_LIVE_TEXT_BYTES: usize = 64 * 1024;
                         if text.is_empty() {
                             sub.live_text = None;
+                            sub.live_text_preview = None;
                         } else {
                             let capped = if text.len() > MAX_SUBAGENT_LIVE_TEXT_BYTES {
                                 let mut start = text.len() - MAX_SUBAGENT_LIVE_TEXT_BYTES;
@@ -447,6 +462,11 @@ impl AppState {
                             } else {
                                 text
                             };
+                            sub.live_text_preview = capped
+                                .lines()
+                                .rev()
+                                .find(|l| !l.trim().is_empty())
+                                .map(|l| crate::ui::format::sanitize_terminal_text(l.trim()));
                             sub.live_text = Some(capped);
                             sub.live_stream_started_at.get_or_insert_with(Instant::now);
                         }
@@ -469,6 +489,7 @@ impl AppState {
                         const MAX_SUBAGENT_LIVE_THINKING_BYTES: usize = 64 * 1024;
                         if text.is_empty() {
                             sub.live_thinking = None;
+                            sub.live_thinking_preview = None;
                         } else {
                             let capped = if text.len() > MAX_SUBAGENT_LIVE_THINKING_BYTES {
                                 let mut start = text.len() - MAX_SUBAGENT_LIVE_THINKING_BYTES;
@@ -479,6 +500,11 @@ impl AppState {
                             } else {
                                 text
                             };
+                            sub.live_thinking_preview = capped
+                                .lines()
+                                .rev()
+                                .find(|l| !l.trim().is_empty())
+                                .map(|l| crate::ui::format::sanitize_terminal_text(l.trim()));
                             sub.live_thinking = Some(capped);
                             sub.live_stream_started_at.get_or_insert_with(Instant::now);
                         }
@@ -503,8 +529,10 @@ impl AppState {
                         sub.started_at = None;
                         sub.status = "done".into();
                         sub.live_text = None;
+                        sub.live_text_preview = None;
                         sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
                         sub.live_thinking = None;
+                        sub.live_thinking_preview = None;
                         sub.live_thinking_gen = sub.live_thinking_gen.wrapping_add(1);
                         sub.live_stream_started_at = None;
                         sub.live_stream_chars = 0;
@@ -531,8 +559,10 @@ impl AppState {
                         sub.started_at = None;
                         sub.status = "cancelled".into();
                         sub.live_text = None;
+                        sub.live_text_preview = None;
                         sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
                         sub.live_thinking = None;
+                        sub.live_thinking_preview = None;
                         sub.live_thinking_gen = sub.live_thinking_gen.wrapping_add(1);
                         sub.live_stream_started_at = None;
                         sub.live_stream_chars = 0;
@@ -556,8 +586,10 @@ impl AppState {
                         sub.started_at = None;
                         sub.status = format!("failed: {error}");
                         sub.live_text = None;
+                        sub.live_text_preview = None;
                         sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
                         sub.live_thinking = None;
+                        sub.live_thinking_preview = None;
                         sub.live_thinking_gen = sub.live_thinking_gen.wrapping_add(1);
                         sub.live_stream_started_at = None;
                         sub.live_stream_chars = 0;

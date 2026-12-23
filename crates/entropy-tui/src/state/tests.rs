@@ -3300,3 +3300,114 @@ fn check_commands_respect_workspace_trust_and_exact_slash_aliases_include_bash_a
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn composer_history_preserves_paste_chips_and_fold_keeps_transcript_cache() {
+    // 1. History navigation stashes and restores collapsed paste chips without leaking into
+    //    recalled history entries.
+    let mut composer = Composer::default();
+    composer.history.push("previous prompt".into());
+    composer.insert_str("prefix ");
+    let big_paste = (0..10)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    composer.insert_paste(&big_paste);
+    assert!(composer.text.contains("[Pasted #1"));
+    assert!(composer.expanded_text().contains("line 9"));
+
+    composer.history_prev();
+    assert_eq!(composer.text, "previous prompt");
+    assert_eq!(composer.expanded_text(), "previous prompt");
+
+    composer.history_next();
+    assert!(composer.text.contains("[Pasted #1"));
+    assert!(composer.expanded_text().contains("line 9"));
+
+    // 2. Folding/unfolding and layout-mutating slash commands clear stale `transcript_selection`,
+    //    and toggling one tool call only invalidates that tool's cache slots instead of wiping all.
+    let mut state = test_state();
+    state.chat.messages = vec![
+        serde_json::json!({"role": "user", "content": "q1"}),
+        serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.rs\"}"}},
+                {"id": "c2", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"b.rs\"}"}}
+            ]
+        }),
+        serde_json::json!({"role": "tool", "tool_call_id": "c1", "content": "alpha"}),
+        serde_json::json!({"role": "tool", "tool_call_id": "c2", "content": "beta"}),
+        serde_json::json!({"role": "assistant", "content": "done"}),
+    ];
+    {
+        let mut cache = state.transcript_cache.borrow_mut();
+        cache.prepare_layout(
+            TranscriptLayoutKey {
+                width: 80,
+                show_thinking: false,
+                expand_tools: false,
+                tool_visibility: ToolVisibility::ShowAll,
+                raw_mode: false,
+                compaction_before: None,
+                theme_gen: 0,
+            },
+            state.chat.messages.len(),
+        );
+        for i in 0..state.chat.messages.len() {
+            cache.store_rendered_message(i, vec![ratatui::text::Line::from(format!("msg {i}"))]);
+        }
+    }
+    state.transcript_selection = Some(TranscriptSelection {
+        anchor: SelectionPoint { line: 0, col: 0 },
+        head: SelectionPoint { line: 1, col: 3 },
+        dragging: false,
+        mode: SelectionMode::Char,
+    });
+    assert!(state.toggle_tool_call_expanded("c2"));
+    assert!(state.transcript_selection.is_none());
+    {
+        let cache = state.transcript_cache.borrow();
+        // Unrelated messages (0, 1, 4) remain cached; only c2 (idx 3) and predecessor (idx 2) cleared.
+        assert!(cache.rendered_messages[0].is_some());
+        assert!(cache.rendered_messages[1].is_some());
+        assert!(cache.rendered_messages[2].is_none());
+        assert!(cache.rendered_messages[3].is_none());
+        assert!(cache.rendered_messages[4].is_some());
+    }
+
+    // Layout-mutating slash commands clear stale selection.
+    for cmd in ["/thinking", "/tools", "/tools zen", "/fold", "/clear"] {
+        state.transcript_selection = Some(TranscriptSelection {
+            anchor: SelectionPoint { line: 0, col: 0 },
+            head: SelectionPoint { line: 0, col: 2 },
+            dragging: false,
+            mode: SelectionMode::Char,
+        });
+        state.handle_slash_command(cmd);
+        assert!(
+            state.transcript_selection.is_none(),
+            "expected `{cmd}` to clear stale transcript selection"
+        );
+    }
+
+    // 3. Sub-agent tracking is bounded when many completed sub-agents accumulate.
+    for i in 0..80 {
+        let id = format!("sub-{i}");
+        state.subagent_order.push(id.clone());
+        state.active_subagents.insert(
+            id.clone(),
+            ActiveSubagent {
+                id,
+                status: "done".into(),
+                ..ActiveSubagent::default()
+            },
+        );
+    }
+    state.evict_excess_completed_subagents();
+    assert_eq!(state.subagent_order.len(), 64);
+    assert_eq!(state.active_subagents.len(), 64);
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

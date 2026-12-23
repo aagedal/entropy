@@ -598,11 +598,13 @@ where
                                     write_err(&writer, req_id, "busy: turn already running (use when_busy: \"steer\" or \"follow_up\")").await;
                                 }
                                 WhenBusy::Steer => {
-                                    match load_rpc_images(
+                                    match load_rpc_images_async(
                                         &cfg.workspace_root,
                                         &images,
                                         cfg.config.effective_image_max_dimension(),
-                                    ) {
+                                    )
+                                    .await
+                                    {
                                         Ok(loaded_imgs) => {
                                             let msg = build_user_message(&text, &loaded_imgs, None);
                                             if sessions.steer(&chat.id, msg) {
@@ -615,11 +617,13 @@ where
                                     }
                                 }
                                 WhenBusy::FollowUp => {
-                                    match load_rpc_images(
+                                    match load_rpc_images_async(
                                         &cfg.workspace_root,
                                         &images,
                                         cfg.config.effective_image_max_dimension(),
-                                    ) {
+                                    )
+                                    .await
+                                    {
                                         Ok(loaded_imgs) => {
                                             let msg = build_user_message(&text, &loaded_imgs, None);
                                             if sessions.follow_up(&chat.id, msg) {
@@ -638,11 +642,13 @@ where
                             write_err(&writer, req_id, "no model connected").await;
                             continue;
                         }
-                        let loaded_imgs = match load_rpc_images(
+                        let loaded_imgs = match load_rpc_images_async(
                             &cfg.workspace_root,
                             &images,
                             cfg.config.effective_image_max_dimension(),
-                        ) {
+                        )
+                        .await
+                        {
                             Ok(v) => v,
                             Err(e) => {
                                 write_err(&writer, req_id, format!("{e:#}")).await;
@@ -715,11 +721,13 @@ where
                             write_err(&writer, req_id, "no active turn to steer").await;
                             continue;
                         }
-                        match load_rpc_images(
+                        match load_rpc_images_async(
                             &cfg.workspace_root,
                             &images,
                             cfg.config.effective_image_max_dimension(),
-                        ) {
+                        )
+                        .await
+                        {
                             Ok(loaded_imgs) => {
                                 let msg = build_user_message(&text, &loaded_imgs, None);
                                 if sessions.steer(&chat.id, msg) {
@@ -737,11 +745,13 @@ where
                             write_err(&writer, req_id, "no active turn for follow_up").await;
                             continue;
                         }
-                        match load_rpc_images(
+                        match load_rpc_images_async(
                             &cfg.workspace_root,
                             &images,
                             cfg.config.effective_image_max_dimension(),
-                        ) {
+                        )
+                        .await
+                        {
                             Ok(loaded_imgs) => {
                                 let msg = build_user_message(&text, &loaded_imgs, None);
                                 if sessions.follow_up(&chat.id, msg) {
@@ -2374,6 +2384,21 @@ fn check_rpc_mcp_allowed_map(
 
 fn approval_policy_label(policy: ApprovalPolicy) -> &'static str {
     policy.as_str()
+}
+
+async fn load_rpc_images_async(
+    workspace_root: &Path,
+    paths: &[String],
+    max_dim: Option<u32>,
+) -> anyhow::Result<Vec<ImageAttachment>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = workspace_root.to_path_buf();
+    let paths_owned = paths.to_vec();
+    tokio::task::spawn_blocking(move || load_rpc_images(&root, &paths_owned, max_dim))
+        .await
+        .map_err(|e| anyhow::anyhow!("image load task failed: {e}"))?
 }
 
 fn load_rpc_images(

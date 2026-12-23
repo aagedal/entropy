@@ -2848,3 +2848,107 @@ async fn acp_uppercase_plan_and_build_slash_commands_switch_mode() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn acp_session_close_and_idle_eviction_bound_active_sessions() {
+    let root = std::env::temp_dir().join(format!(
+        "entropy-acp-session-close-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store_dir = root.join("store");
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let make_cfg = || AcpConfig {
+        workspace_root: ws.clone(),
+        store: ChatStore::at(&store_dir),
+        connection: mock_connection("http://127.0.0.1:9/v1".into()),
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Commands,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        max_steps: 4,
+        workspace_trusted: true,
+        cli_overrides: crate::CliConfigOverrides::default(),
+    };
+
+    let mut requests = String::new();
+    requests.push_str(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": 1 }
+        })
+        .to_string(),
+    );
+    requests.push('\n');
+    for i in 0..18 {
+        requests.push_str(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10 + i,
+                "method": "session/new",
+                "params": { "cwd": ws.display().to_string() }
+            })
+            .to_string(),
+        );
+        requests.push('\n');
+    }
+    requests.push_str(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "session/close",
+            "params": { "sessionId": "nonexistent" }
+        })
+        .to_string(),
+    );
+    requests.push('\n');
+
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let reader = TokioBufReader::new(std::io::Cursor::new(requests.into_bytes()));
+    run_acp_io(make_cfg(), reader, Box::new(SharedBuffer(out_buf.clone())))
+        .await
+        .unwrap();
+    let out = read_emitted_json(&out_buf);
+
+    let init_resp = out
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(1)))
+        .expect("initialize response");
+    assert!(
+        init_resp["result"]["agentCapabilities"]["sessionCapabilities"]
+            .get("close")
+            .is_some(),
+        "expected initialize to advertise sessionCapabilities.close: {init_resp}"
+    );
+    let created: Vec<String> = out
+        .iter()
+        .filter(|m| {
+            m.get("id")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| (10..28).contains(&n))
+        })
+        .filter_map(|m| m["result"]["sessionId"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(created.len(), 18);
+    assert!(
+        out.iter()
+            .any(|m| m.get("id") == Some(&json!(99)) && m.get("error").is_none()),
+        "expected session/close to succeed: {out:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

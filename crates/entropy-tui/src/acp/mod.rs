@@ -144,6 +144,38 @@ pub(super) struct AcpSession {
     pub(super) persistent_runner: Option<(SandboxMode, Arc<entropy::PersistentShellRunner>)>,
     pub(super) active_prompt: Option<ActivePrompt>,
     pub(super) workspace_trusted: bool,
+    pub(super) last_used: std::time::Instant,
+}
+
+/// Cap on concurrently cached idle ACP sessions to bound LSP/MCP/shell child processes and RAM
+/// in long-lived editor integrations.
+const MAX_ACP_SESSIONS: usize = 16;
+
+fn spawn_acp_session_cleanup(sess: AcpSession) {
+    sess.sessions.stop_all();
+    tokio::spawn(async move {
+        sess.sessions
+            .background_processes()
+            .stop_all_and_wait(std::time::Duration::from_secs(2))
+            .await;
+        drop(sess);
+    });
+}
+
+fn evict_idle_acp_sessions(acp_sessions: &mut HashMap<String, AcpSession>, keep_id: Option<&str>) {
+    while acp_sessions.len() > MAX_ACP_SESSIONS {
+        let candidate = acp_sessions
+            .iter()
+            .filter(|(id, s)| s.active_prompt.is_none() && keep_id != Some(id.as_str()))
+            .min_by_key(|(_, s)| s.last_used)
+            .map(|(id, _)| id.clone());
+        let Some(evict_id) = candidate else {
+            break;
+        };
+        if let Some(old_sess) = acp_sessions.remove(&evict_id) {
+            spawn_acp_session_cleanup(old_sess);
+        }
+    }
 }
 
 struct SessionOverrides {
@@ -473,7 +505,8 @@ async fn handle_client_message(
                         "sessionCapabilities": {
                             "list": {},
                             "fork": {},
-                            "resume": {}
+                            "resume": {},
+                            "close": {}
                         },
                         "promptCapabilities": {
                             "image": true,
@@ -538,6 +571,7 @@ async fn handle_client_message(
             let config_options = session_config_options(&session);
             let skills = session.skills.clone();
             acp_sessions.insert(session_id.clone(), session);
+            evict_idle_acp_sessions(acp_sessions, Some(&session_id));
 
             write_rpc_result(
                 writer,
@@ -659,13 +693,9 @@ async fn handle_client_message(
                 }
             }
             if let Some(old_sess) = acp_sessions.insert(session_id.to_string(), session) {
-                old_sess.sessions.stop_all();
-                old_sess
-                    .sessions
-                    .background_processes()
-                    .stop_all_and_wait(std::time::Duration::from_secs(2))
-                    .await;
+                spawn_acp_session_cleanup(old_sess);
             }
+            evict_idle_acp_sessions(acp_sessions, Some(session_id));
             emit_available_commands(writer, session_id, &skills).await;
             write_rpc_result(
                 writer,
@@ -787,6 +817,7 @@ async fn handle_client_message(
             let config_options = session_config_options(&session);
             let skills = session.skills.clone();
             acp_sessions.insert(forked_id.clone(), session);
+            evict_idle_acp_sessions(acp_sessions, Some(&forked_id));
 
             write_rpc_result(
                 writer,
@@ -800,6 +831,33 @@ async fn handle_client_message(
             )
             .await;
             emit_available_commands(writer, &forked_id, &skills).await;
+        }
+
+        "session/close" | "session/unload" => {
+            let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
+                if let Some(req_id) = id {
+                    write_rpc_error(
+                        writer,
+                        Some(req_id),
+                        JSONRPC_INVALID_PARAMS,
+                        "missing `sessionId`",
+                    )
+                    .await;
+                }
+                return;
+            };
+            if let Some(mut sess) = acp_sessions.remove(session_id) {
+                if let Some(active) = sess.active_prompt.take() {
+                    active.cancelled.store(true, Ordering::SeqCst);
+                    let _ = active.cancel_tx.send(true);
+                    sess.sessions.stop(session_id);
+                }
+                cancel_pending_client_requests(pending_client_reqs, session_id);
+                spawn_acp_session_cleanup(sess);
+            }
+            if let Some(req_id) = id {
+                write_rpc_result(writer, req_id, json!({})).await;
+            }
         }
 
         "session/set_mode" => {
@@ -1120,10 +1178,25 @@ async fn handle_client_message(
                 .await;
                 return;
             };
-            let (mut prompt_text, images) = match parse_acp_prompt_blocks_with_max_dim(
-                blocks,
-                sess.config.effective_image_max_dimension(),
-            ) {
+            sess.last_used = std::time::Instant::now();
+            let has_image_block = blocks
+                .iter()
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("image"));
+            let parsed_blocks = if has_image_block {
+                let blocks_owned = blocks.to_vec();
+                let max_dim = sess.config.effective_image_max_dimension();
+                tokio::task::spawn_blocking(move || {
+                    parse_acp_prompt_blocks_with_max_dim(&blocks_owned, max_dim)
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("image decode task failed: {e}")))
+            } else {
+                parse_acp_prompt_blocks_with_max_dim(
+                    blocks,
+                    sess.config.effective_image_max_dimension(),
+                )
+            };
+            let (mut prompt_text, images) = match parsed_blocks {
                 Ok(parsed) => parsed,
                 Err(e) => {
                     write_rpc_error(
@@ -1823,6 +1896,7 @@ fn build_acp_session(
         persistent_runner: None,
         active_prompt: None,
         workspace_trusted,
+        last_used: std::time::Instant::now(),
     }
 }
 

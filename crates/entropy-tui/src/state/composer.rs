@@ -54,6 +54,7 @@ pub struct Composer {
     pub history: Vec<String>,
     pub history_idx: Option<usize>,
     pub draft_before_history: String,
+    draft_pasted_blocks_before_history: Vec<(String, std::sync::Arc<str>)>,
     undo_stack: Vec<ComposerSnapshot>,
     redo_stack: Vec<ComposerSnapshot>,
     /// Collapsed large-paste chips (`[Pasted #1 · 42 lines]` -> full text), expanded on submit or `$EDITOR`.
@@ -530,6 +531,8 @@ impl Composer {
         self.text.clear();
         self.cursor = 0;
         self.history_idx = None;
+        self.draft_before_history.clear();
+        self.draft_pasted_blocks_before_history.clear();
         self.pasted_blocks.clear();
         self.bump_text_gen();
     }
@@ -643,6 +646,8 @@ impl Composer {
             self.text.clear();
             self.cursor = 0;
             self.history_idx = None;
+            self.draft_before_history.clear();
+            self.draft_pasted_blocks_before_history.clear();
             self.pasted_blocks.clear();
             self.undo_stack.retain(|snap| {
                 let trimmed = snap.text.trim();
@@ -665,7 +670,9 @@ impl Composer {
         }
         let next_idx = match self.history_idx {
             None => {
+                self.push_undo_snapshot();
                 self.draft_before_history = self.text.clone();
+                self.draft_pasted_blocks_before_history = std::mem::take(&mut self.pasted_blocks);
                 self.history.len() - 1
             }
             Some(0) => 0,
@@ -687,6 +694,7 @@ impl Composer {
         } else {
             self.history_idx = None;
             self.text = std::mem::take(&mut self.draft_before_history);
+            self.pasted_blocks = std::mem::take(&mut self.draft_pasted_blocks_before_history);
         }
         self.cursor = self.text.len();
         self.bump_text_gen();
