@@ -1353,6 +1353,7 @@ impl PersistentShellRunner {
 
     /// Configures additional custom environment variable names (e.g., profile `api_key_env` /
     /// `bearer_token_env`) that must never be persisted across persistent shell turns.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     pub fn with_extra_stripped_env(mut self, vars: impl IntoIterator<Item = String>) -> Self {
         #[cfg(unix)]
         {

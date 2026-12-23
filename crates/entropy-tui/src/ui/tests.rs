@@ -4035,7 +4035,10 @@ fn doctor_clear_tools_visibility_stash_sidebar_esc_to_edit_and_approval_explain(
     }
     let _ = state.handle_slash_command("/skills auto on");
     assert!(state.config.auto_load_skills_enabled());
+    // Project-scoped skills are only indexed into Turn-1 context when the workspace is trusted.
+    state.cli_trust_workspace = true;
     assert!(state.compute_context_breakdown().skills_tokens > 0);
+    state.cli_trust_workspace = false;
     let _ = state.handle_slash_command("/skills auto off");
     assert!(!state.config.auto_load_skills_enabled());
     assert_eq!(state.compute_context_breakdown().skills_tokens, 0);
