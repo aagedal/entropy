@@ -254,11 +254,22 @@ fn translate_messages_to_responses_input(messages: &[Value]) -> Vec<Value> {
     let mut next_suffix = 0usize;
     let mut alloc_unique_id = |raw: &str| -> String {
         let base = if raw.is_empty() { "call_0" } else { raw };
-        if used_ids.insert(base.to_string()) {
+        if base.len() <= 64 && used_ids.insert(base.to_string()) {
             return base.to_string();
         }
+        // OpenAI `/v1/responses` caps `call_id` at 64 characters; truncate on a UTF-8 char
+        // boundary to at most 48 bytes so `_{next_suffix}` always fits within 64 bytes.
+        let mut trunc_end = base.len().min(48);
+        while trunc_end > 0 && !base.is_char_boundary(trunc_end) {
+            trunc_end -= 1;
+        }
+        let prefix = if trunc_end == 0 {
+            "call"
+        } else {
+            &base[..trunc_end]
+        };
         loop {
-            let candidate = format!("{base}_{next_suffix}");
+            let candidate = format!("{prefix}_{next_suffix}");
             next_suffix += 1;
             if used_ids.insert(candidate.clone()) {
                 return candidate;
@@ -704,10 +715,13 @@ pub fn consume_responses_sse(
                     if reasoning_tok > 0 {
                         reply.reasoning_tokens = reasoning_tok;
                     }
+                    let computed_total = input.saturating_add(output);
                     let total = usage
                         .get("total_tokens")
                         .and_then(Value::as_u64)
-                        .unwrap_or_else(|| input.saturating_add(output));
+                        .filter(|&n| n > 0)
+                        .map(|n| n.max(computed_total))
+                        .unwrap_or(computed_total);
                     if total > 0 {
                         reply.usage = Some(TokenUsage {
                             prompt_tokens: input,

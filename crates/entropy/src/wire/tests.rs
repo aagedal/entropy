@@ -5565,3 +5565,69 @@ async fn premature_empty_clean_sse_eof_retries_instead_of_returning_empty_reply(
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     let _ = server.await;
 }
+
+#[test]
+fn responses_alloc_unique_id_enforces_64_char_limit_and_usage_handles_zero_total() {
+    let long_id = "call_".to_string() + &"a".repeat(85);
+    let dup64 = "c".repeat(64);
+    // Multi-byte UTF-8 characters near byte 48 must truncate safely on a char boundary.
+    let utf8_long = "é".repeat(40);
+    let messages = vec![
+        json!({
+            "role": "assistant",
+            "tool_calls": [
+                { "id": long_id, "type": "function", "function": { "name": "read", "arguments": "{\"path\":\"a\"}" } },
+                { "id": dup64, "type": "function", "function": { "name": "read", "arguments": "{\"path\":\"b\"}" } },
+                { "id": dup64, "type": "function", "function": { "name": "read", "arguments": "{\"path\":\"c\"}" } },
+                { "id": utf8_long, "type": "function", "function": { "name": "read", "arguments": "{\"path\":\"d\"}" } },
+            ]
+        }),
+        json!({ "role": "tool", "tool_call_id": long_id, "content": "r1" }),
+        json!({ "role": "tool", "tool_call_id": dup64, "content": "r2" }),
+        json!({ "role": "tool", "tool_call_id": dup64, "content": "r3" }),
+        json!({ "role": "tool", "tool_call_id": utf8_long, "content": "r4" }),
+    ];
+
+    let body = build_responses_request("gpt-5", "sys", &messages, &[], true, None);
+    let input = body["input"].as_array().unwrap();
+    let call_ids: Vec<&str> = input
+        .iter()
+        .filter(|i| i["type"] == "function_call")
+        .map(|i| i["call_id"].as_str().unwrap())
+        .collect();
+    let out_ids: Vec<&str> = input
+        .iter()
+        .filter(|i| i["type"] == "function_call_output")
+        .map(|i| i["call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(call_ids.len(), 4);
+    assert_eq!(call_ids, out_ids, "function_call and output call_ids must stay paired");
+    for id in &call_ids {
+        assert!(
+            id.len() <= 64,
+            "Responses call_id exceeded 64 bytes ({} bytes): {id}",
+            id.len()
+        );
+    }
+    let uniq: std::collections::HashSet<&str> = call_ids.iter().copied().collect();
+    assert_eq!(uniq.len(), 4, "all call_ids must be distinct: {call_ids:?}");
+
+    // `consume_responses_sse` must preserve usage when `total_tokens` is 0 but input/output > 0.
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    let mut state = ResponsesStreamState::default();
+    let ev = b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":120,\"output_tokens\":30,\"total_tokens\":0}}}\n\n";
+    consume_responses_sse(ev, &mut reply, &mut calls, &mut state).unwrap();
+    let usage = reply.usage.expect("usage must be populated when input/output > 0");
+    assert_eq!(usage.prompt_tokens, 120);
+    assert_eq!(usage.completion_tokens, 30);
+    assert_eq!(usage.total_tokens, 150);
+
+    // All-zero usage still leaves `reply.usage == None`.
+    let mut reply_zero = StreamReply::default();
+    let mut calls_zero = Vec::new();
+    let mut state_zero = ResponsesStreamState::default();
+    let ev_zero = b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"total_tokens\":0}}}\n\n";
+    consume_responses_sse(ev_zero, &mut reply_zero, &mut calls_zero, &mut state_zero).unwrap();
+    assert!(reply_zero.usage.is_none());
+}

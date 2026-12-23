@@ -4052,3 +4052,172 @@ fn inline_triple_backtick_span_at_line_start_does_not_swallow_think_or_unparsed_
     let leaked = "```foo``` note\n<tool_call>\n{\"name\":\"read\",\"arguments\":{\"path\":\"Cargo.toml\"}}\n</tool_call>";
     assert!(contains_unparsed_tool_call(leaked, &["read"]));
 }
+
+#[test]
+fn unmatched_backtick_in_prefilled_thinking_does_not_blind_closing_think_tag() {
+    // A single stray backtick in prompt-prefilled thinking must stay literal per CommonMark §6.1.
+    let mut r = StreamReply {
+        content: "Checking ` stray backtick in reasoning.\n</think>\nFinal visible answer.".into(),
+        ..Default::default()
+    };
+    normalize_inline_thinking(&mut r);
+    assert_eq!(r.reasoning, "Checking ` stray backtick in reasoning.");
+    assert_eq!(r.content, "Final visible answer.");
+
+    // Matched inline code spans quoting `</think>` still do NOT prematurely split reasoning.
+    let mut r2 = StreamReply {
+        content: "We should avoid emitting `</think>` prematurely.\n</think>\nReal answer.".into(),
+        ..Default::default()
+    };
+    normalize_inline_thinking(&mut r2);
+    assert_eq!(
+        r2.reasoning,
+        "We should avoid emitting `</think>` prematurely."
+    );
+    assert_eq!(r2.content, "Real answer.");
+
+    // Pathological input with many distinct unmatched backtick run lengths stays linear time.
+    let mut pathological = String::new();
+    for len in 1..=200 {
+        for _ in 0..len {
+            pathological.push('`');
+        }
+        pathological.push(' ');
+    }
+    pathological.push_str("\n</think>\nDone.");
+    let mut r3 = StreamReply {
+        content: pathological,
+        ..Default::default()
+    };
+    normalize_inline_thinking(&mut r3);
+    assert_eq!(r3.content, "Done.");
+}
+
+#[tokio::test]
+async fn doom_loop_circuit_breaker_respects_late_steering_message() {
+    let dir = std::env::temp_dir().join(format!("entropy-doom-late-steer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Repeat the identical tool call until the 5th doom-loop nudge (`CIRCUIT_BREAKER_NUDGES = 5`,
+    // which fires on the 7th identical call: calls 1..2 ok, calls 3..7 = nudges 1..5).
+    // During call #7 (the final single-call batch), inject a user steering message so the turn
+    // must reset `doom_guard`, NOT trigger the circuit breaker, and reach step 8.
+    let call_step = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"noop\",\"arguments\":\"{\\\"k\\\":1}\"}}]}}]}\n\ndata: [DONE]\n\n".to_string();
+    let mut responses: Vec<String> = (0..7).map(|_| call_step.clone()).collect();
+    responses.push(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Pivoted after steer.\"}}]}\n\ndata: [DONE]\n\n"
+            .to_string(),
+    );
+    let url = spawn_engine_mock_sse(responses).await;
+
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages
+        .push(json!({"role": "user", "content": "start"}));
+    store.save(&mut chat).unwrap();
+
+    let sessions = Arc::new(SessionManager::new());
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+
+    struct LateSteerTool {
+        sessions: Arc<SessionManager>,
+        chat_id: String,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl ToolProvider for LateSteerTool {
+        fn definitions(&self) -> Vec<Value> {
+            vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "noop",
+                    "description": "noop",
+                    "parameters": { "type": "object", "properties": {} }
+                }
+            })]
+        }
+        fn handles(&self, name: &str) -> bool {
+            name == "noop"
+        }
+        fn needs_approval(&self, _name: &str, _policy: ApprovalPolicy) -> bool {
+            false
+        }
+        fn run(
+            &self,
+            _name: &str,
+            _arguments: &str,
+            _cancel: watch::Receiver<bool>,
+            _on_output: Option<OutputCallback>,
+        ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                if n == 7 {
+                    self.sessions.steer(
+                        &self.chat_id,
+                        json!({"role": "user", "content": "try a different approach"}),
+                    );
+                }
+                "ok".into()
+            })
+        }
+    }
+
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        None,
+        true,
+    )
+    .unwrap();
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url, "", "test", 32_768),
+        "sys",
+        ws,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_non_interactive(true)
+    .with_max_steps(10)
+    .with_extra_tools(vec![Arc::new(LateSteerTool {
+        sessions: Arc::clone(&sessions),
+        chat_id: chat.id.clone(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    })]);
+
+    let sink: Arc<dyn EventSink> = Arc::new(crate::EventLog::new(64));
+    run_turn(
+        &sessions,
+        sink,
+        cfg,
+        &mut chat,
+        stopped,
+        steer_rx,
+        follow_up_rx,
+    )
+    .await
+    .unwrap();
+    sessions.end_turn(&chat.id);
+
+    let last_content = chat
+        .messages
+        .last()
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("");
+    assert_eq!(
+        last_content, "Pivoted after steer.",
+        "late steering message must prevent doom-loop circuit breaker from terminating turn: {:?}",
+        chat.messages
+    );
+    assert!(
+        !chat.messages.iter().any(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("Stopped automatically after repeated tool-call loops"))
+        }),
+        "circuit breaker stop message must not be emitted when user steered"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
