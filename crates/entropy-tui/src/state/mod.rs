@@ -968,7 +968,10 @@ pub struct CliConfigOverrides {
     pub profile: Option<String>,
     pub provider: Option<String>,
     pub url: Option<String>,
+    pub wire: Option<entropy::WireProtocol>,
     pub api_key: Option<String>,
+    pub api_key_env: Option<String>,
+    pub headers: std::collections::BTreeMap<String, String>,
     pub model: Option<String>,
     pub context: Option<u64>,
     pub think: Option<ReasoningEffort>,
@@ -987,6 +990,29 @@ pub struct CliConfigOverrides {
 }
 
 impl CliConfigOverrides {
+    /// Builds a [`ConnectionSpec`] from `config` with all explicit CLI endpoint/auth/header
+    /// overrides applied uniformly (used at startup, `/trust`, and `/cd`).
+    pub fn connection_spec(&self, config: &EntropyConfig) -> ConnectionSpec {
+        let has_explicit_api_key = self
+            .api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty());
+        ConnectionSpec::from_cli_and_config(
+            config,
+            self.profile.clone(),
+            self.provider.clone(),
+            self.url.clone(),
+            self.api_key.clone(),
+            self.model.clone(),
+            self.context,
+            self.think,
+        )
+        .with_wire_override(self.wire)
+        .with_api_key_env_override(self.api_key_env.clone(), has_explicit_api_key)
+        .with_header_overrides(self.headers.clone())
+        .with_stream_idle_timeout_override(self.stream_idle_timeout_secs)
+    }
+
     /// Applies every CLI flag override uniformly onto a freshly loaded/merged [`EntropyConfig`]
     /// so startup, `/trust`, `/cd`, `/config edit`, and ACP secondary-`cwd` sessions stay in lockstep.
     pub fn apply(&self, cfg: &mut EntropyConfig) {
@@ -1030,11 +1056,15 @@ impl CliConfigOverrides {
 
 impl std::fmt::Debug for CliConfigOverrides {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let header_keys: Vec<&String> = self.headers.keys().collect();
         f.debug_struct("CliConfigOverrides")
             .field("profile", &self.profile)
             .field("provider", &self.provider)
             .field("url", &self.url)
+            .field("wire", &self.wire)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("api_key_env", &self.api_key_env)
+            .field("header_keys", &header_keys)
             .field("model", &self.model)
             .field("context", &self.context)
             .field("think", &self.think)
@@ -3002,17 +3032,7 @@ impl AppState {
                 && pending.cli_overrides.url.is_none()
                 && pending.cli_overrides.provider.is_none())
         {
-            Some(ConnectionSpec::from_cli_and_config(
-                &merged,
-                pending.cli_overrides.profile.clone(),
-                pending.cli_overrides.provider.clone(),
-                pending.cli_overrides.url.clone(),
-                pending.cli_overrides.api_key.clone(),
-                pending.cli_overrides.model.clone(),
-                pending.cli_overrides.context,
-                pending.cli_overrides.think,
-            )
-            .with_stream_idle_timeout_override(pending.cli_overrides.stream_idle_timeout_secs))
+            Some(pending.cli_overrides.connection_spec(&merged))
         } else {
             None
         };
@@ -3941,17 +3961,7 @@ impl AppState {
 
         // Capture old endpoint spec before switching so we know whether the new repo's trusted
         // `.entropy/config.toml` (or leaving an old project-pinned endpoint) changes the endpoint.
-        let prev_spec = ConnectionSpec::from_cli_and_config(
-            &self.config,
-            self.cli_overrides.profile.clone(),
-            self.cli_overrides.provider.clone(),
-            self.cli_overrides.url.clone(),
-            self.cli_overrides.api_key.clone(),
-            self.cli_overrides.model.clone(),
-            self.cli_overrides.context,
-            self.cli_overrides.think,
-        )
-        .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
+        let prev_spec = self.cli_overrides.connection_spec(&self.config);
 
         let old_root = std::mem::replace(&mut self.workspace_root, new_root.clone());
         self.previous_workspace_root = Some(old_root);
@@ -3974,17 +3984,7 @@ impl AppState {
         let mut new_config = loaded.config;
         self.cli_overrides.apply(&mut new_config);
 
-        let next_spec = ConnectionSpec::from_cli_and_config(
-            &new_config,
-            self.cli_overrides.profile.clone(),
-            self.cli_overrides.provider.clone(),
-            self.cli_overrides.url.clone(),
-            self.cli_overrides.api_key.clone(),
-            self.cli_overrides.model.clone(),
-            self.cli_overrides.context,
-            self.cli_overrides.think,
-        )
-        .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
+        let next_spec = self.cli_overrides.connection_spec(&new_config);
         let cli_locked_endpoint =
             self.cli_overrides.url.is_some() || self.cli_overrides.provider.is_some();
         let connect = if (!cli_locked_endpoint && next_spec != prev_spec)

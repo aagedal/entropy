@@ -5,6 +5,7 @@
 //! <1ms so the TUI opens immediately and accepts user input before network probes finish.
 //! [`resolve_connection_spec`] then runs in the background.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use entropy::{
@@ -33,10 +34,13 @@ pub struct ConnectionSpec {
     pub cache_warming: Option<CacheWarmingMode>,
     pub stream_idle_timeout_secs: Option<u64>,
     pub request_overrides: RequestOverrides,
+    /// Explicit CLI `--header` overrides carried into [`Connection`] so config reloads never wipe them.
+    pub cli_headers: BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for ConnectionSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cli_header_keys: Vec<&String> = self.cli_headers.keys().collect();
         f.debug_struct("ConnectionSpec")
             .field("profile", &self.profile)
             .field("provider", &self.provider)
@@ -53,6 +57,7 @@ impl std::fmt::Debug for ConnectionSpec {
             .field("cache_warming", &self.cache_warming)
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
             .field("request_overrides", &self.request_overrides)
+            .field("cli_header_keys", &cli_header_keys)
             .finish()
     }
 }
@@ -97,11 +102,9 @@ impl ConnectionSpec {
     }
 
     /// Merges explicit CLI `--header` entries into outgoing request overrides.
-    pub fn with_header_overrides(
-        mut self,
-        headers: std::collections::BTreeMap<String, String>,
-    ) -> Self {
+    pub fn with_header_overrides(mut self, headers: BTreeMap<String, String>) -> Self {
         for (k, v) in headers {
+            self.cli_headers.insert(k.clone(), v.clone());
             self.request_overrides.headers.insert(k, v);
         }
         self
@@ -192,6 +195,7 @@ impl ConnectionSpec {
                 } else {
                     RequestOverrides::default()
                 },
+                cli_headers: BTreeMap::new(),
             };
         }
 
@@ -269,6 +273,7 @@ impl ConnectionSpec {
             cache_warming: resolved.cache_warming,
             stream_idle_timeout_secs: resolved.stream_idle_timeout_secs,
             request_overrides: resolved.request_overrides,
+            cli_headers: BTreeMap::new(),
         }
     }
 
@@ -359,6 +364,7 @@ impl ConnectionSpec {
             } else {
                 RequestOverrides::default()
             },
+            cli_headers: BTreeMap::new(),
         }
     }
 
@@ -469,6 +475,7 @@ impl ConnectionSpec {
             } else {
                 RequestOverrides::default()
             },
+            cli_headers: BTreeMap::new(),
         }
     }
 }
@@ -501,6 +508,9 @@ pub struct Connection {
     pub stream_idle_timeout_secs: Option<u64>,
     /// Optional per-profile sampling (`temperature`, `top_p`) and `extra_body` overrides.
     pub request_overrides: RequestOverrides,
+    /// Explicit CLI `--header` overrides pinned to this connection so config reloads preserve them
+    /// without bleeding onto unrelated providers switched to later via `/provider` or `/connect`.
+    pub cli_headers: BTreeMap<String, String>,
     /// Environment variable name used for auth (kept so `/config save-project` never writes raw keys).
     pub api_key_env: Option<String>,
     /// Whether the last `/v1/models` probe reached this server.
@@ -517,6 +527,7 @@ pub struct Connection {
 
 impl std::fmt::Debug for Connection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cli_header_keys: Vec<&String> = self.cli_headers.keys().collect();
         f.debug_struct("Connection")
             .field("base_url", &self.base_url)
             .field(
@@ -536,6 +547,7 @@ impl std::fmt::Debug for Connection {
             .field("cache_warming", &self.cache_warming)
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
             .field("request_overrides", &self.request_overrides)
+            .field("cli_header_keys", &cli_header_keys)
             .field("api_key_env", &self.api_key_env)
             .field("reachable", &self.reachable)
             .field("connecting", &self.connecting)
@@ -618,6 +630,7 @@ impl Connection {
             cache_warming: spec.cache_warming.unwrap_or_default(),
             stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
             request_overrides: spec.request_overrides.clone(),
+            cli_headers: spec.cli_headers.clone(),
             api_key_env: spec.api_key_env.clone(),
             reachable: false,
             connecting: true,
@@ -747,6 +760,11 @@ impl Connection {
             self.stream_idle_timeout_secs = effective_timeout;
             self.request_overrides = request_overrides;
         }
+        // Re-apply explicit CLI `--header` overrides pinned to this connection so `/config edit`,
+        // `/cd`, `/trust`, and ACP secondary-`cwd` reloads never drop them.
+        for (k, v) in &self.cli_headers {
+            self.request_overrides.headers.insert(k.clone(), v.clone());
+        }
         if update_reasoning_effort && let Some(re) = reasoning_effort {
             self.reasoning_effort = re;
         }
@@ -789,6 +807,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
         let cache_warming = spec.cache_warming.unwrap_or_default();
         let stream_idle_timeout_secs = spec.stream_idle_timeout_secs;
         let request_overrides = spec.request_overrides;
+        let cli_headers = spec.cli_headers;
 
         // If a cloud provider preset needs an API key and none is set (nor a custom auth header
         // such as `cf-aig-authorization` / `Authorization` / `x-api-key`), return fast with a clear hint.
@@ -818,6 +837,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 cache_warming,
                 stream_idle_timeout_secs,
                 request_overrides,
+                cli_headers,
                 api_key_env: spec.api_key_env.clone(),
                 reachable: false,
                 connecting: false,
@@ -849,6 +869,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
             cache_warming,
             stream_idle_timeout_secs,
             request_overrides,
+            cli_headers,
             spec.api_key_env,
             timeout,
         )
@@ -957,6 +978,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 cache_warming: spec.cache_warming.unwrap_or_default(),
                 stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
                 request_overrides: spec.request_overrides,
+                cli_headers: spec.cli_headers,
                 api_key_env: None,
                 reachable: true,
                 connecting: false,
@@ -986,6 +1008,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 cache_warming: spec.cache_warming.unwrap_or_default(),
                 stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
                 request_overrides: spec.request_overrides,
+                cli_headers: spec.cli_headers,
                 api_key_env: None,
                 reachable: true,
                 connecting: false,
@@ -1033,6 +1056,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 spec.cache_warming.unwrap_or_default(),
                 spec.stream_idle_timeout_secs,
                 RequestOverrides::default(),
+                BTreeMap::new(),
                 Some(env_var.to_string()),
                 Duration::from_secs(5),
             )
@@ -1072,6 +1096,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
         cache_warming: spec.cache_warming.unwrap_or_default(),
         stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
         request_overrides: spec.request_overrides,
+        cli_headers: spec.cli_headers,
         api_key_env: None,
         reachable: false,
         connecting: false,
@@ -1099,6 +1124,7 @@ async fn finalize_connection(
     cache_warming: CacheWarmingMode,
     stream_idle_timeout_secs: Option<u64>,
     request_overrides: RequestOverrides,
+    cli_headers: BTreeMap<String, String>,
     api_key_env: Option<String>,
     timeout: Duration,
 ) -> Connection {
@@ -1150,6 +1176,7 @@ async fn finalize_connection(
                 cache_warming,
                 stream_idle_timeout_secs,
                 request_overrides,
+                cli_headers,
                 api_key_env,
                 reachable: true,
                 connecting: false,
@@ -1189,6 +1216,7 @@ async fn finalize_connection(
                 cache_warming,
                 stream_idle_timeout_secs,
                 request_overrides,
+                cli_headers,
                 api_key_env,
                 reachable: false,
                 connecting: false,
@@ -1544,5 +1572,58 @@ mod tests {
             "configured auth header must satisfy key requirement for gateway BYOK profiles"
         );
         assert!(conn.is_ready());
+    }
+
+    #[test]
+    fn apply_config_overrides_preserves_cli_headers_without_leaking_across_providers() {
+        let mut cli_hdrs = BTreeMap::new();
+        cli_hdrs.insert("X-Gateway-Auth".into(), "secret-cli-token".into());
+        let spec = ConnectionSpec::from_cli_and_config(
+            &EntropyConfig::default(),
+            None,
+            None,
+            Some("https://gateway.example.com/v1".into()),
+            None,
+            Some("qwen3".into()),
+            None,
+            None,
+        )
+        .with_header_overrides(cli_hdrs);
+        let mut conn = Connection::pending(&spec);
+        assert_eq!(
+            conn.request_overrides
+                .headers
+                .get("X-Gateway-Auth")
+                .map(String::as_str),
+            Some("secret-cli-token")
+        );
+
+        // Reloading config (e.g. `/config edit`, `/cd`, or ACP secondary cwd) must keep CLI headers.
+        let mut reloaded_cfg = EntropyConfig::default();
+        reloaded_cfg
+            .headers
+            .insert("X-Gateway-Auth".into(), "config-token".into());
+        conn.apply_config_overrides(&reloaded_cfg, None, false, false);
+        assert_eq!(
+            conn.request_overrides
+                .headers
+                .get("X-Gateway-Auth")
+                .map(String::as_str),
+            Some("secret-cli-token")
+        );
+
+        // Debug must redact CLI header values.
+        let dbg = format!("{conn:?}");
+        assert!(!dbg.contains("secret-cli-token"), "{dbg}");
+        assert!(dbg.contains("X-Gateway-Auth"), "{dbg}");
+
+        // Switching to a different provider via `/connect` does not carry the old CLI headers.
+        let other = Connection::pending(&ConnectionSpec::from_connect_target(
+            &EntropyConfig::default(),
+            Some("anthropic"),
+            Some("sk-ant"),
+        ));
+        assert!(other.cli_headers.is_empty());
+        assert!(!other.request_overrides.headers.contains_key("X-Gateway-Auth"));
     }
 }

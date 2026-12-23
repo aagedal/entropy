@@ -921,16 +921,44 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let pre_loaded_config = if !cli.images.is_empty() || cli.worktree.is_some() {
+        Some(
+            EntropyConfig::load_with_trust(
+                Some(&raw_workspace_root),
+                trust_store_path.as_deref(),
+                cli.trust_workspace,
+            )
+            .config,
+        )
+    } else {
+        None
+    };
+
+    let initial_images = if cli.images.is_empty() {
+        Vec::new()
+    } else {
+        let mut img_cfg = pre_loaded_config.clone().unwrap_or_default();
+        if cli.no_image_resize {
+            img_cfg.image_auto_resize = Some(false);
+        } else if let Some(max_dim) = cli.image_max_dimension {
+            img_cfg.image_max_dimension = Some(max_dim);
+            if max_dim > 0 {
+                img_cfg.image_auto_resize = Some(true);
+            }
+        }
+        load_cli_images(
+            &cli.images,
+            &raw_workspace_root,
+            img_cfg.effective_image_max_dimension(),
+        )?
+    };
+
     let worktree_info = if let Some(ref wt_arg) = cli.worktree {
         let name = (!wt_arg.trim().is_empty()).then_some(wt_arg.as_str());
-        let pre_rules = EntropyConfig::load_with_trust(
-            Some(&raw_workspace_root),
-            trust_store_path.as_deref(),
-            cli.trust_workspace,
-        )
-        .config
-        .permissions
-        .path_boundary_rules();
+        let pre_rules = pre_loaded_config
+            .as_ref()
+            .map(|c| c.permissions.path_boundary_rules())
+            .unwrap_or_default();
         Some(
             entropy::create_or_attach_session_worktree_with_rules(
                 &raw_workspace_root,
@@ -976,7 +1004,10 @@ async fn main() -> anyhow::Result<()> {
         profile: cli.profile.clone(),
         provider: cli.provider.clone(),
         url: cli.url.clone(),
+        wire: cli.wire.map(Into::into),
         api_key: cli.api_key.clone(),
+        api_key_env: cli.api_key_env.clone(),
+        headers: cli_headers.clone(),
         model: cli.model.clone(),
         context: cli.context,
         think: cli.think.map(Into::into),
@@ -995,24 +1026,7 @@ async fn main() -> anyhow::Result<()> {
     };
     cli_overrides.apply(&mut config);
 
-    let has_explicit_api_key = cli
-        .api_key
-        .as_deref()
-        .is_some_and(|k| !k.trim().is_empty());
-    let spec = ConnectionSpec::from_cli_and_config(
-        &config,
-        cli.profile,
-        cli.provider,
-        cli.url,
-        cli.api_key,
-        cli.model,
-        cli.context,
-        cli.think.map(Into::into),
-    )
-    .with_wire_override(cli.wire.map(Into::into))
-    .with_api_key_env_override(cli.api_key_env, has_explicit_api_key)
-    .with_header_overrides(cli_headers)
-    .with_stream_idle_timeout_override(cli.stream_idle_timeout);
+    let spec = cli_overrides.connection_spec(&config);
     let minimal_active = (cli.minimal
         || config.effective_minimal_context_for_active_profile(spec.profile.as_deref()))
         && !cli.plan
@@ -1048,20 +1062,6 @@ async fn main() -> anyhow::Result<()> {
         subagents: base_capabilities.subagents,
     };
     let max_steps = cli.max_steps.unwrap_or(MAX_STEPS).max(1);
-
-    let effective_image_max_dim = config.effective_image_max_dimension();
-    let mut initial_images = Vec::new();
-    for path in &cli.images {
-        let resolved = if path.is_absolute() {
-            path.clone()
-        } else {
-            workspace_root.join(path)
-        };
-        initial_images.push(ImageAttachment::from_path_with_max_dim(
-            &resolved,
-            effective_image_max_dim,
-        )?);
-    }
 
     let initial_chat = if let Some(id) = cli.session {
         let (chat, migrated_notice) =
@@ -1669,6 +1669,32 @@ pub(crate) fn build_turn_config_with_host(
     })
 }
 
+fn load_cli_images(
+    images: &[PathBuf],
+    workspace_root: &std::path::Path,
+    effective_image_max_dim: Option<u32>,
+) -> anyhow::Result<Vec<ImageAttachment>> {
+    if images.len() > entropy::MAX_IMAGES_PER_MESSAGE {
+        anyhow::bail!(
+            "Too many `--image` attachments ({}); at most {} images are supported per message.",
+            images.len(),
+            entropy::MAX_IMAGES_PER_MESSAGE
+        );
+    }
+    let mut out = Vec::with_capacity(images.len());
+    for path in images {
+        let resolved = if path.is_absolute() {
+            path.clone()
+        } else {
+            workspace_root.join(path)
+        };
+        out.push(ImageAttachment::from_path_with_max_dim(
+            &resolved,
+            effective_image_max_dim,
+        )?);
+    }
+    Ok(out)
+}
 
 pub(crate) static KBD_ENHANCED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);

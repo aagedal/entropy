@@ -47,6 +47,7 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
         cache_warming: entropy::CacheWarmingMode::Off,
         stream_idle_timeout_secs: None,
         request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
         first_step_effort: None,
         api_key_env: None,
         reachable: true,
@@ -836,6 +837,7 @@ fn renders_status_overlay_split_diff_and_router_model_badges() {
         cache_warming: entropy::CacheWarmingMode::Off,
         stream_idle_timeout_secs: None,
         request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
         first_step_effort: None,
         api_key_env: None,
         reachable: true,
@@ -942,6 +944,7 @@ fn inline_viewport_popups_shortcuts_scroll_skills_sanitization_and_cjk_approval_
         cache_warming: entropy::CacheWarmingMode::Off,
         stream_idle_timeout_secs: None,
         request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
         first_step_effort: None,
         api_key_env: None,
         reachable: true,
@@ -1547,6 +1550,7 @@ fn welcome_crest_fractional_context_gauge_live_flair_and_steer_order() {
         cache_warming: entropy::CacheWarmingMode::Off,
         stream_idle_timeout_secs: None,
         request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
         first_step_effort: None,
         api_key_env: None,
         reachable: true,
@@ -1931,6 +1935,7 @@ fn launch_screen_animates_across_ticks_and_caches_diff_and_cow_sanitizer() {
         cache_warming: entropy::CacheWarmingMode::Off,
         stream_idle_timeout_secs: None,
         request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
         first_step_effort: None,
         api_key_env: None,
         reachable: true,
@@ -2637,6 +2642,7 @@ fn subagent_sidebar_on_wide_screen_narrow_pill_distinct_color_and_main_agent_act
         cache_warming: entropy::CacheWarmingMode::Off,
         stream_idle_timeout_secs: None,
         request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
         first_step_effort: None,
         api_key_env: None,
         reachable: true,
@@ -2822,6 +2828,7 @@ fn context_overlay_renders_stacked_bar_breakdown_and_goal_header_badge() {
         cache_warming: entropy::CacheWarmingMode::Off,
         stream_idle_timeout_secs: None,
         request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
         first_step_effort: None,
         api_key_env: None,
         reachable: true,
@@ -2918,6 +2925,7 @@ fn slash_popup_and_list_overlays_center_selection_with_context_above_and_below()
         cache_warming: entropy::CacheWarmingMode::Off,
         stream_idle_timeout_secs: None,
         request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
         first_step_effort: None,
         api_key_env: None,
         reachable: true,
@@ -3657,6 +3665,7 @@ fn commands_sidebar_on_wide_screen_narrow_pill_stacked_and_expanded_overlay() {
         cache_warming: entropy::CacheWarmingMode::Off,
         stream_idle_timeout_secs: None,
         request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
         first_step_effort: None,
         api_key_env: None,
         reachable: true,
@@ -4026,7 +4035,10 @@ fn doctor_clear_tools_visibility_stash_sidebar_esc_to_edit_and_approval_explain(
     }
     let _ = state.handle_slash_command("/skills auto on");
     assert!(state.config.auto_load_skills_enabled());
+    // Project-scoped skills are only indexed into Turn-1 context when the workspace is trusted.
+    state.cli_trust_workspace = true;
     assert!(state.compute_context_breakdown().skills_tokens > 0);
+    state.cli_trust_workspace = false;
     let _ = state.handle_slash_command("/skills auto off");
     assert!(!state.config.auto_load_skills_enabled());
     assert_eq!(state.compute_context_breakdown().skills_tokens, 0);

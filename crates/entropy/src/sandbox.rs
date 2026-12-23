@@ -1991,15 +1991,26 @@ fn has_symlink_pointing_to_sensitive(path: &Path, home_dir: Option<&Path>) -> bo
 }
 
 /// Returns `true` if `rules` explicitly mentions `dir_name` (e.g. `.git`, `target`,
-/// `node_modules`) so directory-skip optimizations never hide a rule that targets it.
+/// `node_modules`) or matches it via a specific (non-wildcard-only) glob segment so directory-skip
+/// optimizations never hide a rule that targets it.
 fn path_rules_mention_dir(rules: &crate::path_rules::PathBoundaryRules, dir_name: &str) -> bool {
     rules
         .hidden_paths
         .iter()
         .chain(rules.write_protected_paths.iter())
         .any(|r| {
-            r.split(['/', '\\'])
-                .any(|seg| seg.eq_ignore_ascii_case(dir_name))
+            r.split(['/', '\\']).any(|seg| {
+                if seg.is_empty() {
+                    return false;
+                }
+                if seg.eq_ignore_ascii_case(dir_name) {
+                    return true;
+                }
+                // Match targeted globs like `build*` or `*cache*` without letting pure
+                // wildcards (`*` / `**`) defeat skip-dir pruning for `node_modules`/`target`.
+                let has_literal = seg.chars().any(|c| !matches!(c, '*' | '?'));
+                has_literal && crate::path_rules::glob_match_ci(seg, dir_name)
+            })
         })
 }
 
@@ -2091,11 +2102,10 @@ fn collect_bwrap_path_rule_targets_checked(
             if p.strip_prefix(ws_root).is_err() {
                 continue;
             }
-            if let Some(name) = p.file_name().and_then(|n| n.to_str())
-                && skip_dirs.contains(&name)
-            {
-                continue;
-            }
+            let is_skipped_dir = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| skip_dirs.contains(&name));
             if meta.file_type().is_symlink() {
                 if rules.is_hidden(&p, &roots) {
                     if let Ok(canon) = std::fs::canonicalize(&p)
@@ -2155,7 +2165,7 @@ fn collect_bwrap_path_rule_targets_checked(
             // Still recurse into write-protected directories when `hidden_paths` are configured
             // so nested hidden files (e.g. `tests/.env`) are masked on top of `--ro-bind`, while
             // tracking `next_in_wp = true` so children never consume redundant `--ro-bind` slots.
-            if is_dir && (!next_in_wp || !rules.hidden_paths.is_empty()) {
+            if is_dir && !is_skipped_dir && (!next_in_wp || !rules.hidden_paths.is_empty()) {
                 if depth < max_depth {
                     queue.push_back((p, depth + 1, next_in_wp));
                 } else {
@@ -5136,6 +5146,52 @@ mod tests {
         let ll_res =
             build_linux_landlock_policy_with_rules_checked(&ws, None, &base, false, &[], &rules);
         assert!(ll_res.is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bwrap_path_rules_glob_matches_skipped_dirs_and_children() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-bwrap-skipdir-glob-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let cache_dir = base.join(".cache");
+        let build_dir = base.join("build");
+        let nm_dir = base.join("node_modules");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::create_dir_all(&nm_dir).unwrap();
+        std::fs::write(build_dir.join("secret.txt"), "topsecret").unwrap();
+        std::fs::write(nm_dir.join("pkg.js"), "ok").unwrap();
+
+        let rules = crate::path_rules::PathBoundaryRules {
+            hidden_paths: vec![".*".into(), "build*/secret.txt".into()],
+            write_protected_paths: vec!["build*/".into()],
+        };
+        let (hidden, ro, truncated) =
+            collect_bwrap_path_rule_targets_checked(&base, None, &rules, 64);
+        assert!(!truncated);
+        assert!(
+            hidden.iter().any(|(p, is_dir)| p == &cache_dir && *is_dir),
+            "expected `.cache` to be hidden by `.*` glob, got: {hidden:?}"
+        );
+        assert!(
+            hidden
+                .iter()
+                .any(|(p, is_dir)| p == &build_dir.join("secret.txt") && !*is_dir),
+            "expected `build/secret.txt` to be hidden by `build*/secret.txt`, got: {hidden:?}"
+        );
+        assert!(
+            ro.contains(&build_dir),
+            "expected `build` to be write-protected by `build*/`, got: {ro:?}"
+        );
+        // Pure wildcard segments like `**` must not defeat `node_modules` skip-dir pruning.
+        let star_rules = crate::path_rules::PathBoundaryRules {
+            hidden_paths: vec!["**/secret.key".into()],
+            write_protected_paths: Vec::new(),
+        };
+        assert!(!path_rules_mention_dir(&star_rules, "node_modules"));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

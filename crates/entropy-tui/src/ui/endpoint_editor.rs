@@ -596,10 +596,11 @@ impl CustomEndpointEditor {
 
     /// Handles a single key event inside the Custom Endpoint Editor.
     pub fn handle_key(&mut self, key: KeyEvent) -> EndpointEditorOutcome {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::ALT);
-        let text_mods = !key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::ALT);
+        let windows_altgr =
+            cfg!(windows) && key.modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !windows_altgr;
+        let text_mods =
+            !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) || windows_altgr;
 
         if key.code == KeyCode::Esc {
             return EndpointEditorOutcome::Cancel {

@@ -1,6 +1,6 @@
 //! OpenAI-compatible SSE stream parsing, token usage telemetry, and stop-reason normalization.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::bail;
 use serde_json::Value;
@@ -13,6 +13,9 @@ pub(crate) struct OpenAiStreamState {
     /// Maps provider wire `tool_calls[i].index` to the allocated slot in `calls` so gateways
     /// that reuse `index: 0` across distinct tool calls route continuation deltas accurately.
     index_to_slot: HashMap<usize, usize>,
+    /// Tracks every slot in `calls` ever claimed via redirection so repeated reuse of `index: 0`
+    /// never lets a later unnamed `index: k` collide with an earlier redirected slot.
+    redirected_slots: HashSet<usize>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -659,6 +662,9 @@ fn read_delta_with_state(
                             }
                             let new_slot = calls.len();
                             state.index_to_slot.insert(wire_idx, new_slot);
+                            if new_slot != wire_idx {
+                                state.redirected_slots.insert(new_slot);
+                            }
                             new_slot
                         } else {
                             state.index_to_slot.insert(wire_idx, mapped);
@@ -669,7 +675,8 @@ fn read_delta_with_state(
                     let mapped = match state.index_to_slot.get(&wire_idx).copied() {
                         Some(slot) => slot,
                         None if wire_idx < calls.len()
-                            && state.index_to_slot.values().any(|&s| s == wire_idx) =>
+                            && (state.redirected_slots.contains(&wire_idx)
+                                || state.index_to_slot.values().any(|&s| s == wire_idx)) =>
                         {
                             // Slot `wire_idx` was already claimed by an earlier redirected wire
                             // index; allocate a fresh slot so a new unnamed call doesn't collide
@@ -679,6 +686,9 @@ fn read_delta_with_state(
                             }
                             let new_slot = calls.len();
                             state.index_to_slot.insert(wire_idx, new_slot);
+                            if new_slot != wire_idx {
+                                state.redirected_slots.insert(new_slot);
+                            }
                             new_slot
                         }
                         None => wire_idx,
@@ -700,6 +710,9 @@ fn read_delta_with_state(
                         }
                         let new_slot = calls.len();
                         state.index_to_slot.insert(wire_idx, new_slot);
+                        if new_slot != wire_idx {
+                            state.redirected_slots.insert(new_slot);
+                        }
                         new_slot
                     } else {
                         mapped
@@ -882,6 +895,35 @@ mod tests {
         assert_eq!(calls[0].name, "read");
         assert_eq!(calls[1].name, "read");
         assert_eq!(calls[2].name, "grep");
+    }
+
+    #[test]
+    fn unnamed_tool_call_index_does_not_collide_after_multiple_redirects() {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        let mut state = OpenAiStreamState::default();
+
+        // Three distinct calls reuse `index: 0` -> slots 0, 1, 2 (`index_to_slot[0]` becomes 2).
+        let c0 = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"read","arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#;
+        let c1 = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":""}}]}}]}"#;
+        let c2 = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"glob","arguments":"{\"pattern\":\"*.rs\"}"}}]}}]}"#;
+        // A later unnamed call arrives on `index: 1`; slot 1 was previously claimed by `c1` and
+        // must not be overwritten even though `index_to_slot[0]` now points to slot 2.
+        let c3 = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"name":"grep","arguments":"{\"pattern\":\"x\"}"}}]}}]}"#;
+
+        consume_sse_event_with_state(c0, &mut reply, &mut calls, &mut state).unwrap();
+        consume_sse_event_with_state(c1, &mut reply, &mut calls, &mut state).unwrap();
+        consume_sse_event_with_state(c2, &mut reply, &mut calls, &mut state).unwrap();
+        consume_sse_event_with_state(c3, &mut reply, &mut calls, &mut state).unwrap();
+
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].id, "c0");
+        assert_eq!(calls[1].id, "c1");
+        assert_eq!(calls[1].name, "read");
+        assert_eq!(calls[1].arguments, "");
+        assert_eq!(calls[2].id, "c2");
+        assert_eq!(calls[3].name, "grep");
+        assert_eq!(calls[3].arguments, r#"{"pattern":"x"}"#);
     }
 }
 

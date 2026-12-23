@@ -1556,6 +1556,27 @@ impl Chat {
                         .unwrap_or("tool");
                     let body = match &msg["content"] {
                         Value::String(s) => mask(s),
+                        Value::Array(parts) => {
+                            let mut segments = Vec::new();
+                            for part in parts {
+                                match part.get("type").and_then(Value::as_str) {
+                                    Some("text" | "input_text") => {
+                                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                            segments.push(mask(t));
+                                        }
+                                    }
+                                    Some("image_url" | "input_image" | "image") => {
+                                        segments.push("[Image attachment]".to_string());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if segments.is_empty() {
+                                mask(&msg["content"].to_string())
+                            } else {
+                                segments.join("\n")
+                            }
+                        }
                         other => mask(&other.to_string()),
                     };
                     let fence = safe_markdown_fence(&body);
@@ -3172,5 +3193,32 @@ mod tests {
         assert!(gate.state.lock().unwrap().deleted);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_markdown_summarizes_multimodal_tool_image_without_dumping_base64() {
+        let mut chat = Chat::new("proj");
+        chat.messages.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_img",
+                "type": "function",
+                "function": {"name": "read", "arguments": "{\"path\":\"shot.png\"}"}
+            }]
+        }));
+        chat.messages.push(json!({
+            "role": "tool",
+            "tool_call_id": "call_img",
+            "content": [
+                {"type": "text", "text": "Loaded image `shot.png` (100x100 PNG)"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA_SENSITIVE_BASE64_BLOB_ZZZZ"}}
+            ]
+        }));
+        let md = chat.export_markdown(None);
+        assert!(md.contains("Loaded image `shot.png` (100x100 PNG)"));
+        assert!(md.contains("[Image attachment]"));
+        assert!(!md.contains("AAAA_SENSITIVE_BASE64_BLOB_ZZZZ"));
+        assert!(!md.contains("data:image/png;base64"));
     }
 }

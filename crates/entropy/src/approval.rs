@@ -383,6 +383,8 @@ impl ApprovalRules {
                     "requires confirmation: command references a path matched by `permissions.hidden_paths`".into()
                 } else if self.bash_command_unsandboxed_bulk_reader_with_hidden_paths(trimmed) {
                     "requires confirmation: directory/repo-scanning command could read `permissions.hidden_paths` without OS sandboxing".into()
+                } else if self.bash_command_mutates_write_protected_path(trimmed, None) {
+                    "requires confirmation: command may modify a path matched by `permissions.write_protected_paths` without OS sandboxing".into()
                 } else if has_meta {
                     "requires confirmation: command contains shell metacharacters outside safe pipelines".into()
                 } else {
@@ -2064,6 +2066,7 @@ pub fn suggest_command_prefix(command: &str) -> Option<String> {
         "time",
         "builtin",
         "fd",
+        "fdfind",
         "rg",
         "rm",
         "curl",
@@ -2080,10 +2083,13 @@ pub fn suggest_command_prefix(command: &str) -> Option<String> {
         "nocorrect",
         "caffeinate",
         "uvx",
+        "bunx",
+        "pnpx",
+        "pipx",
     ];
     const SUBCOMMAND_BINS: &[&str] = &[
         "git", "cargo", "npm", "pnpm", "yarn", "uv", "pip", "pip3", "docker", "kubectl", "gh",
-        "go", "rustup", "just", "make", "npx", "brew", "terraform", "helm", "swift",
+        "go", "rustup", "just", "make", "gmake", "npx", "brew", "terraform", "helm", "swift",
     ];
     let first_base = normalize_cmd_basename(first);
     if UNSAFE_PREFIX_BINS.contains(&first_base.as_str())
@@ -2876,7 +2882,7 @@ fn strip_env_and_wrappers(tokens: &[String]) -> &[String] {
                     if arg == "--" {
                         break;
                     }
-                    if matches!(arg, "-d" | "-e") && idx < tokens.len() {
+                    if matches!(arg, "-arch" | "-d" | "-e") && idx < tokens.len() {
                         idx += 1;
                     }
                 }
@@ -3179,7 +3185,7 @@ fn has_dangerous_builtin_exec_flags(command: &str) -> bool {
         return true;
     }
     match first_cmd.as_str() {
-        "fd" => args.iter().any(|t| {
+        "fd" | "fdfind" => args.iter().any(|t| {
             matches!(t.as_str(), "-x" | "-X" | "--exec" | "--exec-batch")
                 || t.starts_with("--exec=")
                 || t.starts_with("--exec-batch=")
@@ -4181,6 +4187,7 @@ fn unwrap_builtin_verify_wrapper(tokens: &[String]) -> Option<(&str, &[String])>
         ("python3", Some("-m"), Some(tool))
         | ("uv", Some("run"), Some(tool))
         | ("npx", Some("--no-install"), Some(tool)) => Some((tool, &tokens[3..])),
+        ("npx", Some(tool), _) if !tool.starts_with('-') => Some((tool, &tokens[2..])),
         _ => Some((first, &tokens[1..])),
     }
 }
@@ -6120,6 +6127,28 @@ fn extract_shell_c_command_mode(tokens: &[String], attached_o: bool) -> Option<&
             {
                 return Some(&tok["--command=".len()..]);
             }
+            if tok.eq_ignore_ascii_case("--init-command") {
+                i += 2;
+                continue;
+            }
+            if tok.len() > "--init-command=".len()
+                && tok[.."--init-command=".len()].eq_ignore_ascii_case("--init-command=")
+            {
+                i += 1;
+                continue;
+            }
+            if tok.starts_with('-') && !tok.starts_with("--") && tok.len() > 1 {
+                let bytes = &tok.as_bytes()[1..];
+                if let Some(pos) = bytes.iter().position(|&b| b == b'C') {
+                    // `-C` consumes the rest of the token if attached, or the next token if trailing.
+                    if pos + 1 == bytes.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
         }
         if tok.starts_with('-') || tok.starts_with('+') {
             if !tok.starts_with("--") {
@@ -6156,8 +6185,76 @@ fn extract_shell_c_command_mode(tokens: &[String], attached_o: bool) -> Option<&
     None
 }
 
+/// Collects all `-c`/`--command` and `-C`/`--init-command` payloads from a `fish` invocation
+/// before `--`, since `fish` executes both init commands and multiple `-c` payloads on startup.
+fn extract_fish_commands(tokens: &[String]) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "--" || tok == "-" {
+            break;
+        }
+        if tok.eq_ignore_ascii_case("--init-command") || tok.eq_ignore_ascii_case("--command") {
+            if let Some(arg) = tokens.get(i + 1).map(String::as_str)
+                && !arg.is_empty()
+                && !out.contains(&arg)
+            {
+                out.push(arg);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(prefix_len) = ["--init-command=", "--command="]
+            .into_iter()
+            .find(|p| tok.len() > p.len() && tok[..p.len()].eq_ignore_ascii_case(p))
+            .map(str::len)
+        {
+            let arg = &tok[prefix_len..];
+            if !arg.is_empty() && !out.contains(&arg) {
+                out.push(arg);
+            }
+            i += 1;
+            continue;
+        }
+        if tok.starts_with('-') && !tok.starts_with("--") && tok.len() > 1 {
+            let bytes = &tok.as_bytes()[1..];
+            if let Some(pos) = bytes.iter().position(|&b| b == b'C' || b == b'c') {
+                if pos + 1 < bytes.len() {
+                    let arg = &tok[1 + pos + 1..];
+                    if !arg.is_empty() && !out.contains(&arg) {
+                        out.push(arg);
+                    }
+                    i += 1;
+                } else {
+                    if let Some(arg) = tokens.get(i + 1).map(String::as_str)
+                        && !arg.is_empty()
+                        && !out.contains(&arg)
+                    {
+                        out.push(arg);
+                    }
+                    i += 2;
+                }
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 fn extract_shell_c_commands(tokens: &[String]) -> Vec<&str> {
     let mut cmds = Vec::new();
+    let is_fish = tokens
+        .first()
+        .is_some_and(|t| normalize_cmd_basename(t) == "fish");
+    if is_fish {
+        for cmd in extract_fish_commands(tokens) {
+            if !cmds.contains(&cmd) {
+                cmds.push(cmd);
+            }
+        }
+    }
     for attached_o in [false, true] {
         if let Some(cmd) = extract_shell_c_command_mode(tokens, attached_o)
             && !cmds.contains(&cmd)
@@ -9795,5 +9892,130 @@ mod tests {
             ));
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn hardens_arch_fish_init_npx_wrappers_and_write_protected_explain() {
+        let rules = ApprovalRules::default();
+
+        // 1. `arch -arch arm64 <cmd>` must unwrap `<arch_name>` and enforce hard-deny rules.
+        assert!(rules.check_denied_command("arch -arch arm64 rm -rf /").is_some());
+        assert!(rules.check_denied_command("arch -arch x86_64 sudo id").is_some());
+
+        // 2. `fish -C` / `--init-command` and repeated `-c` payloads must be inspected.
+        assert!(rules.check_denied_command("fish -C 'rm -rf /'").is_some());
+        assert!(
+            rules
+                .check_denied_command("fish --init-command 'rm -rf /'")
+                .is_some()
+        );
+        assert!(
+            rules
+                .check_denied_command("fish --init-command='rm -rf /'")
+                .is_some()
+        );
+        assert!(rules.check_denied_command("fish -iC 'rm -rf /'").is_some());
+        assert!(
+            rules
+                .check_denied_command("fish -C 'echo hi' -c 'rm -rf /'")
+                .is_some()
+        );
+        assert!(
+            rules
+                .check_denied_command("fish -c 'echo hi' -c 'rm -rf /'")
+                .is_some()
+        );
+
+        // 3. Session prefix `npx <tool>` must still block dangerous exec/config flags.
+        let npx_session = vec!["npx eslint".to_string(), "npx jest".to_string()];
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args("npx eslint -c evil.js"),
+                ApprovalPolicy::Commands,
+                None,
+                &npx_session,
+                &[],
+                false,
+            ),
+            ApprovalDecision::Ask
+        );
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args("npx jest --globalSetup=evil.js"),
+                ApprovalPolicy::Commands,
+                None,
+                &npx_session,
+                &[],
+                false,
+            ),
+            ApprovalDecision::Ask
+        );
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args("npx eslint src/app.ts"),
+                ApprovalPolicy::Commands,
+                None,
+                &npx_session,
+                &[],
+                false,
+            ),
+            ApprovalDecision::Allow
+        );
+
+        // 4. `fdfind`, `bunx`, `pnpx`, `pipx` must not get bare unsafe prefixes; `gmake` uses 2-token prefix.
+        assert_eq!(suggest_command_prefix("fdfind main src"), None);
+        assert_eq!(suggest_command_prefix("bunx vitest"), None);
+        assert_eq!(suggest_command_prefix("pnpx vitest"), None);
+        assert_eq!(suggest_command_prefix("pipx run pytest"), None);
+        assert_eq!(
+            suggest_command_prefix("gmake test").as_deref(),
+            Some("gmake test")
+        );
+        let fd_session = vec!["fdfind".to_string()];
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args("fdfind . -x rm -rf /tmp/x"),
+                ApprovalPolicy::Commands,
+                None,
+                &fd_session,
+                &[],
+                false,
+            ),
+            ApprovalDecision::Ask
+        );
+
+        // 5. `explain_bash_command` reports `write_protected_paths` as the reason when gated by it.
+        let wp_rules = ApprovalRules {
+            allow_commands: vec!["touch".into()],
+            write_protected_paths: vec!["tests/".into()],
+            ask_on_recursive_rm: true,
+            ..Default::default()
+        };
+        let report_cmd = wp_rules.explain_bash_command(
+            "touch tests/unit.rs",
+            ApprovalPolicy::Commands,
+            crate::SandboxMode::Off,
+        );
+        assert_eq!(report_cmd.decision, "ask");
+        assert!(
+            report_cmd.reason.contains("write_protected_paths"),
+            "unexpected reason: {}",
+            report_cmd.reason
+        );
+        let report_min = wp_rules.explain_bash_command(
+            "echo hacked > tests/unit.rs",
+            ApprovalPolicy::Never,
+            crate::SandboxMode::Off,
+        );
+        assert_eq!(report_min.decision, "ask");
+        assert!(
+            report_min.reason.contains("write_protected_paths"),
+            "unexpected reason: {}",
+            report_min.reason
+        );
     }
 }

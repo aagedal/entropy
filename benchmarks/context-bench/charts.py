@@ -37,6 +37,23 @@ def _color_for(harness: str, index: int) -> str:
     return HARNESS_COLORS.get(harness, FALLBACK_PALETTE[index % len(FALLBACK_PALETTE)])
 
 
+def _multi_model_harnesses(entries: list[dict[str, Any]]) -> set[str]:
+    models_by_harness: dict[str, set[str]] = {}
+    for entry in entries:
+        h = str(entry.get("harness", ""))
+        m = str(entry.get("model") or "")
+        models_by_harness.setdefault(h, set()).add(m)
+    return {h for h, ms in models_by_harness.items() if len(ms) > 1}
+
+
+def _entry_label(entry: dict[str, Any], multi_model: set[str]) -> str:
+    harness = str(entry.get("harness", ""))
+    model = str(entry.get("model") or "").strip()
+    if harness in multi_model and model:
+        return f"{harness} [{model}]"
+    return harness
+
+
 def _fmt_tok(val: float) -> str:
     if val >= 1_000_000:
         return f"{val / 1_000_000:.2f}M"
@@ -106,6 +123,7 @@ def render_ascii_range_charts(
     ]
 
     if harness_agg:
+        multi_overall = _multi_model_harnesses(harness_agg)
         lines.append("### Overall Across Scenarios")
         lines.append("```text")
         metrics = [
@@ -120,7 +138,7 @@ def render_ascii_range_charts(
                 None,
             ),
         ]
-        name_w = max((len(str(h["harness"])) for h in harness_agg), default=8)
+        name_w = max((len(_entry_label(h, multi_overall)) for h in harness_agg), default=8)
         for title, k_min, k_avg, k_max, unit, fixed_max in metrics:
             valid = [h for h in harness_agg if h.get(k_avg) is not None]
             if not valid:
@@ -135,7 +153,7 @@ def render_ascii_range_charts(
                 mx = float(h[k_max])
                 bar = _ascii_whisker_bar(mn, av, mx, scale_max)
                 lines.append(
-                    f"  {str(h['harness']).ljust(name_w)}  [{bar}]  "
+                    f"  {_entry_label(h, multi_overall).ljust(name_w)}  [{bar}]  "
                     f"min {_fmt_metric(mn, unit)} | avg {_fmt_metric(av, unit)} | max {_fmt_metric(mx, unit)}"
                 )
             lines.append("")
@@ -150,7 +168,8 @@ def render_ascii_range_charts(
     lines.append("### Per-Scenario Min / Avg / Max Breakdown")
     lines.append("```text")
     for scen_id, items in by_scen.items():
-        name_w = max((len(str(x["harness"])) for x in items), default=8)
+        multi_scen = _multi_model_harnesses(items)
+        name_w = max((len(_entry_label(x, multi_scen)) for x in items), default=8)
         lines.append(f"[{scen_id}]")
         max_el = max((float(x.get("max_elapsed_s") or 0.0) for x in items), default=1.0) or 1.0
         for x in items:
@@ -171,7 +190,7 @@ def render_ascii_range_charts(
             else:
                 ch_str = "cache —"
             lines.append(
-                f"  {str(x['harness']).ljust(name_w)} ({pass_tag})  "
+                f"  {_entry_label(x, multi_scen).ljust(name_w)} ({pass_tag})  "
                 f"time [{el_bar}] {float(x['min_elapsed_s']):.1f}/{float(x['mean_elapsed_s']):.1f}/{float(x['max_elapsed_s']):.1f}s  "
                 f"{ch_str}  "
                 f"tok {_fmt_tok(float(x['min_cumulative_prompt_tokens']))}/"
@@ -202,12 +221,23 @@ def _svg_panel(
     row_h = 32.0
     pad_top = 48.0
     pad_bottom = 26.0
-    label_w = 128.0
+    valid = [e for e in entries if e.get(k_avg) is not None]
+    multi_model = _multi_model_harnesses(valid)
+
+    def _row_label(entry: dict[str, Any]) -> str:
+        pass_badge = (
+            f" ({entry['passed']}/{entry['trials']})"
+            if "passed" in entry and "trials" in entry
+            else ""
+        )
+        return _entry_label(entry, multi_model) + pass_badge
+
+    max_label_chars = max((len(_row_label(e)) for e in valid), default=12)
+    label_w = max(128.0, min(260.0, max_label_chars * 7.2 + 22.0))
     value_w = 178.0
     bar_x = x0 + label_w
     bar_w = max(80.0, width - label_w - value_w - 18.0)
 
-    valid = [e for e in entries if e.get(k_avg) is not None]
     panel_h = pad_top + max(1, len(valid)) * row_h + pad_bottom
 
     if fixed_max is not None:
@@ -255,12 +285,9 @@ def _svg_panel(
         x_max = bar_x + max(0.0, min(1.0, mx / scale_max)) * bar_w
 
         # Harness label + pass badge if present
-        pass_badge = ""
-        if "passed" in entry and "trials" in entry:
-            pass_badge = f" ({entry['passed']}/{entry['trials']})"
         parts.append(
             f'<text x="{bar_x - 10:.1f}" y="{cy + 4:.1f}" font-size="11.5" font-weight="600" '
-            f'text-anchor="end" fill="#1e293b">{html.escape(harness + pass_badge)}</text>'
+            f'text-anchor="end" fill="#1e293b">{html.escape(_row_label(entry))}</text>'
         )
 
         # Average bar (soft translucent fill with crisp colored left-to-avg bar)
@@ -548,6 +575,7 @@ def render_html_report(
 
     overall_cards = ""
     if harness_agg:
+        multi_cards = _multi_model_harnesses(harness_agg)
         cards: list[str] = []
         for h in harness_agg:
             ch = (
@@ -568,7 +596,7 @@ def render_html_report(
             )
             cards.append(
                 '<div class="kpi">'
-                f'<div class="kpi-title">{html.escape(str(h["harness"]))}</div>'
+                f'<div class="kpi-title">{html.escape(_entry_label(h, multi_cards))}</div>'
                 f'<div class="kpi-main">{h["passed"]}/{h["trials"]} ({float(h["pass_rate"]) * 100:.1f}%)</div>'
                 f'{fail_line}'
                 f'{steps_line}'

@@ -400,6 +400,7 @@ async fn headless_jsonl_emits_terminal_summary_on_early_config_error() {
         cache_warming: entropy::CacheWarmingMode::Off,
         stream_idle_timeout_secs: None,
         request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
         first_step_effort: None,
         api_key_env: None,
         reachable: true,
@@ -473,6 +474,7 @@ fn overlay_rewind_ignores_alt_r_and_submit_merges_queued_prompts() {
         cache_warming: entropy::CacheWarmingMode::Off,
         stream_idle_timeout_secs: None,
         request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
         first_step_effort: None,
         api_key_env: None,
         reachable: false,
@@ -556,6 +558,7 @@ fn enter_on_explicit_slash_args_does_not_overwrite_and_agents_patch_apply_is_gua
         cache_warming: entropy::CacheWarmingMode::Off,
         stream_idle_timeout_secs: None,
         request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
         first_step_effort: None,
         api_key_env: None,
         reachable: true,
@@ -1644,6 +1647,7 @@ fn skills_reader_and_bounded_context_overrides_work_end_to_end() {
         cache_warming: entropy::CacheWarmingMode::Off,
         stream_idle_timeout_secs: None,
         request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
         api_key_env: None,
         reachable: true,
         connecting: false,
@@ -1815,6 +1819,7 @@ async fn provider_picker_prompts_for_missing_api_key_inline_with_masking_and_pas
         cache_warming: entropy::CacheWarmingMode::Off,
         stream_idle_timeout_secs: None,
         request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
         api_key_env: None,
         reachable: true,
         connecting: false,
@@ -1986,6 +1991,7 @@ async fn review_regressions_session_key_carryover_persistence_sanitization_and_c
         cache_warming: entropy::CacheWarmingMode::Off,
         stream_idle_timeout_secs: None,
         request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
         api_key_env: Some("ENTROPY_TEST_UNSET_KEY_VAR_998".into()),
         reachable: true,
         connecting: false,
@@ -2491,6 +2497,7 @@ async fn custom_endpoint_editor_tui_overlay_slash_commands_and_cli_persistence()
             cache_warming: entropy::CacheWarmingMode::Off,
             stream_idle_timeout_secs: None,
             request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
             api_key_env: None,
             reachable: true,
             connecting: false,
@@ -2828,6 +2835,7 @@ fn slash_export_writes_markdown_and_json_with_secret_masking() {
             cache_warming: entropy::CacheWarmingMode::Off,
             stream_idle_timeout_secs: None,
             request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
             api_key_env: None,
             reachable: true,
             connecting: false,
@@ -2946,6 +2954,7 @@ fn queued_compact_while_busy_and_cancel_all_subagents_hotkey() {
             cache_warming: entropy::CacheWarmingMode::Off,
             stream_idle_timeout_secs: None,
             request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
             api_key_env: None,
             reachable: true,
             connecting: false,
@@ -3006,6 +3015,30 @@ fn queued_compact_while_busy_and_cancel_all_subagents_hotkey() {
     );
     assert!(*rx1.borrow(), "first sub-agent should be cancelled by X");
     assert!(*rx2.borrow(), "second sub-agent should be cancelled by X");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_cli_images_enforces_limit_and_resolves_relative_to_caller_workspace() {
+    let dir = std::env::temp_dir().join(format!("entropy-cli-img-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0];
+    std::fs::write(dir.join("shot.png"), png_bytes).unwrap();
+
+    let loaded = load_cli_images(&[PathBuf::from("shot.png")], &dir, Some(2048)).unwrap();
+    assert_eq!(loaded.len(), 1);
+
+    let too_many: Vec<PathBuf> = (0..=entropy::MAX_IMAGES_PER_MESSAGE)
+        .map(|_| PathBuf::from("shot.png"))
+        .collect();
+    let err = load_cli_images(&too_many, &dir, Some(2048)).unwrap_err();
+    assert!(
+        err.to_string().contains("Too many `--image` attachments"),
+        "unexpected error: {err:#}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

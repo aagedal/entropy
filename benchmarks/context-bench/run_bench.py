@@ -963,6 +963,8 @@ def format_failure_breakdown(
 
 def row_is_catastrophic_failure(row: dict[str, Any]) -> bool:
     """Returns True for timeouts, non-zero exits, or zero-step collapses."""
+    if row_is_skipped(row) or row_passed(row):
+        return False
     return int(row.get("exit_code", 0)) != 0 or int(row.get("steps", 0)) == 0
 
 
@@ -1188,6 +1190,7 @@ def compare_against_baseline(
         for r in challenger_rows
         if not row_is_skipped(r)
     }
+    challenger_scenarios = {scenario for _, scenario in challenger_keys}
     matched_baseline = [
         r
         for r in baseline_rows
@@ -1195,8 +1198,13 @@ def compare_against_baseline(
     ]
     if not challenger_keys:
         effective_baseline = []
+    elif matched_baseline:
+        effective_baseline = matched_baseline
     else:
-        effective_baseline = matched_baseline if matched_baseline else baseline_rows
+        scenario_baseline = [
+            r for r in baseline_rows if str(r.get("scenario", "")) in challenger_scenarios
+        ]
+        effective_baseline = scenario_baseline if scenario_baseline else baseline_rows
     base = compute_blended_score(effective_baseline, token_cost_weight=token_cost_weight)
     chal = compute_blended_score(challenger_rows, token_cost_weight=token_cost_weight)
     delta = round(chal["blended_score"] - base["blended_score"], 4)
@@ -1352,7 +1360,7 @@ def render_markdown_report(
                 f"{item['min_cumulative_prompt_tokens']:,} / **{item['mean_cumulative_prompt_tokens']:,.0f}** / {item['max_cumulative_prompt_tokens']:,}"
             )
             lines.append(
-                f"| {item['scenario']} | **{item['harness']}** | `{item['model'] or '—'}` | "
+                f"| {_md_cell(item['scenario'])} | **{_md_cell(item['harness'])}** | `{_md_cell(item['model'] or '—')}` | "
                 f"{pass_col} | {fail_col} | {steps_col} | {ch_col} | {time_col} | "
                 f"{peak_col} | {tok_col} | {item['blended_score']:.4f} |"
             )
@@ -1385,7 +1393,7 @@ def render_markdown_report(
                     f"{h['min_cumulative_prompt_tokens']:,} / **{h['mean_cumulative_prompt_tokens']:,.0f}** / {h['max_cumulative_prompt_tokens']:,}"
                 )
                 lines.append(
-                    f"| **{h['harness']}** | `{h['model'] or '—'}` | {pass_col} | "
+                    f"| **{_md_cell(h['harness'])}** | `{_md_cell(h['model'] or '—')}` | {pass_col} | "
                     f"{int(h.get('logic_failures', 0))} | {int(h.get('max_steps_failures', 0))} | "
                     f"{int(h.get('context_errors', 0))} | {to_col} | {int(h.get('harness_errors', 0))} | "
                     f"{steps_col} | {ch_col} | {time_col} | {tok_col} | {h['blended_score']:.4f} |"
@@ -1539,6 +1547,16 @@ def build_harness_command(
         env["CARGO_TARGET_DIR"] = str(cargo_target_dir)
 
     if harness in {"entropy", "entropy-hashline", "entropy-minimal"}:
+        # Isolate benchmark runs from ambient caller ENTROPY_* endpoint/model overrides.
+        for var in (
+            "ENTROPY_PROFILE",
+            "ENTROPY_PROVIDER",
+            "ENTROPY_WIRE",
+            "ENTROPY_API_KEY_ENV",
+            "ENTROPY_MODEL",
+            "ENTROPY_CONTEXT_WINDOW",
+        ):
+            env.pop(var, None)
         up_lower = upstream.lower()
         if "anthropic.com" in up_lower:
             url_arg = f"{proxy_url}/v1/messages"
@@ -1564,7 +1582,9 @@ def build_harness_command(
             chats_dir = temp_dir / "entropy-chats"
             chats_dir.mkdir(parents=True, exist_ok=True)
             cmd.extend(["--chats-dir", str(chats_dir)])
-        if harness == "entropy-hashline":
+        if harness == "entropy":
+            cmd.extend(["--edit-mode", "replace"])
+        elif harness == "entropy-hashline":
             cmd.extend(["--edit-mode", "hashline"])
         if harness == "entropy-minimal":
             cmd.append("--minimal")
@@ -2349,7 +2369,14 @@ def main() -> int:
             rows.extend(loaded)
             for r in loaded:
                 if isinstance(r, dict):
-                    completed_keys.add((str(r.get("scenario", "")), str(r.get("harness", "")), r.get("trial")))
+                    completed_keys.add(
+                        (
+                            str(r.get("scenario", "")),
+                            str(r.get("harness", "")),
+                            str(r.get("model", "")),
+                            r.get("trial"),
+                        )
+                    )
             print(f"Resuming from {existing_results} ({len(rows)} existing rows).", flush=True)
 
     entropy_bin = (
@@ -2365,7 +2392,7 @@ def main() -> int:
         for harness in harnesses:
             for trial_idx in range(1, args.trials + 1):
                 trial_num = trial_idx if args.trials > 1 else None
-                if (scenario, harness, trial_num) in completed_keys:
+                if (scenario, harness, args.model, trial_num) in completed_keys:
                     continue
                 trial_tag = f" [trial {trial_idx}/{args.trials}]" if args.trials > 1 else ""
                 print(f"Running {harness} on {scenario} ({args.model}){trial_tag}…", flush=True)
@@ -2393,7 +2420,14 @@ def main() -> int:
                 )
 
     if args.import_telemetry is not None:
-        rows.extend(load_imported_telemetry(args.import_telemetry))
+        existing_imported = {
+            json.dumps(r, sort_keys=True) for r in rows if isinstance(r, dict)
+        }
+        for imported_row in load_imported_telemetry(args.import_telemetry):
+            key = json.dumps(imported_row, sort_keys=True)
+            if key not in existing_imported:
+                existing_imported.add(key)
+                rows.append(imported_row)
 
     baseline_comparison = None
     if args.compare_baseline is not None:

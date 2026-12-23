@@ -25,6 +25,7 @@ fn test_state() -> AppState {
         cache_warming: entropy::CacheWarmingMode::Off,
         stream_idle_timeout_secs: None,
         request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
         first_step_effort: None,
         api_key_env: None,
         reachable: true,
@@ -1761,12 +1762,35 @@ fn review_regressions_metrics_preserves_disk_compaction_history_redacts_provider
     };
     let spec_dbg = format!("{spec:?}");
     assert!(!spec_dbg.contains("sk-spec-secret-888"), "{spec_dbg}");
+    let mut cli_hdrs = std::collections::BTreeMap::new();
+    cli_hdrs.insert("X-Auth-Token".into(), "secret-hdr-value-123".into());
     let cli = CliConfigOverrides {
         api_key: Some("sk-cli-secret-777".into()),
+        wire: Some(entropy::WireProtocol::AnthropicMessages),
+        api_key_env: Some("MY_CUSTOM_KEY".into()),
+        headers: cli_hdrs,
         ..Default::default()
     };
     let cli_dbg = format!("{cli:?}");
     assert!(!cli_dbg.contains("sk-cli-secret-777"), "{cli_dbg}");
+    assert!(!cli_dbg.contains("secret-hdr-value-123"), "{cli_dbg}");
+    assert!(cli_dbg.contains("X-Auth-Token"), "{cli_dbg}");
+
+    let rebuilt = cli.connection_spec(&EntropyConfig::default());
+    assert_eq!(rebuilt.wire, Some(entropy::WireProtocol::AnthropicMessages));
+    assert_eq!(rebuilt.api_key_env.as_deref(), Some("MY_CUSTOM_KEY"));
+    assert_eq!(
+        rebuilt
+            .request_overrides
+            .headers
+            .get("X-Auth-Token")
+            .map(String::as_str),
+        Some("secret-hdr-value-123")
+    );
+    assert_eq!(
+        rebuilt.cli_headers.get("X-Auth-Token").map(String::as_str),
+        Some("secret-hdr-value-123")
+    );
 
     // 4. Ctrl+W in Ctrl+F transcript search with multibyte Unicode whitespace must not panic.
     state.open_transcript_search();
