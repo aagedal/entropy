@@ -1392,7 +1392,7 @@ impl ApprovalRules {
 
     /// Returns `true` when `permissions.write_protected_paths` is configured without OS sandbox
     /// enforcement, `command` is not strictly a built-in read-only inspection command/pipeline,
-    /// and `command` (or its `cwd`) references any write-protected path.
+    /// and `command` (or its `cwd`) references any write-protected path or unquoted shell glob.
     fn bash_command_mutates_write_protected_path(&self, command: &str, cwd: Option<&str>) -> bool {
         if self.write_protected_paths.is_empty() || self.sandbox_enforces_path_rules {
             return false;
@@ -1401,6 +1401,7 @@ impl ApprovalRules {
             return false;
         }
         bash_command_touches_path_rules_depth(&self.write_protected_paths, command, cwd, 0)
+            || bash_command_has_unquoted_glob_depth(command, 0)
     }
 
     /// Checks on-disk symlink resolution for `bash` command arguments and `cwd` against
@@ -1433,7 +1434,7 @@ impl ApprovalRules {
         let check_path_escape = |candidate: &std::path::Path| -> bool {
             // Walk prefixes from the candidate upward until an existing path is found so both
             // direct symlinks (`key -> ~/.ssh/id_rsa`) and paths through symlinked dirs
-            // (`docs/id_rsa` where `docs -> ~/.ssh`) are caught.
+            // (`docs/id_rsa` where `docs -> ~/.ssh`, or `dangling_link/..`) are caught.
             let mut probe = candidate.to_path_buf();
             let mut tail: Vec<std::ffi::OsString> = Vec::new();
             let mut saw_symlink = false;
@@ -1446,19 +1447,43 @@ impl ApprovalRules {
                         break;
                     }
                     Err(_) => {
-                        let Some(name) = probe.file_name() else {
+                        if let Some(name) = probe.file_name() {
+                            tail.push(name.to_os_string());
+                        } else if matches!(
+                            probe.components().next_back(),
+                            Some(std::path::Component::ParentDir)
+                        ) {
+                            tail.push(std::ffi::OsString::from(".."));
+                        } else if matches!(
+                            probe.components().next_back(),
+                            Some(std::path::Component::CurDir)
+                        ) {
+                            // Strip trailing `.` and keep probing parent components.
+                        } else {
                             return false;
-                        };
-                        tail.push(name.to_os_string());
+                        }
                         if !probe.pop() {
                             return false;
                         }
                     }
                 }
             }
-            // Also detect symlinked parent directories between `workspace_root` and `probe`.
-            if !saw_symlink && let Ok(rel) = probe.strip_prefix(workspace_root) {
-                let mut cur = workspace_root.to_path_buf();
+            // Also detect symlinked parent directories between `workspace_root` (or `canon_root`
+            // when `workspace_root` itself traverses a symlink such as `/tmp` -> `/private/tmp`)
+            // and `probe`.
+            if !saw_symlink
+                && let Some((base, rel)) = probe
+                    .strip_prefix(workspace_root)
+                    .ok()
+                    .map(|rel| (workspace_root, rel))
+                    .or_else(|| {
+                        probe
+                            .strip_prefix(&canon_root)
+                            .ok()
+                            .map(|rel| (canon_root.as_path(), rel))
+                    })
+            {
+                let mut cur = base.to_path_buf();
                 for comp in rel.components() {
                     cur.push(comp);
                     if std::fs::symlink_metadata(&cur)
@@ -1479,6 +1504,7 @@ impl ApprovalRules {
             for part in tail.into_iter().rev() {
                 canon.push(part);
             }
+            let canon = crate::path_rules::lexical_normalize(&canon);
             if !canon.starts_with(&canon_root) {
                 return true;
             }
@@ -1520,53 +1546,155 @@ impl ApprovalRules {
             effective_dir = p;
         }
 
-        let (segments, seg_depth_exceeded) = split_shell_segments_checked(cmd);
-        if seg_depth_exceeded {
+        bash_command_escapes_workspace_via_symlink_depth(
+            cmd,
+            &effective_dir,
+            &check_path_escape,
+            0,
+        )
+    }
+}
+
+fn bash_command_escapes_workspace_via_symlink_depth(
+    cmd: &str,
+    initial_dir: &std::path::Path,
+    check_path_escape: &impl Fn(&std::path::Path) -> bool,
+    depth: usize,
+) -> bool {
+    if depth > 4 {
+        return true;
+    }
+    let (segments, seg_depth_exceeded) = split_shell_segments_checked(cmd);
+    if seg_depth_exceeded {
+        return true;
+    }
+    let mut effective_dir = initial_dir.to_path_buf();
+    for seg in segments {
+        let mut herestrings = Vec::new();
+        let mut redir_targets = Vec::new();
+        let tokens = shell_split_unquote_impl(
+            &seg,
+            true,
+            Some(&mut herestrings),
+            Some(&mut redir_targets),
+        );
+        if let Some(first) = tokens.first()
+            && normalize_cmd_basename(first) == "cd"
+            && let Some(target) = tokens.iter().skip(1).find(|t| !t.starts_with('-'))
+        {
+            let next_dir = if std::path::Path::new(target).is_absolute() {
+                std::path::PathBuf::from(target)
+            } else {
+                effective_dir.join(target)
+            };
+            if check_path_escape(&next_dir) {
+                return true;
+            }
+            effective_dir = next_dir;
+            continue;
+        }
+        let check_candidate_str = |raw: &str, base_dir: &std::path::Path| -> bool {
+            let check_one = |cand: &str| -> bool {
+                if cand.is_empty() || cand.starts_with('-') {
+                    return false;
+                }
+                let p = if std::path::Path::new(cand).is_absolute() {
+                    std::path::PathBuf::from(cand)
+                } else {
+                    base_dir.join(cand)
+                };
+                check_path_escape(&p)
+            };
+            if check_one(raw) {
+                return true;
+            }
+            if raw.contains('{') && raw.contains('}') {
+                match expand_brace_candidates(raw, 64, 4) {
+                    None => return true,
+                    Some(expanded) => {
+                        if expanded.iter().any(|c| check_one(c)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        };
+        for tok in tokens.iter().skip(1).chain(redir_targets.iter()) {
+            let primary = tok.strip_prefix("--").map_or(tok.as_str(), |rest| {
+                rest.split_once('=').map_or("", |(_, v)| v)
+            });
+            if check_candidate_str(primary, &effective_dir) {
+                return true;
+            }
+            if let Some((_, rhs)) = tok.split_once('=')
+                && check_candidate_str(rhs, &effective_dir)
+            {
+                return true;
+            }
+            if let Some((_, rhs)) = tok.split_once(':')
+                && check_candidate_str(rhs, &effective_dir)
+            {
+                return true;
+            }
+            let stripped = tok.trim_start_matches(['@', '<', '>']);
+            if stripped.len() < tok.len() && check_candidate_str(stripped, &effective_dir) {
+                return true;
+            }
+        }
+        let lower_tokens: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
+        let stripped_start = tokens.len() - strip_env_and_wrappers(&tokens).len();
+        let orig_tokens = &tokens[stripped_start..];
+        let lower_slice = &lower_tokens[stripped_start..];
+        let mut nested = extract_embedded_shell_commands(orig_tokens, &herestrings);
+        if let Some(idx) = xargs_command_start(orig_tokens) {
+            nested.push(reconstruct_shell_command(&orig_tokens[idx..]));
+        }
+        nested.extend(find_exec_commands(orig_tokens, lower_slice));
+        for embedded in nested {
+            if bash_command_escapes_workspace_via_symlink_depth(
+                &embedded,
+                &effective_dir,
+                check_path_escape,
+                depth + 1,
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn bash_command_has_unquoted_glob_depth(command: &str, depth: usize) -> bool {
+    if depth > 4 {
+        return true;
+    }
+    let (segments, seg_depth_exceeded) = split_shell_segments_checked(command);
+    if seg_depth_exceeded {
+        return true;
+    }
+    for seg in segments {
+        if segment_has_unquoted_glob(&seg) {
             return true;
         }
-        for seg in segments {
-            let mut herestrings = Vec::new();
-            let mut redir_targets = Vec::new();
-            let tokens = shell_split_unquote_impl(
-                &seg,
-                true,
-                Some(&mut herestrings),
-                Some(&mut redir_targets),
-            );
-            if let Some(first) = tokens.first()
-                && normalize_cmd_basename(first) == "cd"
-                && let Some(target) = tokens.iter().skip(1).find(|t| !t.starts_with('-'))
-            {
-                let next_dir = if std::path::Path::new(target).is_absolute() {
-                    std::path::PathBuf::from(target)
-                } else {
-                    effective_dir.join(target)
-                };
-                if check_path_escape(&next_dir) {
-                    return true;
-                }
-                effective_dir = next_dir;
-                continue;
-            }
-            for tok in tokens.iter().skip(1).chain(redir_targets.iter()) {
-                let candidate = tok.strip_prefix("--").map_or(tok.as_str(), |rest| {
-                    rest.split_once('=').map_or("", |(_, v)| v)
-                });
-                if candidate.is_empty() || candidate.starts_with('-') {
-                    continue;
-                }
-                let p = if std::path::Path::new(candidate).is_absolute() {
-                    std::path::PathBuf::from(candidate)
-                } else {
-                    effective_dir.join(candidate)
-                };
-                if check_path_escape(&p) {
-                    return true;
-                }
+        let (raw_tokens, herestrings) = shell_split_unquote_for_deny_with_herestrings(&seg);
+        let lower_tokens: Vec<String> =
+            raw_tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
+        let stripped_start = raw_tokens.len() - strip_env_and_wrappers(&raw_tokens).len();
+        let orig_tokens = &raw_tokens[stripped_start..];
+        let lower_slice = &lower_tokens[stripped_start..];
+        let mut nested = extract_embedded_shell_commands(orig_tokens, &herestrings);
+        if let Some(idx) = xargs_command_start(orig_tokens) {
+            nested.push(reconstruct_shell_command(&orig_tokens[idx..]));
+        }
+        nested.extend(find_exec_commands(orig_tokens, lower_slice));
+        for embedded in nested {
+            if bash_command_has_unquoted_glob_depth(&embedded, depth + 1) {
+                return true;
             }
         }
-        false
     }
+    false
 }
 
 fn is_builtin_readonly_only_command(trimmed: &str) -> bool {
@@ -5924,13 +6052,14 @@ fn is_non_tmp_recursive_rm_segment(tokens: &[String]) -> bool {
             continue;
         }
         if !end_of_flags && t.starts_with("--") {
-            if t.len() >= 3 && "--recursive".starts_with(t) {
+            let lower = t.to_ascii_lowercase();
+            if lower.len() >= 3 && "--recursive".starts_with(&lower) {
                 recursive = true;
             }
             continue;
         }
         if !end_of_flags && t.starts_with('-') && t.len() > 1 {
-            if t[1..].contains('r') {
+            if t[1..].contains(['r', 'R']) {
                 recursive = true;
             }
             continue;
@@ -5962,7 +6091,7 @@ fn contains_non_tmp_recursive_rm_depth(raw: &str, depth: usize) -> bool {
         let stripped_start = raw_tokens.len() - strip_env_and_wrappers(&raw_tokens).len();
         let orig_tokens = &raw_tokens[stripped_start..];
         let tokens: Vec<String> = orig_tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
-        if is_non_tmp_recursive_rm_segment(&tokens) {
+        if is_non_tmp_recursive_rm_segment(orig_tokens) {
             return true;
         }
         for embedded in extract_embedded_shell_commands(orig_tokens, &herestrings) {
@@ -6122,17 +6251,17 @@ fn extract_shell_c_command_mode(tokens: &[String], attached_o: bool) -> Option<&
                 i += 1;
                 continue;
             }
-            if tok.len() > "--command=".len()
-                && tok[.."--command=".len()].eq_ignore_ascii_case("--command=")
+            if let Some(rest) = strip_ascii_prefix_ci(tok, "--command=")
+                && !rest.is_empty()
             {
-                return Some(&tok["--command=".len()..]);
+                return Some(rest);
             }
             if tok.eq_ignore_ascii_case("--init-command") {
                 i += 2;
                 continue;
             }
-            if tok.len() > "--init-command=".len()
-                && tok[.."--init-command=".len()].eq_ignore_ascii_case("--init-command=")
+            if let Some(rest) = strip_ascii_prefix_ci(tok, "--init-command=")
+                && !rest.is_empty()
             {
                 i += 1;
                 continue;
@@ -6185,6 +6314,18 @@ fn extract_shell_c_command_mode(tokens: &[String], attached_o: bool) -> Option<&
     None
 }
 
+/// Strips a pure-ASCII prefix from `s` case-insensitively without slicing inside a multi-byte
+/// UTF-8 code point.
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    let pb = prefix.as_bytes();
+    if bytes.len() >= pb.len() && bytes[..pb.len()].eq_ignore_ascii_case(pb) {
+        Some(&s[pb.len()..])
+    } else {
+        None
+    }
+}
+
 /// Collects all `-c`/`--command` and `-C`/`--init-command` payloads from a `fish` invocation
 /// before `--`, since `fish` executes both init commands and multiple `-c` payloads on startup.
 fn extract_fish_commands(tokens: &[String]) -> Vec<&str> {
@@ -6205,12 +6346,10 @@ fn extract_fish_commands(tokens: &[String]) -> Vec<&str> {
             i += 2;
             continue;
         }
-        if let Some(prefix_len) = ["--init-command=", "--command="]
+        if let Some(arg) = ["--init-command=", "--command="]
             .into_iter()
-            .find(|p| tok.len() > p.len() && tok[..p.len()].eq_ignore_ascii_case(p))
-            .map(str::len)
+            .find_map(|p| strip_ascii_prefix_ci(tok, p))
         {
-            let arg = &tok[prefix_len..];
             if !arg.is_empty() && !out.contains(&arg) {
                 out.push(arg);
             }
@@ -10017,5 +10156,180 @@ mod tests {
             "unexpected reason: {}",
             report_min.reason
         );
+    }
+
+    #[test]
+    fn fish_non_ascii_arguments_do_not_panic_and_preserve_ci_matching() {
+        let rules = ApprovalRules::default();
+        // Byte index 10 falls inside the 5th `é`; byte index 15 falls inside the 8th `é`.
+        assert!(rules.check_denied_command(r#"fish "aééééé""#).is_none());
+        assert!(rules.check_denied_command(r#"fish "éééééééé""#).is_none());
+        assert!(rules.check_denied_command(r#"fish "🦀🦀🦀🦀""#).is_none());
+
+        // Case-insensitive `--command=` / `--init-command=` payloads must still be inspected.
+        assert!(
+            rules
+                .check_denied_command(r#"fish --COMMAND="rm -rf /""#)
+                .is_some()
+        );
+        assert!(
+            rules
+                .check_denied_command(r#"fish --INIT-COMMAND="sudo rm -rf /""#)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn write_protected_paths_reject_unquoted_shell_globs_unsandboxed() {
+        let rules = ApprovalRules {
+            write_protected_paths: vec!["Cargo.lock".into(), "tests/".into()],
+            ask_on_recursive_rm: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args("rm Cargo.loc*"),
+                ApprovalPolicy::Never,
+                None,
+                &[],
+                &[],
+                false,
+            ),
+            ApprovalDecision::Ask
+        );
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args("rm test?/unit.rs"),
+                ApprovalPolicy::Never,
+                None,
+                &[],
+                &[],
+                false,
+            ),
+            ApprovalDecision::Ask
+        );
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args(r#"bash -c "rm Cargo.loc*""#),
+                ApprovalPolicy::Never,
+                None,
+                &[],
+                &[],
+                false,
+            ),
+            ApprovalDecision::Ask
+        );
+        // Non-glob mutating command outside write-protected paths and read-only commands remain allowed.
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args("rm src/tmp.rs"),
+                ApprovalPolicy::Never,
+                None,
+                &[],
+                &[],
+                false,
+            ),
+            ApprovalDecision::Allow
+        );
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args("ls tests/"),
+                ApprovalPolicy::Never,
+                None,
+                &[],
+                &[],
+                false,
+            ),
+            ApprovalDecision::Allow
+        );
+    }
+
+    #[test]
+    fn contains_non_tmp_recursive_rm_preserves_target_case() {
+        assert!(contains_non_tmp_recursive_rm("rm -rf /TMP/important"));
+        assert!(contains_non_tmp_recursive_rm("rm -R ./src"));
+        assert!(!contains_non_tmp_recursive_rm("rm -rf /tmp/scratch"));
+        assert!(!contains_non_tmp_recursive_rm("rm -R /tmp/scratch"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_command_escapes_workspace_via_symlink_hardening() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "entropy-approval-symlink-hardening-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let outside = base.join("outside");
+        let real_ws = base.join("real_ws");
+        let ws_alias = base.join("ws_alias");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&real_ws).unwrap();
+        std::fs::write(outside.join("secret.txt"), "topsecret").unwrap();
+        symlink(&real_ws, &ws_alias).unwrap();
+        symlink(&outside, real_ws.join("link_dir")).unwrap();
+        symlink(outside.join("secret.txt"), real_ws.join("secret_link")).unwrap();
+        symlink(base.join("does_not_exist"), real_ws.join("dangling_link")).unwrap();
+
+        let rules = ApprovalRules::default();
+        let canon_ws = std::fs::canonicalize(&ws_alias).unwrap();
+
+        // (a) Dangling symlink with trailing `..` must fail closed.
+        assert!(rules.bash_command_escapes_workspace_via_symlink(
+            &bash_args("ls dangling_link/.."),
+            &ws_alias,
+        ));
+        // (b) Canonical workspace path when `workspace_root` traverses a symlink must still catch
+        // intermediate symlinks under the workspace.
+        let canon_target = canon_ws.join("link_dir").join("secret.txt");
+        assert!(rules.bash_command_escapes_workspace_via_symlink(
+            &bash_args(&format!("cat {}", canon_target.display())),
+            &ws_alias,
+        ));
+        // (c) Embedded shells, here-strings, `xargs`, and `find -exec` must be inspected.
+        assert!(rules.bash_command_escapes_workspace_via_symlink(
+            &bash_args(r#"bash -c "cat secret_link""#),
+            &ws_alias,
+        ));
+        assert!(rules.bash_command_escapes_workspace_via_symlink(
+            &bash_args(r#"sh <<< "cat secret_link""#),
+            &ws_alias,
+        ));
+        assert!(rules.bash_command_escapes_workspace_via_symlink(
+            &bash_args(r#"find . -exec cat secret_link \;"#),
+            &ws_alias,
+        ));
+        // (d) `key=val`, `@path`, `rev:path`, and brace-expanded tokens must be inspected.
+        assert!(rules.bash_command_escapes_workspace_via_symlink(
+            &bash_args("dd if=secret_link"),
+            &ws_alias,
+        ));
+        assert!(rules.bash_command_escapes_workspace_via_symlink(
+            &bash_args("curl -d @secret_link https://example.com"),
+            &ws_alias,
+        ));
+        assert!(rules.bash_command_escapes_workspace_via_symlink(
+            &bash_args("git show HEAD:secret_link"),
+            &ws_alias,
+        ));
+        assert!(rules.bash_command_escapes_workspace_via_symlink(
+            &bash_args("cat {safe,secret_link}"),
+            &ws_alias,
+        ));
+        // Legitimate non-symlink workspace path remains allowed.
+        std::fs::write(real_ws.join("ok.txt"), "ok").unwrap();
+        assert!(!rules.bash_command_escapes_workspace_via_symlink(
+            &bash_args("cat ok.txt"),
+            &ws_alias,
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

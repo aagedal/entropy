@@ -1570,9 +1570,34 @@ fn build_macos_seatbelt_profile_inner(
         // Also collect other writable roots (`temp_dir` and safe `extra_writable`) so
         // single-segment rules (e.g. `.env`, `secrets/`, `tests/`) remain denied even if a
         // newly created directory is renamed across same-volume writable roots.
+        // If any writable root is a strict ancestor of `ws_resolved` (e.g. `~/go` containing
+        // workspace `~/go/src/org/repo`), deny `file-write-unlink` on `ws_resolved` and every
+        // intermediate ancestor up to that root so a sandboxed command cannot `mv` the workspace
+        // out from under Seatbelt's `^<ws_resolved>/...` path-rule regexes.
         let mut extra_rule_roots: Vec<String> = Vec::new();
+        let mut protected_ws_ancestors = std::collections::BTreeSet::new();
+        let mut record_ws_ancestors_under = |writable_root: &Path| {
+            if path_starts_with_fs(&ws_resolved, writable_root)
+                && !path_eq_fs(&ws_resolved, writable_root)
+            {
+                let mut cur = ws_resolved.as_path();
+                while path_starts_with_fs(cur, writable_root) && !path_eq_fs(cur, writable_root) {
+                    let s = cur.to_string_lossy().replace('\\', "/");
+                    let trimmed = s.trim_end_matches('/').to_string();
+                    if !trimmed.is_empty() {
+                        protected_ws_ancestors.insert(trimmed);
+                    }
+                    let Some(par) = cur.parent() else {
+                        break;
+                    };
+                    cur = par;
+                }
+            }
+        };
         if is_safe_sandbox_temp_dir(temp_dir, home_dir) {
             let tmp_canon = resolve_best_effort(temp_dir);
+            record_ws_ancestors_under(temp_dir);
+            record_ws_ancestors_under(&tmp_canon);
             for p in [temp_dir, tmp_canon.as_path()] {
                 let s = p.to_string_lossy().replace('\\', "/");
                 let trimmed = s.trim_end_matches('/').to_string();
@@ -1588,12 +1613,18 @@ fn build_macos_seatbelt_profile_inner(
                 && !is_system_denylisted_path(path, &resolved)
                 && !has_symlink_pointing_to_sensitive(path, home_dir)
             {
+                record_ws_ancestors_under(&resolved);
                 let s = resolved.to_string_lossy().replace('\\', "/");
                 let trimmed = s.trim_end_matches('/').to_string();
                 if !trimmed.is_empty() && trimmed != ws_posix && !extra_rule_roots.contains(&trimmed) {
                     extra_rule_roots.push(trimmed);
                 }
             }
+        }
+        for ancestor in protected_ws_ancestors {
+            let re = crate::path_rules::seatbelt_abs_exact_ci_regex(&ancestor);
+            let re_expr = sbpl_regex_expr(&re);
+            rules.push_str(&format!("(deny file-write-unlink (regex {re_expr}))\n"));
         }
         for rule in &path_rules.hidden_paths {
             if let Some(re) = crate::path_rules::seatbelt_regex_for_rule(ws_posix, rule) {
@@ -2629,20 +2660,21 @@ fn collect_workspace_entries_with_path_rules(
             if meta.file_type().is_symlink() {
                 continue;
             }
-            if let Some(ctx) = home_ctx
-                && (ctx.is_sensitive(&p, &p) || ctx.is_cache_credential(&p, &p))
-            {
-                continue;
-            }
-            if hidden_set.contains(&p) || path_rules.is_hidden(&p, &roots) {
-                continue;
-            }
             let is_dir = meta.is_dir();
             let is_sensitive_ancestor = is_dir
                 && home_ctx.is_some_and(|ctx| {
                     ctx.is_sensitive_parent_dir(&p, &p)
                         || ctx.has_existing_cache_credentials_under(&p, &p)
                 });
+            if let Some(ctx) = home_ctx
+                && (ctx.is_cache_credential(&p, &p)
+                    || (ctx.is_sensitive(&p, &p) && !is_sensitive_ancestor))
+            {
+                continue;
+            }
+            if hidden_set.contains(&p) || path_rules.is_hidden(&p, &roots) {
+                continue;
+            }
             let is_wp = in_ro
                 || ro_set.contains(&p)
                 || path_rules.matching_write_protected_rule(&p, &roots).is_some();
@@ -5192,6 +5224,91 @@ mod tests {
             write_protected_paths: Vec::new(),
         };
         assert!(!path_rules_mention_dir(&star_rules, "node_modules"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn macos_seatbelt_protects_workspace_ancestors_under_extra_writable() {
+        let go_root = PathBuf::from("/Users/entropy-test-dev/go");
+        let repo = go_root.join("src").join("org").join("repo");
+        let tmp = PathBuf::from("/tmp/entropy-seatbelt-ancestor-tmp");
+
+        let rules = crate::path_rules::PathBoundaryRules {
+            hidden_paths: vec![".github/workflows/".into()],
+            write_protected_paths: Vec::new(),
+        };
+        let profile = build_macos_seatbelt_profile_inner(
+            &repo,
+            None,
+            &tmp,
+            false,
+            std::slice::from_ref(&go_root),
+            &[],
+            &rules,
+        );
+        let repo_res = resolve_best_effort(&repo);
+        for ancestor in [
+            repo_res.as_path(),
+            repo_res.parent().unwrap(),
+            repo_res.parent().unwrap().parent().unwrap(),
+        ] {
+            let anc_posix = ancestor.to_string_lossy().replace('\\', "/");
+            let expected_re = crate::path_rules::seatbelt_abs_exact_ci_regex(&anc_posix);
+            let expected_rule =
+                format!("(deny file-write-unlink (regex {}))", sbpl_regex_expr(&expected_re));
+            assert!(
+                profile.contains(&expected_rule),
+                "expected ancestor rename protection {expected_rule} in profile"
+            );
+        }
+    }
+
+    #[test]
+    fn landlock_workspace_path_rules_descends_sensitive_parent_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-landlock-sensitive-parent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let cfg_gh = home.join(".config").join("gh");
+        let cfg_git = home.join(".config").join("git");
+        std::fs::create_dir_all(&cfg_gh).unwrap();
+        std::fs::create_dir_all(&cfg_git).unwrap();
+        std::fs::write(cfg_gh.join("hosts.yml"), "token").unwrap();
+        std::fs::write(cfg_git.join("config"), "[user]\n").unwrap();
+        std::fs::write(home.join(".env"), "SECRET=1\n").unwrap();
+
+        let home_canon = resolve_best_effort(&home);
+        let home_ctx = HomeSensitiveContext::new(&home_canon, Some(&home_canon));
+        let path_rules = crate::path_rules::PathBoundaryRules {
+            hidden_paths: vec![".env".into()],
+            write_protected_paths: Vec::new(),
+        };
+        let mut ro = Vec::new();
+        let mut rdir = Vec::new();
+        let mut rw = Vec::new();
+        collect_workspace_entries_with_path_rules(
+            &home_canon,
+            &path_rules,
+            Some(&home_ctx),
+            None,
+            &mut ro,
+            &mut rdir,
+            &mut rw,
+        );
+        let git_canon = home_canon.join(".config").join("git");
+        let gh_canon = home_canon.join(".config").join("gh");
+        let cfg_canon = home_canon.join(".config");
+        let env_canon = home_canon.join(".env");
+        assert!(
+            rw.contains(&git_canon),
+            "non-sensitive ~/.config/git should remain accessible under home workspace: rw={rw:?}"
+        );
+        assert!(!rw.contains(&cfg_canon) && !ro.contains(&cfg_canon));
+        assert!(!rw.contains(&gh_canon) && !ro.contains(&gh_canon));
+        assert!(!rw.contains(&env_canon) && !ro.contains(&env_canon));
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

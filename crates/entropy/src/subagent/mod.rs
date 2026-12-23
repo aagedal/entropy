@@ -1302,27 +1302,30 @@ async fn run_subagent_loop_with_capabilities_inner(
         let main_ws_root = folders.first().map(|f| f.path.as_path());
         if let Some(root) = main_ws_root {
             let root_buf = root.to_path_buf();
+            let path_rules = caps.rules.path_boundary_rules();
+            let roots: Vec<std::path::PathBuf> = folders.iter().map(|f| f.path.clone()).collect();
             if let Ok(extra_sections) = tokio::task::spawn_blocking(move || {
                 let mut sections = String::new();
-                if let Ok(canon_root) = std::fs::canonicalize(&root_buf) {
-                    for name in ["AGENTS.md", "CLAUDE.md"] {
-                        let p = root_buf.join(name);
-                        if let Ok(canon_p) = std::fs::canonicalize(&p)
-                            && canon_p.starts_with(&canon_root)
-                            && let Some(raw) = crate::prompt::read_canonical_regular_file(&canon_p)
-                        {
-                            let trimmed = raw.trim();
-                            if !trimmed.is_empty() {
-                                sections.push_str(&format!(
-                                    "\n\nProject instructions ({name}):\n{}",
-                                    crate::tools::clip(trimmed, 2_000)
-                                ));
-                                break;
-                            }
+                for name in ["AGENTS.md", "CLAUDE.md"] {
+                    let p = root_buf.join(name);
+                    if let Some(raw) = crate::prompt::read_contained_no_symlink_file(
+                        &root_buf,
+                        &p,
+                        Some((&path_rules, &roots)),
+                    ) {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() {
+                            sections.push_str(&format!(
+                                "\n\nProject instructions ({name}):\n{}",
+                                crate::tools::clip(trimmed, 2_000)
+                            ));
+                            break;
                         }
                     }
                 }
-                if let Some(mem) = crate::prompt::load_project_memory(&root_buf) {
+                if let Some(mem) =
+                    crate::prompt::load_project_memory_with_rules(&root_buf, &path_rules, &roots)
+                {
                     sections.push_str(&format!(
                         "\n\nProject memory (.entropy/MEMORY.md):\n{}",
                         crate::tools::clip(&mem, 1_500)
