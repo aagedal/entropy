@@ -1578,21 +1578,10 @@ fn bash_command_escapes_workspace_via_symlink_depth(
             Some(&mut herestrings),
             Some(&mut redir_targets),
         );
-        if let Some(first) = tokens.first()
-            && normalize_cmd_basename(first) == "cd"
-            && let Some(target) = tokens.iter().skip(1).find(|t| !t.starts_with('-'))
-        {
-            let next_dir = if std::path::Path::new(target).is_absolute() {
-                std::path::PathBuf::from(target)
-            } else {
-                effective_dir.join(target)
-            };
-            if check_path_escape(&next_dir) {
-                return true;
-            }
-            effective_dir = next_dir;
-            continue;
-        }
+        let lower_tokens: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
+        let stripped_start = tokens.len() - strip_env_and_wrappers(&tokens).len();
+        let orig_tokens = &tokens[stripped_start..];
+        let lower_slice = &lower_tokens[stripped_start..];
         let check_candidate_str = |raw: &str, base_dir: &std::path::Path| -> bool {
             let check_one = |cand: &str| -> bool {
                 if cand.is_empty() || cand.starts_with('-') {
@@ -1620,7 +1609,24 @@ fn bash_command_escapes_workspace_via_symlink_depth(
             }
             false
         };
-        for tok in tokens.iter().skip(1).chain(redir_targets.iter()) {
+        let herestring_tokens: Vec<String> = herestrings
+            .iter()
+            .flat_map(|h| shell_split_unquote(h))
+            .collect();
+        let is_cd = orig_tokens
+            .first()
+            .is_some_and(|first| normalize_cmd_basename(first) == "cd");
+        let candidate_iter = if is_cd {
+            None
+        } else {
+            Some(tokens.iter().skip(1))
+        };
+        for tok in candidate_iter
+            .into_iter()
+            .flatten()
+            .chain(redir_targets.iter())
+            .chain(herestring_tokens.iter())
+        {
             let primary = tok.strip_prefix("--").map_or(tok.as_str(), |rest| {
                 rest.split_once('=').map_or("", |(_, v)| v)
             });
@@ -1642,10 +1648,18 @@ fn bash_command_escapes_workspace_via_symlink_depth(
                 return true;
             }
         }
-        let lower_tokens: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
-        let stripped_start = tokens.len() - strip_env_and_wrappers(&tokens).len();
-        let orig_tokens = &tokens[stripped_start..];
-        let lower_slice = &lower_tokens[stripped_start..];
+        if is_cd && let Some(target) = orig_tokens.iter().skip(1).find(|t| !t.starts_with('-')) {
+            let next_dir = if std::path::Path::new(target).is_absolute() {
+                std::path::PathBuf::from(target)
+            } else {
+                effective_dir.join(target)
+            };
+            if check_path_escape(&next_dir) {
+                return true;
+            }
+            effective_dir = next_dir;
+            continue;
+        }
         let mut nested = extract_embedded_shell_commands(orig_tokens, &herestrings);
         if let Some(idx) = xargs_command_start(orig_tokens) {
             nested.push(reconstruct_shell_command(&orig_tokens[idx..]));
@@ -1761,109 +1775,155 @@ fn bash_command_touches_path_rules_depth(
             trimmed.to_string()
         }
     };
+    let is_abs_or_parent = |raw: &str| -> bool {
+        let cleaned = raw
+            .trim()
+            .trim_matches(['"', '\'', '`', '(', ')', '{', '}', ',', ';']);
+        let posix = cleaned.replace('\\', "/");
+        if posix.starts_with('/') || posix == ".." || posix.starts_with("../") {
+            return true;
+        }
+        let bytes = posix.as_bytes();
+        bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/'
+    };
     let matches_norm = |rel: &str| -> bool {
         !rel.is_empty()
             && rules
                 .iter()
                 .any(|rule| crate::path_rules::path_matches_rule(rel, rule))
     };
-        let matches_hidden = |candidate: &str, base_dir: Option<&str>| -> bool {
-            let rel = normalize_candidate(candidate);
-            if matches_norm(&rel) {
+    let matches_norm_or_suffix = |rel: &str, check_suffixes: bool| -> bool {
+        if matches_norm(rel) {
+            return true;
+        }
+        if check_suffixes {
+            let mut rest = rel;
+            while let Some((_, tail)) = rest.split_once('/') {
+                if matches_norm(tail) {
+                    return true;
+                }
+                rest = tail;
+            }
+        }
+        false
+    };
+    let matches_hidden = |candidate: &str, base_dir: Option<&str>, base_abs_or_parent: bool| -> bool {
+        let cand_abs_or_parent = is_abs_or_parent(candidate);
+        let rel = normalize_candidate(candidate);
+        if matches_norm_or_suffix(&rel, cand_abs_or_parent) {
+            return true;
+        }
+        if let Some(dir) = base_dir
+            && !dir.is_empty()
+            && !rel.is_empty()
+            && !cand_abs_or_parent
+        {
+            let joined = normalize_candidate(&format!("{dir}/{rel}"));
+            if matches_norm_or_suffix(&joined, base_abs_or_parent) {
                 return true;
             }
-            if let Some(dir) = base_dir
-                && !dir.is_empty()
-                && !rel.is_empty()
-                && !candidate.starts_with('/')
-            {
-                let joined = normalize_candidate(&format!("{dir}/{rel}"));
-                if matches_norm(&joined) {
-                    return true;
-                }
-            }
-            false
-        };
+        }
+        false
+    };
 
-        let mut effective_cwd = cwd.map(normalize_candidate).filter(|s| !s.is_empty());
-        if let Some(dir) = effective_cwd.as_deref()
-            && matches_norm(dir)
+    let mut effective_cwd_abs_or_parent = cwd.is_some_and(is_abs_or_parent);
+    let mut effective_cwd = cwd.map(normalize_candidate).filter(|s| !s.is_empty());
+    if let Some(dir) = effective_cwd.as_deref()
+        && matches_norm_or_suffix(dir, effective_cwd_abs_or_parent)
+    {
+        return true;
+    }
+    let (segments, seg_depth_exceeded) = split_shell_segments_checked(command);
+    if seg_depth_exceeded {
+        return true;
+    }
+    for seg in segments {
+        let mut herestrings = Vec::new();
+        let mut redir_targets = Vec::new();
+        let tokens = shell_split_unquote_impl(
+            &seg,
+            true,
+            Some(&mut herestrings),
+            Some(&mut redir_targets),
+        );
+        let lower_tokens: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
+        let stripped_start = tokens.len() - strip_env_and_wrappers(&tokens).len();
+        let orig_tokens = &tokens[stripped_start..];
+        let lower_slice = &lower_tokens[stripped_start..];
+        // Track `cd <dir>` across chained segments (e.g. `cd config && rg . secrets.json` or
+        // `builtin cd config && cat secrets.json`).
+        if let Some(first) = orig_tokens.first()
+            && normalize_cmd_basename(first) == "cd"
+            && let Some(target) = orig_tokens.iter().skip(1).find(|t| !t.starts_with('-'))
         {
-            return true;
+            let target_abs_or_parent = is_abs_or_parent(target);
+            let next_dir = match effective_cwd.as_deref() {
+                Some(base) if !target_abs_or_parent => {
+                    normalize_candidate(&format!("{base}/{target}"))
+                }
+                _ => normalize_candidate(target),
+            };
+            let next_abs_or_parent = target_abs_or_parent || effective_cwd_abs_or_parent;
+            if matches_norm_or_suffix(&next_dir, next_abs_or_parent) {
+                return true;
+            }
+            effective_cwd_abs_or_parent = !next_dir.is_empty() && next_abs_or_parent;
+            effective_cwd = (!next_dir.is_empty()).then_some(next_dir);
         }
-        let (segments, seg_depth_exceeded) = split_shell_segments_checked(command);
-        if seg_depth_exceeded {
-            return true;
-        }
-        for seg in segments {
-            let mut herestrings = Vec::new();
-            let mut redir_targets = Vec::new();
-            let tokens = shell_split_unquote_impl(
-                &seg,
-                true,
-                Some(&mut herestrings),
-                Some(&mut redir_targets),
-            );
-            // Track `cd <dir>` across chained segments (e.g. `cd config && rg . secrets.json`).
-            if let Some(first) = tokens.first()
-                && normalize_cmd_basename(first) == "cd"
-                && let Some(target) = tokens.iter().skip(1).find(|t| !t.starts_with('-'))
-            {
-                let next_dir = match effective_cwd.as_deref() {
-                    Some(base) if !target.starts_with('/') => {
-                        normalize_candidate(&format!("{base}/{target}"))
-                    }
-                    _ => normalize_candidate(target),
-                };
-                if matches_norm(&next_dir) {
+        let herestring_tokens: Vec<String> = herestrings
+            .iter()
+            .flat_map(|h| shell_split_unquote(h))
+            .collect();
+        for tok in tokens
+            .iter()
+            .chain(redir_targets.iter())
+            .chain(herestring_tokens.iter())
+        {
+            let check_with_braces = |cand: &str, base_dir: Option<&str>| -> bool {
+                if matches_hidden(cand, base_dir, effective_cwd_abs_or_parent) {
                     return true;
                 }
-                effective_cwd = (!next_dir.is_empty()).then_some(next_dir);
-            }
-            for tok in tokens.iter().chain(redir_targets.iter()) {
-                let check_with_braces = |cand: &str, base_dir: Option<&str>| -> bool {
-                    if matches_hidden(cand, base_dir) {
-                        return true;
-                    }
-                    if cand.contains('{') && cand.contains('}') {
-                        match expand_brace_candidates(cand, 64, 4) {
-                            None => return true,
-                            Some(expanded) => {
-                                if expanded.iter().any(|c| matches_hidden(c, base_dir)) {
-                                    return true;
-                                }
+                if cand.contains('{') && cand.contains('}') {
+                    match expand_brace_candidates(cand, 64, 4) {
+                        None => return true,
+                        Some(expanded) => {
+                            if expanded
+                                .iter()
+                                .any(|c| matches_hidden(c, base_dir, effective_cwd_abs_or_parent))
+                            {
+                                return true;
                             }
                         }
                     }
-                    false
-                };
-                if check_with_braces(tok, effective_cwd.as_deref()) {
-                    return true;
                 }
-                if let Some((_, rhs)) = tok.split_once('=')
-                    && check_with_braces(rhs, effective_cwd.as_deref())
-                {
-                    return true;
-                }
-                // Check git `rev:path` syntax (e.g. `git show HEAD:.env`, `git show :config/secrets.json`).
-                if let Some((_, rhs)) = tok.split_once(':')
-                    && check_with_braces(rhs, effective_cwd.as_deref())
-                {
-                    return true;
-                }
-                // Check `@path` syntax (e.g. `curl -d @.env`) and leading redirections (`<.env`).
-                let stripped = tok.trim_start_matches(['@', '<', '>']);
-                if stripped.len() < tok.len()
-                    && check_with_braces(stripped, effective_cwd.as_deref())
-                {
-                    return true;
-                }
+                false
+            };
+            if check_with_braces(tok, effective_cwd.as_deref()) {
+                return true;
             }
-            let lower_tokens: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
-            let stripped_start = tokens.len() - strip_env_and_wrappers(&tokens).len();
-            let orig_tokens = &tokens[stripped_start..];
-            let lower_slice = &lower_tokens[stripped_start..];
-            let mut nested = extract_embedded_shell_commands(orig_tokens, &herestrings);
+            if let Some((_, rhs)) = tok.split_once('=')
+                && check_with_braces(rhs, effective_cwd.as_deref())
+            {
+                return true;
+            }
+            // Check git `rev:path` syntax (e.g. `git show HEAD:.env`, `git show :config/secrets.json`).
+            if let Some((_, rhs)) = tok.split_once(':')
+                && check_with_braces(rhs, effective_cwd.as_deref())
+            {
+                return true;
+            }
+            // Check `@path` syntax (e.g. `curl -d @.env`) and leading redirections (`<.env`).
+            let stripped = tok.trim_start_matches(['@', '<', '>']);
+            if stripped.len() < tok.len()
+                && check_with_braces(stripped, effective_cwd.as_deref())
+            {
+                return true;
+            }
+        }
+        let mut nested = extract_embedded_shell_commands(orig_tokens, &herestrings);
             if let Some(idx) = xargs_command_start(orig_tokens) {
                 nested.push(reconstruct_shell_command(&orig_tokens[idx..]));
             }
@@ -5211,7 +5271,7 @@ fn scan_dollar_paren_end(input: &str, inner_start: usize, depth: usize) -> ScanP
                 || bytes[j - 1].is_ascii_whitespace()
                 || matches!(
                     bytes[j - 1],
-                    b';' | b'|' | b'&' | b'\n' | b'\r' | b'(' | b'{' | b'`'
+                    b';' | b'|' | b'&' | b'\n' | b'\r' | b'(' | b'{'
                 ))
         {
             while j < len && !matches!(bytes[j], b'\n' | b'\r') {
@@ -5537,13 +5597,17 @@ fn split_shell_segments_into(
         }
 
         // Unquoted `#` at a word boundary starts a shell comment until the next newline.
+        // Do NOT treat `#` immediately after `$(...)` or `` `...` `` as a comment: in POSIX
+        // shells `echo $()#; rm -rf /` and ``echo `true`#; rm -rf /`` keep `#` literal and still
+        // execute `rm -rf /`.
         if b == b'#'
-            && (i == seg_start
-                || bytes[i - 1].is_ascii_whitespace()
-                || matches!(
-                    bytes[i - 1],
-                    b';' | b'|' | b'&' | b'\n' | b'\r' | b'(' | b'{' | b'`'
-                ))
+            && ((i == 0 && seg_buf.is_none())
+                || (i > 0
+                    && (bytes[i - 1].is_ascii_whitespace()
+                        || matches!(
+                            bytes[i - 1],
+                            b';' | b'|' | b'&' | b'\n' | b'\r' | b'(' | b'{'
+                        ))))
         {
             let flushed = flush_segment(seg_start, i, &mut seg_buf, out);
             let seg = flushed.then(|| out.last().map(String::as_str)).flatten();
@@ -10329,7 +10393,95 @@ mod tests {
             &bash_args("cat ok.txt"),
             &ws_alias,
         ));
+        // Wrapper-prefixed `cd` and `<<<` here-string must also be checked for symlink escapes.
+        let sub_dir = real_ws.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        symlink(outside.join("secret.txt"), sub_dir.join("link")).unwrap();
+        assert!(rules.bash_command_escapes_workspace_via_symlink(
+            &bash_args("builtin cd sub && cat link"),
+            &ws_alias,
+        ));
+        assert!(rules.bash_command_escapes_workspace_via_symlink(
+            &bash_args("xargs cat <<< secret_link"),
+            &ws_alias,
+        ));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shell_comment_after_command_substitution_or_backtick_does_not_hide_commands() {
+        let rules = ApprovalRules::default();
+        for cmd in [
+            "echo $()#; rm -rf /",
+            "echo `true`#; rm -rf /",
+            "echo $()#; sudo id",
+            "$(echo `true`#); rm -rf /",
+        ] {
+            let args = json!({ "command": cmd }).to_string();
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &args, ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "command substitution followed by `#` must not hide hard-denied command: {cmd}"
+            );
+        }
+        assert!(
+            is_destructive_infra_or_sql_command("echo $()#; terraform destroy").is_some(),
+            "command substitution followed by `#` must not hide destructive infra command"
+        );
+        let infra_args = json!({ "command": "echo $()#; terraform destroy" }).to_string();
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &infra_args,
+                ApprovalPolicy::Commands,
+                None,
+                &["echo".to_string()],
+                &[],
+                false,
+            ),
+            ApprovalDecision::Ask,
+            "session-allowed `echo` prefix must still ask on `echo $()#; terraform destroy`"
+        );
+    }
+
+    #[test]
+    fn wrapper_cd_herestrings_and_absolute_paths_enforce_path_rules() {
+        let mut rules = ApprovalRules {
+            hidden_paths: vec!["config/secret.json".into(), ".env".into()],
+            write_protected_paths: vec![".github/workflows/".into()],
+            ask_on_recursive_rm: true,
+            ..Default::default()
+        };
+        rules.sandbox_enforces_path_rules = false;
+
+        for cmd in [
+            "builtin cd config && cat secret.json",
+            "FOO=1 cd config && cat secret.json",
+            "xargs cat <<< .env",
+            "cat /Users/alice/workspace/config/secret.json",
+            "cat ../repo/config/secret.json",
+            "cd /Users/alice/workspace/config && cat secret.json",
+            "FOO=1 cd .github && sed -i '' 's/a/b/' workflows/ci.yml",
+            "sed -i '' 's/a/b/' /Users/alice/workspace/.github/workflows/ci.yml",
+        ] {
+            let args = json!({ "command": cmd }).to_string();
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &args, ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Ask
+                ),
+                "expected Ask for path-rule bypass candidate: {cmd}"
+            );
+        }
+
+        // Unrelated absolute path must not false-positive against root-anchored rules.
+        let safe_args = json!({ "command": "cat /tmp/harmless.txt" }).to_string();
+        assert_eq!(
+            rules.evaluate("bash", &safe_args, ApprovalPolicy::Never, None, &[], &[], false),
+            ApprovalDecision::Allow
+        );
     }
 }
