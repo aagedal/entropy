@@ -217,15 +217,34 @@ pub(crate) fn find_unopened_closing_think_tag(raw: &str) -> Option<(usize, usize
     const CLOSE_TAGS: &[&str] = &["</think>", "</thought>", "<|/thought|>"];
 
     let bytes = raw.as_bytes();
+    // Pre-scan maximal backtick runs once (O(N)) so we can detect unmatched backtick runs per
+    // CommonMark §6.1 in O(1) without quadratic lookahead: a single stray backtick in thinking
+    // prose must stay literal text rather than blinding subsequent fences and `</think>` tags.
+    let mut last_backtick_run: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    if bytes.contains(&b'`') {
+        let mut p = 0usize;
+        while p < bytes.len() {
+            if bytes[p] == b'`' {
+                let start = p;
+                while p < bytes.len() && bytes[p] == b'`' {
+                    p += 1;
+                }
+                last_backtick_run.insert(p - start, start);
+            } else {
+                p += 1;
+            }
+        }
+    }
+
     let mut i = 0usize;
     let mut at_line_start = true;
     let mut fence: Option<(u8, usize)> = None;
-    let mut inline_ticks: Option<usize> = None;
 
     while i < bytes.len() {
         let b = bytes[i];
 
-        if at_line_start && inline_ticks.is_none() {
+        if at_line_start {
             let mut j = i;
             let mut spaces = 0usize;
             while j < bytes.len() && bytes[j] == b' ' && spaces < 3 {
@@ -290,17 +309,31 @@ pub(crate) fn find_unopened_closing_think_tag(raw: &str) -> Option<(usize, usize
                 k += 1;
             }
             let run = k - i;
-            match inline_ticks {
-                Some(open_run) if open_run == run => inline_ticks = None,
-                None => inline_ticks = Some(run),
-                _ => {}
+            if last_backtick_run.get(&run).is_some_and(|&last| last >= k) {
+                // Guaranteed to find a matching closing run of exact length `run`; skip the
+                // entire inline code span in one pass so total work stays O(N).
+                let mut p = k;
+                while p < bytes.len() {
+                    if bytes[p] == b'`' {
+                        let c_start = p;
+                        while p < bytes.len() && bytes[p] == b'`' {
+                            p += 1;
+                        }
+                        if p - c_start == run {
+                            k = p;
+                            break;
+                        }
+                    } else {
+                        p += 1;
+                    }
+                }
             }
             at_line_start = false;
             i = k;
             continue;
         }
 
-        if inline_ticks.is_none() && b == b'<' {
+        if b == b'<' {
             for open in OPEN_TAGS {
                 if bytes.len() - i >= open.len()
                     && bytes[i..i + open.len()].eq_ignore_ascii_case(open.as_bytes())

@@ -659,17 +659,26 @@ impl PathResolver {
         };
         let real =
             real_path(&joined).ok_or_else(|| format!("{}: can't resolve it", joined.display()))?;
-        if access == Access::Read && self.allowed_read_files.contains(&real) {
-            return Ok(real);
-        }
         let folder = self
             .folders
             .iter()
             .filter(|f| real.starts_with(&f.path))
             .max_by_key(|f| f.path.as_os_str().len());
         let Some(folder) = folder else {
-            if access == Access::Read && is_offloaded_output_file_for_workspace(&real, self.main())
+            if access == Access::Read
+                && (self.allowed_read_files.contains(&real)
+                    || is_offloaded_output_file_for_workspace(&real, self.main()))
             {
+                if !self.path_rules.is_empty() {
+                    let roots = self.roots();
+                    let lexical = crate::path_rules::lexical_normalize(&joined);
+                    if let Some(rule) = self.path_rules.matching_hidden_rule(&lexical, &roots) {
+                        return Err(format!(
+                            "{} matches hidden path rule `{rule}` (no read/write)",
+                            self.show(&lexical)
+                        ));
+                    }
+                }
                 return Ok(real);
             }
             let mut msg = format!("{} is outside the project's folders", real.display());
@@ -3069,7 +3078,7 @@ impl Workspace {
     /// Validates, checkpoints, and applies an [`crate::lsp::LspWorkspaceEdit`] across one or more
     /// writable workspace files atomically in memory before writing to disk.
     #[cfg(test)]
-    pub(super) async fn apply_lsp_workspace_edit(
+    pub(crate) async fn apply_lsp_workspace_edit(
         &self,
         label: &str,
         ws_edit: &crate::lsp::LspWorkspaceEdit,
@@ -3112,7 +3121,8 @@ impl Workspace {
         let mut planned: Vec<PlannedFile> = Vec::new();
         let mut index_by_path: HashMap<PathBuf, usize> = HashMap::new();
 
-        for (raw_target, edits) in &ws_edit.files {
+        let (edit_encoding, edit_batches) = ws_edit.batches_for_apply();
+        for (raw_target, edits) in edit_batches {
             if edits.is_empty() {
                 continue;
             }
@@ -3164,8 +3174,9 @@ impl Workspace {
             };
 
             let entry = &mut planned[idx];
-            entry.after = crate::lsp::apply_lsp_text_edits(&entry.after, edits)
-                .map_err(|e| format!("{}: {e}", entry.shown))?;
+            entry.after =
+                crate::lsp::apply_lsp_text_edits_with_encoding(&entry.after, edits, edit_encoding)
+                    .map_err(|e| format!("{}: {e}", entry.shown))?;
             entry.edit_count = entry.edit_count.saturating_add(edits.len());
         }
 
@@ -4305,10 +4316,17 @@ async fn read_bounded_child_stdout(
 ) -> Option<Vec<u8>> {
     use tokio::io::AsyncReadExt as _;
 
+    enum ChildReadOutcome {
+        Ok(Vec<u8>),
+        NonZeroReaped,
+        Aborted,
+    }
+
     let pid = child.id();
     let stdout = child.stdout.take()?;
     // Keep `child` owned outside the timeout future so on timeout or oversized abort we kill the
-    // entire process group BEFORE dropping/reaping `child` (preventing PID-reuse races).
+    // entire process group BEFORE dropping/reaping `child` (preventing PID-reuse races), and
+    // never signal `pid` after `child.wait().await` has already reaped the process.
     let read_fut = async {
         let mut buf = Vec::new();
         let mut limited = stdout.take(max_bytes.saturating_add(1));
@@ -4321,14 +4339,20 @@ async fn read_bounded_child_stdout(
         Some(buf)
     };
     let timed = tokio::time::timeout(timeout, async {
-        let buf = read_fut.await?;
-        let status = child.wait().await.ok()?;
-        status.success().then_some(buf)
+        let Some(buf) = read_fut.await else {
+            return ChildReadOutcome::Aborted;
+        };
+        match child.wait().await {
+            Ok(status) if status.success() => ChildReadOutcome::Ok(buf),
+            Ok(_) => ChildReadOutcome::NonZeroReaped,
+            Err(_) => ChildReadOutcome::Aborted,
+        }
     })
     .await;
     match timed {
-        Ok(Some(buf)) => Some(buf),
-        Ok(None) | Err(_) => {
+        Ok(ChildReadOutcome::Ok(buf)) => Some(buf),
+        Ok(ChildReadOutcome::NonZeroReaped) => None,
+        Ok(ChildReadOutcome::Aborted) | Err(_) => {
             crate::tools::kill_process_group_async(pid).await;
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -5869,8 +5893,7 @@ mod workspace_unit_tests {
         .with_host_fs(host_fs)
         .with_read_tracker(Arc::clone(&tracker));
 
-        let ws_edit = crate::lsp::LspWorkspaceEdit {
-            files: vec![
+        let ws_edit = crate::lsp::LspWorkspaceEdit::new(vec![
                 (
                     file_a.clone(),
                     vec![crate::lsp::LspTextEdit {
@@ -5891,8 +5914,7 @@ mod workspace_unit_tests {
                         new_text: "bar".into(),
                     }],
                 ),
-            ],
-        };
+            ]);
 
         let (_tx, rx) = watch::channel(false);
         let err = ws
@@ -6022,6 +6044,117 @@ mod workspace_unit_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn allowed_read_files_respects_hidden_paths_for_workspace_and_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-allowed-read-hidden-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws_dir = base.join("ws");
+        let ext_dir = base.join("ext");
+        let skill_dir = ws_dir.join(".claude").join("skills").join("demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let local_skill = skill_dir.join("SKILL.md");
+        let ext_skill = ext_dir.join("SKILL.md");
+        std::fs::write(&local_skill, "LOCAL_SKILL_SECRET\n").unwrap();
+        std::fs::write(&ext_skill, "GLOBAL_SKILL_OK\n").unwrap();
+
+        #[cfg(unix)]
+        let hidden_symlink = {
+            let link = ws_dir.join(".claude").join("linked-skill.md");
+            std::os::unix::fs::symlink(&ext_skill, &link).unwrap();
+            link
+        };
+
+        let ws = Workspace::new(
+            &[WorkspaceFolder {
+                path: ws_dir.clone(),
+                writable: true,
+            }],
+            None,
+            true,
+        )
+        .unwrap()
+        .with_path_rules(crate::path_rules::PathBoundaryRules::new(
+            vec![".claude/**".into()],
+            vec![],
+        ))
+        .with_allowed_read_files([local_skill.clone(), ext_skill.clone()]);
+
+        let (tx, _rx) = watch::channel(false);
+        // Workspace-local file in `allowed_read_files` must still respect `hidden_paths`.
+        let local_res = ws
+            .run(
+                "read",
+                &serde_json::json!({"path": ".claude/skills/demo/SKILL.md"}).to_string(),
+                tx.subscribe(),
+            )
+            .await;
+        assert!(
+            local_res.contains("hidden path rule") && !local_res.contains("LOCAL_SKILL_SECRET"),
+            "workspace-local allowlisted file must obey hidden_paths: {local_res}"
+        );
+
+        // External file remains readable via its external path.
+        let ext_res = ws
+            .run(
+                "read",
+                &serde_json::json!({"path": ext_skill.to_string_lossy()}).to_string(),
+                tx.subscribe(),
+            )
+            .await;
+        assert!(
+            ext_res.contains("GLOBAL_SKILL_OK"),
+            "external allowlisted file should be readable directly: {ext_res}"
+        );
+
+        // Accessing the external allowlisted file via a symlink inside a hidden dir must be refused.
+        #[cfg(unix)]
+        {
+            let _ = hidden_symlink;
+            let sym_res = ws
+                .run(
+                    "read",
+                    &serde_json::json!({"path": ".claude/linked-skill.md"}).to_string(),
+                    tx.subscribe(),
+                )
+                .await;
+            assert!(
+                sym_res.contains("hidden path rule") && !sym_res.contains("GLOBAL_SKILL_OK"),
+                "symlink inside hidden_paths pointing to allowed_read_files must be refused: {sym_res}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_bounded_child_stdout_handles_success_nonzero_and_oversized() {
+        let spawn = |script: &str| {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args(["-c", script])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .process_group(0);
+            cmd.spawn().unwrap()
+        };
+
+        let ok = read_bounded_child_stdout(spawn("printf ok"), 1024, Duration::from_secs(5)).await;
+        assert_eq!(ok.as_deref(), Some(b"ok".as_slice()));
+
+        let nonzero =
+            read_bounded_child_stdout(spawn("printf err; exit 1"), 1024, Duration::from_secs(5))
+                .await;
+        assert!(nonzero.is_none());
+
+        let oversized =
+            read_bounded_child_stdout(spawn("printf 0123456789"), 4, Duration::from_secs(5)).await;
+        assert!(oversized.is_none());
     }
 }
 

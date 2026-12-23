@@ -83,14 +83,21 @@ pub(crate) fn apply_connection_to_config(
         } else {
             if let Some(provider) = &conn.provider {
                 to_save.provider = Some(provider.clone());
+                to_save.wire = entropy::ProfileConfig::wire_override_for_target(
+                    conn.wire,
+                    Some(provider.as_str()),
+                    None,
+                );
                 if let Some(env) = &conn.api_key_env {
                     to_save.api_key_env = Some(env.clone());
                 }
             } else if !conn.base_url.is_empty() {
                 to_save.base_url = Some(conn.base_url.clone());
-                if conn.wire != WireProtocol::OpenAiCompletions {
-                    to_save.wire = Some(conn.wire);
-                }
+                to_save.wire = entropy::ProfileConfig::wire_override_for_target(
+                    conn.wire,
+                    None,
+                    Some(conn.base_url.as_str()),
+                );
                 if let Some(env) = &conn.api_key_env {
                     to_save.api_key_env = Some(env.clone());
                 }
@@ -491,14 +498,21 @@ impl AppState {
             proj.profile = Some(profile.clone());
         } else if let Some(provider) = &self.connection.provider {
             proj.provider = Some(provider.clone());
+            proj.wire = entropy::ProfileConfig::wire_override_for_target(
+                self.connection.wire,
+                Some(provider.as_str()),
+                None,
+            );
             if let Some(env) = &self.connection.api_key_env {
                 proj.api_key_env = Some(env.clone());
             }
         } else if !self.connection.base_url.is_empty() {
             proj.base_url = Some(self.connection.base_url.clone());
-            if self.connection.wire != WireProtocol::OpenAiCompletions {
-                proj.wire = Some(self.connection.wire);
-            }
+            proj.wire = entropy::ProfileConfig::wire_override_for_target(
+                self.connection.wire,
+                None,
+                Some(self.connection.base_url.as_str()),
+            );
             if let Some(env) = &self.connection.api_key_env {
                 proj.api_key_env = Some(env.clone());
             }
@@ -3553,9 +3567,9 @@ impl AppState {
         {
             model = Some(m.to_string());
         }
-        let effective_wire = wire
-            .or_else(|| WireProtocol::explicit_from_endpoint_url(&base_url))
-            .filter(|&w| w != WireProtocol::OpenAiCompletions);
+        let effective_wire = wire.and_then(|w| {
+            entropy::ProfileConfig::wire_override_for_target(w, None, Some(&base_url))
+        });
         let prof = entropy::ProfileConfig {
             base_url: Some(base_url.clone()),
             wire: effective_wire,

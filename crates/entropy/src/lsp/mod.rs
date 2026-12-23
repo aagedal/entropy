@@ -168,6 +168,8 @@ pub struct LspTextEdit {
     pub new_text: String,
 }
 
+type LspEditBatch = (PathBuf, Vec<LspTextEdit>);
+
 /// Parsed LSP `WorkspaceEdit` containing ordered `(path, simultaneous_edits)` batches.
 ///
 /// For `changes`, each file appears once in deterministic URI order; for `documentChanges`,
@@ -175,12 +177,31 @@ pub struct LspTextEdit {
 /// sequentially.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LspWorkspaceEdit {
-    pub files: Vec<(PathBuf, Vec<LspTextEdit>)>,
+    pub files: Vec<LspEditBatch>,
+    /// Preserves the server's original edits and negotiated `positionEncoding` when non-UTF-16 so
+    /// workspace consumers apply exact coordinates against secondary folders, >4 MiB files, and
+    /// dirty `HostFileSystem` buffers without relying on best-effort disk pre-normalization.
+    pub(crate) raw_encoded_files: Option<(PositionEncoding, Vec<LspEditBatch>)>,
 }
 
 impl LspWorkspaceEdit {
+    /// Creates a UTF-16 [`LspWorkspaceEdit`] from ordered `(path, edits)` batches.
+    pub fn new(files: Vec<(PathBuf, Vec<LspTextEdit>)>) -> Self {
+        Self {
+            files,
+            raw_encoded_files: None,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.files.iter().all(|(_, edits)| edits.is_empty())
+    }
+
+    pub(crate) fn batches_for_apply(&self) -> (PositionEncoding, &[(PathBuf, Vec<LspTextEdit>)]) {
+        match &self.raw_encoded_files {
+            Some((encoding, files)) => (*encoding, files.as_slice()),
+            None => (PositionEncoding::Utf16, self.files.as_slice()),
+        }
     }
 }
 
@@ -198,7 +219,7 @@ pub struct LspCodeAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum PositionEncoding {
+pub(crate) enum PositionEncoding {
     #[default]
     Utf16,
     Utf8,
@@ -3842,7 +3863,7 @@ pub fn parse_workspace_edit(val: &Value) -> Result<LspWorkspaceEdit, String> {
             total_edits = total_edits.saturating_add(edits.len());
             files.push((path, edits));
         }
-        return Ok(LspWorkspaceEdit { files });
+        return Ok(LspWorkspaceEdit::new(files));
     }
 
     if let Some(changes) = obj.get("changes").and_then(Value::as_object) {
@@ -3874,7 +3895,7 @@ pub fn parse_workspace_edit(val: &Value) -> Result<LspWorkspaceEdit, String> {
         }
     }
 
-    Ok(LspWorkspaceEdit { files })
+    Ok(LspWorkspaceEdit::new(files))
 }
 
 fn parse_lsp_text_edits(arr: &[Value]) -> Result<Vec<LspTextEdit>, String> {
@@ -4094,32 +4115,45 @@ async fn normalize_workspace_edit_to_utf16(
     if encoding == PositionEncoding::Utf16 || edit.files.is_empty() {
         return edit;
     }
-    let mut text_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
-    // Track how many sequential `documentChanges` batches target each path so we only incur the
-    // intermediate `apply_lsp_text_edits_with_encoding` when another batch for the same file follows.
-    let mut remaining_per_path: HashMap<PathBuf, usize> = HashMap::new();
+    // Preserve the raw server-encoded batches so `Workspace::apply_lsp_workspace_edit` always
+    // applies exact coordinates against secondary folders, >4 MiB files, and dirty HostFileSystem
+    // buffers even when best-effort disk normalization below cannot read or match the buffer.
+    edit.raw_encoded_files = Some((encoding, edit.files.clone()));
+
+    // Resolve canonical path keys up front so multi-batch `documentChanges` referring to the same
+    // file via different URI spellings (e.g. `./a.rs` vs `a.rs` or symlink) share `text_cache`
+    // and sequential batch updates.
+    let mut batch_keys: Vec<Option<PathBuf>> = Vec::with_capacity(edit.files.len());
+    let mut remaining_per_key: HashMap<PathBuf, usize> = HashMap::new();
     for (path, _) in &edit.files {
-        *remaining_per_path.entry(path.clone()).or_insert(0) += 1;
+        let key = if is_foreign_unc_path(path, canonical_workspace_root) {
+            None
+        } else {
+            match tokio::fs::canonicalize(path).await {
+                Ok(canon) if canon.starts_with(canonical_workspace_root) => Some(canon),
+                _ => None,
+            }
+        };
+        if let Some(k) = &key {
+            *remaining_per_key.entry(k.clone()).or_insert(0) += 1;
+        }
+        batch_keys.push(key);
     }
-    for (path, edits) in &mut edit.files {
-        let remaining = remaining_per_path.get_mut(path).map_or(0, |c| {
+
+    let mut text_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
+    for ((_, edits), key_opt) in edit.files.iter_mut().zip(batch_keys) {
+        let Some(canon_key) = key_opt else {
+            continue;
+        };
+        let remaining = remaining_per_key.get_mut(&canon_key).map_or(0, |c| {
             *c = c.saturating_sub(1);
             *c
         });
-        if !text_cache.contains_key(path) {
-            let loaded = if is_foreign_unc_path(path, canonical_workspace_root) {
-                None
-            } else {
-                match tokio::fs::canonicalize(&*path).await {
-                    Ok(canon) if canon.starts_with(canonical_workspace_root) => {
-                        read_file_utf8_for_encoding(&canon).await
-                    }
-                    _ => None,
-                }
-            };
-            text_cache.insert(path.clone(), loaded);
+        if !text_cache.contains_key(&canon_key) {
+            let loaded = read_file_utf8_for_encoding(&canon_key).await;
+            text_cache.insert(canon_key.clone(), loaded);
         }
-        let Some(text) = text_cache.get(path).and_then(Option::as_deref) else {
+        let Some(text) = text_cache.get(&canon_key).and_then(Option::as_deref) else {
             continue;
         };
         let lines: Vec<&str> = text
@@ -4135,9 +4169,10 @@ async fn normalize_workspace_edit_to_utf16(
             }
         }
         if remaining > 0
-            && let Ok(updated) = apply_lsp_text_edits_with_encoding(text, edits, PositionEncoding::Utf16)
+            && let Ok(updated) =
+                apply_lsp_text_edits_with_encoding(text, edits, PositionEncoding::Utf16)
         {
-            text_cache.insert(path.clone(), Some(updated));
+            text_cache.insert(canon_key, Some(updated));
         }
     }
     edit
@@ -4151,7 +4186,7 @@ pub fn apply_lsp_text_edits(text: &str, edits: &[LspTextEdit]) -> Result<String,
     apply_lsp_text_edits_with_encoding(text, edits, PositionEncoding::Utf16)
 }
 
-fn apply_lsp_text_edits_with_encoding(
+pub(crate) fn apply_lsp_text_edits_with_encoding(
     text: &str,
     edits: &[LspTextEdit],
     encoding: PositionEncoding,

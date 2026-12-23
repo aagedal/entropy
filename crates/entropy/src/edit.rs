@@ -1951,22 +1951,44 @@ pub fn unified_diff(path: &str, before: &str, after: &str, context: usize, max_l
     let mut out_lines = vec![format!("--- {path}"), format!("+++ {path}")];
     for (start, end) in ranges {
         let slice = &ops[start..end];
-        let a_start = slice
-            .iter()
-            .find_map(|op| match *op {
-                Op::Equal(ai, _) | Op::Delete(ai) => Some(ai + 1),
-                Op::Insert(_) => None,
-            })
-            .unwrap_or(1);
-        let b_start = slice
-            .iter()
-            .find_map(|op| match *op {
-                Op::Equal(_, bi) | Op::Insert(bi) => Some(bi + 1),
-                Op::Delete(_) => None,
-            })
-            .unwrap_or(1);
         let a_count = slice.iter().filter(|op| !matches!(op, Op::Insert(_))).count();
         let b_count = slice.iter().filter(|op| !matches!(op, Op::Delete(_))).count();
+        let a_start = if a_count == 0 {
+            ops[..start]
+                .iter()
+                .rev()
+                .find_map(|op| match *op {
+                    Op::Equal(ai, _) | Op::Delete(ai) => Some(ai + 1),
+                    Op::Insert(_) => None,
+                })
+                .unwrap_or(prefix_ctx_start)
+        } else {
+            slice
+                .iter()
+                .find_map(|op| match *op {
+                    Op::Equal(ai, _) | Op::Delete(ai) => Some(ai + 1),
+                    Op::Insert(_) => None,
+                })
+                .unwrap_or(1)
+        };
+        let b_start = if b_count == 0 {
+            ops[..start]
+                .iter()
+                .rev()
+                .find_map(|op| match *op {
+                    Op::Equal(_, bi) | Op::Insert(bi) => Some(bi + 1),
+                    Op::Delete(_) => None,
+                })
+                .unwrap_or(prefix_ctx_start)
+        } else {
+            slice
+                .iter()
+                .find_map(|op| match *op {
+                    Op::Equal(_, bi) | Op::Insert(bi) => Some(bi + 1),
+                    Op::Delete(_) => None,
+                })
+                .unwrap_or(1)
+        };
         out_lines.push(format!("@@ -{a_start},{a_count} +{b_start},{b_count} @@"));
         for op in slice {
             match *op {
@@ -3001,5 +3023,32 @@ mod tests {
         assert!(virtual_files.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unified_diff_emits_standard_zero_count_hunk_starts() {
+        let from_empty = unified_diff("f.txt", "", "a\nb\n", 3, 100);
+        assert!(
+            from_empty.contains("@@ -0,0 +1,2 @@"),
+            "expected @@ -0,0 +1,2 @@, got:\n{from_empty}"
+        );
+
+        let to_empty = unified_diff("f.txt", "a\nb\n", "", 3, 100);
+        assert!(
+            to_empty.contains("@@ -1,2 +0,0 @@"),
+            "expected @@ -1,2 +0,0 @@, got:\n{to_empty}"
+        );
+
+        let pure_insert = unified_diff("f.txt", "a\nb\nc\n", "a\nb\nX\nc\n", 0, 100);
+        assert!(
+            pure_insert.contains("@@ -2,0 +3,1 @@"),
+            "expected @@ -2,0 +3,1 @@, got:\n{pure_insert}"
+        );
+
+        let pure_delete = unified_diff("f.txt", "a\nb\nX\nc\n", "a\nb\nc\n", 0, 100);
+        assert!(
+            pure_delete.contains("@@ -3,1 +2,0 @@"),
+            "expected @@ -3,1 +2,0 @@, got:\n{pure_delete}"
+        );
     }
 }

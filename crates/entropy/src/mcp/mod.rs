@@ -3298,14 +3298,21 @@ impl McpManager {
     /// replacing any stale startup-cached tools for recovered servers, disambiguating colliding
     /// `qualified_name`s, and refreshing the on-disk [`McpToolCache`].
     async fn retry_failed_http_servers(&self) {
+        // Select any HTTP server that failed at startup and has not yet completed recovery — even
+        // if a cached-tool invocation lazily connected its transport client in `self.clients` —
+        // so status transitions to `connected: true` and newly added server tools are discovered.
         let missing_http: Vec<(String, McpServerConfig)> = {
-            let clients = self.clients.read().await;
-            self.server_configs
+            let recovered = self
+                .recovered_servers
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            self.statuses
                 .iter()
-                .filter(|(name, cfg)| {
-                    cfg.is_http() && !clients.contains_key(name.as_str())
+                .filter(|s| !s.connected && !recovered.contains_key(&s.name))
+                .filter_map(|s| {
+                    let cfg = self.server_configs.get(&s.name)?;
+                    cfg.is_http().then(|| (s.name.clone(), cfg.clone()))
                 })
-                .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         };
         if missing_http.is_empty() {

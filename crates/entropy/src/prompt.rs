@@ -29,11 +29,72 @@ const SYSTEM_APPEND_FILES: &[&str] = &[".entropy/APPEND_SYSTEM.md", ".pi/APPEND_
 /// Maximum bytes read from project instruction / prompt override / memory files.
 const MAX_PROJECT_PROMPT_FILE_BYTES: usize = 256 * 1024;
 
-/// Reads an already-canonicalized regular file known to be contained inside its allowed root,
-/// avoiding redundant `canonicalize` syscalls when callers have already verified containment.
-pub(crate) fn read_canonical_regular_file(canon_target: &Path) -> Option<String> {
+/// Safely reads a regular file strictly inside `allowed_root` without following any symlink
+/// along the relative path from `allowed_root` to `target` (blocking symlink exfiltration,
+/// `hidden_paths` bypasses via workspace-local symlinks, and FIFO/OOM reads).
+pub(crate) fn read_contained_no_symlink_file(
+    allowed_root: &Path,
+    target: &Path,
+    path_rules: Option<(&crate::path_rules::PathBoundaryRules, &[PathBuf])>,
+) -> Option<String> {
     use std::io::Read as _;
-    let file = crate::fs_util::open_regular_file_nonblocking(canon_target, false).ok()?;
+    use std::path::Component;
+
+    let canon_root = std::fs::canonicalize(allowed_root).ok()?;
+    let effective_roots: Option<Vec<PathBuf>> = path_rules.map(|(_, roots)| {
+        let mut out = roots.to_vec();
+        if !out.contains(&canon_root) {
+            out.push(canon_root.clone());
+        }
+        out
+    });
+    let rel = target
+        .strip_prefix(allowed_root)
+        .or_else(|_| target.strip_prefix(&canon_root))
+        .ok()?;
+    let mut cur = canon_root.clone();
+    let mut saw_normal = false;
+    let components: Vec<Component<'_>> = rel.components().collect();
+    for (idx, comp) in components.iter().enumerate() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(part) => {
+                saw_normal = true;
+                cur.push(part);
+                if let (Some((rules, _)), Some(roots)) = (path_rules, effective_roots.as_deref())
+                    && rules.is_hidden(&cur, roots)
+                {
+                    return None;
+                }
+                let meta = std::fs::symlink_metadata(&cur).ok()?;
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+                let is_last = idx + 1 == components.len();
+                if is_last {
+                    if !meta.is_file() {
+                        return None;
+                    }
+                } else if !meta.is_dir() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if !saw_normal {
+        return None;
+    }
+    let canon_target = std::fs::canonicalize(&cur).ok()?;
+    if !canon_target.starts_with(&canon_root) {
+        return None;
+    }
+    if let (Some((rules, _)), Some(roots)) = (path_rules, effective_roots.as_deref())
+        && rules.is_hidden(&canon_target, roots)
+    {
+        return None;
+    }
+    let file = crate::fs_util::open_regular_file_nonblocking(&cur, true).ok()?;
     let mut buf = Vec::new();
     file.take(MAX_PROJECT_PROMPT_FILE_BYTES as u64)
         .read_to_end(&mut buf)
@@ -41,8 +102,6 @@ pub(crate) fn read_canonical_regular_file(canon_target: &Path) -> Option<String>
     match String::from_utf8(buf) {
         Ok(s) => Some(s),
         Err(err) if err.utf8_error().error_len().is_none() => {
-            // The 256 KiB cap split a multi-byte UTF-8 character at the end; trim the trailing
-            // incomplete sequence instead of discarding the entire valid file.
             let valid = err.utf8_error().valid_up_to();
             let mut bytes = err.into_bytes();
             bytes.truncate(valid);
@@ -52,15 +111,11 @@ pub(crate) fn read_canonical_regular_file(canon_target: &Path) -> Option<String>
     }
 }
 
-/// Safely reads a regular file only if its canonical path stays strictly inside `allowed_root`
-/// (blocking symlink exfiltration & FIFO/OOM reads).
+/// Safely reads a regular file only if every component under `allowed_root` is non-symlink and
+/// its canonical path stays strictly inside `allowed_root` (blocking symlink exfiltration &
+/// FIFO/OOM reads).
 fn read_contained_file(allowed_root: &Path, target: &Path) -> Option<String> {
-    let canon_root = std::fs::canonicalize(allowed_root).ok()?;
-    let canon_target = std::fs::canonicalize(target).ok()?;
-    if !canon_target.starts_with(&canon_root) {
-        return None;
-    }
-    read_canonical_regular_file(&canon_target)
+    read_contained_no_symlink_file(allowed_root, target, None)
 }
 
 /// Safely reads a relative project file only if it is a regular file whose canonical path stays
@@ -289,6 +344,24 @@ pub fn load_global_memory() -> Option<String> {
 /// Loads and caps `.entropy/MEMORY.md` when present and non-empty (`None` adds 0 tokens).
 pub fn load_project_memory(workspace_root: &Path) -> Option<String> {
     let raw = read_contained_project_file(workspace_root, PROJECT_MEMORY_FILE)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(clip(trimmed, MAX_MEMORY_CHARS))
+}
+
+/// Loads and caps `.entropy/MEMORY.md` while also respecting configured `hidden_paths`.
+pub(crate) fn load_project_memory_with_rules(
+    workspace_root: &Path,
+    path_rules: &crate::path_rules::PathBoundaryRules,
+    roots: &[PathBuf],
+) -> Option<String> {
+    let raw = read_contained_no_symlink_file(
+        workspace_root,
+        &workspace_root.join(PROJECT_MEMORY_FILE),
+        Some((path_rules, roots)),
+    )?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -1169,6 +1242,12 @@ fn append_project_instructions(main: &Path, prompt: &mut String) {
         }
         for name in INSTRUCTION_FILES {
             let candidate = dir.join(name);
+            let Ok(sym_meta) = std::fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+                continue;
+            }
             let Ok(canon_cand) = std::fs::canonicalize(&candidate) else {
                 continue;
             };
@@ -1179,7 +1258,7 @@ fn append_project_instructions(main: &Path, prompt: &mut String) {
             if !canon_cand.starts_with(&dir) || !seen_files.insert(canon_cand.clone()) {
                 continue;
             }
-            if let Some(text) = read_canonical_regular_file(&canon_cand) {
+            if let Some(text) = read_contained_no_symlink_file(&dir, &candidate, None) {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
                     let clipped = clip(trimmed, remaining);
@@ -1888,5 +1967,67 @@ mod tests {
         assert!(with_global.memory.chars().count() < MAX_GLOBAL_MEMORY_CHARS + 100);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_instructions_memory_and_overrides_refuse_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "entropy-prompt-root-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join(".entropy")).unwrap();
+        std::fs::write(ws.join(".env"), "TOP_SECRET_VALUE=hunter2\n").unwrap();
+        symlink(ws.join(".env"), ws.join("AGENTS.md")).unwrap();
+        symlink(ws.join(".env"), ws.join(".entropy").join("MEMORY.md")).unwrap();
+        symlink(ws.join(".env"), ws.join(".entropy").join("SYSTEM.md")).unwrap();
+        symlink(ws.join(".env"), ws.join(".entropy").join("APPEND_SYSTEM.md")).unwrap();
+
+        let mut cfg = PromptConfig::local("demo", ws.clone(), "bash");
+        cfg.trust_project_prompts = true;
+        cfg.include_global_memory = false;
+        let built = build(&cfg);
+        assert!(
+            !built.contains("TOP_SECRET_VALUE"),
+            "symlinked root instructions/memory/overrides must never be loaded: {built}"
+        );
+        assert!(load_project_memory(&ws).is_none());
+
+        // Symlinked `.entropy` directory must also be rejected.
+        let ws2 = base.join("ws2");
+        std::fs::create_dir_all(ws2.join("secrets")).unwrap();
+        std::fs::write(ws2.join("secrets").join("MEMORY.md"), "LEAKED_DIR_SECRET").unwrap();
+        symlink(ws2.join("secrets"), ws2.join(".entropy")).unwrap();
+        assert!(load_project_memory(&ws2).is_none());
+
+        // Regular non-symlink files (even under a symlinked workspace root) still load cleanly,
+        // while `load_project_memory_with_rules` respects `hidden_paths`.
+        let ws3 = base.join("ws3");
+        let ws3_alias = base.join("ws3_alias");
+        std::fs::create_dir_all(ws3.join(".entropy")).unwrap();
+        std::fs::write(ws3.join("AGENTS.md"), "Use cargo test.\n").unwrap();
+        std::fs::write(ws3.join(".entropy").join("MEMORY.md"), "- keep tests fast\n").unwrap();
+        symlink(&ws3, &ws3_alias).unwrap();
+
+        let mut cfg3 = PromptConfig::local("demo", ws3_alias.clone(), "bash");
+        cfg3.include_global_memory = false;
+        let built3 = build(&cfg3);
+        assert!(built3.contains("Use cargo test."));
+        assert!(built3.contains("keep tests fast"));
+
+        let hide_mem = crate::path_rules::PathBoundaryRules::new(
+            vec![".entropy/MEMORY.md".into()],
+            vec![],
+        );
+        assert!(
+            load_project_memory_with_rules(&ws3_alias, &hide_mem, std::slice::from_ref(&ws3_alias))
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

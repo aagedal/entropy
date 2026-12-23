@@ -3627,18 +3627,16 @@ async fn apply_lsp_workspace_edit_propagates_host_fs_read_error_and_cancellation
         write_called: Arc::clone(&write_called),
     }));
 
-    let ws_edit = crate::lsp::LspWorkspaceEdit {
-        files: vec![(
-            file.clone(),
-            vec![crate::lsp::LspTextEdit {
-                start_line: 0,
-                start_char: 4,
-                end_line: 0,
-                end_char: 7,
-                new_text: "new".into(),
-            }],
-        )],
-    };
+    let ws_edit = crate::lsp::LspWorkspaceEdit::new(vec![(
+        file.clone(),
+        vec![crate::lsp::LspTextEdit {
+            start_line: 0,
+            start_char: 4,
+            end_line: 0,
+            end_char: 7,
+            new_text: "new".into(),
+        }],
+    )]);
     let (_tx, rx) = watch::channel(false);
     let err = ws
         .apply_lsp_workspace_edit("rename", &ws_edit, 4096, false, rx)

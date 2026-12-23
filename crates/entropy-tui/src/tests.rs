@@ -3042,3 +3042,227 @@ fn load_cli_images_enforces_limit_and_resolves_relative_to_caller_workspace() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn profile_wire_override_persists_and_clears_stale_fields_across_save_paths() {
+    let root = std::env::temp_dir().join(format!(
+        "entropy-tui-wire-override-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let cfg_path = root.join("config.toml");
+
+    // 1. Explicit `--wire openai-completions` on `openai` preset must persist and reload as
+    //    `OpenAiCompletions` (not revert to `OpenAiResponses`).
+    let saved = crate::save_profile_cli_to(
+        &cfg_path,
+        "oai-compat",
+        Some("openai"),
+        None,
+        Some(entropy::WireProtocol::OpenAiCompletions),
+        None,
+        None,
+        Some("gpt-4o"),
+        None,
+        None,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(saved.wire, entropy::WireProtocol::OpenAiCompletions);
+    let reloaded = EntropyConfig::load_file(&cfg_path).unwrap();
+    let prof = reloaded.profiles.get("oai-compat").unwrap();
+    assert_eq!(prof.wire, Some(entropy::WireProtocol::OpenAiCompletions));
+    assert_eq!(
+        reloaded.resolve_endpoint(Some("oai-compat"), None).wire,
+        Some(entropy::WireProtocol::OpenAiCompletions)
+    );
+
+    // 2. Updating an existing custom `anthropic-messages` profile to `--provider openai` clears
+    //    stale `base_url` and `wire`; updating to a generic completions URL clears stale `wire`;
+    //    metadata-only `--model` updates preserve wire and report accurate `SavedProfileSummary.wire`.
+    crate::save_profile_cli_to(
+        &cfg_path,
+        "switchable",
+        None,
+        Some("https://old.example/v1/messages"),
+        Some(entropy::WireProtocol::AnthropicMessages),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let to_openai = crate::save_profile_cli_to(
+        &cfg_path,
+        "switchable",
+        Some("openai"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(to_openai.base_url, None);
+    assert_eq!(to_openai.wire, entropy::WireProtocol::OpenAiResponses);
+    let cfg_after_openai = EntropyConfig::load_file(&cfg_path).unwrap();
+    let sw = cfg_after_openai.profiles.get("switchable").unwrap();
+    assert_eq!(sw.base_url, None);
+    assert_eq!(sw.wire, None);
+
+    let url_inferred = crate::save_profile_cli_to(
+        &cfg_path,
+        "switchable",
+        None,
+        Some("https://api.openai.com/v1"),
+        None,
+        None,
+        None,
+        Some("gpt-5"),
+        None,
+        None,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        url_inferred.wire,
+        entropy::WireProtocol::OpenAiResponses,
+        "saving https://api.openai.com/v1 without --wire must infer and report openai-responses"
+    );
+
+    // Switch back to anthropic-messages, then overwrite with a plain local completions URL.
+    crate::save_profile_cli_to(
+        &cfg_path,
+        "switchable",
+        Some("anthropic"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let to_local = crate::save_profile_cli_to(
+        &cfg_path,
+        "switchable",
+        None,
+        Some("http://127.0.0.1:8080/v1"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(to_local.wire, entropy::WireProtocol::OpenAiCompletions);
+    let cfg_after_local = EntropyConfig::load_file(&cfg_path).unwrap();
+    let sw_local = cfg_after_local.profiles.get("switchable").unwrap();
+    assert_eq!(sw_local.provider, None);
+    assert_eq!(sw_local.wire, None);
+
+    // 3. `ProfileConfig::effective_wire` and `CustomEndpointEditor::from_profile`/`build_profile`
+    //    honor `find_provider_by_url` inference and preserve explicit `OpenAiCompletions` overrides.
+    let inferred_prof = entropy::ProfileConfig {
+        base_url: Some("https://api.openai.com/v1".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        inferred_prof.effective_wire(),
+        entropy::WireProtocol::OpenAiResponses
+    );
+    let mut ed = crate::ui::CustomEndpointEditor::from_profile(
+        "oai-url",
+        &inferred_prof,
+        vec![],
+        false,
+        true,
+    );
+    assert_eq!(ed.wire, entropy::WireProtocol::OpenAiResponses);
+    ed.wire = entropy::WireProtocol::OpenAiCompletions;
+    let (_, built) = ed.build_profile().unwrap();
+    assert_eq!(
+        built.wire,
+        Some(entropy::WireProtocol::OpenAiCompletions),
+        "explicit OpenAiCompletions on https://api.openai.com/v1 must be persisted"
+    );
+
+    // 4. `/provider add` with explicit `--wire openai-completions` on a Responses URL preserves it,
+    //    and `/config save` + `/config project` preserve `--wire` overrides on preset providers.
+    let store = ChatStore::at(root.join("chats"));
+    let project_id = project_id_for_path(&root);
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        Connection {
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            api_key: String::new(),
+            model: "qwen3-coder".into(),
+            context_window: 65_536,
+            available_models: Vec::new(),
+            source_label: "Ollama".into(),
+            profile: None,
+            provider: Some("ollama".into()),
+            wire: entropy::WireProtocol::AnthropicMessages,
+            reasoning_effort: ReasoningEffort::Auto,
+            first_step_effort: None,
+            reasoning_summary: entropy::ReasoningSummary::Auto,
+            cache_warming: entropy::CacheWarmingMode::Off,
+            stream_idle_timeout_secs: None,
+            request_overrides: entropy::RequestOverrides::default(),
+            cli_headers: Default::default(),
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            auto_detected: false,
+            startup_warning: None,
+        },
+        EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new(&project_id),
+    );
+    let _ = state.handle_slash_command(
+        "/provider add oai-chat https://api.openai.com/v1 gpt-4o --wire openai-completions",
+    );
+    assert_eq!(
+        state.config.profiles.get("oai-chat").and_then(|p| p.wire),
+        Some(entropy::WireProtocol::OpenAiCompletions)
+    );
+
+    // Preset provider with explicit wire override persisted by global and project config saves.
+    state.save_global_config_to(&cfg_path);
+    let saved_global = EntropyConfig::load_file(&cfg_path).unwrap();
+    assert_eq!(
+        saved_global.wire,
+        Some(entropy::WireProtocol::AnthropicMessages)
+    );
+    let _ = state.handle_slash_command("/config project");
+    let saved_project = EntropyConfig::load_file(&root.join(".entropy").join("config.toml")).unwrap();
+    assert_eq!(
+        saved_project.wire,
+        Some(entropy::WireProtocol::AnthropicMessages)
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

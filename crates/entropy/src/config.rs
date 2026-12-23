@@ -184,6 +184,46 @@ pub struct ProfileConfig {
     pub minimal_context: Option<bool>,
 }
 
+impl ProfileConfig {
+    /// Infers the wire protocol that endpoint resolution chooses when `wire` is omitted (`None`),
+    /// matching [`EntropyConfig::resolve_endpoint`]:
+    /// 1. Explicit URL endpoint suffix (`/responses`, `/messages`, `/chat/completions`, Gemini URL)
+    /// 2. Named provider preset (`provider = "openai"` / `"anthropic"` / `"gemini"` / …)
+    /// 3. Known provider matched by `base_url` host/prefix (`find_provider_by_url`)
+    /// 4. Default (`WireProtocol::OpenAiCompletions`).
+    pub fn infer_wire_for_target(
+        provider: Option<&str>,
+        base_url: Option<&str>,
+    ) -> WireProtocol {
+        let url = base_url.map(str::trim).filter(|s| !s.is_empty());
+        let prov = provider.map(str::trim).filter(|s| !s.is_empty());
+        url.and_then(WireProtocol::explicit_from_endpoint_url)
+            .or_else(|| prov.and_then(find_provider_preset).map(|p| p.wire))
+            .or_else(|| url.and_then(find_provider_by_url).map(|p| p.wire))
+            .unwrap_or_default()
+    }
+
+    /// Returns `Some(wire)` when `wire` differs from what would be inferred for
+    /// `(provider, base_url)` (preserving explicit `openai-completions` overrides on preset or
+    /// suffix URLs), or when saving a non-completions custom URL endpoint without a preset.
+    pub fn wire_override_for_target(
+        wire: WireProtocol,
+        provider: Option<&str>,
+        base_url: Option<&str>,
+    ) -> Option<WireProtocol> {
+        let inferred = Self::infer_wire_for_target(provider, base_url);
+        (wire != inferred || (provider.is_none() && wire != WireProtocol::OpenAiCompletions))
+            .then_some(wire)
+    }
+
+    /// Returns the effective wire protocol for this profile (explicit `wire` override or inferred).
+    pub fn effective_wire(&self) -> WireProtocol {
+        self.wire.unwrap_or_else(|| {
+            Self::infer_wire_for_target(self.provider.as_deref(), self.base_url.as_deref())
+        })
+    }
+}
+
 /// Effective endpoint settings resolved from config, active profile, and provider preset.
 #[derive(Clone, Default, PartialEq)]
 pub struct ResolvedEndpointConfig {

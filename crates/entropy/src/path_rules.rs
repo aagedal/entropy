@@ -430,6 +430,14 @@ pub(crate) fn seatbelt_glob_exact_ci_regex(root_posix: &str, rel_glob: &str) -> 
     format!("^{root_re}/{rel_re}$")
 }
 
+/// Converts an absolute path (`abs_posix`, e.g. `/Users/alice/go/src/repo`) into an APFS-safe
+/// case-insensitive POSIX ERE regex matching that exact path.
+pub(crate) fn seatbelt_abs_exact_ci_regex(abs_posix: &str) -> String {
+    let trimmed = abs_posix.trim_end_matches('/');
+    let re = literal_to_ci_ere(trimmed);
+    format!("^{re}$")
+}
+
 /// Converts an absolute path (`abs_posix`, e.g. `/Users/alice/.cargo/credentials.toml`) into an
 /// APFS-safe case-insensitive POSIX ERE regex matching both the path and any descendants.
 pub(crate) fn seatbelt_abs_subpath_ci_regex(abs_posix: &str) -> String {

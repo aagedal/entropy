@@ -3044,6 +3044,12 @@ async fn run_turn_inner(
             idx += 1;
         }
 
+        // Drain any steering messages that arrived while the final tool call / batch was running
+        // so the doom-loop circuit breaker respects late user redirection instead of stopping.
+        while let Ok(steer_msg) = steer_rx.try_recv() {
+            pending_steers.push(steer_msg);
+        }
+
         // Persist any mid-batch steering messages immediately after the tool results.
         let had_steers = !pending_steers.is_empty();
         if had_steers {

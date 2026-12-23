@@ -1761,3 +1761,138 @@ fn resolve_symbol_position_prefers_nearby_whole_word_over_same_line_substring() 
         (2, 4)
     );
 }
+
+#[tokio::test]
+async fn lsp_workspace_edit_preserves_utf8_encoding_across_secondary_folders_dirty_buffers_and_non_canonical_uris() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    let base = std::env::temp_dir().join(format!(
+        "entropy-lsp-utf8-wsedit-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let main_dir = base.join("main");
+    let extra_dir = base.join("extra");
+    std::fs::create_dir_all(&main_dir).unwrap();
+    std::fs::create_dir_all(&extra_dir).unwrap();
+
+    // 1. Secondary writable folder with multi-byte emoji (`🚀` = 4 UTF-8 bytes vs 2 UTF-16 units).
+    let extra_file = extra_dir.join("lib.rs");
+    std::fs::write(&extra_file, "let x = \"🚀\"; let foo = 1;\n").unwrap();
+    // 2. Dirty HostFileSystem buffer whose in-memory text differs from disk, edited in two
+    //    sequential `documentChanges` batches using different URI/path spellings (`./dirty.rs` vs `dirty.rs`).
+    let dirty_file = main_dir.join("dirty.rs");
+    std::fs::write(&dirty_file, "disk_only\n").unwrap();
+    let dirty_canon = std::fs::canonicalize(&dirty_file).unwrap();
+    let extra_canon = std::fs::canonicalize(&extra_file).unwrap();
+
+    struct MemHostFs(Mutex<HashMap<PathBuf, String>>);
+    impl crate::tools::HostFileSystem for MemHostFs {
+        fn read_text_file(
+            &self,
+            path: &Path,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>, String>> + Send + '_>>
+        {
+            let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let res = self.0.lock().unwrap().get(&p).cloned();
+            Box::pin(async move { Ok(res) })
+        }
+        fn write_text_file(
+            &self,
+            path: &Path,
+            content: &str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + '_>>
+        {
+            let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let c = content.to_string();
+            let mut guard = self.0.lock().unwrap();
+            if let Some(slot) = guard.get_mut(&p) {
+                *slot = c;
+                return Box::pin(async { Ok(true) });
+            }
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    let mut initial_mem = HashMap::new();
+    // "🚀" is at bytes 0..4, " foo" is at bytes 4..8 ("foo" at 5..8).
+    initial_mem.insert(dirty_canon.clone(), "🚀 foo\n".to_string());
+    let host_fs = Arc::new(MemHostFs(Mutex::new(initial_mem)));
+
+    let ws = crate::tools::Workspace::new(
+        &[
+            crate::tools::WorkspaceFolder {
+                path: main_dir.clone(),
+                writable: true,
+            },
+            crate::tools::WorkspaceFolder {
+                path: extra_dir.clone(),
+                writable: true,
+            },
+        ],
+        None,
+        true,
+    )
+    .unwrap()
+    .with_host_fs(Arc::clone(&host_fs) as Arc<dyn crate::tools::HostFileSystem>);
+
+    // In `let x = "🚀"; let foo = 1;`:
+    // `let x = "` = 9 bytes, `🚀` = 4 bytes, `"; let ` = 7 bytes -> `foo` is UTF-8 bytes 20..23.
+    let ws_edit = LspWorkspaceEdit::new(vec![
+        (
+            extra_canon.clone(),
+            vec![LspTextEdit {
+                start_line: 0,
+                start_char: 20,
+                end_line: 0,
+                end_char: 23,
+                new_text: "bar".into(),
+            }],
+        ),
+        // Batch 1 on dirty buffer via `./dirty.rs`: replace `foo` (UTF-8 bytes 5..8) -> `baz`.
+        (
+            main_dir.join(".").join("dirty.rs"),
+            vec![LspTextEdit {
+                start_line: 0,
+                start_char: 5,
+                end_line: 0,
+                end_char: 8,
+                new_text: "baz".into(),
+            }],
+        ),
+        // Batch 2 on same dirty buffer via canonical path: replace `baz` (UTF-8 bytes 5..8) -> `qux`.
+        (
+            dirty_canon.clone(),
+            vec![LspTextEdit {
+                start_line: 0,
+                start_char: 5,
+                end_line: 0,
+                end_char: 8,
+                new_text: "qux".into(),
+            }],
+        ),
+    ]);
+    // Run through `normalize_workspace_edit_to_utf16` (mirroring real UTF-8 server responses):
+    // `extra_canon` is outside `main_dir` (disk pre-normalization skips it) and `dirty.rs` differs
+    // from disk (`HostFileSystem` buffer), yet `Workspace::apply_lsp_workspace_edit` must apply
+    // all batches with exact UTF-8 coordinates!
+    let main_canon = std::fs::canonicalize(&main_dir).unwrap();
+    let ws_edit = normalize_workspace_edit_to_utf16(ws_edit, PositionEncoding::Utf8, &main_canon).await;
+
+    let (_tx, rx) = watch::channel(false);
+    ws.apply_lsp_workspace_edit("rename", &ws_edit, 4096, true, rx)
+        .await
+        .expect("UTF-8 workspace edit should apply cleanly");
+
+    assert_eq!(
+        std::fs::read_to_string(&extra_file).unwrap(),
+        "let x = \"🚀\"; let bar = 1;\n"
+    );
+    assert_eq!(
+        host_fs.0.lock().unwrap().get(&dirty_canon).map(String::as_str),
+        Some("🚀 qux\n")
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
