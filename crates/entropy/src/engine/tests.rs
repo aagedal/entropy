@@ -52,6 +52,21 @@ fn steering_and_follow_up_deliver_messages_into_running_turn() {
     mgr.unregister_subagent_cancel("sub_1");
     assert!(!mgr.cancel_subagent("sub_1"));
 
+    // Chat-scoped cancel_all_subagents_for_chat stops only that chat's active sub-agents.
+    let a1 = mgr.register_subagent_cancel_for_chat("c1", "s1");
+    let a2 = mgr.register_subagent_cancel_for_chat("c1", "s2");
+    let b1 = mgr.register_subagent_cancel_for_chat("c2", "s1");
+    assert_eq!(mgr.cancel_all_subagents_for_chat("c1"), 2);
+    assert!(*a1.borrow() && *a2.borrow());
+    assert!(!*b1.borrow(), "other chat's sub-agent must remain untouched");
+    // Re-calling returns 0 once already signalled.
+    assert_eq!(mgr.cancel_all_subagents_for_chat("c1"), 0);
+    assert_eq!(mgr.cancel_all_subagents(), 1);
+    assert!(*b1.borrow());
+    mgr.unregister_subagent_cancel_for_chat("c1", "s1");
+    mgr.unregister_subagent_cancel_for_chat("c1", "s2");
+    mgr.unregister_subagent_cancel_for_chat("c2", "s1");
+
     mgr.end_turn("c1");
 }
 

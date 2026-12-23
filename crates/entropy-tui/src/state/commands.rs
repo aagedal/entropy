@@ -2269,6 +2269,7 @@ impl AppState {
                     return CommandAction::None;
                 }
                 self.chat.clear_context();
+                self.queued_compact = None;
                 self.sessions.file_tracker().clear();
                 self.usage_used = 0;
                 self.usage_cached = 0;
@@ -2303,15 +2304,39 @@ impl AppState {
                 CommandAction::None
             }
             "compact" => {
-                if self.busy {
-                    self.push_notice("Wait for the current turn to finish before compacting.", true);
-                    return CommandAction::None;
-                }
                 if !self.connection.is_ready() {
                     self.push_notice("No model selected. Run `/model` first.", true);
                     return CommandAction::None;
                 }
-                let focus = (!rest.trim().is_empty()).then(|| rest.trim().to_string());
+                let trimmed = rest.trim();
+                if trimmed.eq_ignore_ascii_case("cancel") {
+                    if self.queued_compact.take().is_some() {
+                        self.push_notice("Cancelled queued `/compact`.", false);
+                    } else {
+                        self.push_notice("No queued `/compact` to cancel.", false);
+                    }
+                    return CommandAction::None;
+                }
+                let focus = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                if self.busy {
+                    if self.busy_label.as_deref() == Some("compacting…") {
+                        self.push_notice("Compaction is already running.", false);
+                        return CommandAction::None;
+                    }
+                    self.queued_compact = Some(focus.clone());
+                    if focus.is_some() {
+                        self.push_notice(
+                            "Queued `/compact` (with custom focus) — will run right after the current turn finishes (`/compact cancel` to clear).",
+                            false,
+                        );
+                    } else {
+                        self.push_notice(
+                            "Queued `/compact` — will run right after the current turn finishes (`/compact cancel` to clear).",
+                            false,
+                        );
+                    }
+                    return CommandAction::None;
+                }
                 if focus.is_some() {
                     self.push_notice("Compacting earlier turns with custom focus…", false);
                 } else {

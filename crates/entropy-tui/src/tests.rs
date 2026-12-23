@@ -2805,8 +2805,10 @@ fn slash_export_writes_markdown_and_json_with_secret_masking() {
 
     let store = ChatStore::at(dir.join("chats"));
     let project_id = project_id_for_path(&dir);
-    let mut cfg = EntropyConfig::default();
-    cfg.api_key = Some("sk-export-secret-987654321".into());
+    let cfg = EntropyConfig {
+        api_key: Some("sk-export-secret-987654321".into()),
+        ..Default::default()
+    };
     let mut state = AppState::new(
         dir.clone(),
         store,
@@ -2912,4 +2914,98 @@ fn missing_workspace_session_falls_back_and_forks_into_current_project() {
     assert!(store.load("oldprojectslug", &orig.id).is_ok());
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn queued_compact_while_busy_and_cancel_all_subagents_hotkey() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-tui-queued-compact-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let store = ChatStore::at(dir.join("chats"));
+    let project_id = project_id_for_path(&dir);
+    let mut state = AppState::new(
+        dir.clone(),
+        store,
+        Connection {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            api_key: String::new(),
+            model: "qwen3-coder".into(),
+            context_window: 65_536,
+            available_models: Vec::new(),
+            source_label: "local".into(),
+            profile: None,
+            provider: None,
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: ReasoningEffort::Auto,
+            first_step_effort: None,
+            reasoning_summary: entropy::ReasoningSummary::Auto,
+            cache_warming: entropy::CacheWarmingMode::Off,
+            stream_idle_timeout_secs: None,
+            request_overrides: entropy::RequestOverrides::default(),
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            auto_detected: false,
+            startup_warning: None,
+        },
+        EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new(&project_id),
+    );
+
+    // 1. `/compact [focus]` while busy queues compaction instead of rejecting it.
+    state.busy = true;
+    let act = state.handle_slash_command("/compact keep test failures");
+    assert!(matches!(act, crate::state::CommandAction::None));
+    assert_eq!(
+        state.queued_compact,
+        Some(Some("keep test failures".to_string()))
+    );
+
+    // `/compact cancel` clears the queued compaction.
+    let cancel_act = state.handle_slash_command("/compact cancel");
+    assert!(matches!(cancel_act, crate::state::CommandAction::None));
+    assert_eq!(state.queued_compact, None);
+
+    // Re-queue without focus and verify Esc while busy cancels the queued compaction too.
+    let _ = state.handle_slash_command("/compact");
+    assert_eq!(state.queued_compact, Some(None));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let _ = crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(crossterm::event::KeyCode::Esc, crossterm::event::KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(state.queued_compact, None);
+
+    // 2. Pressing `X` in `Overlay::Agents` cancels all running sub-agents for the active chat.
+    let chat_id = state.chat.id.clone();
+    let rx1 = state.sessions.register_subagent_cancel_for_chat(&chat_id, "sub_a");
+    let rx2 = state.sessions.register_subagent_cancel_for_chat(&chat_id, "sub_b");
+    state.subagent_order = vec!["sub_a".into(), "sub_b".into()];
+    state.overlay = Some(Overlay::Agents {
+        selected: 0,
+        detail: None,
+    });
+    let _ = crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(
+            crossterm::event::KeyCode::Char('X'),
+            crossterm::event::KeyModifiers::SHIFT,
+        ),
+        &tx,
+    );
+    assert!(*rx1.borrow(), "first sub-agent should be cancelled by X");
+    assert!(*rx2.borrow(), "second sub-agent should be cancelled by X");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

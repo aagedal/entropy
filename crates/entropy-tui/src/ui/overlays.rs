@@ -1250,8 +1250,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/memory · /learn [focus]", "Manage or distill .entropy/MEMORY.md"),
                 help_row("/new · /fork", "Start a fresh session or branch current chat"),
                 help_row("/undo · /redo · /rewind", "Revert/re-apply turn edits · rewind/fork any turn"),
-                help_row("/context · /compact", "Inspect token budget · compact earlier turns"),
-                help_row("/agents", "Inspect, navigate, or cancel sub-agents"),
+                help_row("/context · /compact", "Inspect token budget · compact earlier turns (queues if busy)"),
+                help_row("/export [md|json] [path]", "Export full session transcript to Markdown or JSON"),
+                help_row("/agents", "Inspect, navigate, or cancel sub-agents (x one · X all)"),
                 help_row("/commands · /bash", "Inspect ongoing & recent bash commands and live output (Ctrl+B / F6)"),
                 Line::default(),
                 Line::from(Span::styled("Git, Tools & Utilities", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD))),
@@ -2462,10 +2463,10 @@ fn render_scrolled_lines_with_follow(
 fn draw_agents_list_overlay(frame: &mut Frame, popup: Rect, state: &AppState, selected: usize) {
     let total = state.subagent_order.len();
     let title = if total == 0 {
-        " Sub-agents (Enter inspect · x cancel running · Esc close) ".to_string()
+        " Sub-agents (Enter inspect · x cancel · X stop all · Esc close) ".to_string()
     } else {
         format!(
-            " Sub-agents ({}/{total}) · Enter inspect · x cancel · Esc close ",
+            " Sub-agents ({}/{total}) · Enter inspect · x cancel · X stop all · Esc close ",
             selected.min(total - 1) + 1
         )
     };
@@ -2591,7 +2592,18 @@ fn draw_agent_detail_overlay(
     } else {
         String::new()
     };
-    let cancel_hint = if sub.is_running() { " · x cancel" } else { "" };
+    let running_count = state
+        .active_subagents
+        .values()
+        .filter(|s| s.is_running())
+        .count();
+    let cancel_hint = if running_count > 1 {
+        " · x cancel · X stop all"
+    } else if sub.is_running() {
+        " · x cancel"
+    } else {
+        ""
+    };
     let has_live_patch = sub.patch_path.is_some() && sub.patch_exists && sub.patch_status.is_none();
     let patch_hint = if has_live_patch {
         " · d diff · y apply · D discard"

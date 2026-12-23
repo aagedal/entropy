@@ -40,7 +40,7 @@ In interactive TUI, RPC, and ACP sessions (non-minimal mode), Entropy also expos
   - Reports cache hits (`cache_read`, `cached_tokens`, `cachedContentTokenCount`, `timings.cache_n`).
 - **Two-stage context management**:
   - **Stage 1 (epoch-scoped pruning)**: Window-aware hysteresis (`65% → 45%` on `< 100k` windows; `82% → 62%` on `100k–250k`; `80% → 60%` on `>= 250k`), freezing pruned tool outputs and old reasoning turns into discrete epochs to protect the active KV-cache prefix while preserving key symbol definitions and errors.
-  - **Stage 2 (split-turn compaction)**: Auto or manual (`/compact [focus]`), optionally pre-warmed asynchronously (`[compaction] background = true`), with cache-reusing prefix compaction and cumulative `<read_files>` / `<modified_files>` tracking.
+  - **Stage 2 (split-turn compaction)**: Auto or manual (`/compact [focus]`, queued automatically if entered mid-turn), optionally pre-warmed asynchronously (`[compaction] background = true`), with cache-reusing prefix compaction, dynamic reasoning-aware output caps so thinking traces don't starve summaries, and cumulative `<read_files>` / `<modified_files>` tracking.
 - **Dynamic output offloading**: Oversized tool outputs are written to temp files with bounded inline previews and line-range jump hints.
 - **Reliability & recovery**:
   - Reactive context-overflow recovery and typed `StopReason` truncation recovery (mid-tool-call retry, mid-thought effort step-down, single-shot mid-text continuation).

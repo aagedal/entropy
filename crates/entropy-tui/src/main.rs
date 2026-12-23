@@ -2262,6 +2262,7 @@ async fn tui_event_loop<W: io::Write>(
             || state.update_in_progress
             || welcome_animating
             || state.queued_prompt.is_some()
+            || state.queued_compact.is_some()
             || !state.queued_turn_items.is_empty()
             || state.active_subagents.values().any(|s| s.is_running())
             || state.has_running_bash_commands();
@@ -2600,10 +2601,29 @@ async fn tui_event_loop<W: io::Write>(
                         });
                     }
                 }
-                if was_busy && !state.busy && state.queued_prompt.is_some() {
-                    check_queued = true;
+                if was_busy && !state.busy {
+                    if let Some(focus) = state.queued_compact.take() {
+                        if state.connection.is_ready() {
+                            if focus.is_some() {
+                                state.push_notice(
+                                    "Running queued `/compact` with custom focus…",
+                                    false,
+                                );
+                            } else {
+                                state.push_notice("Running queued `/compact`…", false);
+                            }
+                            input::start_compact_task(&mut state, focus, &tx);
+                        } else {
+                            state.push_notice(
+                                "Skipped queued `/compact` — model backend is not ready.",
+                                true,
+                            );
+                        }
+                    } else if state.queued_prompt.is_some() {
+                        check_queued = true;
+                    }
                 }
-                if check_queued {
+                if check_queued && !state.busy {
                     flush_queued_prompt(&mut state, &tx);
                 }
                 if reconnect_mcp {

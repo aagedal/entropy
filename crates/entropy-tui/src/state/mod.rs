@@ -2344,6 +2344,9 @@ pub struct AppState {
     /// Start instant of the current assistant streaming step (reset on every new step so multi-step live `tok/s` stays accurate).
     pub step_started_at: Option<Instant>,
     pub queued_prompt: Option<QueuedPrompt>,
+    /// Queued `/compact [focus]` entered while a turn is running; runs automatically as soon as
+    /// the current turn finishes (prior to flushing any queued follow-up prompt).
+    pub queued_compact: Option<Option<String>>,
     /// Visible mid-turn queued steers (`true`) and follow-ups (`false`) shown in a persistent strip while busy.
     pub queued_turn_items: Vec<(bool, String)>,
     pub streaming_content: String,
@@ -2603,6 +2606,7 @@ impl AppState {
             turn_started_at: None,
             step_started_at: None,
             queued_prompt: None,
+            queued_compact: None,
             queued_turn_items: Vec::new(),
             streaming_content: String::new(),
             streaming_content_gen: 0,
@@ -3748,6 +3752,7 @@ impl AppState {
         self.pending_approval = None;
         self.approval_feedback = None;
         self.queued_prompt = None;
+        self.queued_compact = None;
         self.queued_turn_items.clear();
         self.close_transcript_search();
         self.clear_selection();

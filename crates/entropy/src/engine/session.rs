@@ -236,6 +236,32 @@ impl SessionManager {
         }
     }
 
+    /// Cancels every active sub-agent registered under `chat_id` without stopping the parent turn.
+    /// Returns the number of sub-agents signalled.
+    pub fn cancel_all_subagents_for_chat(&self, chat_id: &str) -> usize {
+        let prefix = format!("{chat_id}:");
+        let guard = self.subagent_cancels.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cancelled = 0usize;
+        for (key, tx) in guard.iter() {
+            if key.starts_with(&prefix) && !*tx.borrow() && tx.send(true).is_ok() {
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
+    /// Cancels every currently active sub-agent across all sessions. Returns the count signalled.
+    pub fn cancel_all_subagents(&self) -> usize {
+        let guard = self.subagent_cancels.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cancelled = 0usize;
+        for tx in guard.values() {
+            if !*tx.borrow() && tx.send(true).is_ok() {
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
     /// Unregisters a completed/cancelled sub-agent cancel token.
     pub fn unregister_subagent_cancel(&self, subagent_id: &str) {
         self.subagent_cancels
