@@ -200,8 +200,37 @@ pub(crate) fn handle_key_event(
             return LoopEffect::None;
         }
         if state.busy {
+            state.queued_compact = None;
+            let restored_queued = if let Some(queued) = state.queued_prompt.take() {
+                if !queued.text.is_empty() {
+                    if state.composer.text.is_empty() {
+                        state.composer.insert_str(&queued.text);
+                    } else {
+                        let existing = state.composer.expanded_text();
+                        let merged = format!("{}\n{}", queued.text, existing);
+                        state.composer.clear();
+                        state.composer.insert_str(&merged);
+                    }
+                    state.on_composer_edited();
+                }
+                if !queued.images.is_empty() {
+                    let mut merged_images = queued.images;
+                    merged_images.append(&mut state.pending_images);
+                    state.pending_images = merged_images;
+                }
+                true
+            } else {
+                false
+            };
             state.sessions.stop(&state.chat.id);
-            state.push_notice("Stopping current turn…", false);
+            if restored_queued {
+                state.push_notice(
+                    "Stopping current turn and restored queued prompt to composer…",
+                    false,
+                );
+            } else {
+                state.push_notice("Stopping current turn…", false);
+            }
             return LoopEffect::None;
         }
         if let Some(sel) = state.transcript_selection.take()
@@ -1735,7 +1764,10 @@ fn handle_overlay_key(
                         }
                         KeyCode::Char('x') if no_ctrl_alt => {
                             if let Some(sub_id) = state.subagent_order.get(idx).cloned()
-                                && state.sessions.cancel_subagent(&sub_id)
+                                && (state
+                                    .sessions
+                                    .cancel_subagent_for_chat(&state.chat.id, &sub_id)
+                                    || state.sessions.cancel_subagent(&sub_id))
                             {
                                 state.push_notice("Cancelling selected sub-agent…", false);
                             }
@@ -1783,10 +1815,16 @@ fn handle_overlay_key(
                         }
                     }
                     KeyCode::Char('x') if no_ctrl_alt => {
-                        if let Some(sub_id) = state.subagent_order.get(*selected).cloned()
-                            && state.sessions.cancel_subagent(&sub_id)
-                        {
-                            state.push_notice("Cancelling selected sub-agent…", false);
+                        if total > 0 {
+                            let idx = (*selected).min(total - 1);
+                            if let Some(sub_id) = state.subagent_order.get(idx).cloned()
+                                && (state
+                                    .sessions
+                                    .cancel_subagent_for_chat(&state.chat.id, &sub_id)
+                                    || state.sessions.cancel_subagent(&sub_id))
+                            {
+                                state.push_notice("Cancelling selected sub-agent…", false);
+                            }
                         }
                     }
                     KeyCode::Char('X') if no_ctrl_alt => {

@@ -895,6 +895,22 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if cli.acp && !cli.images.is_empty() {
+        anyhow::bail!(
+            "`--image` cannot be used with `--acp` (send images via ACP `session/prompt` content blocks instead)."
+        );
+    }
+    if cli.rpc && !cli.images.is_empty() {
+        anyhow::bail!(
+            "`--image` cannot be used with `--rpc` (send images via RPC `prompt` commands instead)."
+        );
+    }
+    if cli.acp && (cli.session.is_some() || cli.continue_last) {
+        anyhow::bail!(
+            "`--session` / `--continue` cannot be used with `--acp` (use ACP `session/load` or `session/resume` instead)."
+        );
+    }
+
     let pre_loaded_config = if !cli.images.is_empty() || cli.worktree.is_some() {
         Some(
             EntropyConfig::load_with_trust(
@@ -1410,6 +1426,7 @@ pub(crate) fn build_turn_config_with_host(
     prompt_cfg.edits = capabilities.edits;
     prompt_cfg.subagents = capabilities.subagents && !minimal_context;
     prompt_cfg.trust_project_prompts = host.workspace_trusted;
+    prompt_cfg.path_rules = config.permissions.path_boundary_rules();
     prompt_cfg.skills = if minimal_context || !config.auto_load_skills_enabled() {
         Vec::new()
     } else {
@@ -3627,7 +3644,9 @@ pub(crate) fn save_profile_cli_to(
         EntropyConfig::default()
     };
     let mut prof = cfg.profiles.get(&name).cloned().unwrap_or_default();
-    let target_changed = preset.is_some() || normalized_url.is_some();
+    let prev_provider = prof.provider.clone();
+    let prev_base_url = prof.base_url.as_deref().map(entropy::normalize_base_url);
+    let target_specified = preset.is_some() || normalized_url.is_some();
     if let Some(p) = preset {
         prof.provider = Some(p.id.to_string());
         if normalized_url.is_none() {
@@ -3639,13 +3658,25 @@ pub(crate) fn save_profile_cli_to(
     if let Some(u) = normalized_url.clone() {
         prof.base_url = Some(u);
     }
+    let next_base_url = prof.base_url.as_deref().map(entropy::normalize_base_url);
+    let effective_target_changed =
+        target_specified && (prof.provider != prev_provider || next_base_url != prev_base_url);
+    if effective_target_changed {
+        // Switching an existing profile to a different provider or endpoint URL must not carry
+        // stale credentials, custom headers, or model/context settings over to the new host.
+        prof.api_key = None;
+        prof.api_key_env = None;
+        prof.headers.clear();
+        prof.model = None;
+        prof.context_window = None;
+    }
     if let Some(explicit_wire) = wire {
         prof.wire = entropy::ProfileConfig::wire_override_for_target(
             explicit_wire,
             prof.provider.as_deref(),
             prof.base_url.as_deref(),
         );
-    } else if target_changed {
+    } else if target_specified {
         // Switching to a new provider preset or URL without `--wire` resets any stale wire
         // override from the previous profile so resolution infers cleanly from the new target.
         prof.wire = None;

@@ -272,10 +272,11 @@ where
     const MAX_ACP_LINE_BYTES: usize = 96 * 1024 * 1024;
     let mut line_reader = LimitedLineReader::new(reader, MAX_ACP_LINE_BYTES);
     let mut stdin_closed = false;
+    let mut in_flight_prompt_seqs: std::collections::HashSet<u64> =
+        std::collections::HashSet::new();
 
     loop {
-        let any_active = acp_sessions.values().any(|s| s.active_prompt.is_some());
-        if stdin_closed && !any_active {
+        if stdin_closed && in_flight_prompt_seqs.is_empty() {
             break;
         }
 
@@ -307,6 +308,7 @@ where
                         error,
                         updated_chat,
                     } => {
+                        in_flight_prompt_seqs.remove(&prompt_seq);
                         // Only mutate session state and cancel pending client requests if this
                         // completion belongs to the currently active prompt for `session_id`
                         // (a stale completion from a prompt cancelled by `session/close` before
@@ -473,6 +475,11 @@ where
                             &internal_tx,
                         ))
                         .await;
+                        for sess in acp_sessions.values() {
+                            if let Some(active) = &sess.active_prompt {
+                                in_flight_prompt_seqs.insert(active.seq);
+                            }
+                        }
                     }
                 }
             }

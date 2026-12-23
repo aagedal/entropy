@@ -5150,6 +5150,7 @@ impl AppState {
                 if was_default {
                     global.profile = Some(name.clone());
                 }
+                rewrite_profile_references(global, orig, &name);
             }
             global.upsert_profile(name.clone(), profile.clone());
         })?;
@@ -5189,6 +5190,7 @@ impl AppState {
             if was_default {
                 self.config.profile = Some(name.clone());
             }
+            rewrite_profile_references(&mut self.config, orig, &name);
             if self.connection.profile.as_deref() == Some(orig) {
                 self.connection.profile = Some(name.clone());
             }
@@ -6253,6 +6255,21 @@ fn update_streaming_field(buf: &mut String, rev: &mut u64, epoch: &mut u64, next
     *buf = next;
     *epoch = epoch.wrapping_add(1);
     *rev = rev.wrapping_add(1);
+}
+
+fn rewrite_profile_references(cfg: &mut EntropyConfig, old_name: &str, new_name: &str) {
+    if cfg.modes.plan_profile.as_deref() == Some(old_name) {
+        cfg.modes.plan_profile = Some(new_name.to_string());
+    }
+    if cfg.modes.build_profile.as_deref() == Some(old_name) {
+        cfg.modes.build_profile = Some(new_name.to_string());
+    }
+    if cfg.subagent.profile.as_deref() == Some(old_name) {
+        cfg.subagent.profile = Some(new_name.to_string());
+    }
+    if cfg.oracle.profile.as_deref() == Some(old_name) {
+        cfg.oracle.profile = Some(new_name.to_string());
+    }
 }
 
 pub fn truncate_inline(s: &str, max_cols: usize) -> String {
