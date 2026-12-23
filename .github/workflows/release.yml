@@ -81,7 +81,7 @@ jobs:
           cp "target/${TARGET}/release/entropy" "dist/${PKG}/entropy"
           cp README.md LICENSE "dist/${PKG}/"
           chmod +x "dist/${PKG}/entropy"
-          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           PKG="${PKG}" python -c '
           import hashlib, os, pathlib
           pkg_name = os.environ["PKG"]
@@ -140,7 +140,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          cat dist/*.sha256 | sort -k2 > dist/SHA256SUMS.txt
+          cat dist/*.sha256 | LC_ALL=C sort -k2 > dist/SHA256SUMS.txt
           python3 packaging/homebrew/render_formula.py \
             --tag "${TAG}" \
             --repo "${GITHUB_REPOSITORY}" \

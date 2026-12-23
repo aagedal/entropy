@@ -615,9 +615,12 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
             out_headers["Host"] = state.parsed.netloc
             out_headers["Accept-Encoding"] = "identity"
             if state.upstream_api_key:
-                out_headers["Authorization"] = f"Bearer {state.upstream_api_key}"
-                if protocol == "anthropic-messages":
+                if "anthropic.com" in state.upstream_url.lower():
                     out_headers["x-api-key"] = state.upstream_api_key
+                else:
+                    out_headers["Authorization"] = f"Bearer {state.upstream_api_key}"
+                    if protocol == "anthropic-messages":
+                        out_headers["x-api-key"] = state.upstream_api_key
             if method == "POST":
                 out_headers["Content-Length"] = str(len(forward_body))
 

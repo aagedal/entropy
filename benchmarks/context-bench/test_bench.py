@@ -19,6 +19,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import charts
 import proxy
 import run_bench
 
@@ -613,12 +614,16 @@ class ContextBenchTests(unittest.TestCase):
             rst_port = rst_sock.getsockname()[1]
 
             def accept_and_reset() -> None:
+                c = None
                 try:
                     c, _ = rst_sock.accept()
-                    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-                    c.close()
+                    linger_fmt = "HH" if sys.platform == "win32" else "ii"
+                    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(linger_fmt, 1, 0))
                 except OSError:
                     pass
+                finally:
+                    if c is not None:
+                        c.close()
 
             t = threading.Thread(target=accept_and_reset, daemon=True)
             t.start()
@@ -1706,6 +1711,143 @@ class ContextBenchTests(unittest.TestCase):
         self.assertEqual(row["exit_error"], oc_err)
         md = run_bench.render_markdown_report([row])
         self.assertIn("FAIL [harness-err] (Error: Cancelled a request for input this run cannot answer: Web Search)", md)
+
+    def test_catastrophic_failure_baseline_scenario_fallback_env_isolation_and_charts(self) -> None:
+        # 1. Verified-passing row is never simultaneously counted as a catastrophic failure.
+        verified_pass_nonzero = {
+            "scenario": "S4-multi-turn-fix",
+            "harness": "entropy",
+            "model": "qwen3",
+            "steps": 4,
+            "exit_code": 1,
+            "verified": True,
+            "cumulative_prompt_tokens": 1000,
+            "cumulative_completion_tokens": 100,
+        }
+        self.assertTrue(run_bench.row_passed(verified_pass_nonzero))
+        self.assertFalse(run_bench.row_is_catastrophic_failure(verified_pass_nonzero))
+
+        # 2. Cross-harness baseline comparison matches scenarios before falling back to all rows.
+        baseline = [
+            {
+                "scenario": "S1",
+                "harness": "entropy",
+                "model": "m",
+                "steps": 2,
+                "exit_code": 0,
+                "verified": True,
+                "cumulative_prompt_tokens": 1000,
+                "cumulative_completion_tokens": 100,
+            },
+            {
+                "scenario": "S2",
+                "harness": "entropy",
+                "model": "m",
+                "steps": 2,
+                "exit_code": 1,
+                "verified": False,
+                "cumulative_prompt_tokens": 1000,
+                "cumulative_completion_tokens": 100,
+            },
+        ]
+        challenger = [
+            {
+                "scenario": "S1",
+                "harness": "entropy-minimal",
+                "model": "m",
+                "steps": 2,
+                "exit_code": 0,
+                "verified": True,
+                "cumulative_prompt_tokens": 1000,
+                "cumulative_completion_tokens": 100,
+            }
+        ]
+        cmp = run_bench.compare_against_baseline(challenger, baseline)
+        self.assertEqual(cmp["baseline"]["trials"], 1)
+        self.assertEqual(cmp["baseline"]["passed"], 1)
+        self.assertEqual(cmp["verdict"], "noise")
+
+        # 3. `build_harness_command` strips ambient ENTROPY_* overrides and pins `--edit-mode replace`.
+        old_wire = os.environ.get("ENTROPY_WIRE")
+        os.environ["ENTROPY_WIRE"] = "anthropic-messages"
+        try:
+            cmd, env = run_bench.build_harness_command(
+                harness="entropy",
+                proxy_url="http://127.0.0.1:9999",
+                upstream="http://127.0.0.1:8080/v1",
+                model="qwen3",
+                prompt="hi",
+                repo=Path("."),
+                entropy_bin="entropy",
+            )
+            self.assertNotIn("ENTROPY_WIRE", env)
+            self.assertIn("--edit-mode", cmd)
+            self.assertEqual(cmd[cmd.index("--edit-mode") + 1], "replace")
+        finally:
+            if old_wire is None:
+                os.environ.pop("ENTROPY_WIRE", None)
+            else:
+                os.environ["ENTROPY_WIRE"] = old_wire
+
+        # 4. Multi-trial markdown tables escape pipes in harness/model/scenario cells.
+        pipe_rows = [
+            {
+                "scenario": "S1|A",
+                "harness": "ent|1",
+                "model": "qwen|3",
+                "source": "live",
+                "steps": 2,
+                "step0_prompt_tokens": 500,
+                "peak_prompt_tokens": 600,
+                "cumulative_prompt_tokens": 1100,
+                "cumulative_completion_tokens": 100,
+                "tool_count": 1,
+                "tools_chars": 100,
+                "cache_hit_pct": 50.0,
+                "elapsed_s": 1.0,
+                "exit_code": 0,
+                "verified": True,
+                "trial": t,
+            }
+            for t in (1, 2)
+        ]
+        md = run_bench.render_markdown_report(pipe_rows)
+        self.assertIn(r"| S1\|A | **ent\|1** | `qwen\|3` |", md)
+        self.assertIn(r"| **ent\|1** | `qwen\|3` |", md)
+
+        # 5. Multi-model charts disambiguate same harness across models and widen SVG labels.
+        multi_rows = []
+        for model in ("qwen3-9b", "gemma4-27b"):
+            for t in (1, 2):
+                multi_rows.append(
+                    {
+                        "scenario": "S1",
+                        "harness": "entropy-hashline",
+                        "model": model,
+                        "source": "live",
+                        "steps": 2,
+                        "step0_prompt_tokens": 500,
+                        "peak_prompt_tokens": 600,
+                        "cumulative_prompt_tokens": 1100,
+                        "cumulative_completion_tokens": 100,
+                        "tool_count": 1,
+                        "tools_chars": 100,
+                        "cache_hit_pct": 50.0,
+                        "elapsed_s": 1.5,
+                        "exit_code": 0,
+                        "verified": True,
+                        "trial": t,
+                    }
+                )
+        agg = run_bench.aggregate_trials(multi_rows)
+        h_agg = run_bench.aggregate_by_harness(multi_rows)
+        ascii_md = charts.render_ascii_range_charts(agg, h_agg)
+        self.assertIn("entropy-hashline [qwen3-9b]", ascii_md)
+        self.assertIn("entropy-hashline [gemma4-27b]", ascii_md)
+        svg = charts.render_svg_report(agg, h_agg)
+        self.assertIn("entropy-hashline [qwen3-9b]", svg)
+        html_doc = charts.render_html_report(agg, h_agg, svg)
+        self.assertIn("entropy-hashline [gemma4-27b]", html_doc)
 
 
 if __name__ == "__main__":

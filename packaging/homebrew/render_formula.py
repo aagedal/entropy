@@ -23,12 +23,19 @@ def parse_checksums(text: str) -> dict[str, str]:
         line = raw_line.strip()
         if not line:
             continue
-        parts = line.split()
-        if len(parts) < 2:
+        parts = line.split(maxsplit=1)
+        if len(parts) != 2:
             raise ValueError(f"Malformed checksum line: {raw_line!r}")
-        digest, filename = parts[0].lower(), parts[-1].lstrip("*")
+        digest = parts[0].lower()
+        filename = parts[1].strip().lstrip("*")
+        while filename.startswith("./"):
+            filename = filename[2:]
+        if not filename:
+            raise ValueError(f"Missing filename in checksum line: {raw_line!r}")
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise ValueError(f"Invalid SHA256 digest {digest!r} for {filename}")
+        if filename in out and out[filename] != digest:
+            raise ValueError(f"Conflicting SHA256 digests for {filename}")
         out[filename] = digest
     return out
 
@@ -36,9 +43,14 @@ def parse_checksums(text: str) -> dict[str, str]:
 def render_formula(tag: str, repo: str, checksums: dict[str, str]) -> str:
     """Renders a Homebrew `Entropy` formula targeting macOS (arm64/x64) and Linux (arm64/x64)."""
     clean_tag = tag.strip()
-    version = clean_tag.lstrip("v")
-    if not version:
+    if not re.fullmatch(r"[vV]?[0-9A-Za-z._+-]+", clean_tag):
         raise ValueError(f"Invalid release tag: {tag!r}")
+    version = clean_tag[1:] if clean_tag[:1] in ("v", "V") else clean_tag
+    if not version or not version[0].isdigit():
+        raise ValueError(f"Invalid release tag version: {tag!r}")
+    clean_repo = repo.strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", clean_repo):
+        raise ValueError(f"Invalid GitHub repository slug: {repo!r}")
 
     def sha_for(target: str) -> str:
         archive = f"entropy-{clean_tag}-{target}.tar.gz"
@@ -46,7 +58,7 @@ def render_formula(tag: str, repo: str, checksums: dict[str, str]) -> str:
             raise KeyError(f"Missing checksum for {archive}")
         return checksums[archive]
 
-    base = f"https://github.com/{repo}/releases/download/{clean_tag}"
+    base = f"https://github.com/{clean_repo}/releases/download/{clean_tag}"
     arm_mac = sha_for("aarch64-apple-darwin")
     x64_mac = sha_for("x86_64-apple-darwin")
     arm_linux = sha_for("aarch64-unknown-linux-gnu")
@@ -54,7 +66,7 @@ def render_formula(tag: str, repo: str, checksums: dict[str, str]) -> str:
 
     return f'''class Entropy < Formula
   desc "Lean, local-model-first coding agent harness and terminal UI"
-  homepage "https://github.com/{repo}"
+  homepage "https://github.com/{clean_repo}"
   version "{version}"
   license "MIT"
 
@@ -72,7 +84,7 @@ def render_formula(tag: str, repo: str, checksums: dict[str, str]) -> str:
     if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?
       url "{base}/entropy-{clean_tag}-aarch64-unknown-linux-gnu.tar.gz"
       sha256 "{arm_linux}"
-    else
+    elsif Hardware::CPU.intel? && Hardware::CPU.is_64_bit?
       url "{base}/entropy-{clean_tag}-x86_64-unknown-linux-gnu.tar.gz"
       sha256 "{x64_linux}"
     end
@@ -111,6 +123,35 @@ def run_self_test() -> int:
     assert 'sha256 "' + ("4" * 64) + '"' in formula
     assert 'quiet_system "#{bin}/entropy", "--version"' in formula
     assert 'assert_match version.to_s, shell_output("#{bin}/entropy --version")' in formula
+    assert "elsif Hardware::CPU.intel? && Hardware::CPU.is_64_bit?" in formula
+
+    # `./` prefix from `sha256sum ./file` is normalized cleanly.
+    prefixed = f"{'a' * 64}  *./entropy-v0.4.0-aarch64-apple-darwin.tar.gz\n"
+    assert parse_checksums(prefixed) == {"entropy-v0.4.0-aarch64-apple-darwin.tar.gz": "a" * 64}
+
+    # Conflicting duplicate checksums and invalid tags/repos fail loudly.
+    for bad_input in (
+        f"{'a' * 64}  foo.tar.gz\n{'b' * 64}  foo.tar.gz\n",
+    ):
+        try:
+            parse_checksums(bad_input)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("expected ValueError for conflicting duplicate checksum")
+
+    for bad_tag, bad_repo in (
+        ("vv0.4.0", "aagedal/entropy"),
+        ('v0.4.0"#{evil}', "aagedal/entropy"),
+        ("v0.4.0", "aagedal/entropy#bad"),
+    ):
+        try:
+            render_formula(bad_tag, bad_repo, parsed)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for {(bad_tag, bad_repo)!r}")
+
     print("render_formula self-test passed.")
     return 0
 

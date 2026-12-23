@@ -176,6 +176,10 @@
     "permissions": {
       "type": "object",
       "additionalProperties": false,
+      "allOf": [
+        { "not": { "required": ["allow", "allow_commands"] } },
+        { "not": { "required": ["deny", "deny_commands"] } }
+      ],
       "properties": {
         "allow_commands": { "type": "array", "items": { "type": "string" } },
         "allow": { "type": "array", "items": { "type": "string" } },
