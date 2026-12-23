@@ -1660,7 +1660,21 @@ async fn run_bounded_tar_cmd(
 ) -> anyhow::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>, bool)> {
     use tokio::io::AsyncReadExt as _;
 
-    let mut cmd = tokio::process::Command::new("tar");
+    #[cfg(windows)]
+    let tar_bin: std::ffi::OsString = {
+        let sys_tar = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join(r"System32\tar.exe");
+        if sys_tar.is_file() {
+            sys_tar.into_os_string()
+        } else {
+            std::ffi::OsString::from("tar")
+        }
+    };
+    #[cfg(not(windows))]
+    let tar_bin = "tar";
+    let mut cmd = tokio::process::Command::new(tar_bin);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
