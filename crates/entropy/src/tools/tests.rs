@@ -1456,6 +1456,51 @@ fn noninteractive_env_defaults_apply_without_clobbering_explicit_overrides() {
     }
 }
 
+#[test]
+fn noninteractive_git_ssh_env_sets_batch_mode_without_clobbering_explicit_override() {
+    let mut cmd = std::process::Command::new("git");
+    cmd.env("GIT_SSH_COMMAND", "ssh -i ~/.ssh/custom_key");
+    super::apply_noninteractive_git_ssh_env(&mut cmd);
+
+    let envs: std::collections::HashMap<String, Option<String>> = cmd
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|val| val.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        envs.get("GIT_SSH_COMMAND").and_then(|v| v.as_deref()),
+        Some("ssh -i ~/.ssh/custom_key")
+    );
+    if std::env::var_os("SSH_ASKPASS_REQUIRE").is_none() {
+        assert_eq!(
+            envs.get("SSH_ASKPASS_REQUIRE").and_then(|v| v.as_deref()),
+            Some("never")
+        );
+    }
+
+    let mut plain = std::process::Command::new("git");
+    super::apply_noninteractive_git_ssh_env(&mut plain);
+    let plain_envs: std::collections::HashMap<String, Option<String>> = plain
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|val| val.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        assert_eq!(
+            plain_envs.get("GIT_SSH_COMMAND").and_then(|v| v.as_deref()),
+            Some("ssh -o BatchMode=yes")
+        );
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn local_shell_runner_exports_noninteractive_defaults() {

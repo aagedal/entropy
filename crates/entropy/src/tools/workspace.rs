@@ -4188,9 +4188,15 @@ impl GitBashSnapshot {
 }
 
 fn find_enclosing_git_root(start: &Path) -> Option<PathBuf> {
+    if crate::checkpoint::is_unsafe_git_snapshot_dir(start) {
+        return None;
+    }
     let mut cur = crate::fs_util::strip_windows_verbatim_prefix(std::fs::canonicalize(start).ok()?);
     loop {
         if cur.join(".git").exists() {
+            if crate::checkpoint::is_unsafe_git_snapshot_dir(&cur) {
+                return None;
+            }
             return Some(cur);
         }
         if !cur.pop() {

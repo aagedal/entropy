@@ -16,7 +16,7 @@ mod tests;
 
 pub use compact_output::{clean_ansi_and_cr, compact_command_output};
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
-pub(crate) use process::apply_noninteractive_env;
+pub(crate) use process::{apply_noninteractive_env, apply_noninteractive_git_ssh_env};
 pub(crate) use process::interpolate_shell_template;
 #[cfg(unix)]
 pub(crate) use process::shell_single_quote;

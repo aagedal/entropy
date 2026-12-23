@@ -1381,6 +1381,7 @@ pub(crate) fn apply_hardened_git_config(cmd: &mut std::process::Command) {
     .env("GIT_CONFIG_NOSYSTEM", "1")
     .env("GIT_ATTR_NOSYSTEM", "1")
     .env_remove("OSC7577_TOKEN");
+    crate::tools::apply_noninteractive_git_ssh_env(cmd);
     crate::secrets::strip_provider_env(cmd, &[]);
 }
 
@@ -1390,6 +1391,7 @@ fn apply_user_git_env(cmd: &mut std::process::Command) {
     cmd.args(["-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove("OSC7577_TOKEN");
+    crate::tools::apply_noninteractive_git_ssh_env(cmd);
     crate::secrets::strip_provider_env(cmd, &[]);
 }
 
