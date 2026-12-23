@@ -30,8 +30,12 @@ pub fn is_safe_git_ref(raw: &str) -> bool {
 }
 
 fn run_bounded_git_cmd(workspace_root: &Path, args: &[&str]) -> Option<String> {
+    let filter_args = crate::checkpoint::collect_git_filter_override_args(workspace_root).ok()?;
     let mut cmd = std::process::Command::new("git");
     crate::git::apply_hardened_git_config(&mut cmd);
+    if !filter_args.is_empty() {
+        cmd.args(&filter_args);
+    }
     cmd.args(args)
         .current_dir(workspace_root)
         .stdin(std::process::Stdio::null())

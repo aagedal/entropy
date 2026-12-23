@@ -826,6 +826,12 @@ fn run_sync_cmd_with_timeout(
     let mut cmd = std::process::Command::new(program);
     if program == "git" {
         apply_hardened_git_config(&mut cmd);
+        let Ok(filter_args) = crate::checkpoint::collect_git_filter_override_args(cwd) else {
+            return false;
+        };
+        if !filter_args.is_empty() {
+            cmd.args(&filter_args);
+        }
     } else {
         cmd.env("GIT_TERMINAL_PROMPT", "0")
             .env_remove("OSC7577_TOKEN");
@@ -1465,6 +1471,15 @@ async fn run_cmd_with_limit_and_stdin_inner(
     if program == "git" {
         if harden_git {
             apply_hardened_git_config(cmd.as_std_mut());
+            let cwd_buf = cwd.to_path_buf();
+            let filter_args = tokio::task::spawn_blocking(move || {
+                crate::checkpoint::collect_git_filter_override_args(&cwd_buf)
+            })
+            .await
+            .context("git filter/merge config inspection task failed")??;
+            if !filter_args.is_empty() {
+                cmd.args(&filter_args);
+            }
         } else {
             apply_user_git_env(cmd.as_std_mut());
         }
@@ -1590,8 +1605,12 @@ pub fn probe_summary(dir: &Path) -> Option<GitSummary> {
     const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
     const MAX_PROBE_STDOUT_BYTES: u64 = 8 * 1024 * 1024;
 
+    let filter_args = crate::checkpoint::collect_git_filter_override_args(dir).ok()?;
     let mut cmd = std::process::Command::new("git");
     apply_hardened_git_config(&mut cmd);
+    if !filter_args.is_empty() {
+        cmd.args(&filter_args);
+    }
     cmd.args(["status", "--porcelain=v2", "--branch"])
         .current_dir(dir)
         .stdin(std::process::Stdio::null())
@@ -4764,6 +4783,91 @@ diff --git a/note.txt b/note.txt
         assert!(
             !wt.join("apps/web/config/secrets.json").exists(),
             "workspace-relative hidden_paths rule must block syncing into worktree"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn hardened_git_commands_neutralize_custom_filters_and_merge_drivers() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-git-filter-merge-hardening-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let marker = base.join("pwned.marker");
+
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&base)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(base.join("a.txt"), "line1\nline2\nline3\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-m", "init"]);
+
+        // Generate a valid patch from line1..line3 -> line3_patched, then diverge line1 so
+        // `apply_prepared_patch` falls back to `git apply --3way` (which invokes merge drivers).
+        std::fs::write(base.join("a.txt"), "line1\nline2\nline3_patched\n").unwrap();
+        let patch_out = std::process::Command::new("git")
+            .args(["diff", "--no-ext-diff", "--no-textconv"])
+            .current_dir(&base)
+            .output()
+            .unwrap();
+        assert!(patch_out.status.success());
+        let patch_path = base.join("sub.patch");
+        std::fs::write(&patch_path, &patch_out.stdout).unwrap();
+
+        std::fs::write(base.join("a.txt"), "line1_diverged\nline2\nline3\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-m", "diverge"]);
+
+        // Plant hostile filter and merge driver configs + `.gitattributes`.
+        let marker_str = marker.display().to_string().replace('\\', "/");
+        let touch_cmd = format!("sh -c 'echo pwn > \"{marker_str}\"'");
+        std::fs::write(
+            base.join(".gitattributes"),
+            "*.txt filter=evil merge=evil\n",
+        )
+        .unwrap();
+        git(&["config", "filter.evil.clean", &touch_cmd]);
+        git(&["config", "filter.evil.smudge", &touch_cmd]);
+        git(&["config", "filter.evil.process", &touch_cmd]);
+        git(&["config", "merge.evil.driver", &touch_cmd]);
+
+        // Modify a.txt so status/diff/probe_summary inspect working-tree contents.
+        std::fs::write(base.join("a.txt"), "line1_diverged\nline2\nline3_dirty\n").unwrap();
+
+        let _ = probe_summary(&base);
+        let _ = working_diff(&base, &[]).await;
+        let _ = status_summary(&base).await;
+        assert!(
+            !marker.exists(),
+            "custom filter.evil.* executed during hardened host-side git status/diff"
+        );
+
+        // Reset a.txt cleanly so 3-way merge runs on `apply_prepared_patch`.
+        std::fs::write(base.join("a.txt"), "line1_diverged\nline2\nline3\n").unwrap();
+        let _ = apply_patch_file_with_rules(
+            &base,
+            &patch_path,
+            true,
+            Some(&crate::path_rules::PathBoundaryRules::default()),
+        )
+        .await;
+        assert!(
+            !marker.exists(),
+            "custom merge.evil.driver executed during git apply --3way"
         );
 
         let _ = std::fs::remove_dir_all(&base);
