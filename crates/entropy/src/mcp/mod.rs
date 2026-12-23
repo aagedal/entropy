@@ -1306,7 +1306,7 @@ impl HttpMcpClient {
             &self.http,
             &self.url,
             &store_path,
-            force_refresh,
+            force_refresh && failed_token.is_some(),
             failed_token,
             OAUTH_EXPIRY_SKEW.as_secs(),
         )
@@ -2649,6 +2649,13 @@ impl McpHttpPool {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct RecoveredServerData {
+    tools: Vec<McpToolInfo>,
+    resources: Vec<McpResourceInfo>,
+    prompts: Vec<McpPromptInfo>,
+}
+
 /// Manages a set of connected stdio and Streamable HTTP MCP servers and exposes their tools,
 /// resources, and prompts via [`ToolProvider`] and direct API methods.
 pub struct McpManager {
@@ -2659,11 +2666,11 @@ pub struct McpManager {
     cwd: PathBuf,
     cache_path: Option<PathBuf>,
     tools: Vec<McpToolInfo>,
-    /// Dynamically recovered tools (keyed by server name) from HTTP MCP servers that failed
-    /// transiently at startup and succeeded on a subsequent `mcp_discover` / `mcp_call` retry.
-    /// Replaces any stale startup-cached tools for those servers and keeps `live_statuses()`,
-    /// `tool_count()`, and `definitions()` accurate.
-    recovered_servers: std::sync::RwLock<HashMap<String, Vec<McpToolInfo>>>,
+    /// Dynamically recovered tools, resources, and prompts (keyed by server name) from HTTP MCP
+    /// servers that failed transiently at startup and succeeded on a subsequent recovery retry.
+    /// Replaces any stale startup-cached entries for those servers and keeps `live_statuses()`,
+    /// `tool_count()`, `definitions()`, `handles()`, and resource/prompt lookups accurate.
+    recovered_servers: std::sync::RwLock<HashMap<String, RecoveredServerData>>,
     resources: Vec<McpResourceInfo>,
     prompts: Vec<McpPromptInfo>,
     statuses: Vec<McpServerStatus>,
@@ -3046,11 +3053,13 @@ impl McpManager {
         self.statuses
             .iter()
             .map(|status| {
-                if let Some(rec_tools) = recovered.get(&status.name) {
+                if let Some(rec) = recovered.get(&status.name) {
                     let mut updated = status.clone();
                     updated.connected = true;
                     updated.error = None;
-                    updated.tools = rec_tools.iter().map(|t| t.qualified_name.clone()).collect();
+                    updated.tools = rec.tools.iter().map(|t| t.qualified_name.clone()).collect();
+                    updated.resources = rec.resources.len();
+                    updated.prompts = rec.prompts.len();
                     updated
                 } else {
                     status.clone()
@@ -3080,8 +3089,8 @@ impl McpManager {
             .cloned()
             .collect();
         for status in &self.statuses {
-            if let Some(rec_tools) = recovered.get(&status.name) {
-                out.extend(rec_tools.iter().cloned());
+            if let Some(rec) = recovered.get(&status.name) {
+                out.extend(rec.tools.iter().cloned());
             }
         }
         out
@@ -3100,7 +3109,7 @@ impl McpManager {
             .iter()
             .filter(|t| !recovered.contains_key(&t.server))
             .count();
-        let rec_count: usize = recovered.values().map(Vec::len).sum();
+        let rec_count: usize = recovered.values().map(|r| r.tools.len()).sum();
         base_count + rec_count
     }
 
@@ -3108,8 +3117,86 @@ impl McpManager {
         &self.resources
     }
 
+    fn merged_resources(&self) -> Vec<McpResourceInfo> {
+        let recovered = self
+            .recovered_servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if recovered.is_empty() {
+            return self.resources.clone();
+        }
+        let mut out: Vec<McpResourceInfo> = self
+            .resources
+            .iter()
+            .filter(|r| !recovered.contains_key(&r.server))
+            .cloned()
+            .collect();
+        for status in &self.statuses {
+            if let Some(rec) = recovered.get(&status.name) {
+                out.extend(rec.resources.iter().cloned());
+            }
+        }
+        out
+    }
+
+    fn resource_count(&self) -> usize {
+        let recovered = self
+            .recovered_servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if recovered.is_empty() {
+            return self.resources.len();
+        }
+        let base = self
+            .resources
+            .iter()
+            .filter(|r| !recovered.contains_key(&r.server))
+            .count();
+        let rec: usize = recovered.values().map(|r| r.resources.len()).sum();
+        base + rec
+    }
+
     pub fn prompts(&self) -> &[McpPromptInfo] {
         &self.prompts
+    }
+
+    fn merged_prompts(&self) -> Vec<McpPromptInfo> {
+        let recovered = self
+            .recovered_servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if recovered.is_empty() {
+            return self.prompts.clone();
+        }
+        let mut out: Vec<McpPromptInfo> = self
+            .prompts
+            .iter()
+            .filter(|p| !recovered.contains_key(&p.server))
+            .cloned()
+            .collect();
+        for status in &self.statuses {
+            if let Some(rec) = recovered.get(&status.name) {
+                out.extend(rec.prompts.iter().cloned());
+            }
+        }
+        out
+    }
+
+    fn prompt_count(&self) -> usize {
+        let recovered = self
+            .recovered_servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if recovered.is_empty() {
+            return self.prompts.len();
+        }
+        let base = self
+            .prompts
+            .iter()
+            .filter(|p| !recovered.contains_key(&p.server))
+            .count();
+        let rec: usize = recovered.values().map(|r| r.prompts.len()).sum();
+        base + rec
     }
 
     /// Reads an MCP resource (`resources/read`) from `server` (or infers the server if `uri` is unique).
@@ -3135,8 +3222,8 @@ impl McpManager {
         if let Some(s) = server.map(str::trim).filter(|s| !s.is_empty()) {
             return Ok(s.to_string());
         }
-        let matches: Vec<&str> = self
-            .resources
+        let all = self.merged_resources();
+        let matches: Vec<&str> = all
             .iter()
             .filter(|r| r.uri == uri)
             .map(|r| r.server.as_str())
@@ -3155,8 +3242,8 @@ impl McpManager {
         if let Some(s) = server.map(str::trim).filter(|s| !s.is_empty()) {
             return Ok(s.to_string());
         }
-        let matches: Vec<&str> = self
-            .prompts
+        let all = self.merged_prompts();
+        let matches: Vec<&str> = all
             .iter()
             .filter(|p| p.name == name)
             .map(|p| p.server.as_str())
@@ -3182,8 +3269,8 @@ impl McpManager {
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
-        let matched: Vec<&McpResourceInfo> = self
-            .resources
+        let all_resources = self.merged_resources();
+        let matched: Vec<&McpResourceInfo> = all_resources
             .iter()
             .filter(|r| {
                 if let Some(sf) = &server_filter
@@ -3200,9 +3287,9 @@ impl McpManager {
             })
             .collect();
         if matched.is_empty() {
-            return format!("No MCP resources matched (total: {}).", self.resources.len());
+            return format!("No MCP resources matched (total: {}).", all_resources.len());
         }
-        let mut out = format!("MCP resources ({}/{}):\n", matched.len(), self.resources.len());
+        let mut out = format!("MCP resources ({}/{}):\n", matched.len(), all_resources.len());
         for r in matched.iter().take(40) {
             let mime = r
                 .mime_type
@@ -3230,8 +3317,8 @@ impl McpManager {
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
-        let matched: Vec<&McpPromptInfo> = self
-            .prompts
+        let all_prompts = self.merged_prompts();
+        let matched: Vec<&McpPromptInfo> = all_prompts
             .iter()
             .filter(|p| {
                 if let Some(sf) = &server_filter
@@ -3247,9 +3334,9 @@ impl McpManager {
             })
             .collect();
         if matched.is_empty() {
-            return format!("No MCP prompts matched (total: {}).", self.prompts.len());
+            return format!("No MCP prompts matched (total: {}).", all_prompts.len());
         }
-        let mut out = format!("MCP prompts ({}/{}):\n", matched.len(), self.prompts.len());
+        let mut out = format!("MCP prompts ({}/{}):\n", matched.len(), all_prompts.len());
         for p in matched.iter().take(40) {
             let arg_list = if p.arguments.is_empty() {
                 String::new()
@@ -3332,8 +3419,36 @@ impl McpManager {
                 let client = self.ensure_client(&name).await.ok()?;
                 *tried_client_ref.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Arc::clone(&client));
-                match client.list_tools(&name).await {
-                    Ok(tools) => Some(tools),
+                let caps = client.capabilities().await;
+                let tools_fut = async {
+                    if caps.tools {
+                        client.list_tools(&name).await
+                    } else {
+                        Ok(Vec::new())
+                    }
+                };
+                let resources_fut = async {
+                    if caps.resources {
+                        client.list_resources(&name).await.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let prompts_fut = async {
+                    if caps.prompts {
+                        client.list_prompts(&name).await.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let (tools_res, server_resources, server_prompts) =
+                    tokio::join!(tools_fut, resources_fut, prompts_fut);
+                match tools_res {
+                    Ok(tools) => Some(RecoveredServerData {
+                        tools,
+                        resources: server_resources,
+                        prompts: server_prompts,
+                    }),
                     Err(_) => {
                         // Evict only the specific unhealthy client instance so a concurrent retry
                         // that succeeded and installed a healthy client is never evicted.
@@ -3353,7 +3468,7 @@ impl McpManager {
                 }
             };
             match tokio::time::timeout(Duration::from_secs(5), fut).await {
-                Ok(Some(tools)) => Some((name, remote_url, tools)),
+                Ok(Some(rec)) => Some((name, remote_url, rec)),
                 Ok(None) => None,
                 Err(_) => {
                     // Timeout after `ensure_client` inserted a client would otherwise lock out
@@ -3380,7 +3495,7 @@ impl McpManager {
                 }
             }
         });
-        let mut recovered_batch: Vec<(String, Option<String>, Vec<McpToolInfo>)> =
+        let mut recovered_batch: Vec<(String, Option<String>, RecoveredServerData)> =
             futures_util::future::join_all(futs)
                 .await
                 .into_iter()
@@ -3409,18 +3524,18 @@ impl McpManager {
                 })
                 .map(|t| t.qualified_name.clone())
                 .collect();
-            for (srv, existing_tools) in guard.iter() {
+            for (srv, existing) in guard.iter() {
                 if !batch_servers.contains(srv.as_str()) {
-                    for t in existing_tools {
+                    for t in &existing.tools {
                         used_tool_names.insert(t.qualified_name.clone());
                     }
                 }
             }
-            for (name, remote_url, mut server_tools) in recovered_batch {
+            for (name, remote_url, mut rec) in recovered_batch {
                 if let Some(url) = remote_url {
-                    cache_updates.push((name.clone(), url, server_tools.clone()));
+                    cache_updates.push((name.clone(), url, rec.tools.clone()));
                 }
-                for tool in &mut server_tools {
+                for tool in &mut rec.tools {
                     if !used_tool_names.insert(tool.qualified_name.clone()) {
                         let base = tool.qualified_name.clone();
                         let mut suffix = 2usize;
@@ -3430,7 +3545,7 @@ impl McpManager {
                         tool.qualified_name = format!("{base}_{suffix}");
                     }
                 }
-                guard.insert(name, server_tools);
+                guard.insert(name, rec);
             }
         }
 
@@ -3735,12 +3850,13 @@ impl ToolProvider for McpManager {
         };
 
         // Zero-bloat: only expose `mcp_resource` / `mcp_prompt` when connected servers actually provide them.
-        if !self.resources.is_empty() {
+        let resource_count = self.resource_count();
+        if resource_count > 0 {
             defs.push(json!({
                 "type": "function",
                 "function": {
                     "name": "mcp_resource",
-                    "description": format!("List or read {} MCP resource(s).", self.resources.len()),
+                    "description": format!("List or read {resource_count} MCP resource(s)."),
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -3753,12 +3869,13 @@ impl ToolProvider for McpManager {
                 }
             }));
         }
-        if !self.prompts.is_empty() {
+        let prompt_count = self.prompt_count();
+        if prompt_count > 0 {
             defs.push(json!({
                 "type": "function",
                 "function": {
                     "name": "mcp_prompt",
-                    "description": format!("List or fetch {} MCP prompt template(s).", self.prompts.len()),
+                    "description": format!("List or fetch {prompt_count} MCP prompt template(s)."),
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -3777,8 +3894,8 @@ impl ToolProvider for McpManager {
 
     fn handles(&self, name: &str) -> bool {
         (self.is_lazy() && matches!(name, "mcp_discover" | "mcp_call"))
-            || (!self.resources.is_empty() && name == "mcp_resource")
-            || (!self.prompts.is_empty() && name == "mcp_prompt")
+            || (self.resource_count() > 0 && name == "mcp_resource")
+            || (self.prompt_count() > 0 && name == "mcp_prompt")
             || self.resolve_direct_tool(name).is_some()
     }
 

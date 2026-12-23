@@ -2162,8 +2162,8 @@ pub fn preview_edit_or_write_with_rules(
                 if is_hashline_batch {
                     let specs: Vec<HashlineEditSpec> = edits_arr
                         .iter()
-                        .filter_map(|item| serde_json::from_value(item.clone()).ok())
-                        .collect();
+                        .map(|item| serde_json::from_value(item.clone()).ok())
+                        .collect::<Option<Vec<_>>>()?;
                     if specs.is_empty() {
                         return None;
                     }
@@ -2188,7 +2188,7 @@ pub fn preview_edit_or_write_with_rules(
                 }
                 let specs: Vec<EditSpec> = edits_arr
                     .iter()
-                    .filter_map(|item| {
+                    .map(|item| {
                         Some(EditSpec {
                             old_string: item.get("old_string")?.as_str()?.to_string(),
                             new_string: item.get("new_string")?.as_str()?.to_string(),
@@ -2198,7 +2198,7 @@ pub fn preview_edit_or_write_with_rules(
                                 .unwrap_or(false),
                         })
                     })
-                    .collect();
+                    .collect::<Option<Vec<_>>>()?;
                 if specs.is_empty() {
                     return None;
                 }
@@ -3050,5 +3050,62 @@ mod tests {
             pure_delete.contains("@@ -3,1 +2,0 @@"),
             "expected @@ -3,1 +2,0 @@, got:\n{pure_delete}"
         );
+    }
+
+    #[test]
+    fn preview_edit_fails_closed_when_edits_array_contains_malformed_hunk() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-preview-malformed-hunk-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("a.txt"), "hello\nworld\n").unwrap();
+        let mut virtual_files = std::collections::HashMap::new();
+
+        // Replace-mode batch with one valid hunk and one malformed hunk (missing `new_string`)
+        // must fail closed (`None`) and leave `virtual_files` untouched.
+        assert!(
+            preview_edit_or_write(
+                &base,
+                "edit",
+                &serde_json::json!({
+                    "path": "a.txt",
+                    "edits": [
+                        { "old_string": "hello", "new_string": "hi" },
+                        { "old_string": "world" }
+                    ]
+                }),
+                MAX_PREVIEW_FILE_BYTES,
+                Some(&mut virtual_files),
+            )
+            .is_none()
+        );
+        assert!(virtual_files.is_empty());
+
+        // Hashline batch with one valid hunk and one malformed hunk must also fail closed.
+        let r1 = format!("1:{}", line_content_hash_raw("hello"));
+        assert!(
+            preview_edit_or_write(
+                &base,
+                "edit",
+                &serde_json::json!({
+                    "path": "a.txt",
+                    "edits": [
+                        { "start_ref": r1, "new_string": "hi" },
+                        { "bad_field": 123 }
+                    ]
+                }),
+                MAX_PREVIEW_FILE_BYTES,
+                Some(&mut virtual_files),
+            )
+            .is_none()
+        );
+        assert!(virtual_files.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
