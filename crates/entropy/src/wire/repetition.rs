@@ -121,6 +121,16 @@ impl RepetitionDetector {
     /// Incrementally inspects `text` (the full accumulated channel buffer so far) and returns
     /// `Some(RepetitionAbort)` as soon as a degenerate repetition loop is detected.
     pub fn check(&mut self, text: &str) -> Option<RepetitionAbort> {
+        // Callers such as OpenAI Responses `.done` argument repair can replace or shrink `text`
+        // rather than appending monotonically; reset incremental byte offsets so slicing never
+        // panics on out-of-bounds or mid-UTF-8-character offsets.
+        if text.len() < self.newline_scan_offset
+            || self.scanned_bytes > text.len()
+            || !text.is_char_boundary(self.scanned_bytes)
+            || !text.is_char_boundary(self.newline_scan_offset)
+        {
+            *self = Self::new(self.channel);
+        }
         if let Some(hit) = self.check_new_lines(text) {
             return Some(hit);
         }
@@ -530,5 +540,24 @@ mod unit_tests {
         let closed = format!("{text}```\n");
         assert!(det.check(&closed).is_none());
         assert_eq!(det.code_fence, None);
+    }
+
+    #[test]
+    fn check_handles_replaced_multibyte_buffer_without_panicking() {
+        let mut det = RepetitionDetector::new(RepetitionChannel::ToolArgs);
+        // Advance `scanned_bytes` / `newline_scan_offset` onto an ASCII byte offset.
+        let first = "abc\ndef";
+        assert!(det.check(first).is_none());
+        assert_eq!(det.scanned_bytes, 4);
+        assert_eq!(det.newline_scan_offset, 7);
+
+        // Replace with a longer string where byte offset 4 or 7 lands mid-codepoint (🦀 is 4 bytes).
+        let replaced = "a🦀🦀\nnext";
+        assert!(!replaced.is_char_boundary(4));
+        assert!(!replaced.is_char_boundary(7));
+        assert!(det.check(replaced).is_none());
+
+        // Shrinking the buffer also resets cleanly.
+        assert!(det.check("ok").is_none());
     }
 }

@@ -312,9 +312,16 @@ pub(crate) fn sync_parent_dir(path: &Path) {
 /// Returns `None` on symlink loops, invalid non-directory intermediates, or unresolved `..` climbs.
 pub fn resolve_real_path(path: &Path) -> Option<PathBuf> {
     const MAX_SYMLINKS: usize = 40;
-    let mut current: PathBuf = strip_windows_verbatim_prefix(path.to_path_buf())
-        .components()
-        .collect();
+    let initial = strip_windows_verbatim_prefix(path.to_path_buf());
+    if initial.as_os_str().is_empty() {
+        return None;
+    }
+    let anchored = if initial.is_absolute() {
+        initial
+    } else {
+        std::env::current_dir().ok()?.join(initial)
+    };
+    let mut current: PathBuf = anchored.components().collect();
     if current.as_os_str().is_empty() {
         return None;
     }
@@ -410,5 +417,19 @@ mod tests {
         atomic_write_private(&file, b"{\"ok\":2}\n").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"{\"ok\":2}\n");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_real_path_anchors_nonexistent_relative_paths() {
+        let cwd_canon = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let rel = Path::new("./__entropy_nonexistent_rel_probe_12345.txt");
+        let resolved = resolve_real_path(rel).expect("relative nonexistent path should resolve");
+        assert!(resolved.is_absolute(), "expected absolute path, got {resolved:?}");
+        assert!(
+            resolved.starts_with(&cwd_canon),
+            "expected {resolved:?} to start with {cwd_canon:?}"
+        );
+        assert_eq!(resolved, cwd_canon.join("__entropy_nonexistent_rel_probe_12345.txt"));
+        assert!(resolve_real_path(Path::new("")).is_none());
     }
 }
