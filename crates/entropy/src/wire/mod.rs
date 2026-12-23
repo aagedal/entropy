@@ -922,7 +922,7 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
     apply_local_default_max_tokens(&mut body, endpoint, wire, remaining_window);
 
     let mut remaining_retries = options.max_retries;
-    let (mut reply, mut calls) = loop {
+    let (mut reply, mut calls, saw_terminal) = loop {
         let response = send_request_with_retry_budget(
             client,
             endpoint,
@@ -1160,6 +1160,20 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                         .then(|| "transient stream error".to_string());
                     break 'attempt Err((err, retry_reason));
                 }
+                let is_terminal = match wire {
+                    WireProtocol::AnthropicMessages => {
+                        anthropic_state.saw_terminal || is_terminal_sse_header(wire, &buffer)
+                    }
+                    WireProtocol::OpenAiResponses => {
+                        responses_state.saw_terminal || is_terminal_sse_header(wire, &buffer)
+                    }
+                    WireProtocol::OpenAiCompletions | WireProtocol::GoogleGenAi => {
+                        is_terminal_sse_header(wire, &buffer)
+                    }
+                };
+                if is_terminal {
+                    saw_terminal = true;
+                }
                 if let Some(abort) =
                     repetition_guard.check_with_calls(&reply.content, &reply.reasoning, &calls)
                 {
@@ -1208,11 +1222,33 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                     Some("empty stream closed before completion".to_string()),
                 ));
             }
+            // If an upstream proxy or server cleanly closes an SSE stream mid-tool-call without
+            // sending a terminal sentinel (`[DONE]` / `message_stop` / `response.completed`) or a
+            // `finish_reason`/`stop_reason`, treat incomplete/unparseable tool call arguments as a
+            // retryable premature stream close rather than synthesizing closing JSON and executing
+            // a truncated tool call.
+            if !saw_terminal
+                && reply.stop_reason.is_none()
+                && !reply.is_repetition_aborted()
+                && !calls.is_empty()
+                && calls.iter().any(|c| {
+                    c.name.is_empty()
+                        || c.arguments.trim().is_empty()
+                        || serde_json::from_str::<Value>(c.arguments.trim())
+                            .ok()
+                            .is_none_or(|v| !v.is_object())
+                })
+            {
+                break 'attempt Err((
+                    anyhow::anyhow!("model stream closed before completing tool call"),
+                    Some("stream closed mid-tool-call".to_string()),
+                ));
+            }
             Ok(())
         };
 
         match stream_outcome {
-            Ok(()) => break (reply, calls),
+            Ok(()) => break (reply, calls, saw_terminal),
             Err((err, Some(reason))) => {
                 let Some(retry_num) =
                     consume_retry_budget(&mut remaining_retries, options.max_retries)
@@ -1267,7 +1303,8 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
     // before extracting fallback text `<tool_call>` blocks so thoughts never trigger tool calls.
     crate::engine::sse::normalize_inline_thinking(&mut reply);
 
-    let truncated = reply.is_truncated();
+    let preserve_final_call =
+        reply.is_truncated() || (!saw_terminal && reply.stop_reason.is_none());
     // Drop unnamed placeholder slots BEFORE computing `last_call_idx` and deduplicate call IDs.
     calls.retain(|c| !c.name.is_empty());
     let last_call_idx = calls.len().saturating_sub(1);
@@ -1278,15 +1315,15 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
             seen_ids.insert(call.id.clone());
         }
         if call.arguments.trim().is_empty() {
-            // If the stream hit the output/context limit right after starting the final tool call
-            // before any arguments arrived, keep it empty so `run_turn` emits a truncation error
-            // instead of running the tool with `{}`.
-            if !(truncated && i == last_call_idx) {
+            // If the stream hit the output/context limit or closed without a terminal frame right
+            // after starting the final tool call before any arguments arrived, keep it empty so
+            // `run_turn` emits a truncation error instead of running the tool with `{}`.
+            if !(preserve_final_call && i == last_call_idx) {
                 call.arguments = "{}".to_string();
             }
-        } else if !(truncated && i == last_call_idx) {
-            // Do not synthesize closing braces onto a truncated final tool call; leave invalid
-            // truncated JSON intact so `is_truncated_tool_call` asks the model to retry cleanly.
+        } else if !(preserve_final_call && i == last_call_idx) {
+            // Do not synthesize closing braces onto a truncated/incomplete final tool call; leave
+            // invalid JSON intact so `is_truncated_tool_call` asks the model to retry cleanly.
             let schema = find_tool_parameters_schema(tools, &call.name);
             call.arguments = repair_tool_arguments_with_schema(&call.arguments, schema);
         } else if let Some(schema) = find_tool_parameters_schema(tools, &call.name)

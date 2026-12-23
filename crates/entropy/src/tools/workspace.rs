@@ -1164,6 +1164,11 @@ impl Workspace {
         self
     }
 
+    /// Returns `true` when an active [`crate::lsp::LspManager`] is attached to this workspace.
+    pub fn has_lsp(&self) -> bool {
+        self.lsp.is_some()
+    }
+
     pub fn main(&self) -> &Path {
         self.resolver.main()
     }

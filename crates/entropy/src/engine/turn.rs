@@ -3367,7 +3367,18 @@ pub(super) fn replay_policy_for_tool_call(call: &ToolCall, cfg: &TurnConfig) -> 
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
         return provider.replay_policy_for_args(&call.name, &call.arguments);
     }
-    crate::tools::replay_policy_for_args(&call.name, &call.arguments)
+    // Only built-in workspace/engine tools available in the current session may replay here;
+    // disabled optional providers (`web_fetch`, `web_search`, `mcp_*`) and unavailable `lsp`
+    // must settle as interrupted receipts instead of replaying into an unknown-tool error.
+    match call.name.as_str() {
+        "read" | "glob" | "grep" | "tasks" => {
+            crate::tools::replay_policy_for_args(&call.name, &call.arguments)
+        }
+        "lsp" if cfg.workspace.has_lsp() => {
+            crate::tools::replay_policy_for_args(&call.name, &call.arguments)
+        }
+        _ => ReplayPolicy::Unsafe,
+    }
 }
 
 fn tool_call_needs_approval(call: &ToolCall, cfg: &TurnConfig) -> bool {

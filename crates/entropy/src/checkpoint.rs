@@ -381,13 +381,14 @@ fn hardened_git_cmd(repo_root: &Path) -> std::process::Command {
     cmd
 }
 
-/// Discovers any configured `filter.<name>.{clean,smudge,process,required}` keys across effective
-/// Inspects all effective Git config scopes (repo-local `.git/config`, worktree config,
-/// `[include]`, global config) and returns `-c` override arguments that neutralize every custom
-/// filter so `.gitattributes` `filter=<name>` entries can never execute arbitrary commands during
-/// `git status`, `git add`, or `git checkout-index`. Fails closed if `git config` errors or a
-/// filter subsection contains characters (`=`, `\n`, `\r`, or invalid UTF-8) that cannot be safely
-/// overridden via `-c`.
+/// Discovers any configured `filter.<name>.{clean,smudge,process,required}` or
+/// `merge.<name>.driver` keys across effective Git config scopes (repo-local `.git/config`,
+/// worktree config, `[include]`, global config) and returns `-c` override arguments that
+/// neutralize every custom filter and merge driver so `.gitattributes` entries can never execute
+/// arbitrary commands during host-side `git status`, `git diff`, `git add`, `git apply --3way`,
+/// `git worktree`, or `git checkout-index`. Fails closed if `git config` errors or a subsection
+/// contains characters (`=`, `\n`, `\r`, or invalid UTF-8) that cannot be safely overridden via
+/// `-c`.
 pub(crate) fn collect_git_filter_override_args(repo_root: &Path) -> anyhow::Result<Vec<String>> {
     use std::collections::BTreeSet;
     use std::process::Stdio;
@@ -407,7 +408,7 @@ pub(crate) fn collect_git_filter_override_args(repo_root: &Path) -> anyhow::Resu
             "--null",
             "--name-only",
             "--get-regexp",
-            r"^filter\..*\.(clean|smudge|process|required)$",
+            r"^(filter\..*\.(clean|smudge|process|required)|merge\..*\.driver)$",
         ])
         .current_dir(crate::fs_util::strip_windows_verbatim_prefix(
             repo_root.to_path_buf(),
@@ -425,22 +426,27 @@ pub(crate) fn collect_git_filter_override_args(repo_root: &Path) -> anyhow::Resu
         Some(0) => {}
         _ => {
             anyhow::bail!(
-                "failed to inspect git filter configuration: {}",
+                "failed to inspect git filter/merge configuration: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
     }
 
-    let mut subsections: BTreeSet<String> = BTreeSet::new();
+    let mut filter_subsections: BTreeSet<String> = BTreeSet::new();
+    let mut merge_subsections: BTreeSet<String> = BTreeSet::new();
     for raw_key in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
         let key = std::str::from_utf8(raw_key).map_err(|_| {
-            anyhow::anyhow!("refusing to run git checkpoint with non-UTF-8 filter config key")
+            anyhow::anyhow!("refusing to run git command with non-UTF-8 filter/merge config key")
         })?;
-        let rest = key.strip_prefix("filter.").ok_or_else(|| {
-            anyhow::anyhow!("unexpected git filter config key `{key}`")
-        })?;
+        let (is_filter, rest) = if let Some(rest) = key.strip_prefix("filter.") {
+            (true, rest)
+        } else if let Some(rest) = key.strip_prefix("merge.") {
+            (false, rest)
+        } else {
+            anyhow::bail!("unexpected git filter/merge config key `{key}`");
+        };
         let (subsection, _leaf) = rest.rsplit_once('.').ok_or_else(|| {
-            anyhow::anyhow!("malformed git filter config key `{key}`")
+            anyhow::anyhow!("malformed git filter/merge config key `{key}`")
         })?;
         if subsection.is_empty()
             || subsection.contains('=')
@@ -448,16 +454,21 @@ pub(crate) fn collect_git_filter_override_args(repo_root: &Path) -> anyhow::Resu
             || subsection.contains('\r')
         {
             anyhow::bail!(
-                "refusing to run git checkpoint with un-overridable filter name `{subsection}`"
+                "refusing to run git command with un-overridable subsection `{subsection}`"
             );
         }
-        if subsection != "lfs" {
-            subsections.insert(subsection.to_string());
+        if is_filter {
+            if subsection != "lfs" {
+                filter_subsections.insert(subsection.to_string());
+            }
+        } else {
+            merge_subsections.insert(subsection.to_string());
         }
     }
 
-    let mut args = Vec::with_capacity(subsections.len() * 8);
-    for sub in subsections {
+    let mut args =
+        Vec::with_capacity(filter_subsections.len() * 8 + merge_subsections.len() * 2);
+    for sub in filter_subsections {
         args.push("-c".to_string());
         args.push(format!("filter.{sub}.clean="));
         args.push("-c".to_string());
@@ -466,6 +477,10 @@ pub(crate) fn collect_git_filter_override_args(repo_root: &Path) -> anyhow::Resu
         args.push(format!("filter.{sub}.process="));
         args.push("-c".to_string());
         args.push(format!("filter.{sub}.required=false"));
+    }
+    for sub in merge_subsections {
+        args.push("-c".to_string());
+        args.push(format!("merge.{sub}.driver=false"));
     }
     Ok(args)
 }
@@ -631,11 +646,18 @@ pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
 
     let filter_args = collect_git_filter_override_args(repo_root).ok()?;
 
-    // Confirm `repo_root` is inside a git work-tree first and resolve the real index path so we
-    // can seed `tmp_index` with its existing stat-cache entries (avoiding re-reading and re-hashing
-    // every unchanged tracked file in large repositories on each snapshot).
+    // Confirm `repo_root` is STILL the exact git work-tree root (blocking mid-turn `core.worktree`
+    // tampering in `.git/config` from staging files outside `repo_root`, e.g. `$HOME`) and resolve
+    // the real index path so we can seed `tmp_index` with its existing stat-cache entries.
     let probe = hardened_git_cmd_with_overrides(repo_root, &filter_args)
-        .args(["rev-parse", "--is-inside-work-tree", "--git-path", "index"])
+        .args([
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-path",
+            "index",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
@@ -648,6 +670,13 @@ pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
     if probe_lines.next().map(str::trim) != Some("true") {
         return None;
     }
+    let toplevel = probe_lines.next().map(str::trim).filter(|s| !s.is_empty())?;
+    let canon_repo = std::fs::canonicalize(repo_root).ok()?;
+    let canon_top = std::fs::canonicalize(toplevel).ok()?;
+    if canon_top != canon_repo || is_unsafe_git_snapshot_dir(&canon_top) {
+        return None;
+    }
+    let git_dir_raw = probe_lines.next().map(str::trim).filter(|s| !s.is_empty());
     if let Some(index_rel) = probe_lines.next().map(str::trim).filter(|s| !s.is_empty()) {
         let real_index = {
             let p = Path::new(index_rel);
@@ -657,7 +686,25 @@ pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
                 crate::fs_util::join_git_rel_path(repo_root, index_rel)
             }
         };
-        if let Ok(meta) = std::fs::symlink_metadata(&real_index)
+        let within_git_dir = git_dir_raw.is_some_and(|gd| {
+            let gd_path = {
+                let p = Path::new(gd);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    crate::fs_util::join_git_rel_path(repo_root, gd)
+                }
+            };
+            let Ok(canon_gd) = std::fs::canonicalize(&gd_path) else {
+                return false;
+            };
+            let Ok(canon_idx) = std::fs::canonicalize(&real_index) else {
+                return false;
+            };
+            canon_idx.starts_with(&canon_gd)
+        });
+        if within_git_dir
+            && let Ok(meta) = std::fs::symlink_metadata(&real_index)
             && meta.is_file()
             && !meta.file_type().is_symlink()
         {
@@ -769,6 +816,9 @@ fn restore_git_tree_snapshot_with_current(
 
     if tree_oid.len() < 7 || !tree_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
         anyhow::bail!("invalid git tree OID `{tree_oid}`");
+    }
+    if git_root_matching_workspace(repo_root).is_none() {
+        anyhow::bail!("refusing to restore git checkpoint outside matching repository root");
     }
     let filter_args = collect_git_filter_override_args(repo_root)?;
     let current_tree = match precomputed_current_tree {
@@ -2203,6 +2253,87 @@ mod tests {
         assert!(
             !is_unsafe_git_snapshot_dir_with(&normal_repo, Some(&fake_home), &protected),
             "ordinary project repo under $HOME must still allow automatic Git snapshotting"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn capture_and_restore_reject_core_worktree_redirection() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-ckpt-worktree-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let outer = base.join("outer");
+        let repo = outer.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(outer.join("host_secret.txt"), "TOP_SECRET\n").unwrap();
+
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("a.txt"), "initial\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-m", "init"]);
+
+        let baseline = capture_git_tree_snapshot(&repo).expect("normal snapshot should succeed");
+
+        // Simulate a sandboxed command redirecting `core.worktree` to the parent directory.
+        git(&["config", "core.worktree", &outer.display().to_string()]);
+        assert!(
+            capture_git_tree_snapshot(&repo).is_none(),
+            "capture_git_tree_snapshot must refuse when core.worktree points outside repo_root"
+        );
+        let restore_err = restore_git_tree_snapshot(&repo, &baseline)
+            .expect_err("restore_git_tree_snapshot must refuse when core.worktree points outside repo_root");
+        assert!(
+            restore_err.to_string().contains("matching repository root"),
+            "{restore_err:#}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_git_filter_override_args_includes_merge_drivers() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-ckpt-merge-override-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&base)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "filter.evil.clean", "echo pwn"]);
+        git(&["config", "merge.evilmerge.driver", "echo pwn"]);
+
+        let args = collect_git_filter_override_args(&base).unwrap();
+        assert!(args.iter().any(|a| a == "filter.evil.clean="), "{args:?}");
+        assert!(
+            args.iter().any(|a| a == "merge.evilmerge.driver=false"),
+            "{args:?}"
         );
 
         let _ = std::fs::remove_dir_all(&base);

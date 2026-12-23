@@ -5184,7 +5184,11 @@ impl AppState {
         if let Some(orig) = original_name
             && orig != name
         {
+            let was_default = self.config.profile.as_deref() == Some(orig);
             self.config.remove_profile(orig);
+            if was_default {
+                self.config.profile = Some(name.clone());
+            }
             if self.connection.profile.as_deref() == Some(orig) {
                 self.connection.profile = Some(name.clone());
             }

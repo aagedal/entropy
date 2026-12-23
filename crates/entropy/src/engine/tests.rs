@@ -4221,3 +4221,69 @@ async fn doom_loop_circuit_breaker_respects_late_steering_message() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn replay_policy_rejects_disabled_extra_tools_and_unavailable_lsp() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-replay-policy-disabled-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder {
+            path: dir.clone(),
+            writable: false,
+        }],
+        None,
+        false,
+    )
+    .unwrap();
+    // No extra_tools and no LSP attached.
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new("http://127.0.0.1:9/v1/chat/completions", "", "test", 32_768),
+        "sys",
+        ws,
+    );
+
+    for disabled_tool in [
+        "web_fetch",
+        "web_search",
+        "mcp_discover",
+        "mcp_resource",
+        "mcp_prompt",
+        "lsp",
+        "subagent",
+    ] {
+        let call = ToolCall {
+            id: format!("c_{disabled_tool}"),
+            name: disabled_tool.into(),
+            arguments: r#"{"action":"hover"}"#.into(),
+        };
+        assert_eq!(
+            super::turn::replay_policy_for_tool_call(&call, &cfg),
+            crate::tools::ReplayPolicy::Unsafe,
+            "disabled tool `{disabled_tool}` must not be classified as safe to replay"
+        );
+    }
+
+    for builtin_ro in ["read", "glob", "grep", "tasks"] {
+        let call = ToolCall {
+            id: format!("c_{builtin_ro}"),
+            name: builtin_ro.into(),
+            arguments: "{}".into(),
+        };
+        assert_eq!(
+            super::turn::replay_policy_for_tool_call(&call, &cfg),
+            crate::tools::ReplayPolicy::Safe,
+            "built-in read-only tool `{builtin_ro}` should stay replay-safe"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

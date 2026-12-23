@@ -5631,3 +5631,113 @@ fn responses_alloc_unique_id_enforces_64_char_limit_and_usage_handles_zero_total
     consume_responses_sse(ev_zero, &mut reply_zero, &mut calls_zero, &mut state_zero).unwrap();
     assert!(reply_zero.usage.is_none());
 }
+
+#[tokio::test]
+async fn premature_clean_sse_eof_mid_tool_call_retries_instead_of_repairing() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Attempt 1 closes cleanly mid-tool-call without `[DONE]` or `finish_reason`; attempt 2
+    //    succeeds with the complete tool call arguments.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+    let srv = tokio::spawn(async move {
+        for i in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let body = if i == 0 {
+                // Cut off mid-JSON-string without `finish_reason` or `data: [DONE]`.
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\",\\\"content\\\":\\\"fn main() {\"}}]}}]}\n\n"
+            } else {
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\",\\\"content\\\":\\\"fn main() {}\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let ep = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "test-model",
+        32_768,
+    );
+    let client = reqwest::Client::new();
+    let opts = StreamOptions {
+        base_backoff: Duration::from_millis(5),
+        max_retries: 2,
+        ..StreamOptions::default()
+    };
+    let reply = stream_chat_with_options(
+        &client,
+        &ep,
+        "sys",
+        &[json!({"role": "user", "content": "write file"})],
+        &[],
+        Duration::from_millis(50),
+        opts,
+        None,
+        None,
+    )
+    .await
+    .expect("should retry and succeed on complete tool call");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(reply.calls.len(), 1);
+    assert_eq!(
+        reply.calls[0].arguments,
+        r#"{"path":"src/lib.rs","content":"fn main() {}"}"#
+    );
+    let _ = srv.await;
+
+    // 2. When retries are exhausted on a premature mid-tool-call EOF, return an error instead of
+    //    synthesizing closing quotes/braces and executing a corrupted tool call.
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let srv2 = tokio::spawn(async move {
+        let (mut sock, _) = listener2.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        let body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_cut\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"rm -rf ./tmp\"}}]}}]}\n\n";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+    let ep2 = ModelEndpoint::new(
+        format!("http://{addr2}/v1/chat/completions"),
+        "",
+        "test-model",
+        32_768,
+    );
+    let err = stream_chat_with_options(
+        &client,
+        &ep2,
+        "sys",
+        &[json!({"role": "user", "content": "run"})],
+        &[],
+        Duration::from_millis(50),
+        StreamOptions {
+            max_retries: 0,
+            ..StreamOptions::default()
+        },
+        None,
+        None,
+    )
+    .await
+    .expect_err("mid-tool-call premature EOF must fail when retries are exhausted");
+    assert!(
+        err.to_string().contains("before completing tool call"),
+        "{err:#}"
+    );
+    let _ = srv2.await;
+}

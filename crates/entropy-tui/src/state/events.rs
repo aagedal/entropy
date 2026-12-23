@@ -436,8 +436,10 @@ impl AppState {
                         // previous attempt's live output/thinking buffers.
                         if estimated {
                             sub.live_thinking = None;
+                            sub.live_thinking_preview = None;
                             sub.live_thinking_gen = sub.live_thinking_gen.wrapping_add(1);
                             sub.live_text = None;
+                            sub.live_text_preview = None;
                             sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
                             sub.live_stream_started_at = None;
                             sub.live_stream_chars = 0;

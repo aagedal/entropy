@@ -1393,13 +1393,19 @@ fn build_macos_seatbelt_profile_inner(
     sensitive: &[PathBuf],
     path_rules: &crate::path_rules::PathBoundaryRules,
 ) -> String {
-    let ws = sbpl_escape(&resolve_best_effort(workspace_root));
+    let ws_resolved = resolve_best_effort(workspace_root);
+    let ws = sbpl_escape(&ws_resolved);
+    let mut writable_roots: Vec<PathBuf> = vec![ws_resolved.clone()];
     let mut tmp_rules = String::new();
     let mut unix_sock_subpaths = format!("  (subpath \"{ws}\")\n");
     if is_safe_sandbox_temp_dir(temp_dir, home_dir) {
         let tmp_raw = sbpl_escape(temp_dir);
         let tmp_canon = resolve_best_effort(temp_dir);
         let tmp_canon_esc = sbpl_escape(&tmp_canon);
+        writable_roots.push(temp_dir.to_path_buf());
+        if tmp_canon != temp_dir {
+            writable_roots.push(tmp_canon.clone());
+        }
         tmp_rules.push_str(&format!("  (subpath \"{tmp_raw}\")\n"));
         if tmp_canon_esc != tmp_raw {
             tmp_rules.push_str(&format!("  (subpath \"{tmp_canon_esc}\")\n"));
@@ -1443,6 +1449,7 @@ fn build_macos_seatbelt_profile_inner(
             && !is_system_denylisted_path(path, &resolved)
             && !has_symlink_pointing_to_sensitive(path, home_dir)
         {
+            writable_roots.push(resolved.clone());
             let esc = sbpl_escape(&resolved);
             extra_rules.push_str(&format!("  (subpath \"{esc}\")\n"));
         }
@@ -1460,6 +1467,7 @@ fn build_macos_seatbelt_profile_inner(
     // denied by default) and BOTH reading and writing sensitive credential directories/files.
     // Emitted AFTER `(allow file-write* ...)` because Seatbelt uses last-match-wins precedence.
     rules.push_str("(deny file-read* (literal \"/dev/tty\"))\n");
+    let mut protected_sensitive_ancestors = std::collections::BTreeSet::new();
     for target in sensitive {
         let esc = sbpl_escape(target);
         let target_posix = target.to_string_lossy().replace('\\', "/");
@@ -1469,9 +1477,33 @@ fn build_macos_seatbelt_profile_inner(
             "(deny file-read* (subpath \"{esc}\") (literal \"{esc}\") (regex {re_expr}))\n\
              (deny file-write* (subpath \"{esc}\") (literal \"{esc}\") (regex {re_expr}))\n"
         ));
+        // When a writable root (e.g. `$HOME` workspace or an `extra_writable` ancestor of
+        // `$CARGO_HOME/credentials.toml`) contains a nested sensitive path, deny `file-write-unlink`
+        // on every intermediate ancestor directory so `mv ~/.config ~/.config_moved` cannot move
+        // sensitive targets out from under Seatbelt's lexical path rules.
+        for wroot in &writable_roots {
+            if path_starts_with_fs(target, wroot) && !path_eq_fs(target, wroot) {
+                let mut cur = target.parent();
+                while let Some(anc) = cur {
+                    if !path_starts_with_fs(anc, wroot) || path_eq_fs(anc, wroot) {
+                        break;
+                    }
+                    let s = anc.to_string_lossy().replace('\\', "/");
+                    let trimmed = s.trim_end_matches('/').to_string();
+                    if !trimmed.is_empty() {
+                        protected_sensitive_ancestors.insert(trimmed);
+                    }
+                    cur = anc.parent();
+                }
+            }
+        }
+    }
+    for ancestor in protected_sensitive_ancestors {
+        let re = crate::path_rules::seatbelt_abs_exact_ci_regex(&ancestor);
+        let re_expr = sbpl_regex_expr(&re);
+        rules.push_str(&format!("(deny file-write-unlink (regex {re_expr}))\n"));
     }
     if !path_rules.is_empty() {
-        let ws_resolved = resolve_best_effort(workspace_root);
         let ws_posix = ws_resolved.to_string_lossy().replace('\\', "/");
         let ws_posix = ws_posix.trim_end_matches('/');
         let mut protected_ancestors = std::collections::BTreeSet::new();
@@ -1515,11 +1547,14 @@ fn build_macos_seatbelt_profile_inner(
         }
         // Protect existing ancestor directories of matched hidden/write-protected paths from
         // `rename(2)` (closing both single-segment moves into `$TMPDIR`/`extra_writable` and
-        // `**`-prefixed directory renames inside the workspace), and deny external symlink
-        // targets of hidden workspace symlinks.
+        // `**`-prefixed directory renames inside the workspace), and deny resolved symlink
+        // targets of hidden and write-protected workspace symlinks (both external and in-workspace
+        // targets whose canonical paths do not themselves match the lexical rule).
         let (hidden_hits, ro_hits) =
             collect_bwrap_path_rule_targets(&ws_resolved, home_dir, path_rules, 256);
-        let mut external_hidden_targets: Vec<PathBuf> = Vec::new();
+        let ws_roots = std::slice::from_ref(&ws_resolved);
+        let mut resolved_hidden_targets: Vec<PathBuf> = Vec::new();
+        let mut resolved_ro_targets: Vec<PathBuf> = Vec::new();
         for (h_path, _) in &hidden_hits {
             if let Ok(rel) = h_path.strip_prefix(&ws_resolved) {
                 let mut cur = rel.parent();
@@ -1531,8 +1566,13 @@ fn build_macos_seatbelt_profile_inner(
                     }
                     cur = par.parent();
                 }
-            } else if !external_hidden_targets.contains(h_path) {
-                external_hidden_targets.push(h_path.clone());
+                if !path_rules.is_hidden(h_path, ws_roots)
+                    && !resolved_hidden_targets.contains(h_path)
+                {
+                    resolved_hidden_targets.push(h_path.clone());
+                }
+            } else if !resolved_hidden_targets.contains(h_path) {
+                resolved_hidden_targets.push(h_path.clone());
             }
         }
         for ro_path in &ro_hits {
@@ -1546,6 +1586,13 @@ fn build_macos_seatbelt_profile_inner(
                     }
                     cur = par.parent();
                 }
+                if path_rules.matching_write_protected_rule(ro_path, ws_roots).is_none()
+                    && !resolved_ro_targets.contains(ro_path)
+                {
+                    resolved_ro_targets.push(ro_path.clone());
+                }
+            } else if !resolved_ro_targets.contains(ro_path) {
+                resolved_ro_targets.push(ro_path.clone());
             }
         }
         for ancestor in protected_ancestors {
@@ -1558,13 +1605,22 @@ fn build_macos_seatbelt_profile_inner(
             let re_expr = sbpl_regex_expr(&re);
             rules.push_str(&format!("(deny file-write-unlink (regex {re_expr}))\n"));
         }
-        for ext in external_hidden_targets {
-            let esc = sbpl_escape(&ext);
-            let ext_posix = ext.to_string_lossy().replace('\\', "/");
-            let ci_re = crate::path_rules::seatbelt_abs_subpath_ci_regex(&ext_posix);
+        for target in resolved_hidden_targets {
+            let esc = sbpl_escape(&target);
+            let target_posix = target.to_string_lossy().replace('\\', "/");
+            let ci_re = crate::path_rules::seatbelt_abs_subpath_ci_regex(&target_posix);
             let re_expr = sbpl_regex_expr(&ci_re);
             rules.push_str(&format!(
                 "(deny file-read* file-write* (subpath \"{esc}\") (literal \"{esc}\") (regex {re_expr}))\n"
+            ));
+        }
+        for target in resolved_ro_targets {
+            let esc = sbpl_escape(&target);
+            let target_posix = target.to_string_lossy().replace('\\', "/");
+            let ci_re = crate::path_rules::seatbelt_abs_subpath_ci_regex(&target_posix);
+            let re_expr = sbpl_regex_expr(&ci_re);
+            rules.push_str(&format!(
+                "(deny file-write* (subpath \"{esc}\") (literal \"{esc}\") (regex {re_expr}))\n"
             ));
         }
         // Also collect other writable roots (`temp_dir` and safe `extra_writable`) so
@@ -5310,5 +5366,93 @@ mod tests {
         assert!(!rw.contains(&env_canon) && !ro.contains(&env_canon));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_seatbelt_denies_in_workspace_symlink_targets_for_path_rules() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-seatbelt-inws-symlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join("config")).unwrap();
+        std::fs::create_dir_all(ws.join("locks")).unwrap();
+        let secret_target = ws.join("config/dev_secrets.txt");
+        let lock_target = ws.join("locks/main.lock");
+        std::fs::write(&secret_target, "SECRET=1\n").unwrap();
+        std::fs::write(&lock_target, "lockdata\n").unwrap();
+        std::os::unix::fs::symlink(&secret_target, ws.join(".env")).unwrap();
+        std::os::unix::fs::symlink(&lock_target, ws.join("Cargo.lock")).unwrap();
+
+        let rules = crate::path_rules::PathBoundaryRules {
+            hidden_paths: vec![".env".into()],
+            write_protected_paths: vec!["Cargo.lock".into()],
+        };
+        let profile = build_macos_seatbelt_profile_inner(
+            &ws,
+            None,
+            &base.join("tmp"),
+            false,
+            &[],
+            &[],
+            &rules,
+        );
+        let secret_canon = resolve_best_effort(&secret_target);
+        let lock_canon = resolve_best_effort(&lock_target);
+        let secret_esc = sbpl_escape(&secret_canon);
+        let lock_esc = sbpl_escape(&lock_canon);
+        assert!(
+            profile.contains(&format!("(deny file-read* file-write* (subpath \"{secret_esc}\")")),
+            "expected Seatbelt deny for in-workspace hidden symlink target {secret_esc}:\n{profile}"
+        );
+        assert!(
+            profile.contains(&format!("(deny file-write* (subpath \"{lock_esc}\")")),
+            "expected Seatbelt write-deny for in-workspace write-protected symlink target {lock_esc}:\n{profile}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn macos_seatbelt_protects_sensitive_ancestors_inside_writable_roots() {
+        let home = PathBuf::from("/Users/entropy-test-home");
+        let tmp = PathBuf::from("/tmp/entropy-seatbelt-sens-anc-tmp");
+        let sensitive = vec![
+            home.join(".config").join("gh"),
+            home.join(".config").join("entropy"),
+            home.join(".local").join("share").join("keyrings"),
+            home.join(".cargo").join("credentials.toml"),
+        ];
+        // Workspace rooted at `$HOME` must protect intermediate ancestors (`.config`, `.local`,
+        // `.local/share`, `.cargo`) from `file-write-unlink` (`mv`).
+        let profile = build_macos_seatbelt_profile_inner(
+            &home,
+            Some(&home),
+            &tmp,
+            false,
+            &[],
+            &sensitive,
+            &crate::path_rules::PathBoundaryRules::default(),
+        );
+        for anc in [
+            home.join(".config"),
+            home.join(".local"),
+            home.join(".local").join("share"),
+            home.join(".cargo"),
+        ] {
+            let anc_posix = anc.to_string_lossy().replace('\\', "/");
+            let re = crate::path_rules::seatbelt_abs_exact_ci_regex(&anc_posix);
+            let expected = format!("(deny file-write-unlink (regex {}))", sbpl_regex_expr(&re));
+            assert!(
+                profile.contains(&expected),
+                "expected sensitive ancestor unlink protection {expected} in profile:\n{profile}"
+            );
+        }
     }
 }

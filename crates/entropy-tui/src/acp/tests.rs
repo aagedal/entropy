@@ -2956,3 +2956,224 @@ async fn acp_session_close_and_idle_eviction_bound_active_sessions() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn acp_stale_prompt_finished_after_close_and_reopen_does_not_clobber_active_prompt() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let root = std::env::temp_dir().join(format!(
+        "entropy-acp-stale-finish-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store_dir = root.join("store");
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // Mock LLM server:
+    // - Request 1 (Prompt #1): accepts connection and stalls until closed/cancelled.
+    // - Request 2 (Prompt #2): signals `p2_started`, waits for `release_p2`, then returns final text.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (p1_started_tx, p1_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (p2_started_tx, p2_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_p2_tx, release_p2_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let mut p1_tx = Some(p1_started_tx);
+        let mut p2_tx = Some(p2_started_tx);
+        let mut rel_rx = Some(release_p2_rx);
+        for req_idx in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            if req_idx == 0 {
+                if let Some(tx) = p1_tx.take() {
+                    let _ = tx.send(());
+                }
+                // Hold open briefly while session/close cancels it.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            } else {
+                if let Some(tx) = p2_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = rel_rx.take() {
+                    let _ = rx.await;
+                }
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"prompt-2-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let cfg = AcpConfig {
+        workspace_root: ws.clone(),
+        store: ChatStore::at(&store_dir),
+        connection: mock_connection(format!("http://{addr}/v1")),
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: false,
+            bash: false,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        max_steps: 2,
+        workspace_trusted: true,
+        cli_overrides: crate::CliConfigOverrides::default(),
+    };
+
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let out_clone = out_buf.clone();
+    let acp_task = tokio::spawn(async move {
+        run_acp_io(cfg, TokioBufReader::new(server_r), Box::new(SharedBuffer(out_clone)))
+            .await
+            .unwrap();
+    });
+
+    async fn send_line(w: &mut tokio::io::DuplexStream, v: Value) {
+        let s = format!("{v}\n");
+        w.write_all(s.as_bytes()).await.unwrap();
+    }
+
+    send_line(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": 1 } }),
+    )
+    .await;
+    send_line(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": { "cwd": ws.display().to_string() } }),
+    )
+    .await;
+
+    // Wait for session/new response to get sessionId.
+    let session_id = loop {
+        let frames = read_emitted_json(&out_buf);
+        if let Some(sid) = frames
+            .iter()
+            .find(|m| m.get("id") == Some(&json!(2)))
+            .and_then(|m| m["result"]["sessionId"].as_str())
+        {
+            break sid.to_string();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+
+    // Start Prompt #1 (id=10) and wait until its HTTP request reaches the mock server.
+    send_line(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "session/prompt",
+            "params": { "sessionId": session_id, "prompt": [{ "type": "text", "text": "first" }] }
+        }),
+    )
+    .await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), p1_started_rx)
+        .await
+        .expect("prompt 1 did not start");
+
+    // Close the session while Prompt #1 is winding down, immediately reopen the same sessionId
+    // via session/load, and start Prompt #2 (id=20).
+    send_line(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 11, "method": "session/close", "params": { "sessionId": session_id } }),
+    )
+    .await;
+    send_line(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 12, "method": "session/load", "params": { "sessionId": session_id, "cwd": ws.display().to_string() } }),
+    )
+    .await;
+    send_line(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "session/prompt",
+            "params": { "sessionId": session_id, "prompt": [{ "type": "text", "text": "second" }] }
+        }),
+    )
+    .await;
+
+    // Wait until Prompt #2 is in-flight AND Prompt #1's cancelled response (id=10) has been emitted
+    // (proving Prompt #1's stale PromptFinished already ran while Prompt #2 was active!).
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), p2_started_rx)
+        .await
+        .expect("prompt 2 did not start");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let frames = read_emitted_json(&out_buf);
+        if frames.iter().any(|m| m.get("id") == Some(&json!(10))) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for cancelled prompt 1 response: {frames:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Attempt a concurrent Prompt #3 (id=30) while Prompt #2 is still running: if stale
+    // PromptFinished had cleared `sess.active_prompt = None`, Prompt #3 would erroneously start
+    // instead of failing with an "already running" error!
+    send_line(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "session/prompt",
+            "params": { "sessionId": session_id, "prompt": [{ "type": "text", "text": "third" }] }
+        }),
+    )
+    .await;
+    let deadline3 = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let frames = read_emitted_json(&out_buf);
+        if let Some(resp30) = frames.iter().find(|m| m.get("id") == Some(&json!(30))) {
+            assert!(
+                resp30.get("error").is_some(),
+                "Prompt #2 must still hold active_prompt after Prompt #1 finished; got {resp30}"
+            );
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline3, "timed out waiting for id=30");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Release Prompt #2 and wait for its `end_turn` response BEFORE closing stdin (closing stdin
+    // signals client disconnect and cancels in-flight turns).
+    let _ = release_p2_tx.send(());
+    let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let frames = read_emitted_json(&out_buf);
+        if let Some(resp20) = frames.iter().find(|m| m.get("id") == Some(&json!(20))) {
+            assert_eq!(resp20["result"]["stopReason"], "end_turn", "{resp20}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline2, "timed out waiting for id=20");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    drop(client_w);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), acp_task)
+        .await
+        .expect("acp task did not exit cleanly");
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}

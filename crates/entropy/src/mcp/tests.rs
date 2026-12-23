@@ -3104,3 +3104,275 @@ async fn retry_failed_http_servers_recovers_after_cached_tool_lazy_reconnect() {
     srv2.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn negative_oauth_cache_401_retry_uses_fresh_disk_token_without_refreshing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-mcp-neg-cache-401-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store_path = dir.join("mcp-tokens.json");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_url = format!("http://{addr}/mcp");
+    let token_url = format!("http://{addr}/token");
+    let refresh_hits = Arc::new(AtomicUsize::new(0));
+    let refresh_hits_srv = refresh_hits.clone();
+    let store_p = store_path.clone();
+    let srv_u = server_url.clone();
+    let tok_u = token_url.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let refresh_hits = refresh_hits_srv.clone();
+            let store_p = store_p.clone();
+            let srv_u = srv_u.clone();
+            let tok_u = tok_u.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16_384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("POST /token") {
+                    refresh_hits.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                    return;
+                }
+                let auth = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization").then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let val: Value = serde_json::from_str(body_str).unwrap_or_default();
+                let method = val["method"].as_str().unwrap_or("");
+                let id = val["id"].clone();
+                let resp = match method {
+                    "initialize" => {
+                        let rbody = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "neg-cache-test", "version": "1.0" }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: s-neg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                            rbody.len()
+                        )
+                    }
+                    "notifications/initialized" => {
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                    "tools/call" => {
+                        if auth.is_empty() {
+                            // Out-of-band `/mcp auth` writes a fresh, unexpired PKCE token WITH a
+                            // refresh_token while the client still holds `CachedOAuthState::Absent`.
+                            McpTokenStore::upsert_and_save(
+                                &store_p,
+                                &srv_u,
+                                McpOAuthTokenRecord {
+                                    access_token: "fresh-untried-tok".into(),
+                                    refresh_token: Some("single-use-rt".into()),
+                                    expires_at_unix: Some(u64::MAX / 2),
+                                    token_url: tok_u.clone(),
+                                    client_id: "cid".into(),
+                                    client_secret: None,
+                                    scopes: vec![],
+                                    resource: Some(srv_u.clone()),
+                                    updated_at_unix: 100,
+                                },
+                            )
+                            .unwrap();
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        } else {
+                            assert_eq!(auth, "Bearer fresh-untried-tok");
+                            let rbody = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "content": [{ "type": "text", "text": "used-fresh-token" }] }
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                                rbody.len()
+                            )
+                        }
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    // Connect while token store does not exist yet -> caches `CachedOAuthState::Absent`.
+    let cfg = McpServerConfig {
+        url: Some(server_url.clone()),
+        enabled: true,
+        ..Default::default()
+    };
+    let client = HttpMcpClient::connect_with_token_store("srv", cfg, store_path.clone())
+        .await
+        .unwrap();
+
+    // First `tools/call` hits negative cache (no auth header) -> 401 -> must pick up
+    // `fresh-untried-tok` directly from disk WITHOUT calling `/token`!
+    let res = client
+        .request_with_reinit("tools/call", json!({ "name": "ping", "arguments": {} }))
+        .await
+        .unwrap();
+    assert_eq!(format_mcp_result(&res), "used-fresh-token");
+    assert_eq!(
+        refresh_hits.load(Ordering::SeqCst),
+        0,
+        "must not invoke /token refresh endpoint for a fresh untried token on disk"
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn retry_failed_http_servers_preserves_resource_only_server_without_tools_capability() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-mcp-retry-resource-only-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Reserve a free port, drop listener so initial connect fails, then bring up a resource-only
+    // HTTP MCP server that advertises `resources` (NO `tools`) and returns -32601 on `tools/list`.
+    let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = probe_listener.local_addr().unwrap();
+    drop(probe_listener);
+
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "docs".to_string(),
+        McpServerConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            enabled: true,
+            ..Default::default()
+        },
+    );
+
+    let mgr = McpManager::connect_all_with_cache(&servers, &dir, None).await;
+    assert!(!mgr.live_statuses()[0].connected);
+
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16_384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let val: Value = serde_json::from_str(body_str).unwrap_or_default();
+                let method = val["method"].as_str().unwrap_or("");
+                let id = val["id"].clone();
+                let resp = match method {
+                    "initialize" => {
+                        let rbody = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": { "resources": {} },
+                                "serverInfo": { "name": "resource-only", "version": "1.0" }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: s-res\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                            rbody.len()
+                        )
+                    }
+                    "notifications/initialized" => {
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                    "tools/list" => {
+                        let rbody = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "Method not found" }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                            rbody.len()
+                        )
+                    }
+                    "resources/list" => {
+                        let rbody = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "resources": [{ "uri": "docs://readme", "name": "README" }]
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                            rbody.len()
+                        )
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    mgr.retry_failed_http_servers().await;
+    let st = mgr.live_statuses();
+    assert!(
+        st[0].connected && st[0].error.is_none(),
+        "resource-only HTTP server must recover via retry_failed_http_servers without being evicted: {st:?}"
+    );
+    let (_tx, cancel_rx) = watch::channel(false);
+    let res_out = mgr
+        .run("mcp_resource", r#"{"server":"docs"}"#, cancel_rx, None)
+        .await;
+    assert!(res_out.contains("docs://readme"), "{res_out}");
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

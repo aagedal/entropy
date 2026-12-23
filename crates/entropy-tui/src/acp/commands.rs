@@ -18,7 +18,8 @@ use crate::stdio_writer::AsyncFrameWriter;
 use super::{
     AcpConfig, AcpSession, ActivePrompt, InternalEvent, JSONRPC_INTERNAL_ERROR,
     JSONRPC_INVALID_PARAMS, PendingClientRequests, apply_session_mode, emit_config_options_update,
-    emit_session_update, emit_text_chunk, spawn_acp_turn, write_rpc_error, write_rpc_result,
+    emit_session_update, emit_text_chunk, next_acp_prompt_seq, spawn_acp_turn, write_rpc_error,
+    write_rpc_result,
 };
 
 pub(super) async fn emit_available_commands(
@@ -128,9 +129,11 @@ pub(super) async fn try_handle_acp_slash_command(
             let cfg_clone = sess.config.clone();
             let writer_clone = writer.clone();
             let sid = session_id.to_string();
+            let prompt_seq = next_acp_prompt_seq();
             let cancelled = Arc::new(AtomicBool::new(false));
             let (cancel_tx, mut cancel_rx) = watch::channel(false);
             sess.active_prompt = Some(ActivePrompt {
+                seq: prompt_seq,
                 cancelled: cancelled.clone(),
                 cancel_tx,
             });
@@ -192,6 +195,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 };
                 let _ = internal_tx.send(InternalEvent::PromptFinished {
                     session_id: sid,
+                    prompt_seq,
                     request_id: req_id,
                     stop_reason,
                     error: None,
@@ -224,9 +228,11 @@ pub(super) async fn try_handle_acp_slash_command(
                 write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
                 return true;
             }
+            let prompt_seq = next_acp_prompt_seq();
             let cancelled = Arc::new(AtomicBool::new(false));
             let (cancel_tx, mut cancel_rx) = watch::channel(false);
             sess.active_prompt = Some(ActivePrompt {
+                seq: prompt_seq,
                 cancelled: cancelled.clone(),
                 cancel_tx,
             });
@@ -241,6 +247,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 struct SideChatPanicGuard {
                     internal_tx: mpsc::UnboundedSender<InternalEvent>,
                     sid: String,
+                    prompt_seq: u64,
                     req_id: Option<Value>,
                 }
                 impl Drop for SideChatPanicGuard {
@@ -248,6 +255,7 @@ pub(super) async fn try_handle_acp_slash_command(
                         if let Some(req_id) = self.req_id.take() {
                             let _ = self.internal_tx.send(InternalEvent::PromptFinished {
                                 session_id: self.sid.clone(),
+                                prompt_seq: self.prompt_seq,
                                 request_id: req_id,
                                 stop_reason: "end_turn",
                                 error: Some(
@@ -261,6 +269,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 let mut panic_guard = SideChatPanicGuard {
                     internal_tx: internal_tx.clone(),
                     sid: sid.clone(),
+                    prompt_seq,
                     req_id: Some(req_id.clone()),
                 };
                 let res = tokio::select! {
@@ -285,6 +294,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 let req_id = panic_guard.req_id.take().unwrap_or(req_id);
                 let _ = internal_tx.send(InternalEvent::PromptFinished {
                     session_id: sid,
+                    prompt_seq,
                     request_id: req_id,
                     stop_reason,
                     error,
@@ -501,9 +511,11 @@ pub(super) async fn try_handle_acp_slash_command(
                 .await;
                 return true;
             }
+            let prompt_seq = next_acp_prompt_seq();
             let cancelled = Arc::new(AtomicBool::new(false));
             let (cancel_tx, mut cancel_rx) = watch::channel(false);
             sess.active_prompt = Some(ActivePrompt {
+                seq: prompt_seq,
                 cancelled: cancelled.clone(),
                 cancel_tx,
             });
@@ -520,6 +532,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 struct CompactPanicGuard {
                     internal_tx: mpsc::UnboundedSender<InternalEvent>,
                     sid: String,
+                    prompt_seq: u64,
                     req_id: Option<Value>,
                 }
                 impl Drop for CompactPanicGuard {
@@ -527,6 +540,7 @@ pub(super) async fn try_handle_acp_slash_command(
                         if let Some(req_id) = self.req_id.take() {
                             let _ = self.internal_tx.send(InternalEvent::PromptFinished {
                                 session_id: self.sid.clone(),
+                                prompt_seq: self.prompt_seq,
                                 request_id: req_id,
                                 stop_reason: "end_turn",
                                 error: Some("internal error: compaction task terminated unexpectedly".into()),
@@ -538,6 +552,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 let mut panic_guard = CompactPanicGuard {
                     internal_tx: internal_tx.clone(),
                     sid: sid.clone(),
+                    prompt_seq,
                     req_id: Some(req_id.clone()),
                 };
                 let compaction_cfg = compaction_cfg.clone();
@@ -581,6 +596,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 let req_id = panic_guard.req_id.take().unwrap_or(req_id);
                 let _ = internal_tx.send(InternalEvent::PromptFinished {
                     session_id: sid,
+                    prompt_seq,
                     request_id: req_id,
                     stop_reason,
                     error,
@@ -600,9 +616,11 @@ pub(super) async fn try_handle_acp_slash_command(
                 .await;
                 return true;
             }
+            let prompt_seq = next_acp_prompt_seq();
             let cancelled = Arc::new(AtomicBool::new(false));
             let (cancel_tx, parent_cancel) = watch::channel(false);
             sess.active_prompt = Some(ActivePrompt {
+                seq: prompt_seq,
                 cancelled: cancelled.clone(),
                 cancel_tx,
             });
@@ -643,6 +661,7 @@ pub(super) async fn try_handle_acp_slash_command(
                     internal_tx: mpsc::UnboundedSender<InternalEvent>,
                     sessions_mgr: Arc<entropy::SessionManager>,
                     sid: String,
+                    prompt_seq: u64,
                     req_id: Option<Value>,
                     registered_sub_id: Option<String>,
                 }
@@ -654,6 +673,7 @@ pub(super) async fn try_handle_acp_slash_command(
                         if let Some(req_id) = self.req_id.take() {
                             let _ = self.internal_tx.send(InternalEvent::PromptFinished {
                                 session_id: self.sid.clone(),
+                                prompt_seq: self.prompt_seq,
                                 request_id: req_id,
                                 stop_reason: "end_turn",
                                 error: Some("internal error: review task terminated unexpectedly".into()),
@@ -666,6 +686,7 @@ pub(super) async fn try_handle_acp_slash_command(
                     internal_tx: internal_tx.clone(),
                     sessions_mgr: sessions_mgr.clone(),
                     sid: sid.clone(),
+                    prompt_seq,
                     req_id: Some(req_id.clone()),
                     registered_sub_id: None,
                 };
@@ -685,6 +706,7 @@ pub(super) async fn try_handle_acp_slash_command(
                         let req_id = panic_guard.req_id.take().unwrap_or(req_id);
                         let _ = internal_tx.send(InternalEvent::PromptFinished {
                             session_id: sid,
+                            prompt_seq,
                             request_id: req_id,
                             stop_reason: "cancelled",
                             error: None,
@@ -696,6 +718,7 @@ pub(super) async fn try_handle_acp_slash_command(
                         let req_id = panic_guard.req_id.take().unwrap_or(req_id);
                         let _ = internal_tx.send(InternalEvent::PromptFinished {
                             session_id: sid,
+                            prompt_seq,
                             request_id: req_id,
                             stop_reason: "cancelled",
                             error: None,
@@ -708,6 +731,7 @@ pub(super) async fn try_handle_acp_slash_command(
                         let req_id = panic_guard.req_id.take().unwrap_or(req_id);
                         let _ = internal_tx.send(InternalEvent::PromptFinished {
                             session_id: sid,
+                            prompt_seq,
                             request_id: req_id,
                             stop_reason: "end_turn",
                             error: Some(format!("{e:#}")),
@@ -776,6 +800,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 let req_id = panic_guard.req_id.take().unwrap_or(req_id);
                 let _ = internal_tx.send(InternalEvent::PromptFinished {
                     session_id: sid,
+                    prompt_seq,
                     request_id: req_id,
                     stop_reason,
                     error,

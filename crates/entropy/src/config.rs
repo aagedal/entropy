@@ -2971,10 +2971,7 @@ impl EntropyConfig {
             });
             (endpoint_url(target_url, wire), Some(wire))
         } else if let Some(wire) = resolved.wire {
-            (
-                endpoint_url(&normalize_base_url(&parent.completions_url), wire),
-                Some(wire),
-            )
+            (endpoint_url(&parent.completions_url, wire), Some(wire))
         } else {
             (parent.completions_url.clone(), None)
         };
@@ -3068,10 +3065,7 @@ impl EntropyConfig {
             });
             (endpoint_url(target_url, wire), Some(wire))
         } else if let Some(wire) = resolved.wire {
-            (
-                endpoint_url(&normalize_base_url(&parent.completions_url), wire),
-                Some(wire),
-            )
+            (endpoint_url(&parent.completions_url, wire), Some(wire))
         } else {
             (parent.completions_url.clone(), None)
         };
@@ -4889,5 +4883,41 @@ profile = "fast_model"
         let split_disable = disable.split_safe_and_sensitive();
         assert_eq!(split_disable.safe.auto_load_skills, Some(false));
         assert!(split_disable.sensitive_items.is_empty());
+    }
+
+    #[test]
+    fn wire_override_without_base_url_preserves_parent_query_params() {
+        let parent = ModelEndpoint::new(
+            "https://res.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01",
+            "az-key",
+            "gpt4",
+            128_000,
+        );
+        let mut cfg = EntropyConfig::default();
+        cfg.subagent.wire = Some(WireProtocol::OpenAiResponses);
+        let sub_ep = cfg
+            .resolve_subagent_endpoint(&parent)
+            .expect("expected subagent endpoint");
+        assert_eq!(
+            sub_ep.completions_url,
+            "https://res.openai.azure.com/openai/deployments/gpt4/responses?api-version=2024-06-01"
+        );
+        assert_eq!(sub_ep.wire, Some(WireProtocol::OpenAiResponses));
+
+        cfg.profiles.insert(
+            "resp-only".into(),
+            ProfileConfig {
+                wire: Some(WireProtocol::OpenAiResponses),
+                ..Default::default()
+            },
+        );
+        let prof_ep = cfg
+            .resolve_profile_endpoint(Some("resp-only"), None, None, &parent)
+            .expect("expected profile endpoint");
+        assert_eq!(
+            prof_ep.completions_url,
+            "https://res.openai.azure.com/openai/deployments/gpt4/responses?api-version=2024-06-01"
+        );
+        assert_eq!(prof_ep.wire, Some(WireProtocol::OpenAiResponses));
     }
 }

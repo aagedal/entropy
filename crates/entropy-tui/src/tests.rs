@@ -3266,3 +3266,38 @@ fn profile_wire_override_persists_and_clears_stale_fields_across_save_paths() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn validate_session_exists_before_worktree_rejects_missing_and_accepts_existing() {
+    let root = std::env::temp_dir().join(format!(
+        "entropy-validate-sess-before-wt-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+
+    // Missing session fails before any worktree would be created.
+    assert!(
+        crate::validate_session_exists_before_worktree(&store, &ws, "does-not-exist").is_err()
+    );
+
+    // Session in the same project succeeds.
+    let pid = project_id_for_path(&ws);
+    let mut chat_same = Chat::new(&pid);
+    store.save(&mut chat_same).unwrap();
+    crate::validate_session_exists_before_worktree(&store, &ws, &chat_same.id).unwrap();
+
+    // Session under another project slug (e.g. an existing worktree or moved directory) also succeeds.
+    let other_pid = project_id_for_path(&root.join("other_worktree"));
+    let mut chat_other = Chat::new(&other_pid);
+    store.save(&mut chat_other).unwrap();
+    crate::validate_session_exists_before_worktree(&store, &ws, &chat_other.id).unwrap();
+
+    let _ = std::fs::remove_dir_all(&root);
+}
