@@ -1733,7 +1733,10 @@ async fn prune_state_syncs_and_persists_after_emergency_pruning() {
         &mut child_chat,
         "running",
         None,
-        Instant::now(),
+        ElapsedClock {
+            run_started_at: Instant::now(),
+            prior_elapsed_ms: 0,
+        },
     )
     .await;
 
@@ -1808,7 +1811,10 @@ async fn worktree_salvage_appends_masked_assistant_message_preserving_role_alter
         Some(&persistence),
         &mut child_chat,
         None,
-        Instant::now(),
+        ElapsedClock {
+            run_started_at: Instant::now(),
+            prior_elapsed_ms: 0,
+        },
         &masker,
     )
     .await;
@@ -1914,7 +1920,10 @@ async fn persisted_assistant_messages_mask_content_and_reasoning_secrets() {
         persisted_msg,
         "done",
         None,
-        Instant::now(),
+        ElapsedClock {
+            run_started_at: Instant::now(),
+            prior_elapsed_ms: 0,
+        },
     )
     .await;
 
@@ -2490,6 +2499,88 @@ async fn resumed_subagent_emits_only_run_usage_while_persisting_lifetime_totals(
     assert_eq!(meta.prompt_tokens, Some(1300));
     assert_eq!(meta.completion_tokens, Some(250));
     assert_eq!(meta.total_tokens, Some(1550));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn resume_worktree_subagent_with_verify_mode_is_rejected_and_elapsed_clock_saturates() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-sub-wt-verify-guard-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let store = ChatStore::at(dir.join("chats"));
+    let mut child = Chat::new_subagent("proj", "parent_w", "call_wt_1", "Edit", "Run 1", "local");
+    child.messages.push(json!({ "role": "user", "content": "edit file" }));
+    child.messages.push(json!({ "role": "assistant", "content": "done" }));
+    if let Some(meta) = child.subagent.as_mut() {
+        meta.mode = Some("worktree".into());
+        meta.elapsed_ms = Some(u64::MAX - 5);
+    }
+    store.save(&mut child).unwrap();
+
+    // Resuming a `worktree` sub-agent with `mode: "verify"` must be rejected instead of running
+    // verification commands against the unedited main workspace.
+    let persistence = SubagentPersistence {
+        store: store.clone(),
+        project_id: "proj".into(),
+    };
+    let endpoint = ModelEndpoint::new("http://127.0.0.1:9/v1/chat/completions", "", "local", 32_768);
+    let (_ptx, prx) = watch::channel(false);
+    let (_stx, srx) = watch::channel(false);
+    let req = SubagentRequest {
+        id: "call_wt_2".into(),
+        role: "Verify".into(),
+        title: "Verify".into(),
+        prompt: "run tests".into(),
+        mode: SubagentMode::Verify,
+        resume: Some(child.id.clone()),
+        max_steps: Some(2),
+    };
+    let out = run_subagent_loop_with_capabilities(
+        "proj",
+        "parent_w",
+        &[WorkspaceFolder {
+            path: dir.clone(),
+            writable: false,
+        }],
+        &endpoint,
+        "local",
+        &req,
+        prx,
+        srx,
+        None,
+        Some(&persistence),
+        SubagentBudget::for_endpoint(&endpoint),
+        None,
+        SubagentCapabilities::default(),
+    )
+    .await;
+    assert!(
+        out.contains("was created in `worktree` mode") && out.contains("mode: \"worktree\""),
+        "expected mode-downgrade rejection for worktree->verify resume, got: {out}"
+    );
+    // Persisted child mode must remain untouched.
+    let reloaded = store.load("proj", &child.id).unwrap();
+    assert_eq!(
+        reloaded.subagent.as_ref().and_then(|m| m.mode.as_deref()),
+        Some("worktree")
+    );
+
+    // ElapsedClock preserves huge prior_elapsed_ms (larger than machine uptime) without resetting.
+    let huge_prior = 100 * 365 * 86_400 * 1_000u64; // 100 years in ms
+    let clock = ElapsedClock {
+        run_started_at: Instant::now(),
+        prior_elapsed_ms: huge_prior,
+    };
+    assert!(clock.elapsed_ms() >= huge_prior);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

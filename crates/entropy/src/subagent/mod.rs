@@ -902,15 +902,15 @@ async fn run_subagent_loop_with_capabilities_inner(
         None
     };
 
-    // Prevent silently downgrading a resumed `worktree` or `verify` sub-agent to `read_only`
-    // when the model omits `mode` (which would load a worktree transcript into a read-only
-    // workspace without recreating the worktree or re-applying its prior patch).
-    if req.mode == SubagentMode::ReadOnly
-        && let Some(saved_mode) = loaded_resume_chat
-            .as_ref()
-            .and_then(|c| c.subagent.as_ref())
-            .and_then(|m| m.mode.as_deref())
-        && matches!(saved_mode, "worktree" | "verify")
+    // Prevent silently downgrading a resumed `worktree` sub-agent (to `read_only` or `verify`) or
+    // a resumed `verify` sub-agent (to `read_only`), which would load a prior transcript against
+    // the wrong workspace without recreating the worktree or re-applying its prior patch.
+    if let Some(saved_mode) = loaded_resume_chat
+        .as_ref()
+        .and_then(|c| c.subagent.as_ref())
+        .and_then(|m| m.mode.as_deref())
+        && ((saved_mode == "worktree" && req.mode != SubagentMode::Worktree)
+            || (saved_mode == "verify" && req.mode == SubagentMode::ReadOnly))
     {
         let cid = req.resume.as_deref().unwrap_or("");
         return (
@@ -1252,9 +1252,10 @@ async fn run_subagent_loop_with_capabilities_inner(
     }
 
     let run_started_at = started_at;
-    let started_at = run_started_at
-        .checked_sub(Duration::from_millis(prior_elapsed_ms))
-        .unwrap_or(run_started_at);
+    let started_at = ElapsedClock {
+        run_started_at,
+        prior_elapsed_ms,
+    };
     // Track this invocation's token usage separately from `prior_usage` so observers and parent
     // callers count only the new work on resume, while persisted `SubagentMeta` totals accumulate
     // lifetime tokens across resumes.
@@ -3121,6 +3122,19 @@ fn mask_assistant_message(msg: &mut Value, secret_masker: &crate::secrets::Secre
     }
 }
 
+#[derive(Clone, Copy)]
+struct ElapsedClock {
+    run_started_at: Instant,
+    prior_elapsed_ms: u64,
+}
+
+impl ElapsedClock {
+    fn elapsed_ms(self) -> u64 {
+        self.prior_elapsed_ms
+            .saturating_add(self.run_started_at.elapsed().as_millis() as u64)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_salvage_worktree_on_synthesis_error(
     err: &anyhow::Error,
@@ -3130,7 +3144,7 @@ async fn try_salvage_worktree_on_synthesis_error(
     persistence: Option<&SubagentPersistence>,
     child_chat: &mut Option<Chat>,
     usage: Option<TokenUsage>,
-    started_at: Instant,
+    started_at: ElapsedClock,
     secret_masker: &crate::secrets::SecretMasker,
 ) -> Option<(String, std::path::PathBuf, bool)> {
     worktree?;
@@ -3295,11 +3309,11 @@ fn update_child_meta(
     chat: &mut Chat,
     status: &str,
     usage: Option<TokenUsage>,
-    started_at: Instant,
+    started_at: ElapsedClock,
 ) {
     if let Some(meta) = chat.subagent.as_mut() {
         meta.status = Some(status.to_string());
-        meta.elapsed_ms = Some(started_at.elapsed().as_millis() as u64);
+        meta.elapsed_ms = Some(started_at.elapsed_ms());
         if let Some(u) = usage {
             meta.prompt_tokens = Some(u.prompt_tokens);
             meta.completion_tokens = Some(u.completion_tokens);
@@ -3314,7 +3328,7 @@ async fn save_child_message(
     message: Value,
     status: &str,
     usage: Option<TokenUsage>,
-    started_at: Instant,
+    started_at: ElapsedClock,
 ) {
     let (Some(p), Some(chat)) = (persistence, child_chat.as_mut()) else {
         return;
@@ -3329,7 +3343,7 @@ async fn finalize_child_meta(
     child_chat: &mut Option<Chat>,
     status: &str,
     usage: Option<TokenUsage>,
-    started_at: Instant,
+    started_at: ElapsedClock,
 ) {
     let (Some(p), Some(chat)) = (persistence, child_chat.as_mut()) else {
         return;
