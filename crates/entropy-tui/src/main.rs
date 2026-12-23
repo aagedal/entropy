@@ -678,20 +678,7 @@ async fn main() -> anyhow::Result<()> {
                 .profiles
                 .iter()
                 .map(|(name, prof)| {
-                    let wire = prof
-                        .wire
-                        .or_else(|| {
-                            prof.base_url
-                                .as_deref()
-                                .and_then(entropy::WireProtocol::explicit_from_endpoint_url)
-                        })
-                        .or_else(|| {
-                            prof.provider
-                                .as_deref()
-                                .and_then(entropy::find_provider_preset)
-                                .map(|p| p.wire)
-                        })
-                        .unwrap_or_default();
+                    let wire = prof.effective_wire();
                     serde_json::json!({
                         "name": name,
                         "active": cfg.profile.as_deref() == Some(name.as_str()),
@@ -724,20 +711,7 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     " "
                 };
-                let wire = prof
-                    .wire
-                    .or_else(|| {
-                        prof.base_url
-                            .as_deref()
-                            .and_then(entropy::WireProtocol::explicit_from_endpoint_url)
-                    })
-                    .or_else(|| {
-                        prof.provider
-                            .as_deref()
-                            .and_then(entropy::find_provider_preset)
-                            .map(|p| p.wire)
-                    })
-                    .unwrap_or_default();
+                let wire = prof.effective_wire();
                 let target = prof
                     .base_url
                     .as_deref()
@@ -3641,41 +3615,34 @@ pub(crate) fn save_profile_cli_to(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let effective_wire = wire
-        .or_else(|| {
-            normalized_url
-                .as_deref()
-                .and_then(entropy::WireProtocol::explicit_from_endpoint_url)
-        })
-        .or_else(|| preset.map(|p| p.wire))
-        .unwrap_or_default();
-
     let mut cfg = if path.exists() {
         EntropyConfig::load_file(path)?
     } else {
         EntropyConfig::default()
     };
     let mut prof = cfg.profiles.get(&name).cloned().unwrap_or_default();
+    let target_changed = preset.is_some() || normalized_url.is_some();
     if let Some(p) = preset {
         prof.provider = Some(p.id.to_string());
+        if normalized_url.is_none() {
+            prof.base_url = None;
+        }
     } else if normalized_url.is_some() {
         prof.provider = None;
     }
     if let Some(u) = normalized_url.clone() {
         prof.base_url = Some(u);
     }
-    if wire.is_some() {
-        prof.wire = if effective_wire == entropy::WireProtocol::OpenAiCompletions {
-            None
-        } else {
-            Some(effective_wire)
-        };
-    } else if normalized_url.is_some()
-        && let Some(explicit) = normalized_url
-            .as_deref()
-            .and_then(entropy::WireProtocol::explicit_from_endpoint_url)
-    {
-        prof.wire = (explicit != entropy::WireProtocol::OpenAiCompletions).then_some(explicit);
+    if let Some(explicit_wire) = wire {
+        prof.wire = entropy::ProfileConfig::wire_override_for_target(
+            explicit_wire,
+            prof.provider.as_deref(),
+            prof.base_url.as_deref(),
+        );
+    } else if target_changed {
+        // Switching to a new provider preset or URL without `--wire` resets any stale wire
+        // override from the previous profile so resolution infers cleanly from the new target.
+        prof.wire = None;
     }
     if let Some(k) = api_key_clean.clone() {
         prof.api_key = Some(k);
@@ -3704,7 +3671,7 @@ pub(crate) fn save_profile_cli_to(
         name: name.clone(),
         provider: prof.provider.clone(),
         base_url: prof.base_url.clone(),
-        wire: effective_wire,
+        wire: prof.effective_wire(),
         model: prof.model.clone(),
         api_key_env: prof.api_key_env.clone(),
         has_api_key: prof.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()),

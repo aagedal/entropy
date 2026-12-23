@@ -296,11 +296,7 @@ impl CustomEndpointEditor {
             .clone()
             .or_else(|| preset.map(|p| p.base_url.to_string()))
             .unwrap_or_default();
-        let wire = prof
-            .wire
-            .or_else(|| WireProtocol::explicit_from_endpoint_url(&base_url))
-            .or_else(|| preset.map(|p| p.wire))
-            .unwrap_or_default();
+        let wire = prof.effective_wire();
         let (auth_mode, auth_value) = if let Some(key) = prof
             .api_key
             .as_deref()
@@ -519,12 +515,8 @@ impl CustomEndpointEditor {
         // Custom endpoints are keyed by explicit `base_url`; clear any old `provider` preset so
         // changing the URL or auth never silently pulls in an old preset's default env var or model.
         prof.provider = None;
+        prof.wire = ProfileConfig::wire_override_for_target(self.wire, None, Some(&base_url));
         prof.base_url = Some(base_url);
-        prof.wire = if self.wire == WireProtocol::OpenAiCompletions {
-            None
-        } else {
-            Some(self.wire)
-        };
         prof.api_key = api_key;
         prof.api_key_env = api_key_env;
         let model_trimmed = self.model.trim();

@@ -412,11 +412,16 @@ pub(crate) fn open_memory_editor<W: io::Write>(
                 );
             } else if let Some(loaded) = entropy::load_project_memory(&state.workspace_root) {
                 let toks = entropy::context::estimate_value_tokens(&serde_json::Value::String(loaded));
+                let char_count = trimmed.chars().count();
+                let suffix = if char_count > entropy::MAX_MEMORY_CHARS {
+                    format!(" — capped at {} chars", entropy::MAX_MEMORY_CHARS)
+                } else {
+                    String::new()
+                };
                 state.push_notice(
                     format!(
-                        "Updated {} (~{toks} tok, {} / {} chars).",
+                        "Updated {} (~{toks} tok, {char_count} / {} chars{suffix}).",
                         entropy::PROJECT_MEMORY_FILE,
-                        trimmed.len(),
                         entropy::MAX_MEMORY_CHARS
                     ),
                     false,
