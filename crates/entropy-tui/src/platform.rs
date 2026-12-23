@@ -515,12 +515,13 @@ pub(crate) fn try_attach_dropped_image(
     if !matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "webp" | "gif")) {
         return false;
     }
+    let max_dim = state.config.effective_image_max_dimension();
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let tx = tx.clone();
         let raw_pasted = pasted.to_string();
         handle.spawn_blocking(move || {
             let image = if candidate.is_file() {
-                ImageAttachment::from_path(&candidate).ok()
+                ImageAttachment::from_path_with_max_dim(&candidate, max_dim).ok()
             } else {
                 None
             };
@@ -534,7 +535,7 @@ pub(crate) fn try_attach_dropped_image(
     if !candidate.is_file() {
         return false;
     }
-    match ImageAttachment::from_path(&candidate) {
+    match ImageAttachment::from_path_with_max_dim(&candidate, max_dim) {
         Ok(img) => {
             if state.pending_images.len() >= entropy::MAX_IMAGES_PER_MESSAGE {
                 state.set_warn_toast(format!(
@@ -544,8 +545,9 @@ pub(crate) fn try_attach_dropped_image(
                 return true;
             }
             let label = img.name.clone();
+            let detail = img.summary_detail();
             state.pending_images.push(img);
-            state.push_notice(format!("Attached dropped image `{label}`."), false);
+            state.push_notice(format!("Attached dropped image `{label}` ({detail})."), false);
             true
         }
         Err(_) => false,
@@ -554,15 +556,18 @@ pub(crate) fn try_attach_dropped_image(
 
 /// Reads a PNG image from the OS clipboard (`wl-paste`, `xclip`, `pngpaste`, or macOS `osascript`)
 /// asynchronously off the TUI thread and delivers it via [`TuiEvent::ClipboardImageLoaded`] (`Ctrl+V`).
-pub(crate) fn spawn_clipboard_image_attach(tx: &mpsc::UnboundedSender<TuiEvent>) {
+pub(crate) fn spawn_clipboard_image_attach(
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+    max_dim: Option<u32>,
+) {
     let tx = tx.clone();
     tokio::task::spawn_blocking(move || {
-        let result = capture_clipboard_image();
+        let result = capture_clipboard_image(max_dim);
         let _ = tx.send(TuiEvent::ClipboardImageLoaded { result });
     });
 }
 
-fn capture_clipboard_image() -> Result<ImageAttachment, String> {
+fn capture_clipboard_image(max_dim: Option<u32>) -> Result<ImageAttachment, String> {
     const NO_IMAGE_MSG: &str = "No image found in clipboard (requires `wl-paste`, `xclip`, `pngpaste`, or macOS clipboard image).";
     #[cfg(target_os = "macos")]
     {
@@ -572,7 +577,7 @@ fn capture_clipboard_image() -> Result<ImageAttachment, String> {
         let result = if !captured {
             Err(NO_IMAGE_MSG.into())
         } else {
-            ImageAttachment::from_path(&tmp)
+            ImageAttachment::from_path_with_max_dim(&tmp, max_dim)
                 .map(|mut img| {
                     img.name = "clipboard.png".into();
                     img.path = None;
@@ -585,6 +590,11 @@ fn capture_clipboard_image() -> Result<ImageAttachment, String> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let raw_cap = if max_dim.is_some() {
+            entropy::attachments::MAX_RAW_IMAGE_INPUT_BYTES
+        } else {
+            entropy::attachments::MAX_IMAGE_BYTES
+        };
         for (bin, args) in [
             ("wl-paste", &["--no-newline", "--type", "image/png"][..]),
             ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"][..]),
@@ -592,11 +602,11 @@ fn capture_clipboard_image() -> Result<ImageAttachment, String> {
             if let Some(bytes) = run_bounded_clipboard_cmd(
                 bin,
                 args,
-                entropy::attachments::MAX_IMAGE_BYTES + 1,
+                raw_cap + 1,
                 std::time::Duration::from_secs(4),
             ) && !bytes.is_empty()
             {
-                return ImageAttachment::from_bytes("clipboard.png", &bytes)
+                return ImageAttachment::from_bytes_with_max_dim("clipboard.png", &bytes, max_dim)
                     .map_err(|e| format!("Clipboard image error: {e:#}"));
             }
         }
@@ -604,6 +614,7 @@ fn capture_clipboard_image() -> Result<ImageAttachment, String> {
     }
     #[cfg(not(unix))]
     {
+        let _ = max_dim;
         Err(NO_IMAGE_MSG.into())
     }
 }

@@ -1027,6 +1027,14 @@ pub struct EntropyConfig {
     /// startup (cached for 12 hours; defaults to `true`; also disabled by `ENTROPY_NO_UPDATE_CHECK=1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_update_check: Option<bool>,
+    /// Automatically downscale attached/read images whose long edge exceeds `image_max_dimension`
+    /// (`true` by default; set `false` to send original full-resolution images unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_auto_resize: Option<bool>,
+    /// Maximum long-edge pixel dimension for automatic image downscaling (`2048` by default,
+    /// clamped to `256..=16384`; set `0` or `image_auto_resize = false` to disable resizing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_max_dimension: Option<u32>,
     /// Opt-in automatic injection of discovered `SKILL.md` skills into the system prompt index so
     /// the agent can proactively discover and load skills on its own (`false`/unset by default:
     /// skills are loaded on demand via `/<skill>` slash commands with 0 base prompt tokens).
@@ -1177,6 +1185,8 @@ impl std::fmt::Debug for EntropyConfig {
             max_conversation_width,
             macos_option_shortcuts,
             auto_update_check,
+            image_auto_resize,
+            image_max_dimension,
             auto_load_skills,
             git_checkpoints,
             post_edit_check,
@@ -1229,6 +1239,8 @@ impl std::fmt::Debug for EntropyConfig {
             .field("max_conversation_width", max_conversation_width)
             .field("macos_option_shortcuts", macos_option_shortcuts)
             .field("auto_update_check", auto_update_check)
+            .field("image_auto_resize", image_auto_resize)
+            .field("image_max_dimension", image_max_dimension)
             .field("auto_load_skills", auto_load_skills)
             .field("git_checkpoints", git_checkpoints)
             .field("post_edit_check", post_edit_check)
@@ -1774,6 +1786,8 @@ impl EntropyConfig {
         }
         // `resource_meter` only formats an append-only status line on tool results.
         safe.resource_meter = self.resource_meter;
+        safe.image_auto_resize = self.image_auto_resize;
+        safe.image_max_dimension = self.image_max_dimension;
         if let Some(secs) = self.max_bash_timeout_secs {
             if (1..=crate::tools::MAX_TIMEOUT).contains(&secs) {
                 safe.max_bash_timeout_secs = Some(secs);
@@ -2505,6 +2519,12 @@ impl EntropyConfig {
         if other.auto_update_check.is_some() {
             self.auto_update_check = other.auto_update_check;
         }
+        if other.image_auto_resize.is_some() {
+            self.image_auto_resize = other.image_auto_resize;
+        }
+        if other.image_max_dimension.is_some() {
+            self.image_max_dimension = other.image_max_dimension;
+        }
         if other.auto_load_skills.is_some() {
             self.auto_load_skills = other.auto_load_skills;
         }
@@ -2796,6 +2816,23 @@ impl EntropyConfig {
     /// `auto_update_check = false` or `ENTROPY_NO_UPDATE_CHECK=1`).
     pub fn auto_update_check_enabled(&self) -> bool {
         self.auto_update_check.unwrap_or(true) && !crate::update::is_update_check_disabled_by_env()
+    }
+
+    /// Effective maximum long-edge pixel dimension for automatic image downscaling before sending
+    /// to vision models (`Some(2048)` by default; `None` when `image_auto_resize = false` or
+    /// `image_max_dimension = 0`).
+    pub fn effective_image_max_dimension(&self) -> Option<u32> {
+        if self.image_auto_resize == Some(false) {
+            return None;
+        }
+        match self.image_max_dimension {
+            Some(0) => None,
+            Some(px) => Some(px.clamp(
+                crate::attachments::MIN_IMAGE_MAX_DIMENSION,
+                crate::attachments::MAX_IMAGE_MAX_DIMENSION,
+            )),
+            None => Some(crate::attachments::DEFAULT_IMAGE_MAX_DIMENSION),
+        }
     }
 
     /// Returns whether discovered `SKILL.md` skills are automatically injected into the system
@@ -4742,5 +4779,41 @@ profile = "fast_model"
         assert!(cfg.remove_profile("my-vllm").is_some());
         assert!(!cfg.profiles.contains_key("my-vllm"));
         assert!(cfg.profile.is_none());
+    }
+
+    #[test]
+    fn image_auto_resize_defaults_to_2048_and_can_be_tuned_or_disabled() {
+        let mut cfg = EntropyConfig::default();
+        assert_eq!(
+            cfg.effective_image_max_dimension(),
+            Some(crate::attachments::DEFAULT_IMAGE_MAX_DIMENSION)
+        );
+
+        // Explicit boolean disable overrides any numeric cap.
+        cfg.image_auto_resize = Some(false);
+        cfg.image_max_dimension = Some(1_024);
+        assert_eq!(cfg.effective_image_max_dimension(), None);
+
+        // Numeric `0` also disables resizing.
+        cfg.image_auto_resize = None;
+        cfg.image_max_dimension = Some(0);
+        assert_eq!(cfg.effective_image_max_dimension(), None);
+
+        // Positive values clamp cleanly to 256..=16384.
+        cfg.image_max_dimension = Some(64);
+        assert_eq!(cfg.effective_image_max_dimension(), Some(256));
+        cfg.image_max_dimension = Some(99_999);
+        assert_eq!(cfg.effective_image_max_dimension(), Some(16_384));
+
+        // Project-level image resize settings are treated as safe (no workspace trust required).
+        let proj = EntropyConfig {
+            image_auto_resize: Some(false),
+            image_max_dimension: Some(1_568),
+            ..Default::default()
+        };
+        let split = proj.split_safe_and_sensitive();
+        assert!(split.sensitive_items.is_empty());
+        assert_eq!(split.safe.image_auto_resize, Some(false));
+        assert_eq!(split.safe.image_max_dimension, Some(1_568));
     }
 }

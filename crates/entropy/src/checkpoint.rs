@@ -486,8 +486,59 @@ fn hardened_git_cmd_with_overrides(
 
 /// Resolves the Git repository root (`--show-toplevel`) only when `workspace_root` itself is the
 /// repository root (preventing accidental snapshots of a parent Git repo outside the workspace).
+/// Returns `true` when `dir` is unsafe for automatic Git snapshotting:
+/// - filesystem root (`/` or `C:\`),
+/// - the user's `$HOME` directory (often a massive tree or dotfiles repo), or
+/// - equal to or an ancestor of Entropy's own config or application-data directories.
+pub(crate) fn is_unsafe_git_snapshot_dir(dir: &Path) -> bool {
+    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    let mut protected = Vec::new();
+    if let Some(cfg_dir) = crate::config::EntropyConfig::global_path()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        protected.push(cfg_dir);
+    }
+    if let Some(proj) = directories::ProjectDirs::from("me", "aagedal", "Entropy") {
+        protected.push(proj.data_dir().to_path_buf());
+    }
+    is_unsafe_git_snapshot_dir_with(dir, home.as_deref(), &protected)
+}
+
+fn normalize_snapshot_guard_path(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    crate::fs_util::strip_windows_verbatim_prefix(resolved)
+}
+
+fn is_unsafe_git_snapshot_dir_with(
+    dir: &Path,
+    home: Option<&Path>,
+    protected_dirs: &[PathBuf],
+) -> bool {
+    let norm = normalize_snapshot_guard_path(dir);
+    if norm.parent().is_none() {
+        return true;
+    }
+    if let Some(home_dir) = home {
+        let norm_home = normalize_snapshot_guard_path(home_dir);
+        if norm == norm_home {
+            return true;
+        }
+    }
+    for state_dir in protected_dirs {
+        let norm_state = normalize_snapshot_guard_path(state_dir);
+        if norm_state.starts_with(&norm) {
+            return true;
+        }
+    }
+    false
+}
+
 fn git_root_matching_workspace(workspace_root: &Path) -> Option<PathBuf> {
     use std::process::Stdio;
+
+    if is_unsafe_git_snapshot_dir(workspace_root) {
+        return None;
+    }
 
     let out = hardened_git_cmd(workspace_root)
         .args(["rev-parse", "--show-toplevel"])
@@ -501,7 +552,7 @@ fn git_root_matching_workspace(workspace_root: &Path) -> Option<PathBuf> {
     let toplevel = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
     let canon_ws = std::fs::canonicalize(workspace_root).ok()?;
     let canon_top = std::fs::canonicalize(&toplevel).ok()?;
-    if canon_ws == canon_top {
+    if canon_ws == canon_top && !is_unsafe_git_snapshot_dir(&canon_top) {
         Some(canon_top)
     } else {
         None
@@ -570,6 +621,10 @@ impl Drop for PrivateTempIndex {
 /// never modified. Returns `None` outside a Git repo or if `git` fails.
 pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
     use std::process::Stdio;
+
+    if is_unsafe_git_snapshot_dir(repo_root) {
+        return None;
+    }
 
     let tmp_guard = PrivateTempIndex::create("ckpt")?;
     let tmp_index = tmp_guard.path();
@@ -2101,5 +2156,55 @@ mod tests {
             err_short.to_string().contains("invalid git tree OID"),
             "{err_short:#}"
         );
+    }
+
+    #[test]
+    fn unsafe_git_snapshot_dir_blocks_root_home_and_entropy_state_ancestors() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-unsafe-snap-guard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let cfg_dir = fake_home.join(".config").join("entropy");
+        let data_dir = fake_home.join(".local").join("share").join("entropy");
+        let normal_repo = fake_home.join("dev").join("my-repo");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&normal_repo).unwrap();
+        let protected = vec![cfg_dir.clone(), data_dir.clone()];
+
+        #[cfg(unix)]
+        assert!(is_unsafe_git_snapshot_dir_with(
+            Path::new("/"),
+            Some(&fake_home),
+            &protected
+        ));
+        assert!(is_unsafe_git_snapshot_dir_with(
+            &fake_home,
+            Some(&fake_home),
+            &protected
+        ));
+        assert!(is_unsafe_git_snapshot_dir_with(
+            &fake_home.join(".config"),
+            Some(&fake_home),
+            &protected
+        ));
+        assert!(is_unsafe_git_snapshot_dir_with(
+            &cfg_dir,
+            Some(&fake_home),
+            &protected
+        ));
+        assert!(is_unsafe_git_snapshot_dir_with(
+            &data_dir,
+            Some(&fake_home),
+            &protected
+        ));
+        assert!(
+            !is_unsafe_git_snapshot_dir_with(&normal_repo, Some(&fake_home), &protected),
+            "ordinary project repo under $HOME must still allow automatic Git snapshotting"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

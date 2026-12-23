@@ -960,7 +960,15 @@ fn format_acp_context_breakdown(sess: &AcpSession) -> String {
 
 /// Parses ACP `prompt` content blocks (`text`, `resource`, `resource_link`, `image`) into
 /// Entropy's `(text, images)` turn input.
+#[cfg(test)]
 pub(super) fn parse_acp_prompt_blocks(blocks: &[Value]) -> anyhow::Result<(String, Vec<ImageAttachment>)> {
+    parse_acp_prompt_blocks_with_max_dim(blocks, Some(entropy::DEFAULT_IMAGE_MAX_DIMENSION))
+}
+
+pub(super) fn parse_acp_prompt_blocks_with_max_dim(
+    blocks: &[Value],
+    max_dim: Option<u32>,
+) -> anyhow::Result<(String, Vec<ImageAttachment>)> {
     let mut text_parts: Vec<String> = Vec::new();
     let mut images: Vec<ImageAttachment> = Vec::new();
 
@@ -1001,36 +1009,29 @@ pub(super) fn parse_acp_prompt_blocks(blocks: &[Value]) -> anyhow::Result<(Strin
                         );
                     }
                     let trimmed_b64 = data.trim();
+                    let raw_cap = if max_dim.is_some() {
+                        entropy::attachments::MAX_RAW_IMAGE_INPUT_BYTES
+                    } else {
+                        entropy::attachments::MAX_IMAGE_BYTES
+                    };
                     // Base64 expands 3 bytes -> 4 chars; fast-reject grossly oversized strings before decoding.
-                    let max_b64_len = (entropy::attachments::MAX_IMAGE_BYTES / 3 + 2) * 4;
+                    let max_b64_len = (raw_cap / 3 + 2) * 4;
                     if trimmed_b64.len() > max_b64_len {
                         anyhow::bail!(
                             "ACP prompt image exceeds max size ({} MiB)",
-                            entropy::attachments::MAX_IMAGE_BYTES / (1024 * 1024)
+                            raw_cap / (1024 * 1024)
                         );
                     }
                     let decoded = base64::engine::general_purpose::STANDARD
                         .decode(trimmed_b64)
                         .context("invalid base64 image in ACP prompt")?;
-                    if decoded.len() > entropy::attachments::MAX_IMAGE_BYTES {
-                        anyhow::bail!(
-                            "ACP prompt image exceeds max size ({} MiB)",
-                            entropy::attachments::MAX_IMAGE_BYTES / (1024 * 1024)
-                        );
-                    }
-                    let mime = entropy::attachments::detect_mime(&decoded)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "unsupported image format in ACP prompt (expected PNG, JPEG, WebP, or GIF)"
-                            )
-                        })?;
-                    images.push(ImageAttachment {
-                        name: format!("acp-image-{}", idx + 1),
-                        mime: mime.to_string(),
-                        base64: trimmed_b64.to_string(),
-                        size_bytes: decoded.len(),
-                        path: None,
-                    });
+                    let att = ImageAttachment::from_bytes_with_max_dim(
+                        format!("acp-image-{}", idx + 1),
+                        &decoded,
+                        max_dim,
+                    )
+                    .context("ACP prompt image")?;
+                    images.push(att);
                 }
             }
             _ => {}

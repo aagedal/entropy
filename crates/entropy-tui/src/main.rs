@@ -243,6 +243,14 @@ struct Cli {
     #[arg(long = "image", value_name = "PATH")]
     images: Vec<PathBuf>,
 
+    /// Maximum long-edge pixel dimension for automatic image downscaling (default 2048; 0 disables).
+    #[arg(long = "image-max-dimension", value_name = "PX")]
+    image_max_dimension: Option<u32>,
+
+    /// Disable automatic image downscaling and send original full-resolution images unchanged.
+    #[arg(long = "no-image-resize")]
+    no_image_resize: bool,
+
     /// Resume the most recent session for this workspace.
     #[arg(short = 'c', long = "continue")]
     continue_last: bool,
@@ -654,21 +662,8 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let raw_workspace_root = match cli.dir {
-        Some(d) => state::canonicalize_workspace_path(&d)
-            .with_context(|| format!("workspace folder not found: {}", d.display()))?,
-        None => {
-            let cwd =
-                std::env::current_dir().context("couldn't determine current working directory")?;
-            state::canonicalize_workspace_path(&cwd).unwrap_or(cwd)
-        }
-    };
-    anyhow::ensure!(
-        raw_workspace_root.is_dir(),
-        "workspace path is not a directory: {}",
-        raw_workspace_root.display()
-    );
-
+    let (raw_workspace_root, missing_dir_notice) =
+        resolve_cli_workspace_root(cli.dir.as_deref(), cli.session.is_some())?;
     let trust_store_path = WorkspaceTrustStore::default_path();
 
     if cli.list_profiles {
@@ -926,16 +921,6 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let mut initial_images = Vec::new();
-    for path in &cli.images {
-        let resolved = if path.is_absolute() {
-            path.clone()
-        } else {
-            raw_workspace_root.join(path)
-        };
-        initial_images.push(ImageAttachment::from_path(&resolved)?);
-    }
-
     let worktree_info = if let Some(ref wt_arg) = cli.worktree {
         let name = (!wt_arg.trim().is_empty()).then_some(wt_arg.as_str());
         let pre_rules = EntropyConfig::load_with_trust(
@@ -973,7 +958,10 @@ async fn main() -> anyhow::Result<()> {
         trust_store_path.as_deref(),
         cli.trust_workspace,
     );
-    let config_warnings = loaded.warnings;
+    let mut config_warnings = loaded.warnings;
+    if let Some(notice) = missing_dir_notice {
+        config_warnings.push(notice);
+    }
     let mut config = loaded.config;
     // Load any custom themes from `~/.config/entropy/themes/` and apply persisted theme choice
     // unless overridden by `ENTROPY_THEME` or `NO_COLOR`.
@@ -1002,6 +990,8 @@ async fn main() -> anyhow::Result<()> {
         minimal_context: cli.minimal,
         auto_load_skills: cli.auto_load_skills,
         edit_mode: cli.edit_mode.map(Into::into),
+        image_max_dimension: cli.image_max_dimension,
+        no_image_resize: cli.no_image_resize,
     };
     cli_overrides.apply(&mut config);
 
@@ -1059,8 +1049,27 @@ async fn main() -> anyhow::Result<()> {
     };
     let max_steps = cli.max_steps.unwrap_or(MAX_STEPS).max(1);
 
+    let effective_image_max_dim = config.effective_image_max_dimension();
+    let mut initial_images = Vec::new();
+    for path in &cli.images {
+        let resolved = if path.is_absolute() {
+            path.clone()
+        } else {
+            workspace_root.join(path)
+        };
+        initial_images.push(ImageAttachment::from_path_with_max_dim(
+            &resolved,
+            effective_image_max_dim,
+        )?);
+    }
+
     let initial_chat = if let Some(id) = cli.session {
-        store.load(&project_id, &id)?
+        let (chat, migrated_notice) =
+            load_or_fork_session_for_workspace(&store, &project_id, &id, &workspace_root)?;
+        if let Some(notice) = migrated_notice {
+            config_warnings.push(notice);
+        }
+        chat
     } else if cli.continue_last {
         store
             .list(&project_id)
@@ -1430,6 +1439,7 @@ pub(crate) fn build_turn_config_with_host(
         .with_secret_env_vars(config_secret_env_vars.clone())
         .with_direct_secrets(config_direct_secrets.clone())
         .with_max_bash_timeout(config.effective_max_bash_timeout_secs())
+        .with_image_max_dimension(config.effective_image_max_dimension())
         // Minimal mode hides the `bg` polling parameter from the `bash` tool schema, so use the
         // longer silent-idle window (45s) and disable 30s active foreground auto-backgrounding by
         // default unless explicitly configured in `config.toml`.
@@ -2267,6 +2277,7 @@ async fn tui_event_loop<W: io::Write>(
             || state.update_in_progress
             || welcome_animating
             || state.queued_prompt.is_some()
+            || state.queued_compact.is_some()
             || !state.queued_turn_items.is_empty()
             || state.active_subagents.values().any(|s| s.is_running())
             || state.has_running_bash_commands();
@@ -2339,7 +2350,10 @@ async fn tui_event_loop<W: io::Write>(
                                     recreated_stream = true;
                                 }
                                 LoopEffect::PasteClipboardImage => {
-                                    spawn_clipboard_image_attach(&tx);
+                                    spawn_clipboard_image_attach(
+                                        &tx,
+                                        state.config.effective_image_max_dimension(),
+                                    );
                                 }
                                 LoopEffect::RawScrollback => {
                                     if state.inline_mode {
@@ -2605,10 +2619,29 @@ async fn tui_event_loop<W: io::Write>(
                         });
                     }
                 }
-                if was_busy && !state.busy && state.queued_prompt.is_some() {
-                    check_queued = true;
+                if was_busy && !state.busy {
+                    if let Some(focus) = state.queued_compact.take() {
+                        if state.connection.is_ready() {
+                            if focus.is_some() {
+                                state.push_notice(
+                                    "Running queued `/compact` with custom focus…",
+                                    false,
+                                );
+                            } else {
+                                state.push_notice("Running queued `/compact`…", false);
+                            }
+                            input::start_compact_task(&mut state, focus, &tx);
+                        } else {
+                            state.push_notice(
+                                "Skipped queued `/compact` — model backend is not ready.",
+                                true,
+                            );
+                        }
+                    } else if state.queued_prompt.is_some() {
+                        check_queued = true;
+                    }
                 }
-                if check_queued {
+                if check_queued && !state.busy {
                     flush_queued_prompt(&mut state, &tx);
                 }
                 if reconnect_mcp {
@@ -3656,5 +3689,74 @@ pub(crate) fn remove_profile_cli_from(
         cfg.save_file(path)?;
     }
     Ok(removed)
+}
+
+/// Resolves the initial workspace directory from CLI `[DIR]`, falling back gracefully to the
+/// current working directory (or `$HOME`) when resuming a saved `--session` whose original
+/// workspace directory was moved or deleted (e.g. via OSC 7577 terminal resume).
+pub(crate) fn resolve_cli_workspace_root(
+    cli_dir: Option<&std::path::Path>,
+    has_session: bool,
+) -> anyhow::Result<(PathBuf, Option<String>)> {
+    let fallback_cwd = || -> anyhow::Result<PathBuf> {
+        if let Ok(cwd) = std::env::current_dir() {
+            let resolved = state::canonicalize_workspace_path(&cwd).unwrap_or(cwd);
+            if resolved.is_dir() {
+                return Ok(resolved);
+            }
+        }
+        if let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+            && home.is_dir()
+        {
+            return Ok(state::canonicalize_workspace_path(&home).unwrap_or(home));
+        }
+        anyhow::bail!("couldn't determine current working directory")
+    };
+
+    match cli_dir {
+        Some(d) => match state::canonicalize_workspace_path(d) {
+            Ok(resolved) if resolved.is_dir() => Ok((resolved, None)),
+            _ if has_session => {
+                let fallback = fallback_cwd()?;
+                let notice = format!(
+                    "Original workspace `{}` no longer exists — falling back to `{}`.",
+                    d.display(),
+                    fallback.display()
+                );
+                Ok((fallback, Some(notice)))
+            }
+            Ok(not_dir) => anyhow::bail!("workspace path is not a directory: {}", not_dir.display()),
+            Err(err) => Err(err).with_context(|| format!("workspace folder not found: {}", d.display())),
+        },
+        None => Ok((fallback_cwd()?, None)),
+    }
+}
+
+/// Loads `session_id` from `project_id`, or if the workspace was moved/deleted (so `session_id`
+/// lives under an earlier project slug), forks the session into `project_id` while leaving the
+/// original persisted session untouched.
+pub(crate) fn load_or_fork_session_for_workspace(
+    store: &ChatStore,
+    project_id: &str,
+    session_id: &str,
+    workspace_root: &std::path::Path,
+) -> anyhow::Result<(Chat, Option<String>)> {
+    match store.load(project_id, session_id) {
+        Ok(chat) => Ok((chat, None)),
+        Err(load_err) => {
+            if let Ok(Some((source_project, source_chat))) = store.find_by_id(session_id)
+                && source_project != project_id
+            {
+                let forked = store.fork_into_project(&source_chat, project_id)?;
+                let notice = format!(
+                    "Session `{session_id}` belonged to another/moved workspace — forked into `{}` as `{}` (original preserved).",
+                    workspace_root.display(),
+                    forked.id
+                );
+                return Ok((forked, Some(notice)));
+            }
+            Err(load_err)
+        }
+    }
 }
 

@@ -1286,9 +1286,9 @@ impl AppState {
                         ));
                     } else {
                         let label = img.name.clone();
-                        let kb = img.size_bytes.div_ceil(1024);
+                        let detail = img.summary_detail();
                         self.pending_images.push(img);
-                        self.set_toast(format!("Attached clipboard image `{label}` ({kb}KB)."));
+                        self.set_toast(format!("Attached clipboard image `{label}` ({detail})."));
                     }
                 }
                 Err(msg) => {
@@ -1304,8 +1304,12 @@ impl AppState {
                         ));
                     } else {
                         let label = img.name.clone();
+                        let detail = img.summary_detail();
                         self.pending_images.push(img);
-                        self.push_notice(format!("Attached dropped image `{label}`."), false);
+                        self.push_notice(
+                            format!("Attached dropped image `{label}` ({detail})."),
+                            false,
+                        );
                     }
                 }
                 None => {

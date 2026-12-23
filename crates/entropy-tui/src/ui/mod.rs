@@ -211,7 +211,9 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     };
     let tasks_strip_height = if state.chat.tasks.is_empty() { 0 } else { 1 };
     let search_bar_height = if state.transcript_search.is_some() { 1 } else { 0 };
-    let has_queued_strip = state.queued_prompt.is_some() || !state.queued_turn_items.is_empty();
+    let has_queued_strip = state.queued_prompt.is_some()
+        || state.queued_compact.is_some()
+        || !state.queued_turn_items.is_empty();
     let queued_height = if has_queued_strip { 1 } else { 0 };
     let update_strip_height = if state.update_progress.is_some() { 1 } else { 0 };
     let attach_height = if state.pending_images.is_empty() { 0 } else { 1 };
@@ -624,6 +626,32 @@ fn draw_queued_prompt_strip(frame: &mut Frame, area: Rect, state: &AppState) {
                 Style::default().fg(c_text_fg()),
             ),
             Span::styled(extra, Style::default().fg(c_muted())),
+        ];
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        return;
+    }
+    if let Some(focus) = &state.queued_compact {
+        let label = match focus {
+            Some(f) => {
+                let max_preview = area.width.saturating_sub(54) as usize;
+                format!(" /compact \"{}\"", truncate_inline(f, max_preview.max(12)))
+            }
+            None => " /compact".to_string(),
+        };
+        let spans = vec![
+            Span::raw(" "),
+            Span::styled(
+                format!(" {spin} Queued "),
+                Style::default()
+                    .fg(c_badge_fg())
+                    .bg(c_accent_alt())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(label, Style::default().fg(c_text_fg())),
+            Span::styled(
+                " · runs after current turn (`/compact cancel`)",
+                Style::default().fg(c_muted()),
+            ),
         ];
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }

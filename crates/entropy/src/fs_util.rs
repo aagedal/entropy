@@ -283,7 +283,28 @@ pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::io::Result
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
+    sync_parent_dir(path);
     Ok(())
+}
+
+/// Best-effort fsync of `path`'s parent directory on Unix so atomic renames survive power loss
+/// or sudden crashes (matching Pi Durable's `flushDir` guarantee). Filesystems that do not support
+/// directory fsync (e.g. `EINVAL`, `EROFS`, `EPERM`) are ignored cleanly.
+pub(crate) fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if let Ok(handle) = std::fs::File::open(dir) {
+            let _ = handle.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
 }
 
 /// Resolves `path` by canonicalizing its existing prefix and following symlinks iteratively,
@@ -368,5 +389,26 @@ pub fn resolve_real_path(path: &Path) -> Option<PathBuf> {
             }
         }
         return (!resolved.as_os_str().is_empty()).then_some(resolved);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_private_persists_and_syncs_parent_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-fs-util-sync-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let file = base.join("nested").join("state.json");
+        atomic_write_private(&file, b"{\"ok\":true}\n").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"{\"ok\":true}\n");
+        // Overwriting existing file also succeeds cleanly with parent-dir fsync.
+        atomic_write_private(&file, b"{\"ok\":2}\n").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"{\"ok\":2}\n");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1497,6 +1497,8 @@ fn trust_plan_mode_rewind_models_memory_and_provider_target_hardening() {
         base64: "iVBORw0KGgo=".into(),
         size_bytes: 8,
         path: None,
+        dimensions: None,
+        resized_from: None,
     };
     assert!(state.steer_running_turn_with_images("", std::slice::from_ref(&img)));
     let steered = steer_rx.try_recv().expect("expected multimodal steer message");
@@ -3193,6 +3195,8 @@ fn unsandboxed_retry_approval_mcp_ready_cache_invalidation_and_active_dangling_c
         base64: "AAAA".into(),
         size_bytes: 3,
         path: None,
+        dimensions: None,
+        resized_from: None,
     });
     state.apply_event(TuiEvent::McpPromptResolved {
         seq: state.mcp_seq,

@@ -2850,15 +2850,37 @@ pub(crate) async fn kill_process_group_async(pid: Option<u32>) {
 
 
 /// Non-interactive defaults injected into agent-spawned shell commands when unset, preventing
-/// silent hangs on `apt-get`/`debconf`, `git` credential prompts, pagers, or interactive watch modes.
+/// silent hangs on `apt-get`/`debconf`, `git` HTTPS/SSH credential prompts, pagers, or
+/// interactive watch modes.
 pub(crate) const NONINTERACTIVE_SHELL_ENV_DEFAULTS: &[(&str, &str)] = &[
     ("DEBIAN_FRONTEND", "noninteractive"),
     ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
+    ("SSH_ASKPASS_REQUIRE", "never"),
     ("GIT_PAGER", "cat"),
     ("PAGER", "cat"),
     ("PIP_NO_INPUT", "1"),
     ("CI", "1"),
 ];
+
+/// Applies non-interactive SSH environment defaults (`GIT_SSH_COMMAND="ssh -o BatchMode=yes"`,
+/// `SSH_ASKPASS_REQUIRE="never"`) to `cmd` when not already set in the host environment or on
+/// `cmd`, preventing `git` remote operations from hanging on SSH passphrases or host-key prompts.
+pub(crate) fn apply_noninteractive_git_ssh_env(cmd: &mut std::process::Command) {
+    let explicit: std::collections::HashSet<std::ffi::OsString> = cmd
+        .get_envs()
+        .map(|(k, _)| k.to_os_string())
+        .collect();
+    for &(key, value) in &[
+        ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
+        ("SSH_ASKPASS_REQUIRE", "never"),
+    ] {
+        let os_key = std::ffi::OsStr::new(key);
+        if !explicit.contains(os_key) && std::env::var_os(os_key).is_none() {
+            cmd.env(key, value);
+        }
+    }
+}
 
 /// Applies [`NONINTERACTIVE_SHELL_ENV_DEFAULTS`] to `cmd` without overriding variables that are
 /// already set in the host environment or explicitly configured/removed on `cmd`.

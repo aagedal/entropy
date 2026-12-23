@@ -1390,6 +1390,7 @@ pub async fn discover_skill_imports_from_git(
         .args(git_clone_args(&url))
         .arg(&clone_dir)
         .env("GIT_TERMINAL_PROMPT", "0");
+    crate::tools::apply_noninteractive_git_ssh_env(&mut std_cmd);
     crate::secrets::strip_provider_env(&mut std_cmd, &[]);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);

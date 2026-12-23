@@ -402,6 +402,64 @@ fn effective_cached_compaction_max_tokens(
     }
 }
 
+/// Computes a reasoning-aware `max_tokens` argument for compaction and handoff summary calls so
+/// models whose thinking tokens share the output limit (local thinking models on cached-prefix
+/// compaction, OpenAI reasoning models, and Gemini thinking models) don't exhaust a tight fixed
+/// cutoff inside `<think>` and emit empty summaries.
+///
+/// When `remaining_safe_budget` is provided (cached-prefix path), the returned cap is clamped so
+/// that `effective_cached_compaction_max_tokens(endpoint, wire, cap)` stays strictly within the
+/// remaining context headroom, preserving KV-cache hits on tight windows.
+fn compaction_output_max_tokens(
+    endpoint: &ModelEndpoint,
+    wire: crate::WireProtocol,
+    base_max_tokens: u32,
+    is_cached_prefix: bool,
+    remaining_safe_budget: Option<u64>,
+) -> u32 {
+    use crate::WireProtocol;
+    use crate::models::ReasoningEffort;
+
+    let shares_reasoning_budget = match wire {
+        WireProtocol::OpenAiCompletions => {
+            crate::wire::is_openai_reasoning_model(&endpoint.model)
+                || (is_cached_prefix
+                    && crate::models::is_local_url(&endpoint.completions_url)
+                    && endpoint.reasoning_effort != ReasoningEffort::Off)
+        }
+        WireProtocol::OpenAiResponses => crate::wire::is_openai_reasoning_model(&endpoint.model),
+        WireProtocol::GoogleGenAi => crate::wire::is_gemini_thinking_model(&endpoint.model),
+        // Anthropic's cached-prefix path caps `thinking.budget_tokens` at 1,024 explicitly, and
+        // its flattened `complete_text` path omits `thinking`.
+        WireProtocol::AnthropicMessages => false,
+    };
+
+    if !shares_reasoning_budget {
+        return base_max_tokens;
+    }
+
+    // Scale reasoning headroom with the model's context window (4k–12k) rather than a fixed +1k.
+    let target = ((endpoint.context_window / 16).clamp(4_096, 12_288) as u32).max(base_max_tokens);
+    // `build_cached_prefix_text_request` / `build_text_request` also add `+ 1_024` for reasoning
+    // models, so subtract that bump when computing the argument to pass in.
+    let desired_arg = target.saturating_sub(1_024).max(base_max_tokens);
+
+    if let Some(remaining) = remaining_safe_budget {
+        // Reserve room for the `+ 1_024` wire bump so `calibrator.adjust(raw_est) + effective`
+        // remains below `safe_ceiling` (keeping cached-prefix compaction viable on tight windows).
+        let max_fitting_arg = remaining
+            .saturating_sub(1_025)
+            .min(u64::from(u32::MAX)) as u32;
+        if max_fitting_arg <= base_max_tokens {
+            base_max_tokens
+        } else {
+            desired_arg.min(max_fitting_arg)
+        }
+    } else {
+        desired_arg
+    }
+}
+
 pub(super) async fn run_compaction_summary_with_plan(
     client: &reqwest::Client,
     endpoint: &ModelEndpoint,
@@ -410,12 +468,12 @@ pub(super) async fn run_compaction_summary_with_plan(
     focus_instructions: Option<&str>,
     cache_ctx: Option<&CompactionCacheContext<'_>>,
 ) -> anyhow::Result<String> {
-    let max_tokens = context::compaction_summary_max_tokens(endpoint.context_window);
+    let base_max_tokens = context::compaction_summary_max_tokens(endpoint.context_window);
+    let wire = endpoint.wire_protocol();
 
     // 1. Prefer a KV/prompt-cache-reusing compaction call when warm turn context is available and
     //    fits comfortably inside the context window. Any error or empty reply falls through cleanly.
     if let Some(ctx) = cache_ctx {
-        let wire = endpoint.wire_protocol();
         let cached_msgs = context::build_cached_compaction_messages_with_last_user_pos(
             chat,
             plan,
@@ -428,12 +486,19 @@ pub(super) async fn run_compaction_summary_with_plan(
         let calibrator =
             context::load_cached_calibrator(&endpoint.completions_url, &endpoint.model);
         let raw_est = context::estimate_request_tokens(&sys_val, &cached_msgs, ctx.tools);
-        let effective_max_tokens =
-            effective_cached_compaction_max_tokens(endpoint, wire, max_tokens);
-        let est_tokens = calibrator
-            .adjust(raw_est)
-            .saturating_add(u64::from(effective_max_tokens));
+        let adjusted_est = calibrator.adjust(raw_est);
         let safe_ceiling = ((endpoint.context_window as f64) * 0.95) as u64;
+        let remaining_safe = safe_ceiling.saturating_sub(adjusted_est);
+        let cached_max_tokens = compaction_output_max_tokens(
+            endpoint,
+            wire,
+            base_max_tokens,
+            true,
+            Some(remaining_safe),
+        );
+        let effective_max_tokens =
+            effective_cached_compaction_max_tokens(endpoint, wire, cached_max_tokens);
+        let est_tokens = adjusted_est.saturating_add(u64::from(effective_max_tokens));
         if cached_msgs.len() > 1 && est_tokens < safe_ceiling {
             let hint = crate::wire::CacheHint::main(ctx.chat_id);
             match crate::wire::complete_cached_prefix_text(
@@ -442,7 +507,7 @@ pub(super) async fn run_compaction_summary_with_plan(
                 ctx.system_prompt,
                 &cached_msgs,
                 ctx.tools,
-                max_tokens,
+                cached_max_tokens,
                 Some(&hint),
             )
             .await
@@ -467,6 +532,8 @@ pub(super) async fn run_compaction_summary_with_plan(
 
     // 2. Flattened transcript compaction with progressive shrink-retry (`100% → 70% → 45%`) if the
     //    server rejects the prompt for exceeding its real context window.
+    let flattened_max_tokens =
+        compaction_output_max_tokens(endpoint, wire, base_max_tokens, false, None);
     const SHRINK_SCALES: &[usize] = &[100, 70, 45];
     let mut last_err: Option<anyhow::Error> = None;
     for (idx, &scale) in SHRINK_SCALES.iter().enumerate() {
@@ -490,7 +557,7 @@ pub(super) async fn run_compaction_summary_with_plan(
             endpoint,
             system_prompt,
             user_prompt,
-            max_tokens,
+            flattened_max_tokens,
             None,
         )
         .await
@@ -616,6 +683,86 @@ mod tests {
                 WireProtocol::GoogleGenAi,
                 1_024
             ),
+            2_048
+        );
+    }
+
+    #[test]
+    fn compaction_output_max_tokens_scales_for_reasoning_and_clamps_to_remaining() {
+        let local_think = ModelEndpoint::new(
+            "http://127.0.0.1:8080/v1/chat/completions",
+            "",
+            "qwen4-35b",
+            128_000,
+        )
+        .with_reasoning_effort(ReasoningEffort::Auto);
+        // With generous remaining headroom, cached-prefix local thinking gets dynamic headroom
+        // (`128_000 / 16 = 8000` target -> `6976` arg + `1024` wire bump = `8000`).
+        let cap = compaction_output_max_tokens(
+            &local_think,
+            WireProtocol::OpenAiCompletions,
+            2_048,
+            true,
+            Some(20_000),
+        );
+        assert_eq!(cap, 6_976);
+        assert_eq!(
+            effective_cached_compaction_max_tokens(
+                &local_think,
+                WireProtocol::OpenAiCompletions,
+                cap
+            ),
+            8_000
+        );
+
+        // On a tight remaining window, it clamps cleanly so `adjusted + effective < safe_ceiling`.
+        let tight = compaction_output_max_tokens(
+            &local_think,
+            WireProtocol::OpenAiCompletions,
+            1_024,
+            true,
+            Some(3_500),
+        );
+        assert_eq!(tight, 2_475);
+        assert!(
+            effective_cached_compaction_max_tokens(
+                &local_think,
+                WireProtocol::OpenAiCompletions,
+                tight
+            ) < 3_500
+        );
+
+        // Flattened local OpenAI disables thinking (`enable_thinking: false`), so it stays at base.
+        assert_eq!(
+            compaction_output_max_tokens(
+                &local_think,
+                WireProtocol::OpenAiCompletions,
+                2_048,
+                false,
+                None
+            ),
+            2_048
+        );
+
+        // Cloud reasoning models (OpenAI Responses & Gemini) get dynamic headroom on both paths.
+        let o3 = endpoint_for(
+            "https://api.openai.com/v1/responses",
+            "o3-mini",
+            ReasoningEffort::Auto,
+        );
+        assert_eq!(
+            compaction_output_max_tokens(&o3, WireProtocol::OpenAiResponses, 2_048, false, None),
+            6_976
+        );
+
+        // Non-reasoning models stay at base.
+        let gpt4o = endpoint_for(
+            "https://api.openai.com/v1/responses",
+            "gpt-4o",
+            ReasoningEffort::Auto,
+        );
+        assert_eq!(
+            compaction_output_max_tokens(&gpt4o, WireProtocol::OpenAiResponses, 2_048, false, None),
             2_048
         );
     }

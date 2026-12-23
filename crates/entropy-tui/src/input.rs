@@ -624,6 +624,7 @@ pub(crate) fn handle_key_event(
                 state.push_notice("Cancelled queued prompt and restored draft to composer.", false);
                 state.last_esc_at = None;
             } else if state.busy {
+                state.queued_compact = None;
                 state.sessions.stop(&state.chat.id);
                 let restored = if state.composer.text.is_empty()
                     && state.busy_label.is_none()
@@ -1739,6 +1740,9 @@ fn handle_overlay_key(
                                 state.push_notice("Cancelling selected sub-agent…", false);
                             }
                         }
+                        KeyCode::Char('X') if no_ctrl_alt => {
+                            cancel_all_active_subagents(state);
+                        }
                         KeyCode::Char('q') if no_ctrl_alt => {
                             return LoopEffect::None;
                         }
@@ -1784,6 +1788,9 @@ fn handle_overlay_key(
                         {
                             state.push_notice("Cancelling selected sub-agent…", false);
                         }
+                    }
+                    KeyCode::Char('X') if no_ctrl_alt => {
+                        cancel_all_active_subagents(state);
                     }
                     KeyCode::Char('q') if no_ctrl_alt => {
                         return LoopEffect::None;
@@ -4487,66 +4494,7 @@ pub(crate) fn dispatch_action(
             });
         }
         CommandAction::Compact { focus } => {
-            let store = state.store.clone();
-            let endpoint = state.connection.endpoint();
-            let compaction_cfg = state.config.compaction.clone();
-            let mut chat = state.chat.clone();
-            let chat_id = chat.id.clone();
-            let sessions = state.sessions.clone();
-            let (mut stopped, _steer_rx, _follow_up_rx) =
-                match sessions.begin_turn(&chat_id, &state.project_id) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        state.push_notice(format!("Cannot compact right now: {e:#}"), true);
-                        return LoopEffect::None;
-                    }
-                };
-            state.busy = true;
-            state.busy_label = Some("compacting…".into());
-            state.turn_started_at = Some(std::time::Instant::now());
-            state.compact_seq = state.compact_seq.wrapping_add(1);
-            let seq = state.compact_seq;
-            let tx = tx.clone();
-            tokio::spawn(async move {
-                struct CompactTaskGuard {
-                    sessions: std::sync::Arc<entropy::SessionManager>,
-                    seq: u64,
-                    chat_id: String,
-                    tx: Option<mpsc::UnboundedSender<TuiEvent>>,
-                }
-                impl Drop for CompactTaskGuard {
-                    fn drop(&mut self) {
-                        if let Some(tx) = self.tx.take() {
-                            self.sessions.end_turn(&self.chat_id);
-                            let _ = tx.send(TuiEvent::CompactFinished {
-                                seq: self.seq,
-                                chat_id: self.chat_id.clone(),
-                                result: Err("internal error: compaction task panicked".into()),
-                            });
-                        }
-                    }
-                }
-                let mut guard = CompactTaskGuard {
-                    sessions: sessions.clone(),
-                    seq,
-                    chat_id: chat_id.clone(),
-                    tx: Some(tx.clone()),
-                };
-                let compaction_cfg = compaction_cfg.clone();
-                let res = tokio::select! {
-                    r = compact_chat_with_config(&store, &endpoint, &mut chat, 4, focus.as_deref(), &compaction_cfg) => {
-                        r.map_err(|e| format!("{e:#}"))
-                    }
-                    _ = stopped.wait_for(|s| *s) => Err("Compaction cancelled.".into()),
-                };
-                sessions.end_turn(&chat_id);
-                guard.tx = None;
-                let _ = tx.send(TuiEvent::CompactFinished {
-                    seq,
-                    chat_id,
-                    result: res,
-                });
-            });
+            start_compact_task(state, focus, tx);
         }
         CommandAction::Handoff { goal } => {
             let store = state.store.clone();
@@ -5026,5 +4974,110 @@ fn split_mcp_prompt_tokens(input: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+/// Spawns an asynchronous `/compact` task for the active chat, guarded by `SessionManager` and
+/// `compact_seq` cancellation/staleness protection.
+pub(crate) fn start_compact_task(
+    state: &mut AppState,
+    focus: Option<String>,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) {
+    let store = state.store.clone();
+    let endpoint = state.connection.endpoint();
+    let compaction_cfg = state.config.compaction.clone();
+    let mut chat = state.chat.clone();
+    let chat_id = chat.id.clone();
+    let sessions = state.sessions.clone();
+    let (mut stopped, _steer_rx, _follow_up_rx) =
+        match sessions.begin_turn(&chat_id, &state.project_id) {
+            Ok(t) => t,
+            Err(e) => {
+                state.push_notice(format!("Cannot compact right now: {e:#}"), true);
+                return;
+            }
+        };
+    state.busy = true;
+    state.busy_label = Some("compacting…".into());
+    state.turn_started_at = Some(std::time::Instant::now());
+    state.compact_seq = state.compact_seq.wrapping_add(1);
+    let seq = state.compact_seq;
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        struct CompactTaskGuard {
+            sessions: std::sync::Arc<entropy::SessionManager>,
+            seq: u64,
+            chat_id: String,
+            tx: Option<mpsc::UnboundedSender<TuiEvent>>,
+        }
+        impl Drop for CompactTaskGuard {
+            fn drop(&mut self) {
+                if let Some(tx) = self.tx.take() {
+                    self.sessions.end_turn(&self.chat_id);
+                    let _ = tx.send(TuiEvent::CompactFinished {
+                        seq: self.seq,
+                        chat_id: self.chat_id.clone(),
+                        result: Err("internal error: compaction task panicked".into()),
+                    });
+                }
+            }
+        }
+        let mut guard = CompactTaskGuard {
+            sessions: sessions.clone(),
+            seq,
+            chat_id: chat_id.clone(),
+            tx: Some(tx.clone()),
+        };
+        let compaction_cfg = compaction_cfg.clone();
+        let res = tokio::select! {
+            r = compact_chat_with_config(&store, &endpoint, &mut chat, 4, focus.as_deref(), &compaction_cfg) => {
+                r.map_err(|e| format!("{e:#}"))
+            }
+            _ = stopped.wait_for(|s| *s) => Err("Compaction cancelled.".into()),
+        };
+        sessions.end_turn(&chat_id);
+        guard.tx = None;
+        let _ = tx.send(TuiEvent::CompactFinished {
+            seq,
+            chat_id,
+            result: res,
+        });
+    });
+}
+
+/// Cancels all running sub-agents belonging to the active chat (falling back to any unscoped
+/// active sub-agent IDs tracked in `state.subagent_order`) without stopping the parent turn.
+fn cancel_all_active_subagents(state: &mut AppState) {
+    let mut cancelled = state.sessions.cancel_all_subagents_for_chat(&state.chat.id);
+    for sub_id in &state.subagent_order {
+        if state
+            .active_subagents
+            .get(sub_id)
+            .is_some_and(|s| s.is_running())
+            && state.sessions.cancel_subagent_for_chat(&state.chat.id, sub_id)
+        {
+            // Already signalled by `cancel_all_subagents_for_chat` above if chat-scoped; only
+            // fall back for legacy unscoped keys below.
+            continue;
+        }
+        if state
+            .active_subagents
+            .get(sub_id)
+            .is_some_and(|s| s.is_running())
+            && state.sessions.cancel_subagent(sub_id)
+        {
+            cancelled += 1;
+        }
+    }
+    if cancelled > 0 {
+        let noun = if cancelled == 1 {
+            "sub-agent"
+        } else {
+            "sub-agents"
+        };
+        state.push_notice(format!("Cancelling {cancelled} running {noun}…"), false);
+    } else {
+        state.push_notice("No running sub-agents to cancel.", false);
+    }
 }
 

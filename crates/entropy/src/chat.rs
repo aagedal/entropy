@@ -132,6 +132,94 @@ pub struct TaskItem {
     pub status: TaskStatus,
 }
 
+/// Output format for full-session transcript exports (`/export`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Markdown,
+    Json,
+}
+
+impl ExportFormat {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "md" | "markdown" => Some(Self::Markdown),
+            "json" => Some(Self::Json),
+            _ => None,
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Markdown => "md",
+            Self::Json => "json",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Markdown => "Markdown",
+            Self::Json => "JSON",
+        }
+    }
+}
+
+/// Formats a Unix timestamp (seconds since 1970-01-01 UTC) as ISO-8601 `YYYY-MM-DDTHH:MM:SSZ`.
+fn format_unix_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Returns a Markdown code fence of at least 3 backticks that does not collide with `body`.
+fn safe_markdown_fence(body: &str) -> String {
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for ch in body.chars() {
+        if ch == '`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
+}
+
+fn mask_json_value(val: &mut Value, masker: &crate::secrets::SecretMasker) {
+    match val {
+        Value::String(s) => {
+            if let std::borrow::Cow::Owned(masked) = masker.mask(s) {
+                *s = masked;
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                mask_json_value(item, masker);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                mask_json_value(v, masker);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Formats a task checklist compactly for tool receipts, compaction summaries, and `/tasks`.
 pub fn format_task_list(tasks: &[TaskItem]) -> String {
     if tasks.is_empty() {
@@ -928,6 +1016,53 @@ impl ChatStore {
         self.save(&mut forked)?;
         Ok(forked)
     }
+
+    /// Searches across all persisted project folders under `self.root` for a chat with `id`.
+    ///
+    /// Used to gracefully recover or fork sessions whose original workspace directory was moved
+    /// or deleted (so `project_id_for_path(new_cwd)` no longer matches the original project slug).
+    pub fn find_by_id(&self, id: &str) -> anyhow::Result<Option<(String, Chat)>> {
+        anyhow::ensure!(valid_id(id), "bad chat id");
+        let entries = match std::fs::read_dir(&self.root) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut proj_names: Vec<String> = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str()
+                && valid_id(name)
+            {
+                proj_names.push(name.to_string());
+            }
+        }
+        proj_names.sort();
+        for proj in proj_names {
+            let candidate = self.root.join(&proj).join(format!("{id}.json"));
+            if candidate.is_file()
+                && let Ok(chat) = self.load(&proj, id)
+            {
+                return Ok(Some((proj, chat)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Forks the full history of `source` into `target_project` without mutating or deleting the
+    /// original session under its source project.
+    pub fn fork_into_project(&self, source: &Chat, target_project: &str) -> anyhow::Result<Chat> {
+        anyhow::ensure!(valid_id(target_project), "bad project id");
+        let mut forked = source.fork(source.messages.len());
+        forked.project = target_project.to_string();
+        self.save(&mut forked)?;
+        Ok(forked)
+    }
 }
 
 impl Chat {
@@ -1226,6 +1361,277 @@ impl Chat {
             }
         }
         report
+    }
+
+    /// Builds a clean default filename for `/export`, e.g. `entropy-export-fix-bug-a1b2c3d4.md`.
+    pub fn default_export_filename(&self, format: ExportFormat) -> String {
+        let slug: String = self
+            .title
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let mut collapsed = String::new();
+        let mut prev_dash = true;
+        for ch in slug.chars() {
+            if ch == '-' {
+                if !prev_dash && collapsed.len() < 36 {
+                    collapsed.push('-');
+                }
+                prev_dash = true;
+            } else if collapsed.len() < 36 {
+                collapsed.push(ch);
+                prev_dash = false;
+            }
+        }
+        let trimmed = collapsed.trim_matches('-');
+        let short_id: String = self.id.chars().take(8).collect();
+        if trimmed.is_empty() {
+            format!("entropy-export-{short_id}.{}", format.extension())
+        } else {
+            format!("entropy-export-{trimmed}-{short_id}.{}", format.extension())
+        }
+    }
+
+    /// Exports the full session transcript (including turns prior to compaction or `/clear`) as
+    /// formatted Markdown, optionally redacting configured secrets via `masker`.
+    pub fn export_markdown(&self, masker: Option<&crate::secrets::SecretMasker>) -> String {
+        let mask = |raw: &str| -> String {
+            match masker {
+                Some(m) => m.mask(raw).into_owned(),
+                None => raw.to_string(),
+            }
+        };
+
+        let mut out = String::new();
+        out.push_str(&format!("# {}\n\n", mask(&self.title)));
+        out.push_str(&format!("- **Session ID:** `{}`\n", self.id));
+        out.push_str(&format!("- **Project:** `{}`\n", self.project));
+        out.push_str(&format!("- **Created:** {}\n", format_unix_utc(self.created)));
+        out.push_str(&format!("- **Updated:** {}\n", format_unix_utc(self.updated)));
+        out.push_str(&format!("- **Messages:** {}\n", self.messages.len()));
+        if let Some(parent) = &self.parent_id {
+            out.push_str(&format!("- **Parent session:** `{parent}`\n"));
+        }
+        if self.session_prompt_tokens > 0 || self.session_completion_tokens > 0 {
+            out.push_str(&format!(
+                "- **Tokens:** {} prompt / {} completion\n",
+                self.session_prompt_tokens, self.session_completion_tokens
+            ));
+        }
+        if self.session_cost_usd > 0.0 {
+            out.push_str(&format!(
+                "- **Estimated cost:** {}\n",
+                crate::models::format_usd(self.session_cost_usd)
+            ));
+        }
+        if let Some(goal) = self.goal.as_deref().filter(|g| !g.trim().is_empty()) {
+            out.push_str(&format!("- **Goal:** {}\n", mask(goal.trim())));
+        }
+
+        if !self.tasks.is_empty() {
+            out.push_str("\n## Tasks\n\n");
+            for item in &self.tasks {
+                out.push_str(&format!(
+                    "- {} {}\n",
+                    item.status.symbol(),
+                    mask(&item.title)
+                ));
+            }
+        }
+
+        if let Some(comp) = &self.compaction {
+            out.push_str(&format!(
+                "\n## Latest Compaction Summary (before message #{})\n\n{}\n",
+                comp.before_index,
+                mask(comp.summary.trim())
+            ));
+        }
+
+        out.push_str("\n---\n\n");
+
+        // Map `tool_call_id -> tool_name` so `role: "tool"` messages show their tool name cleanly.
+        let mut tool_names: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for msg in &self.messages {
+            if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    if let (Some(id), Some(name)) = (
+                        call.get("id").and_then(Value::as_str),
+                        call.pointer("/function/name").and_then(Value::as_str),
+                    ) {
+                        tool_names.insert(id.to_string(), name.to_string());
+                    }
+                }
+            }
+        }
+
+        for (idx, msg) in self.messages.iter().enumerate() {
+            if self.clear_before_index == Some(idx) && idx > 0 {
+                out.push_str("---\n\n*Context cleared here (`/clear`)*\n\n---\n\n");
+            }
+            let role = msg["role"].as_str().unwrap_or("unknown");
+            match role {
+                "user" => {
+                    out.push_str("## User\n\n");
+                    match &msg["content"] {
+                        Value::String(s) => {
+                            out.push_str(&mask(s));
+                            out.push_str("\n\n");
+                        }
+                        Value::Array(parts) => {
+                            for part in parts {
+                                match part.get("type").and_then(Value::as_str) {
+                                    Some("text") => {
+                                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                            out.push_str(&mask(t));
+                                            out.push_str("\n\n");
+                                        }
+                                    }
+                                    Some("image_url") => {
+                                        out.push_str("_[Image attachment]_\n\n");
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "assistant" => {
+                    out.push_str("## Assistant\n\n");
+                    if let Some(reasoning) = msg
+                        .get("reasoning_content")
+                        .or_else(|| msg.get("reasoning"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let masked = mask(reasoning);
+                        out.push_str("<details>\n<summary>Thinking</summary>\n\n");
+                        out.push_str(&masked);
+                        out.push_str("\n\n</details>\n\n");
+                    }
+                    if let Some(content) = msg.get("content").and_then(Value::as_str)
+                        && !content.trim().is_empty()
+                    {
+                        out.push_str(&mask(content));
+                        out.push_str("\n\n");
+                    }
+                    if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array)
+                        && !calls.is_empty()
+                    {
+                        for call in calls {
+                            let name = call
+                                .pointer("/function/name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool");
+                            let args_raw = call
+                                .pointer("/function/arguments")
+                                .and_then(Value::as_str)
+                                .unwrap_or("{}");
+                            let pretty_args = serde_json::from_str::<Value>(args_raw)
+                                .ok()
+                                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                                .unwrap_or_else(|| args_raw.to_string());
+                            let masked_args = mask(&pretty_args);
+                            let fence = safe_markdown_fence(&masked_args);
+                            out.push_str(&format!(
+                                "### Tool Call: `{name}`\n\n{fence}json\n{masked_args}\n{fence}\n\n"
+                            ));
+                        }
+                    }
+                }
+                "tool" => {
+                    let call_id = msg.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+                    let name = tool_names
+                        .get(call_id)
+                        .map(String::as_str)
+                        .unwrap_or("tool");
+                    let body = match &msg["content"] {
+                        Value::String(s) => mask(s),
+                        other => mask(&other.to_string()),
+                    };
+                    let fence = safe_markdown_fence(&body);
+                    out.push_str(&format!(
+                        "### Tool Result: `{name}`\n\n{fence}text\n{body}\n{fence}\n\n"
+                    ));
+                }
+                other => {
+                    let body = match &msg["content"] {
+                        Value::String(s) => mask(s),
+                        v => mask(&v.to_string()),
+                    };
+                    out.push_str(&format!("## {other}\n\n{body}\n\n"));
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Exports the full session transcript (including turns prior to compaction or `/clear`) as
+    /// pretty-printed JSON, optionally redacting configured secrets via `masker`.
+    pub fn export_json(
+        &self,
+        masker: Option<&crate::secrets::SecretMasker>,
+    ) -> anyhow::Result<String> {
+        let mut payload = json!({
+            "schema_version": 1,
+            "id": self.id,
+            "project": self.project,
+            "title": self.title,
+            "created": self.created,
+            "created_utc": format_unix_utc(self.created),
+            "updated": self.updated,
+            "updated_utc": format_unix_utc(self.updated),
+            "parent_id": self.parent_id,
+            "forked_at": self.forked_at,
+            "goal": self.goal,
+            "tasks": self.tasks,
+            "session_cost_usd": self.session_cost_usd,
+            "session_prompt_tokens": self.session_prompt_tokens,
+            "session_completion_tokens": self.session_completion_tokens,
+            "clear_before_index": self.clear_before_index,
+            "compaction": self.compaction,
+            "messages": self.messages,
+        });
+        if let Some(m) = masker {
+            mask_json_value(&mut payload, m);
+        }
+        let mut s = serde_json::to_string_pretty(&payload)?;
+        s.push('\n');
+        Ok(s)
+    }
+
+    /// Exports the full session transcript in `format`, optionally masking secrets.
+    pub fn export(
+        &self,
+        format: ExportFormat,
+        masker: Option<&crate::secrets::SecretMasker>,
+    ) -> anyhow::Result<String> {
+        match format {
+            ExportFormat::Markdown => Ok(self.export_markdown(masker)),
+            ExportFormat::Json => self.export_json(masker),
+        }
+    }
+
+    /// Atomically writes an exported full-session transcript to `path` with owner-only (`0o600`)
+    /// permissions and parent-directory fsync, returning the number of bytes written.
+    pub fn export_to_file(
+        &self,
+        path: &Path,
+        format: ExportFormat,
+        masker: Option<&crate::secrets::SecretMasker>,
+    ) -> anyhow::Result<usize> {
+        let content = self.export(format, masker)?;
+        crate::fs_util::atomic_write_private(path, content.as_bytes())?;
+        Ok(content.len())
     }
 
     /// Convenience wrappers matching the legacy `Chat::load`/`save`/`list`/`delete`/`delete_all` API
@@ -2587,6 +2993,122 @@ mod tests {
             store.load("proj1", &chat.id).is_err(),
             "deleted chat must never be resurrected on disk"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_markdown_and_json_include_full_history_and_redact_secrets() {
+        let mut chat = Chat::new("proj1");
+        chat.title = "Debug API auth".into();
+        chat.goal = Some("Verify token handling".into());
+        chat.tasks.push(TaskItem {
+            id: "1".into(),
+            title: "Check bearer token sk-ant-secret-1234567890".into(),
+            status: TaskStatus::Done,
+        });
+        chat.messages.push(json!({
+            "role": "user",
+            "content": "Inspect key sk-ant-secret-1234567890"
+        }));
+        chat.messages.push(json!({
+            "role": "assistant",
+            "reasoning_content": "Let me inspect with ```bash``` fence",
+            "content": "Checking file.",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": { "name": "read", "arguments": "{\"path\":\"src/lib.rs\"}" }
+            }]
+        }));
+        chat.messages.push(json!({
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": "```rust\nconst K: &str = \"sk-ant-secret-1234567890\";\n```"
+        }));
+        // Compaction summary + full pre-compaction history are both included in export.
+        chat.set_compaction(2, "Summary covering earlier turns".into());
+
+        let masker = crate::secrets::SecretMasker::from_provider_env(
+            &[],
+            &[("API_KEY", "sk-ant-secret-1234567890")],
+        );
+
+        let md = chat.export_markdown(Some(&masker));
+        assert!(md.contains("# Debug API auth"), "{md}");
+        assert!(md.contains("Summary covering earlier turns"), "{md}");
+        assert!(md.contains("Inspect key ⟦API_KEY: REDACTED:"), "{md}");
+        assert!(md.contains("````text"), "fence must expand past triple backticks: {md}");
+        assert!(
+            !md.contains("sk-ant-secret-1234567890"),
+            "secret must never leak in markdown export"
+        );
+
+        // After `/clear` + a follow-up turn, export still preserves all earlier messages and marks the boundary.
+        chat.clear_context();
+        chat.messages.push(json!({
+            "role": "user",
+            "content": "After clear"
+        }));
+        let md_after_clear = chat.export_markdown(Some(&masker));
+        assert!(md_after_clear.contains("Context cleared here"), "{md_after_clear}");
+        assert!(md_after_clear.contains("Inspect key ⟦API_KEY: REDACTED:"), "{md_after_clear}");
+        assert!(md_after_clear.contains("After clear"), "{md_after_clear}");
+
+        let raw_json = chat.export_json(Some(&masker)).unwrap();
+        assert!(
+            !raw_json.contains("sk-ant-secret-1234567890"),
+            "secret must never leak in json export"
+        );
+        let parsed: Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(parsed["clear_before_index"], 3);
+
+        let dir = std::env::temp_dir().join(format!("entropy-export-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_path = dir.join(chat.default_export_filename(ExportFormat::Markdown));
+        let written = chat
+            .export_to_file(&out_path, ExportFormat::Markdown, Some(&masker))
+            .unwrap();
+        assert_eq!(written, md_after_clear.len());
+        assert_eq!(std::fs::read_to_string(&out_path).unwrap(), md_after_clear);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_by_id_and_fork_into_project_recover_moved_workspace_session() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-chat-moved-cwd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ChatStore::at(&dir);
+        let mut orig = Chat::new("oldproject");
+        orig.title = "Moved repo chat".into();
+        orig.messages.push(json!({"role": "user", "content": "hello"}));
+        orig.messages.push(json!({"role": "assistant", "content": "world"}));
+        store.save(&mut orig).unwrap();
+
+        let (found_proj, found_chat) = store
+            .find_by_id(&orig.id)
+            .unwrap()
+            .expect("session should be discovered across projects");
+        assert_eq!(found_proj, "oldproject");
+        assert_eq!(found_chat.id, orig.id);
+
+        let forked = store.fork_into_project(&found_chat, "newproject").unwrap();
+        assert_eq!(forked.project, "newproject");
+        assert_eq!(forked.parent_id.as_deref(), Some(orig.id.as_str()));
+        assert_eq!(forked.messages.len(), 2);
+        // Original session must remain intact under oldproject.
+        let reloaded_orig = store.load("oldproject", &orig.id).unwrap();
+        assert_eq!(reloaded_orig.messages.len(), 2);
+        let reloaded_fork = store.load("newproject", &forked.id).unwrap();
+        assert_eq!(reloaded_fork.messages.len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

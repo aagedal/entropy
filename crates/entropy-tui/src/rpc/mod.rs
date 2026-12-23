@@ -598,7 +598,11 @@ where
                                     write_err(&writer, req_id, "busy: turn already running (use when_busy: \"steer\" or \"follow_up\")").await;
                                 }
                                 WhenBusy::Steer => {
-                                    match load_rpc_images(&cfg.workspace_root, &images) {
+                                    match load_rpc_images(
+                                        &cfg.workspace_root,
+                                        &images,
+                                        cfg.config.effective_image_max_dimension(),
+                                    ) {
                                         Ok(loaded_imgs) => {
                                             let msg = build_user_message(&text, &loaded_imgs, None);
                                             if sessions.steer(&chat.id, msg) {
@@ -611,7 +615,11 @@ where
                                     }
                                 }
                                 WhenBusy::FollowUp => {
-                                    match load_rpc_images(&cfg.workspace_root, &images) {
+                                    match load_rpc_images(
+                                        &cfg.workspace_root,
+                                        &images,
+                                        cfg.config.effective_image_max_dimension(),
+                                    ) {
                                         Ok(loaded_imgs) => {
                                             let msg = build_user_message(&text, &loaded_imgs, None);
                                             if sessions.follow_up(&chat.id, msg) {
@@ -630,7 +638,11 @@ where
                             write_err(&writer, req_id, "no model connected").await;
                             continue;
                         }
-                        let loaded_imgs = match load_rpc_images(&cfg.workspace_root, &images) {
+                        let loaded_imgs = match load_rpc_images(
+                            &cfg.workspace_root,
+                            &images,
+                            cfg.config.effective_image_max_dimension(),
+                        ) {
                             Ok(v) => v,
                             Err(e) => {
                                 write_err(&writer, req_id, format!("{e:#}")).await;
@@ -703,7 +715,11 @@ where
                             write_err(&writer, req_id, "no active turn to steer").await;
                             continue;
                         }
-                        match load_rpc_images(&cfg.workspace_root, &images) {
+                        match load_rpc_images(
+                            &cfg.workspace_root,
+                            &images,
+                            cfg.config.effective_image_max_dimension(),
+                        ) {
                             Ok(loaded_imgs) => {
                                 let msg = build_user_message(&text, &loaded_imgs, None);
                                 if sessions.steer(&chat.id, msg) {
@@ -721,7 +737,11 @@ where
                             write_err(&writer, req_id, "no active turn for follow_up").await;
                             continue;
                         }
-                        match load_rpc_images(&cfg.workspace_root, &images) {
+                        match load_rpc_images(
+                            &cfg.workspace_root,
+                            &images,
+                            cfg.config.effective_image_max_dimension(),
+                        ) {
                             Ok(loaded_imgs) => {
                                 let msg = build_user_message(&text, &loaded_imgs, None);
                                 if sessions.follow_up(&chat.id, msg) {
@@ -2356,7 +2376,11 @@ fn approval_policy_label(policy: ApprovalPolicy) -> &'static str {
     policy.as_str()
 }
 
-fn load_rpc_images(workspace_root: &Path, paths: &[String]) -> anyhow::Result<Vec<ImageAttachment>> {
+fn load_rpc_images(
+    workspace_root: &Path,
+    paths: &[String],
+    max_dim: Option<u32>,
+) -> anyhow::Result<Vec<ImageAttachment>> {
     if paths.len() > entropy::attachments::MAX_IMAGES_PER_MESSAGE {
         anyhow::bail!(
             "too many images ({}; max {} per message)",
@@ -2373,7 +2397,7 @@ fn load_rpc_images(workspace_root: &Path, paths: &[String]) -> anyhow::Result<Ve
             workspace_root.join(p)
         };
         out.push(
-            ImageAttachment::from_path(&resolved)
+            ImageAttachment::from_path_with_max_dim(&resolved, max_dim)
                 .with_context(|| format!("failed to load image {}", resolved.display()))?,
         );
     }

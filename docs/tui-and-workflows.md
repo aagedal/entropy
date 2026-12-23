@@ -17,11 +17,13 @@
 ## Sessions, Navigation & Checkpoints
 
 - **Tree-view session navigator (`/sessions`)** & **cross-session full-text search (`/search`)**: Search across titles, messages, tool outputs, and compaction summaries.
-- **Resume, fork, clear & handoff**:
-  - `/continue` (or `-c`): Resume the latest workspace session with crash-safe tool reconciliation.
+- **Resume, fork, clear, export & handoff**:
+  - `/continue` (or `-c`): Resume the latest workspace session with crash-safe tool reconciliation (`--session <ID>` also falls back and forks cleanly if a session's original workspace directory was moved or deleted).
   - `/clear`: Reset model context in-thread while keeping full scrollback history.
   - `/fork`: Branch the current conversation into a new session.
   - `/handoff`: Create a linked-child session handoff with carried context.
+  - `/export [md|json] [path]`: Export the full session transcript (including turns prior to compaction or `/clear`, with configured secrets redacted) to Markdown or JSON.
+  - `/compact [focus|cancel]`: Compact earlier turns into a summary checkpoint; if entered while a turn is busy, queues automatically for right after the turn finishes.
 - **Per-turn file checkpoints**: Persisted across restarts (including async Git snapshots around `bash` commands):
   - `/undo`, `/redo`, and `Esc×2` (`/rewind`).
 - **Workspace switching (`/cd <dir>`)**: Switch project directories mid-session with directory autocomplete and full security-boundary isolation (resets workspace trust, approvals, and workspace-scoped MCP/LSP servers).
@@ -56,7 +58,7 @@
 - **Skills (`SKILL.md`)**: Discovered for `/` autocomplete, on-demand `/<skill>` invocation, and the scrollable Markdown reader (`/skills` + `Space`/`→`, or `/skills show <name>`) at **0 base prompt tokens** by default. Run `/skills auto on` (or set `auto_load_skills = true` / `--auto-load-skills`) to optionally inject the skill index into context so the agent can proactively use skills. Migrate skills/MCP configs from Claude Code, Codex CLI, Pi, or OpenCode via `/import`.
 - **Custom Markdown agents (`/agent`) & advisor (`/oracle <question>`)**: Define project (`.entropy/agents/*.md`) or global custom agent personas, or query a dedicated `[oracle]` model without switching your active session model.
 - **MCP prompt slash commands (`/<server>:<prompt> [args]`)**: Connected MCP servers exposing prompts automatically appear in `/` autocomplete with zero base prompt tokens.
-- **Multimodal input**: Attach images via `--image <PATH>`, `/attach`, or `Ctrl+V` clipboard paste across all 4 wire adapters.
+- **Multimodal input**: Attach images via `--image <PATH>`, `/attach`, drag-and-drop, or `Ctrl+V` clipboard paste across all 4 wire adapters (oversized images are automatically downscaled to a `2048px` long edge by default; disable with `image_auto_resize = false`, `image_max_dimension = 0`, or `--no-image-resize`).
 - **Context mentions**: Type `@` in the composer for fuzzy workspace file autocomplete plus `@diff`, `@staged`, `@problems`, and `@git:<ref>`.
 
 ---
@@ -73,7 +75,7 @@
 | `Opt+R` / `Alt+R` *(or `F4`)* | Open plain scrollback view *(or toggle borderless raw mode under `--inline`)* |
 | `Ctrl+T` | Toggle reasoning / thinking blocks |
 | `Ctrl+E` *(empty composer)* | Expand / collapse tool cards |
-| `Ctrl+A` *(empty composer)* | Open sub-agent monitor & patch review |
+| `Ctrl+A` *(empty composer)* | Open sub-agent monitor & patch review (`x` cancel one, `X` stop all running) |
 | `Ctrl+B` / `F6` | Expand ongoing & recent `bash` commands (full command + live output; `Tab`/`1`-`9` switch between concurrent commands, `b` moves an active foreground command to background, `x` stops a background job; docked right sidebar on wide terminals) |
 | `F7` | Collapse / restore docked right-hand Sub-agents & Commands sidebars (`/sidebar`) |
 | `Alt+Up` | Pop queued prompt back into composer for editing |
