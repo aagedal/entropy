@@ -2336,7 +2336,13 @@ async fn run_subagent_loop_with_capabilities_inner(
                             }
                         }
                     } else {
-                        match prepare_subagent_tool_args(sub_call, &tools, req.mode, &caps.rules) {
+                        match prepare_subagent_tool_args(
+                            sub_call,
+                            &tools,
+                            req.mode,
+                            &caps.rules,
+                            workspace.main(),
+                        ) {
                             Err(err_msg) => (false, err_msg),
                             Ok(effective_args) => {
                                 let tool_fut = workspace.run_streaming_for_call_masked(
@@ -2780,10 +2786,37 @@ async fn run_subagent_loop_with_capabilities_inner(
 
     drop(_cancel_fwd_guard);
     // Ensure background processes are stopped and reaped on ALL exit paths (including Cancelled /
-    // Err) before removing the temporary worktree directory.
+    // Err) before salvaging or removing the temporary worktree directory.
     bg_procs_for_cleanup
         .stop_all_and_wait(Duration::from_secs(2))
         .await;
+    // If a mid-loop LLM/network error occurred after the worktree sub-agent had already edited
+    // files, salvage its diff into a saved patch before cleaning up the ephemeral worktree.
+    let outcome = match outcome {
+        Err(err) if worktree.is_some() => {
+            let main_ws_root = folders.first().map(|f| f.path.as_path());
+            if let Some((salvaged, patch, clean_diff)) = try_salvage_worktree_on_synthesis_error(
+                &err,
+                worktree.as_ref(),
+                &req.id,
+                main_ws_root,
+                persistence,
+                &mut child_chat,
+                combine_persisted_usage(prior_usage, has_prior_usage, run_usage, has_run_usage),
+                started_at,
+                &secret_masker,
+            )
+            .await
+            {
+                saved_patch_path = Some(patch);
+                worktree_diff_clean = clean_diff;
+                Ok(SubagentOutcome::Completed(salvaged))
+            } else {
+                Err(err)
+            }
+        }
+        other => other,
+    };
     if let Some(wt) = worktree.take() {
         wt.cleanup().await;
     }
@@ -2975,6 +3008,7 @@ fn prepare_subagent_tool_args(
     tools: &[Value],
     mode: SubagentMode,
     rules: &ApprovalRules,
+    workspace_root: &std::path::Path,
 ) -> Result<String, String> {
     if sub_call.name != "bash" {
         return Ok(sub_call.arguments.clone());
@@ -3027,7 +3061,17 @@ fn prepare_subagent_tool_args(
             &[],
             false,
         ) {
-            crate::approval::ApprovalDecision::Allow => {}
+            crate::approval::ApprovalDecision::Allow
+                if !rules.bash_command_escapes_workspace_via_symlink(
+                    &effective_args,
+                    workspace_root,
+                ) => {}
+            crate::approval::ApprovalDecision::Allow => {
+                return Err(
+                    "Error: Blocked in `verify` mode — bash arguments traverse a symlink escaping the workspace or touching restricted paths."
+                        .to_string(),
+                );
+            }
             crate::approval::ApprovalDecision::Deny { reason } => {
                 return Err(format!("Error: Blocked by safety rule ({reason})."));
             }

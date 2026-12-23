@@ -1304,13 +1304,16 @@ pub(crate) fn build_persistent_shell_runner(
         Arc::new(
             SandboxedShellRunner::new(workspace_root, sandbox)
                 .with_extra_writable_paths(extra_paths)
-                .with_stripped_env(stripped_env)
+                .with_stripped_env(stripped_env.clone())
                 .with_path_rules(config.permissions.path_boundary_rules()),
         )
     } else {
-        Arc::new(LocalShellRunner::new(workspace_root).with_stripped_env(stripped_env))
+        Arc::new(LocalShellRunner::new(workspace_root).with_stripped_env(stripped_env.clone()))
     };
-    Arc::new(entropy::PersistentShellRunner::new(inner, workspace_root))
+    Arc::new(
+        entropy::PersistentShellRunner::new(inner, workspace_root)
+            .with_extra_stripped_env(stripped_env),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1357,7 +1360,10 @@ pub(crate) fn build_turn_config_with_host(
                     .with_path_rules(config.permissions.path_boundary_rules()),
             );
             let runner: Arc<dyn CommandRunner> = if config.persistent_shell == Some(true) {
-                Arc::new(entropy::PersistentShellRunner::new(sb, workspace_root))
+                Arc::new(
+                    entropy::PersistentShellRunner::new(sb, workspace_root)
+                        .with_extra_stripped_env(config_secret_env_vars.clone()),
+                )
             } else {
                 sb
             };
@@ -1375,7 +1381,10 @@ pub(crate) fn build_turn_config_with_host(
                 .with_path_rules(config.permissions.path_boundary_rules()),
         );
         let runner: Arc<dyn CommandRunner> = if config.persistent_shell == Some(true) {
-            Arc::new(entropy::PersistentShellRunner::new(sb, workspace_root))
+            Arc::new(
+                entropy::PersistentShellRunner::new(sb, workspace_root)
+                    .with_extra_stripped_env(config_secret_env_vars.clone()),
+            )
         } else {
             sb
         };
@@ -1387,7 +1396,10 @@ pub(crate) fn build_turn_config_with_host(
                 .with_stripped_env(config_secret_env_vars.clone()),
         );
         let runner: Arc<dyn CommandRunner> = if config.persistent_shell == Some(true) {
-            Arc::new(entropy::PersistentShellRunner::new(local, workspace_root))
+            Arc::new(
+                entropy::PersistentShellRunner::new(local, workspace_root)
+                    .with_extra_stripped_env(config_secret_env_vars.clone()),
+            )
         } else {
             local
         };
@@ -3070,13 +3082,13 @@ pub(crate) fn spawn_quick_shell(
                 .collect();
             SandboxedShellRunner::new(&root, sandbox)
                 .with_extra_writable_paths(extra)
-                .with_stripped_env(stripped_env)
+                .with_stripped_env(stripped_env.clone())
                 .with_path_rules(path_rules)
                 .run(&command, Duration::from_secs(60), cancel_rx)
                 .await
         } else {
             LocalShellRunner::new(&root)
-                .with_stripped_env(stripped_env)
+                .with_stripped_env(stripped_env.clone())
                 .run(&command, Duration::from_secs(60), cancel_rx)
                 .await
         };

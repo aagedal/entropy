@@ -3318,15 +3318,28 @@ impl McpManager {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let tried_client: Arc<std::sync::Mutex<Option<Arc<McpTransportClient>>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let tried_client_ref = Arc::clone(&tried_client);
             let fut = async {
                 let client = self.ensure_client(&name).await.ok()?;
+                *tried_client_ref.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Arc::clone(&client));
                 match client.list_tools(&name).await {
                     Ok(tools) => Some(tools),
                     Err(_) => {
-                        // Evict the unhealthy client so future `mcp_discover` calls can retry.
-                        self.clients.write().await.remove(&name);
-                        if let Some(pool) = self.http_pool.as_ref() {
-                            pool.remove(&name, &cfg).await;
+                        // Evict only the specific unhealthy client instance so a concurrent retry
+                        // that succeeded and installed a healthy client is never evicted.
+                        let mut guard = self.clients.write().await;
+                        if guard
+                            .get(&name)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &client))
+                        {
+                            guard.remove(&name);
+                            drop(guard);
+                            if let Some(pool) = self.http_pool.as_ref() {
+                                pool.remove(&name, &cfg).await;
+                            }
                         }
                         None
                     }
@@ -3337,10 +3350,24 @@ impl McpManager {
                 Ok(None) => None,
                 Err(_) => {
                     // Timeout after `ensure_client` inserted a client would otherwise lock out
-                    // subsequent recovery attempts.
-                    self.clients.write().await.remove(&name);
-                    if let Some(pool) = self.http_pool.as_ref() {
-                        pool.remove(&name, &cfg).await;
+                    // subsequent recovery attempts; evict only if the exact same client is still
+                    // registered.
+                    let timed_out = tried_client
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(client) = timed_out {
+                        let mut guard = self.clients.write().await;
+                        if guard
+                            .get(&name)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &client))
+                        {
+                            guard.remove(&name);
+                            drop(guard);
+                            if let Some(pool) = self.http_pool.as_ref() {
+                                pool.remove(&name, &cfg).await;
+                            }
+                        }
                     }
                     None
                 }

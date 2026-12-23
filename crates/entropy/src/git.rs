@@ -674,16 +674,7 @@ impl EphemeralWorktree {
             })
             .await;
         }
-        let workspace_path = if rel_subdir.as_os_str().is_empty() {
-            canonical.clone()
-        } else {
-            let sub = canonical.join(&rel_subdir);
-            if tokio::fs::metadata(&sub).await.is_ok_and(|m| m.is_dir()) {
-                sub
-            } else {
-                canonical.clone()
-            }
-        };
+        let workspace_path = resolve_worktree_subdir(&canonical, &rel_subdir).await?;
         create_guard.armed = false;
         Ok(Self {
             repo_root,
@@ -882,9 +873,11 @@ fn run_sync_cmd_with_timeout(
 fn cleanup_worktree_sync(repo_root: &Path, path: &Path, parent_temp_dir: Option<&Path>) {
     let clean_path = strip_windows_verbatim_prefix(path.to_path_buf());
     let path_str = clean_path.to_string_lossy().into_owned();
+    // Pass `--force --force` so a `locked: initializing` worktree entry left behind when an
+    // in-flight `git worktree add` is cancelled or times out is still removed cleanly.
     let removed = run_sync_cmd_with_timeout(
         "git",
-        &["worktree", "remove", "--force", "--", &path_str],
+        &["worktree", "remove", "--force", "--force", "--", &path_str],
         repo_root,
         WORKTREE_CLEANUP_TIMEOUT,
     );
@@ -900,6 +893,56 @@ fn cleanup_worktree_sync(repo_root: &Path, path: &Path, parent_temp_dir: Option<
             WORKTREE_CLEANUP_TIMEOUT,
         );
     }
+}
+
+/// Resolves `rel_subdir` inside a newly created/attached worktree without silently widening the
+/// workspace back to the entire repository root when `rel_subdir` was uncommitted at `HEAD`.
+async fn resolve_worktree_subdir(wt_root: &Path, rel_subdir: &Path) -> anyhow::Result<PathBuf> {
+    if rel_subdir.as_os_str().is_empty() {
+        return Ok(wt_root.to_path_buf());
+    }
+    let wt_canon = tokio::fs::canonicalize(wt_root)
+        .await
+        .unwrap_or_else(|_| wt_root.to_path_buf());
+    let mut cur = wt_canon.clone();
+    for comp in rel_subdir.components() {
+        match comp {
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                match tokio::fs::symlink_metadata(&cur).await {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            bail!(
+                                "worktree subdirectory `{}` is not a regular directory",
+                                cur.display()
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        tokio::fs::create_dir(&cur).await.with_context(|| {
+                            format!(
+                                "creating uncommitted workspace subdirectory `{}` in worktree",
+                                cur.display()
+                            )
+                        })?;
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("inspecting worktree subdirectory `{}`", cur.display())
+                        });
+                    }
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => {
+                bail!(
+                    "unsafe worktree subdirectory component in `{}`",
+                    rel_subdir.display()
+                );
+            }
+        }
+    }
+    Ok(cur)
 }
 
 impl Drop for EphemeralWorktree {
@@ -1095,16 +1138,7 @@ pub(crate) async fn create_or_attach_session_worktree_under_with_rules(
                 wt_dir.display()
             );
         }
-        let workspace_path = if rel_subdir.as_os_str().is_empty() {
-            wt_dir.clone()
-        } else {
-            let sub = wt_dir.join(&rel_subdir);
-            if tokio::fs::metadata(&sub).await.is_ok_and(|m| m.is_dir()) {
-                sub
-            } else {
-                wt_dir.clone()
-            }
-        };
+        let workspace_path = resolve_worktree_subdir(&wt_dir, &rel_subdir).await?;
         let active_branch = run_cmd(
             "git",
             &["rev-parse", "--abbrev-ref", "HEAD"],
@@ -1190,16 +1224,7 @@ pub(crate) async fn create_or_attach_session_worktree_under_with_rules(
         .await;
     }
 
-    let workspace_path = if rel_subdir.as_os_str().is_empty() {
-        wt_dir.clone()
-    } else {
-        let sub = wt_dir.join(&rel_subdir);
-        if tokio::fs::metadata(&sub).await.is_ok_and(|m| m.is_dir()) {
-            sub
-        } else {
-            wt_dir.clone()
-        }
-    };
+    let workspace_path = resolve_worktree_subdir(&wt_dir, &rel_subdir).await?;
 
     Ok(SessionWorktreeInfo {
         repo_root,
@@ -3537,40 +3562,18 @@ pub async fn apply_prepared_patch(
         .context("3-way apply rollback snapshot task panicked")??
     };
 
-    let three_way_res = run_cmd_with_stdin(
-        "git",
-        &["apply", "--3way", "-"],
-        root,
-        Duration::from_secs(15),
-        patch_bytes,
-    )
-    .await;
-    if let Ok(ref three_way) = three_way_res
-        && three_way.status.success()
-    {
-        let stat = run_cmd_with_stdin(
-            "git",
-            &["apply", "--stat", "-"],
-            root,
-            Duration::from_secs(15),
-            patch_bytes,
-        )
-        .await
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-        return if stat.is_empty() {
-            Ok(format!("Applied patch (3-way merge) {}", patch_path.display()))
-        } else {
-            Ok(format!("Applied patch (3-way merge):\n{stat}"))
-        };
+    struct ThreeWayRollbackData {
+        base_for_restore: PathBuf,
+        idx_snap: Option<(PathBuf, IndexSnap)>,
+        file_snaps: Vec<(PathBuf, FileSnap)>,
     }
 
-    let (base_for_restore, idx_snap, file_snaps) = rollback_snapshot;
-    let rollback_errors = tokio::task::spawn_blocking(move || -> Vec<String> {
+    fn restore_three_way_rollback_sync(
+        data: ThreeWayRollbackData,
+        remove_index_lock: bool,
+    ) -> Vec<String> {
         let mut errs = Vec::new();
-        for (path, orig) in file_snaps {
+        for (path, orig) in data.file_snaps {
             match orig {
                 FileSnap::Regular { bytes, perms } => {
                     if let Some(parent) = path.parent()
@@ -3601,7 +3604,7 @@ pub async fn apply_prepared_patch(
                     }
                     let mut cur = path.parent();
                     while let Some(dir) = cur {
-                        if dir == base_for_restore || !dir.starts_with(&base_for_restore) {
+                        if dir == data.base_for_restore || !dir.starts_with(&data.base_for_restore) {
                             break;
                         }
                         if std::fs::remove_dir(dir).is_err() {
@@ -3612,10 +3615,16 @@ pub async fn apply_prepared_patch(
                 }
             }
         }
-        if let Some((idx_p, snap)) = idx_snap {
+        if let Some((idx_p, snap)) = data.idx_snap {
+            if remove_index_lock {
+                let mut lock_os = idx_p.as_os_str().to_os_string();
+                lock_os.push(".lock");
+                let lock_path = PathBuf::from(lock_os);
+                let _ = std::fs::remove_file(&lock_path);
+            }
             match snap {
                 IndexSnap::Present(bytes) => {
-                    if let Err(e) = std::fs::write(&idx_p, bytes) {
+                    if let Err(e) = crate::fs_util::atomic_write_private(&idx_p, &bytes) {
                         errs.push(format!("restore git index {}: {e}", idx_p.display()));
                     }
                 }
@@ -3629,9 +3638,71 @@ pub async fn apply_prepared_patch(
             }
         }
         errs
-    })
-    .await
-    .unwrap_or_else(|e| vec![format!("rollback task panicked: {e}")]);
+    }
+
+    struct ThreeWayRollbackGuard {
+        data: Option<ThreeWayRollbackData>,
+    }
+
+    impl Drop for ThreeWayRollbackGuard {
+        fn drop(&mut self) {
+            // If `apply_prepared_patch` is cancelled/dropped mid-`git apply --3way`, restore
+            // working-tree files and `.git/index` and clear any interrupted `.git/index.lock`.
+            if let Some(data) = self.data.take() {
+                let _ = restore_three_way_rollback_sync(data, true);
+            }
+        }
+    }
+
+    let mut rollback_guard = ThreeWayRollbackGuard {
+        data: Some(ThreeWayRollbackData {
+            base_for_restore: rollback_snapshot.0,
+            idx_snap: rollback_snapshot.1,
+            file_snaps: rollback_snapshot.2,
+        }),
+    };
+
+    let three_way_res = run_cmd_with_stdin(
+        "git",
+        &["apply", "--3way", "-"],
+        root,
+        Duration::from_secs(15),
+        patch_bytes,
+    )
+    .await;
+    if let Ok(ref three_way) = three_way_res
+        && three_way.status.success()
+    {
+        rollback_guard.data = None;
+        let stat = run_cmd_with_stdin(
+            "git",
+            &["apply", "--stat", "-"],
+            root,
+            Duration::from_secs(15),
+            patch_bytes,
+        )
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+        return if stat.is_empty() {
+            Ok(format!("Applied patch (3-way merge) {}", patch_path.display()))
+        } else {
+            Ok(format!("Applied patch (3-way merge):\n{stat}"))
+        };
+    }
+
+    let remove_lock = three_way_res.is_err();
+    let rollback_data = rollback_guard.data.take();
+    let rollback_errors = match rollback_data {
+        Some(data) => tokio::task::spawn_blocking(move || {
+            restore_three_way_rollback_sync(data, remove_lock)
+        })
+        .await
+        .unwrap_or_else(|e| vec![format!("rollback task panicked: {e}")]),
+        None => Vec::new(),
+    };
 
     let restore_note = if rollback_errors.is_empty() {
         "working tree and index restored".to_string()

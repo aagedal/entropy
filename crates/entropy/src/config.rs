@@ -1804,8 +1804,16 @@ impl EntropyConfig {
         safe.foreground_background_secs = self.foreground_background_secs;
         // `edit_mode` only affects local file read/edit formatting (no endpoint/exec escalation).
         safe.edit_mode = self.edit_mode;
-        // `auto_load_skills` only exposes already trust-gated skills in the prompt index.
-        safe.auto_load_skills = self.auto_load_skills;
+        // Enabling `auto_load_skills` injects repository skill descriptions into the Turn-1
+        // system prompt, so untrusted project configs may only disable it; enabling requires trust.
+        match self.auto_load_skills {
+            Some(true) => sensitive.push(
+                "auto_load_skills = true (injects project skill descriptions into the Turn-1 system prompt)"
+                    .into(),
+            ),
+            Some(false) => safe.auto_load_skills = Some(false),
+            None => {}
+        }
         // Enabling `git_checkpoints` runs full-tree `git add -A` + `git write-tree` on every turn,
         // so untrusted project configs may only disable it; enabling requires explicit trust.
         match self.git_checkpoints {
@@ -4815,5 +4823,31 @@ profile = "fast_model"
         assert!(split.sensitive_items.is_empty());
         assert_eq!(split.safe.image_auto_resize, Some(false));
         assert_eq!(split.safe.image_max_dimension, Some(1_568));
+    }
+
+    #[test]
+    fn auto_load_skills_true_is_sensitive_while_false_is_safe() {
+        let enable = EntropyConfig {
+            auto_load_skills: Some(true),
+            ..Default::default()
+        };
+        let split_enable = enable.split_safe_and_sensitive();
+        assert_eq!(split_enable.safe.auto_load_skills, None);
+        assert!(
+            split_enable
+                .sensitive_items
+                .iter()
+                .any(|s| s.contains("auto_load_skills = true")),
+            "expected auto_load_skills = true to require workspace trust, got {:?}",
+            split_enable.sensitive_items
+        );
+
+        let disable = EntropyConfig {
+            auto_load_skills: Some(false),
+            ..Default::default()
+        };
+        let split_disable = disable.split_safe_and_sensitive();
+        assert_eq!(split_disable.safe.auto_load_skills, Some(false));
+        assert!(split_disable.sensitive_items.is_empty());
     }
 }

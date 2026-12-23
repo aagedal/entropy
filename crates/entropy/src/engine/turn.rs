@@ -3399,7 +3399,7 @@ async fn authorize_call(
     let session_tools = sessions.session_allowed_tools_for_chat(chat_id);
     let session_auto = sessions.is_auto_allow_session_for_chat(chat_id);
 
-    match cfg.approval_rules.evaluate(
+    let decision = match cfg.approval_rules.evaluate(
         &call.name,
         &call.arguments,
         cfg.approvals,
@@ -3408,6 +3408,24 @@ async fn authorize_call(
         &session_tools,
         session_auto,
     ) {
+        ApprovalDecision::Allow
+            if call.name == "bash"
+                && !session_auto
+                && (cfg.approvals != ApprovalPolicy::Never
+                    || cfg.approval_rules.ask_on_recursive_rm)
+                && cfg
+                    .approval_rules
+                    .bash_command_escapes_workspace_via_symlink(
+                        &call.arguments,
+                        cfg.workspace.main(),
+                    ) =>
+        {
+            ApprovalDecision::Ask
+        }
+        other => other,
+    };
+
+    match decision {
         ApprovalDecision::Allow => {
             // Distinguish session-scoped grants (`[a]` / `[p]`) from base policy auto-allow.
             // When no session overrides are active, the first evaluation already reflects base policy.

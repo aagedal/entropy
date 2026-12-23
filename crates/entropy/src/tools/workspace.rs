@@ -2004,14 +2004,6 @@ impl Workspace {
         if bytes[..bytes.len().min(8000)].contains(&0) {
             return Ok(format!("{shown} is a binary file ({} bytes).", bytes.len()));
         }
-        let text = String::from_utf8_lossy(&bytes);
-        let total = text.lines().count();
-        if total == 0 {
-            if !outline_flag {
-                self.read_tracker.record(&path, &bytes);
-            }
-            return Ok(format!("[{shown} — 0 lines (empty file)]\n"));
-        }
 
         if outline_flag {
             if let Some(lsp) = &self.lsp
@@ -2019,15 +2011,33 @@ impl Workspace {
             {
                 let body = crate::lsp::format_lsp_symbols(&symbols, byte_budget);
                 if !body.is_empty() {
+                    let total = tokio::task::spawn_blocking(move || {
+                        String::from_utf8_lossy(&bytes).lines().count()
+                    })
+                    .await
+                    .unwrap_or(0);
                     return Ok(format!("[{shown} — {total} lines (outline via lsp)]\n{body}"));
                 }
             }
-            if let Some(body) = super::outline::heuristic_outline(&path, &text, byte_budget) {
-                return Ok(format!("[{shown} — {total} lines (outline)]\n{body}"));
-            }
-            return Ok(format!(
-                "[{shown} — {total} lines (no structural outline available; call read(path={shown:?}, offset=1, limit=120) to inspect)]\n"
-            ));
+            let path_for_outline = path.clone();
+            let shown_for_outline = shown.clone();
+            return tokio::task::spawn_blocking(move || {
+                let text = String::from_utf8_lossy(&bytes);
+                let total = text.lines().count();
+                if total == 0 {
+                    return Ok(format!("[{shown_for_outline} — 0 lines (empty file)]\n"));
+                }
+                if let Some(body) =
+                    super::outline::heuristic_outline(&path_for_outline, &text, byte_budget)
+                {
+                    return Ok(format!("[{shown_for_outline} — {total} lines (outline)]\n{body}"));
+                }
+                Ok(format!(
+                    "[{shown_for_outline} — {total} lines (no structural outline available; call read(path={shown_for_outline:?}, offset=1, limit=120) to inspect)]\n"
+                ))
+            })
+            .await
+            .map_err(|e| format!("outline task failed: {e}"))?;
         }
 
         let offset = args
@@ -2038,11 +2048,6 @@ impl Workspace {
             MAX_READ_LINES,
             |l| usize::try_from(l).unwrap_or(MAX_READ_LINES).clamp(1, MAX_READ_LINES),
         );
-        if offset > total {
-            return Err(format!("{shown} has only {total} lines"));
-        }
-        let max_end = (offset - 1 + limit).min(total);
-
         let line_numbers = args
             .get("line_numbers")
             .and_then(Value::as_bool)
@@ -2054,171 +2059,202 @@ impl Workspace {
         let force = args.get("force").and_then(Value::as_bool).unwrap_or(false)
             || line_numbers
             || full_lines;
-        let stamp = FileStamp::of(&bytes);
-        if !force
-            && let Some((covered_start, covered_end)) =
-                self.read_tracker
-                    .check_duplicate_read(&path, stamp, offset, max_end, byte_budget)
-        {
-            if covered_end < total {
-                let next = covered_end + 1;
+        let use_hashlines = self.edit_mode == EditMode::Hashline;
+        let read_tracker = Arc::clone(&self.read_tracker);
+
+        // Run UTF-8 decoding, FNV-1a stamping, line slicing, heuristic outlining, and
+        // `read_tracker` stat recording on the blocking pool so multi-MiB batch reads never stall
+        // Tokio async worker threads.
+        tokio::task::spawn_blocking(move || {
+            let text = String::from_utf8_lossy(&bytes);
+            let total = text.lines().count();
+            if total == 0 {
+                read_tracker.record(&path, &bytes);
+                return Ok(format!("[{shown} — 0 lines (empty file)]\n"));
+            }
+            if offset > total {
+                return Err(format!("{shown} has only {total} lines"));
+            }
+            let max_end = (offset - 1 + limit).min(total);
+            let stamp = FileStamp::of(&bytes);
+            if !force
+                && let Some((covered_start, covered_end)) =
+                    read_tracker.check_duplicate_read(&path, stamp, offset, max_end, byte_budget)
+            {
+                if covered_end < total {
+                    let next = covered_end + 1;
+                    return Ok(format!(
+                        "[{shown} — lines {covered_start}–{covered_end} of {total} unchanged since earlier read in this session; refer to the earlier output above, call read(path={shown:?}, offset={next}) to continue, or pass force=true to re-read in full.]\n"
+                    ));
+                }
                 return Ok(format!(
-                    "[{shown} — lines {covered_start}–{covered_end} of {total} unchanged since earlier read in this session; refer to the earlier output above, call read(path={shown:?}, offset={next}) to continue, or pass force=true to re-read in full.]\n"
+                    "[{shown} — lines {covered_start}–{covered_end} of {total} unchanged since earlier read in this session; refer to the earlier output above, or pass force=true to re-read in full.]\n"
                 ));
             }
-            return Ok(format!(
-                "[{shown} — lines {covered_start}–{covered_end} of {total} unchanged since earlier read in this session; refer to the earlier output above, or pass force=true to re-read in full.]\n"
-            ));
-        }
 
-        // Collect only the requested line slice (at most `MAX_READ_LINES`) instead of every line in
-        // the file so reading a window of a large file stays O(limit) in memory.
-        let slice_len = max_end.saturating_sub(offset - 1);
-        let slice_lines: Vec<&str> = text.lines().skip(offset - 1).take(slice_len).collect();
+            // Collect only the requested line slice (at most `MAX_READ_LINES`) instead of every line in
+            // the file so reading a window of a large file stays O(limit) in memory.
+            let slice_len = max_end.saturating_sub(offset - 1);
+            let slice_lines: Vec<&str> = text.lines().skip(offset - 1).take(slice_len).collect();
 
-        // Reserve headroom for the compact header line (and an optional remaining-file symbol
-        // outline when the requested slice will actually hit the byte budget).
-        let header_reserve = shown.len() + 96;
-        let use_hashlines = self.edit_mode == EditMode::Hashline;
-        let est_formatted_bytes: usize = slice_lines
-            .iter()
-            .map(|l| {
-                let len = if full_lines { l.len() } else { l.len().min(MAX_LINE + 48) };
-                len + if use_hashlines { 10 } else if line_numbers { 8 } else { 1 }
-            })
-            .sum();
-        let outline_reserve = if byte_budget >= MIN_BUDGET_FOR_TRUNCATED_OUTLINE
-            && est_formatted_bytes > byte_budget
-            && super::outline::supports_outline(&path)
-        {
-            (byte_budget / 6).min(MAX_TRUNCATED_OUTLINE_BYTES)
-        } else {
-            0
-        };
-        let body_budget = byte_budget
-            .saturating_sub(header_reserve.saturating_add(outline_reserve))
-            .max(512);
-
-        use std::fmt::Write as _;
-        let mut body = String::with_capacity(est_formatted_bytes.min(body_budget).saturating_add(64));
-        let mut end = offset - 1;
-        let mut truncated_by_budget = false;
-        let mut any_line_clipped = false;
-
-        for (i, line) in slice_lines.iter().enumerate() {
-            let line_no = offset + i;
-            let content = if full_lines || line.len() <= MAX_LINE {
-                std::borrow::Cow::Borrowed(*line)
-            } else {
-                let clipped = clip_inline(line, MAX_LINE);
-                if clipped.len() != line.len() {
-                    any_line_clipped = true;
-                }
-                std::borrow::Cow::Owned(clipped)
-            };
-            let line_hash = use_hashlines.then(|| edit::line_content_hash_raw(line));
-            let prefix_len = if use_hashlines {
-                line_no.checked_ilog10().map_or(1, |d| d as usize + 1) + 4
-            } else if line_numbers {
-                line_no.checked_ilog10().map_or(1, |d| d as usize + 1) + 2
+            // Reserve headroom for the compact header line (and an optional remaining-file symbol
+            // outline when the requested slice will actually hit the byte budget).
+            let header_reserve = shown.len() + 96;
+            let est_formatted_bytes: usize = slice_lines
+                .iter()
+                .map(|l| {
+                    let len = if full_lines {
+                        l.len()
+                    } else {
+                        l.len().min(MAX_LINE + 48)
+                    };
+                    len + if use_hashlines {
+                        10
+                    } else if line_numbers {
+                        8
+                    } else {
+                        1
+                    }
+                })
+                .sum();
+            let outline_reserve = if byte_budget >= MIN_BUDGET_FOR_TRUNCATED_OUTLINE
+                && est_formatted_bytes > byte_budget
+                && super::outline::supports_outline(&path)
+            {
+                (byte_budget / 6).min(MAX_TRUNCATED_OUTLINE_BYTES)
             } else {
                 0
             };
-            let formatted_len = prefix_len + content.len() + 1;
-            if body.is_empty() && formatted_len > body_budget {
-                let orig_bytes = line.len();
-                let suffix = format!(
-                    " … [line {line_no} truncated at byte budget ({orig_bytes} bytes total)]\n"
-                );
-                let mut formatted = String::with_capacity(formatted_len);
-                if let Some(ref hash) = line_hash {
-                    let _ = writeln!(formatted, "{line_no}:{hash}|{content}");
-                } else if line_numbers {
-                    let _ = writeln!(formatted, "{line_no}: {content}");
+            let body_budget = byte_budget
+                .saturating_sub(header_reserve.saturating_add(outline_reserve))
+                .max(512);
+
+            use std::fmt::Write as _;
+            let mut body =
+                String::with_capacity(est_formatted_bytes.min(body_budget).saturating_add(64));
+            let mut end = offset - 1;
+            let mut truncated_by_budget = false;
+            let mut any_line_clipped = false;
+
+            for (i, line) in slice_lines.iter().enumerate() {
+                let line_no = offset + i;
+                let content = if full_lines || line.len() <= MAX_LINE {
+                    std::borrow::Cow::Borrowed(*line)
                 } else {
-                    formatted.push_str(&content);
-                    formatted.push('\n');
+                    let clipped = clip_inline(line, MAX_LINE);
+                    if clipped.len() != line.len() {
+                        any_line_clipped = true;
+                    }
+                    std::borrow::Cow::Owned(clipped)
+                };
+                let line_hash = use_hashlines.then(|| edit::line_content_hash_raw(line));
+                let prefix_len = if use_hashlines {
+                    line_no.checked_ilog10().map_or(1, |d| d as usize + 1) + 4
+                } else if line_numbers {
+                    line_no.checked_ilog10().map_or(1, |d| d as usize + 1) + 2
+                } else {
+                    0
+                };
+                let formatted_len = prefix_len + content.len() + 1;
+                if body.is_empty() && formatted_len > body_budget {
+                    let orig_bytes = line.len();
+                    let suffix = format!(
+                        " … [line {line_no} truncated at byte budget ({orig_bytes} bytes total)]\n"
+                    );
+                    let mut formatted = String::with_capacity(formatted_len);
+                    if let Some(ref hash) = line_hash {
+                        let _ = writeln!(formatted, "{line_no}:{hash}|{content}");
+                    } else if line_numbers {
+                        let _ = writeln!(formatted, "{line_no}: {content}");
+                    } else {
+                        formatted.push_str(&content);
+                        formatted.push('\n');
+                    }
+                    let mut cut = body_budget
+                        .saturating_sub(suffix.len())
+                        .min(formatted.len());
+                    while cut > 0 && !formatted.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    body.push_str(&formatted[..cut]);
+                    body.push_str(&suffix);
+                    end = line_no;
+                    truncated_by_budget = true;
+                    break;
                 }
-                let mut cut = body_budget.saturating_sub(suffix.len()).min(formatted.len());
-                while cut > 0 && !formatted.is_char_boundary(cut) {
-                    cut -= 1;
+                if !body.is_empty() && body.len() + formatted_len > body_budget {
+                    truncated_by_budget = true;
+                    break;
                 }
-                body.push_str(&formatted[..cut]);
-                body.push_str(&suffix);
+                if let Some(ref hash) = line_hash {
+                    let _ = writeln!(body, "{line_no}:{hash}|{content}");
+                } else if line_numbers {
+                    let _ = writeln!(body, "{line_no}: {content}");
+                } else {
+                    body.push_str(&content);
+                    body.push('\n');
+                }
                 end = line_no;
-                truncated_by_budget = true;
-                break;
             }
-            if !body.is_empty() && body.len() + formatted_len > body_budget {
-                truncated_by_budget = true;
-                break;
-            }
-            if let Some(ref hash) = line_hash {
-                let _ = writeln!(body, "{line_no}:{hash}|{content}");
-            } else if line_numbers {
-                let _ = writeln!(body, "{line_no}: {content}");
+
+            read_tracker.record_read_range(
+                &path,
+                stamp,
+                offset,
+                end,
+                body.len(),
+                truncated_by_budget,
+                byte_budget,
+            );
+
+            let clip_note = if any_line_clipped {
+                "; long lines clipped, pass full_lines=true"
             } else {
-                body.push_str(&content);
-                body.push('\n');
-            }
-            end = line_no;
-        }
-
-        self.read_tracker.record_read_range(
-            &path,
-            stamp,
-            offset,
-            end,
-            body.len(),
-            truncated_by_budget,
-            byte_budget,
-        );
-
-        let clip_note = if any_line_clipped {
-            "; long lines clipped, pass full_lines=true"
-        } else {
-            ""
-        };
-        let header = if truncated_by_budget {
-            if end < total {
+                ""
+            };
+            let header = if truncated_by_budget {
+                if end < total {
+                    let next = end + 1;
+                    format!(
+                        "[{shown}: lines {offset}–{end} of {total} (truncated at byte budget; use offset={next}){clip_note}]\n"
+                    )
+                } else {
+                    format!(
+                        "[{shown}: lines {offset}–{end} of {total} (truncated at byte budget){clip_note}]\n"
+                    )
+                }
+            } else if offset == 1 && end == total {
+                format!("[{shown}: lines 1–{total} of {total} (complete file){clip_note}]\n")
+            } else if end < total {
                 let next = end + 1;
-                format!(
-                    "[{shown}: lines {offset}–{end} of {total} (truncated at byte budget; use offset={next}){clip_note}]\n"
-                )
+                format!("[{shown}: lines {offset}–{end} of {total} (next offset={next}){clip_note}]\n")
             } else {
-                format!(
-                    "[{shown}: lines {offset}–{end} of {total} (truncated at byte budget){clip_note}]\n"
-                )
+                format!("[{shown}: lines {offset}–{end} of {total} (end of file){clip_note}]\n")
+            };
+
+            let outline_footer = if truncated_by_budget && end < total && outline_reserve > 0 {
+                let map_budget = outline_reserve.saturating_sub(shown.len() + 96).max(256);
+                super::outline::heuristic_outline_after(&path, &text, end, map_budget).map(|map| {
+                    let next = end + 1;
+                    format!(
+                        "\n[Remaining outline (lines {next}–{total}) — jump via offset=<line>]:\n{map}"
+                    )
+                })
+            } else {
+                None
+            };
+
+            let footer_len = outline_footer.as_ref().map_or(0, String::len);
+            let mut out = String::with_capacity(header.len() + body.len() + footer_len);
+            out.push_str(&header);
+            out.push_str(&body);
+            if let Some(footer) = outline_footer {
+                out.push_str(&footer);
             }
-        } else if offset == 1 && end == total {
-            format!("[{shown}: lines 1–{total} of {total} (complete file){clip_note}]\n")
-        } else if end < total {
-            let next = end + 1;
-            format!("[{shown}: lines {offset}–{end} of {total} (next offset={next}){clip_note}]\n")
-        } else {
-            format!("[{shown}: lines {offset}–{end} of {total} (end of file){clip_note}]\n")
-        };
-
-        let outline_footer = if truncated_by_budget && end < total && outline_reserve > 0 {
-            let map_budget = outline_reserve.saturating_sub(shown.len() + 96).max(256);
-            super::outline::heuristic_outline_after(&path, &text, end, map_budget).map(|map| {
-                let next = end + 1;
-                format!(
-                    "\n[Remaining outline (lines {next}–{total}) — jump via offset=<line>]:\n{map}"
-                )
-            })
-        } else {
-            None
-        };
-
-        let footer_len = outline_footer.as_ref().map_or(0, String::len);
-        let mut out = String::with_capacity(header.len() + body.len() + footer_len);
-        out.push_str(&header);
-        out.push_str(&body);
-        if let Some(footer) = outline_footer {
-            out.push_str(&footer);
-        }
-        Ok(out)
+            Ok(out)
+        })
+        .await
+        .map_err(|e| format!("read task failed: {e}"))?
     }
 
     async fn glob(&self, args: &Value, cancel: watch::Receiver<bool>) -> Result<String, String> {
@@ -4271,24 +4307,31 @@ async fn read_bounded_child_stdout(
 
     let pid = child.id();
     let stdout = child.stdout.take()?;
-    let fut = async move {
+    // Keep `child` owned outside the timeout future so on timeout or oversized abort we kill the
+    // entire process group BEFORE dropping/reaping `child` (preventing PID-reuse races).
+    let read_fut = async {
         let mut buf = Vec::new();
         let mut limited = stdout.take(max_bytes.saturating_add(1));
         if limited.read_to_end(&mut buf).await.is_err() {
             return None;
         }
         if (buf.len() as u64) > max_bytes {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
             return None;
         }
+        Some(buf)
+    };
+    let timed = tokio::time::timeout(timeout, async {
+        let buf = read_fut.await?;
         let status = child.wait().await.ok()?;
         status.success().then_some(buf)
-    };
-    match tokio::time::timeout(timeout, fut).await {
-        Ok(res) => res,
-        Err(_) => {
+    })
+    .await;
+    match timed {
+        Ok(Some(buf)) => Some(buf),
+        Ok(None) | Err(_) => {
             crate::tools::kill_process_group_async(pid).await;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
             None
         }
     }
@@ -4498,7 +4541,7 @@ async fn read_git_head_blobs_bounded_batch(
         stdin_payload.push('\n');
     }
 
-    let batch_fut = async move {
+    let batch_fut = async {
         let write_fut = async move {
             let _ = stdin.write_all(stdin_payload.as_bytes()).await;
             let _ = stdin.shutdown().await;
@@ -4563,6 +4606,8 @@ async fn read_git_head_blobs_bounded_batch(
         Ok(fetched) => results.extend(fetched),
         Err(_) => {
             crate::tools::kill_process_group_async(cat_pid).await;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
         }
     }
     results

@@ -388,10 +388,15 @@ fn reject_skill_symlink(path: &Path) -> anyhow::Result<()> {
     }
 }
 
+const MAX_COMPANION_SKILL_FILES: usize = 256;
+const MAX_COMPANION_SKILL_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+
 fn copy_companion_files_rejecting_symlinks(
     src: &Path,
     dst: &Path,
     depth: usize,
+    files_copied: &mut usize,
+    bytes_copied: &mut u64,
 ) -> anyhow::Result<()> {
     if depth > 6 {
         bail!(
@@ -413,19 +418,44 @@ fn copy_companion_files_rejecting_symlinks(
         }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') || (depth == 0 && name_str == "SKILL.md") {
+        // Skip only Entropy's own atomic temp files, `.git`, OS metadata noise, and the top-level
+        // `SKILL.md` (already written to `dst`), preserving legitimate hidden companion files such
+        // as `.env.example`, `.gitignore`, `.prettierrc`, or `.templates/`.
+        if name_str.starts_with(".SKILL.md.")
+            || matches!(name_str.as_ref(), ".git" | ".DS_Store" | "Thumbs.db")
+            || (depth == 0 && name_str == "SKILL.md")
+        {
             continue;
         }
         let dst_path = dst.join(&name);
         if ft.is_dir() {
-            copy_companion_files_rejecting_symlinks(&src_path, &dst_path, depth + 1)?;
+            copy_companion_files_rejecting_symlinks(
+                &src_path,
+                &dst_path,
+                depth + 1,
+                files_copied,
+                bytes_copied,
+            )?;
         } else if ft.is_file() {
+            *files_copied += 1;
+            if *files_copied > MAX_COMPANION_SKILL_FILES {
+                bail!(
+                    "Refusing to rename skill: companion files exceed maximum file count ({MAX_COMPANION_SKILL_FILES})."
+                );
+            }
             let meta = entry.metadata()?;
             if meta.len() > MAX_COMPANION_SKILL_FILE_BYTES {
                 bail!(
                     "Companion file `{}` exceeds {} MiB limit.",
                     src_path.display(),
                     MAX_COMPANION_SKILL_FILE_BYTES / (1024 * 1024)
+                );
+            }
+            *bytes_copied = bytes_copied.saturating_add(meta.len());
+            if *bytes_copied > MAX_COMPANION_SKILL_TOTAL_BYTES {
+                bail!(
+                    "Refusing to rename skill: total companion file size exceeds {} MiB limit.",
+                    MAX_COMPANION_SKILL_TOTAL_BYTES / (1024 * 1024)
                 );
             }
             std::fs::copy(&src_path, &dst_path)
@@ -529,8 +559,16 @@ pub fn save_edited_skill_in(
         );
     }
     let saved = save_skill_in(old_root, scope, &slug, &desc, body)?;
+    let mut files_copied = 0usize;
+    let mut bytes_copied = 0u64;
     if let Some(saved_dir) = saved.path.parent()
-        && let Err(err) = copy_companion_files_rejecting_symlinks(old_dir, saved_dir, 0)
+        && let Err(err) = copy_companion_files_rejecting_symlinks(
+            old_dir,
+            saved_dir,
+            0,
+            &mut files_copied,
+            &mut bytes_copied,
+        )
     {
         let _ = std::fs::remove_dir_all(saved_dir);
         return Err(err);
@@ -1245,6 +1283,28 @@ mod tests {
                 .join("scripts/helper.sh")
                 .is_file()
         );
+
+        // Hidden companion assets (e.g. `.env.example`, `.templates/foo.txt`) are also preserved
+        // across rename while `.DS_Store` noise is skipped.
+        let renamed_dir = renamed.path.parent().unwrap().to_path_buf();
+        std::fs::write(renamed_dir.join(".env.example"), "FOO=bar\n").unwrap();
+        std::fs::create_dir_all(renamed_dir.join(".templates")).unwrap();
+        std::fs::write(renamed_dir.join(".templates/note.txt"), "tpl").unwrap();
+        std::fs::write(renamed_dir.join(".DS_Store"), "junk").unwrap();
+
+        let renamed2 = save_edited_skill_in(
+            Some(&renamed),
+            &skills_dir,
+            SkillScope::Project,
+            "release-verify-v2",
+            "Renamed again",
+            "Run release checks v2.",
+        )
+        .unwrap();
+        let renamed2_dir = renamed2.path.parent().unwrap();
+        assert!(renamed2_dir.join(".env.example").is_file());
+        assert!(renamed2_dir.join(".templates/note.txt").is_file());
+        assert!(!renamed2_dir.join(".DS_Store").exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }

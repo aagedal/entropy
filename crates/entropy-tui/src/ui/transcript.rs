@@ -165,7 +165,6 @@ fn build_transcript_segments(
         show_thinking: state.show_thinking && state.tool_visibility != crate::state::ToolVisibility::Zen,
         expand_tools: state.expand_tools,
         tool_visibility: state.tool_visibility,
-        fold_state_gen: state.fold_state_gen,
         raw_mode: state.raw_mode,
         compaction_before: state.chat.compaction.as_ref().map(|c| c.before_index),
         theme_gen,
@@ -750,6 +749,7 @@ pub(super) fn draw_transcript(
     let active_match_line: Option<usize> = if let Some(ref needle) = search_needle {
         let live_tool_bytes: usize = state.live_tool_outputs.values().map(String::len).sum();
         let search_cache_hit = cache.search.layout_key == Some(layout_key)
+            && cache.search.fold_state_gen == state.fold_state_gen
             && cache.search.query_lower == *needle
             && cache.search.total_lines == total_lines
             && cache.search.message_count == state.chat.messages.len()
@@ -770,7 +770,6 @@ pub(super) fn draw_transcript(
                     || prev.show_thinking != layout_key.show_thinking
                     || prev.expand_tools != layout_key.expand_tools
                     || prev.tool_visibility != layout_key.tool_visibility
-                    || prev.fold_state_gen != layout_key.fold_state_gen
                     || prev.raw_mode != layout_key.raw_mode
                     || prev.compaction_before != layout_key.compaction_before
             });
@@ -955,6 +954,7 @@ pub(super) fn draw_transcript(
             cache.search.query_lower.push_str(needle);
             cache.search.total_lines = total_lines;
             cache.search.layout_key = Some(layout_key);
+            cache.search.fold_state_gen = state.fold_state_gen;
             cache.search.message_count = state.chat.messages.len();
             cache.search.notice_count = state.notices.len();
             cache.search.notices_gen = state.notices_gen;

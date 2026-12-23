@@ -126,33 +126,78 @@ pub(super) async fn try_handle_acp_slash_command(
             let ws_trusted = sess.workspace_trusted;
             let ctx_window = sess.connection.context_window;
             let cfg_clone = sess.config.clone();
-            let markdown = tokio::task::spawn_blocking(move || {
-                let trust = if ws_trusted {
-                    entropy::WorkspaceTrustStatus::Trusted {
-                        config_path: entropy::EntropyConfig::project_path(&cwd_for_audit),
-                        config_sha256: entropy::WORKSPACE_GENERAL_TRUST_DIGEST.to_string(),
-                    }
-                } else {
-                    entropy::EntropyConfig::load_with_trust(
-                        Some(&cwd_for_audit),
-                        entropy::WorkspaceTrustStore::default_path().as_deref(),
-                        false,
+            let writer_clone = writer.clone();
+            let sid = session_id.to_string();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let (cancel_tx, mut cancel_rx) = watch::channel(false);
+            sess.active_prompt = Some(ActivePrompt {
+                cancelled: cancelled.clone(),
+                cancel_tx,
+            });
+            let internal_tx = internal_tx.clone();
+            // Spawn with an ActivePrompt guard so `/doctor` never stalls stdin for other sessions
+            // while remaining cancellable and keeping `run_acp_io` alive until completion.
+            tokio::spawn(async move {
+                let audit_task = tokio::task::spawn_blocking(move || {
+                    let trust = if ws_trusted {
+                        entropy::WorkspaceTrustStatus::Trusted {
+                            config_path: entropy::EntropyConfig::project_path(&cwd_for_audit),
+                            config_sha256: entropy::WORKSPACE_GENERAL_TRUST_DIGEST.to_string(),
+                        }
+                    } else {
+                        entropy::EntropyConfig::load_with_trust(
+                            Some(&cwd_for_audit),
+                            entropy::WorkspaceTrustStore::default_path().as_deref(),
+                            false,
+                        )
+                        .trust
+                    };
+                    entropy::audit_workspace(
+                        project_name,
+                        &cwd_for_audit,
+                        ctx_window,
+                        &cfg_clone,
+                        &trust,
                     )
-                    .trust
+                    .to_markdown()
+                });
+                let res = tokio::select! {
+                    r = audit_task => Some(r),
+                    _ = async {
+                        while !*cancel_rx.borrow() {
+                            if cancel_rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => None,
                 };
-                entropy::audit_workspace(
-                    project_name,
-                    &cwd_for_audit,
-                    ctx_window,
-                    &cfg_clone,
-                    &trust,
-                )
-                .to_markdown()
-            })
-            .await
-            .unwrap_or_else(|e| format!("`/doctor` failed: {e}"));
-            emit_text_chunk(writer, session_id, "agent_message_chunk", &markdown).await;
-            write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
+                let stop_reason = match res {
+                    None => "cancelled",
+                    Some(_) if cancelled.load(Ordering::SeqCst) => "cancelled",
+                    Some(Ok(markdown)) => {
+                        emit_text_chunk(&writer_clone, &sid, "agent_message_chunk", &markdown)
+                            .await;
+                        "end_turn"
+                    }
+                    Some(Err(e)) => {
+                        emit_text_chunk(
+                            &writer_clone,
+                            &sid,
+                            "agent_message_chunk",
+                            &format!("`/doctor` failed: {e}"),
+                        )
+                        .await;
+                        "end_turn"
+                    }
+                };
+                let _ = internal_tx.send(InternalEvent::PromptFinished {
+                    session_id: sid,
+                    request_id: req_id,
+                    stop_reason,
+                    error: None,
+                    updated_chat: None,
+                });
+            });
             true
         }
         "btw" | "side" => {

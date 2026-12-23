@@ -1194,6 +1194,8 @@ pub struct PersistentShellRunner {
     state: Arc<Mutex<PersistentShellState>>,
     shell_label: String,
     #[cfg(unix)]
+    extra_stripped_env: Arc<Vec<String>>,
+    #[cfg(unix)]
     private_temp_dir: PathBuf,
     #[cfg(unix)]
     seq: AtomicU64,
@@ -1213,7 +1215,13 @@ const MAX_PERSISTENT_ENV_VALUE_BYTES: usize = 4_096;
 const MAX_PERSISTENT_STATE_FILE_BYTES: u64 = 256 << 10;
 
 #[cfg(unix)]
-type StateAbsorbContext = (PathBuf, bool, Option<PathBuf>, Arc<Mutex<PersistentShellState>>);
+type StateAbsorbContext = (
+    PathBuf,
+    bool,
+    Option<PathBuf>,
+    Arc<Mutex<PersistentShellState>>,
+    Arc<Vec<String>>,
+);
 
 #[cfg(unix)]
 struct StateFileGuard {
@@ -1230,10 +1238,11 @@ impl StateFileGuard {
         sandboxed: bool,
         writable_temp: Option<PathBuf>,
         state: Arc<Mutex<PersistentShellState>>,
+        extra_stripped_env: Arc<Vec<String>>,
     ) -> Self {
         Self {
             path,
-            absorb: Some((root_cwd, sandboxed, writable_temp, state)),
+            absorb: Some((root_cwd, sandboxed, writable_temp, state, extra_stripped_env)),
             // Start disarmed so cancelled, timed-out, dropped, or auto-backgrounded commands never
             // mutate live foreground cwd/env. Callers opt in only after foreground completion.
             absorb_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1255,13 +1264,16 @@ impl StateFileGuard {
             self.absorb = None;
             return;
         }
-        if let Some((root_cwd, sandboxed, writable_temp, state)) = self.absorb.take() {
+        if let Some((root_cwd, sandboxed, writable_temp, state, extra_stripped_env)) =
+            self.absorb.take()
+        {
             absorb_state_file_into(
                 &self.path,
                 &root_cwd,
                 sandboxed,
                 writable_temp.as_deref(),
                 &state,
+                &extra_stripped_env,
             );
         }
     }
@@ -1331,10 +1343,31 @@ impl PersistentShellRunner {
             })),
             shell_label,
             #[cfg(unix)]
+            extra_stripped_env: Arc::new(Vec::new()),
+            #[cfg(unix)]
             private_temp_dir,
             #[cfg(unix)]
             seq: AtomicU64::new(1),
         }
+    }
+
+    /// Configures additional custom environment variable names (e.g., profile `api_key_env` /
+    /// `bearer_token_env`) that must never be persisted across persistent shell turns.
+    pub fn with_extra_stripped_env(mut self, vars: impl IntoIterator<Item = String>) -> Self {
+        #[cfg(unix)]
+        {
+            let mut list: Vec<String> = self.extra_stripped_env.as_ref().clone();
+            for var in vars {
+                let trimmed = var.trim();
+                if !trimmed.is_empty() && !list.iter().any(|v| v.eq_ignore_ascii_case(trimmed)) {
+                    list.push(trimmed.to_string());
+                }
+            }
+            self.extra_stripped_env = Arc::new(list);
+        }
+        #[cfg(not(unix))]
+        let _ = vars;
+        self
     }
 
     pub fn current_cwd(&self) -> PathBuf {
@@ -1357,6 +1390,7 @@ impl PersistentShellRunner {
         let root_cwd = self.root_cwd.clone();
         let inner = Arc::clone(&self.inner);
         let state = Arc::clone(&self.state);
+        let extra_stripped_env = Arc::clone(&self.extra_stripped_env);
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         tokio::task::spawn_blocking(move || {
             let _ = detect_env_nul_cmd();
@@ -1368,6 +1402,7 @@ impl PersistentShellRunner {
                 sandboxed,
                 writable_temp,
                 state,
+                extra_stripped_env,
                 seq,
             )
         })
@@ -1386,7 +1421,7 @@ impl PersistentShellRunner {
         script.push_str(&shell_single_quote(&cwd.to_string_lossy()));
         script.push_str(" 2>/dev/null || true\n");
         for (k, v) in &env_vars {
-            if is_trackable_persistent_env(k, v) {
+            if is_trackable_persistent_env(k, v, &self.extra_stripped_env) {
                 script.push_str("export ");
                 script.push_str(k);
                 script.push('=');
@@ -1488,6 +1523,7 @@ fn create_state_file_blocking(
     sandboxed: bool,
     writable_temp: Option<PathBuf>,
     state: Arc<Mutex<PersistentShellState>>,
+    extra_stripped_env: Arc<Vec<String>>,
     seq: u64,
 ) -> Option<StateFileGuard> {
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -1518,6 +1554,7 @@ fn create_state_file_blocking(
         sandboxed,
         writable_temp,
         state,
+        extra_stripped_env,
     ))
 }
 
@@ -1528,6 +1565,7 @@ fn absorb_state_file_into(
     sandboxed: bool,
     writable_temp: Option<&Path>,
     state: &Arc<Mutex<PersistentShellState>>,
+    extra_stripped_env: &[String],
 ) {
         use std::io::Read as _;
         use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -1585,7 +1623,7 @@ fn absorb_state_file_into(
 
         let mut record_entry = |text: &str| {
             if let Some((k, v)) = text.split_once('=')
-                && is_trackable_persistent_env(k, v)
+                && is_trackable_persistent_env(k, v, extra_stripped_env)
             {
                 let host_val = std::env::var(k).ok();
                 if host_val.as_deref() != Some(v) && observed_env.len() < MAX_PERSISTENT_ENV_VARS {
@@ -1646,7 +1684,7 @@ fn is_valid_posix_env_name(name: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
+fn is_trackable_persistent_env(key: &str, val: &str, extra_stripped_env: &[String]) -> bool {
     if !is_valid_posix_env_name(key) || val.len() > MAX_PERSISTENT_ENV_VALUE_BYTES {
         return false;
     }
@@ -1657,6 +1695,9 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
     // which would expose them via `ps` / `/proc/<pid>/cmdline` and re-inject stripped secrets.
     if crate::sandbox::is_sensitive_sandbox_env_var(key)
         || crate::secrets::PROVIDER_SECRET_ENV_VARS
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(key))
+        || extra_stripped_env
             .iter()
             .any(|v| v.eq_ignore_ascii_case(key))
     {
@@ -3793,7 +3834,7 @@ mod tests {
             cwd: canon_dir.clone(),
             env: std::collections::BTreeMap::new(),
         }));
-        absorb_state_file_into(&state_file, &canon_dir, false, None, &state);
+        absorb_state_file_into(&state_file, &canon_dir, false, None, &state, &[]);
 
         let g = state.lock().unwrap();
         assert_eq!(g.cwd, canon_sub);
@@ -4007,14 +4048,31 @@ mod tests {
             "PGPASSWORD",
             "MY_SERVICE_API_KEY",
             "DB_PASSWORD",
+            "API_KEY",
+            "TOKEN",
+            "SECRET",
+            "PASSWORD",
+            "PRIVATE_KEY",
+            "GITHUB_PAT",
+            "STRIPE_KEY",
+            "SENTRY_AUTH",
         ] {
             assert!(
-                !is_trackable_persistent_env(secret, "supersecretvalue"),
+                !is_trackable_persistent_env(secret, "supersecretvalue", &[]),
                 "expected `{secret}` to be excluded from persistent shell env"
             );
         }
-        assert!(is_trackable_persistent_env("MY_APP_MODE", "development"));
-        assert!(is_trackable_persistent_env("RUST_LOG", "debug"));
+        assert!(!is_trackable_persistent_env(
+            "CUSTOM_CORP_HEADER",
+            "supersecretvalue",
+            &["CUSTOM_CORP_HEADER".to_string()],
+        ));
+        assert!(is_trackable_persistent_env(
+            "MY_APP_MODE",
+            "development",
+            &[]
+        ));
+        assert!(is_trackable_persistent_env("RUST_LOG", "debug", &[]));
     }
 }
 

@@ -81,20 +81,50 @@ struct JsonlStats {
     estimated_cost_usd: Option<f64>,
 }
 
+enum JsonlWriter {
+    Sync(std::sync::Mutex<Box<dyn Write + Send>>),
+    Async {
+        tx: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
+        handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    },
+}
+
 pub(crate) struct JsonlSink {
     stats: std::sync::Mutex<JsonlStats>,
-    writer: std::sync::Mutex<Box<dyn Write + Send>>,
+    writer: JsonlWriter,
 }
 
 impl JsonlSink {
     fn stdout() -> Self {
-        Self::with_writer(Box::new(io::stdout()))
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1024);
+        let handle = std::thread::Builder::new()
+            .name("entropy-jsonl-stdout".into())
+            .spawn(move || {
+                let mut out = io::stdout();
+                while let Ok(buf) = rx.recv() {
+                    if out.write_all(&buf).is_err() || out.flush().is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        if let Some(handle) = handle {
+            Self {
+                stats: std::sync::Mutex::new(JsonlStats::default()),
+                writer: JsonlWriter::Async {
+                    tx: std::sync::Mutex::new(Some(tx)),
+                    handle: std::sync::Mutex::new(Some(handle)),
+                },
+            }
+        } else {
+            Self::with_writer(Box::new(io::stdout()))
+        }
     }
 
     pub(crate) fn with_writer(writer: Box<dyn Write + Send>) -> Self {
         Self {
             stats: std::sync::Mutex::new(JsonlStats::default()),
-            writer: std::sync::Mutex::new(writer),
+            writer: JsonlWriter::Sync(std::sync::Mutex::new(writer)),
         }
     }
 
@@ -102,9 +132,29 @@ impl JsonlSink {
         let mut buf = Vec::with_capacity(256);
         if serde_json::to_writer(&mut buf, value).is_ok() {
             buf.push(b'\n');
-            let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = w.write_all(&buf);
-            let _ = w.flush();
+            match &self.writer {
+                JsonlWriter::Sync(w) => {
+                    let mut guard = w.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = guard.write_all(&buf);
+                    let _ = guard.flush();
+                }
+                JsonlWriter::Async { tx, .. } => {
+                    if let Some(sender) = tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        let _ = sender.send(buf);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drains and joins the background stdout writer thread so all emitted JSONL lines (including
+    /// the final summary) are flushed before the headless command exits.
+    pub(crate) fn finish(&self) {
+        if let JsonlWriter::Async { tx, handle } = &self.writer {
+            tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(h) = handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = h.join();
+            }
         }
     }
 
@@ -267,6 +317,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         if let Some(js) = &jsonl_sink {
             let msg = format!("{err:#}");
             js.emit_summary(&chat_id, &connection, started_at.elapsed(), Some(&msg));
+            js.finish();
             io::stdout().flush().ok();
         }
         err
@@ -279,6 +330,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
             .unwrap_or_else(|| "No model configured. Pass --url and --model.".into());
         if let Some(js) = &jsonl_sink {
             js.emit_summary(&chat_id, &connection, started_at.elapsed(), Some(&msg));
+            js.finish();
             io::stdout().flush().ok();
         }
         bail!("{msg}");
@@ -468,6 +520,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     if let Some(js) = &jsonl_sink {
         let err_msg = res.as_ref().err().map(|e| format!("{e:#}"));
         js.emit_summary(&chat_id, &connection, started_at.elapsed(), err_msg.as_deref());
+        js.finish();
     }
     io::stdout().flush().ok();
     res

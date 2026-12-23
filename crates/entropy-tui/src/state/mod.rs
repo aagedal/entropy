@@ -247,7 +247,6 @@ pub struct TranscriptLayoutKey {
     pub show_thinking: bool,
     pub expand_tools: bool,
     pub tool_visibility: ToolVisibility,
-    pub fold_state_gen: u64,
     pub raw_mode: bool,
     pub compaction_before: Option<usize>,
     pub theme_gen: u64,
@@ -344,6 +343,7 @@ pub struct TranscriptSearchCache {
     pub query_lower: String,
     pub total_lines: usize,
     pub layout_key: Option<TranscriptLayoutKey>,
+    pub fold_state_gen: u64,
     pub message_count: usize,
     pub notice_count: usize,
     pub notices_gen: u64,
@@ -377,6 +377,7 @@ impl TranscriptSearchCache {
         self.query_lower.clear();
         self.total_lines = 0;
         self.layout_key = None;
+        self.fold_state_gen = 0;
         self.message_count = 0;
         self.notice_count = 0;
         self.notices_gen = 0;
@@ -907,7 +908,6 @@ impl TranscriptCache {
                     && prev.show_thinking == key.show_thinking
                     && prev.expand_tools == key.expand_tools
                     && prev.tool_visibility == key.tool_visibility
-                    && prev.fold_state_gen == key.fold_state_gen
                     && prev.raw_mode == key.raw_mode
                     && prev.compaction_before == key.compaction_before
             });
@@ -1812,10 +1812,14 @@ pub struct ActiveSubagent {
     pub pruned_epochs: usize,
     pub steps: Vec<SubagentStep>,
     pub live_text: Option<String>,
+    /// Incrementally maintained last non-empty sanitized line of `live_text` for O(1) sidebar rendering.
+    pub live_text_preview: Option<String>,
     /// Monotonic generation bumped on every `LiveText`/completion/cancel/fail update so
     /// `AgentDetailCache` never freezes when `live_text` hits its 64 KiB rolling cap.
     pub live_text_gen: u64,
     pub live_thinking: Option<String>,
+    /// Incrementally maintained last non-empty sanitized line of `live_thinking` for O(1) sidebar rendering.
+    pub live_thinking_preview: Option<String>,
     pub live_thinking_gen: u64,
     /// Timestamp when the current LLM step started streaming output or reasoning tokens.
     pub live_stream_started_at: Option<Instant>,
@@ -3607,6 +3611,7 @@ impl AppState {
             true
         };
         self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
+        self.transcript_selection = None;
         now_folded
     }
 
@@ -3615,6 +3620,7 @@ impl AppState {
     pub fn toggle_all_turns_folded(&mut self, force: Option<bool>) -> (bool, usize) {
         let eligible = self.foldable_turn_spans();
         let should_fold = force.unwrap_or(self.folded_turns.is_empty());
+        self.transcript_selection = None;
         if should_fold {
             self.folded_turns.clear();
             for (start, _, _, _) in &eligible {
@@ -3640,6 +3646,18 @@ impl AppState {
             true
         };
         self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
+        self.transcript_selection = None;
+        // Surgically invalidate only the toggled tool message (and its immediate predecessor for
+        // `next_is_compact_ro` spacing) instead of wiping the entire transcript cache.
+        if let Some(idx) = self.chat.messages.iter().position(|m| {
+            m["role"].as_str() == Some("tool") && m["tool_call_id"].as_str() == Some(call_id)
+        }) {
+            let mut cache = self.transcript_cache.borrow_mut();
+            cache.invalidate_message_slot(idx);
+            if idx > 0 {
+                cache.invalidate_message_slot(idx - 1);
+            }
+        }
         now_expanded
     }
 
@@ -4237,6 +4255,36 @@ impl AppState {
                     ..ActiveSubagent::default()
                 },
             );
+        }
+        self.evict_excess_completed_subagents();
+    }
+
+    /// Bounds in-memory `active_subagents` to prevent unbounded RAM growth in long autonomous
+    /// sessions while always keeping running sub-agents and unapplied worktree patches.
+    pub(crate) fn evict_excess_completed_subagents(&mut self) {
+        const MAX_TRACKED_SUBAGENTS: usize = 64;
+        while self.subagent_order.len() > MAX_TRACKED_SUBAGENTS {
+            // Prefer evicting the oldest completed entry without an unapplied worktree patch.
+            let candidate = self
+                .subagent_order
+                .iter()
+                .position(|cid| {
+                    self.active_subagents.get(cid).is_none_or(|s| {
+                        !s.is_running() && !(s.patch_exists && s.patch_status.is_none())
+                    })
+                })
+                .or_else(|| {
+                    self.subagent_order.iter().position(|cid| {
+                        self.active_subagents
+                            .get(cid)
+                            .is_none_or(|s| !s.is_running())
+                    })
+                });
+            let Some(pos) = candidate else {
+                break;
+            };
+            let evicted = self.subagent_order.remove(pos);
+            self.active_subagents.remove(&evicted);
         }
     }
 
