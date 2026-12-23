@@ -2916,3 +2916,191 @@ fn server_capabilities_treats_null_and_false_entries_as_disabled() {
     assert!(!empty_caps.resources);
     assert!(!empty_caps.prompts);
 }
+
+#[tokio::test]
+async fn retry_failed_http_servers_recovers_after_cached_tool_lazy_reconnect() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_mock_mcp_with_tools(
+        listener: tokio::net::TcpListener,
+        include_extra: bool,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        match tokio::time::timeout(Duration::from_secs(2), sock.read(&mut tmp))
+                            .await
+                        {
+                            Ok(Ok(0)) | Err(_) => break,
+                            Ok(Ok(n)) => {
+                                raw.extend_from_slice(&tmp[..n]);
+                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let hdrs = String::from_utf8_lossy(&raw[..pos]);
+                                    let cl = hdrs
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            k.eq_ignore_ascii_case("content-length")
+                                                .then(|| v.trim().parse::<usize>().ok())
+                                                .flatten()
+                                        })
+                                        .unwrap_or(0);
+                                    if raw.len() >= pos + 4 + cl {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(Err(_)) => break,
+                        }
+                    }
+                    let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        return;
+                    };
+                    let body: Value = serde_json::from_slice(&raw[pos + 4..]).unwrap_or_default();
+                    let method = body["method"].as_str().unwrap_or("");
+                    let id = body.get("id").cloned().unwrap_or(json!(1));
+                    let resp = match method {
+                        "initialize" => {
+                            let rbody = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2025-03-26",
+                                    "capabilities": { "tools": {} },
+                                    "serverInfo": { "name": "cached-recover-mock", "version": "1.0" }
+                                }
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sid-rec\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                                rbody.len()
+                            )
+                        }
+                        "notifications/initialized" => {
+                            "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                        "tools/list" => {
+                            let mut tools = vec![json!({
+                                "name": "ping",
+                                "description": "Ping remote server",
+                                "inputSchema": { "type": "object", "properties": {} }
+                            })];
+                            if include_extra {
+                                tools.push(json!({
+                                    "name": "new_tool",
+                                    "description": "Added after cache snapshot",
+                                    "inputSchema": { "type": "object", "properties": {} }
+                                }));
+                            }
+                            let rbody = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "tools": tools }
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                                rbody.len()
+                            )
+                        }
+                        "tools/call" => {
+                            let name = body["params"]["name"].as_str().unwrap_or("");
+                            let rbody = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "content": [{ "type": "text", "text": format!("called:{name}") }] }
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                                rbody.len()
+                            )
+                        }
+                        _ => {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        })
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-mcp-cached-reconnect-recover-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache_path = dir.join("mcp-tool-cache.json");
+
+    let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener1.local_addr().unwrap();
+    let srv1 = spawn_mock_mcp_with_tools(listener1, false).await;
+
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "docs".to_string(),
+        McpServerConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            enabled: true,
+            ..Default::default()
+        },
+    );
+
+    // 1. Online startup populates tool cache with `ping` only.
+    let mgr1 = McpManager::connect_all_with_cache(&servers, &dir, Some(&cache_path)).await;
+    assert_eq!(mgr1.tool_count(), 1);
+    srv1.abort();
+    let _ = srv1.await;
+
+    // 2. Offline startup uses cached `ping`, marking server disconnected.
+    let mgr2 = McpManager::connect_all_with_cache(&servers, &dir, Some(&cache_path)).await;
+    assert!(!mgr2.live_statuses()[0].connected);
+
+    // 3. Server comes back online with `ping` + `new_tool`. Model invokes cached `ping` FIRST
+    //    (lazily populating `self.clients`).
+    let listener2 = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let srv2 = spawn_mock_mcp_with_tools(listener2, true).await;
+    let (_tx, cancel_rx) = watch::channel(false);
+    let out1 = mgr2
+        .run("mcp__docs__ping", "{}", cancel_rx.clone(), None)
+        .await;
+    assert_eq!(out1, "called:ping");
+
+    // 4. Subsequent `mcp_discover` / `mcp_call` must still recover `docs`, discover `new_tool`,
+    //    and mark `live_statuses()` connected with `error: None`.
+    let disc = mgr2
+        .run("mcp_discover", r#"{"query":"new_tool"}"#, cancel_rx.clone(), None)
+        .await;
+    assert!(
+        disc.contains("mcp__docs__new_tool"),
+        "expected mcp_discover to find newly added tool after cached reconnect: {disc}"
+    );
+    let st = mgr2.live_statuses();
+    assert!(
+        st[0].connected && st[0].error.is_none(),
+        "live_statuses should transition to connected with no error: {st:?}"
+    );
+    let out2 = mgr2
+        .run(
+            "mcp_call",
+            r#"{"name":"mcp__docs__new_tool","arguments":{}}"#,
+            cancel_rx,
+            None,
+        )
+        .await;
+    assert_eq!(out2, "called:new_tool");
+
+    srv2.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
