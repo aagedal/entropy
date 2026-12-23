@@ -281,14 +281,14 @@ impl SandboxedShellRunner {
         {
             return Ok(std::sync::Arc::clone(cached));
         }
-        let policy = build_linux_landlock_policy_with_rules(
+        let policy = build_linux_landlock_policy_with_rules_checked(
             &self.cwd,
             self.home_dir.as_deref(),
             tmpdir,
             self.mode.allows_network(),
             &self.extra_writable_paths,
             &self.path_rules,
-        );
+        )?;
         let ws_uncarved = policy.read_write_paths.contains(&self.cwd);
         let mut required_paths = vec![tmpdir.to_path_buf()];
         if ws_uncarved {
@@ -628,7 +628,7 @@ impl CommandRunner for SandboxedShellRunner {
             match detect_linux_backend() {
                 Some(LinuxSandboxBackend::Bubblewrap) => {
                     let tmpdir = self.ensure_session_temp_dir()?;
-                    let args = build_linux_bwrap_args_inner(
+                    let args = build_linux_bwrap_args_checked(
                         &self.cwd,
                         self.home_dir.as_deref(),
                         Some(&tmpdir),
@@ -639,7 +639,7 @@ impl CommandRunner for SandboxedShellRunner {
                         self.sensitive_targets_cached(),
                         self.home_sensitive_ctx_cached(),
                         &self.path_rules,
-                    );
+                    )?;
                     let bwrap_bin = cached_bwrap_path();
                     let mut c = std::process::Command::new(bwrap_bin);
                     c.args(args);
@@ -923,6 +923,7 @@ pub(crate) fn is_sensitive_sandbox_env_var(key: &str) -> bool {
         .iter()
         .chain(EXACT_EXTRA.iter())
         .any(|&v| key.eq_ignore_ascii_case(v))
+        || crate::secrets::is_secret_env_name(key)
         || SUFFIXES
             .iter()
             .any(|&sfx| ends_with_ignore_ascii_case(key, sfx))
@@ -1738,6 +1739,35 @@ fn build_linux_bwrap_args_with_temp(
     )
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+fn build_linux_bwrap_args_checked(
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    session_temp_dir: Option<&Path>,
+    shell_program: &str,
+    command: &str,
+    allow_network: bool,
+    extra_writable: &[PathBuf],
+    sensitive: &[PathBuf],
+    home_ctx: Option<&HomeSensitiveContext>,
+    path_rules: &crate::path_rules::PathBoundaryRules,
+) -> Result<Vec<String>, String> {
+    build_linux_bwrap_args_impl(
+        workspace_root,
+        home_dir,
+        session_temp_dir,
+        shell_program,
+        command,
+        allow_network,
+        extra_writable,
+        sensitive,
+        home_ctx,
+        path_rules,
+        true,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_linux_bwrap_args_inner(
     workspace_root: &Path,
@@ -1751,6 +1781,36 @@ fn build_linux_bwrap_args_inner(
     home_ctx: Option<&HomeSensitiveContext>,
     path_rules: &crate::path_rules::PathBoundaryRules,
 ) -> Vec<String> {
+    build_linux_bwrap_args_impl(
+        workspace_root,
+        home_dir,
+        session_temp_dir,
+        shell_program,
+        command,
+        allow_network,
+        extra_writable,
+        sensitive,
+        home_ctx,
+        path_rules,
+        false,
+    )
+    .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_linux_bwrap_args_impl(
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    session_temp_dir: Option<&Path>,
+    shell_program: &str,
+    command: &str,
+    allow_network: bool,
+    extra_writable: &[PathBuf],
+    sensitive: &[PathBuf],
+    home_ctx: Option<&HomeSensitiveContext>,
+    path_rules: &crate::path_rules::PathBoundaryRules,
+    fail_closed_on_hidden_truncation: bool,
+) -> Result<Vec<String>, String> {
     let ws = resolve_best_effort(workspace_root).display().to_string();
     let mut args: Vec<String> = vec![
         "--die-with-parent".into(),
@@ -1841,8 +1901,14 @@ fn build_linux_bwrap_args_inner(
     // - `hidden_paths` existing under workspace are masked (`--tmpfs` for dirs, `/dev/null` for files)
     if !path_rules.is_empty() {
         let ws_root = resolve_best_effort(workspace_root);
-        let (hidden_hits, ro_hits) =
-            collect_bwrap_path_rule_targets(&ws_root, home_dir, path_rules, 256);
+        let (hidden_hits, ro_hits, truncated) =
+            collect_bwrap_path_rule_targets_checked(&ws_root, home_dir, path_rules, 256);
+        if fail_closed_on_hidden_truncation && truncated && !path_rules.hidden_paths.is_empty() {
+            return Err(format!(
+                "Bubblewrap sandbox refused to execute: workspace `{}` exceeded path_rules scan/mount cap while `permissions.hidden_paths` is active; narrow `hidden_paths` or run unsandboxed with explicit approval.",
+                ws_root.display()
+            ));
+        }
         for ro_path in ro_hits {
             if is_sensitive_path(&ro_path, home_dir)
                 || has_symlink_pointing_to_sensitive(&ro_path, home_dir)
@@ -1896,7 +1962,7 @@ fn build_linux_bwrap_args_inner(
     args.push(shell_program.to_string());
     args.push("-c".into());
     args.push(command.to_string());
-    args
+    Ok(args)
 }
 
 /// Checks every ancestor prefix of `path` to ensure no intermediate symlink resolves into a
@@ -1943,24 +2009,57 @@ type PathRuleTargets = (Vec<(PathBuf, bool)>, Vec<PathBuf>);
 /// matching `rules` for OS sandbox mount/policy enforcement. Also includes validated external
 /// targets of hidden workspace symlinks so symlinks pointing outside `ws_root` cannot bypass
 /// `hidden_paths`.
+const SANDBOX_WALK_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "vendor",
+    "build",
+    "dist",
+    ".build",
+    "DerivedData",
+    ".next",
+    ".nuxt",
+    ".cache",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+];
+
 fn collect_bwrap_path_rule_targets(
     ws_root: &Path,
     home_dir: Option<&Path>,
     rules: &crate::path_rules::PathBoundaryRules,
     limit: usize,
 ) -> PathRuleTargets {
+    let (hidden, ro, _truncated) =
+        collect_bwrap_path_rule_targets_checked(ws_root, home_dir, rules, limit);
+    (hidden, ro)
+}
+
+fn collect_bwrap_path_rule_targets_checked(
+    ws_root: &Path,
+    home_dir: Option<&Path>,
+    rules: &crate::path_rules::PathBoundaryRules,
+    limit: usize,
+) -> (Vec<(PathBuf, bool)>, Vec<PathBuf>, bool) {
     let mut hidden: Vec<(PathBuf, bool)> = Vec::new();
     let mut hidden_seen = std::collections::HashSet::new();
     let mut ro: Vec<PathBuf> = Vec::new();
     let mut ro_seen = std::collections::HashSet::new();
     let roots = [ws_root.to_path_buf()];
     let canon_home = home_dir.map(resolve_best_effort);
-    let skip_git = !path_rules_mention_dir(rules, ".git");
-    let skip_target = !path_rules_mention_dir(rules, "target");
-    let skip_node_modules = !path_rules_mention_dir(rules, "node_modules");
+    let skip_dirs: Vec<&'static str> = SANDBOX_WALK_SKIP_DIRS
+        .iter()
+        .copied()
+        .filter(|dir| !path_rules_mention_dir(rules, dir))
+        .collect();
 
-    let max_depth = 6usize;
-    let max_visited = limit.saturating_mul(16).max(1024);
+    let max_depth = 12usize;
+    let max_visited = limit.saturating_mul(64).max(4096);
     let mut queue: std::collections::VecDeque<(PathBuf, usize, bool)> =
         std::collections::VecDeque::from([(ws_root.to_path_buf(), 0, false)]);
     let mut visited = 0usize;
@@ -1968,6 +2067,7 @@ fn collect_bwrap_path_rule_targets(
 
     while let Some((dir, depth, in_write_protected)) = queue.pop_front() {
         if depth > max_depth {
+            truncated = true;
             continue;
         }
         if visited >= max_visited {
@@ -1992,9 +2092,7 @@ fn collect_bwrap_path_rule_targets(
                 continue;
             }
             if let Some(name) = p.file_name().and_then(|n| n.to_str())
-                && ((skip_git && name == ".git")
-                    || (skip_target && name == "target")
-                    || (skip_node_modules && name == "node_modules"))
+                && skip_dirs.contains(&name)
             {
                 continue;
             }
@@ -2057,8 +2155,12 @@ fn collect_bwrap_path_rule_targets(
             // Still recurse into write-protected directories when `hidden_paths` are configured
             // so nested hidden files (e.g. `tests/.env`) are masked on top of `--ro-bind`, while
             // tracking `next_in_wp = true` so children never consume redundant `--ro-bind` slots.
-            if is_dir && depth < max_depth && (!next_in_wp || !rules.hidden_paths.is_empty()) {
-                queue.push_back((p, depth + 1, next_in_wp));
+            if is_dir && (!next_in_wp || !rules.hidden_paths.is_empty()) {
+                if depth < max_depth {
+                    queue.push_back((p, depth + 1, next_in_wp));
+                } else {
+                    truncated = true;
+                }
             }
         }
     }
@@ -2071,7 +2173,7 @@ fn collect_bwrap_path_rule_targets(
             "Bubblewrap path_rules walk hit scan/mount cap; some deeply nested entries may not be mounted individually"
         );
     }
-    (hidden, ro)
+    (hidden, ro, truncated)
 }
 
 /// Returns `true` when command output indicates an OS sandbox denial (macOS Seatbelt,
@@ -2112,6 +2214,65 @@ pub fn build_linux_landlock_policy(
 /// [`crate::path_rules::PathBoundaryRules`] (`hidden_paths` and `write_protected_paths`) by carving
 /// out existing matching entries under `workspace_root` (omitting `hidden_paths` and granting only
 /// read-only access to `write_protected_paths`).
+/// Carves `ws` out of a read-only system ancestor (e.g., `/opt`, `/var/lib`, `/nix`, `/usr`) so
+/// additive Landlock `PATH_BENEATH` rules on that ancestor cannot leak workspace `hidden_paths`.
+fn carve_workspace_from_readonly_ancestor(
+    ancestor: &Path,
+    ws: &Path,
+    read_only_paths: &mut Vec<PathBuf>,
+    read_dir_only_paths: &mut Vec<PathBuf>,
+) {
+    let push_unique = |list: &mut Vec<PathBuf>, p: PathBuf| {
+        if !list.contains(&p) {
+            list.push(p);
+        }
+    };
+    let Ok(rel) = ws.strip_prefix(ancestor) else {
+        return;
+    };
+    let mut cur = ancestor.to_path_buf();
+    for comp in rel.components() {
+        push_unique(read_dir_only_paths, cur.clone());
+        let next = cur.join(comp);
+        if let Ok(rd) = std::fs::read_dir(&cur) {
+            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for entry in entries {
+                let resolved = resolve_best_effort(&entry);
+                if entry == next
+                    || resolved == next
+                    || path_starts_with_fs(ws, &resolved)
+                    || path_starts_with_fs(&resolved, ws)
+                {
+                    continue;
+                }
+                push_unique(read_only_paths, entry);
+            }
+        }
+        cur = next;
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_landlock_policy_with_rules_checked(
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    temp_dir: &Path,
+    allow_network: bool,
+    extra_writable: &[PathBuf],
+    path_rules: &crate::path_rules::PathBoundaryRules,
+) -> Result<LandlockPolicy, String> {
+    build_linux_landlock_policy_with_rules_impl(
+        workspace_root,
+        home_dir,
+        temp_dir,
+        allow_network,
+        extra_writable,
+        path_rules,
+        true,
+    )
+}
+
 pub fn build_linux_landlock_policy_with_rules(
     workspace_root: &Path,
     home_dir: Option<&Path>,
@@ -2120,6 +2281,32 @@ pub fn build_linux_landlock_policy_with_rules(
     extra_writable: &[PathBuf],
     path_rules: &crate::path_rules::PathBoundaryRules,
 ) -> LandlockPolicy {
+    build_linux_landlock_policy_with_rules_impl(
+        workspace_root,
+        home_dir,
+        temp_dir,
+        allow_network,
+        extra_writable,
+        path_rules,
+        false,
+    )
+    .unwrap_or_else(|_| LandlockPolicy {
+        read_only_paths: Vec::new(),
+        read_dir_only_paths: Vec::new(),
+        read_write_paths: Vec::new(),
+        block_tcp_network: !allow_network,
+    })
+}
+
+fn build_linux_landlock_policy_with_rules_impl(
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    temp_dir: &Path,
+    allow_network: bool,
+    extra_writable: &[PathBuf],
+    path_rules: &crate::path_rules::PathBoundaryRules,
+    fail_closed_on_hidden_truncation: bool,
+) -> Result<LandlockPolicy, String> {
     let mut read_only_paths: Vec<PathBuf> = Vec::new();
     let mut read_dir_only_paths: Vec<PathBuf> = Vec::new();
     let mut read_write_paths: Vec<PathBuf> = Vec::new();
@@ -2129,6 +2316,22 @@ pub fn build_linux_landlock_policy_with_rules(
             list.push(p);
         }
     };
+
+    let ws = resolve_best_effort(workspace_root);
+    let precollected_checked = (!path_rules.is_empty())
+        .then(|| collect_bwrap_path_rule_targets_checked(&ws, home_dir, path_rules, 256));
+    if fail_closed_on_hidden_truncation
+        && !path_rules.hidden_paths.is_empty()
+        && precollected_checked
+            .as_ref()
+            .is_some_and(|(_, _, truncated)| *truncated)
+    {
+        return Err(format!(
+            "Linux Landlock sandbox refused to execute: workspace `{}` exceeded path_rules scan/mount cap while `permissions.hidden_paths` is active; narrow `hidden_paths` or run unsandboxed with explicit approval.",
+            ws.display()
+        ));
+    }
+    let precollected_targets = precollected_checked.map(|(h, r, _)| (h, r));
 
     // Standard system prefixes needed for shells, compilers, shared libraries, and DNS/certs.
     // Omit blanket `/run` (D-Bus/Docker/SSH sockets) and blanket `/proc` (which exposes
@@ -2171,6 +2374,17 @@ pub fn build_linux_landlock_policy_with_rules(
         } else {
             resolve_best_effort(Path::new(sys_dir))
         };
+        if !path_rules.is_empty() && path_starts_with_fs(&ws, &target) {
+            if ws != target {
+                carve_workspace_from_readonly_ancestor(
+                    &target,
+                    &ws,
+                    &mut read_only_paths,
+                    &mut read_dir_only_paths,
+                );
+            }
+            continue;
+        }
         push_unique(&mut read_only_paths, target);
     }
     if allow_network {
@@ -2184,9 +2398,6 @@ pub fn build_linux_landlock_policy_with_rules(
 
     // Precompute canonical home & sensitive targets once so `$HOME` enumeration is O(entries)
     // instead of repeating O(entries * relpaths) `resolve_best_effort` syscalls.
-    let ws = resolve_best_effort(workspace_root);
-    let precollected_targets = (!path_rules.is_empty())
-        .then(|| collect_bwrap_path_rule_targets(&ws, home_dir, path_rules, 256));
     let mut home_ctx = home_dir.map(|h| HomeSensitiveContext::new(h, Some(workspace_root)));
     if let (Some(ctx), Some((hidden_hits, _))) = (home_ctx.as_mut(), precollected_targets.as_ref()) {
         for (h_path, _) in hidden_hits {
@@ -2299,12 +2510,12 @@ pub fn build_linux_landlock_policy_with_rules(
         }
     }
 
-    LandlockPolicy {
+    Ok(LandlockPolicy {
         read_only_paths,
         read_dir_only_paths,
         read_write_paths,
         block_tcp_network: !allow_network,
-    }
+    })
 }
 
 /// Carves `ws` into per-entry Landlock `read_only_paths`, `read_dir_only_paths`, and
@@ -4852,6 +5063,79 @@ mod tests {
             ll.read_only_paths
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sensitive_sandbox_env_var_covers_bare_and_secret_suffixes() {
+        for secret in [
+            "API_KEY",
+            "TOKEN",
+            "SECRET",
+            "PASSWORD",
+            "PRIVATE_KEY",
+            "GITHUB_PAT",
+            "STRIPE_KEY",
+            "SENTRY_AUTH",
+            "SERVICE_BEARER",
+            "MY_CREDENTIAL",
+        ] {
+            assert!(
+                is_sensitive_sandbox_env_var(secret),
+                "expected `{secret}` to be scrubbed from sandbox env"
+            );
+        }
+        assert!(!is_sensitive_sandbox_env_var("SSH_PUBLIC_KEY"));
+        assert!(!is_sensitive_sandbox_env_var("RUST_LOG"));
+    }
+
+    #[test]
+    fn landlock_carves_workspace_out_of_readonly_system_ancestor() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-ll-carve-ancestor-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let fake_opt = base.join("opt");
+        let sibling = fake_opt.join("other-tool");
+        let ws = fake_opt.join("app");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join(".env"), "SECRET=1").unwrap();
+
+        let fake_opt_canon = resolve_best_effort(&fake_opt);
+        let ws_canon = resolve_best_effort(&ws);
+        let sibling_canon = resolve_best_effort(&sibling);
+        let mut ro = Vec::new();
+        let mut rdo = Vec::new();
+        carve_workspace_from_readonly_ancestor(&fake_opt_canon, &ws_canon, &mut ro, &mut rdo);
+
+        assert!(rdo.contains(&fake_opt_canon));
+        assert!(ro.contains(&sibling_canon));
+        assert!(!ro.contains(&fake_opt_canon));
+        assert!(!ro.contains(&ws_canon));
+
+        // Checked Linux builders succeed cleanly when scan limits are not exceeded.
+        let rules = crate::path_rules::PathBoundaryRules {
+            hidden_paths: vec![".env".into()],
+            write_protected_paths: Vec::new(),
+        };
+        let bwrap_res = build_linux_bwrap_args_checked(
+            &ws,
+            None,
+            None,
+            "/bin/sh",
+            "true",
+            false,
+            &[],
+            &[],
+            None,
+            &rules,
+        );
+        assert!(bwrap_res.is_ok());
+        let ll_res =
+            build_linux_landlock_policy_with_rules_checked(&ws, None, &base, false, &[], &rules);
+        assert!(ll_res.is_ok());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1546,6 +1546,9 @@ fn is_allowed_github_archive_redirect(url: &reqwest::Url) -> bool {
     )
 }
 
+/// Maximum cumulative uncompressed bytes permitted when extracting a GitHub tarball fallback.
+const MAX_TARBALL_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+
 fn validate_tar_member_listing(listing: &str) -> anyhow::Result<()> {
     let mut count = 0usize;
     for raw in listing.lines() {
@@ -1567,6 +1570,58 @@ fn validate_tar_member_listing(listing: &str) -> anyhow::Result<()> {
         }
         if entry.split(['/', '\\']).any(|seg| seg == "..") {
             bail!("GitHub archive contains path traversal entry `{entry}`");
+        }
+    }
+    Ok(())
+}
+
+/// Validates verbose `tar -tvzf` output to reject symlinks, hardlinks, device nodes, FIFOs, and
+/// decompression bombs whose cumulative uncompressed size exceeds
+/// [`MAX_TARBALL_UNCOMPRESSED_BYTES`].
+fn validate_tar_verbose_listing(listing: &str) -> anyhow::Result<()> {
+    let mut count = 0usize;
+    let mut total_bytes = 0u64;
+    for raw in listing.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        count += 1;
+        if count > MAX_TARBALL_ENTRIES {
+            bail!("GitHub archive exceeded maximum entry limit ({MAX_TARBALL_ENTRIES})");
+        }
+        let first = line.as_bytes()[0];
+        if !matches!(first, b'-' | b'd') {
+            bail!(
+                "GitHub archive contains unsupported non-regular entry type `{}`",
+                first as char
+            );
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // GNU tar: `<mode> <owner/group> <size> <YYYY-MM-DD> <HH:MM> <path>`
+        // BSD tar: `<mode> <links> <owner> <group> <size> <Mon> <DD> <HH:MM|YYYY> <path>`
+        let parsed_size = if cols.len() >= 6
+            && cols[2].bytes().all(|b| b.is_ascii_digit())
+            && cols[3].contains('-')
+        {
+            cols[2].parse::<u64>().ok()
+        } else if cols.len() >= 9 && cols[4].bytes().all(|b| b.is_ascii_digit()) {
+            cols[4].parse::<u64>().ok()
+        } else {
+            // Fallback: pick the last purely numeric column before date/path in columns 2..=5.
+            (2..cols.len().min(6))
+                .rev()
+                .find_map(|idx| cols[idx].parse::<u64>().ok())
+        };
+        let Some(size) = parsed_size else {
+            bail!("GitHub archive verbose listing had unparseable entry size");
+        };
+        total_bytes = total_bytes.saturating_add(size);
+        if total_bytes > MAX_TARBALL_UNCOMPRESSED_BYTES {
+            bail!(
+                "GitHub archive uncompressed size exceeded {} MiB limit",
+                MAX_TARBALL_UNCOMPRESSED_BYTES / (1024 * 1024)
+            );
         }
     }
     Ok(())
@@ -1740,6 +1795,38 @@ async fn download_and_extract_github_tarball(
         bail!("GitHub archive member listing exceeded size limit");
     }
     if let Err(err) = validate_tar_member_listing(&String::from_utf8_lossy(&list_stdout)) {
+        let _ = tokio::fs::remove_file(&tar_path).await;
+        return Err(err);
+    }
+
+    // Also inspect verbose `tar -tvzf` metadata to reject symlinks/hardlinks/special devices and
+    // enforce a cumulative uncompressed size cap (preventing gzip/tar bombs).
+    let verbose_args = vec![OsString::from("-tvzf"), tar_path.as_os_str().to_os_string()];
+    let verbose_res = run_bounded_tar_cmd(
+        &verbose_args,
+        GIT_CLONE_TIMEOUT,
+        MAX_TAR_LISTING_BYTES.saturating_mul(2),
+    )
+    .await;
+    let (verbose_status, verbose_stdout, verbose_stderr, verbose_truncated) = match verbose_res {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&tar_path).await;
+            return Err(err);
+        }
+    };
+    if !verbose_status.success() {
+        let _ = tokio::fs::remove_file(&tar_path).await;
+        bail!(
+            "`tar` verbose listing failed: {}",
+            String::from_utf8_lossy(&verbose_stderr).trim()
+        );
+    }
+    if verbose_truncated {
+        let _ = tokio::fs::remove_file(&tar_path).await;
+        bail!("GitHub archive verbose member listing exceeded size limit");
+    }
+    if let Err(err) = validate_tar_verbose_listing(&String::from_utf8_lossy(&verbose_stdout)) {
         let _ = tokio::fs::remove_file(&tar_path).await;
         return Err(err);
     }
@@ -4050,5 +4137,25 @@ mod tests {
         assert!(validate_tar_member_listing("/etc/passwd\n").is_err());
         assert!(validate_tar_member_listing("repo-main/../../outside.txt\n").is_err());
         assert!(validate_tar_member_listing("C:\\Windows\\evil.dll\n").is_err());
+
+        // Verbose listing checks entry type + uncompressed byte budget across GNU & BSD formats.
+        let ok_gnu = "drwxr-xr-x root/root 0 2025-01-01 00:00 repo-main/\n\
+                      -rw-r--r-- root/root 1024 2025-01-01 00:00 repo-main/SKILL.md\n";
+        let ok_bsd = "drwxr-xr-x  0 root   wheel       0 Jan  1  2025 repo-main/\n\
+                      -rw-r--r--  0 root   wheel    2048 Jan  1  2025 repo-main/SKILL.md\n";
+        assert!(validate_tar_verbose_listing(ok_gnu).is_ok());
+        assert!(validate_tar_verbose_listing(ok_bsd).is_ok());
+
+        let symlink_entry =
+            "lrwxr-xr-x  0 root   wheel       0 Jan  1  2025 repo-main/bad -> /etc/passwd\n";
+        assert!(validate_tar_verbose_listing(symlink_entry).is_err());
+
+        let hardlink_entry =
+            "hrw-r--r-- root/root 0 2025-01-01 00:00 repo-main/hard link to repo-main/a\n";
+        assert!(validate_tar_verbose_listing(hardlink_entry).is_err());
+
+        let bomb_entry =
+            "-rw-r--r-- root/root 200000000 2025-01-01 00:00 repo-main/bomb.bin\n";
+        assert!(validate_tar_verbose_listing(bomb_entry).is_err());
     }
 }

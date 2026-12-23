@@ -226,7 +226,7 @@ fn strip_auth_scheme_prefix(value: &str) -> Option<&str> {
     None
 }
 
-fn is_secret_env_name(name: &str) -> bool {
+pub(crate) fn is_secret_env_name(name: &str) -> bool {
     let upper = name.trim().to_ascii_uppercase();
     if upper.is_empty() || upper.ends_with("PUBLIC_KEY") {
         return false;

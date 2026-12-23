@@ -229,6 +229,10 @@ impl ApprovalRules {
                 trimmed,
                 parsed.get("cwd").and_then(Value::as_str),
             ) || self.bash_command_unsandboxed_bulk_reader_with_hidden_paths(trimmed)
+                || self.bash_command_mutates_write_protected_path(
+                    trimmed,
+                    parsed.get("cwd").and_then(Value::as_str),
+                )
             {
                 return ApprovalDecision::Ask;
             }
@@ -293,6 +297,10 @@ impl ApprovalRules {
                     parsed.get("cwd").and_then(Value::as_str),
                 )
                 && !self.bash_command_unsandboxed_bulk_reader_with_hidden_paths(trimmed)
+                && !self.bash_command_mutates_write_protected_path(
+                    trimmed,
+                    parsed.get("cwd").and_then(Value::as_str),
+                )
             {
                 if !has_shell_metacharacters(trimmed) {
                     if self.is_simple_command_allowed(trimmed, policy, session_prefixes) {
@@ -1142,11 +1150,14 @@ fn is_destructive_infra_or_sql_inner(command: &str, depth: usize) -> Option<&'st
         }
 
         // Inspect embedded shell payloads (`sudo bash -c 'terraform destroy'`, `env -S`, `xargs`,
-        // here-strings) after stripping leading env assignments, grouping tokens, and wrappers.
+        // `find -exec`, here-strings) after stripping leading env assignments, grouping tokens,
+        // and wrappers.
         let mut nested = extract_embedded_shell_commands(slice, &herestrings);
         if let Some(xargs_idx) = xargs_command_start(slice) {
             nested.push(reconstruct_shell_command(&slice[xargs_idx..]));
         }
+        let lower_slice: Vec<String> = slice.iter().map(|t| t.to_ascii_lowercase()).collect();
+        nested.extend(find_exec_commands(slice, &lower_slice));
         for embedded in nested {
             if let Some(reason) = is_destructive_infra_or_sql_inner(&embedded, depth + 1) {
                 return Some(reason);
@@ -1374,42 +1385,258 @@ impl ApprovalRules {
         if self.hidden_paths.is_empty() {
             return false;
         }
-        self.bash_command_touches_hidden_path_depth(command, cwd, 0)
+        bash_command_touches_path_rules_depth(&self.hidden_paths, command, cwd, 0)
     }
 
-    fn bash_command_touches_hidden_path_depth(
+    /// Returns `true` when `permissions.write_protected_paths` is configured without OS sandbox
+    /// enforcement, `command` is not strictly a built-in read-only inspection command/pipeline,
+    /// and `command` (or its `cwd`) references any write-protected path.
+    fn bash_command_mutates_write_protected_path(&self, command: &str, cwd: Option<&str>) -> bool {
+        if self.write_protected_paths.is_empty() || self.sandbox_enforces_path_rules {
+            return false;
+        }
+        if is_builtin_readonly_only_command(command) {
+            return false;
+        }
+        bash_command_touches_path_rules_depth(&self.write_protected_paths, command, cwd, 0)
+    }
+
+    /// Checks on-disk symlink resolution for `bash` command arguments and `cwd` against
+    /// `workspace_root`, returning `true` when an auto-allowed unsandboxed command would follow a
+    /// workspace symlink outside `workspace_root` or into a configured `hidden_paths` (or
+    /// `write_protected_paths` for mutating commands) target.
+    pub fn bash_command_escapes_workspace_via_symlink(
         &self,
-        command: &str,
-        cwd: Option<&str>,
-        depth: usize,
+        raw_args: &str,
+        workspace_root: &std::path::Path,
     ) -> bool {
-        if depth > 4 {
+        if self.sandbox_enforces_path_rules {
+            return false;
+        }
+        let Ok(canon_root) = std::fs::canonicalize(workspace_root) else {
+            return false;
+        };
+        let Some(parsed) = parse_bash_args_object(raw_args) else {
+            return false;
+        };
+        let cmd = parsed
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if cmd.is_empty() {
+            return false;
+        }
+        let readonly_only = is_builtin_readonly_only_command(cmd);
+        let check_path_escape = |candidate: &std::path::Path| -> bool {
+            // Walk prefixes from the candidate upward until an existing path is found so both
+            // direct symlinks (`key -> ~/.ssh/id_rsa`) and paths through symlinked dirs
+            // (`docs/id_rsa` where `docs -> ~/.ssh`) are caught.
+            let mut probe = candidate.to_path_buf();
+            let mut tail: Vec<std::ffi::OsString> = Vec::new();
+            let mut saw_symlink = false;
+            loop {
+                match std::fs::symlink_metadata(&probe) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            saw_symlink = true;
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        let Some(name) = probe.file_name() else {
+                            return false;
+                        };
+                        tail.push(name.to_os_string());
+                        if !probe.pop() {
+                            return false;
+                        }
+                    }
+                }
+            }
+            // Also detect symlinked parent directories between `workspace_root` and `probe`.
+            if !saw_symlink && let Ok(rel) = probe.strip_prefix(workspace_root) {
+                let mut cur = workspace_root.to_path_buf();
+                for comp in rel.components() {
+                    cur.push(comp);
+                    if std::fs::symlink_metadata(&cur)
+                        .is_ok_and(|m| m.file_type().is_symlink())
+                    {
+                        saw_symlink = true;
+                        break;
+                    }
+                }
+            }
+            if !saw_symlink {
+                return false;
+            }
+            let Ok(mut canon) = std::fs::canonicalize(&probe) else {
+                // Dangling or unreadable symlink: fail closed and require user confirmation.
+                return true;
+            };
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            if !canon.starts_with(&canon_root) {
+                return true;
+            }
+            if let Ok(rel_canon) = canon.strip_prefix(&canon_root) {
+                let rel_str = rel_canon.to_string_lossy().replace('\\', "/");
+                if !rel_str.is_empty() {
+                    if self
+                        .hidden_paths
+                        .iter()
+                        .any(|r| crate::path_rules::path_matches_rule(&rel_str, r))
+                    {
+                        return true;
+                    }
+                    if !readonly_only
+                        && self
+                            .write_protected_paths
+                            .iter()
+                            .any(|r| crate::path_rules::path_matches_rule(&rel_str, r))
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let mut effective_dir = workspace_root.to_path_buf();
+        if let Some(cwd_str) = parsed.get("cwd").and_then(Value::as_str).map(str::trim)
+            && !cwd_str.is_empty()
+        {
+            let p = if std::path::Path::new(cwd_str).is_absolute() {
+                std::path::PathBuf::from(cwd_str)
+            } else {
+                workspace_root.join(cwd_str)
+            };
+            if check_path_escape(&p) {
+                return true;
+            }
+            effective_dir = p;
+        }
+
+        let (segments, seg_depth_exceeded) = split_shell_segments_checked(cmd);
+        if seg_depth_exceeded {
             return true;
         }
-        let normalize_candidate = |raw: &str| -> String {
-            let cleaned = raw
-                .trim()
-                .trim_matches(['"', '\'', '`', '(', ')', '{', '}', ',', ';']);
-            if cleaned.is_empty() {
-                return String::new();
+        for seg in segments {
+            let mut herestrings = Vec::new();
+            let mut redir_targets = Vec::new();
+            let tokens = shell_split_unquote_impl(
+                &seg,
+                true,
+                Some(&mut herestrings),
+                Some(&mut redir_targets),
+            );
+            if let Some(first) = tokens.first()
+                && normalize_cmd_basename(first) == "cd"
+                && let Some(target) = tokens.iter().skip(1).find(|t| !t.starts_with('-'))
+            {
+                let next_dir = if std::path::Path::new(target).is_absolute() {
+                    std::path::PathBuf::from(target)
+                } else {
+                    effective_dir.join(target)
+                };
+                if check_path_escape(&next_dir) {
+                    return true;
+                }
+                effective_dir = next_dir;
+                continue;
             }
-            let posix = cleaned.replace('\\', "/");
-            let norm = crate::path_rules::lexical_normalize(std::path::Path::new(&posix));
-            let s = norm.to_string_lossy().replace('\\', "/");
-            let trimmed = s.trim_start_matches("./").trim_start_matches('/');
-            if trimmed == "." {
-                String::new()
-            } else {
-                trimmed.to_string()
+            for tok in tokens.iter().skip(1).chain(redir_targets.iter()) {
+                let candidate = tok.strip_prefix("--").map_or(tok.as_str(), |rest| {
+                    rest.split_once('=').map_or("", |(_, v)| v)
+                });
+                if candidate.is_empty() || candidate.starts_with('-') {
+                    continue;
+                }
+                let p = if std::path::Path::new(candidate).is_absolute() {
+                    std::path::PathBuf::from(candidate)
+                } else {
+                    effective_dir.join(candidate)
+                };
+                if check_path_escape(&p) {
+                    return true;
+                }
             }
+        }
+        false
+    }
+}
+
+fn is_builtin_readonly_only_command(trimmed: &str) -> bool {
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if !has_shell_metacharacters(trimmed) {
+        return is_builtin_safe_command(trimmed, false) && !has_dangerous_builtin_exec_flags(trimmed);
+    }
+    if cfg!(windows) {
+        return false;
+    }
+    let Some(chains) = split_safe_unix_and_chains(trimmed) else {
+        return false;
+    };
+    if chains.len() > 6 {
+        return false;
+    }
+    chains.iter().enumerate().all(|(chain_idx, chain_part)| {
+        let Some(segments) = split_safe_unix_pipeline(chain_part) else {
+            return false;
         };
-        let matches_norm = |rel: &str| -> bool {
-            !rel.is_empty()
-                && self
-                    .hidden_paths
-                    .iter()
-                    .any(|rule| crate::path_rules::path_matches_rule(rel, rule))
-        };
+        if segments.len() > 6 {
+            return false;
+        }
+        if chain_idx == 0
+            && chains.len() >= 2
+            && segments.len() == 1
+            && is_safe_relative_cd_segment(chain_part)
+        {
+            return true;
+        }
+        segments.iter().enumerate().all(|(idx, seg)| {
+            (is_builtin_safe_command(seg, false) && !has_dangerous_builtin_exec_flags(seg))
+                || (idx > 0 && is_safe_stdin_pipeline_filter(seg))
+        })
+    })
+}
+
+fn bash_command_touches_path_rules_depth(
+    rules: &[String],
+    command: &str,
+    cwd: Option<&str>,
+    depth: usize,
+) -> bool {
+    if depth > 4 {
+        return true;
+    }
+    let normalize_candidate = |raw: &str| -> String {
+        let cleaned = raw
+            .trim()
+            .trim_matches(['"', '\'', '`', '(', ')', '{', '}', ',', ';']);
+        if cleaned.is_empty() {
+            return String::new();
+        }
+        let posix = cleaned.replace('\\', "/");
+        let norm = crate::path_rules::lexical_normalize(std::path::Path::new(&posix));
+        let s = norm.to_string_lossy().replace('\\', "/");
+        let trimmed = s.trim_start_matches("./").trim_start_matches('/');
+        if trimmed == "." {
+            String::new()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let matches_norm = |rel: &str| -> bool {
+        !rel.is_empty()
+            && rules
+                .iter()
+                .any(|rule| crate::path_rules::path_matches_rule(rel, rule))
+    };
         let matches_hidden = |candidate: &str, base_dir: Option<&str>| -> bool {
             let rel = normalize_candidate(candidate);
             if matches_norm(&rel) {
@@ -1512,7 +1739,8 @@ impl ApprovalRules {
             }
             nested.extend(find_exec_commands(orig_tokens, lower_slice));
             for embedded in nested {
-                if self.bash_command_touches_hidden_path_depth(
+                if bash_command_touches_path_rules_depth(
+                    rules,
                     &embedded,
                     effective_cwd.as_deref(),
                     depth + 1,
@@ -1523,6 +1751,8 @@ impl ApprovalRules {
         }
         false
     }
+
+impl ApprovalRules {
 
     /// Returns `true` when `hidden_paths` is configured without OS sandbox enforcement and
     /// `command` invokes a directory- or repository-scanning reader (`rg`, `fd`, `tree`, `ls`,
@@ -1853,7 +2083,7 @@ pub fn suggest_command_prefix(command: &str) -> Option<String> {
     ];
     const SUBCOMMAND_BINS: &[&str] = &[
         "git", "cargo", "npm", "pnpm", "yarn", "uv", "pip", "pip3", "docker", "kubectl", "gh",
-        "go", "rustup", "just", "make", "npx", "brew", "terraform", "helm",
+        "go", "rustup", "just", "make", "npx", "brew", "terraform", "helm", "swift",
     ];
     let first_base = normalize_cmd_basename(first);
     if UNSAFE_PREFIX_BINS.contains(&first_base.as_str())
@@ -1907,6 +2137,7 @@ pub fn suggest_command_prefix(command: &str) -> Option<String> {
                     | ("terraform", "destroy" | "apply")
                     | ("helm", "uninstall" | "delete")
                     | ("cargo", "run")
+                    | ("swift", "run" | "repl")
             ) {
                 return None;
             }
@@ -2993,6 +3224,8 @@ fn has_dangerous_builtin_exec_flags(command: &str) -> bool {
                 let flag = t.split('=').next().unwrap_or(t.as_str());
                 t == "-c"
                     || (t.starts_with("-c") && t.len() > 2)
+                    || flag == "--config"
+                    || (flag.starts_with("--") && flag.len() >= 4 && "--config".starts_with(flag))
                     || flag == "--config-env"
                     || flag == "--exec-path"
                     || (flag.starts_with("--") && flag.len() >= 5 && "--ext-diff".starts_with(flag))
@@ -3211,7 +3444,29 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
         return false;
     };
     match first {
-        "ls" | "stat" => !has_external_or_traversal_arg(command, args),
+        "ls" => {
+            !has_external_or_traversal_arg(command, args)
+                && !args.iter().any(|t| {
+                    let flag = t.split('=').next().unwrap_or(t.as_str());
+                    matches!(
+                        flag,
+                        "-L" | "-H"
+                            | "--dereference"
+                            | "--dereference-command-line"
+                            | "--dereference-command-line-symlink-to-dir"
+                    ) || (t.starts_with('-')
+                        && !t.starts_with("--")
+                        && (t[1..].contains('L') || t[1..].contains('H')))
+                })
+        }
+        "stat" => {
+            !has_external_or_traversal_arg(command, args)
+                && !args.iter().any(|t| {
+                    t == "-L"
+                        || t == "--dereference"
+                        || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('L'))
+                })
+        }
         "diff" => {
             if has_external_or_traversal_arg(command, args) {
                 return false;
@@ -3234,9 +3489,11 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
                     || t == "-m"
                     || t == "--magic-file"
                     || t.starts_with("--magic-file=")
+                    || t == "-L"
+                    || t == "--dereference"
                     || (t.starts_with('-')
                         && !t.starts_with("--")
-                        && (t[1..].contains('f') || t[1..].contains('m')))
+                        && (t[1..].contains('f') || t[1..].contains('m') || t[1..].contains('L')))
             })
         }
         "fd" => {
@@ -3244,12 +3501,14 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
                 return false;
             }
             !args.iter().any(|t| {
-                matches!(t.as_str(), "-x" | "-X" | "--exec" | "--exec-batch")
-                    || t.starts_with("--exec=")
+                matches!(
+                    t.as_str(),
+                    "-x" | "-X" | "--exec" | "--exec-batch" | "-L" | "--follow"
+                ) || t.starts_with("--exec=")
                     || t.starts_with("--exec-batch=")
                     || (t.starts_with('-')
                         && !t.starts_with("--")
-                        && (t.contains('x') || t.contains('X')))
+                        && (t.contains('x') || t.contains('X') || t[1..].contains('L')))
             })
         }
         "rg" => {
@@ -3264,7 +3523,11 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
                     || t == "-f"
                     || t == "--file"
                     || t.starts_with("--file=")
-                    || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('f'))
+                    || t == "-L"
+                    || t == "--follow"
+                    || (t.starts_with('-')
+                        && !t.starts_with("--")
+                        && (t[1..].contains('f') || t[1..].contains('L')))
             })
         }
         "wc" => {
@@ -3285,7 +3548,10 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
                     || t.starts_with("-o=")
                     || t == "--output"
                     || t.starts_with("--output=")
-                    || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('o'))
+                    || t == "-l"
+                    || (t.starts_with('-')
+                        && !t.starts_with("--")
+                        && (t[1..].contains('o') || t[1..].contains('l')))
             })
         }
         "git" => {
@@ -5825,6 +6091,9 @@ fn find_env_split_string_flag(tok: &str) -> Option<usize> {
 }
 
 fn extract_shell_c_command_mode(tokens: &[String], attached_o: bool) -> Option<&str> {
+    let is_fish = tokens
+        .first()
+        .is_some_and(|t| normalize_cmd_basename(t) == "fish");
     let mut has_c = false;
     let mut i = 1;
     while i < tokens.len() {
@@ -5839,6 +6108,18 @@ fn extract_shell_c_command_mode(tokens: &[String], attached_o: bool) -> Option<&
         if tok.eq_ignore_ascii_case("--rcfile") || tok.eq_ignore_ascii_case("--init-file") {
             i += 2;
             continue;
+        }
+        if is_fish {
+            if tok.eq_ignore_ascii_case("--command") {
+                has_c = true;
+                i += 1;
+                continue;
+            }
+            if tok.len() > "--command=".len()
+                && tok[.."--command=".len()].eq_ignore_ascii_case("--command=")
+            {
+                return Some(&tok["--command=".len()..]);
+            }
         }
         if tok.starts_with('-') || tok.starts_with('+') {
             if !tok.starts_with("--") {
@@ -9342,6 +9623,177 @@ mod tests {
                 ApprovalDecision::Ask,
                 "expected Ask in minimal mode for `{cmd}` with hidden_paths"
             );
+        }
+    }
+
+    #[test]
+    fn security_hardening_fish_git_config_find_exec_swift_symlinks_and_write_protected() {
+        let rules = ApprovalRules::default();
+
+        // 1. `fish --command` / `--command=` must not bypass hard-deny rules.
+        for cmd in [
+            "fish --command 'rm -rf /'",
+            "fish --command='rm -rf /'",
+            "fish --command \"sudo rm -rf /\"",
+        ] {
+            let args = bash_args(cmd);
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &args, ApprovalPolicy::Never, None, &[], &[], true),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected Deny for `{cmd}`"
+            );
+        }
+
+        // 2. `git clone --config` / `--config=` must not be auto-allowed by a session `"git clone"` prefix.
+        let session = vec!["git clone".to_string()];
+        for cmd in [
+            "git clone --config core.sshCommand=evil https://example.com/r.git",
+            "git clone --config=core.sshCommand=evil https://example.com/r.git",
+            "git clone --conf=core.sshCommand=evil https://example.com/r.git",
+        ] {
+            let args = bash_args(cmd);
+            assert_eq!(
+                rules.evaluate("bash", &args, ApprovalPolicy::Commands, None, &session, &[], false),
+                ApprovalDecision::Ask,
+                "expected Ask for `{cmd}`"
+            );
+        }
+
+        // 3. `find -exec` wrapping destructive infra commands must ask in minimal mode.
+        let minimal_rules = ApprovalRules {
+            ask_on_recursive_rm: true,
+            ..Default::default()
+        };
+        for cmd in [
+            "find . -maxdepth 0 -exec terraform destroy -auto-approve \\;",
+            "find . -exec kubectl delete ns prod +",
+        ] {
+            let args = bash_args(cmd);
+            assert_eq!(
+                minimal_rules.evaluate("bash", &args, ApprovalPolicy::Never, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected Ask for `{cmd}`"
+            );
+        }
+
+        // 4. `swift` prefix suggestion must scope to safe subcommands and reject bare/exec forms.
+        assert_eq!(
+            suggest_command_prefix("swift test --filter Foo"),
+            Some("swift test".to_string())
+        );
+        assert_eq!(suggest_command_prefix("swift /tmp/evil.swift"), None);
+        assert_eq!(suggest_command_prefix("swift run evil"), None);
+        assert_eq!(suggest_command_prefix("swift repl"), None);
+
+        // 5. Symlink-following flags on built-in read-only commands must require confirmation.
+        for cmd in [
+            "rg -L secret",
+            "rg --follow secret",
+            "fd -L .",
+            "fd --follow .",
+            "ls -L src",
+            "ls -H src",
+            "stat -L src/lib.rs",
+            "file -L src/lib.rs",
+            "tree -l .",
+        ] {
+            let args = bash_args(cmd);
+            assert_eq!(
+                rules.evaluate("bash", &args, ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected Ask for symlink-following read-only `{cmd}`"
+            );
+        }
+
+        // 6. `permissions.write_protected_paths` blocks unsandboxed mutating commands (including
+        //    session prefixes & minimal mode) while still allowing pure read-only inspection.
+        let wp_rules = ApprovalRules {
+            write_protected_paths: vec!["tests/".into(), "Cargo.lock".into()],
+            ask_on_recursive_rm: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            wp_rules.evaluate(
+                "bash",
+                &bash_args("rg panic tests/"),
+                ApprovalPolicy::Commands,
+                None,
+                &[],
+                &[],
+                false,
+            ),
+            ApprovalDecision::Allow,
+            "read-only inspection of write_protected_paths should remain auto-allowed"
+        );
+        let cp_session = vec!["cp".to_string()];
+        assert_eq!(
+            wp_rules.evaluate(
+                "bash",
+                &bash_args("cp evil.rs tests/unit.rs"),
+                ApprovalPolicy::Commands,
+                None,
+                &cp_session,
+                &[],
+                false,
+            ),
+            ApprovalDecision::Ask
+        );
+        assert_eq!(
+            wp_rules.evaluate(
+                "bash",
+                &bash_args("echo hacked > tests/unit.rs"),
+                ApprovalPolicy::Never,
+                None,
+                &[],
+                &[],
+                false,
+            ),
+            ApprovalDecision::Ask
+        );
+
+        // 7. On-disk symlink escape detection catches symlinks pointing outside workspace or into
+        //    hidden_paths.
+        #[cfg(unix)]
+        {
+            let base = std::env::temp_dir().join(format!(
+                "entropy-approval-sym-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            let ws = base.join("ws");
+            let outside = base.join("outside");
+            std::fs::create_dir_all(&ws).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("secret.txt"), "topsecret").unwrap();
+            std::fs::write(ws.join("empty"), "").unwrap();
+            std::fs::write(ws.join(".env"), "API=1").unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("key")).unwrap();
+            std::os::unix::fs::symlink(&outside, ws.join("docs")).unwrap();
+            std::os::unix::fs::symlink(ws.join(".env"), ws.join("alias.txt")).unwrap();
+
+            let sym_rules = ApprovalRules {
+                hidden_paths: vec![".env".into()],
+                ..Default::default()
+            };
+            assert!(sym_rules.bash_command_escapes_workspace_via_symlink(
+                &bash_args("diff empty key"),
+                &ws
+            ));
+            assert!(sym_rules.bash_command_escapes_workspace_via_symlink(
+                &bash_args("cd docs && rg ."),
+                &ws
+            ));
+            assert!(sym_rules.bash_command_escapes_workspace_via_symlink(
+                &bash_args("diff empty alias.txt"),
+                &ws
+            ));
+            assert!(!sym_rules.bash_command_escapes_workspace_via_symlink(
+                &bash_args("diff empty empty"),
+                &ws
+            ));
+            let _ = std::fs::remove_dir_all(&base);
         }
     }
 }

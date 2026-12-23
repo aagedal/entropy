@@ -2336,7 +2336,13 @@ async fn run_subagent_loop_with_capabilities_inner(
                             }
                         }
                     } else {
-                        match prepare_subagent_tool_args(sub_call, &tools, req.mode, &caps.rules) {
+                        match prepare_subagent_tool_args(
+                            sub_call,
+                            &tools,
+                            req.mode,
+                            &caps.rules,
+                            workspace.main(),
+                        ) {
                             Err(err_msg) => (false, err_msg),
                             Ok(effective_args) => {
                                 let tool_fut = workspace.run_streaming_for_call_masked(
@@ -2975,6 +2981,7 @@ fn prepare_subagent_tool_args(
     tools: &[Value],
     mode: SubagentMode,
     rules: &ApprovalRules,
+    workspace_root: &std::path::Path,
 ) -> Result<String, String> {
     if sub_call.name != "bash" {
         return Ok(sub_call.arguments.clone());
@@ -3027,7 +3034,17 @@ fn prepare_subagent_tool_args(
             &[],
             false,
         ) {
-            crate::approval::ApprovalDecision::Allow => {}
+            crate::approval::ApprovalDecision::Allow
+                if !rules.bash_command_escapes_workspace_via_symlink(
+                    &effective_args,
+                    workspace_root,
+                ) => {}
+            crate::approval::ApprovalDecision::Allow => {
+                return Err(
+                    "Error: Blocked in `verify` mode — bash arguments traverse a symlink escaping the workspace or touching restricted paths."
+                        .to_string(),
+                );
+            }
             crate::approval::ApprovalDecision::Deny { reason } => {
                 return Err(format!("Error: Blocked by safety rule ({reason})."));
             }

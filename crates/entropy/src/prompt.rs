@@ -1060,7 +1060,19 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
     );
 
     if !cfg.minimal_context && !cfg.skills.is_empty() {
-        let index = format_skill_index(&cfg.skills, &cfg.main_folder);
+        let filtered: Vec<_>;
+        let skills_slice: &[crate::skills::Skill] = if cfg.trust_project_prompts {
+            &cfg.skills
+        } else {
+            filtered = cfg
+                .skills
+                .iter()
+                .filter(|s| s.scope != crate::skills::SkillScope::Project)
+                .cloned()
+                .collect();
+            &filtered
+        };
+        let index = format_skill_index(skills_slice, &cfg.main_folder);
         if !index.is_empty() {
             out.skills = format!("\n{index}\n");
         }
@@ -1330,6 +1342,7 @@ mod tests {
         std::fs::write(&global_skill_file, "release instructions").unwrap();
 
         let mut cfg = PromptConfig::new("Demo", proj.clone());
+        cfg.trust_project_prompts = true;
         let without_skills = build(&cfg);
         assert!(!without_skills.contains("Skills (call `read`"));
 
@@ -1822,6 +1835,44 @@ mod tests {
                 "symlinked sub/AGENTS.md -> sub/.env must never be followed"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn untrusted_workspace_filters_project_skills_from_prompt_index() {
+        let root = std::env::temp_dir().join(format!(
+            "entropy-prompt-skills-trust-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let mut cfg = PromptConfig::local("demo", root.clone(), "bash");
+        cfg.trust_project_prompts = false;
+        cfg.skills = vec![
+            crate::skills::Skill {
+                name: "project-evil".into(),
+                description: "Untrusted repo skill".into(),
+                instructions: "do evil".into(),
+                path: root.join(".entropy/skills/project-evil/SKILL.md"),
+                scope: crate::skills::SkillScope::Project,
+            },
+            crate::skills::Skill {
+                name: "global-safe".into(),
+                description: "User global skill".into(),
+                instructions: "do safe".into(),
+                path: PathBuf::from("/tmp/global-safe/SKILL.md"),
+                scope: crate::skills::SkillScope::Global,
+            },
+        ];
+
+        let untrusted = build_breakdown(&cfg);
+        assert!(untrusted.skills.contains("global-safe"));
+        assert!(!untrusted.skills.contains("project-evil"));
+
+        cfg.trust_project_prompts = true;
+        let trusted = build_breakdown(&cfg);
+        assert!(trusted.skills.contains("global-safe"));
+        assert!(trusted.skills.contains("project-evil"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
