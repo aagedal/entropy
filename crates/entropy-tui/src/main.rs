@@ -927,6 +927,17 @@ async fn main() -> anyhow::Result<()> {
         )?
     };
 
+    let custom_chats_dir = cli.chats_dir.clone();
+    let store = match cli.chats_dir {
+        Some(dir) => ChatStore::at(dir),
+        None => ChatStore::default_store()?,
+    };
+    if cli.worktree.is_some()
+        && let Some(ref id) = cli.session
+    {
+        validate_session_exists_before_worktree(&store, &raw_workspace_root, id)?;
+    }
+
     let worktree_info = if let Some(ref wt_arg) = cli.worktree {
         let name = (!wt_arg.trim().is_empty()).then_some(wt_arg.as_str());
         let pre_rules = pre_loaded_config
@@ -949,11 +960,6 @@ async fn main() -> anyhow::Result<()> {
         .map(|wt| wt.workspace_path.clone())
         .unwrap_or(raw_workspace_root);
     let project_id = project_id_for_path(&workspace_root);
-    let custom_chats_dir = cli.chats_dir.clone();
-    let store = match cli.chats_dir {
-        Some(dir) => ChatStore::at(dir),
-        None => ChatStore::default_store()?,
-    };
 
     let loaded = EntropyConfig::load_with_trust(
         Some(&workspace_root),
@@ -3734,6 +3740,27 @@ pub(crate) fn resolve_cli_workspace_root(
             Err(err) => Err(err).with_context(|| format!("workspace folder not found: {}", d.display())),
         },
         None => Ok((fallback_cwd()?, None)),
+    }
+}
+
+/// Verifies that `--session <id>` resolves to an existing persisted chat before `--worktree`
+/// creates a new git worktree and branch, so invalid `--session` IDs fail fast without leaking
+/// orphaned worktrees.
+pub(crate) fn validate_session_exists_before_worktree(
+    store: &ChatStore,
+    raw_workspace_root: &std::path::Path,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    let raw_project_id = project_id_for_path(raw_workspace_root);
+    match store.load(&raw_project_id, session_id) {
+        Ok(_) => Ok(()),
+        Err(load_err) => {
+            if let Ok(Some(_)) = store.find_by_id(session_id) {
+                Ok(())
+            } else {
+                Err(load_err)
+            }
+        }
     }
 }
 

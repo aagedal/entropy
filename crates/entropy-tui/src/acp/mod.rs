@@ -185,7 +185,13 @@ struct SessionOverrides {
     sandbox: SandboxMode,
 }
 
+pub(super) fn next_acp_prompt_seq() -> u64 {
+    static NEXT_PROMPT_SEQ: AtomicU64 = AtomicU64::new(1);
+    NEXT_PROMPT_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(super) struct ActivePrompt {
+    pub(super) seq: u64,
     pub(super) cancelled: Arc<AtomicBool>,
     pub(super) cancel_tx: watch::Sender<bool>,
 }
@@ -193,6 +199,7 @@ pub(super) struct ActivePrompt {
 pub(super) enum InternalEvent {
     PromptFinished {
         session_id: String,
+        prompt_seq: u64,
         request_id: Value,
         stop_reason: &'static str,
         error: Option<String>,
@@ -294,18 +301,32 @@ where
                 match ev {
                     InternalEvent::PromptFinished {
                         session_id,
+                        prompt_seq,
                         request_id,
                         stop_reason,
                         error,
                         updated_chat,
                     } => {
-                        cancel_pending_client_requests(&pending_client_reqs, &session_id);
-                        if let Some(sess) = acp_sessions.get_mut(&session_id) {
-                            sess.active_prompt = None;
-                            if let Some(chat) = updated_chat {
-                                sess.chat = *chat;
-                            } else if let Ok(reloaded) = cfg.store.load(&sess.project_id, &session_id) {
-                                sess.chat = reloaded;
+                        // Only mutate session state and cancel pending client requests if this
+                        // completion belongs to the currently active prompt for `session_id`
+                        // (a stale completion from a prompt cancelled by `session/close` before
+                        // `session/load`/`session/resume` reopened the same ID must not clobber
+                        // the new prompt or session chat).
+                        let is_current = acp_sessions
+                            .get(&session_id)
+                            .and_then(|s| s.active_prompt.as_ref())
+                            .is_some_and(|a| a.seq == prompt_seq);
+                        if is_current {
+                            cancel_pending_client_requests(&pending_client_reqs, &session_id);
+                            if let Some(sess) = acp_sessions.get_mut(&session_id) {
+                                sess.active_prompt = None;
+                                if let Some(chat) = updated_chat {
+                                    sess.chat = *chat;
+                                } else if let Ok(reloaded) =
+                                    cfg.store.load(&sess.project_id, &session_id)
+                                {
+                                    sess.chat = reloaded;
+                                }
                             }
                         }
                         if let Some(err) = error {
@@ -1478,11 +1499,13 @@ pub(super) async fn spawn_acp_turn(
     };
     turn_cfg.max_steps = cfg.max_steps.clamp(1, MAX_STEPS * 4);
 
+    let prompt_seq = next_acp_prompt_seq();
     let cancelled = Arc::new(AtomicBool::new(false));
     let (cancel_tx, _cancel_rx) = watch::channel(false);
     // Starting a new turn invalidates any earlier undone checkpoints.
     sess.redo_checkpoints.clear();
     sess.active_prompt = Some(ActivePrompt {
+        seq: prompt_seq,
         cancelled: cancelled.clone(),
         cancel_tx,
     });
@@ -1509,6 +1532,7 @@ pub(super) async fn spawn_acp_turn(
         struct PanicCleanupGuard {
             sessions: Arc<SessionManager>,
             session_id: String,
+            prompt_seq: u64,
             request_id: Option<Value>,
             internal_tx: mpsc::UnboundedSender<InternalEvent>,
         }
@@ -1518,6 +1542,7 @@ pub(super) async fn spawn_acp_turn(
                     self.sessions.end_turn(&self.session_id);
                     let _ = self.internal_tx.send(InternalEvent::PromptFinished {
                         session_id: self.session_id.clone(),
+                        prompt_seq: self.prompt_seq,
                         request_id,
                         stop_reason: "end_turn",
                         error: Some("internal error: turn task panicked".into()),
@@ -1529,6 +1554,7 @@ pub(super) async fn spawn_acp_turn(
         let mut panic_guard = PanicCleanupGuard {
             sessions: sessions_for_task.clone(),
             session_id: sid.clone(),
+            prompt_seq,
             request_id: Some(req_id.clone()),
             internal_tx: internal_tx.clone(),
         };
@@ -1578,6 +1604,7 @@ pub(super) async fn spawn_acp_turn(
         panic_guard.request_id = None;
         let _ = internal_tx.send(InternalEvent::PromptFinished {
             session_id: sid,
+            prompt_seq,
             request_id: req_id,
             stop_reason,
             error,

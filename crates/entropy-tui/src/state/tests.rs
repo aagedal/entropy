@@ -3435,3 +3435,70 @@ fn composer_history_preserves_paste_chips_and_fold_keeps_transcript_cache() {
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn subagent_estimated_context_clears_live_previews_and_rename_preserves_default_profile() {
+    let mut state = test_state();
+    let parent_chat = state.chat.id.clone();
+
+    // 1. SubagentEvent::Context { estimated: true } clears cached live_text_preview and
+    //    live_thinking_preview so the sidebar never shows stale preview text across retries.
+    state.apply_event(TuiEvent::Subagent(entropy::SubagentEvent::Started {
+        id: "sub_prev".into(),
+        parent_chat,
+        role: "Explore".into(),
+        title: "Test".into(),
+        prompt: "inspect".into(),
+        model_label: "local".into(),
+        child_chat: None,
+    }));
+    state.apply_event(TuiEvent::Subagent(entropy::SubagentEvent::LiveThinking {
+        id: "sub_prev".into(),
+        text: "old thought line".into(),
+    }));
+    state.apply_event(TuiEvent::Subagent(entropy::SubagentEvent::LiveText {
+        id: "sub_prev".into(),
+        text: "old text line".into(),
+    }));
+    {
+        let sub = state.active_subagents.get("sub_prev").unwrap();
+        assert_eq!(sub.live_thinking_preview.as_deref(), Some("old thought line"));
+        assert_eq!(sub.live_text_preview.as_deref(), Some("old text line"));
+    }
+    state.apply_event(TuiEvent::Subagent(entropy::SubagentEvent::Context {
+        id: "sub_prev".into(),
+        context_tokens: 1_000,
+        context_window: 32_768,
+        estimated: true,
+        max_tokens: None,
+        max_steps: 4,
+        turn: 2,
+        pruned_epochs: 0,
+    }));
+    {
+        let sub = state.active_subagents.get("sub_prev").unwrap();
+        assert!(sub.live_thinking_preview.is_none());
+        assert!(sub.live_text_preview.is_none());
+        assert!(sub.live_thinking.is_none());
+        assert!(sub.live_text.is_none());
+    }
+
+    // 2. Renaming the default endpoint profile preserves `self.config.profile` in memory.
+    let prof = entropy::ProfileConfig {
+        base_url: Some("http://127.0.0.1:8080/v1".into()),
+        model: Some("local-model".into()),
+        ..Default::default()
+    };
+    state.config.upsert_profile("old-default".into(), prof.clone());
+    state.config.profile = Some("old-default".into());
+    state.connection.profile = Some("old-default".into());
+    state
+        .save_custom_endpoint_profile(Some("old-default"), "new-default".into(), prof)
+        .unwrap();
+    assert_eq!(state.config.profile.as_deref(), Some("new-default"));
+    assert_eq!(state.connection.profile.as_deref(), Some("new-default"));
+    assert!(state.config.profiles.contains_key("new-default"));
+    assert!(!state.config.profiles.contains_key("old-default"));
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
