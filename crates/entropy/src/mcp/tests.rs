@@ -3376,3 +3376,53 @@ async fn retry_failed_http_servers_preserves_resource_only_server_without_tools_
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn resolve_tool_in_slice_prefers_exact_server_and_remote_name_over_punctuation_collision() {
+    let tools = vec![
+        McpToolInfo {
+            server: "a.b".into(),
+            remote_name: "run".into(),
+            qualified_name: "mcp__a_b__run".into(),
+            description: "from a.b".into(),
+            input_schema: json!({"type": "object"}),
+            read_only_hint: None,
+            destructive_hint: None,
+        },
+        McpToolInfo {
+            server: "a_b".into(),
+            remote_name: "run".into(),
+            qualified_name: "mcp__a_b__run_2".into(),
+            description: "from a_b".into(),
+            input_schema: json!({"type": "object"}),
+            read_only_hint: None,
+            destructive_hint: None,
+        },
+        McpToolInfo {
+            server: "srv".into(),
+            remote_name: "get.user".into(),
+            qualified_name: "mcp__srv__get_user".into(),
+            description: "dot".into(),
+            input_schema: json!({"type": "object"}),
+            read_only_hint: None,
+            destructive_hint: None,
+        },
+        McpToolInfo {
+            server: "srv".into(),
+            remote_name: "get/user".into(),
+            qualified_name: "mcp__srv__get_user_2".into(),
+            description: "slash".into(),
+            input_schema: json!({"type": "object"}),
+            read_only_hint: None,
+            destructive_hint: None,
+        },
+    ];
+
+    let picked_srv = resolve_tool_in_slice(&tools, "a_b:run").expect("resolve a_b:run");
+    assert_eq!(picked_srv.server, "a_b");
+    assert_eq!(picked_srv.qualified_name, "mcp__a_b__run_2");
+
+    let picked_tool = resolve_tool_in_slice(&tools, "srv:get/user").expect("resolve srv:get/user");
+    assert_eq!(picked_tool.remote_name, "get/user");
+    assert_eq!(picked_tool.qualified_name, "mcp__srv__get_user_2");
+}

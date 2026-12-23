@@ -932,6 +932,7 @@ async fn run_subagent_loop_with_capabilities_inner(
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from);
     let mut prior_patch_missing: Option<std::path::PathBuf> = None;
+    let mut prior_patch_apply_failed = false;
     let prior_patch_path: Option<std::path::PathBuf> = match prior_patch_candidate {
         Some(path) => {
             let check = path.clone();
@@ -1022,6 +1023,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                     )
                     .await
                     {
+                        prior_patch_apply_failed = true;
                         tracing::warn!(
                             patch = %patch_file.display(),
                             error = %err,
@@ -2838,7 +2840,10 @@ async fn run_subagent_loop_with_capabilities_inner(
             {
                 if let Some(patch) = saved_patch_path.as_ref() {
                     meta.patch_path = Some(patch.display().to_string());
-                } else if req.mode == SubagentMode::Worktree && worktree_diff_clean {
+                } else if req.mode == SubagentMode::Worktree
+                    && worktree_diff_clean
+                    && !prior_patch_apply_failed
+                {
                     // Resumed worktree runs that cleanly revert all prior changes should not leave
                     // a stale `patch_path` behind for `/patches` or future resumes.
                     meta.patch_path = None;

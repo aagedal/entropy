@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
+use image::ImageDecoder as _;
 use serde_json::{Value, json};
 
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -156,9 +157,19 @@ pub fn maybe_resize_image_bytes(
 
     let mut decode_reader = image::ImageReader::with_format(Cursor::new(bytes), fmt);
     decode_reader.limits(limits);
-    let decoded = match decode_reader.decode() {
+    let decode_res = decode_reader.into_decoder().and_then(|mut decoder| {
+        let orientation = decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut img = image::DynamicImage::from_decoder(decoder)?;
+        img.apply_orientation(orientation);
+        Ok(img)
+    });
+    let decoded = match decode_res {
         Ok(img) => img,
-        Err(_) if !needs_resize && bytes.len() <= MAX_IMAGE_BYTES => {
+        Err(_) if bytes.len() <= MAX_IMAGE_BYTES => {
+            // Preserve compatibility with valid images already under the byte cap when decode
+            // hits memory/codec limits (consistent with `into_dimensions()` above).
             return Ok(ProcessedImage {
                 bytes: bytes.to_vec(),
                 mime,
@@ -170,6 +181,7 @@ pub fn maybe_resize_image_bytes(
             bail!("couldn't decode image {name} for resizing: {e}");
         }
     };
+    let (orig_w, orig_h) = (decoded.width(), decoded.height());
 
     let resized = if needs_resize {
         decoded.resize(max_dim, max_dim, image::imageops::FilterType::Lanczos3)
@@ -582,5 +594,43 @@ mod tests {
         assert_eq!(kept.size_bytes, small_png.len());
         assert_eq!(kept.dimensions, Some((64, 32)));
         assert_eq!(kept.resized_from, None);
+    }
+
+    #[test]
+    fn auto_resize_applies_exif_orientation_before_resizing() {
+        // Encode a landscape 3000x1500 JPEG and inject a minimal APP1 EXIF segment with
+        // Orientation = 6 (90 deg CW -> upright portrait 1500x3000).
+        let img = image::RgbImage::from_pixel(3_000, 1_500, image::Rgb([40, 120, 200]));
+        let mut raw_jpg = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut raw_jpg, 60);
+        enc.encode_image(&img).unwrap();
+        assert_eq!(&raw_jpg[..2], &[0xFF, 0xD8]);
+
+        // Minimal little-endian TIFF header + IFD0 with 1 entry (Orientation tag 0x0112 = 6).
+        let mut exif_payload: Vec<u8> = Vec::new();
+        exif_payload.extend_from_slice(b"Exif\0\0");
+        exif_payload.extend_from_slice(b"II"); // little-endian
+        exif_payload.extend_from_slice(&42u16.to_le_bytes());
+        exif_payload.extend_from_slice(&8u32.to_le_bytes()); // offset to IFD0
+        exif_payload.extend_from_slice(&1u16.to_le_bytes()); // 1 IFD entry
+        exif_payload.extend_from_slice(&0x0112u16.to_le_bytes()); // tag: Orientation
+        exif_payload.extend_from_slice(&3u16.to_le_bytes()); // type: SHORT
+        exif_payload.extend_from_slice(&1u32.to_le_bytes()); // count: 1
+        exif_payload.extend_from_slice(&6u16.to_le_bytes()); // value: 6 (Rotate 90 CW)
+        exif_payload.extend_from_slice(&0u16.to_le_bytes()); // padding
+        exif_payload.extend_from_slice(&0u32.to_le_bytes()); // next IFD offset
+
+        let app1_len = (exif_payload.len() + 2) as u16;
+        let mut oriented_jpg = Vec::with_capacity(raw_jpg.len() + exif_payload.len() + 4);
+        oriented_jpg.extend_from_slice(&raw_jpg[..2]);
+        oriented_jpg.extend_from_slice(&[0xFF, 0xE1]);
+        oriented_jpg.extend_from_slice(&app1_len.to_be_bytes());
+        oriented_jpg.extend_from_slice(&exif_payload);
+        oriented_jpg.extend_from_slice(&raw_jpg[2..]);
+
+        let resized = ImageAttachment::from_bytes("portrait.jpg", &oriented_jpg).unwrap();
+        assert_eq!(resized.mime, "image/jpeg");
+        assert_eq!(resized.resized_from, Some((1_500, 3_000)));
+        assert_eq!(resized.dimensions, Some((1_024, 2_048)));
     }
 }
