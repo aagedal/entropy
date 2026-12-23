@@ -118,6 +118,16 @@
     },
     "macos_option_shortcuts": { "type": "boolean" },
     "auto_update_check": { "type": "boolean" },
+    "image_auto_resize": {
+      "type": "boolean",
+      "description": "Automatically downscale attached or read images whose long edge exceeds image_max_dimension (default true; set false to send original full-resolution images unchanged)."
+    },
+    "image_max_dimension": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 16384,
+      "description": "Maximum long-edge pixel dimension for automatic image downscaling (default 2048; 0 disables resizing; positive values clamp to 256..=16384)."
+    },
     "auto_load_skills": {
       "type": "boolean",
       "description": "Automatically include discovered SKILL.md skills in the system prompt index so the agent can proactively use them (default false: skills load on demand via /<skill> with 0 base tokens)."

@@ -1,6 +1,6 @@
-//! Image attachment loading, magic-byte validation, and OpenAI multimodal user-message builder.
+//! Image attachment loading, magic-byte validation, automatic resizing, and OpenAI multimodal user-message builder.
 
-use std::io::Read as _;
+use std::io::{Cursor, Read as _};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -9,7 +9,17 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum raw image input bytes read from disk/clipboard when automatic resizing is enabled
+/// (large Retina/5K screenshots are downscaled before enforcing [`MAX_IMAGE_BYTES`] on the output).
+pub const MAX_RAW_IMAGE_INPUT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_IMAGES_PER_MESSAGE: usize = 6;
+/// Default maximum long-edge pixel dimension for automatic image downscaling before sending to
+/// vision models. Set `image_auto_resize = false` or `image_max_dimension = 0` in config to turn off.
+pub const DEFAULT_IMAGE_MAX_DIMENSION: u32 = 2_048;
+pub const MIN_IMAGE_MAX_DIMENSION: u32 = 256;
+pub const MAX_IMAGE_MAX_DIMENSION: u32 = 16_384;
+const MAX_DECODE_IMAGE_EDGE: u32 = 32_768;
+const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
 fn tool_image_marker() -> &'static str {
     static MARKER: OnceLock<String> = OnceLock::new();
@@ -50,6 +60,174 @@ fn tool_display_marker() -> &'static str {
     })
 }
 
+/// Result of validating and optionally auto-resizing raw image bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessedImage {
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+    pub dimensions: Option<(u32, u32)>,
+    pub resized_from: Option<(u32, u32)>,
+}
+
+/// Validates raw image bytes and, when `max_dimension` is `Some(max_dim)`, downscales images
+/// whose long edge exceeds `max_dim` (or whose raw size exceeds [`MAX_IMAGE_BYTES`]) while
+/// preserving aspect ratio. Images already within `max_dim` and [`MAX_IMAGE_BYTES`] are returned
+/// untouched with zero re-encoding loss.
+pub fn maybe_resize_image_bytes(
+    name: &str,
+    bytes: &[u8],
+    max_dimension: Option<u32>,
+) -> anyhow::Result<ProcessedImage> {
+    let input_cap = if max_dimension.is_some() {
+        MAX_RAW_IMAGE_INPUT_BYTES
+    } else {
+        MAX_IMAGE_BYTES
+    };
+    if bytes.len() > input_cap {
+        bail!(
+            "{name} is too large ({:.1} MiB; max {} MiB)",
+            (bytes.len() as f64) / (1024.0 * 1024.0),
+            input_cap / (1024 * 1024)
+        );
+    }
+    let mime = detect_mime(bytes).ok_or_else(|| {
+        anyhow::anyhow!("unsupported image format (expected PNG, JPEG, WebP, or GIF): {name}")
+    })?;
+
+    let Some(raw_max_dim) = max_dimension else {
+        return Ok(ProcessedImage {
+            bytes: bytes.to_vec(),
+            mime,
+            dimensions: None,
+            resized_from: None,
+        });
+    };
+    let max_dim = raw_max_dim.clamp(MIN_IMAGE_MAX_DIMENSION, MAX_IMAGE_MAX_DIMENSION);
+    let fmt = match mime {
+        "image/png" => image::ImageFormat::Png,
+        "image/jpeg" => image::ImageFormat::Jpeg,
+        "image/webp" => image::ImageFormat::WebP,
+        "image/gif" => image::ImageFormat::Gif,
+        _ => {
+            return Ok(ProcessedImage {
+                bytes: bytes.to_vec(),
+                mime,
+                dimensions: None,
+                resized_from: None,
+            });
+        }
+    };
+
+    let mut dim_reader = image::ImageReader::with_format(Cursor::new(bytes), fmt);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_IMAGE_EDGE);
+    limits.max_image_height = Some(MAX_DECODE_IMAGE_EDGE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    dim_reader.limits(limits.clone());
+
+    let (orig_w, orig_h) = match dim_reader.into_dimensions() {
+        Ok(dims) => dims,
+        Err(_) if bytes.len() <= MAX_IMAGE_BYTES => {
+            // Preserve compatibility with minimal/exotic headers already within the size cap.
+            return Ok(ProcessedImage {
+                bytes: bytes.to_vec(),
+                mime,
+                dimensions: None,
+                resized_from: None,
+            });
+        }
+        Err(e) => {
+            bail!(
+                "{name} exceeds {} MiB and could not be decoded for resizing: {e}",
+                MAX_IMAGE_BYTES / (1024 * 1024)
+            );
+        }
+    };
+
+    let needs_resize = orig_w.max(orig_h) > max_dim;
+    if !needs_resize && bytes.len() <= MAX_IMAGE_BYTES {
+        return Ok(ProcessedImage {
+            bytes: bytes.to_vec(),
+            mime,
+            dimensions: Some((orig_w, orig_h)),
+            resized_from: None,
+        });
+    }
+
+    let mut decode_reader = image::ImageReader::with_format(Cursor::new(bytes), fmt);
+    decode_reader.limits(limits);
+    let decoded = match decode_reader.decode() {
+        Ok(img) => img,
+        Err(_) if !needs_resize && bytes.len() <= MAX_IMAGE_BYTES => {
+            return Ok(ProcessedImage {
+                bytes: bytes.to_vec(),
+                mime,
+                dimensions: Some((orig_w, orig_h)),
+                resized_from: None,
+            });
+        }
+        Err(e) => {
+            bail!("couldn't decode image {name} for resizing: {e}");
+        }
+    };
+
+    let resized = if needs_resize {
+        decoded.resize(max_dim, max_dim, image::imageops::FilterType::Lanczos3)
+    } else {
+        decoded
+    };
+    let (new_w, new_h) = (resized.width(), resized.height());
+
+    let encode_jpeg = |img: &image::DynamicImage, quality: u8| -> anyhow::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let rgb = img.to_rgb8();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+        enc.encode_image(&rgb)
+            .with_context(|| format!("couldn't encode resized JPEG for {name}"))?;
+        Ok(out)
+    };
+    let encode_png = |img: &image::DynamicImage| -> anyhow::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .with_context(|| format!("couldn't encode resized PNG for {name}"))?;
+        Ok(out)
+    };
+
+    let (out_bytes, out_mime) = if fmt == image::ImageFormat::Jpeg {
+        let mut buf = encode_jpeg(&resized, 88)?;
+        if buf.len() > MAX_IMAGE_BYTES {
+            buf = encode_jpeg(&resized, 75)?;
+        }
+        (buf, "image/jpeg")
+    } else {
+        let png_buf = encode_png(&resized)?;
+        if png_buf.len() <= MAX_IMAGE_BYTES {
+            (png_buf, "image/png")
+        } else {
+            let mut jpg_buf = encode_jpeg(&resized, 85)?;
+            if jpg_buf.len() > MAX_IMAGE_BYTES {
+                jpg_buf = encode_jpeg(&resized, 75)?;
+            }
+            (jpg_buf, "image/jpeg")
+        }
+    };
+
+    if out_bytes.len() > MAX_IMAGE_BYTES {
+        bail!(
+            "{name} is still too large after resizing to {new_w}×{new_h} ({:.1} MiB; max {} MiB)",
+            (out_bytes.len() as f64) / (1024.0 * 1024.0),
+            MAX_IMAGE_BYTES / (1024 * 1024)
+        );
+    }
+
+    Ok(ProcessedImage {
+        bytes: out_bytes,
+        mime: out_mime,
+        dimensions: Some((new_w, new_h)),
+        resized_from: (new_w != orig_w || new_h != orig_h).then_some((orig_w, orig_h)),
+    })
+}
+
 /// A validated image attachment ready to encode into an OpenAI multimodal `image_url` part.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageAttachment {
@@ -58,11 +236,28 @@ pub struct ImageAttachment {
     pub base64: String,
     pub size_bytes: usize,
     pub path: Option<String>,
+    pub dimensions: Option<(u32, u32)>,
+    pub resized_from: Option<(u32, u32)>,
 }
 
 impl ImageAttachment {
-    /// Loads and validates an image file from disk (PNG, JPEG, WebP, or GIF, up to 10 MiB).
+    /// Loads and validates an image file from disk (PNG, JPEG, WebP, or GIF), automatically
+    /// downscaling to [`DEFAULT_IMAGE_MAX_DIMENSION`] (2048px long edge) when larger.
     pub fn from_path(path: &Path) -> anyhow::Result<Self> {
+        Self::from_path_with_max_dim(path, Some(DEFAULT_IMAGE_MAX_DIMENSION))
+    }
+
+    /// Loads and validates an image file from disk, optionally downscaling images whose long edge
+    /// exceeds `max_dimension` (`None` disables resizing).
+    pub fn from_path_with_max_dim(
+        path: &Path,
+        max_dimension: Option<u32>,
+    ) -> anyhow::Result<Self> {
+        let input_cap = if max_dimension.is_some() {
+            MAX_RAW_IMAGE_INPUT_BYTES
+        } else {
+            MAX_IMAGE_BYTES
+        };
         let file = crate::fs_util::open_regular_file_nonblocking(path, false).map_err(|e| {
             if e.kind() == std::io::ErrorKind::InvalidInput {
                 anyhow::anyhow!("{} is {e}", path.display())
@@ -74,27 +269,27 @@ impl ImageAttachment {
         let meta = file
             .metadata()
             .with_context(|| format!("couldn't read image {}", path.display()))?;
-        if meta.len() > MAX_IMAGE_BYTES as u64 {
+        if meta.len() > input_cap as u64 {
             bail!(
                 "{} is too large ({:.1} MiB; max {} MiB)",
                 path.display(),
                 (meta.len() as f64) / (1024.0 * 1024.0),
-                MAX_IMAGE_BYTES / (1024 * 1024)
+                input_cap / (1024 * 1024)
             );
         }
-        let mut bytes = Vec::with_capacity(meta.len().min(MAX_IMAGE_BYTES as u64) as usize);
-        file.take(MAX_IMAGE_BYTES as u64 + 1)
+        let mut bytes = Vec::with_capacity(meta.len().min(input_cap as u64) as usize);
+        file.take(input_cap as u64 + 1)
             .read_to_end(&mut bytes)
             .with_context(|| format!("couldn't read image {}", path.display()))?;
-        if bytes.len() > MAX_IMAGE_BYTES {
+        if bytes.len() > input_cap {
             bail!(
                 "{} is too large (max {} MiB)",
                 path.display(),
-                MAX_IMAGE_BYTES / (1024 * 1024)
+                input_cap / (1024 * 1024)
             );
         }
-        let mime = detect_mime(&bytes)
-            .ok_or_else(|| anyhow::anyhow!("unsupported image format (expected PNG, JPEG, WebP, or GIF): {}", path.display()))?;
+        let display_name = path.display().to_string();
+        let processed = maybe_resize_image_bytes(&display_name, &bytes, max_dimension)?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -106,33 +301,48 @@ impl ImageAttachment {
             .to_string();
         Ok(Self {
             name,
-            mime: mime.to_string(),
-            base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
-            size_bytes: bytes.len(),
+            mime: processed.mime.to_string(),
+            base64: base64::engine::general_purpose::STANDARD.encode(&processed.bytes),
+            size_bytes: processed.bytes.len(),
             path: Some(canonical),
+            dimensions: processed.dimensions,
+            resized_from: processed.resized_from,
         })
     }
 
-    /// Validates and encodes raw image bytes in memory (PNG, JPEG, WebP, or GIF, up to 10 MiB).
+    /// Validates and encodes raw image bytes in memory (PNG, JPEG, WebP, or GIF), automatically
+    /// downscaling to [`DEFAULT_IMAGE_MAX_DIMENSION`] (2048px long edge) when larger.
     pub fn from_bytes(name: impl Into<String>, bytes: &[u8]) -> anyhow::Result<Self> {
+        Self::from_bytes_with_max_dim(name, bytes, Some(DEFAULT_IMAGE_MAX_DIMENSION))
+    }
+
+    /// Validates and encodes raw image bytes in memory, optionally downscaling images whose long
+    /// edge exceeds `max_dimension` (`None` disables resizing).
+    pub fn from_bytes_with_max_dim(
+        name: impl Into<String>,
+        bytes: &[u8],
+        max_dimension: Option<u32>,
+    ) -> anyhow::Result<Self> {
         let name = name.into();
-        if bytes.len() > MAX_IMAGE_BYTES {
-            bail!(
-                "{name} is too large ({:.1} MiB; max {} MiB)",
-                (bytes.len() as f64) / (1024.0 * 1024.0),
-                MAX_IMAGE_BYTES / (1024 * 1024)
-            );
-        }
-        let mime = detect_mime(bytes).ok_or_else(|| {
-            anyhow::anyhow!("unsupported image format (expected PNG, JPEG, WebP, or GIF): {name}")
-        })?;
+        let processed = maybe_resize_image_bytes(&name, bytes, max_dimension)?;
         Ok(Self {
             name,
-            mime: mime.to_string(),
-            base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-            size_bytes: bytes.len(),
+            mime: processed.mime.to_string(),
+            base64: base64::engine::general_purpose::STANDARD.encode(&processed.bytes),
+            size_bytes: processed.bytes.len(),
             path: None,
+            dimensions: processed.dimensions,
+            resized_from: processed.resized_from,
         })
+    }
+
+    /// Human-readable size and optional resize detail for UI notices.
+    pub fn summary_detail(&self) -> String {
+        let kb = self.size_bytes.div_ceil(1024);
+        match (self.resized_from, self.dimensions) {
+            (Some((ow, oh)), Some((nw, nh))) => format!("{kb} KB, resized {ow}×{oh} → {nw}×{nh}"),
+            _ => format!("{kb} KB"),
+        }
     }
 
     pub fn data_url(&self) -> String {
@@ -338,5 +548,39 @@ mod tests {
         assert!(err.to_string().contains("not a regular file"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_resizes_oversized_png_to_2048_long_edge_and_can_be_disabled() {
+        let img = image::RgbaImage::from_fn(3_000, 1_500, |x, y| {
+            image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255])
+        });
+        let mut raw_png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut raw_png), image::ImageFormat::Png)
+            .unwrap();
+
+        // Default (2048px long edge) downscales preserving 2:1 aspect ratio -> 2048x1024.
+        let resized = ImageAttachment::from_bytes("screen.png", &raw_png).unwrap();
+        assert_eq!(resized.mime, "image/png");
+        assert_eq!(resized.dimensions, Some((2_048, 1_024)));
+        assert_eq!(resized.resized_from, Some((3_000, 1_500)));
+        assert!(resized.summary_detail().contains("3000×1500 → 2048×1024"));
+
+        // Disabled (`None`) keeps exact original bytes unmodified.
+        let untouched = ImageAttachment::from_bytes_with_max_dim("screen.png", &raw_png, None).unwrap();
+        assert_eq!(untouched.size_bytes, raw_png.len());
+        assert_eq!(untouched.resized_from, None);
+
+        // Already-small image stays completely untouched (zero re-encoding).
+        let small = image::RgbaImage::from_pixel(64, 32, image::Rgba([10, 20, 30, 255]));
+        let mut small_png = Vec::new();
+        image::DynamicImage::ImageRgba8(small)
+            .write_to(&mut Cursor::new(&mut small_png), image::ImageFormat::Png)
+            .unwrap();
+        let kept = ImageAttachment::from_bytes("small.png", &small_png).unwrap();
+        assert_eq!(kept.size_bytes, small_png.len());
+        assert_eq!(kept.dimensions, Some((64, 32)));
+        assert_eq!(kept.resized_from, None);
     }
 }

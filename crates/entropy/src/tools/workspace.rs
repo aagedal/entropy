@@ -784,6 +784,8 @@ pub struct Workspace {
     omit_bash_description: bool,
     /// Maximum explicit `timeout` (seconds) accepted by `bash` (`MAX_TIMEOUT` = 600 by default).
     max_bash_timeout: u64,
+    /// Effective long-edge pixel cap for automatic image downscaling (`None` disables resizing).
+    image_max_dimension: Option<u32>,
     /// Lazily cached tool schemas so every tool call can reuse parameter schemas without
     /// rebuilding the full OpenAI tool definitions JSON array.
     cached_defs: OnceLock<Vec<Value>>,
@@ -853,6 +855,7 @@ impl Workspace {
             bash_only: false,
             omit_bash_description: false,
             max_bash_timeout: MAX_TIMEOUT,
+            image_max_dimension: Some(crate::attachments::DEFAULT_IMAGE_MAX_DIMENSION),
             cached_defs: OnceLock::new(),
             sandbox_denied_calls: Mutex::new(HashSet::new()),
             lsp_edit_paths: Mutex::new(HashMap::new()),
@@ -907,6 +910,13 @@ impl Workspace {
     pub fn with_edit_mode(mut self, mode: EditMode) -> Self {
         self.edit_mode = mode;
         self.cached_defs = OnceLock::new();
+        self
+    }
+
+    /// Configures automatic long-edge image downscaling for inline `read` image results
+    /// (`Some(2048)` by default; `None` disables resizing).
+    pub fn with_image_max_dimension(mut self, max_dimension: Option<u32>) -> Self {
+        self.image_max_dimension = max_dimension;
         self
     }
 
@@ -1968,23 +1978,25 @@ impl Workspace {
                     bytes.len()
                 ));
             }
-            if bytes.len() > crate::attachments::MAX_IMAGE_BYTES {
-                return Err(format!(
-                    "{shown} is an image ({mime}) too large to inline ({} bytes; max {} MiB)",
-                    bytes.len(),
-                    crate::attachments::MAX_IMAGE_BYTES / (1024 * 1024)
-                ));
-            }
-            let byte_len = bytes.len();
-            let b64 = tokio::task::spawn_blocking(move || {
+            let image_max_dim = self.image_max_dimension;
+            let shown_for_resize = shown.clone();
+            let (out_mime, byte_len, b64) = tokio::task::spawn_blocking(move || {
+                let processed = crate::attachments::maybe_resize_image_bytes(
+                    &shown_for_resize,
+                    &bytes,
+                    image_max_dim,
+                )
+                .map_err(|e| format!("{e:#}"))?;
+                let byte_len = processed.bytes.len();
                 use base64::Engine as _;
-                base64::engine::general_purpose::STANDARD.encode(&bytes)
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&processed.bytes);
+                Ok::<_, String>((processed.mime, byte_len, b64))
             })
             .await
-            .map_err(|e| format!("image encode task failed: {e}"))?;
+            .map_err(|e| format!("image encode task failed: {e}"))??;
             return Ok(crate::attachments::encode_tool_image_result(
                 &shown,
-                mime,
+                out_mime,
                 byte_len,
                 &b64,
             ));

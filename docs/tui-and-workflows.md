@@ -58,7 +58,7 @@
 - **Skills (`SKILL.md`)**: Discovered for `/` autocomplete, on-demand `/<skill>` invocation, and the scrollable Markdown reader (`/skills` + `Space`/`→`, or `/skills show <name>`) at **0 base prompt tokens** by default. Run `/skills auto on` (or set `auto_load_skills = true` / `--auto-load-skills`) to optionally inject the skill index into context so the agent can proactively use skills. Migrate skills/MCP configs from Claude Code, Codex CLI, Pi, or OpenCode via `/import`.
 - **Custom Markdown agents (`/agent`) & advisor (`/oracle <question>`)**: Define project (`.entropy/agents/*.md`) or global custom agent personas, or query a dedicated `[oracle]` model without switching your active session model.
 - **MCP prompt slash commands (`/<server>:<prompt> [args]`)**: Connected MCP servers exposing prompts automatically appear in `/` autocomplete with zero base prompt tokens.
-- **Multimodal input**: Attach images via `--image <PATH>`, `/attach`, or `Ctrl+V` clipboard paste across all 4 wire adapters.
+- **Multimodal input**: Attach images via `--image <PATH>`, `/attach`, drag-and-drop, or `Ctrl+V` clipboard paste across all 4 wire adapters (oversized images are automatically downscaled to a `2048px` long edge by default; disable with `image_auto_resize = false`, `image_max_dimension = 0`, or `--no-image-resize`).
 - **Context mentions**: Type `@` in the composer for fuzzy workspace file autocomplete plus `@diff`, `@staged`, `@problems`, and `@git:<ref>`.
 
 ---

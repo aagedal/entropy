@@ -171,7 +171,7 @@ enabled = false          # set true to enable by default
 provider = "duckduckgo"  # duckduckgo | searxng | firecrawl | kagi | brave | tavily | exa
 ```
 
-Additional top-level options: `edit_mode` (`"replace"` | `"hashline"`), `minimal_context` (`true`/`false`, also supported per `[profiles.<name>]`), `resource_meter` (`true`/`false`, defaults to `true` — appends a compact `[ctx: ...]` footer to the final tool result of each step with zero KV-cache impact), `max_bash_timeout_secs` (default `600`, clamped `1..=3600`), `idle_background_secs` (default `15`; `0` disables), `foreground_background_secs` (default `30`; `0` disables early promotion), `persistent_shell` (`true`/`false`), `auto_load_skills` (`true`/`false`, defaults to `false`), `git_checkpoints` (`true`/`false`, defaults to `false`), `done_check` (`"auto"` | `"off"` | shell command), `post_edit_check_timeout_secs` (default `15`), `web_fetch` (`true`/`false`), `show_thinking` (`true`/`false`), `expand_tools` (`true`/`false`), `theme` (preset name or custom theme slug), `auto_update_check` (`true`/`false`), `macos_option_shortcuts` (`true`/`false`), and `max_conversation_width` (columns; defaults to `120`, set `0` for unbounded full width).
+Additional top-level options: `edit_mode` (`"replace"` | `"hashline"`), `minimal_context` (`true`/`false`, also supported per `[profiles.<name>]`), `resource_meter` (`true`/`false`, defaults to `true` — appends a compact `[ctx: ...]` footer to the final tool result of each step with zero KV-cache impact), `max_bash_timeout_secs` (default `600`, clamped `1..=3600`), `idle_background_secs` (default `15`; `0` disables), `foreground_background_secs` (default `30`; `0` disables early promotion), `persistent_shell` (`true`/`false`), `auto_load_skills` (`true`/`false`, defaults to `false`), `git_checkpoints` (`true`/`false`, defaults to `false`), `done_check` (`"auto"` | `"off"` | shell command), `post_edit_check_timeout_secs` (default `15`), `web_fetch` (`true`/`false`), `show_thinking` (`true`/`false`), `expand_tools` (`true`/`false`), `theme` (preset name or custom theme slug), `auto_update_check` (`true`/`false`), `image_auto_resize` (`true`/`false`, defaults to `true`), `image_max_dimension` (max long-edge pixels, defaults to `2048`; set `0` or `image_auto_resize = false` to disable), `macos_option_shortcuts` (`true`/`false`), and `max_conversation_width` (columns; defaults to `120`, set `0` for unbounded full width).
 
 ---
 
@@ -237,6 +237,8 @@ Remote Streamable HTTP MCP servers also support OAuth 2.0 (`client_credentials` 
 | `--web-fetch` / `--web-search` | — | Enable opt-in web tools (auto-disabled under offline `--sandbox workspace`). |
 | `--check <CMD>` | — | Post-edit checker command (or `lsp` / `auto`). |
 | `--image <PATH>` | — | Attach an image file to the initial prompt (repeatable). |
+| `--image-max-dimension <PX>` | — | Max long-edge pixel cap for automatic image downscaling (default `2048`; `0` disables). |
+| `--no-image-resize` | — | Disable automatic image downscaling and send original full-resolution images unchanged. |
 | `--trust-workspace` | — | Trust the current workspace's `.entropy/config.toml` for this run. |
 | `--mcp-auth <SERVER>` | — | Run interactive OAuth 2.0 PKCE login for a remote HTTP MCP server. |
 | `--policy-check <CMD>` | — | Evaluate a shell command against approval rules and exit. |

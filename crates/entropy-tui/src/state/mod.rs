@@ -982,6 +982,8 @@ pub struct CliConfigOverrides {
     pub minimal_context: bool,
     pub auto_load_skills: bool,
     pub edit_mode: Option<entropy::EditMode>,
+    pub image_max_dimension: Option<u32>,
+    pub no_image_resize: bool,
 }
 
 impl CliConfigOverrides {
@@ -1012,6 +1014,14 @@ impl CliConfigOverrides {
         if let Some(edit_mode) = self.edit_mode {
             cfg.edit_mode = Some(edit_mode);
         }
+        if self.no_image_resize {
+            cfg.image_auto_resize = Some(false);
+        } else if let Some(max_dim) = self.image_max_dimension {
+            cfg.image_max_dimension = Some(max_dim);
+            if max_dim > 0 {
+                cfg.image_auto_resize = Some(true);
+            }
+        }
         if let Some(timeout) = self.stream_idle_timeout_secs {
             cfg.stream_idle_timeout_secs = Some(timeout);
         }
@@ -1037,6 +1047,8 @@ impl std::fmt::Debug for CliConfigOverrides {
             .field("persistent_shell", &self.persistent_shell)
             .field("minimal_context", &self.minimal_context)
             .field("edit_mode", &self.edit_mode)
+            .field("image_max_dimension", &self.image_max_dimension)
+            .field("no_image_resize", &self.no_image_resize)
             .finish()
     }
 }
@@ -3316,13 +3328,14 @@ impl AppState {
             let p = PathBuf::from(cleaned);
             if p.is_absolute() { p } else { self.workspace_root.join(p) }
         };
-        match ImageAttachment::from_path(&path) {
+        let max_dim = self.config.effective_image_max_dimension();
+        match ImageAttachment::from_path_with_max_dim(&path, max_dim) {
             Ok(img) => {
                 let label = img.name.clone();
-                let kb = img.size_bytes.div_ceil(1024);
+                let detail = img.summary_detail();
                 self.pending_images.push(img);
                 self.push_notice(
-                    format!("Attached image `{label}` ({kb} KB). Send a message or `/detach` to clear."),
+                    format!("Attached image `{label}` ({detail}). Send a message or `/detach` to clear."),
                     false,
                 );
             }

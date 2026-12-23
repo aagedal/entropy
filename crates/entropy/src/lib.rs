@@ -55,8 +55,8 @@ pub use approval::{
     session_tool_approval_key, suggest_command_prefix,
 };
 pub use attachments::{
-    ImageAttachment, MAX_IMAGES_PER_MESSAGE, build_tool_message, build_user_message,
-    encode_tool_image_result,
+    DEFAULT_IMAGE_MAX_DIMENSION, ImageAttachment, MAX_IMAGES_PER_MESSAGE, ProcessedImage,
+    build_tool_message, build_user_message, encode_tool_image_result, maybe_resize_image_bytes,
 };
 pub use chat::{
     Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, DanglingToolCall, ExportFormat,

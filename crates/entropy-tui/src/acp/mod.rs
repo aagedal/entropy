@@ -57,9 +57,11 @@ use crate::stdio_writer::{
 };
 
 use commands::{
-    emit_available_commands, expand_acp_skill_prompt, parse_acp_prompt_blocks,
+    emit_available_commands, expand_acp_skill_prompt, parse_acp_prompt_blocks_with_max_dim,
     try_handle_acp_slash_command,
 };
+#[cfg(test)]
+use commands::parse_acp_prompt_blocks;
 use host::{AcpHostFileSystem, AcpTerminalRunner};
 use sink::{AcpEventSink, emit_plan_update, replay_chat_history};
 
@@ -1079,7 +1081,10 @@ async fn handle_client_message(
                     .unwrap_or(false);
                 if is_steer
                     && let Some(blocks) = params.get("prompt").and_then(Value::as_array)
-                    && let Ok((steer_text, steer_images)) = parse_acp_prompt_blocks(blocks)
+                    && let Ok((steer_text, steer_images)) = parse_acp_prompt_blocks_with_max_dim(
+                        blocks,
+                        sess.config.effective_image_max_dimension(),
+                    )
                     && (!steer_text.trim().is_empty() || !steer_images.is_empty())
                 {
                     let msg = build_user_message(&steer_text, &steer_images, None);
@@ -1115,7 +1120,10 @@ async fn handle_client_message(
                 .await;
                 return;
             };
-            let (mut prompt_text, images) = match parse_acp_prompt_blocks(blocks) {
+            let (mut prompt_text, images) = match parse_acp_prompt_blocks_with_max_dim(
+                blocks,
+                sess.config.effective_image_max_dimension(),
+            ) {
                 Ok(parsed) => parsed,
                 Err(e) => {
                     write_rpc_error(

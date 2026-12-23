@@ -243,6 +243,14 @@ struct Cli {
     #[arg(long = "image", value_name = "PATH")]
     images: Vec<PathBuf>,
 
+    /// Maximum long-edge pixel dimension for automatic image downscaling (default 2048; 0 disables).
+    #[arg(long = "image-max-dimension", value_name = "PX")]
+    image_max_dimension: Option<u32>,
+
+    /// Disable automatic image downscaling and send original full-resolution images unchanged.
+    #[arg(long = "no-image-resize")]
+    no_image_resize: bool,
+
     /// Resume the most recent session for this workspace.
     #[arg(short = 'c', long = "continue")]
     continue_last: bool,
@@ -913,16 +921,6 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let mut initial_images = Vec::new();
-    for path in &cli.images {
-        let resolved = if path.is_absolute() {
-            path.clone()
-        } else {
-            raw_workspace_root.join(path)
-        };
-        initial_images.push(ImageAttachment::from_path(&resolved)?);
-    }
-
     let worktree_info = if let Some(ref wt_arg) = cli.worktree {
         let name = (!wt_arg.trim().is_empty()).then_some(wt_arg.as_str());
         let pre_rules = EntropyConfig::load_with_trust(
@@ -992,6 +990,8 @@ async fn main() -> anyhow::Result<()> {
         minimal_context: cli.minimal,
         auto_load_skills: cli.auto_load_skills,
         edit_mode: cli.edit_mode.map(Into::into),
+        image_max_dimension: cli.image_max_dimension,
+        no_image_resize: cli.no_image_resize,
     };
     cli_overrides.apply(&mut config);
 
@@ -1048,6 +1048,20 @@ async fn main() -> anyhow::Result<()> {
         subagents: base_capabilities.subagents,
     };
     let max_steps = cli.max_steps.unwrap_or(MAX_STEPS).max(1);
+
+    let effective_image_max_dim = config.effective_image_max_dimension();
+    let mut initial_images = Vec::new();
+    for path in &cli.images {
+        let resolved = if path.is_absolute() {
+            path.clone()
+        } else {
+            workspace_root.join(path)
+        };
+        initial_images.push(ImageAttachment::from_path_with_max_dim(
+            &resolved,
+            effective_image_max_dim,
+        )?);
+    }
 
     let initial_chat = if let Some(id) = cli.session {
         let (chat, migrated_notice) =
@@ -1425,6 +1439,7 @@ pub(crate) fn build_turn_config_with_host(
         .with_secret_env_vars(config_secret_env_vars.clone())
         .with_direct_secrets(config_direct_secrets.clone())
         .with_max_bash_timeout(config.effective_max_bash_timeout_secs())
+        .with_image_max_dimension(config.effective_image_max_dimension())
         // Minimal mode hides the `bg` polling parameter from the `bash` tool schema, so use the
         // longer silent-idle window (45s) and disable 30s active foreground auto-backgrounding by
         // default unless explicitly configured in `config.toml`.
@@ -2335,7 +2350,10 @@ async fn tui_event_loop<W: io::Write>(
                                     recreated_stream = true;
                                 }
                                 LoopEffect::PasteClipboardImage => {
-                                    spawn_clipboard_image_attach(&tx);
+                                    spawn_clipboard_image_attach(
+                                        &tx,
+                                        state.config.effective_image_max_dimension(),
+                                    );
                                 }
                                 LoopEffect::RawScrollback => {
                                     if state.inline_mode {
