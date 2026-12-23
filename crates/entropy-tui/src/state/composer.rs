@@ -954,6 +954,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("fork", "", "Branch the current chat into a new session", false),
     ("compact", "[focus]", "Compact earlier turns into a summary checkpoint (optional focus)", false),
     ("handoff", "<next goal>", "Distill session into a fresh linked chat for the next goal", true),
+    ("export", "[md|json] [path]", "Export full session transcript to Markdown or JSON", false),
     ("copy", "[bash|outputs|code|last|#]", COPY_CMD_DESC, false),
     ("commit", "[message]", "Stage all & commit (auto-drafts message if omitted)", false),
     ("push", "", "Push current branch to remote (auto-sets upstream)", false),
@@ -1363,6 +1364,27 @@ impl AppState {
                             needs_more_input: false,
                         })
                         .collect();
+                }
+                "export" => {
+                    const EXPORT_OPTIONS: &[(&str, &str)] = &[
+                        ("md", "Export full session transcript to a Markdown (.md) file"),
+                        ("json", "Export full session transcript to a structured JSON (.json) file"),
+                    ];
+                    if !arg_q.contains(char::is_whitespace) {
+                        return EXPORT_OPTIONS
+                            .iter()
+                            .filter(|(fmt, _)| arg_q.is_empty() || fmt.contains(&arg_q))
+                            .map(|(fmt, desc)| SlashSuggestion {
+                                insert: format!("/export {fmt}"),
+                                label: format!("/export {fmt}"),
+                                arg_hint: "[path]".into(),
+                                description: (*desc).to_string(),
+                                badge: Some("Export".into()),
+                                needs_more_input: false,
+                            })
+                            .collect();
+                    }
+                    return Vec::new();
                 }
                 "context" | "ctx" => {
                     let cap = self.connection.max_context_window_capability();

@@ -2319,6 +2319,97 @@ impl AppState {
                 }
                 CommandAction::Compact { focus }
             }
+            "export" => {
+                if self.chat.messages.is_empty() && self.chat.compaction.is_none() {
+                    self.push_notice(
+                        "Nothing to export yet — start a conversation first.",
+                        true,
+                    );
+                    return CommandAction::None;
+                }
+                let trimmed = rest.trim();
+                let (format, explicit_path): (entropy::ExportFormat, Option<&str>) =
+                    if trimmed.is_empty() {
+                        (entropy::ExportFormat::Markdown, None)
+                    } else {
+                        let (first, tail) = match trimmed.split_once(char::is_whitespace) {
+                            Some((a, b)) => (a.trim(), Some(b.trim()).filter(|s| !s.is_empty())),
+                            None => (trimmed, None),
+                        };
+                        if let Some(fmt) = entropy::ExportFormat::parse(first) {
+                            (fmt, tail)
+                        } else if tail.is_none() {
+                            // Infer format from file extension when user passes `/export out.json`.
+                            let inferred = if first.to_ascii_lowercase().ends_with(".json") {
+                                entropy::ExportFormat::Json
+                            } else {
+                                entropy::ExportFormat::Markdown
+                            };
+                            (inferred, Some(first))
+                        } else {
+                            self.push_notice(
+                                "Usage: `/export [md|json] [path]` (e.g. `/export md`, `/export json session.json`).",
+                                true,
+                            );
+                            return CommandAction::None;
+                        }
+                    };
+
+                let dest = match explicit_path {
+                    Some(raw_path) => {
+                        let expanded = raw_path
+                            .strip_prefix("~/")
+                            .or_else(|| raw_path.strip_prefix("~\\"))
+                            .and_then(|sub| {
+                                directories::BaseDirs::new().map(|b| b.home_dir().join(sub))
+                            })
+                            .unwrap_or_else(|| std::path::PathBuf::from(raw_path));
+                        if expanded.is_absolute() {
+                            expanded
+                        } else {
+                            self.workspace_root.join(expanded)
+                        }
+                    }
+                    None => self
+                        .workspace_root
+                        .join(self.chat.default_export_filename(format)),
+                };
+
+                let extra_env = entropy::collect_config_secret_env_vars(&self.config);
+                let config_direct = entropy::collect_config_direct_secrets(&self.config);
+                let endpoint_direct =
+                    entropy::collect_endpoint_direct_secrets(&self.connection.endpoint());
+                let mut direct_refs: Vec<(&str, &str)> = config_direct
+                    .iter()
+                    .map(|s| ("CONFIG_SECRET", s.as_str()))
+                    .collect();
+                for s in &endpoint_direct {
+                    direct_refs.push(("ENDPOINT_SECRET", s.as_str()));
+                }
+                let masker = entropy::SecretMasker::from_provider_env(&extra_env, &direct_refs);
+
+                match self.chat.export_to_file(&dest, format, Some(&masker)) {
+                    Ok(bytes) => {
+                        let display_dest = dest
+                            .strip_prefix(&self.workspace_root)
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|_| dest.display().to_string());
+                        self.push_notice(
+                            format!(
+                                "Exported {} ({} message(s), {:.1} KiB) → `{display_dest}`",
+                                format.label(),
+                                self.chat.messages.len(),
+                                (bytes as f64) / 1024.0
+                            ),
+                            false,
+                        );
+                    }
+                    Err(e) => {
+                        self.push_notice(format!("Export failed: {e:#}"), true);
+                    }
+                }
+                CommandAction::None
+            }
             "handoff" => {
                 if self.busy {
                     self.push_notice("Wait for the current turn to finish before handing off.", true);

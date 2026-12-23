@@ -654,21 +654,8 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let raw_workspace_root = match cli.dir {
-        Some(d) => state::canonicalize_workspace_path(&d)
-            .with_context(|| format!("workspace folder not found: {}", d.display()))?,
-        None => {
-            let cwd =
-                std::env::current_dir().context("couldn't determine current working directory")?;
-            state::canonicalize_workspace_path(&cwd).unwrap_or(cwd)
-        }
-    };
-    anyhow::ensure!(
-        raw_workspace_root.is_dir(),
-        "workspace path is not a directory: {}",
-        raw_workspace_root.display()
-    );
-
+    let (raw_workspace_root, missing_dir_notice) =
+        resolve_cli_workspace_root(cli.dir.as_deref(), cli.session.is_some())?;
     let trust_store_path = WorkspaceTrustStore::default_path();
 
     if cli.list_profiles {
@@ -973,7 +960,10 @@ async fn main() -> anyhow::Result<()> {
         trust_store_path.as_deref(),
         cli.trust_workspace,
     );
-    let config_warnings = loaded.warnings;
+    let mut config_warnings = loaded.warnings;
+    if let Some(notice) = missing_dir_notice {
+        config_warnings.push(notice);
+    }
     let mut config = loaded.config;
     // Load any custom themes from `~/.config/entropy/themes/` and apply persisted theme choice
     // unless overridden by `ENTROPY_THEME` or `NO_COLOR`.
@@ -1060,7 +1050,12 @@ async fn main() -> anyhow::Result<()> {
     let max_steps = cli.max_steps.unwrap_or(MAX_STEPS).max(1);
 
     let initial_chat = if let Some(id) = cli.session {
-        store.load(&project_id, &id)?
+        let (chat, migrated_notice) =
+            load_or_fork_session_for_workspace(&store, &project_id, &id, &workspace_root)?;
+        if let Some(notice) = migrated_notice {
+            config_warnings.push(notice);
+        }
+        chat
     } else if cli.continue_last {
         store
             .list(&project_id)
@@ -3656,5 +3651,74 @@ pub(crate) fn remove_profile_cli_from(
         cfg.save_file(path)?;
     }
     Ok(removed)
+}
+
+/// Resolves the initial workspace directory from CLI `[DIR]`, falling back gracefully to the
+/// current working directory (or `$HOME`) when resuming a saved `--session` whose original
+/// workspace directory was moved or deleted (e.g. via OSC 7577 terminal resume).
+pub(crate) fn resolve_cli_workspace_root(
+    cli_dir: Option<&std::path::Path>,
+    has_session: bool,
+) -> anyhow::Result<(PathBuf, Option<String>)> {
+    let fallback_cwd = || -> anyhow::Result<PathBuf> {
+        if let Ok(cwd) = std::env::current_dir() {
+            let resolved = state::canonicalize_workspace_path(&cwd).unwrap_or(cwd);
+            if resolved.is_dir() {
+                return Ok(resolved);
+            }
+        }
+        if let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+            && home.is_dir()
+        {
+            return Ok(state::canonicalize_workspace_path(&home).unwrap_or(home));
+        }
+        anyhow::bail!("couldn't determine current working directory")
+    };
+
+    match cli_dir {
+        Some(d) => match state::canonicalize_workspace_path(d) {
+            Ok(resolved) if resolved.is_dir() => Ok((resolved, None)),
+            _ if has_session => {
+                let fallback = fallback_cwd()?;
+                let notice = format!(
+                    "Original workspace `{}` no longer exists — falling back to `{}`.",
+                    d.display(),
+                    fallback.display()
+                );
+                Ok((fallback, Some(notice)))
+            }
+            Ok(not_dir) => anyhow::bail!("workspace path is not a directory: {}", not_dir.display()),
+            Err(err) => Err(err).with_context(|| format!("workspace folder not found: {}", d.display())),
+        },
+        None => Ok((fallback_cwd()?, None)),
+    }
+}
+
+/// Loads `session_id` from `project_id`, or if the workspace was moved/deleted (so `session_id`
+/// lives under an earlier project slug), forks the session into `project_id` while leaving the
+/// original persisted session untouched.
+pub(crate) fn load_or_fork_session_for_workspace(
+    store: &ChatStore,
+    project_id: &str,
+    session_id: &str,
+    workspace_root: &std::path::Path,
+) -> anyhow::Result<(Chat, Option<String>)> {
+    match store.load(project_id, session_id) {
+        Ok(chat) => Ok((chat, None)),
+        Err(load_err) => {
+            if let Ok(Some((source_project, source_chat))) = store.find_by_id(session_id)
+                && source_project != project_id
+            {
+                let forked = store.fork_into_project(&source_chat, project_id)?;
+                let notice = format!(
+                    "Session `{session_id}` belonged to another/moved workspace — forked into `{}` as `{}` (original preserved).",
+                    workspace_root.display(),
+                    forked.id
+                );
+                return Ok((forked, Some(notice)));
+            }
+            Err(load_err)
+        }
+    }
 }
 

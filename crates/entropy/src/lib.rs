@@ -59,9 +59,9 @@ pub use attachments::{
     encode_tool_image_result,
 };
 pub use chat::{
-    Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, DanglingToolCall, ReconcileReport,
-    SubagentMeta, TaskItem, TaskStatus, format_task_list, interrupted_tool_receipt,
-    project_id_for_path, user_message_title_source,
+    Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, DanglingToolCall, ExportFormat,
+    ReconcileReport, SubagentMeta, TaskItem, TaskStatus, format_task_list,
+    interrupted_tool_receipt, project_id_for_path, user_message_title_source,
 };
 pub use checkpoint::{
     CheckpointRecorder, RestoreReport, TurnCheckpoint, capture_git_tree_snapshot, diff_git_trees,

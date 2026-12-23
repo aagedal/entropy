@@ -2796,3 +2796,120 @@ async fn custom_endpoint_editor_tui_overlay_slash_commands_and_cli_persistence()
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn slash_export_writes_markdown_and_json_with_secret_masking() {
+    let dir = std::env::temp_dir().join(format!("entropy-tui-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let store = ChatStore::at(dir.join("chats"));
+    let project_id = project_id_for_path(&dir);
+    let mut cfg = EntropyConfig::default();
+    cfg.api_key = Some("sk-export-secret-987654321".into());
+    let mut state = AppState::new(
+        dir.clone(),
+        store,
+        Connection {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            api_key: String::new(),
+            model: "qwen3-coder".into(),
+            context_window: 65_536,
+            available_models: Vec::new(),
+            source_label: "local".into(),
+            profile: None,
+            provider: None,
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: ReasoningEffort::Auto,
+            first_step_effort: None,
+            reasoning_summary: entropy::ReasoningSummary::Auto,
+            cache_warming: entropy::CacheWarmingMode::Off,
+            stream_idle_timeout_secs: None,
+            request_overrides: entropy::RequestOverrides::default(),
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            auto_detected: false,
+            startup_warning: None,
+        },
+        cfg,
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new(&project_id),
+    );
+    state.chat.title = "Session export test".into();
+    state
+        .chat
+        .messages
+        .push(serde_json::json!({"role": "user", "content": "check sk-export-secret-987654321"}));
+    state
+        .chat
+        .messages
+        .push(serde_json::json!({"role": "assistant", "content": "done"}));
+
+    // Explicit JSON path inferred from `.json` extension.
+    let act = state.handle_slash_command("/export transcript.json");
+    assert!(matches!(act, crate::state::CommandAction::None));
+    let json_path = dir.join("transcript.json");
+    let raw_json = std::fs::read_to_string(&json_path).unwrap();
+    assert!(!raw_json.contains("sk-export-secret-987654321"), "{raw_json}");
+    let parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+    assert_eq!(parsed["messages"].as_array().unwrap().len(), 2);
+
+    // Explicit Markdown format with custom relative path.
+    let act_md = state.handle_slash_command("/export md notes/session.md");
+    assert!(matches!(act_md, crate::state::CommandAction::None));
+    let md_path = dir.join("notes").join("session.md");
+    let raw_md = std::fs::read_to_string(&md_path).unwrap();
+    assert!(raw_md.contains("# Session export test"), "{raw_md}");
+    assert!(!raw_md.contains("sk-export-secret-987654321"), "{raw_md}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_workspace_session_falls_back_and_forks_into_current_project() {
+    let base = std::env::temp_dir().join(format!(
+        "entropy-missing-ws-resume-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let deleted_dir = base.join("deleted-worktree");
+    // Without `--session`, a missing directory still returns an error.
+    assert!(crate::resolve_cli_workspace_root(Some(&deleted_dir), false).is_err());
+    // With `--session`, a missing directory falls back gracefully with a clear notice.
+    let (resolved, notice) = crate::resolve_cli_workspace_root(Some(&deleted_dir), true).unwrap();
+    assert!(resolved.is_dir());
+    assert!(
+        notice.as_deref().unwrap_or("").contains("no longer exists"),
+        "{notice:?}"
+    );
+
+    // Cross-project recovery forks into the target project while preserving the original.
+    let store = ChatStore::at(base.join("chats"));
+    let mut orig = Chat::new("oldprojectslug");
+    orig.title = "Archived worktree session".into();
+    orig.messages
+        .push(serde_json::json!({"role": "user", "content": "resume me"}));
+    store.save(&mut orig).unwrap();
+
+    let (forked, migrated) =
+        crate::load_or_fork_session_for_workspace(&store, "newprojectslug", &orig.id, &resolved)
+            .unwrap();
+    assert_eq!(forked.project, "newprojectslug");
+    assert_eq!(forked.parent_id.as_deref(), Some(orig.id.as_str()));
+    assert_eq!(forked.messages.len(), 1);
+    assert!(
+        migrated.as_deref().unwrap_or("").contains("forked into"),
+        "{migrated:?}"
+    );
+    assert!(store.load("oldprojectslug", &orig.id).is_ok());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
