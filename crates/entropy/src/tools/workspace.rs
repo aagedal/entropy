@@ -2297,6 +2297,7 @@ impl Workspace {
                 return Err("glob cancelled".into());
             }
             let root = resolver.resolve(&raw_path, Access::Read)?;
+            std::fs::metadata(&root).map_err(|e| format!("{}: {e}", resolver.show(&root)))?;
             let allowed_roots: Vec<PathBuf> =
                 resolver.folders.iter().map(|f| f.path.clone()).collect();
             let mut found: Vec<String> = Vec::new();
@@ -2417,9 +2418,11 @@ impl Workspace {
 
         tokio::task::spawn_blocking(move || {
             let root = resolver.resolve(&raw_path, Access::Read)?;
+            let root_meta =
+                std::fs::metadata(&root).map_err(|e| format!("{}: {e}", resolver.show(&root)))?;
             let mut allowed_roots: Vec<PathBuf> =
                 resolver.folders.iter().map(|f| f.path.clone()).collect();
-            let mut file_iter: Box<dyn Iterator<Item = WalkedFile>> = if root.is_file() {
+            let mut file_iter: Box<dyn Iterator<Item = WalkedFile>> = if root_meta.is_file() {
                 let open_path = std::fs::canonicalize(&root).ok();
                 if let Some(ref canon) = open_path {
                     allowed_roots.push(canon.clone());

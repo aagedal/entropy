@@ -3236,6 +3236,82 @@ pub fn patch_contains_symlink_entries(patch_text: &str) -> bool {
     false
 }
 
+/// Extracts file paths referenced in `diff --git` extended headers (`rename from`/`rename to`,
+/// `copy from`/`copy to`, `---`/`+++`, and `diff --git` fallback) while ignoring hunk body lines.
+fn collect_patch_header_paths(
+    patch_text: &str,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    let mut in_header = false;
+    let mut saw_explicit_path = false;
+    let mut pending_diff_git: Option<&str> = None;
+
+    let flush_pending = |pending: &mut Option<&str>,
+                         saw_explicit: bool,
+                         seen: &mut std::collections::HashSet<String>,
+                         out: &mut Vec<String>| {
+        if let Some(rest) = pending.take()
+            && !saw_explicit
+        {
+            crate::subagent::parse_diff_git_header(rest, seen, out);
+        }
+    };
+
+    for raw_line in patch_text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush_pending(&mut pending_diff_git, saw_explicit_path, seen, out);
+            in_header = true;
+            saw_explicit_path = false;
+            pending_diff_git = Some(rest);
+            continue;
+        }
+        if !in_header {
+            continue;
+        }
+        if line.starts_with("@@ ")
+            || line == "GIT binary patch"
+            || line.starts_with("Binary files ")
+        {
+            flush_pending(&mut pending_diff_git, saw_explicit_path, seen, out);
+            in_header = false;
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("rename to "))
+            .or_else(|| line.strip_prefix("copy from "))
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            let path = crate::subagent::unescape_git_diff_path(rest);
+            if !path.is_empty() && path != "/dev/null" {
+                saw_explicit_path = true;
+                if seen.insert(path.clone()) {
+                    out.push(path);
+                }
+            }
+            continue;
+        }
+        if let Some((prefix, rest)) = line
+            .strip_prefix("--- ")
+            .map(|r| ("a/", r))
+            .or_else(|| line.strip_prefix("+++ ").map(|r| ("b/", r)))
+        {
+            let path_part = rest.split('\t').next().unwrap_or(rest).trim();
+            let unescaped = crate::subagent::unescape_git_diff_path(path_part);
+            let stripped = unescaped.strip_prefix(prefix).unwrap_or(&unescaped);
+            if !stripped.is_empty() && stripped != "/dev/null" {
+                saw_explicit_path = true;
+                if seen.insert(stripped.to_string()) {
+                    out.push(stripped.to_string());
+                }
+            }
+        }
+    }
+    flush_pending(&mut pending_diff_git, saw_explicit_path, seen, out);
+}
+
 /// Validates patch paths via `git apply --numstat -z` and checks whether the patch modifies any
 /// path that already exists as a symlink in the working tree or git index (`120000`).
 /// Returns `(touches_symlink, repo_root, validated_repo_rel_paths)`.
@@ -3269,8 +3345,15 @@ async fn validate_patch_paths_for_symlinks(
     }
 
     // `git apply --numstat -z` emits `<add>\t<del>\t<path>\0` (or for renames,
-    // `<add>\t<del>\t\0<old_path>\0<new_path>\0`).
+    // `<add>\t<del>\t\0<old_path>\0<new_path>\0`), EXCEPT in Git's `apply --numstat -z`
+    // implementation rename/copy entries emit only `<new_path>` and omit `<old_path>`.
     let mut paths: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_unique = |p: String| {
+        if !p.is_empty() && seen.insert(p.clone()) {
+            paths.push(p);
+        }
+    };
     let mut fields = numstat.stdout.split(|&b| b == 0).peekable();
     while let Some(field) = fields.next() {
         if field.is_empty() {
@@ -3286,17 +3369,23 @@ async fn validate_patch_paths_for_symlinks(
             if let Some(old_p) = fields.next()
                 && !old_p.is_empty()
             {
-                paths.push(String::from_utf8_lossy(old_p).into_owned());
+                push_unique(String::from_utf8_lossy(old_p).into_owned());
             }
             if let Some(new_p) = fields.next()
                 && !new_p.is_empty()
             {
-                paths.push(String::from_utf8_lossy(new_p).into_owned());
+                push_unique(String::from_utf8_lossy(new_p).into_owned());
             }
         } else {
-            paths.push(rest.to_string());
+            push_unique(rest.to_string());
         }
     }
+
+    // Supplement `git apply --numstat -z` by scanning patch headers (strictly outside hunk
+    // bodies) so `rename from` / `copy from` source paths are always included in symlink,
+    // path-rule, workspace-containment, and 3-way rollback snapshot checks.
+    collect_patch_header_paths(&String::from_utf8_lossy(patch_bytes), &mut seen, &mut paths);
+
     if paths.is_empty() {
         return Ok((false, base_root, paths));
     }
@@ -5093,5 +5182,101 @@ diff --git a/src/lib.rs b/src/lib.rs
             filtered.contains("[omitted 1 diff section(s) matching hidden_paths]"),
             "expected omission marker:\n{filtered}"
         );
+    }
+
+    #[tokio::test]
+    async fn patch_validation_checks_rename_and_copy_source_paths_and_rolls_back_source_on_3way_conflict() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-git-rename-copy-src-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(base.join("tests")).unwrap();
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&base)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(base.join(".env"), "SECRET=topsecret\n").unwrap();
+        std::fs::write(base.join("tests/unit.rs"), "fn unit() {}\n").unwrap();
+        std::fs::write(base.join("old.txt"), "keep me\n").unwrap();
+        std::fs::write(base.join("conflict.txt"), "line1\nline2\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let rules = crate::path_rules::PathBoundaryRules {
+            hidden_paths: vec![".env".into()],
+            write_protected_paths: vec!["tests/".into()],
+        };
+
+        // 1. Copy from hidden `.env` -> `public.txt` must be rejected.
+        let copy_patch = base.join("copy.patch");
+        std::fs::write(
+            &copy_patch,
+            "diff --git a/.env b/public.txt\nsimilarity index 100%\ncopy from .env\ncopy to public.txt\n",
+        )
+        .unwrap();
+        let err = prepare_patch_file(&base, &copy_patch, Some(&rules))
+            .await
+            .expect_err("copy from hidden_paths must be rejected");
+        assert!(
+            err.to_string().contains("protected/hidden") && err.to_string().contains(".env"),
+            "unexpected error for copy from .env: {err}"
+        );
+
+        // 2. Rename from write-protected `tests/unit.rs` -> `moved.rs` must be rejected.
+        let rename_wp_patch = base.join("rename_wp.patch");
+        std::fs::write(
+            &rename_wp_patch,
+            "diff --git a/tests/unit.rs b/moved.rs\nsimilarity index 100%\nrename from tests/unit.rs\nrename to moved.rs\n",
+        )
+        .unwrap();
+        let err = prepare_patch_file(&base, &rename_wp_patch, Some(&rules))
+            .await
+            .expect_err("rename from write_protected_paths must be rejected");
+        assert!(
+            err.to_string().contains("protected/hidden")
+                && err.to_string().contains("tests/unit.rs"),
+            "unexpected error for rename from tests/unit.rs: {err}"
+        );
+
+        // 3. 3-way apply conflict after renaming `old.txt` -> `new.txt` must roll back `old.txt`
+        // without losing it.
+        std::fs::write(base.join("conflict.txt"), "local-change\nline2\n").unwrap();
+        let conflict_patch = base.join("conflict.patch");
+        std::fs::write(
+            &conflict_patch,
+            "diff --git a/old.txt b/new.txt\nsimilarity index 100%\nrename from old.txt\nrename to new.txt\n\
+diff --git a/conflict.txt b/conflict.txt\nindex 1111111..2222222 100644\n--- a/conflict.txt\n+++ b/conflict.txt\n@@ -1,2 +1,2 @@\n-line1\n+patch-change\n line2\n",
+        )
+        .unwrap();
+        let res = apply_patch_file_with_rules(
+            &base,
+            &conflict_patch,
+            true,
+            Some(&crate::path_rules::PathBoundaryRules::default()),
+        )
+        .await;
+        assert!(res.is_err(), "conflicting 3-way patch must fail");
+        assert_eq!(
+            std::fs::read_to_string(base.join("old.txt")).unwrap(),
+            "keep me\n",
+            "rename source old.txt must be restored after 3-way conflict rollback"
+        );
+        assert!(
+            !base.join("new.txt").exists(),
+            "rename destination new.txt must be cleaned up after 3-way conflict rollback"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
