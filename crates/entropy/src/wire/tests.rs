@@ -5825,3 +5825,99 @@ fn fill_missing_reasoning_content_ignores_hoisted_tool_image_user_message() {
     assert!(fill_missing_reasoning_content_in_body(&mut body, true));
     assert_eq!(body["messages"][1]["reasoning_content"], json!(""));
 }
+
+#[test]
+fn gemini_defs_non_string_enum_triggers_parameters_json_schema_fallback() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "set_priority",
+            "description": "Sets task priority",
+            "parameters": {
+                "type": "object",
+                "$defs": {
+                    "Priority": {
+                        "type": "integer",
+                        "enum": [1, 2, 3]
+                    }
+                },
+                "properties": {
+                    "priority": { "$ref": "#/$defs/Priority" }
+                },
+                "required": ["priority"]
+            }
+        }
+    })];
+    let body = build_gemini_request(
+        "sys",
+        &[json!({ "role": "user", "content": "hi" })],
+        &tools,
+        Some(2048),
+        None,
+    );
+    let decls = body["tools"][0]["functionDeclarations"].as_array().unwrap();
+    assert!(
+        decls[0].get("parametersJsonSchema").is_some() && decls[0].get("parameters").is_none(),
+        "$defs non-string enum must fall back to parametersJsonSchema: {}",
+        decls[0]
+    );
+}
+
+#[test]
+fn inline_think_parser_ignores_backticked_and_fenced_closing_tags() {
+    let mut reply = StreamReply {
+        content: "<think>Check `</think>` handling and:\n```xml\n</think>\n```\nNow finish.</think>\nFinal answer.".into(),
+        ..Default::default()
+    };
+    crate::engine::sse::normalize_inline_thinking(&mut reply);
+    assert_eq!(reply.content, "Final answer.");
+    assert!(reply.reasoning.contains("Check `</think>` handling"));
+    assert!(reply.reasoning.contains("Now finish."));
+
+    let stripped = strip_inline_think_blocks(
+        "<think>Explain `</think>` tag.</think>\nClean summary.",
+    );
+    assert_eq!(stripped, "Clean summary.");
+}
+
+#[test]
+fn openai_completions_hoists_input_image_parts_from_tool_messages() {
+    let msgs = vec![
+        json!({ "role": "user", "content": "inspect" }),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_img",
+                "type": "function",
+                "function": { "name": "read", "arguments": "{\"path\":\"shot.png\"}" }
+            }]
+        }),
+        json!({
+            "role": "tool",
+            "tool_call_id": "call_img",
+            "content": [
+                { "type": "input_text", "text": "[Image: shot.png]" },
+                { "type": "input_image", "image_url": "data:image/png;base64,BBBB" }
+            ]
+        }),
+    ];
+    let body = build_stream_request_for_window_with_summary(
+        WireProtocol::OpenAiCompletions,
+        "gpt-4o",
+        "sys",
+        &msgs,
+        &[],
+        ReasoningEffort::default(),
+        ReasoningSummary::default(),
+        None,
+    );
+    let wire_msgs = body["messages"].as_array().unwrap();
+    let hoisted = wire_msgs.last().unwrap();
+    assert_eq!(hoisted["role"], "user");
+    let parts = hoisted["content"].as_array().unwrap();
+    assert!(
+        parts.iter().any(|p| p["type"] == "image_url" && p["image_url"]["url"] == "data:image/png;base64,BBBB"),
+        "expected hoisted input_image part in OpenAiCompletions payload: {hoisted}"
+    );
+}

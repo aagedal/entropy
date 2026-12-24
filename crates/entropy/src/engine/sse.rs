@@ -377,6 +377,148 @@ pub(crate) fn find_unopened_closing_think_tag(raw: &str) -> Option<(usize, usize
     None
 }
 
+/// Finds the first closing think tag (`close_tag`, case-insensitive) in `raw` that lies outside
+/// Markdown fenced code blocks, inline backtick code spans, and direct quotes (`'...'` / `"..."`).
+/// Used after an explicit opening `<think>` / `<thought>` / `<|thought|>` tag so prose mentioning
+/// `` `</think>` `` or a fenced snippet containing `</think>` never splits the thought early.
+pub(crate) fn find_closing_think_tag(raw: &str, close_tag: &str) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let close_bytes = close_tag.as_bytes();
+    if bytes.len() < close_bytes.len() {
+        return None;
+    }
+    let mut last_backtick_run: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    if bytes.contains(&b'`') {
+        let mut p = 0usize;
+        while p < bytes.len() {
+            if bytes[p] == b'`' {
+                let start = p;
+                while p < bytes.len() && bytes[p] == b'`' {
+                    p += 1;
+                }
+                last_backtick_run.insert(p - start, start);
+            } else {
+                p += 1;
+            }
+        }
+    }
+
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut fence: Option<(u8, usize)> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if at_line_start {
+            let mut j = i;
+            let mut spaces = 0usize;
+            while j < bytes.len() && bytes[j] == b' ' && spaces < 3 {
+                j += 1;
+                spaces += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'`' || bytes[j] == b'~') {
+                let ch = bytes[j];
+                let mut k = j;
+                while k < bytes.len() && bytes[k] == ch {
+                    k += 1;
+                }
+                let run = k - j;
+                if run >= 3 {
+                    if let Some((fch, flen)) = fence {
+                        if ch == fch && run >= flen {
+                            let mut rest = k;
+                            while rest < bytes.len()
+                                && (bytes[rest] == b' '
+                                    || bytes[rest] == b'\t'
+                                    || bytes[rest] == b'\r')
+                            {
+                                rest += 1;
+                            }
+                            if rest == bytes.len() || bytes[rest] == b'\n' {
+                                fence = None;
+                                i = if rest < bytes.len() { rest + 1 } else { rest };
+                                at_line_start = true;
+                                continue;
+                            }
+                        }
+                    } else {
+                        let mut line_end = k;
+                        while line_end < bytes.len() && bytes[line_end] != b'\n' {
+                            line_end += 1;
+                        }
+                        if ch == b'~' || !bytes[k..line_end].contains(&b'`') {
+                            fence = Some((ch, run));
+                            i = if line_end < bytes.len() {
+                                line_end + 1
+                            } else {
+                                line_end
+                            };
+                            at_line_start = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        if fence.is_some() {
+            at_line_start = b == b'\n';
+            i += 1;
+            continue;
+        }
+
+        if b == b'`' {
+            let mut k = i;
+            while k < bytes.len() && bytes[k] == b'`' {
+                k += 1;
+            }
+            let run = k - i;
+            if last_backtick_run.get(&run).is_some_and(|&last| last >= k) {
+                let mut p = k;
+                while p < bytes.len() {
+                    if bytes[p] == b'`' {
+                        let c_start = p;
+                        while p < bytes.len() && bytes[p] == b'`' {
+                            p += 1;
+                        }
+                        if p - c_start == run {
+                            k = p;
+                            break;
+                        }
+                    } else {
+                        p += 1;
+                    }
+                }
+            }
+            at_line_start = false;
+            i = k;
+            continue;
+        }
+
+        if b == b'<'
+            && bytes.len() - i >= close_bytes.len()
+            && bytes[i..i + close_bytes.len()].eq_ignore_ascii_case(close_bytes)
+        {
+            let prev_char = i.checked_sub(1).map(|p| bytes[p]);
+            let next_char = bytes.get(i + close_bytes.len()).copied();
+            let quoted = matches!(prev_char, Some(b'"' | b'\'' | b'`'))
+                && matches!(next_char, Some(b'"' | b'\'' | b'`'));
+            if !quoted {
+                return Some(i);
+            }
+        }
+
+        if b == b'\n' {
+            at_line_start = true;
+        } else if !matches!(b, b' ' | b'\t' | b'\r') {
+            at_line_start = false;
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Normalizes leading inline `<think>...</think>`, `<thought>...</thought>`, and
 /// `<|thought|>...<|/thought|>` reasoning blocks (case-insensitive) emitted inside `reply.content`
 /// by local servers that do not split thinking into `reasoning_content`.
@@ -408,10 +550,7 @@ pub fn normalize_inline_thinking(reply: &mut StreamReply) {
         };
         let after_open = &trimmed_start[open.len()..];
         extracted_any = true;
-        let close_pos = after_open
-            .as_bytes()
-            .windows(close.len())
-            .position(|w| w.eq_ignore_ascii_case(close.as_bytes()));
+        let close_pos = find_closing_think_tag(after_open, close);
         if let Some(close_pos) = close_pos {
             let thought = after_open[..close_pos].trim();
             if !thought.is_empty() {

@@ -1426,7 +1426,7 @@ while True:
         env: BTreeMap::new(),
         disabled: false,
     };
-    let client = LspClient::spawn(&cfg, &dir, None).await.unwrap();
+    let client = LspClient::spawn(&cfg, &dir, None, &[]).await.unwrap();
 
     // 1. Timeout path must send `$/cancelRequest`.
     let err = client

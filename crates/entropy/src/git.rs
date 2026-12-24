@@ -2097,10 +2097,91 @@ pub(crate) fn filter_git_diff_hidden_paths_with_prefix(
     let mut seen_diff = false;
     let mut skipping = false;
     let mut suppressed = 0usize;
+
+    // Buffer each `diff --git` section's header until hunks begin (`@@ ` / `GIT binary patch`),
+    // the next `diff --` header, or EOF. Prefer unambiguous `---`/`+++`/`rename from`/`rename to`/
+    // `copy from`/`copy to` paths so renames containing `" b/"` cannot mis-split and leak hidden
+    // files; fall back to `parse_diff_git_header` when no explicit header path lines are present.
+    let mut in_git_header = false;
+    let mut header_buf = String::new();
+    let mut pending_diff_git: Option<String> = None;
+    let mut header_had_explicit = false;
+    let mut header_hidden = false;
     let mut header_seen = std::collections::HashSet::new();
     let mut header_paths = Vec::new();
+
+    let check_explicit_path = |raw: &str, strip_ab: bool| -> bool {
+        let path_part = raw
+            .trim_end_matches(['\r', '\n'])
+            .split('\t')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let unescaped = crate::subagent::unescape_git_diff_path(path_part);
+        let path = if strip_ab {
+            unescaped
+                .strip_prefix("b/")
+                .or_else(|| unescaped.strip_prefix("a/"))
+                .unwrap_or(&unescaped)
+        } else {
+            unescaped.as_str()
+        };
+        !path.is_empty() && path != "/dev/null" && is_hidden_git_rel_path(path, rules, ws_prefix)
+    };
+
+    let flush_git_header = |in_git_header: &mut bool,
+                            header_buf: &mut String,
+                            pending_diff_git: &mut Option<String>,
+                            header_had_explicit: &mut bool,
+                            header_hidden: &mut bool,
+                            header_seen: &mut std::collections::HashSet<String>,
+                            header_paths: &mut Vec<String>,
+                            skipping: &mut bool,
+                            suppressed: &mut usize,
+                            out: &mut String| {
+        if !*in_git_header {
+            return;
+        }
+        *in_git_header = false;
+        let mut is_hidden = *header_hidden;
+        if let Some(rest) = pending_diff_git.take()
+            && !is_hidden
+            && !*header_had_explicit
+        {
+            header_seen.clear();
+            header_paths.clear();
+            crate::subagent::parse_diff_git_header(&rest, header_seen, header_paths);
+            is_hidden = header_paths
+                .iter()
+                .any(|p| is_hidden_git_rel_path(p, rules, ws_prefix));
+        }
+        *header_had_explicit = false;
+        *header_hidden = false;
+        if is_hidden {
+            *skipping = true;
+            *suppressed += 1;
+            header_buf.clear();
+        } else {
+            *skipping = false;
+            out.push_str(header_buf);
+            header_buf.clear();
+        }
+    };
+
     for line in diff.split_inclusive('\n') {
         if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush_git_header(
+                &mut in_git_header,
+                &mut header_buf,
+                &mut pending_diff_git,
+                &mut header_had_explicit,
+                &mut header_hidden,
+                &mut header_seen,
+                &mut header_paths,
+                &mut skipping,
+                &mut suppressed,
+                &mut out,
+            );
             if !seen_diff {
                 seen_diff = true;
                 if !preamble.is_empty() {
@@ -2108,21 +2189,29 @@ pub(crate) fn filter_git_diff_hidden_paths_with_prefix(
                     preamble.clear();
                 }
             }
-            header_seen.clear();
-            header_paths.clear();
-            crate::subagent::parse_diff_git_header(rest, &mut header_seen, &mut header_paths);
-            let hidden = header_paths
-                .iter()
-                .any(|p| is_hidden_git_rel_path(p, rules, ws_prefix));
-            skipping = hidden;
-            if skipping {
-                suppressed += 1;
-                continue;
-            }
+            in_git_header = true;
+            header_buf.clear();
+            header_buf.push_str(line);
+            pending_diff_git = Some(rest.to_string());
+            header_had_explicit = false;
+            header_hidden = false;
+            continue;
         } else if let Some(rest) = line
             .strip_prefix("diff --cc ")
             .or_else(|| line.strip_prefix("diff --combined "))
         {
+            flush_git_header(
+                &mut in_git_header,
+                &mut header_buf,
+                &mut pending_diff_git,
+                &mut header_had_explicit,
+                &mut header_hidden,
+                &mut header_seen,
+                &mut header_paths,
+                &mut skipping,
+                &mut suppressed,
+                &mut out,
+            );
             if !seen_diff {
                 seen_diff = true;
                 if !preamble.is_empty() {
@@ -2139,6 +2228,47 @@ pub(crate) fn filter_git_diff_hidden_paths_with_prefix(
                 suppressed += 1;
                 continue;
             }
+        } else if in_git_header {
+            let trimmed_line = line.trim_end_matches(['\r', '\n']);
+            if trimmed_line.starts_with("@@ ") || trimmed_line == "GIT binary patch" {
+                flush_git_header(
+                    &mut in_git_header,
+                    &mut header_buf,
+                    &mut pending_diff_git,
+                    &mut header_had_explicit,
+                    &mut header_hidden,
+                    &mut header_seen,
+                    &mut header_paths,
+                    &mut skipping,
+                    &mut suppressed,
+                    &mut out,
+                );
+                if !skipping {
+                    out.push_str(line);
+                }
+                continue;
+            }
+            if let Some(raw) = line
+                .strip_prefix("+++ ")
+                .or_else(|| line.strip_prefix("--- "))
+            {
+                header_had_explicit = true;
+                if check_explicit_path(raw, true) {
+                    header_hidden = true;
+                }
+            } else if let Some(raw) = line
+                .strip_prefix("rename from ")
+                .or_else(|| line.strip_prefix("rename to "))
+                .or_else(|| line.strip_prefix("copy from "))
+                .or_else(|| line.strip_prefix("copy to "))
+            {
+                header_had_explicit = true;
+                if check_explicit_path(raw, false) {
+                    header_hidden = true;
+                }
+            }
+            header_buf.push_str(line);
+            continue;
         }
         if !seen_diff {
             preamble.push_str(line);
@@ -2146,6 +2276,18 @@ pub(crate) fn filter_git_diff_hidden_paths_with_prefix(
             out.push_str(line);
         }
     }
+    flush_git_header(
+        &mut in_git_header,
+        &mut header_buf,
+        &mut pending_diff_git,
+        &mut header_had_explicit,
+        &mut header_hidden,
+        &mut header_seen,
+        &mut header_paths,
+        &mut skipping,
+        &mut suppressed,
+        &mut out,
+    );
     if !seen_diff && !preamble.is_empty() {
         out.push_str(&filter_git_stat_hidden_paths(&preamble, rules, ws_prefix));
     }
@@ -4913,5 +5055,43 @@ diff --git a/note.txt b/note.txt
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn filter_git_diff_redacts_hidden_rename_when_old_path_contains_space_b_slash() {
+        let diff = "\
+diff --git a/dir b/old.txt b/.env
+similarity index 100%
+rename from dir b/old.txt
+rename to .env
+--- a/dir b/old.txt
++++ b/.env
+@@ -1 +1 @@
+-OLD=1
++SECRET=supersecret
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1 @@
+-fn a() {}
++fn a() { 1; }
+";
+        let rules = crate::path_rules::PathBoundaryRules {
+            hidden_paths: vec![".env".into()],
+            write_protected_paths: vec![],
+        };
+        let filtered = filter_git_diff_hidden_paths_with_prefix(diff, &rules, None);
+        assert!(
+            !filtered.contains("supersecret"),
+            "hidden .env rename must be redacted even when old path contains ' b/':\n{filtered}"
+        );
+        assert!(
+            filtered.contains("fn a() { 1; }"),
+            "non-hidden diff section must remain intact:\n{filtered}"
+        );
+        assert!(
+            filtered.contains("[omitted 1 diff section(s) matching hidden_paths]"),
+            "expected omission marker:\n{filtered}"
+        );
     }
 }

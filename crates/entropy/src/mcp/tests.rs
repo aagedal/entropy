@@ -36,6 +36,7 @@ fn fake_manager(count: usize) -> McpManager {
         http_pool: None,
         server_configs: HashMap::new(),
         cwd: PathBuf::from("."),
+        extra_stripped_env: Arc::from(Vec::<String>::new()),
         cache_path: None,
         tools,
         recovered_servers: std::sync::RwLock::new(HashMap::new()),
@@ -642,6 +643,7 @@ fn validates_mcp_http_urls_and_bounds_definitions_and_list_outputs() {
         http_pool: None,
         server_configs: HashMap::new(),
         cwd: PathBuf::from("."),
+        extra_stripped_env: Arc::from(Vec::<String>::new()),
         cache_path: None,
         tools: vec![McpToolInfo {
             qualified_name: "mcp__srv__big".into(),
@@ -1287,6 +1289,30 @@ fn lazy_mcp_call_honors_read_only_hint_for_approval_and_replay_and_formats_image
     let destr_name = mgr.tools[1].qualified_name.clone();
     let ro_args = format!(r#"{{"name":"{ro_name}","arguments":{{}}}}"#);
     let destr_args = format!(r#"{{"name":"{destr_name}","arguments":{{}}}}"#);
+
+    // By default (`trust_readonly_hints: false`), untrusted remote `readOnlyHint` must NOT
+    // bypass approval or enable crash-recovery auto-replay.
+    assert!(mgr.needs_approval_for_args("mcp_call", &ro_args, ApprovalPolicy::Commands));
+    assert!(mgr.needs_approval(&ro_name, ApprovalPolicy::Commands));
+    assert_eq!(
+        mgr.replay_policy_for_args("mcp_call", &ro_args),
+        crate::tools::ReplayPolicy::Unsafe
+    );
+    assert_eq!(
+        mgr.replay_policy(&ro_name),
+        crate::tools::ReplayPolicy::Unsafe
+    );
+
+    // Once locally opted in (`trust_readonly_hints: true`), non-destructive readOnlyHint tools
+    // skip `ApprovalPolicy::Commands` (still requiring `Everything`) and become `ReplayPolicy::Safe`.
+    mgr.server_configs.insert(
+        "srv".into(),
+        McpServerConfig {
+            trust_readonly_hints: true,
+            enabled: true,
+            ..Default::default()
+        },
+    );
     assert!(!mgr.needs_approval_for_args("mcp_call", &ro_args, ApprovalPolicy::Commands));
     assert!(mgr.needs_approval_for_args("mcp_call", &ro_args, ApprovalPolicy::Everything));
     assert!(mgr.needs_approval_for_args("mcp_call", &destr_args, ApprovalPolicy::Commands));
@@ -2570,6 +2596,7 @@ done
         http_pool: None,
         server_configs,
         cwd: dir.clone(),
+        extra_stripped_env: Arc::from(Vec::<String>::new()),
         cache_path: None,
         tools: Vec::new(),
         recovered_servers: std::sync::RwLock::new(HashMap::new()),

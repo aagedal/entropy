@@ -342,6 +342,7 @@
               "audience": { "type": "string" }
             }
           },
+          "trust_readonly_hints": { "type": "boolean" },
           "enabled": { "type": "boolean" }
         }
       }

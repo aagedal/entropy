@@ -234,12 +234,15 @@ pub(super) type PendingClientRequests = Arc<Mutex<HashMap<u64, PendingClientRequ
 
 fn cancel_pending_client_requests(pending: &PendingClientRequests, session_id: &str) {
     let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
     guard.retain(|_, req| {
         if req.session_id != session_id {
-            return true;
+            return req.tx.is_some()
+                || now.saturating_duration_since(req.created_at) < host::CANCELLED_HOOK_TTL;
         }
         req.tx.take();
         req.on_cancelled_result.is_some()
+            && now.saturating_duration_since(req.created_at) < host::CANCELLED_HOOK_TTL
     });
 }
 
@@ -1165,16 +1168,53 @@ async fn handle_client_message(
                     .and_then(|m| m.get("steer"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if is_steer
-                    && let Some(blocks) = params.get("prompt").and_then(Value::as_array)
-                    && let Ok((steer_text, steer_images)) = parse_acp_prompt_blocks_with_max_dim(
-                        blocks,
-                        sess.config.effective_image_max_dimension(),
-                    )
-                    && (!steer_text.trim().is_empty() || !steer_images.is_empty())
-                {
-                    let msg = build_user_message(&steer_text, &steer_images, None);
-                    if sess.sessions.steer(session_id, msg) {
+                if is_steer {
+                    let Some(blocks) = params.get("prompt").and_then(Value::as_array) else {
+                        write_rpc_error(
+                            writer,
+                            Some(req_id),
+                            JSONRPC_INVALID_PARAMS,
+                            "missing `prompt` array",
+                        )
+                        .await;
+                        return;
+                    };
+                    let has_image_block = blocks
+                        .iter()
+                        .any(|b| b.get("type").and_then(Value::as_str) == Some("image"));
+                    let parsed = if has_image_block {
+                        let blocks_owned = blocks.to_vec();
+                        let max_dim = sess.config.effective_image_max_dimension();
+                        tokio::task::spawn_blocking(move || {
+                            parse_acp_prompt_blocks_with_max_dim(&blocks_owned, max_dim)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow::anyhow!("image decode task failed: {e}")))
+                    } else {
+                        parse_acp_prompt_blocks_with_max_dim(
+                            blocks,
+                            sess.config.effective_image_max_dimension(),
+                        )
+                    };
+                    let (steer_text, steer_images) = match parsed {
+                        Ok(p) => p,
+                        Err(e) => {
+                            write_rpc_error(
+                                writer,
+                                Some(req_id),
+                                JSONRPC_INVALID_PARAMS,
+                                &format!("invalid steer prompt blocks: {e:#}"),
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+                    if (!steer_text.trim().is_empty() || !steer_images.is_empty())
+                        && sess.sessions.steer(
+                            session_id,
+                            build_user_message(&steer_text, &steer_images, None),
+                        )
+                    {
                         write_rpc_result(
                             writer,
                             req_id,
@@ -1687,11 +1727,13 @@ pub(super) fn refresh_acp_mcp(
         sess.mcp_pending = Some(Arc::new(
             entropy::PendingMcpProvider::new(server_names, mcp_watch_rx).with_all_http(all_http),
         ));
+        let stripped_env = entropy::collect_config_secret_env_vars(&sess.config);
+        entropy::register_process_stripped_env_vars(&stripped_env);
         let tx = internal_tx.clone();
         tokio::spawn(async move {
             let mgr = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                McpManager::connect_all(&next_allowed, &mcp_cwd),
+                McpManager::connect_all_with_stripped_env(&next_allowed, &mcp_cwd, &stripped_env),
             )
             .await
             .ok()
@@ -1864,10 +1906,16 @@ fn build_acp_session(
         let pending = Arc::new(
             entropy::PendingMcpProvider::new(server_names, mcp_watch_rx).with_all_http(all_http),
         );
+        let stripped_env = entropy::collect_config_secret_env_vars(&session_config);
+        entropy::register_process_stripped_env_vars(&stripped_env);
         tokio::spawn(async move {
             let mgr = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                McpManager::connect_all(&connect_configs, &mcp_cwd),
+                McpManager::connect_all_with_stripped_env(
+                    &connect_configs,
+                    &mcp_cwd,
+                    &stripped_env,
+                ),
             )
             .await
             .ok()
@@ -1885,10 +1933,13 @@ fn build_acp_session(
     };
 
     let lsp_auto = entropy::is_lsp_post_edit_mode(session_config.post_edit_check.as_deref());
+    let lsp_stripped_env = entropy::collect_config_secret_env_vars(&session_config);
+    entropy::register_process_stripped_env_vars(&lsp_stripped_env);
     let lsp_manager = if initial_minimal || !workspace_trusted {
         None
     } else if lsp_auto || !session_config.lsp.is_empty() {
-        let mgr = LspManager::new(&cwd, session_config.lsp.clone(), lsp_auto);
+        let mgr = LspManager::new(&cwd, session_config.lsp.clone(), lsp_auto)
+            .with_stripped_env(lsp_stripped_env);
         mgr.is_active().then(|| Arc::new(mgr))
     } else {
         None
@@ -1972,6 +2023,7 @@ fn parse_acp_mcp_server(item: &Value, idx: usize) -> Option<(String, McpServerCo
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
                 oauth: None,
+                trust_readonly_hints: false,
                 enabled: true,
             },
         ));
@@ -2011,6 +2063,7 @@ fn parse_acp_mcp_server(item: &Value, idx: usize) -> Option<(String, McpServerCo
             bearer_token_env: None,
             protocol: None,
             oauth: None,
+            trust_readonly_hints: false,
             enabled: true,
         },
     ))

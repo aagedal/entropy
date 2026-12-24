@@ -20,7 +20,7 @@ use super::{
 };
 
 const HOST_RPC_TIMEOUT: Duration = Duration::from_secs(30);
-const CANCELLED_HOOK_TTL: Duration = Duration::from_secs(60);
+pub(super) const CANCELLED_HOOK_TTL: Duration = Duration::from_secs(60);
 
 enum ClientRpcError {
     MethodNotFound,

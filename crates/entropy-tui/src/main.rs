@@ -393,6 +393,13 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    struct OffloadCleanupGuard;
+    impl Drop for OffloadCleanupGuard {
+        fn drop(&mut self) {
+            entropy::cleanup_offloaded_outputs();
+        }
+    }
+    let _offload_cleanup = OffloadCleanupGuard;
     entropy::cleanup_old_binary();
     let cli = Cli::parse();
 
@@ -1483,7 +1490,7 @@ pub(crate) fn build_turn_config_with_host(
         workspace_root,
         host.workspace_trusted,
     ) {
-        let timeout = Duration::from_secs(config.post_edit_check_timeout_secs.unwrap_or(15));
+        let timeout = config.effective_post_edit_check_timeout();
         workspace = workspace.with_post_edit_check(cmd, timeout);
     }
     // Gate unsandboxed host LSP subprocesses identically to stdio MCP servers so `--sandbox`,
@@ -3064,11 +3071,13 @@ pub(crate) fn spawn_mcp_connect_with_pending(
         entropy::PendingMcpProvider::new(server_names, mcp_watch_rx).with_all_http(all_http),
     ));
     let root = state.workspace_root.clone();
+    let stripped_env = entropy::collect_config_secret_env_vars(&state.config);
+    entropy::register_process_stripped_env_vars(&stripped_env);
     let tx = tx.clone();
     tokio::spawn(async move {
         let mgr = match tokio::time::timeout(
             Duration::from_secs(20),
-            McpManager::connect_all(&allowed_mcp, &root),
+            McpManager::connect_all_with_stripped_env(&allowed_mcp, &root, &stripped_env),
         )
         .await
         {

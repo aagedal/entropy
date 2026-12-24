@@ -3900,11 +3900,11 @@ pub(crate) fn dispatch_action(
                     }
                 };
                 let label = review_diff.label.clone();
+                static REVIEW_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
                 let call_id = format!(
                     "review_{}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_millis())
+                    REVIEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 );
                 let max_diff_chars = (endpoint.context_window.saturating_mul(2)).clamp(12_000, 32_000) as usize;
                 let req = entropy::build_review_request_with_intent(
@@ -3915,7 +3915,7 @@ pub(crate) fn dispatch_action(
                     max_diff_chars,
                 );
                 let (_parent_tx, parent_cancel) = tokio::sync::watch::channel(false);
-                let sub_cancel = sessions.register_subagent_cancel(&req.id);
+                let sub_cancel = sessions.register_subagent_cancel_for_chat(&chat_id, &req.id);
                 struct ReviewTaskGuard {
                     sessions: std::sync::Arc<entropy::SessionManager>,
                     req_id: String,
@@ -3925,7 +3925,8 @@ pub(crate) fn dispatch_action(
                 }
                 impl Drop for ReviewTaskGuard {
                     fn drop(&mut self) {
-                        self.sessions.unregister_subagent_cancel(&self.req_id);
+                        self.sessions
+                            .unregister_subagent_cancel_for_chat(&self.chat_id, &self.req_id);
                         if let Some(tx) = self.tx.take() {
                             let _ = tx.send(TuiEvent::ReviewFinished {
                                 chat_id: self.chat_id.clone(),
@@ -4097,11 +4098,11 @@ pub(crate) fn dispatch_action(
             };
             let tx = tx.clone();
             tokio::spawn(async move {
+                static ORACLE_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
                 let call_id = format!(
                     "oracle_{}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_millis())
+                    ORACLE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 );
                 let req = entropy::build_oracle_request(
                     &call_id,
@@ -4110,7 +4111,7 @@ pub(crate) fn dispatch_action(
                     max_steps,
                 );
                 let (_parent_tx, parent_cancel) = tokio::sync::watch::channel(false);
-                let sub_cancel = sessions.register_subagent_cancel(&req.id);
+                let sub_cancel = sessions.register_subagent_cancel_for_chat(&chat_id, &req.id);
                 struct OracleTaskGuard {
                     sessions: std::sync::Arc<entropy::SessionManager>,
                     req_id: String,
@@ -4121,7 +4122,8 @@ pub(crate) fn dispatch_action(
                 }
                 impl Drop for OracleTaskGuard {
                     fn drop(&mut self) {
-                        self.sessions.unregister_subagent_cancel(&self.req_id);
+                        self.sessions
+                            .unregister_subagent_cancel_for_chat(&self.chat_id, &self.req_id);
                         if let Some(tx) = self.tx.take() {
                             let _ = tx.send(TuiEvent::OracleFinished {
                                 chat_id: self.chat_id.clone(),
@@ -4255,16 +4257,16 @@ pub(crate) fn dispatch_action(
                 );
             let tx = tx.clone();
             tokio::spawn(async move {
+                static AGENT_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
                 let call_id = format!(
                     "agent_{}_{}",
                     agent.name,
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_millis())
+                    AGENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 );
                 let req = entropy::build_custom_agent_request(&call_id, &agent, &task);
                 let (_parent_tx, parent_cancel) = tokio::sync::watch::channel(false);
-                let sub_cancel = sessions.register_subagent_cancel(&req.id);
+                let sub_cancel = sessions.register_subagent_cancel_for_chat(&chat_id, &req.id);
                 struct CustomAgentGuard {
                     sessions: std::sync::Arc<entropy::SessionManager>,
                     req_id: String,
@@ -4275,7 +4277,8 @@ pub(crate) fn dispatch_action(
                 }
                 impl Drop for CustomAgentGuard {
                     fn drop(&mut self) {
-                        self.sessions.unregister_subagent_cancel(&self.req_id);
+                        self.sessions
+                            .unregister_subagent_cancel_for_chat(&self.chat_id, &self.req_id);
                         if let Some(tx) = self.tx.take() {
                             let _ = tx.send(TuiEvent::CustomAgentFinished {
                                 chat_id: self.chat_id.clone(),

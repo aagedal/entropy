@@ -2832,9 +2832,12 @@ impl AppState {
             self.lsp_manager = None;
             return;
         }
+        let stripped_env = entropy::collect_config_secret_env_vars(&self.config);
+        entropy::register_process_stripped_env_vars(&stripped_env);
         let lsp_auto = entropy::is_lsp_post_edit_mode(self.post_edit_check.as_deref());
         self.lsp_manager = if lsp_auto || !self.config.lsp.is_empty() {
-            let mgr = LspManager::new(&self.workspace_root, self.config.lsp.clone(), lsp_auto);
+            let mgr = LspManager::new(&self.workspace_root, self.config.lsp.clone(), lsp_auto)
+                .with_stripped_env(stripped_env);
             mgr.is_active().then(|| Arc::new(mgr))
         } else {
             None
@@ -3003,9 +3006,12 @@ impl AppState {
             .post_edit_check
             .clone()
             .filter(|s| !s.trim().is_empty());
+        let stripped_env = entropy::collect_config_secret_env_vars(&merged);
+        entropy::register_process_stripped_env_vars(&stripped_env);
         let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
         let lsp_manager = if lsp_auto || !merged.lsp.is_empty() {
-            let mgr = LspManager::new(&self.workspace_root, merged.lsp.clone(), lsp_auto);
+            let mgr = LspManager::new(&self.workspace_root, merged.lsp.clone(), lsp_auto)
+                .with_stripped_env(stripped_env);
             mgr.is_active().then(|| Arc::new(mgr))
         } else {
             None
@@ -3836,6 +3842,7 @@ impl AppState {
         if self.busy {
             self.sessions.stop(&self.chat.id);
         }
+        self.sessions.cancel_all_subagents_for_chat(&self.chat.id);
         self.chat = Chat::new(&self.project_id);
         self.reset_transient_session_state(true, true);
         self.emitted_message_count = 0;
@@ -4064,9 +4071,12 @@ impl AppState {
             .clone()
             .filter(|s| !s.trim().is_empty());
         let new_ws_trusted = matches!(loaded.trust, WorkspaceTrustStatus::Trusted { .. });
+        let stripped_env = entropy::collect_config_secret_env_vars(&new_config);
+        entropy::register_process_stripped_env_vars(&stripped_env);
         let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
         let lsp_manager = if new_ws_trusted && (lsp_auto || !new_config.lsp.is_empty()) {
-            let mgr = LspManager::new(&self.workspace_root, new_config.lsp.clone(), lsp_auto);
+            let mgr = LspManager::new(&self.workspace_root, new_config.lsp.clone(), lsp_auto)
+                .with_stripped_env(stripped_env);
             mgr.is_active().then(|| Arc::new(mgr))
         } else {
             None
@@ -5775,6 +5785,7 @@ impl AppState {
                 if self.busy {
                     self.sessions.stop(&self.chat.id);
                 }
+                self.sessions.cancel_all_subagents_for_chat(&self.chat.id);
                 self.active_turn_id = self.active_turn_id.wrapping_add(1);
                 self.compact_seq = self.compact_seq.wrapping_add(1);
                 self.chat = loaded;

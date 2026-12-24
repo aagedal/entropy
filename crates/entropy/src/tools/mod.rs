@@ -336,6 +336,29 @@ fn offloaded_output_registry() -> &'static std::sync::Mutex<OffloadedRegistry> {
     REGISTRY.get_or_init(|| std::sync::Mutex::new(OffloadedRegistry::default()))
 }
 
+/// Removes all owned temporary files created by [`offload_if_large`] during this process.
+/// Call on clean shutdown so offloaded tool outputs do not accumulate in the system temp dir.
+pub fn cleanup_offloaded_outputs() {
+    let owned: Vec<PathBuf> = {
+        let mut guard = offloaded_output_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let paths: Vec<PathBuf> = guard
+            .entries
+            .iter()
+            .filter(|(_, e)| e.owned_temp)
+            .map(|(p, _)| p.clone())
+            .collect();
+        guard.entries.clear();
+        guard.order.clear();
+        OFFLOADED_REGISTRY_LEN.store(0, std::sync::atomic::Ordering::Relaxed);
+        paths
+    };
+    for path in owned {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 /// If `text` exceeds `max_inline_chars`, writes the full output to `<tmp>/entropy-out-<call_id>.txt`
 /// and returns a bounded head/tail snippet pointing to the file for on-demand `read(offset, limit)` / `grep`.
 pub fn offload_if_large(text: &str, call_id: &str, max_inline_chars: usize) -> String {

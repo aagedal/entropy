@@ -2820,18 +2820,25 @@ impl Workspace {
         .await
         .map_err(|e| format!("lsp read task failed: {e}"))??;
 
-        // If a host editor serves unsaved buffers via `HostFileSystem`, prefer its text for position resolution.
-        // Propagate host read errors (e.g. cancellation or failed dirty-buffer fetch) instead of
-        // silently falling back to potentially stale disk contents.
+        // If a host editor serves unsaved buffers via `HostFileSystem`, prefer its text for both
+        // position resolution AND LSP document syncing so diagnostics/symbols/definition/rename
+        // never query a stale on-disk copy.
+        let mut _dirty_lsp_guard = None;
+        let host_text_opt = if let Some(host_fs) = &self.host_fs {
+            host_fs
+                .read_text_file(&path)
+                .await
+                .map_err(|e| format!("{shown}: {e}"))?
+        } else {
+            None
+        };
+        if let Some(ref host_text) = host_text_opt {
+            _dirty_lsp_guard = Some(lsp.scoped_buffer_override(&path, host_text.clone()));
+        }
         let text_opt = if needs_text {
             if let Some(text) = text_opt {
                 Some(text)
-            } else if let Some(host_fs) = &self.host_fs
-                && let Some(host_text) = host_fs
-                    .read_text_file(&path)
-                    .await
-                    .map_err(|e| format!("{shown}: {e}"))?
-            {
+            } else if let Some(host_text) = host_text_opt {
                 Some(host_text)
             } else {
                 let read_path = path.clone();

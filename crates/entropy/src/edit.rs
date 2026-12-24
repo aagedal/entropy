@@ -1415,6 +1415,17 @@ fn apply_indented_spans(
         //   so we never double-indent!
         // - Otherwise strip `new_indent` (when `old_indent` is non-empty) or `""` (top-level).
         let file_indent = m.file_indent.as_str();
+        let all_match_old_indent = !old_indent.is_empty()
+            && new_lines
+                .iter()
+                .filter(|l| !l.trim().is_empty())
+                .all(|l| l.starts_with(old_indent));
+        let relative_dedent_against_old = !old_indent.is_empty()
+            && !all_match_old_indent
+            && new_lines
+                .iter()
+                .filter(|l| !l.trim().is_empty())
+                .any(|l| l.starts_with(old_indent));
         let base_indent = if old_indent.is_empty() {
             if !file_indent.is_empty() && !new_indent.is_empty() {
                 if new_indent.starts_with(file_indent) {
@@ -1427,11 +1438,7 @@ fn apply_indented_spans(
             } else {
                 ""
             }
-        } else if new_lines
-            .iter()
-            .filter(|l| !l.trim().is_empty())
-            .all(|l| l.starts_with(old_indent))
-        {
+        } else if all_match_old_indent {
             old_indent
         } else {
             new_indent
@@ -1441,9 +1448,31 @@ fn apply_indented_spans(
                 out.push_str(eol);
             }
             if !line.trim().is_empty() {
-                let dedented = strip_indent(line, base_indent);
-                out.push_str(file_indent);
-                out.push_str(dedented);
+                if relative_dedent_against_old {
+                    if let Some(rest) = line.strip_prefix(old_indent) {
+                        out.push_str(file_indent);
+                        out.push_str(rest);
+                    } else {
+                        let ws_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+                        let line_ws = &line[..ws_len];
+                        if old_indent.starts_with(line_ws) {
+                            let dedent_bytes = old_indent.len() - line_ws.len();
+                            let keep = file_indent.len().saturating_sub(dedent_bytes);
+                            if file_indent.is_char_boundary(keep) {
+                                out.push_str(&file_indent[..keep]);
+                            }
+                            out.push_str(&line[ws_len..]);
+                        } else {
+                            let dedented = strip_indent(line, base_indent);
+                            out.push_str(file_indent);
+                            out.push_str(dedented);
+                        }
+                    }
+                } else {
+                    let dedented = strip_indent(line, base_indent);
+                    out.push_str(file_indent);
+                    out.push_str(dedented);
+                }
             }
         }
         if new_has_trailing_nl && !old_has_trailing_nl {
@@ -3107,5 +3136,23 @@ mod tests {
         assert!(virtual_files.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn indentation_normalized_edit_preserves_intentional_dedent_below_old_indent() {
+        let content = "if True:\n    if flag:\n        x = 1\n        y = 2\n";
+        let outcome = apply_edit(
+            "app.py",
+            content,
+            "    x = 1\n    y = 2",
+            "    x = 1\ny = 2",
+            false,
+        )
+        .expect("indentation-normalized edit should succeed");
+        assert_eq!(outcome.strategy, MatchStrategy::IndentationNormalized);
+        assert_eq!(
+            outcome.updated,
+            "if True:\n    if flag:\n        x = 1\n    y = 2\n"
+        );
     }
 }

@@ -163,7 +163,7 @@ pub use sandbox::{
 pub use secrets::{
     MIN_MASKABLE_SECRET_LEN, PROVIDER_SECRET_ENV_VARS, SecretMasker, StreamingSecretMasker,
     collect_config_direct_secrets, collect_config_secret_env_vars,
-    collect_endpoint_direct_secrets, strip_provider_env,
+    collect_endpoint_direct_secrets, register_process_stripped_env_vars, strip_provider_env,
 };
 pub use skills::{Skill, SkillScope, format_skill_index, save_edited_skill_in};
 pub use subagent::{
@@ -192,7 +192,8 @@ pub use tools::{
     HARD_WEB_FETCH_MAX_CHARS, HEADLESS_IDLE_BACKGROUND_SECS, HostFileSystem, Kind,
     LocalShellRunner, OutputCallback, PathMapper, PersistentShellRunner, PostEditChecker,
     ReplayPolicy, SearchHit, ToolProvider, WebFetchProvider, WebSearchProvider, Workspace,
-    WorkspaceFolder, clean_ansi_and_cr, clip, clip_inline, compact_command_output,
+    WorkspaceFolder, clean_ansi_and_cr, cleanup_offloaded_outputs, clip, clip_inline,
+    compact_command_output,
     html_to_markdown, inline_output_cap, is_blocked_ip, kind, offload_if_large, replay_policy,
     run_process, run_process_streaming, subagent_inline_output_cap,
 };

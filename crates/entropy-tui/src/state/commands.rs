@@ -313,8 +313,11 @@ impl AppState {
         let lsp_auto = entropy::is_lsp_post_edit_mode(next_post_edit.as_deref());
         let trusted_after_reload =
             keep_session_trust || matches!(loaded.trust, WorkspaceTrustStatus::Trusted { .. });
+        let stripped_env = entropy::collect_config_secret_env_vars(&merged);
+        entropy::register_process_stripped_env_vars(&stripped_env);
         self.lsp_manager = if trusted_after_reload && (lsp_auto || !merged.lsp.is_empty()) {
-            let mgr = LspManager::new(&self.workspace_root, merged.lsp.clone(), lsp_auto);
+            let mgr = LspManager::new(&self.workspace_root, merged.lsp.clone(), lsp_auto)
+                .with_stripped_env(stripped_env);
             mgr.is_active().then(|| Arc::new(mgr))
         } else {
             None
@@ -2004,11 +2007,12 @@ impl AppState {
                     self.push_notice("Post-edit checker disabled.", false);
                 } else if rest.eq_ignore_ascii_case("lsp") {
                     self.post_edit_check = Some("lsp".to_string());
-                    self.lsp_manager = Some(Arc::new(LspManager::new(
-                        &self.workspace_root,
-                        self.config.lsp.clone(),
-                        true,
-                    )));
+                    self.lsp_manager = Some(Arc::new(
+                        LspManager::new(&self.workspace_root, self.config.lsp.clone(), true)
+                            .with_stripped_env(entropy::collect_config_secret_env_vars(
+                                &self.config,
+                            )),
+                    ));
                     self.push_notice(
                         "Post-edit checker set to lightweight LSP diagnostics (lazy-starts installed language servers on edit).",
                         false,

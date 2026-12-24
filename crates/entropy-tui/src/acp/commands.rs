@@ -586,7 +586,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 };
                 let compaction_cfg = compaction_cfg.clone();
                 let res = tokio::select! {
-                    r = compact_chat_with_config(&store, &endpoint, &mut chat_clone, 6, focus.as_deref(), &compaction_cfg) => Some(r),
+                    r = compact_chat_with_config(&store, &endpoint, &mut chat_clone, 4, focus.as_deref(), &compaction_cfg) => Some(r),
                     _ = async {
                         while !*cancel_rx.borrow() {
                             if cancel_rx.changed().await.is_err() {
