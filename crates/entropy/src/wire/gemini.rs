@@ -283,6 +283,7 @@ pub fn build_gemini_request_for_model_and_window(
                     if !is_empty_object_schema(&sanitized) {
                         if has_empty_object_schema(&sanitized)
                             || needs_gemini_json_schema_fallback(raw_params)
+                            || needs_gemini_json_schema_fallback(&sanitized)
                         {
                             decl["parametersJsonSchema"] = raw_params.clone();
                         } else {
@@ -472,6 +473,15 @@ fn needs_gemini_json_schema_fallback_inner(schema: &Value, depth: usize) -> bool
                     .any(|v| needs_gemini_json_schema_fallback_inner(v, depth + 1))
             {
                 return true;
+            }
+            for defs_key in ["$defs", "definitions"] {
+                if let Some(Value::Object(defs)) = map.get(defs_key)
+                    && defs
+                        .values()
+                        .any(|v| needs_gemini_json_schema_fallback_inner(v, depth + 1))
+                {
+                    return true;
+                }
             }
             false
         }

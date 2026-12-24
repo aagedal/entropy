@@ -1244,6 +1244,23 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                     Some("stream closed mid-tool-call".to_string()),
                 ));
             }
+            // Anthropic Messages (`message_stop`) and OpenAI Responses (`response.completed` /
+            // `response.incomplete`) always send a mandatory terminal SSE frame on normal
+            // completion. If a proxy or upstream server cleanly drops the connection mid-text
+            // without a terminal frame or `stop_reason`, treat it as a retryable premature EOF
+            // instead of silently committing a half-sentence as a finished reply.
+            if matches!(
+                wire,
+                WireProtocol::AnthropicMessages | WireProtocol::OpenAiResponses
+            ) && !saw_terminal
+                && reply.stop_reason.is_none()
+                && !reply.is_repetition_aborted()
+            {
+                break 'attempt Err((
+                    anyhow::anyhow!("model stream closed before terminal completion event"),
+                    Some("stream closed mid-response".to_string()),
+                ));
+            }
             Ok(())
         };
 
@@ -2361,6 +2378,19 @@ pub fn build_stream_request_for_window_with_summary(
                             "image_url" => {
                                 pending_tool_images.push(item.clone());
                             }
+                            "input_image" => {
+                                if let Some(url) = item["image_url"].as_str() {
+                                    pending_tool_images.push(json!({
+                                        "type": "image_url",
+                                        "image_url": { "url": url }
+                                    }));
+                                } else if item["image_url"].is_object() {
+                                    pending_tool_images.push(json!({
+                                        "type": "image_url",
+                                        "image_url": item["image_url"].clone()
+                                    }));
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -2576,11 +2606,7 @@ fn strip_inline_think_blocks(raw: &str) -> String {
         };
         stripped_any = true;
         let after_open = &rest[open.len()..];
-        if let Some(rel_end) = after_open
-            .as_bytes()
-            .windows(close.len())
-            .position(|w| w.eq_ignore_ascii_case(close.as_bytes()))
-        {
+        if let Some(rel_end) = crate::engine::sse::find_closing_think_tag(after_open, close) {
             rest = after_open[rel_end + close.len()..].trim_start();
         } else {
             // Unclosed leading thinking block (truncated mid-thought): drop the unclosed thought.
@@ -2734,25 +2760,45 @@ pub(super) fn parse_data_image_url(url: &str) -> Option<(&str, &str)> {
     Some((media_type, data))
 }
 
-fn has_sse_field_line(raw: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(raw);
-    sse_lines(&text).any(|l| l.starts_with("data:") || l.starts_with("event:"))
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some(&first) = s.first() {
+        if first.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if last.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
 }
 
-/// Fast header/sentinel check for protocol-level terminal SSE frames without re-parsing JSON
-/// payloads (JSON `type` terminal checks are tracked during `consume_*_sse` state updates).
+fn has_sse_field_line(raw: &[u8]) -> bool {
+    raw.split(|&b| b == b'\n' || b == b'\r')
+        .any(|l| l.starts_with(b"data:") || l.starts_with(b"event:"))
+}
+
+/// Fast header/sentinel check for protocol-level terminal SSE frames without re-decoding UTF-8
+/// or re-parsing JSON payloads (JSON `type` terminal checks are tracked during `consume_*_sse`).
 fn is_terminal_sse_header(wire: WireProtocol, raw: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(raw);
     match wire {
-        WireProtocol::OpenAiCompletions => sse_lines(&text)
-            .filter_map(|l| l.strip_prefix("data:"))
-            .any(|d| d.trim() == "[DONE]"),
-        WireProtocol::AnthropicMessages => sse_lines(&text)
-            .filter_map(|l| l.strip_prefix("event:"))
-            .any(|e| e.trim() == "message_stop"),
-        WireProtocol::OpenAiResponses => sse_lines(&text)
-            .filter_map(|l| l.strip_prefix("event:"))
-            .any(|e| matches!(e.trim(), "response.completed" | "response.incomplete")),
+        WireProtocol::OpenAiCompletions => raw
+            .split(|&b| b == b'\n' || b == b'\r')
+            .filter_map(|l| l.strip_prefix(b"data:"))
+            .any(|d| trim_ascii_bytes(d) == b"[DONE]"),
+        WireProtocol::AnthropicMessages => raw
+            .split(|&b| b == b'\n' || b == b'\r')
+            .filter_map(|l| l.strip_prefix(b"event:"))
+            .any(|e| trim_ascii_bytes(e) == b"message_stop"),
+        WireProtocol::OpenAiResponses => raw
+            .split(|&b| b == b'\n' || b == b'\r')
+            .filter_map(|l| l.strip_prefix(b"event:"))
+            .any(|e| matches!(trim_ascii_bytes(e), b"response.completed" | b"response.incomplete")),
         WireProtocol::GoogleGenAi => false,
     }
 }
@@ -2989,6 +3035,7 @@ pub async fn warm_prompt_cache(
         });
         body["max_tokens"] = json!(1_025);
     }
+    apply_endpoint_request_overrides(&mut body, endpoint, wire);
     let opts = StreamOptions {
         max_retries: 0,
         base_backoff: Duration::from_millis(500),

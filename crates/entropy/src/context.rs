@@ -510,7 +510,19 @@ pub fn estimate_value_tokens(value: &Value) -> u64 {
         }
         Value::Array(arr) => arr.iter().map(estimate_value_tokens).sum::<u64>() + 1,
         Value::Object(map) => {
+            let is_redacted_thinking =
+                map.get("type").and_then(Value::as_str) == Some("redacted_thinking");
             map.iter()
+                .filter(|(k, _)| {
+                    // Opaque provider reasoning signatures and encrypted reasoning ciphertext
+                    // (`signature`, `reasoning_signature`, `encrypted_content`, and
+                    // `redacted_thinking.data`) are not tokenized as text chars; counting their
+                    // raw base64/ciphertext length inflates estimates and poisons TokenCalibrator.
+                    !matches!(
+                        k.as_str(),
+                        "signature" | "reasoning_signature" | "encrypted_content"
+                    ) && !(is_redacted_thinking && k.as_str() == "data")
+                })
                 .map(|(k, v)| (k.len() as u64).div_ceil(4) + estimate_value_tokens(v))
                 .sum::<u64>()
                 + 2
@@ -868,8 +880,8 @@ pub fn active_messages_for_wire_slice_with_active_fallback(
 fn repair_dangling_wire_tool_calls(messages: &mut Vec<Value>) {
     let mut needs_repair = false;
     let len = messages.len();
-    let mut expected_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut answered_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut expected_counts: HashMap<&str, usize> = HashMap::new();
+    let mut remaining_counts: HashMap<&str, usize> = HashMap::new();
     let mut i = 0usize;
     while i < len {
         let role = messages[i]["role"].as_str();
@@ -887,30 +899,36 @@ fn repair_dangling_wire_tool_calls(messages: &mut Vec<Value>) {
             i += 1;
             continue;
         };
-        expected_ids.clear();
+        expected_counts.clear();
         for c in raw_calls {
             if let Some(id) = c["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                expected_ids.insert(id);
+                *expected_counts.entry(id).or_insert(0) += 1;
             }
         }
-        if expected_ids.is_empty() {
+        if expected_counts.is_empty() {
             i += 1;
             continue;
         }
-        answered_ids.clear();
+        remaining_counts.clear();
+        remaining_counts.extend(expected_counts.iter().map(|(&k, &v)| (k, v)));
         let mut j = i + 1;
         while j < len && messages[j]["role"].as_str() == Some("tool") {
             let Some(id) = messages[j]["tool_call_id"].as_str() else {
                 needs_repair = true;
                 break;
             };
-            if !expected_ids.contains(id) || !answered_ids.insert(id) {
+            let Some(rem) = remaining_counts.get_mut(id) else {
+                needs_repair = true;
+                break;
+            };
+            if *rem == 0 {
                 needs_repair = true;
                 break;
             }
+            *rem -= 1;
             j += 1;
         }
-        if needs_repair || answered_ids.len() != expected_ids.len() {
+        if needs_repair || remaining_counts.values().any(|&rem| rem > 0) {
             needs_repair = true;
             break;
         }
@@ -934,20 +952,28 @@ fn repair_dangling_wire_tool_calls(messages: &mut Vec<Value>) {
             idx += 1;
             continue;
         }
-        let expected: BTreeSet<&str> = calls.iter().map(|c| c.id.as_str()).collect();
+        let mut remaining: HashMap<&str, usize> = HashMap::new();
+        for call in &calls {
+            *remaining.entry(call.id.as_str()).or_insert(0) += 1;
+        }
         let mut j = idx + 1;
-        let mut answered: BTreeSet<String> = BTreeSet::new();
+        let mut answered_counts: HashMap<String, usize> = HashMap::new();
         while j < len && messages[j]["role"].as_str() == Some("tool") {
             if let Some(id) = messages[j]["tool_call_id"].as_str()
-                && expected.contains(id)
-                && answered.insert(id.to_string())
+                && let Some(rem) = remaining.get_mut(id)
+                && *rem > 0
             {
+                *rem -= 1;
+                *answered_counts.entry(id.to_string()).or_insert(0) += 1;
                 rebuilt.push(messages[j].clone());
             }
             j += 1;
         }
         for call in calls {
-            if !answered.contains(&call.id) {
+            let entry = answered_counts.entry(call.id.clone()).or_insert(0);
+            if *entry > 0 {
+                *entry -= 1;
+            } else {
                 let policy = crate::tools::replay_policy_for_args(&call.name, &call.arguments);
                 rebuilt.push(json!({
                     "role": "tool",
@@ -2367,6 +2393,9 @@ fn estimate_wire_message_tokens(msg: &Value) -> u64 {
                     | "entropy_image_name"
                     | "superviser_meta"
                     | "reasoning_signature_wire"
+                    | "reasoning_signature"
+                    | "signature"
+                    | "encrypted_content"
                     | "reasoning"
             )
         })
@@ -4711,5 +4740,51 @@ pub const ETA_VALUE: usize = 7007;
             "compaction prompt must never include pre-/clear history: {serialized}"
         );
         assert!(serialized.contains("Post-clear Q1"));
+    }
+
+    #[test]
+    fn estimate_tokens_excludes_opaque_reasoning_signatures_and_encrypted_content() {
+        let blob = "A".repeat(40_000);
+        let msg = json!({
+            "role": "assistant",
+            "content": "Done.",
+            "reasoning_signature": blob,
+            "reasoning_blocks": [
+                { "type": "reasoning", "encrypted_content": blob },
+                { "type": "thinking", "thinking": "short", "signature": blob },
+                { "type": "redacted_thinking", "data": blob }
+            ]
+        });
+        let est_val = estimate_value_tokens(&msg);
+        let est_wire = estimate_wire_message_tokens(&msg);
+        assert!(
+            est_val < 500 && est_wire < 500,
+            "opaque signatures/encrypted_content must not inflate token estimates (val={est_val}, wire={est_wire})"
+        );
+    }
+
+    #[test]
+    fn repair_dangling_wire_tool_calls_preserves_duplicate_tool_call_ids() {
+        let mut msgs = vec![
+            json!({ "role": "user", "content": "run two reads" }),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    { "id": "0", "type": "function", "function": { "name": "read", "arguments": "{\"path\":\"a.rs\"}" } },
+                    { "id": "0", "type": "function", "function": { "name": "read", "arguments": "{\"path\":\"b.rs\"}" } }
+                ]
+            }),
+            json!({ "role": "tool", "tool_call_id": "0", "content": "content a" }),
+            json!({ "role": "tool", "tool_call_id": "0", "content": "content b" }),
+        ];
+        repair_dangling_wire_tool_calls(&mut msgs);
+        let tool_msgs: Vec<&Value> = msgs
+            .iter()
+            .filter(|m| m["role"].as_str() == Some("tool"))
+            .collect();
+        assert_eq!(tool_msgs.len(), 2, "must preserve both matching tool results for duplicate id");
+        assert_eq!(tool_msgs[0]["content"], "content a");
+        assert_eq!(tool_msgs[1]["content"], "content b");
     }
 }
