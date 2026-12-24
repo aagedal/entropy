@@ -334,6 +334,7 @@ impl SessionManager {
         for turn in self.running.lock().unwrap_or_else(|e| e.into_inner()).values() {
             let _ = turn.stop.send(true);
         }
+        self.cancel_all_subagents();
     }
 
     pub fn is_deleted(&self, chat: &str) -> bool {
@@ -713,6 +714,19 @@ mod tests {
         mgr.clear_session_approvals_for_chat("chat-a");
         assert!(!mgr.is_auto_allow_session_for_chat("chat-a"));
         assert!(mgr.session_allowed_prefixes_for_chat("chat-a").is_empty());
+    }
+
+    #[test]
+    fn stop_all_cancels_registered_subagents() {
+        let mgr = SessionManager::new();
+        let rx_chat = mgr.register_subagent_cancel_for_chat("chat-1", "review_1");
+        let rx_global = mgr.register_subagent_cancel("oracle_1");
+        assert!(!*rx_chat.borrow());
+        assert!(!*rx_global.borrow());
+
+        mgr.stop_all();
+        assert!(*rx_chat.borrow(), "stop_all must cancel chat-scoped sub-agents");
+        assert!(*rx_global.borrow(), "stop_all must cancel global sub-agents");
     }
 }
 

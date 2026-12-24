@@ -234,12 +234,15 @@ pub(super) type PendingClientRequests = Arc<Mutex<HashMap<u64, PendingClientRequ
 
 fn cancel_pending_client_requests(pending: &PendingClientRequests, session_id: &str) {
     let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
     guard.retain(|_, req| {
         if req.session_id != session_id {
-            return true;
+            return req.tx.is_some()
+                || now.saturating_duration_since(req.created_at) < host::CANCELLED_HOOK_TTL;
         }
         req.tx.take();
         req.on_cancelled_result.is_some()
+            && now.saturating_duration_since(req.created_at) < host::CANCELLED_HOOK_TTL
     });
 }
 
@@ -1165,16 +1168,53 @@ async fn handle_client_message(
                     .and_then(|m| m.get("steer"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if is_steer
-                    && let Some(blocks) = params.get("prompt").and_then(Value::as_array)
-                    && let Ok((steer_text, steer_images)) = parse_acp_prompt_blocks_with_max_dim(
-                        blocks,
-                        sess.config.effective_image_max_dimension(),
-                    )
-                    && (!steer_text.trim().is_empty() || !steer_images.is_empty())
-                {
-                    let msg = build_user_message(&steer_text, &steer_images, None);
-                    if sess.sessions.steer(session_id, msg) {
+                if is_steer {
+                    let Some(blocks) = params.get("prompt").and_then(Value::as_array) else {
+                        write_rpc_error(
+                            writer,
+                            Some(req_id),
+                            JSONRPC_INVALID_PARAMS,
+                            "missing `prompt` array",
+                        )
+                        .await;
+                        return;
+                    };
+                    let has_image_block = blocks
+                        .iter()
+                        .any(|b| b.get("type").and_then(Value::as_str) == Some("image"));
+                    let parsed = if has_image_block {
+                        let blocks_owned = blocks.to_vec();
+                        let max_dim = sess.config.effective_image_max_dimension();
+                        tokio::task::spawn_blocking(move || {
+                            parse_acp_prompt_blocks_with_max_dim(&blocks_owned, max_dim)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow::anyhow!("image decode task failed: {e}")))
+                    } else {
+                        parse_acp_prompt_blocks_with_max_dim(
+                            blocks,
+                            sess.config.effective_image_max_dimension(),
+                        )
+                    };
+                    let (steer_text, steer_images) = match parsed {
+                        Ok(p) => p,
+                        Err(e) => {
+                            write_rpc_error(
+                                writer,
+                                Some(req_id),
+                                JSONRPC_INVALID_PARAMS,
+                                &format!("invalid steer prompt blocks: {e:#}"),
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+                    if (!steer_text.trim().is_empty() || !steer_images.is_empty())
+                        && sess.sessions.steer(
+                            session_id,
+                            build_user_message(&steer_text, &steer_images, None),
+                        )
+                    {
                         write_rpc_result(
                             writer,
                             req_id,

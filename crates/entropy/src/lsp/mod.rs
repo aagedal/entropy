@@ -294,6 +294,19 @@ struct FileStatFingerprint {
 }
 
 impl FileStatFingerprint {
+    fn in_memory(len: u64) -> Self {
+        Self {
+            mtime: None,
+            #[cfg(unix)]
+            ctime: (0, 0),
+            #[cfg(unix)]
+            dev_ino: (0, 0),
+            #[cfg(not(unix))]
+            ctime: None,
+            len,
+        }
+    }
+
     fn from_metadata(meta: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         let (ctime, dev_ino) = {
@@ -1028,6 +1041,15 @@ impl LspClient {
         path: &Path,
         notify_save: bool,
     ) -> anyhow::Result<(String, u64, bool)> {
+        self.sync_file_with_override(path, notify_save, None).await
+    }
+
+    async fn sync_file_with_override(
+        &self,
+        path: &Path,
+        notify_save: bool,
+        override_text: Option<&str>,
+    ) -> anyhow::Result<(String, u64, bool)> {
         let canonical = tokio::fs::canonicalize(path)
             .await
             .unwrap_or_else(|_| path.to_path_buf());
@@ -1102,55 +1124,72 @@ impl LspClient {
         let mut doc_state = doc_lock.lock().await;
         let prev_rev = self.revision_of(&uri);
 
-        let read_path = canonical.clone();
-        let (meta_stat, raw_bytes_opt) = {
-            let existing = *doc_state;
-            tokio::task::spawn_blocking(
-                move || -> anyhow::Result<(FileStatFingerprint, Option<Vec<u8>>)> {
-                    use std::io::Read as _;
-                    let file = crate::fs_util::open_regular_file_nonblocking(&read_path, false)
-                        .with_context(|| {
-                            format!(
-                                "refusing to sync non-regular or unreadable file to LSP: {}",
+        let (meta_stat, text_opt) = if let Some(in_mem) = override_text {
+            let len = in_mem.len() as u64;
+            if len > MAX_LSP_SYNC_FILE_BYTES {
+                bail!(
+                    "refusing to sync dirty buffer larger than {MAX_LSP_SYNC_FILE_BYTES} bytes to LSP ({len} bytes): {}",
+                    canonical.display()
+                );
+            }
+            (FileStatFingerprint::in_memory(len), Some(in_mem.to_string()))
+        } else {
+            let read_path = canonical.clone();
+            let (meta_stat, raw_bytes_opt) = {
+                let existing = *doc_state;
+                tokio::task::spawn_blocking(
+                    move || -> anyhow::Result<(FileStatFingerprint, Option<Vec<u8>>)> {
+                        use std::io::Read as _;
+                        let file = crate::fs_util::open_regular_file_nonblocking(&read_path, false)
+                            .with_context(|| {
+                                format!(
+                                    "refusing to sync non-regular or unreadable file to LSP: {}",
+                                    read_path.display()
+                                )
+                            })?;
+                        let meta = file.metadata()?;
+                        let meta_len = meta.len();
+                        if meta_len > MAX_LSP_SYNC_FILE_BYTES {
+                            bail!(
+                                "refusing to sync file larger than {MAX_LSP_SYNC_FILE_BYTES} bytes to LSP ({meta_len} bytes): {}",
                                 read_path.display()
-                            )
-                        })?;
-                    let meta = file.metadata()?;
-                    let meta_len = meta.len();
-                    if meta_len > MAX_LSP_SYNC_FILE_BYTES {
-                        bail!(
-                            "refusing to sync file larger than {MAX_LSP_SYNC_FILE_BYTES} bytes to LSP ({meta_len} bytes): {}",
-                            read_path.display()
-                        );
-                    }
-                    let stat = FileStatFingerprint::from_metadata(&meta);
-                    if !notify_save
-                        && let Some(ex) = existing
-                        && stat.can_skip_read(&ex.stat, SystemTime::now())
-                    {
-                        return Ok((stat, None));
-                    }
-                    let mut raw_bytes = Vec::with_capacity((meta_len as usize).min(64 * 1024));
-                    file.take(MAX_LSP_SYNC_FILE_BYTES + 1)
-                        .read_to_end(&mut raw_bytes)?;
-                    if raw_bytes.len() as u64 > MAX_LSP_SYNC_FILE_BYTES {
-                        bail!(
-                            "refusing to sync file larger than {MAX_LSP_SYNC_FILE_BYTES} bytes to LSP: {}",
-                            read_path.display()
-                        );
-                    }
-                    Ok((stat, Some(raw_bytes)))
-                },
-            )
-            .await
-            .context("LSP file read task failed")??
+                            );
+                        }
+                        let stat = FileStatFingerprint::from_metadata(&meta);
+                        if !notify_save
+                            && let Some(ex) = existing
+                            && stat.can_skip_read(&ex.stat, SystemTime::now())
+                        {
+                            return Ok((stat, None));
+                        }
+                        let mut raw_bytes = Vec::with_capacity((meta_len as usize).min(64 * 1024));
+                        file.take(MAX_LSP_SYNC_FILE_BYTES + 1)
+                            .read_to_end(&mut raw_bytes)?;
+                        if raw_bytes.len() as u64 > MAX_LSP_SYNC_FILE_BYTES {
+                            bail!(
+                                "refusing to sync file larger than {MAX_LSP_SYNC_FILE_BYTES} bytes to LSP ({} bytes): {}",
+                                raw_bytes.len(),
+                                read_path.display()
+                            );
+                        }
+                        Ok((stat, Some(raw_bytes)))
+                    },
+                )
+                .await
+                .context("LSP file read task failed")??
+            };
+            let text_opt = match raw_bytes_opt {
+                Some(raw_bytes) => Some(String::from_utf8(raw_bytes).with_context(|| {
+                    format!("LSP sync requires UTF-8 text: {}", canonical.display())
+                })?),
+                None => None,
+            };
+            (meta_stat, text_opt)
         };
 
-        let Some(raw_bytes) = raw_bytes_opt else {
+        let Some(text) = text_opt else {
             return Ok((uri, prev_rev, false));
         };
-        let text = String::from_utf8(raw_bytes)
-            .with_context(|| format!("LSP sync requires UTF-8 text: {}", canonical.display()))?;
         let cur_len = text.len() as u64;
         let cur_hash = fnv1a_64(text.as_bytes());
         let mut cur_stat = meta_stat;
@@ -1350,6 +1389,25 @@ pub struct LspManager {
     /// backoff if a server succeeds `initialize` and repeatedly crashes shortly afterward.
     spawn_history: Mutex<HashMap<String, (tokio::time::Instant, u32)>>,
     path_lookup_cache: std::sync::Mutex<HashMap<String, Option<PathBuf>>>,
+    /// Temporary per-path in-memory buffer overrides (e.g. unsaved ACP `HostFileSystem` buffers)
+    /// synced to LSP instead of stale on-disk files during an LSP query.
+    dirty_overrides: std::sync::Mutex<HashMap<PathBuf, Arc<String>>>,
+}
+
+/// RAII guard removing a temporary in-memory LSP buffer override when the query completes.
+pub struct LspDirtyBufferGuard<'a> {
+    manager: &'a LspManager,
+    key: PathBuf,
+}
+
+impl Drop for LspDirtyBufferGuard<'_> {
+    fn drop(&mut self) {
+        self.manager
+            .dirty_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
 }
 
 const BUILTIN_LSP_BINS: &[(&str, &str, &[&str], &[&str])] = &[
@@ -1401,7 +1459,29 @@ impl LspManager {
             unavailable: Mutex::new(HashMap::new()),
             spawn_history: Mutex::new(HashMap::new()),
             path_lookup_cache: std::sync::Mutex::new(HashMap::new()),
+            dirty_overrides: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Registers a scoped in-memory buffer override (e.g., an unsaved editor buffer from
+    /// [`crate::tools::HostFileSystem`]) so LSP queries on `path` sync the exact dirty buffer
+    /// instead of stale on-disk bytes. Automatically cleared when the returned guard drops.
+    pub fn scoped_buffer_override(&self, path: &Path, text: String) -> LspDirtyBufferGuard<'_> {
+        let key = lexical_normalize_path(path);
+        self.dirty_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), Arc::new(text));
+        LspDirtyBufferGuard { manager: self, key }
+    }
+
+    fn buffer_override(&self, path: &Path) -> Option<Arc<String>> {
+        let key = lexical_normalize_path(path);
+        self.dirty_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
     }
 
     pub fn with_wait(mut self, wait: Duration) -> Self {
@@ -1860,8 +1940,9 @@ impl LspManager {
             c = self.get_or_spawn(&server_name, &cfg) => c.ok_or_else(|| format!("LSP server `{server_name}` could not be started"))?,
             _ = wait_cancelled(&mut cancel_rx) => return Err("cancelled".into()),
         };
+        let override_text = self.buffer_override(path);
         let (uri, prev_rev, sent_update) = client
-            .sync_file(path, false)
+            .sync_file_with_override(path, false, override_text.as_deref().map(String::as_str))
             .await
             .map_err(|e| format!("failed to sync file to LSP: {e}"))?;
         Ok((client, uri, prev_rev, sent_update))
@@ -1920,71 +2001,76 @@ impl LspManager {
         &self,
         path_rules: &crate::path_rules::PathBoundaryRules,
     ) -> Option<String> {
-        let Ok(clients_guard) = self.clients.try_lock() else {
-            return None;
-        };
         let mut roots = vec![self.canonical_workspace_root.clone()];
         if let Some(raw) = &self.raw_workspace_root
             && raw != &self.canonical_workspace_root
         {
             roots.push(raw.clone());
         }
-        let mut collected: Vec<(String, LspDiagnostic)> = Vec::new();
-        for client in clients_guard.values() {
-            let encoding = client.position_encoding();
-            let Ok(diag_guard) = client.shared.diagnostics.lock() else {
-                continue;
+        // Snapshot raw diagnostics under the locks, then immediately drop both guards before any
+        // disk reads needed for UTF-8/UTF-32 column conversion so `publishDiagnostics` ingestion
+        // and other callers are never blocked by filesystem I/O.
+        let mut snapshots: Vec<(PathBuf, String, PositionEncoding, Vec<LspDiagnostic>)> =
+            Vec::new();
+        {
+            let Ok(clients_guard) = self.clients.try_lock() else {
+                return None;
             };
-            for (key, entry) in diag_guard.iter() {
-                let path = file_uri_to_path(key).unwrap_or_else(|| PathBuf::from(key));
-                let rel = display_rel_path_cached(
-                    &self.canonical_workspace_root,
-                    self.raw_workspace_root.as_deref(),
-                    &path,
-                );
-                if !path_rules.hidden_paths.is_empty()
-                    && (path_rules.is_hidden(&path, &roots)
-                        || path_rules
-                            .hidden_paths
-                            .iter()
-                            .any(|r| crate::path_rules::path_matches_rule(&rel, r)))
-                {
+            for client in clients_guard.values() {
+                let encoding = client.position_encoding();
+                let Ok(diag_guard) = client.shared.diagnostics.lock() else {
                     continue;
-                }
-                let mut file_diags: Vec<LspDiagnostic> = entry
-                    .items
-                    .iter()
-                    .filter(|d| d.severity <= 2)
-                    .cloned()
-                    .collect();
-                if encoding != PositionEncoding::Utf16
-                    && !file_diags.is_empty()
-                    && !is_foreign_unc_path(&path, &self.canonical_workspace_root)
-                    && let Ok(text) = crate::fs_util::read_bounded_utf8(
+                };
+                for (key, entry) in diag_guard.iter() {
+                    let path = file_uri_to_path(key).unwrap_or_else(|| PathBuf::from(key));
+                    let rel = display_rel_path_cached(
+                        &self.canonical_workspace_root,
+                        self.raw_workspace_root.as_deref(),
                         &path,
-                        MAX_LSP_SYNC_FILE_BYTES as usize,
-                        true,
-                    )
-                {
-                    let lines: Vec<&str> = text
-                        .split('\n')
-                        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                    );
+                    if !path_rules.hidden_paths.is_empty()
+                        && (path_rules.is_hidden(&path, &roots)
+                            || path_rules
+                                .hidden_paths
+                                .iter()
+                                .any(|r| crate::path_rules::path_matches_rule(&rel, r)))
+                    {
+                        continue;
+                    }
+                    let file_diags: Vec<LspDiagnostic> = entry
+                        .items
+                        .iter()
+                        .filter(|d| d.severity <= 2)
+                        .cloned()
                         .collect();
-                    for diag in &mut file_diags {
-                        let line_0 = diag.line.saturating_sub(1) as usize;
-                        if let Some(&line_str) = lines.get(line_0) {
-                            diag.col = encoding_col_to_utf16(
-                                line_str,
-                                diag.col.saturating_sub(1),
-                                encoding,
-                            )
-                            .saturating_add(1);
-                        }
+                    if !file_diags.is_empty() {
+                        snapshots.push((path, rel, encoding, file_diags));
                     }
                 }
-                for diag in file_diags {
-                    collected.push((rel.clone(), diag));
+            }
+        }
+        let mut collected: Vec<(String, LspDiagnostic)> = Vec::new();
+        for (path, rel, encoding, mut file_diags) in snapshots {
+            if encoding != PositionEncoding::Utf16
+                && !is_foreign_unc_path(&path, &self.canonical_workspace_root)
+                && let Ok(text) =
+                    crate::fs_util::read_bounded_utf8(&path, MAX_LSP_SYNC_FILE_BYTES as usize, true)
+            {
+                let lines: Vec<&str> = text
+                    .split('\n')
+                    .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                    .collect();
+                for diag in &mut file_diags {
+                    let line_0 = diag.line.saturating_sub(1) as usize;
+                    if let Some(&line_str) = lines.get(line_0) {
+                        diag.col =
+                            encoding_col_to_utf16(line_str, diag.col.saturating_sub(1), encoding)
+                                .saturating_add(1);
+                    }
                 }
+            }
+            for diag in file_diags {
+                collected.push((rel.clone(), diag));
             }
         }
         format_lsp_diagnostics(&mut collected)

@@ -120,6 +120,13 @@ impl StreamCursor {
         }
     }
 
+    fn sync_to(&mut self, text: &str) {
+        self.reset();
+        if !text.is_empty() {
+            self.record_emitted(text);
+        }
+    }
+
     /// Computes the unemitted suffix of `final_text` for a finalized assistant `Message`.
     fn unemitted_tail_for_final<'a>(&self, final_text: &'a str) -> &'a str {
         if final_text.is_empty() {
@@ -320,22 +327,54 @@ impl EventSink for AcpEventSink {
                     return;
                 }
                 let mut cur = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
-                if !cur.reasoning.is_monotonic_extension(&reasoning) {
-                    cur.reasoning.reset();
-                }
-                if reasoning.len() > cur.reasoning.sent_bytes {
-                    let chunk = &reasoning[cur.reasoning.sent_bytes..];
-                    if try_emit_text_chunk(&self.writer, &self.session_id, "agent_thought_chunk", chunk) {
-                        cur.reasoning.record_emitted(chunk);
+                if cur.reasoning.is_monotonic_extension(&reasoning) {
+                    if reasoning.len() > cur.reasoning.sent_bytes {
+                        let chunk = &reasoning[cur.reasoning.sent_bytes..];
+                        if try_emit_text_chunk(
+                            &self.writer,
+                            &self.session_id,
+                            "agent_thought_chunk",
+                            chunk,
+                        ) {
+                            cur.reasoning.record_emitted(chunk);
+                        }
+                    }
+                } else {
+                    let chunk = cur.reasoning.unemitted_tail_for_final(&reasoning);
+                    if !chunk.is_empty()
+                        && try_emit_text_chunk(
+                            &self.writer,
+                            &self.session_id,
+                            "agent_thought_chunk",
+                            chunk,
+                        )
+                    {
+                        cur.reasoning.sync_to(&reasoning);
                     }
                 }
-                if !cur.content.is_monotonic_extension(&content) {
-                    cur.content.reset();
-                }
-                if content.len() > cur.content.sent_bytes {
-                    let chunk = &content[cur.content.sent_bytes..];
-                    if try_emit_text_chunk(&self.writer, &self.session_id, "agent_message_chunk", chunk) {
-                        cur.content.record_emitted(chunk);
+                if cur.content.is_monotonic_extension(&content) {
+                    if content.len() > cur.content.sent_bytes {
+                        let chunk = &content[cur.content.sent_bytes..];
+                        if try_emit_text_chunk(
+                            &self.writer,
+                            &self.session_id,
+                            "agent_message_chunk",
+                            chunk,
+                        ) {
+                            cur.content.record_emitted(chunk);
+                        }
+                    }
+                } else {
+                    let chunk = cur.content.unemitted_tail_for_final(&content);
+                    if !chunk.is_empty()
+                        && try_emit_text_chunk(
+                            &self.writer,
+                            &self.session_id,
+                            "agent_message_chunk",
+                            chunk,
+                        )
+                    {
+                        cur.content.sync_to(&content);
                     }
                 }
             }
@@ -480,18 +519,27 @@ impl EventSink for AcpEventSink {
             } => {
                 let req_id = self.next_client_req_id.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = oneshot::channel();
-                self.pending_client_reqs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
+                {
+                    let mut guard = self
+                        .pending_client_reqs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let now = Instant::now();
+                    guard.retain(|_, req| {
+                        req.tx.is_some()
+                            || now.saturating_duration_since(req.created_at)
+                                < super::host::CANCELLED_HOOK_TTL
+                    });
+                    guard.insert(
                         req_id,
                         PendingClientRequest {
                             session_id: self.session_id.clone(),
                             tx: Some(tx),
                             on_cancelled_result: None,
-                            created_at: Instant::now(),
+                            created_at: now,
                         },
                     );
+                }
 
                 let raw_input: Value =
                     serde_json::from_str(&arguments).unwrap_or_else(|_| json!({ "raw": arguments }));

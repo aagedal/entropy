@@ -3842,6 +3842,7 @@ impl AppState {
         if self.busy {
             self.sessions.stop(&self.chat.id);
         }
+        self.sessions.cancel_all_subagents_for_chat(&self.chat.id);
         self.chat = Chat::new(&self.project_id);
         self.reset_transient_session_state(true, true);
         self.emitted_message_count = 0;
@@ -5784,6 +5785,7 @@ impl AppState {
                 if self.busy {
                     self.sessions.stop(&self.chat.id);
                 }
+                self.sessions.cancel_all_subagents_for_chat(&self.chat.id);
                 self.active_turn_id = self.active_turn_id.wrapping_add(1);
                 self.compact_seq = self.compact_seq.wrapping_add(1);
                 self.chat = loaded;

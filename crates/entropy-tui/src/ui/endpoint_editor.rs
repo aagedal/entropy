@@ -19,7 +19,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 use unicode_segmentation::UnicodeSegmentation as _;
-use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+use unicode_width::UnicodeWidthStr as _;
 
 use super::format::{sanitize_terminal_text, truncate_display};
 use super::{
@@ -1279,13 +1279,13 @@ fn tail_fit(s: &str, max_width: usize) -> String {
     let budget = max_width.saturating_sub(1);
     let mut rev = Vec::new();
     let mut w = 0usize;
-    for ch in s.chars().rev() {
-        let cw = ch.width().unwrap_or(0);
-        if w + cw > budget {
+    for g in s.graphemes(true).rev() {
+        let gw = g.width();
+        if w + gw > budget {
             break;
         }
-        w += cw;
-        rev.push(ch);
+        w += gw;
+        rev.push(g);
     }
     rev.reverse();
     let tail: String = rev.into_iter().collect();

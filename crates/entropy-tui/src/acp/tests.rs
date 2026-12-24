@@ -3177,3 +3177,67 @@ async fn acp_stale_prompt_finished_after_close_and_reopen_does_not_clobber_activ
     srv.abort();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn acp_sink_non_monotonic_delta_does_not_duplicate_streamed_text() {
+    use entropy::{EventSink as _, HarnessEvent};
+    let out_buf: Arc<std::sync::Mutex<Vec<u8>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (closed_tx, _closed_rx) = watch::channel(false);
+    let (writer, _writer_closed, writer_task) = AsyncFrameWriter::spawn(
+        Box::new(SharedBuffer(out_buf.clone())),
+        64,
+        closed_tx,
+    );
+    let sessions = Arc::new(SessionManager::new());
+    let pending: PendingClientRequests = Arc::new(Mutex::new(HashMap::new()));
+    let next_id = Arc::new(AtomicU64::new(1));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (sink, flusher) = AcpEventSink::new(
+        "sess_nonmono".into(),
+        PathBuf::from("."),
+        writer.clone(),
+        sessions,
+        pending,
+        next_id,
+        cancelled,
+    );
+
+    // 1. Stream monotonic text, then shrink (e.g. visible_stream_prefix strips trailing `<tool_call`).
+    sink.emit(HarnessEvent::Delta {
+        chat: "sess_nonmono".into(),
+        content: "Hello world <tool".into(),
+        reasoning: "Step 1 <think".into(),
+    });
+    sink.emit(HarnessEvent::Delta {
+        chat: "sess_nonmono".into(),
+        content: "Hello world ".into(),
+        reasoning: "Step 1 ".into(),
+    });
+    // 2. Finalize message with the trimmed text — must not re-emit "Hello world ".
+    sink.emit(HarnessEvent::Message {
+        chat: "sess_nonmono".into(),
+        message: json!({
+            "role": "assistant",
+            "content": "Hello world ",
+            "reasoning": "Step 1 "
+        }),
+    });
+    drop(sink);
+    let _ = flusher.await;
+    drop(writer);
+    let _ = writer_task.await;
+
+    let frames = read_emitted_json(&out_buf);
+    let msg_text: String = frames
+        .iter()
+        .filter(|f| f["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .filter_map(|f| f["params"]["update"]["content"]["text"].as_str())
+        .collect();
+    let thought_text: String = frames
+        .iter()
+        .filter(|f| f["params"]["update"]["sessionUpdate"] == "agent_thought_chunk")
+        .filter_map(|f| f["params"]["update"]["content"]["text"].as_str())
+        .collect();
+    assert_eq!(msg_text, "Hello world <tool", "must not duplicate text on non-monotonic delta");
+    assert_eq!(thought_text, "Step 1 <think", "must not duplicate reasoning on non-monotonic delta");
+}

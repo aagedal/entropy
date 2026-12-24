@@ -4331,18 +4331,19 @@ fn draw_provider_api_key_prompt(
         let clean = sanitize_terminal_text(&prompt.input);
         if clean.width() > field_budget {
             let tail_budget = field_budget.saturating_sub(1);
-            let mut rev_chars = Vec::new();
+            let mut rev_graphemes = Vec::new();
             let mut w = 0usize;
-            for ch in clean.chars().rev() {
-                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                if w + cw > tail_budget {
+            for g in unicode_segmentation::UnicodeSegmentation::graphemes(clean.as_str(), true).rev()
+            {
+                let gw = unicode_width::UnicodeWidthStr::width(g);
+                if w + gw > tail_budget {
                     break;
                 }
-                w += cw;
-                rev_chars.push(ch);
+                w += gw;
+                rev_graphemes.push(g);
             }
-            rev_chars.reverse();
-            let tail: String = rev_chars.into_iter().collect();
+            rev_graphemes.reverse();
+            let tail: String = rev_graphemes.into_iter().collect();
             Some(format!("…{tail}"))
         } else {
             Some(clean)
