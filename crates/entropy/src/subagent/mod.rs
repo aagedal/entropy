@@ -1577,17 +1577,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                         .max(1);
                     calibrator.adjust(step_est_prompt).saturating_add(out_est)
                 },
-                |u| {
-                    let cached = u.cached_tokens.min(u.prompt_tokens);
-                    let uncached = u.prompt_tokens.saturating_sub(cached);
-                    let weighted_prompt = uncached.saturating_add(cached / 10);
-                    let weighted = weighted_prompt.saturating_add(u.completion_tokens);
-                    if weighted > 0 {
-                        weighted
-                    } else {
-                        u.total_tokens
-                    }
-                },
+                |u| weighted_budget_tokens(&u),
             );
             est_cumulative_tokens = est_cumulative_tokens.saturating_add(step_tokens);
 
@@ -1887,10 +1877,17 @@ async fn run_subagent_loop_with_capabilities_inner(
                     .subagent_max_concurrency
                     .max(1);
                 let nested_sem = Arc::new(tokio::sync::Semaphore::new(nested_concurrency));
+                let parallel_nested_count = (reply
+                    .calls
+                    .iter()
+                    .filter(|c| c.name == "subagent")
+                    .count() as u64)
+                    .max(1);
                 let futs = reply.calls.iter().map(|sub_call| {
                     let ws_ref = &workspace;
                     let masker_ref = &secret_masker;
                     let cancel_rx = tool_cancel_rx.clone();
+                    let parent_cancel_rx = parent_cancel.clone();
                     let sub_cancel_rx = subagent_cancel.clone();
                     let wt_path = worktree_ws_path.clone();
                     let caps_ref = &caps;
@@ -1927,17 +1924,24 @@ async fn run_subagent_loop_with_capabilities_inner(
                                     let remaining_dur = deadline.map(|dl| {
                                         dl.saturating_duration_since(tokio::time::Instant::now())
                                     });
+                                    let remaining_parent_tokens = sub_budget
+                                        .max_tokens
+                                        .map(|cap| cap.saturating_sub(est_cumulative_tokens));
                                     let child_budget = SubagentBudget {
-                                        max_steps: child_req
-                                            .max_steps
-                                            .map(|s| s.clamp(1, max_steps_ceiling))
-                                            .unwrap_or(max_steps_ceiling),
-                                        max_tokens: sub_budget.max_tokens.map(|t| (t / 2).max(1)),
-                                        max_duration: sub_budget.max_duration.map(|d| {
-                                            let half = d / 2;
-                                            remaining_dur.map_or(half, |rem| half.min(rem))
-                                        }),
-                                    };
+        max_steps: child_req
+            .max_steps
+            .map(|s| s.clamp(1, max_steps_ceiling))
+            .unwrap_or(max_steps_ceiling),
+        max_tokens: sub_budget.max_tokens.map(|t| {
+            let rem = remaining_parent_tokens.unwrap_or(t);
+            let fair_share = rem / parallel_nested_count;
+            fair_share.min(t / 2).max(1)
+        }),
+        max_duration: sub_budget.max_duration.map(|d| {
+            let half = d / 2;
+            remaining_dur.map_or(half, |rem| half.min(rem))
+        }),
+    };
                                     let child_folders_storage: Vec<WorkspaceFolder>;
                                     let child_folders: &[WorkspaceFolder] =
                                         if let Some(p) = wt_path {
@@ -2002,7 +2006,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                                             endpoint,
                                             model_label,
                                             &child_req,
-                                            cancel_rx,
+                                            parent_cancel_rx,
                                             effective_child_cancel,
                                             observer,
                                             persistence,
@@ -2057,8 +2061,8 @@ async fn run_subagent_loop_with_capabilities_inner(
                                 // budget, but only fold into `run_usage` when there is no
                                 // shared `observer` (otherwise the child already emitted its own
                                 // `Usage`/`Completed` events and folding would double-count cost).
-                                est_cumulative_tokens =
-                                    est_cumulative_tokens.saturating_add(u.total_tokens);
+                                est_cumulative_tokens = est_cumulative_tokens
+                                    .saturating_add(weighted_budget_tokens(&u));
                                 if observer.is_none() {
                                     has_run_usage = true;
                                     run_usage.prompt_tokens =
@@ -2185,12 +2189,18 @@ async fn run_subagent_loop_with_capabilities_inner(
                                 let remaining_dur = deadline.map(|dl| {
                                     dl.saturating_duration_since(tokio::time::Instant::now())
                                 });
+                                let remaining_parent_tokens = sub_budget
+                                    .max_tokens
+                                    .map(|cap| cap.saturating_sub(est_cumulative_tokens));
                                 let child_budget = SubagentBudget {
                                     max_steps: child_req
                                         .max_steps
                                         .map(|s| s.clamp(1, max_steps_ceiling))
                                         .unwrap_or(max_steps_ceiling),
-                                    max_tokens: sub_budget.max_tokens.map(|t| (t / 2).max(1)),
+                                    max_tokens: sub_budget.max_tokens.map(|t| {
+                                        let rem = remaining_parent_tokens.unwrap_or(t);
+                                        rem.min(t / 2).max(1)
+                                    }),
                                     max_duration: sub_budget.max_duration.map(|d| {
                                         let half = d / 2;
                                         remaining_dur.map_or(half, |rem| half.min(rem))
@@ -2260,7 +2270,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                                         endpoint,
                                         model_label,
                                         &child_req,
-                                        tool_cancel_rx.clone(),
+                                        parent_cancel.clone(),
                                         effective_child_cancel,
                                         observer,
                                         persistence,
@@ -2281,8 +2291,9 @@ async fn run_subagent_loop_with_capabilities_inner(
                                 {
                                     ToolWaitOutcome::Completed((r, child_usage)) => {
                                         if let Some(u) = child_usage {
-                                            est_cumulative_tokens = est_cumulative_tokens
-                                                .saturating_add(u.total_tokens);
+                                            let weighted = weighted_budget_tokens(&u);
+                                            est_cumulative_tokens =
+                                                est_cumulative_tokens.saturating_add(weighted);
                                             if observer.is_none() {
                                                 has_run_usage = true;
                                                 run_usage.prompt_tokens = run_usage
@@ -2960,6 +2971,18 @@ fn emit_step_finished_from_msg(
             preview: display_out.chars().take(600).collect(),
             full_output: display_out.into_owned(),
         });
+    }
+}
+
+fn weighted_budget_tokens(u: &TokenUsage) -> u64 {
+    let cached = u.cached_tokens.min(u.prompt_tokens);
+    let uncached = u.prompt_tokens.saturating_sub(cached);
+    let weighted_prompt = uncached.saturating_add(cached / 10);
+    let weighted = weighted_prompt.saturating_add(u.completion_tokens);
+    if weighted > 0 {
+        weighted
+    } else {
+        u.total_tokens
     }
 }
 

@@ -12,9 +12,7 @@ use serde::Serialize;
 
 use crate::config::{EntropyConfig, WorkspaceTrustStatus};
 use crate::hooks::{detect_post_edit_check, resolve_post_edit_check_with_trust};
-use crate::prompt::{MAX_MEMORY_CHARS, load_global_memory, load_project_memory, parse_memory_notes};
-
-const MAX_AUDIT_FILE_BYTES: u64 = 256 * 1024;
+use crate::prompt::{MAX_MEMORY_CHARS, load_global_memory, parse_memory_notes};
 
 /// Severity level for a single `/doctor` finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -128,12 +126,6 @@ fn approx_tokens(text: &str) -> u64 {
     (text.chars().count() as u64).div_ceil(4)
 }
 
-fn read_regular_text_bounded(path: &Path) -> Option<String> {
-    let text = crate::fs_util::read_bounded_utf8(path, MAX_AUDIT_FILE_BYTES as usize, true).ok()?;
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
 fn count_emphatic_prompt_lines(text: &str) -> usize {
     const MARKERS: &[&str] = &[
         "IMPORTANT",
@@ -229,55 +221,104 @@ pub fn audit_workspace(
     let mut instruction_texts: Vec<(String, String)> = Vec::new();
 
     let workspace_trusted = matches!(trust, WorkspaceTrustStatus::Trusted { .. });
-    // Mirror `prompt::build_breakdown` precedence: load the first found root instruction file
-    // (`AGENTS.md` or `CLAUDE.md`) rather than double-counting both, plus trusted overrides.
-    for rel in ["AGENTS.md", "CLAUDE.md"] {
-        let p = workspace_root.join(rel);
-        if let Some(text) = read_regular_text_bounded(&p) {
-            sources.push(AuditSourceSummary {
-                label: rel.to_string(),
-                approx_tokens: approx_tokens(&text),
-                chars: text.chars().count(),
-            });
-            instruction_texts.push((rel.to_string(), text));
-            break;
-        }
-    }
+    let path_rules = config.permissions.path_boundary_rules();
+    let ws_roots = [workspace_root.to_path_buf()];
+    let hidden_filter = (!path_rules.hidden_paths.is_empty()).then_some((&path_rules, ws_roots.as_slice()));
+
+    // Mirror `prompt::build_breakdown` precedence:
+    // 1. If trusted `.entropy/SYSTEM.md` (or `.pi/SYSTEM.md`) exists, it overrides the entire
+    //    system prompt and skips `AGENTS.md`, `APPEND_SYSTEM.md`, and `MEMORY.md`.
+    // 2. Always use symlink-safe containment (`read_contained_no_symlink_file`) and respect
+    //    `hidden_paths` + `MAX_INSTRUCTIONS` (8,000 chars) clipping so token counts match reality.
+    let mut has_system_override = false;
     if workspace_trusted {
-        for group in [
-            [".entropy/SYSTEM.md", ".pi/SYSTEM.md"],
-            [".entropy/APPEND_SYSTEM.md", ".pi/APPEND_SYSTEM.md"],
-        ] {
-            for rel in group {
-                let p = workspace_root.join(rel);
-                if let Some(text) = read_regular_text_bounded(&p) {
+        for rel in [".entropy/SYSTEM.md", ".pi/SYSTEM.md"] {
+            let p = workspace_root.join(rel);
+            if let Some(raw) = crate::prompt::read_contained_no_symlink_file(
+                workspace_root,
+                &p,
+                hidden_filter,
+            ) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let clipped = crate::tools::clip(trimmed, 16_000);
                     sources.push(AuditSourceSummary {
                         label: rel.to_string(),
-                        approx_tokens: approx_tokens(&text),
-                        chars: text.chars().count(),
+                        approx_tokens: approx_tokens(&clipped),
+                        chars: clipped.chars().count(),
                     });
-                    instruction_texts.push((rel.to_string(), text));
+                    instruction_texts.push((rel.to_string(), trimmed.to_string()));
+                    has_system_override = true;
                     break;
                 }
             }
         }
     }
 
-    let global_mem = load_global_memory();
-    if let Some(ref mem) = global_mem {
-        sources.push(AuditSourceSummary {
-            label: "~/.config/entropy/MEMORY.md".into(),
-            approx_tokens: approx_tokens(mem),
-            chars: mem.chars().count(),
-        });
-    }
-    let project_mem = load_project_memory(workspace_root);
-    if let Some(ref mem) = project_mem {
-        sources.push(AuditSourceSummary {
-            label: ".entropy/MEMORY.md".into(),
-            approx_tokens: approx_tokens(mem),
-            chars: mem.chars().count(),
-        });
+    let mut global_mem: Option<String> = None;
+    let mut project_mem: Option<String> = None;
+
+    if !has_system_override {
+        for rel in ["AGENTS.md", "CLAUDE.md"] {
+            let p = workspace_root.join(rel);
+            if let Some(raw) = crate::prompt::read_contained_no_symlink_file(
+                workspace_root,
+                &p,
+                hidden_filter,
+            ) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let clipped = crate::tools::clip(trimmed, 8_000);
+                    sources.push(AuditSourceSummary {
+                        label: rel.to_string(),
+                        approx_tokens: approx_tokens(&clipped),
+                        chars: clipped.chars().count(),
+                    });
+                    instruction_texts.push((rel.to_string(), trimmed.to_string()));
+                    break;
+                }
+            }
+        }
+        if workspace_trusted {
+            for rel in [".entropy/APPEND_SYSTEM.md", ".pi/APPEND_SYSTEM.md"] {
+                let p = workspace_root.join(rel);
+                if let Some(raw) = crate::prompt::read_contained_no_symlink_file(
+                    workspace_root,
+                    &p,
+                    hidden_filter,
+                ) {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        let clipped = crate::tools::clip(trimmed, 8_000);
+                        sources.push(AuditSourceSummary {
+                            label: rel.to_string(),
+                            approx_tokens: approx_tokens(&clipped),
+                            chars: clipped.chars().count(),
+                        });
+                        instruction_texts.push((rel.to_string(), trimmed.to_string()));
+                        break;
+                    }
+                }
+            }
+        }
+
+        global_mem = load_global_memory();
+        if let Some(ref mem) = global_mem {
+            sources.push(AuditSourceSummary {
+                label: "~/.config/entropy/MEMORY.md".into(),
+                approx_tokens: approx_tokens(mem),
+                chars: mem.chars().count(),
+            });
+        }
+        project_mem =
+            crate::prompt::load_project_memory_with_rules(workspace_root, &path_rules, &ws_roots);
+        if let Some(ref mem) = project_mem {
+            sources.push(AuditSourceSummary {
+                label: ".entropy/MEMORY.md".into(),
+                approx_tokens: approx_tokens(mem),
+                chars: mem.chars().count(),
+            });
+        }
     }
 
     let total_instruction_tokens: u64 = sources.iter().map(|s| s.approx_tokens).sum();

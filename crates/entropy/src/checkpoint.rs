@@ -377,8 +377,72 @@ fn hardened_git_cmd(repo_root: &Path) -> std::process::Command {
     .env("GIT_TERMINAL_PROMPT", "0")
     .env("GIT_CONFIG_NOSYSTEM", "1")
     .env("GIT_ATTR_NOSYSTEM", "1")
+    .env_remove("OSC7577_TOKEN")
     .stdin(std::process::Stdio::null());
+    crate::secrets::strip_provider_env(&mut cmd, &[]);
     cmd
+}
+
+const CHECKPOINT_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const GIT_FILTER_INSPECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Runs a synchronous git command with a hard wall-clock timeout, draining stdout and stderr
+/// concurrently so large outputs never deadlock and killing the child on timeout.
+fn run_git_cmd_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr {
+            let _ = s.take(256 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("git command timed out after {}s", timeout.as_secs()),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    };
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
 }
 
 /// Discovers any configured `filter.<name>.{clean,smudge,process,required}` or
@@ -391,35 +455,33 @@ fn hardened_git_cmd(repo_root: &Path) -> std::process::Command {
 /// `-c`.
 pub(crate) fn collect_git_filter_override_args(repo_root: &Path) -> anyhow::Result<Vec<String>> {
     use std::collections::BTreeSet;
-    use std::process::Stdio;
 
     #[cfg(windows)]
     let dev_null = "NUL";
     #[cfg(not(windows))]
     let dev_null = "/dev/null";
 
-    let out = std::process::Command::new("git")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            &format!("core.hooksPath={dev_null}"),
-            "config",
-            "--null",
-            "--name-only",
-            "--get-regexp",
-            r"^(filter\..*\.(clean|smudge|process|required)|merge\..*\.driver)$",
-        ])
-        .current_dir(crate::fs_util::strip_windows_verbatim_prefix(
-            repo_root.to_path_buf(),
-        ))
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_ATTR_NOSYSTEM", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()?;
+    let mut cmd = std::process::Command::new("git");
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        &format!("core.hooksPath={dev_null}"),
+        "config",
+        "--null",
+        "--name-only",
+        "--get-regexp",
+        r"^(filter\..*\.(clean|smudge|process|required)|merge\..*\.driver)$",
+    ])
+    .current_dir(crate::fs_util::strip_windows_verbatim_prefix(
+        repo_root.to_path_buf(),
+    ))
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env("GIT_ATTR_NOSYSTEM", "1")
+    .env_remove("OSC7577_TOKEN");
+    crate::secrets::strip_provider_env(&mut cmd, &[]);
+    let out = run_git_cmd_with_timeout(&mut cmd, GIT_FILTER_INSPECT_TIMEOUT)?;
 
     match out.status.code() {
         Some(1) => return Ok(Vec::new()),
@@ -549,18 +611,13 @@ fn is_unsafe_git_snapshot_dir_with(
 }
 
 fn git_root_matching_workspace(workspace_root: &Path) -> Option<PathBuf> {
-    use std::process::Stdio;
-
     if is_unsafe_git_snapshot_dir(workspace_root) {
         return None;
     }
 
-    let out = hardened_git_cmd(workspace_root)
-        .args(["rev-parse", "--show-toplevel"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut rev_cmd = hardened_git_cmd(workspace_root);
+    rev_cmd.args(["rev-parse", "--show-toplevel"]);
+    let out = run_git_cmd_with_timeout(&mut rev_cmd, GIT_FILTER_INSPECT_TIMEOUT).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -635,8 +692,6 @@ impl Drop for PrivateTempIndex {
 /// files) using an isolated temporary `GIT_INDEX_FILE` so the repository's real `.git/index` is
 /// never modified. Returns `None` outside a Git repo or if `git` fails.
 pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
-    use std::process::Stdio;
-
     if is_unsafe_git_snapshot_dir(repo_root) {
         return None;
     }
@@ -649,19 +704,16 @@ pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
     // Confirm `repo_root` is STILL the exact git work-tree root (blocking mid-turn `core.worktree`
     // tampering in `.git/config` from staging files outside `repo_root`, e.g. `$HOME`) and resolve
     // the real index path so we can seed `tmp_index` with its existing stat-cache entries.
-    let probe = hardened_git_cmd_with_overrides(repo_root, &filter_args)
-        .args([
-            "rev-parse",
-            "--is-inside-work-tree",
-            "--show-toplevel",
-            "--git-dir",
-            "--git-path",
-            "index",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut probe_cmd = hardened_git_cmd_with_overrides(repo_root, &filter_args);
+    probe_cmd.args([
+        "rev-parse",
+        "--is-inside-work-tree",
+        "--show-toplevel",
+        "--git-dir",
+        "--git-path",
+        "index",
+    ]);
+    let probe = run_git_cmd_with_timeout(&mut probe_cmd, CHECKPOINT_GIT_TIMEOUT).ok()?;
     if !probe.status.success() {
         return None;
     }
@@ -715,26 +767,22 @@ pub fn capture_git_tree_snapshot(repo_root: &Path) -> Option<String> {
     // Stage the entire working tree into the temporary index file without line-ending translation
     // or clean/process filters so Windows `core.autocrlf=true` never corrupts bytes and custom
     // repo-local `[filter "<name>"]` commands can never execute.
-    let add = hardened_git_cmd_with_overrides(repo_root, &filter_args)
+    let mut add_cmd = hardened_git_cmd_with_overrides(repo_root, &filter_args);
+    add_cmd
         .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "add", "-A"])
-        .env("GIT_INDEX_FILE", tmp_index)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()?;
-    if !add.success() {
+        .env("GIT_INDEX_FILE", tmp_index);
+    let add = run_git_cmd_with_timeout(&mut add_cmd, CHECKPOINT_GIT_TIMEOUT).ok()?;
+    if !add.status.success() {
         return None;
     }
 
     // `git write-tree` may also re-invoke clean/process filters for racy-git index entries, so it
     // must receive the same custom filter overrides.
-    let write_tree = hardened_git_cmd_with_overrides(repo_root, &filter_args)
+    let mut write_tree_cmd = hardened_git_cmd_with_overrides(repo_root, &filter_args);
+    write_tree_cmd
         .args(["write-tree"])
-        .env("GIT_INDEX_FILE", tmp_index)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .env("GIT_INDEX_FILE", tmp_index);
+    let write_tree = run_git_cmd_with_timeout(&mut write_tree_cmd, CHECKPOINT_GIT_TIMEOUT).ok()?;
     if !write_tree.status.success() {
         return None;
     }
@@ -760,8 +808,6 @@ pub fn diff_git_trees(
     from_tree: &str,
     to_tree: Option<&str>,
 ) -> anyhow::Result<String> {
-    use std::process::Stdio;
-
     validate_git_tree_oid(from_tree)?;
     let target = match to_tree {
         Some(t) => {
@@ -772,24 +818,22 @@ pub fn diff_git_trees(
             .ok_or_else(|| anyhow::anyhow!("unable to snapshot current git working tree"))?,
     };
     let filter_args = collect_git_filter_override_args(repo_root)?;
-    let out = hardened_git_cmd_with_overrides(repo_root, &filter_args)
-        .args([
-            "-c",
-            "diff.noprefix=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "diff-tree",
-            "-p",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            from_tree,
-            &target,
-            "--",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()?;
+    let mut diff_cmd = hardened_git_cmd_with_overrides(repo_root, &filter_args);
+    diff_cmd.args([
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "diff-tree",
+        "-p",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        from_tree,
+        &target,
+        "--",
+    ]);
+    let out = run_git_cmd_with_timeout(&mut diff_cmd, CHECKPOINT_GIT_TIMEOUT)?;
     if !out.status.success() {
         anyhow::bail!(
             "git diff-tree failed: {}",
@@ -828,19 +872,17 @@ fn restore_git_tree_snapshot_with_current(
     };
 
     // Compute exact changed/added/deleted paths between `tree_oid` and `current_tree`.
-    let diff = hardened_git_cmd_with_overrides(repo_root, &filter_args)
-        .args([
-            "diff-tree",
-            "-r",
-            "--no-renames",
-            "--name-status",
-            "-z",
-            tree_oid,
-            &current_tree,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()?;
+    let mut diff_cmd = hardened_git_cmd_with_overrides(repo_root, &filter_args);
+    diff_cmd.args([
+        "diff-tree",
+        "-r",
+        "--no-renames",
+        "--name-status",
+        "-z",
+        tree_oid,
+        &current_tree,
+    ]);
+    let diff = run_git_cmd_with_timeout(&mut diff_cmd, CHECKPOINT_GIT_TIMEOUT)?;
     if !diff.status.success() {
         anyhow::bail!(
             "git diff-tree failed: {}",
@@ -890,12 +932,11 @@ fn restore_git_tree_snapshot_with_current(
     // Load `tree_oid` into the temporary index BEFORE deleting any newly added files so an invalid
     // or GC'd tree OID aborts cleanly without permanently removing working-tree files.
     if !to_restore_rel.is_empty() {
-        let rt = hardened_git_cmd_with_overrides(repo_root, &filter_args)
+        let mut rt_cmd = hardened_git_cmd_with_overrides(repo_root, &filter_args);
+        rt_cmd
             .args(["read-tree", tree_oid])
-            .env("GIT_INDEX_FILE", tmp_index)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()?;
+            .env("GIT_INDEX_FILE", tmp_index);
+        let rt = run_git_cmd_with_timeout(&mut rt_cmd, CHECKPOINT_GIT_TIMEOUT)?;
         if !rt.status.success() {
             anyhow::bail!(
                 "git read-tree failed: {}",

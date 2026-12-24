@@ -192,7 +192,8 @@ pub use tools::{
     HARD_WEB_FETCH_MAX_CHARS, HEADLESS_IDLE_BACKGROUND_SECS, HostFileSystem, Kind,
     LocalShellRunner, OutputCallback, PathMapper, PersistentShellRunner, PostEditChecker,
     ReplayPolicy, SearchHit, ToolProvider, WebFetchProvider, WebSearchProvider, Workspace,
-    WorkspaceFolder, clean_ansi_and_cr, clip, clip_inline, compact_command_output,
+    WorkspaceFolder, clean_ansi_and_cr, cleanup_offloaded_outputs, clip, clip_inline,
+    compact_command_output,
     html_to_markdown, inline_output_cap, is_blocked_ip, kind, offload_if_large, replay_policy,
     run_process, run_process_streaming, subagent_inline_output_cap,
 };

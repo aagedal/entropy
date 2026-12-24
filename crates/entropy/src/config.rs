@@ -1697,6 +1697,146 @@ pub struct LoadedConfig {
     pub warnings: Vec<String>,
 }
 
+/// Known top-level keys accepted in `config.toml` (kept in sync with `docs/config.schema.json`).
+const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
+    "$schema",
+    "profile",
+    "provider",
+    "wire",
+    "base_url",
+    "api_key",
+    "api_key_env",
+    "model",
+    "context_window",
+    "reasoning_effort",
+    "first_step_effort",
+    "reasoning_summary",
+    "cache_warming",
+    "stream_idle_timeout_secs",
+    "temperature",
+    "top_p",
+    "persistent_shell",
+    "minimal_context",
+    "resource_meter",
+    "max_bash_timeout_secs",
+    "idle_background_secs",
+    "foreground_background_secs",
+    "edit_mode",
+    "modes",
+    "oracle",
+    "compaction",
+    "approvals",
+    "permissions",
+    "sandbox",
+    "sandbox_writable_paths",
+    "show_thinking",
+    "expand_tools",
+    "theme",
+    "max_conversation_width",
+    "macos_option_shortcuts",
+    "auto_update_check",
+    "image_auto_resize",
+    "image_max_dimension",
+    "auto_load_skills",
+    "git_checkpoints",
+    "post_edit_check",
+    "post_edit_check_timeout_secs",
+    "done_check",
+    "web_fetch",
+    "web_search",
+    "profiles",
+    "mcp",
+    "lsp",
+    "tools",
+    "hooks",
+    "subagent",
+    "extra_body",
+    "headers",
+];
+
+fn validate_config_warnings(
+    raw_toml: &str,
+    cfg: &EntropyConfig,
+    source_label: &str,
+    warnings: &mut Vec<String>,
+) {
+    if let Ok(table) = toml::from_str::<toml::Table>(raw_toml) {
+        for key in table.keys() {
+            if !KNOWN_TOP_LEVEL_CONFIG_KEYS.contains(&key.as_str()) {
+                warnings.push(format!(
+                    "Unknown config key `{key}` in {source_label} (ignored)."
+                ));
+            }
+        }
+    }
+    if let Some(raw) = cfg.approvals.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && cfg.approval_policy().is_none()
+    {
+        warnings.push(format!(
+            "Unrecognized `approvals = \"{raw}\"` in {source_label} (expected \"commands\", \"everything\", or \"never\"; falling back to default)."
+        ));
+    }
+    if let Some(raw) = cfg.sandbox.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && cfg.sandbox_mode().is_none()
+    {
+        warnings.push(format!(
+            "Unrecognized `sandbox = \"{raw}\"` in {source_label} (expected \"off\", \"workspace\", or \"workspace-net\"; OS sandbox disabled)."
+        ));
+    }
+    if cfg.post_edit_check_timeout_secs == Some(0) {
+        warnings.push(format!(
+            "`post_edit_check_timeout_secs = 0` in {source_label} is below minimum 1s; clamping to 1s."
+        ));
+    }
+    if cfg.oracle.tool_enabled == Some(true) {
+        warnings.push(format!(
+            "`[oracle].tool_enabled = true` in {source_label} is not yet wired for autonomous sub-agent escalation; use `/oracle` instead."
+        ));
+    }
+    if let Some(prof) = cfg
+        .oracle
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !cfg.profiles.contains_key(prof)
+        && find_provider_preset(prof).is_none()
+    {
+        warnings.push(format!(
+            "`[oracle].profile = \"{prof}\"` in {source_label} does not match any `[profiles.*]` or built-in provider preset."
+        ));
+    }
+    for (srv_name, srv) in &cfg.mcp {
+        if let Some(oauth) = srv.oauth.as_ref()
+            && let Some(flow) = oauth.flow.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !matches!(
+                flow.to_ascii_lowercase().as_str(),
+                "client_credentials" | "authorization_code" | "pkce"
+            )
+        {
+            warnings.push(format!(
+                "Unrecognized `[mcp.{srv_name}.oauth].flow = \"{flow}\"` in {source_label}."
+            ));
+        }
+    }
+}
+
+impl EntropyConfig {
+    /// Returns the effective `post_edit_check` timeout, clamped to at least 1 second.
+    pub fn effective_post_edit_check_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.post_edit_check_timeout_secs.unwrap_or(15).max(1))
+    }
+}
+
+/// Lower-level helper: reads and parses a config file while returning its raw TOML text for validation.
+fn load_config_file_with_raw(path: &Path) -> anyhow::Result<(EntropyConfig, String)> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let cfg: EntropyConfig =
+        toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    Ok((cfg, raw))
+}
+
 impl EntropyConfig {
     /// Returns the default global config path (`~/.config/entropy/config.toml`).
     pub fn global_path() -> Option<PathBuf> {
@@ -2295,8 +2435,11 @@ impl EntropyConfig {
     ) -> LoadedConfig {
         let mut warnings: Vec<String> = Vec::new();
         let global = match global_path {
-            Some(p) if p.exists() => match Self::load_file(p) {
-                Ok(cfg) => cfg,
+            Some(p) if p.exists() => match load_config_file_with_raw(p) {
+                Ok((cfg, raw)) => {
+                    validate_config_warnings(&raw, &cfg, &p.display().to_string(), &mut warnings);
+                    cfg
+                }
                 Err(err) => {
                     tracing::warn!(
                         path = %p.display(),
@@ -2327,6 +2470,12 @@ impl EntropyConfig {
                     let raw_str = String::from_utf8_lossy(&raw_bytes);
                     match toml::from_str::<Self>(&raw_str) {
                         Ok(proj) => {
+                            validate_config_warnings(
+                                &raw_str,
+                                &proj,
+                                &proj_path.display().to_string(),
+                                &mut warnings,
+                            );
                             let split = proj.split_safe_and_sensitive();
                             if !split.has_sensitive() {
                                 // Always merge the vetted `split.safe` subset so empty/whitespace
@@ -2979,66 +3128,7 @@ impl EntropyConfig {
             resolved.reasoning_effort = Some(effort);
         }
 
-        let switched_base = resolved.base_url.is_some();
-        let (completions_url, resolved_wire) = if let Some(base) = resolved.base_url {
-            let target_url = resolved.raw_endpoint_url.as_deref().unwrap_or(&base);
-            let wire = resolved.wire.unwrap_or_else(|| {
-                WireProtocol::explicit_from_endpoint_url(target_url)
-                    .or_else(|| find_provider_by_url(target_url).map(|p| p.wire))
-                    .unwrap_or(WireProtocol::OpenAiCompletions)
-            });
-            (endpoint_url(target_url, wire), Some(wire))
-        } else if let Some(wire) = resolved.wire {
-            (endpoint_url(&parent.completions_url, wire), Some(wire))
-        } else {
-            (parent.completions_url.clone(), None)
-        };
-
-        let api_key = if (switched_base && completions_url != parent.completions_url)
-            || resolved.api_key_env.is_some()
-        {
-            resolved.api_key.unwrap_or_default()
-        } else {
-            resolved.api_key.unwrap_or_else(|| parent.api_key.clone())
-        };
-
-        let model_changed = resolved
-            .model
-            .as_deref()
-            .is_some_and(|m| m != parent.model);
-        let model = resolved.model.unwrap_or_else(|| parent.model.clone());
-        let context_window = resolved
-            .context_window
-            .or_else(|| {
-                (model_changed || switched_base)
-                    .then(|| infer_context_window(&model))
-                    .flatten()
-            })
-            .unwrap_or(parent.context_window);
-        let reasoning_effort = resolved
-            .reasoning_effort
-            .unwrap_or(parent.reasoning_effort);
-
-        Some(ModelEndpoint {
-            completions_url,
-            api_key,
-            model,
-            context_window,
-            reasoning_effort,
-            first_step_effort: resolved.first_step_effort,
-            reasoning_summary: resolved.reasoning_summary.unwrap_or(parent.reasoning_summary),
-            wire: resolved_wire.or_else(|| (!switched_base).then(|| parent.wire_protocol())),
-            stream_idle_timeout_secs: resolved
-                .stream_idle_timeout_secs
-                .or(parent.stream_idle_timeout_secs),
-            request_overrides: if !switched_base {
-                let mut merged = parent.request_overrides.clone();
-                merged.merge_from(&resolved.request_overrides);
-                merged
-            } else {
-                resolved.request_overrides
-            },
-        })
+        Some(Self::finalize_resolved_endpoint(resolved, parent))
     }
 
     /// Resolves a named `[profiles.<name>]` (or built-in provider preset) into a concrete
@@ -3073,66 +3163,7 @@ impl EntropyConfig {
             resolved.reasoning_effort = Some(effort);
         }
 
-        let switched_base = resolved.base_url.is_some();
-        let (completions_url, resolved_wire) = if let Some(base) = resolved.base_url {
-            let target_url = resolved.raw_endpoint_url.as_deref().unwrap_or(&base);
-            let wire = resolved.wire.unwrap_or_else(|| {
-                WireProtocol::explicit_from_endpoint_url(target_url)
-                    .or_else(|| find_provider_by_url(target_url).map(|p| p.wire))
-                    .unwrap_or(WireProtocol::OpenAiCompletions)
-            });
-            (endpoint_url(target_url, wire), Some(wire))
-        } else if let Some(wire) = resolved.wire {
-            (endpoint_url(&parent.completions_url, wire), Some(wire))
-        } else {
-            (parent.completions_url.clone(), None)
-        };
-
-        let api_key = if (switched_base && completions_url != parent.completions_url)
-            || resolved.api_key_env.is_some()
-        {
-            resolved.api_key.unwrap_or_default()
-        } else {
-            resolved.api_key.unwrap_or_else(|| parent.api_key.clone())
-        };
-
-        let model_changed = resolved
-            .model
-            .as_deref()
-            .is_some_and(|m| m != parent.model);
-        let model = resolved.model.unwrap_or_else(|| parent.model.clone());
-        let context_window = resolved
-            .context_window
-            .or_else(|| {
-                (model_changed || switched_base)
-                    .then(|| infer_context_window(&model))
-                    .flatten()
-            })
-            .unwrap_or(parent.context_window);
-        let reasoning_effort = resolved
-            .reasoning_effort
-            .unwrap_or(parent.reasoning_effort);
-
-        Some(ModelEndpoint {
-            completions_url,
-            api_key,
-            model,
-            context_window,
-            reasoning_effort,
-            first_step_effort: resolved.first_step_effort,
-            reasoning_summary: resolved.reasoning_summary.unwrap_or(parent.reasoning_summary),
-            wire: resolved_wire.or_else(|| (!switched_base).then(|| parent.wire_protocol())),
-            stream_idle_timeout_secs: resolved
-                .stream_idle_timeout_secs
-                .or(parent.stream_idle_timeout_secs),
-            request_overrides: if !switched_base {
-                let mut merged = parent.request_overrides.clone();
-                merged.merge_from(&resolved.request_overrides);
-                merged
-            } else {
-                resolved.request_overrides
-            },
-        })
+        Some(Self::finalize_resolved_endpoint(resolved, parent))
     }
 
     /// Resolves the `[oracle]` advisor endpoint if configured, defaulting reasoning effort to
@@ -3153,7 +3184,101 @@ impl EntropyConfig {
         )
     }
 
-    /// Inserts or replaces `[profiles.<name>]` in this config.
+/// Assembles a [`ModelEndpoint`] from a partially specified [`ResolvedEndpointConfig`] and a
+/// fallback `parent` endpoint.
+///
+/// When switching to a different base URL (`switched_base && completions_url != parent.completions_url`),
+/// never leak `parent.model` or `parent.context_window` inferred from `parent.model` onto the
+/// unrelated endpoint.
+fn finalize_resolved_endpoint(
+    resolved: ResolvedEndpointConfig,
+    parent: &ModelEndpoint,
+) -> ModelEndpoint {
+    let switched_base = resolved.base_url.is_some();
+    let (completions_url, resolved_wire) = if let Some(base) = resolved.base_url {
+        let target_url = resolved.raw_endpoint_url.as_deref().unwrap_or(&base);
+        let wire = resolved.wire.unwrap_or_else(|| {
+            WireProtocol::explicit_from_endpoint_url(target_url)
+                .or_else(|| find_provider_by_url(target_url).map(|p| p.wire))
+                .unwrap_or(WireProtocol::OpenAiCompletions)
+        });
+        (endpoint_url(target_url, wire), Some(wire))
+    } else if let Some(wire) = resolved.wire {
+        (endpoint_url(&parent.completions_url, wire), Some(wire))
+    } else {
+        (parent.completions_url.clone(), None)
+    };
+
+    let different_endpoint = switched_base && completions_url != parent.completions_url;
+    let api_key = if different_endpoint || resolved.api_key_env.is_some() {
+        resolved.api_key.unwrap_or_default()
+    } else {
+        resolved.api_key.unwrap_or_else(|| parent.api_key.clone())
+    };
+
+    let model_explicit = resolved.model.is_some();
+    let model_changed = resolved
+        .model
+        .as_deref()
+        .is_some_and(|m| m != parent.model);
+    let model = if different_endpoint {
+        resolved.model.unwrap_or_default()
+    } else {
+        resolved.model.unwrap_or_else(|| parent.model.clone())
+    };
+    let context_window = resolved
+        .context_window
+        .or_else(|| {
+            if different_endpoint {
+                if model_explicit {
+                    infer_context_window(&model)
+                } else {
+                    Some(if crate::models::is_local_url(&completions_url) {
+                        32_768
+                    } else {
+                        128_000
+                    })
+                }
+            } else {
+                model_changed
+                    .then(|| infer_context_window(&model))
+                    .flatten()
+            }
+        })
+        .unwrap_or_else(|| {
+            if different_endpoint && crate::models::is_local_url(&completions_url) {
+                32_768
+            } else {
+                parent.context_window
+            }
+        });
+    let reasoning_effort = resolved
+        .reasoning_effort
+        .unwrap_or(parent.reasoning_effort);
+
+    ModelEndpoint {
+        completions_url,
+        api_key,
+        model,
+        context_window,
+        reasoning_effort,
+        first_step_effort: resolved.first_step_effort,
+        reasoning_summary: resolved.reasoning_summary.unwrap_or(parent.reasoning_summary),
+        wire: resolved_wire.or_else(|| (!switched_base).then(|| parent.wire_protocol())),
+        stream_idle_timeout_secs: resolved
+            .stream_idle_timeout_secs
+            .or(parent.stream_idle_timeout_secs),
+        request_overrides: if !switched_base {
+            let mut merged = parent.request_overrides.clone();
+            merged.merge_from(&resolved.request_overrides);
+            merged
+        } else {
+            resolved.request_overrides
+        },
+    }
+}
+
+/// Inserts or replaces `[profiles.<name>]` in this config.
     pub fn upsert_profile(&mut self, name: String, profile: ProfileConfig) {
         self.profiles.insert(name, profile);
     }
@@ -5039,5 +5164,74 @@ base_url = "https://other.example.com/v1"
             sub.api_key.is_empty(),
             "switching subagent base_url must clear profile api_key"
         );
+        assert!(
+            sub.model.is_empty(),
+            "switching subagent base_url without an explicit model must not leak parent.model: {}",
+            sub.model
+        );
+    }
+
+    #[test]
+    fn config_validation_warns_on_unknown_keys_invalid_sandbox_and_matches_json_schema() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-cfg-validate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let global_path = dir.join("config.toml");
+        std::fs::write(
+            &global_path,
+            r#"
+sandbox = "workspaces"
+approvals = "bogus_policy"
+post_edit_check_timeout_secs = 0
+unknown_typo_key = true
+"#,
+        )
+        .unwrap();
+        let loaded = EntropyConfig::load_from_paths(Some(&global_path), None, None, false);
+        assert!(
+            loaded.warnings.iter().any(|w| w.contains("unknown_typo_key")),
+            "expected unknown key warning: {:?}",
+            loaded.warnings
+        );
+        assert!(
+            loaded.warnings.iter().any(|w| w.contains("sandbox = \"workspaces\"")),
+            "expected invalid sandbox warning: {:?}",
+            loaded.warnings
+        );
+        assert!(
+            loaded.warnings.iter().any(|w| w.contains("approvals = \"bogus_policy\"")),
+            "expected invalid approvals warning: {:?}",
+            loaded.warnings
+        );
+        assert_eq!(
+            loaded.config.effective_post_edit_check_timeout(),
+            std::time::Duration::from_secs(1)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Verify top-level schema parity with docs/config.schema.json.
+        let schema_str = include_str!("../../../docs/config.schema.json");
+        let schema: Value = serde_json::from_str(schema_str).expect("valid config.schema.json");
+        let schema_props = schema["properties"]
+            .as_object()
+            .expect("schema top-level properties");
+        for key in schema_props.keys() {
+            assert!(
+                KNOWN_TOP_LEVEL_CONFIG_KEYS.contains(&key.as_str()),
+                "docs/config.schema.json key `{key}` missing from KNOWN_TOP_LEVEL_CONFIG_KEYS"
+            );
+        }
+        for &key in KNOWN_TOP_LEVEL_CONFIG_KEYS {
+            if key == "$schema" {
+                continue;
+            }
+            assert!(
+                schema_props.contains_key(key),
+                "KNOWN_TOP_LEVEL_CONFIG_KEYS entry `{key}` missing from docs/config.schema.json"
+            );
+        }
     }
 }
