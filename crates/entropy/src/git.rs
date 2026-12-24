@@ -2228,7 +2228,7 @@ pub async fn collect_review_diff_with_rules(
         ReviewTarget::Uncommitted => {
             let diff_out = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", "--"], dir, Duration::from_secs(15)).await?;
             let (stat, diff) = if diff_out.status.success() {
-                let st = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--stat", "--no-color", "HEAD", "--"], dir, Duration::from_secs(10))
+                let st = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--stat=10000,10000", "--no-color", "HEAD", "--"], dir, Duration::from_secs(10))
                     .await
                     .ok()
                     .filter(|o| o.status.success())
@@ -2255,8 +2255,8 @@ pub async fn collect_review_diff_with_rules(
                 }
                 let mut stat_parts = Vec::new();
                 for args in [
-                    &["diff", "--no-ext-diff", "--no-textconv", "--stat", "--no-color", "--"][..],
-                    &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--stat", "--no-color", "--"][..],
+                    &["diff", "--no-ext-diff", "--no-textconv", "--stat=10000,10000", "--no-color", "--"][..],
+                    &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--stat=10000,10000", "--no-color", "--"][..],
                 ] {
                     if let Ok(o) = run_cmd("git", args, dir, Duration::from_secs(10)).await
                         && o.status.success()
@@ -2285,7 +2285,7 @@ pub async fn collect_review_diff_with_rules(
             if diff.trim().is_empty() {
                 bail!("No staged changes to review. Stage files first or run `/review` for all uncommitted changes.");
             }
-            let stat = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--stat", "--no-color", "--"], dir, Duration::from_secs(10))
+            let stat = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--stat=10000,10000", "--no-color", "--"], dir, Duration::from_secs(10))
                 .await
                 .ok()
                 .filter(|o| o.status.success())
@@ -2309,7 +2309,7 @@ pub async fn collect_review_diff_with_rules(
             if diff.trim().is_empty() {
                 bail!("No changes to review for `{used_range}`.");
             }
-            let stat = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--stat", "--no-color", &used_range, "--"], dir, Duration::from_secs(10))
+            let stat = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--stat=10000,10000", "--no-color", &used_range, "--"], dir, Duration::from_secs(10))
                 .await
                 .ok()
                 .filter(|o| o.status.success())
@@ -2873,7 +2873,7 @@ async fn branch_summary(root: &Path) -> (Vec<String>, String) {
             .collect()
     };
     let stat = if let Some(b) = base {
-        run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--stat", &format!("{b}...HEAD"), "--"], root, Duration::from_secs(5))
+        run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--stat=10000,10000", &format!("{b}...HEAD"), "--"], root, Duration::from_secs(5))
             .await
             .ok()
             .filter(|o| o.status.success())
@@ -3524,32 +3524,56 @@ pub async fn apply_prepared_patch(
         let idx_for_snap = index_path.clone();
         let rels = validated_rels.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            const MAX_THREE_WAY_SNAP_FILE_BYTES: usize = 32 * 1024 * 1024;
+            const MAX_THREE_WAY_SNAP_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+            let mut index_lock_existed_before = false;
             let index_snap = match idx_for_snap.as_ref() {
-                Some(p) => match std::fs::read(p) {
-                    Ok(bytes) => Some((p.clone(), IndexSnap::Present(bytes))),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        Some((p.clone(), IndexSnap::Missing))
+                Some(p) => {
+                    let mut lock_os = p.as_os_str().to_os_string();
+                    lock_os.push(".lock");
+                    index_lock_existed_before = std::fs::symlink_metadata(&lock_os).is_ok();
+                    match crate::fs_util::read_bounded_bytes(
+                        p,
+                        MAX_THREE_WAY_SNAP_FILE_BYTES,
+                        true,
+                    ) {
+                        Ok(bytes) => Some((p.clone(), IndexSnap::Present(bytes))),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            Some((p.clone(), IndexSnap::Missing))
+                        }
+                        Err(e) => {
+                            bail!(
+                                "cannot snapshot git index `{}` before 3-way apply: {e}",
+                                p.display()
+                            );
+                        }
                     }
-                    Err(e) => {
-                        bail!(
-                            "cannot snapshot git index `{}` before 3-way apply: {e}",
-                            p.display()
-                        );
-                    }
-                },
+                }
                 None => None,
             };
+            let mut total_snap_bytes = index_snap
+                .as_ref()
+                .map_or(0usize, |(_, s)| match s {
+                    IndexSnap::Present(b) => b.len(),
+                    IndexSnap::Missing => 0,
+                });
             let mut file_snaps: Vec<(PathBuf, FileSnap)> = Vec::with_capacity(rels.len());
             for rel in rels {
                 let target = base_for_snap.join(&rel);
                 match std::fs::symlink_metadata(&target) {
                     Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
-                        let bytes = std::fs::read(&target).with_context(|| {
-                            format!(
-                                "cannot snapshot `{}` before 3-way apply",
-                                target.display()
-                            )
-                        })?;
+                        let remaining =
+                            MAX_THREE_WAY_SNAP_TOTAL_BYTES.saturating_sub(total_snap_bytes);
+                        let cap = remaining.min(MAX_THREE_WAY_SNAP_FILE_BYTES);
+                        let bytes = crate::fs_util::read_bounded_bytes(&target, cap, true)
+                            .with_context(|| {
+                                format!(
+                                    "cannot snapshot `{}` before 3-way apply",
+                                    target.display()
+                                )
+                            })?;
+                        total_snap_bytes = total_snap_bytes.saturating_add(bytes.len());
                         file_snaps.push((
                             target,
                             FileSnap::Regular {
@@ -3575,7 +3599,12 @@ pub async fn apply_prepared_patch(
                     }
                 }
             }
-            Ok((base_for_snap, index_snap, file_snaps))
+            Ok((
+                base_for_snap,
+                index_snap,
+                file_snaps,
+                index_lock_existed_before,
+            ))
         })
         .await
         .context("3-way apply rollback snapshot task panicked")??
@@ -3585,6 +3614,7 @@ pub async fn apply_prepared_patch(
         base_for_restore: PathBuf,
         idx_snap: Option<(PathBuf, IndexSnap)>,
         file_snaps: Vec<(PathBuf, FileSnap)>,
+        index_lock_existed_before: bool,
     }
 
     fn restore_three_way_rollback_sync(
@@ -3635,11 +3665,16 @@ pub async fn apply_prepared_patch(
             }
         }
         if let Some((idx_p, snap)) = data.idx_snap {
-            if remove_index_lock {
+            // Never remove a `.git/index.lock` that already existed before we invoked
+            // `git apply --3way` (it belongs to another concurrent git process).
+            if remove_index_lock && !data.index_lock_existed_before {
                 let mut lock_os = idx_p.as_os_str().to_os_string();
                 lock_os.push(".lock");
                 let lock_path = PathBuf::from(lock_os);
                 let _ = std::fs::remove_file(&lock_path);
+            }
+            if data.index_lock_existed_before {
+                return errs;
             }
             match snap {
                 IndexSnap::Present(bytes) => {
@@ -3666,9 +3701,15 @@ pub async fn apply_prepared_patch(
     impl Drop for ThreeWayRollbackGuard {
         fn drop(&mut self) {
             // If `apply_prepared_patch` is cancelled/dropped mid-`git apply --3way`, restore
-            // working-tree files and `.git/index` and clear any interrupted `.git/index.lock`.
+            // working-tree files and `.git/index` off the async executor thread.
             if let Some(data) = self.data.take() {
-                let _ = restore_three_way_rollback_sync(data, true);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(move || {
+                        let _ = restore_three_way_rollback_sync(data, true);
+                    });
+                } else {
+                    let _ = restore_three_way_rollback_sync(data, true);
+                }
             }
         }
     }
@@ -3678,6 +3719,7 @@ pub async fn apply_prepared_patch(
             base_for_restore: rollback_snapshot.0,
             idx_snap: rollback_snapshot.1,
             file_snaps: rollback_snapshot.2,
+            index_lock_existed_before: rollback_snapshot.3,
         }),
     };
 

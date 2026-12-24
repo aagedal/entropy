@@ -982,13 +982,32 @@ impl DoomLoopGuard {
     }
 }
 
+fn sort_json_value_keys(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map
+                .into_iter()
+                .map(|(k, v)| (k, sort_json_value_keys(v)))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut sorted = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                sorted.insert(k, v);
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(sort_json_value_keys).collect()),
+        other => other,
+    }
+}
+
 fn canonicalize_args(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "{}".to_string();
     }
     serde_json::from_str::<Value>(trimmed)
-        .map(|v| v.to_string())
+        .map(|v| sort_json_value_keys(v).to_string())
         .unwrap_or_else(|_| trimmed.to_string())
 }
 

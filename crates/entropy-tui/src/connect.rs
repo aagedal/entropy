@@ -1027,56 +1027,85 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
     // doesn't unexpectedly auto-connect without explicit selection). Prefer the first reachable
     // provider; if all exported keys fail discovery (e.g. expired key), surface the first failure
     // warning instead of masking it as a successful auto-connect.
-    let mut first_unreachable_cloud: Option<Connection> = None;
     let priority_ids = ["anthropic", "openai", "gemini", "openrouter"];
-    let cloud_presets = priority_ids
+    let cloud_candidates: Vec<(&'static entropy::ProviderPreset, &'static str, String)> = priority_ids
         .into_iter()
         .filter_map(entropy::find_provider_preset)
         .chain(
             entropy::BUILTIN_PROVIDERS
                 .iter()
                 .filter(|p| !p.is_local && p.id != "github-models" && !priority_ids.contains(&p.id)),
-        );
-    for preset in cloud_presets {
-        if let Some((env_var, key)) = preset.resolve_api_key_from_env() {
-            let mut conn = finalize_connection(
-                preset.base_url.to_string(),
-                key,
-                spec.model
-                    .clone()
-                    .or_else(|| preset.default_model.map(str::to_string)),
-                spec.context_window,
-                preset.label.to_string(),
-                spec.profile.clone(),
-                Some(preset.id.to_string()),
-                preset.wire,
-                spec.reasoning_effort.unwrap_or_default(),
-                spec.first_step_effort,
-                spec.reasoning_summary.unwrap_or_default(),
-                spec.cache_warming.unwrap_or_default(),
-                spec.stream_idle_timeout_secs,
-                RequestOverrides::default(),
-                BTreeMap::new(),
-                Some(env_var.to_string()),
-                Duration::from_secs(5),
-            )
-            .await;
-            conn.auto_detected = true;
-            if conn.reachable {
-                conn.startup_warning = Some(format!(
-                    "No local server found; auto-connected to {} via `{env_var}` (press {} to switch).",
-                    preset.label,
-                    crate::ui::ALT_P_LABEL,
-                ));
-                return conn;
-            }
-            if first_unreachable_cloud.is_none() {
-                first_unreachable_cloud = Some(conn);
+        )
+        .filter_map(|preset| {
+            preset
+                .resolve_api_key_from_env()
+                .map(|(env_var, key)| (preset, env_var, key))
+        })
+        .collect();
+    if !cloud_candidates.is_empty() {
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, (preset, env_var, key)) in cloud_candidates.into_iter().enumerate() {
+            let model = spec
+                .model
+                .clone()
+                .or_else(|| preset.default_model.map(str::to_string));
+            let context_window = spec.context_window;
+            let profile = spec.profile.clone();
+            let reasoning_effort = spec.reasoning_effort.unwrap_or_default();
+            let first_step_effort = spec.first_step_effort;
+            let reasoning_summary = spec.reasoning_summary.unwrap_or_default();
+            let cache_warming = spec.cache_warming.unwrap_or_default();
+            let stream_idle_timeout_secs = spec.stream_idle_timeout_secs;
+            join_set.spawn(async move {
+                let mut conn = finalize_connection(
+                    preset.base_url.to_string(),
+                    key,
+                    model,
+                    context_window,
+                    preset.label.to_string(),
+                    profile,
+                    Some(preset.id.to_string()),
+                    preset.wire,
+                    reasoning_effort,
+                    first_step_effort,
+                    reasoning_summary,
+                    cache_warming,
+                    stream_idle_timeout_secs,
+                    RequestOverrides::default(),
+                    BTreeMap::new(),
+                    Some(env_var.to_string()),
+                    Duration::from_secs(5),
+                )
+                .await;
+                conn.auto_detected = true;
+                if conn.reachable {
+                    conn.startup_warning = Some(format!(
+                        "No local server found; auto-connected to {} via `{env_var}` (press {} to switch).",
+                        preset.label,
+                        crate::ui::ALT_P_LABEL,
+                    ));
+                }
+                (idx, conn)
+            });
+        }
+        let total = join_set.len();
+        let mut settled: Vec<Option<Connection>> = (0..total).map(|_| None).collect();
+        let mut next_priority = 0usize;
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((idx, conn)) = res {
+                settled[idx] = Some(conn);
+                while next_priority < total && settled[next_priority].is_some() {
+                    if settled[next_priority].as_ref().is_some_and(|c| c.reachable) {
+                        join_set.abort_all();
+                        return settled[next_priority].take().unwrap();
+                    }
+                    next_priority += 1;
+                }
             }
         }
-    }
-    if let Some(conn) = first_unreachable_cloud {
-        return conn;
+        if let Some(conn) = settled.into_iter().flatten().next() {
+            return conn;
+        }
     }
 
     // Fallback: open cleanly even if no local server is running yet.

@@ -838,13 +838,14 @@ where
                     }
 
                     RpcCommand::Replay { after_seq } => {
-                        let events = event_log.since(after_seq);
+                        let (events, latest_seq, oldest_buffered_seq) =
+                            event_log.replay_since(after_seq);
                         write_ok(
                             &writer,
                             req_id,
                             json!({
-                                "latest_seq": event_log.latest_seq(),
-                                "oldest_buffered_seq": event_log.oldest_buffered_seq(),
+                                "latest_seq": latest_seq,
+                                "oldest_buffered_seq": oldest_buffered_seq,
                                 "events": events,
                             }),
                         )
@@ -1698,8 +1699,8 @@ where
                                 json!({
                                     "servers": mcp.live_statuses(),
                                     "tool_count": mcp.tool_count(),
-                                    "resource_count": mcp.resources().len(),
-                                    "prompt_count": mcp.prompts().len(),
+                                    "resource_count": mcp.resource_count(),
+                                    "prompt_count": mcp.prompt_count(),
                                 }),
                             )
                             .await;
@@ -1726,10 +1727,9 @@ where
                         let resources: Vec<_> = resolved
                             .as_ref()
                             .map(|m| {
-                                m.resources()
-                                    .iter()
+                                m.live_resources()
+                                    .into_iter()
                                     .filter(|r| filter.is_none_or(|f| r.server == f))
-                                    .cloned()
                                     .collect()
                             })
                             .unwrap_or_default();
@@ -1812,8 +1812,8 @@ where
                                 write_err(&writer, req_id, "no MCP servers connected").await;
                                 return;
                             };
-                            let matched: Vec<&str> = mcp
-                                .resources()
+                            let live_resources = mcp.live_resources();
+                            let matched: Vec<&str> = live_resources
                                 .iter()
                                 .filter(|r| r.uri == uri)
                                 .map(|r| r.server.as_str())
@@ -1857,10 +1857,9 @@ where
                         let prompts: Vec<_> = resolved
                             .as_ref()
                             .map(|m| {
-                                m.prompts()
-                                    .iter()
+                                m.live_prompts()
+                                    .into_iter()
                                     .filter(|p| filter.is_none_or(|f| p.server == f))
-                                    .cloned()
                                     .collect()
                             })
                             .unwrap_or_default();
@@ -1944,8 +1943,8 @@ where
                                 write_err(&writer, req_id, "no MCP servers connected").await;
                                 return;
                             };
-                            let matched: Vec<&str> = mcp
-                                .prompts()
+                            let live_prompts = mcp.live_prompts();
+                            let matched: Vec<&str> = live_prompts
                                 .iter()
                                 .filter(|p| p.name == name)
                                 .map(|p| p.server.as_str())
@@ -2352,28 +2351,28 @@ fn check_rpc_mcp_allowed_map(
     if allowed.is_empty() {
         return Err("MCP access is disabled by the active mode or sandbox".into());
     }
-    let target: Option<&str> =
+    let target: Option<String> =
         if let Some(s) = explicit_server.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s)
+            Some(s.to_string())
         } else {
             match matched_servers {
-                [only] => Some(*only),
+                [only] => Some((*only).to_string()),
                 [] => {
-                    let enabled: Vec<&str> = mcp
-                        .statuses()
+                    let live_statuses = mcp.live_statuses();
+                    let enabled: Vec<&str> = live_statuses
                         .iter()
                         .filter(|s| s.error.as_deref() != Some("disabled"))
                         .map(|s| s.name.as_str())
                         .collect();
                     match enabled.as_slice() {
-                        [only] => Some(*only),
+                        [only] => Some((*only).to_string()),
                         _ => None,
                     }
                 }
                 _ => None,
             }
         };
-    if let Some(srv) = target
+    if let Some(ref srv) = target
         && !allowed.contains_key(srv)
     {
         return Err(format!(

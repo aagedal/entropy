@@ -4504,7 +4504,7 @@ impl AppState {
         let bg_snaps = self
             .sessions
             .background_processes()
-            .snapshots(MAX_SIDEBAR_TAIL_BYTES);
+            .running_snapshots(MAX_SIDEBAR_TAIL_BYTES);
         let pending_call = self.pending_approval_tracked_call_id();
         let mut items = Vec::new();
         let base_bg_seq = self.bash_command_seq.saturating_add(1);

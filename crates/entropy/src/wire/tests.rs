@@ -5741,3 +5741,87 @@ async fn premature_clean_sse_eof_mid_tool_call_retries_instead_of_repairing() {
     );
     let _ = srv2.await;
 }
+
+#[test]
+fn gemini_schema_falls_back_to_parameters_json_schema_for_oneof_and_non_string_const() {
+    let tools = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "union_tool",
+                "description": "Accepts oneOf",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "value": {
+                            "oneOf": [
+                                { "type": "string" },
+                                { "type": "integer" }
+                            ]
+                        }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "const_tool",
+                "description": "Has integer const",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "version": { "type": "integer", "const": 2 }
+                    }
+                }
+            }
+        }),
+    ];
+    let body = build_gemini_request(
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &tools,
+        Some(2048),
+        None,
+    );
+    let decls = body["tools"][0]["functionDeclarations"].as_array().unwrap();
+    assert!(
+        decls[0].get("parametersJsonSchema").is_some() && decls[0].get("parameters").is_none(),
+        "oneOf tool must fall back to parametersJsonSchema: {}",
+        decls[0]
+    );
+    assert!(
+        decls[1].get("parametersJsonSchema").is_some() && decls[1].get("parameters").is_none(),
+        "non-string const tool must fall back to parametersJsonSchema: {}",
+        decls[1]
+    );
+}
+
+#[test]
+fn fill_missing_reasoning_content_ignores_hoisted_tool_image_user_message() {
+    let mut body = json!({
+        "model": "deepseek-reasoner",
+        "messages": [
+            { "role": "user", "content": "Inspect screenshot.png" },
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "read", "arguments": "{\"path\":\"screenshot.png\"}" }
+                }]
+            },
+            { "role": "tool", "tool_call_id": "call_1", "content": "[Image: screenshot.png]" },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "[Image(s) loaded by the preceding tool call(s)]" },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+                ]
+            }
+        ]
+    });
+    assert!(fill_missing_reasoning_content_in_body(&mut body, true));
+    assert_eq!(body["messages"][1]["reasoning_content"], json!(""));
+}

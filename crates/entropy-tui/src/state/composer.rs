@@ -133,6 +133,7 @@ impl Composer {
     }
 
     pub fn insert_char(&mut self, ch: char) {
+        self.snap_cursor_outside_paste_chip(false);
         let should_checkpoint = ch == '\n'
             || self.text.is_empty()
             || self.undo_stack.last().is_none_or(|prev| {
@@ -148,6 +149,7 @@ impl Composer {
     }
 
     pub fn insert_str(&mut self, s: &str) {
+        self.snap_cursor_outside_paste_chip(false);
         // Normalize CRLF/CR, expand tabs to spaces, and strip ANSI escape/control sequences so
         // pasted logs or tabbed code never corrupt composer wrapping or write raw escapes to TTY.
         let normalized = s
@@ -169,6 +171,7 @@ impl Composer {
     /// Inserts bracketed-paste text, collapsing large pastes (`>= 6` lines or `>= 500` chars) into
     /// a compact `[Pasted #N · M lines]` chip that expands transparently on submit or `Ctrl+G`.
     pub fn insert_paste(&mut self, s: &str) {
+        self.snap_cursor_outside_paste_chip(false);
         let normalized = s
             .replace("\r\n", "\n")
             .replace('\r', "\n")
@@ -292,6 +295,67 @@ impl Composer {
         None
     }
 
+    /// Finds the byte span `(start, end)` of any collapsed `[Pasted #...]` chip strictly
+    /// containing `pos` (`start < pos < end`).
+    fn paste_chip_strictly_containing(&self, pos: usize) -> Option<(usize, usize)> {
+        for (chip, _) in &self.pasted_blocks {
+            if chip.is_empty() {
+                continue;
+            }
+            let mut search_from = 0usize;
+            while let Some(rel) = self.text[search_from..].find(chip.as_str()) {
+                let start = search_from + rel;
+                let end = start + chip.len();
+                if pos > start && pos < end {
+                    return Some((start, end));
+                }
+                search_from = end;
+            }
+        }
+        None
+    }
+
+    /// Keeps `self.cursor` outside any collapsed `[Pasted #...]` chip so edits cannot corrupt
+    /// chip tokens and silently lose their pasted payload on submit.
+    fn snap_cursor_outside_paste_chip(&mut self, bias_left: bool) {
+        if let Some((start, end)) = self.paste_chip_strictly_containing(self.cursor) {
+            self.cursor = if bias_left { start } else { end };
+        }
+    }
+
+    /// Expands `[start, end)` so it never splits a collapsed `[Pasted #...]` chip in half.
+    fn expand_range_over_paste_chips(&self, mut start: usize, mut end: usize) -> (usize, usize) {
+        if self.pasted_blocks.is_empty() || start >= end {
+            return (start, end);
+        }
+        for (chip, _) in &self.pasted_blocks {
+            if chip.is_empty() {
+                continue;
+            }
+            let mut search_from = 0usize;
+            while let Some(rel) = self.text[search_from..].find(chip.as_str()) {
+                let c_start = search_from + rel;
+                let c_end = c_start + chip.len();
+                if start < c_end && end > c_start {
+                    start = start.min(c_start);
+                    end = end.max(c_end);
+                }
+                search_from = c_end;
+            }
+        }
+        (start, end)
+    }
+
+    /// Drops `pasted_blocks` entries whose chip tokens are no longer present in `self.text`.
+    fn prune_stale_paste_blocks(&mut self) {
+        if self.pasted_blocks.is_empty() {
+            return;
+        }
+        let text = &self.text;
+        self.pasted_blocks
+            .retain(|(chip, _)| !chip.is_empty() && text.contains(chip.as_str()));
+    }
+
     pub fn backspace(&mut self) {
         if self.cursor == 0 {
             return;
@@ -300,6 +364,7 @@ impl Composer {
             self.push_undo_snapshot();
             self.text.drain(start..end);
             self.cursor = start;
+            self.prune_stale_paste_blocks();
             self.history_idx = None;
             self.bump_text_gen();
             return;
@@ -326,6 +391,7 @@ impl Composer {
             self.push_undo_snapshot();
             self.text.drain(start..end);
             self.cursor = start;
+            self.prune_stale_paste_blocks();
             self.history_idx = None;
             self.bump_text_gen();
             return;
@@ -346,12 +412,14 @@ impl Composer {
     pub fn move_left(&mut self) {
         if self.cursor > 0 {
             self.cursor = prev_char_boundary(&self.text, self.cursor);
+            self.snap_cursor_outside_paste_chip(true);
         }
     }
 
     pub fn move_right(&mut self) {
         if self.cursor < self.text.len() {
             self.cursor = next_char_boundary(&self.text, self.cursor);
+            self.snap_cursor_outside_paste_chip(false);
         }
     }
 
@@ -380,6 +448,7 @@ impl Composer {
         let prev_line_start = self.text[..prev_line_end].rfind('\n').map_or(0, |i| i + 1);
         self.cursor = byte_offset_for_col(&self.text[prev_line_start..prev_line_end], target_col)
             + prev_line_start;
+        self.snap_cursor_outside_paste_chip(true);
         true
     }
 
@@ -398,6 +467,7 @@ impl Composer {
             .map_or(self.text.len(), |r| next_line_start + r);
         self.cursor = byte_offset_for_col(&self.text[next_line_start..next_line_end], target_col)
             + next_line_start;
+        self.snap_cursor_outside_paste_chip(false);
         true
     }
 
@@ -418,6 +488,7 @@ impl Composer {
             idx = p;
         }
         self.cursor = idx;
+        self.snap_cursor_outside_paste_chip(true);
     }
 
     pub fn move_word_right(&mut self) {
@@ -437,6 +508,7 @@ impl Composer {
             idx = n;
         }
         self.cursor = idx;
+        self.snap_cursor_outside_paste_chip(false);
     }
 
     pub fn kill_to_end(&mut self) {
@@ -450,7 +522,10 @@ impl Composer {
             Some(rel) => self.cursor + rel,
             None => self.text.len(),
         };
-        self.text.drain(self.cursor..end);
+        let (start, end) = self.expand_range_over_paste_chips(self.cursor, end);
+        self.text.drain(start..end);
+        self.cursor = start;
+        self.prune_stale_paste_blocks();
         self.history_idx = None;
         self.bump_text_gen();
     }
@@ -467,8 +542,10 @@ impl Composer {
             Some(idx) => idx + 1,
             None => 0,
         };
-        self.text.drain(start..self.cursor);
+        let (start, end) = self.expand_range_over_paste_chips(start, self.cursor);
+        self.text.drain(start..end);
         self.cursor = start;
+        self.prune_stale_paste_blocks();
         self.history_idx = None;
         self.bump_text_gen();
     }
@@ -493,8 +570,10 @@ impl Composer {
             }
             idx = p;
         }
-        self.text.drain(idx..self.cursor);
-        self.cursor = idx;
+        let (start, end) = self.expand_range_over_paste_chips(idx, self.cursor);
+        self.text.drain(start..end);
+        self.cursor = start;
+        self.prune_stale_paste_blocks();
         self.history_idx = None;
         self.bump_text_gen();
     }
@@ -519,7 +598,10 @@ impl Composer {
             }
             idx = n;
         }
-        self.text.drain(self.cursor..idx);
+        let (start, end) = self.expand_range_over_paste_chips(self.cursor, idx);
+        self.text.drain(start..end);
+        self.cursor = start;
+        self.prune_stale_paste_blocks();
         self.history_idx = None;
         self.bump_text_gen();
     }
@@ -842,6 +924,7 @@ impl Composer {
             pos = prev_char_boundary(&self.text, prev.end);
         }
         self.cursor = pos;
+        self.snap_cursor_outside_paste_chip(true);
         true
     }
 
@@ -865,6 +948,7 @@ impl Composer {
             pos = prev_char_boundary(&self.text, next.end);
         }
         self.cursor = pos;
+        self.snap_cursor_outside_paste_chip(false);
         true
     }
 }

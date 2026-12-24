@@ -271,16 +271,15 @@ impl AcpHostFileSystem {
     }
 }
 
-fn path_is_inside_cwd(cwd: &Path, target: &Path) -> bool {
-    let Ok(ws_canon) = std::fs::canonicalize(cwd) else {
-        return false;
-    };
-    let resolved = if target.is_absolute() {
+fn resolve_path_inside_cwd(cwd: &Path, target: &Path) -> Option<PathBuf> {
+    let ws_canon = std::fs::canonicalize(cwd).ok()?;
+    let candidate = if target.is_absolute() {
         target.to_path_buf()
     } else {
         cwd.join(target)
     };
-    entropy::resolve_real_path(&resolved).is_some_and(|p| p.starts_with(&ws_canon))
+    let resolved = entropy::resolve_real_path(&candidate)?;
+    resolved.starts_with(&ws_canon).then_some(resolved)
 }
 
 impl HostFileSystem for AcpHostFileSystem {
@@ -289,12 +288,15 @@ impl HostFileSystem for AcpHostFileSystem {
         path: &Path,
     ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>> {
         let path_buf = path.to_path_buf();
-        let path_str = path.display().to_string();
         Box::pin(async move {
             // Fall back to local disk for allowed files outside the workspace (e.g. global SKILL.md).
-            if !self.read_enabled || !path_is_inside_cwd(&self.cwd, &path_buf) {
+            if !self.read_enabled {
                 return Ok(None);
             }
+            let Some(resolved) = resolve_path_inside_cwd(&self.cwd, &path_buf) else {
+                return Ok(None);
+            };
+            let path_str = resolved.display().to_string();
             let res = self
                 .bridge
                 .request(
@@ -327,16 +329,19 @@ impl HostFileSystem for AcpHostFileSystem {
         content: &str,
     ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
         let path_buf = path.to_path_buf();
-        let path_str = path.display().to_string();
         let body = content.to_string();
         Box::pin(async move {
             if self.bridge.is_closed() || *self.cancel.borrow() {
                 return Err("cancelled".into());
             }
             // Fall back to local disk for allowed paths outside the workspace cwd (matching read_text_file).
-            if !self.write_enabled || !path_is_inside_cwd(&self.cwd, &path_buf) {
+            if !self.write_enabled {
                 return Ok(false);
             }
+            let Some(resolved) = resolve_path_inside_cwd(&self.cwd, &path_buf) else {
+                return Ok(false);
+            };
+            let path_str = resolved.display().to_string();
             let res = self
                 .bridge
                 .request(

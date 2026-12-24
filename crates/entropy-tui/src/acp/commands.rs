@@ -141,6 +141,34 @@ pub(super) async fn try_handle_acp_slash_command(
             // Spawn with an ActivePrompt guard so `/doctor` never stalls stdin for other sessions
             // while remaining cancellable and keeping `run_acp_io` alive until completion.
             tokio::spawn(async move {
+                struct DoctorPanicGuard {
+                    internal_tx: mpsc::UnboundedSender<InternalEvent>,
+                    sid: String,
+                    prompt_seq: u64,
+                    req_id: Option<Value>,
+                }
+                impl Drop for DoctorPanicGuard {
+                    fn drop(&mut self) {
+                        if let Some(req_id) = self.req_id.take() {
+                            let _ = self.internal_tx.send(InternalEvent::PromptFinished {
+                                session_id: self.sid.clone(),
+                                prompt_seq: self.prompt_seq,
+                                request_id: req_id,
+                                stop_reason: "end_turn",
+                                error: Some(
+                                    "internal error: `/doctor` task terminated unexpectedly".into(),
+                                ),
+                                updated_chat: None,
+                            });
+                        }
+                    }
+                }
+                let mut panic_guard = DoctorPanicGuard {
+                    internal_tx: internal_tx.clone(),
+                    sid: sid.clone(),
+                    prompt_seq,
+                    req_id: Some(req_id.clone()),
+                };
                 let audit_task = tokio::task::spawn_blocking(move || {
                     let trust = if ws_trusted {
                         entropy::WorkspaceTrustStatus::Trusted {
@@ -193,6 +221,7 @@ pub(super) async fn try_handle_acp_slash_command(
                         "end_turn"
                     }
                 };
+                panic_guard.req_id = None;
                 let _ = internal_tx.send(InternalEvent::PromptFinished {
                     session_id: sid,
                     prompt_seq,

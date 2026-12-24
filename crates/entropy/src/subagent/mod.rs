@@ -2665,61 +2665,11 @@ async fn run_subagent_loop_with_capabilities_inner(
                                 context::estimate_request_tokens(&system, &active, synth_tools);
                             continue;
                         }
-                        workspace
-                            .stop_background_processes_and_wait(Duration::from_secs(2))
-                            .await;
-                        if let Some((salvaged, patch, clean_diff)) =
-                            try_salvage_worktree_on_synthesis_error(
-                                &err,
-                                worktree.as_ref(),
-                                &req.id,
-                                main_ws_root,
-                                persistence,
-                                &mut child_chat,
-                                combine_persisted_usage(
-                                    prior_usage,
-                                    has_prior_usage,
-                                    run_usage,
-                                    has_run_usage,
-                                ),
-                                started_at,
-                                &secret_masker,
-                            )
-                            .await
-                        {
-                            saved_patch_path = Some(patch);
-                            worktree_diff_clean = clean_diff;
-                            return Ok(SubagentOutcome::Completed(salvaged));
-                        }
+                        // Propagate to the unified post-outcome handler below, which stops
+                        // background processes and salvages any worktree diff once.
                         return Err(err);
                     }
                     Err(err) => {
-                        workspace
-                            .stop_background_processes_and_wait(Duration::from_secs(2))
-                            .await;
-                        if let Some((salvaged, patch, clean_diff)) =
-                            try_salvage_worktree_on_synthesis_error(
-                                &err,
-                                worktree.as_ref(),
-                                &req.id,
-                                main_ws_root,
-                                persistence,
-                                &mut child_chat,
-                                combine_persisted_usage(
-                                    prior_usage,
-                                    has_prior_usage,
-                                    run_usage,
-                                    has_run_usage,
-                                ),
-                                started_at,
-                                &secret_masker,
-                            )
-                            .await
-                        {
-                            saved_patch_path = Some(patch);
-                            worktree_diff_clean = clean_diff;
-                            return Ok(SubagentOutcome::Completed(salvaged));
-                        }
                         return Err(err);
                     }
                 }

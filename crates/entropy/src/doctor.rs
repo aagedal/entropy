@@ -15,12 +15,6 @@ use crate::hooks::{detect_post_edit_check, resolve_post_edit_check_with_trust};
 use crate::prompt::{MAX_MEMORY_CHARS, load_global_memory, load_project_memory, parse_memory_notes};
 
 const MAX_AUDIT_FILE_BYTES: u64 = 256 * 1024;
-const INSTRUCTION_CANDIDATES: &[&str] = &[
-    "AGENTS.md",
-    "CLAUDE.md",
-    ".entropy/SYSTEM.md",
-    ".entropy/APPEND_SYSTEM.md",
-];
 
 /// Severity level for a single `/doctor` finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -235,20 +229,37 @@ pub fn audit_workspace(
     let mut instruction_texts: Vec<(String, String)> = Vec::new();
 
     let workspace_trusted = matches!(trust, WorkspaceTrustStatus::Trusted { .. });
-    for rel in INSTRUCTION_CANDIDATES {
-        if !workspace_trusted
-            && matches!(*rel, ".entropy/SYSTEM.md" | ".entropy/APPEND_SYSTEM.md")
-        {
-            continue;
-        }
+    // Mirror `prompt::build_breakdown` precedence: load the first found root instruction file
+    // (`AGENTS.md` or `CLAUDE.md`) rather than double-counting both, plus trusted overrides.
+    for rel in ["AGENTS.md", "CLAUDE.md"] {
         let p = workspace_root.join(rel);
         if let Some(text) = read_regular_text_bounded(&p) {
             sources.push(AuditSourceSummary {
-                label: (*rel).to_string(),
+                label: rel.to_string(),
                 approx_tokens: approx_tokens(&text),
                 chars: text.chars().count(),
             });
-            instruction_texts.push(((*rel).to_string(), text));
+            instruction_texts.push((rel.to_string(), text));
+            break;
+        }
+    }
+    if workspace_trusted {
+        for group in [
+            [".entropy/SYSTEM.md", ".pi/SYSTEM.md"],
+            [".entropy/APPEND_SYSTEM.md", ".pi/APPEND_SYSTEM.md"],
+        ] {
+            for rel in group {
+                let p = workspace_root.join(rel);
+                if let Some(text) = read_regular_text_bounded(&p) {
+                    sources.push(AuditSourceSummary {
+                        label: rel.to_string(),
+                        approx_tokens: approx_tokens(&text),
+                        chars: text.chars().count(),
+                    });
+                    instruction_texts.push((rel.to_string(), text));
+                    break;
+                }
+            }
         }
     }
 

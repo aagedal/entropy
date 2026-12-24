@@ -2635,6 +2635,20 @@ impl BackgroundProcessManager {
     /// Returns point-in-time snapshots of all tracked background processes (oldest-to-newest
     /// creation order), capturing up to `max_tail_bytes` of each process's rolling output buffer.
     pub fn snapshots(&self, max_tail_bytes: usize) -> Vec<BackgroundProcessSnapshot> {
+        self.snapshots_filtered(max_tail_bytes, false)
+    }
+
+    /// Returns point-in-time snapshots of only currently running background processes, avoiding
+    /// output-tail cloning and ANSI cleaning for already-exited jobs on hot UI render ticks.
+    pub fn running_snapshots(&self, max_tail_bytes: usize) -> Vec<BackgroundProcessSnapshot> {
+        self.snapshots_filtered(max_tail_bytes, true)
+    }
+
+    fn snapshots_filtered(
+        &self,
+        max_tail_bytes: usize,
+        running_only: bool,
+    ) -> Vec<BackgroundProcessSnapshot> {
         let entries: Vec<(String, Arc<Mutex<BgProcessState>>)> = {
             let Ok(table) = self.table.lock() else {
                 return Vec::new();
@@ -2654,6 +2668,9 @@ impl BackgroundProcessManager {
         for (id, state) in entries {
             let g = state.lock().unwrap_or_else(|e| e.into_inner());
             let running = g.exit_summary.is_none();
+            if running_only && !running {
+                continue;
+            }
             let elapsed_ms = g
                 .finished_at
                 .map(|end| end.saturating_duration_since(g.started_at))
@@ -3127,6 +3144,7 @@ pub async fn run_process_streaming(
 
     while !(out_done && err_done) {
         tokio::select! {
+            biased;
             res = stdout.read(&mut out_buf), if !out_done => match res {
                 Ok(0) | Err(_) => out_done = true,
                 Ok(n) => capture.push_stream(OutputStream::Stdout, &out_buf[..n], &on_output),
@@ -3246,17 +3264,29 @@ async fn drain_and_reap_exited_child(
     group_guard: &mut GroupGuard,
     reaped_status: &mut Option<std::process::ExitStatus>,
 ) {
+    let max_total_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
     let drain_deadline = tokio::time::sleep(Duration::from_millis(50));
     tokio::pin!(drain_deadline);
     while !(*out_done && *err_done) {
         tokio::select! {
+            biased;
             res = stdout.read(out_buf), if !*out_done => match res {
                 Ok(0) | Err(_) => *out_done = true,
-                Ok(n) => capture.push_stream(OutputStream::Stdout, &out_buf[..n], on_output),
+                Ok(n) => {
+                    capture.push_stream(OutputStream::Stdout, &out_buf[..n], on_output);
+                    let next = (tokio::time::Instant::now() + Duration::from_millis(50))
+                        .min(max_total_deadline);
+                    drain_deadline.as_mut().reset(next);
+                }
             },
             res = stderr.read(err_buf), if !*err_done => match res {
                 Ok(0) | Err(_) => *err_done = true,
-                Ok(n) => capture.push_stream(OutputStream::Stderr, &err_buf[..n], on_output),
+                Ok(n) => {
+                    capture.push_stream(OutputStream::Stderr, &err_buf[..n], on_output);
+                    let next = (tokio::time::Instant::now() + Duration::from_millis(50))
+                        .min(max_total_deadline);
+                    drain_deadline.as_mut().reset(next);
+                }
             },
             _ = &mut drain_deadline => break,
         }
@@ -3327,6 +3357,7 @@ async fn run_process_or_background(
 
     while !(out_done && err_done) {
         tokio::select! {
+            biased;
             res = stdout.read(&mut out_buf), if !out_done => match res {
                 Ok(0) | Err(_) => out_done = true,
                 Ok(n) => {

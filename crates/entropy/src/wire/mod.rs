@@ -2895,6 +2895,17 @@ fn requires_reasoning_content_in_tool_turns(url: &str, model: &str) -> bool {
 /// interrupted turns). When `active_turn_only` is `true`, only assistant messages after the
 /// latest `role: "user"` boundary are touched; when `false` (HTTP 400 recovery), any assistant
 /// `tool_calls` message lacking `reasoning_content` is populated.
+fn is_hoisted_tool_image_user_message(msg: &Value) -> bool {
+    msg.get("role").and_then(Value::as_str) == Some("user")
+        && msg
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|parts| parts.first())
+            .and_then(|first| first.get("text"))
+            .and_then(Value::as_str)
+            == Some("[Image(s) loaded by the preceding tool call(s)]")
+}
+
 pub(crate) fn fill_missing_reasoning_content_in_body(
     body: &mut Value,
     active_turn_only: bool,
@@ -2905,7 +2916,10 @@ pub(crate) fn fill_missing_reasoning_content_in_body(
     let start_idx = if active_turn_only {
         messages
             .iter()
-            .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            .rposition(|m| {
+                m.get("role").and_then(Value::as_str) == Some("user")
+                    && !is_hoisted_tool_image_user_message(m)
+            })
             .map_or(0, |pos| pos + 1)
     } else {
         0

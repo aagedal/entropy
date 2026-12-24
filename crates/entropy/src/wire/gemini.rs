@@ -276,11 +276,14 @@ pub fn build_gemini_request_for_model_and_window(
                 if let Some(raw_params) = func.get("parameters") {
                     let sanitized = sanitize_gemini_schema(raw_params);
                     // Gemini `v1beta` `parameters` (OpenAPI 3.0 Schema) rejects any `OBJECT`
-                    // schema with missing or empty `properties`. Omit `parameters` altogether for
-                    // parameterless tools, and fall back to `parametersJsonSchema` when a tool
-                    // contains nested free-form object schemas (e.g. `mcp_call.arguments`).
+                    // schema with missing or empty `properties`, strips `oneOf`/`allOf`/`not`,
+                    // and restricts `enum` to `repeated string`. Omit `parameters` for
+                    // parameterless tools, and fall back to `parametersJsonSchema` whenever
+                    // raw or sanitized schemas need full JSON Schema semantics.
                     if !is_empty_object_schema(&sanitized) {
-                        if has_empty_object_schema(&sanitized) {
+                        if has_empty_object_schema(&sanitized)
+                            || needs_gemini_json_schema_fallback(raw_params)
+                        {
                             decl["parametersJsonSchema"] = raw_params.clone();
                         } else {
                             decl["parameters"] = sanitized;
@@ -421,6 +424,63 @@ fn is_empty_object_schema(schema: &Value) -> bool {
 }
 
 const MAX_SCHEMA_DEPTH: usize = 24;
+
+fn needs_gemini_json_schema_fallback(schema: &Value) -> bool {
+    needs_gemini_json_schema_fallback_inner(schema, 0)
+}
+
+fn needs_gemini_json_schema_fallback_inner(schema: &Value, depth: usize) -> bool {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return false;
+    }
+    match schema {
+        Value::Object(map) => {
+            // Only fall back on `oneOf`/`allOf`/`not` when the node lacks an OpenAPI `type` or
+            // `anyOf`, since stripping combinators on a typeless node leaves an invalid `{}`
+            // schema while constraint-only `oneOf` alongside `"type": "object"` strips cleanly.
+            if (map.contains_key("oneOf") || map.contains_key("allOf") || map.contains_key("not"))
+                && !map.contains_key("type")
+                && !map.contains_key("anyOf")
+            {
+                return true;
+            }
+            if let Some(c) = map.get("const")
+                && !c.is_string()
+            {
+                return true;
+            }
+            if let Some(Value::Array(arr)) = map.get("enum")
+                && arr.iter().any(|v| !v.is_string())
+            {
+                return true;
+            }
+            if let Some(Value::Object(props)) = map.get("properties")
+                && props
+                    .values()
+                    .any(|v| needs_gemini_json_schema_fallback_inner(v, depth + 1))
+            {
+                return true;
+            }
+            if let Some(items) = map.get("items")
+                && needs_gemini_json_schema_fallback_inner(items, depth + 1)
+            {
+                return true;
+            }
+            if let Some(Value::Array(arr)) = map.get("anyOf")
+                && arr
+                    .iter()
+                    .any(|v| needs_gemini_json_schema_fallback_inner(v, depth + 1))
+            {
+                return true;
+            }
+            false
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .any(|v| needs_gemini_json_schema_fallback_inner(v, depth + 1)),
+        _ => false,
+    }
+}
 
 fn has_empty_object_schema(schema: &Value) -> bool {
     has_empty_object_schema_inner(schema, 0)

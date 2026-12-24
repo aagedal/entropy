@@ -16,7 +16,7 @@
     },
     "wire": {
       "type": "string",
-      "enum": ["openai-completions", "anthropic-messages", "openai-responses", "google-genai"],
+      "enum": ["openai-completions", "open-ai-completions", "anthropic-messages", "openai-responses", "open-ai-responses", "google-genai", "google-gen-ai"],
       "description": "Wire protocol override."
     },
     "base_url": {
@@ -42,12 +42,12 @@
     },
     "reasoning_effort": {
       "type": "string",
-      "enum": ["auto", "off", "low", "medium", "high", "xhigh"],
+      "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"],
       "description": "Model reasoning / thinking effort budget."
     },
     "first_step_effort": {
       "type": "string",
-      "enum": ["auto", "off", "low", "medium", "high", "xhigh"],
+      "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"],
       "description": "Optional reasoning effort override used only on the first inference request of a turn."
     },
     "reasoning_summary": {
@@ -223,7 +223,7 @@
         "provider": { "type": "string" },
         "wire": {
           "type": "string",
-          "enum": ["openai-completions", "anthropic-messages", "openai-responses", "google-genai"]
+          "enum": ["openai-completions", "open-ai-completions", "anthropic-messages", "openai-responses", "open-ai-responses", "google-genai", "google-gen-ai"]
         },
         "base_url": { "type": "string" },
         "api_key": { "type": "string" },
@@ -232,7 +232,7 @@
         "context_window": { "type": "integer", "minimum": 1 },
         "reasoning_effort": {
           "type": "string",
-          "enum": ["auto", "off", "low", "medium", "high", "xhigh"]
+          "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"]
         },
         "max_steps": { "type": "integer", "minimum": 1 },
         "max_tokens": { "type": "integer", "minimum": 0 },
@@ -253,7 +253,7 @@
         "model": { "type": "string" },
         "reasoning_effort": {
           "type": "string",
-          "enum": ["auto", "off", "low", "medium", "high", "xhigh"]
+          "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"]
         },
         "max_steps": { "type": "integer", "minimum": 1 },
         "tool_enabled": { "type": "boolean" }
@@ -276,7 +276,7 @@
           "provider": { "type": "string" },
           "wire": {
             "type": "string",
-            "enum": ["openai-completions", "anthropic-messages", "openai-responses", "google-genai"]
+            "enum": ["openai-completions", "open-ai-completions", "anthropic-messages", "openai-responses", "open-ai-responses", "google-genai", "google-gen-ai"]
           },
           "base_url": { "type": "string" },
           "api_key": { "type": "string" },
@@ -285,11 +285,11 @@
           "context_window": { "type": "integer", "minimum": 1 },
           "reasoning_effort": {
             "type": "string",
-            "enum": ["auto", "off", "low", "medium", "high", "xhigh"]
+            "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"]
           },
           "first_step_effort": {
             "type": "string",
-            "enum": ["auto", "off", "low", "medium", "high", "xhigh"]
+            "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"]
           },
           "reasoning_summary": {
             "type": "string",

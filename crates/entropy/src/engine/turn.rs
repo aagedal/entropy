@@ -2993,6 +2993,7 @@ async fn run_turn_inner(
                 }
             }
 
+            let mut pre_post_tool_result: Option<String> = None;
             if executed
                 && !*stopped.borrow()
                 && let Some(hooks) = &cfg.hooks
@@ -3006,16 +3007,21 @@ async fn run_turn_inner(
                     )
                     .await
             {
+                // Preserve the raw pre-hook tool output for `DoomLoopGuard` so multi-line
+                // `PostTool` diagnostics never push a failing `bash` exit footer out of the
+                // tail window inspected by `bash_output_has_failure_footer`.
+                pre_post_tool_result = Some(result.clone());
                 crate::attachments::append_tool_result_note(&mut result, &diag);
             }
 
             let is_final = idx + 1 == total_calls && !*stopped.borrow() && pending_steers.is_empty();
-            attach_tool_result_nudges(
+            attach_tool_result_nudges_with_raw(
                 &mut doom_guard,
                 sink.as_ref(),
                 &chat.id,
                 call,
                 &mut result,
+                pre_post_tool_result.as_deref(),
                 executed,
                 is_final,
                 step,
@@ -3219,8 +3225,40 @@ fn attach_tool_result_nudges(
     soft_step_nudged: &mut bool,
     final_step_nudged: &mut bool,
 ) {
+    attach_tool_result_nudges_with_raw(
+        doom_guard,
+        sink,
+        chat_id,
+        call,
+        result,
+        None,
+        executed,
+        is_final_call_of_step,
+        step,
+        effective_max_steps,
+        soft_step_nudged,
+        final_step_nudged,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_tool_result_nudges_with_raw(
+    doom_guard: &mut DoomLoopGuard,
+    sink: &dyn EventSink,
+    chat_id: &str,
+    call: &ToolCall,
+    result: &mut String,
+    raw_for_doom: Option<&str>,
+    executed: bool,
+    is_final_call_of_step: bool,
+    step: usize,
+    effective_max_steps: usize,
+    soft_step_nudged: &mut bool,
+    final_step_nudged: &mut bool,
+) {
     if executed
-        && let Some(nudge) = doom_guard.record(&call.name, &call.arguments, result)
+        && let Some(nudge) =
+            doom_guard.record(&call.name, &call.arguments, raw_for_doom.unwrap_or(result))
     {
         crate::attachments::append_tool_result_note(result, &format!("\n\n{nudge}"));
         sink.emit(HarnessEvent::Notice {

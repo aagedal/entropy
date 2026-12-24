@@ -184,6 +184,18 @@ impl EventLog {
         guard.buffer.range(start..).cloned().collect()
     }
 
+    /// Atomically captures `(events_after, latest_seq, oldest_buffered_seq)` under a single lock
+    /// so cursor-resuming clients (such as `--rpc` `replay`) never observe a `latest_seq` ahead of
+    /// the returned event slice.
+    pub fn replay_since(&self, after_seq: u64) -> (Vec<SequencedEvent>, u64, Option<u64>) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let start = guard.buffer.partition_point(|e| e.seq <= after_seq);
+        let events = guard.buffer.range(start..).cloned().collect();
+        let latest_seq = guard.next_seq.saturating_sub(1);
+        let oldest_buffered_seq = guard.buffer.front().map(|e| e.seq);
+        (events, latest_seq, oldest_buffered_seq)
+    }
+
     /// Atomically returns `(missed_events, live_receiver)` for a client resuming from `after_seq`.
     ///
     /// Because the snapshot and `broadcast::Sender::subscribe` happen under the same lock that
@@ -297,5 +309,11 @@ mod tests {
         assert_eq!(log.oldest_buffered_seq(), Some(3));
         let seqs: Vec<u64> = log.since(0).into_iter().map(|e| e.seq).collect();
         assert_eq!(seqs, vec![3, 4]);
+
+        let (events, latest, oldest) = log.replay_since(3);
+        assert_eq!(latest, 4);
+        assert_eq!(oldest, Some(3));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, 4);
     }
 }

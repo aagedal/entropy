@@ -3502,3 +3502,40 @@ fn subagent_estimated_context_clears_live_previews_and_rename_preserves_default_
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn composer_paste_chips_stay_atomic_across_cursor_movement_and_word_deletes() {
+    let mut c = Composer::default();
+    c.insert_str("before ");
+    let big_paste = (1..=8)
+        .map(|i| format!("payload line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    c.insert_paste(&big_paste);
+    c.insert_str(" after");
+
+    // Moving left from the end should jump cleanly over the chip without stepping inside it.
+    for _ in 0..7 {
+        c.move_left();
+    }
+    assert_eq!(c.cursor, "before ".len(), "move_left must snap over chip to its start");
+    c.insert_char('X');
+    assert!(
+        c.expanded_text().contains("payload line 8"),
+        "typing adjacent to chip must preserve pasted payload: {}",
+        c.expanded_text()
+    );
+
+    // Moving right from the chip start must snap to its end.
+    c.move_right();
+    assert!(
+        c.text[..c.cursor].ends_with(']'),
+        "move_right must snap across the entire chip"
+    );
+
+    // `delete_word_back` touching a chip deletes the entire chip atomically and prunes metadata.
+    c.delete_word_back();
+    assert!(!c.text.contains("[Pasted #"));
+    assert!(!c.expanded_text().contains("payload line 1"));
+    assert_eq!(c.expanded_char_estimate(), c.text.len());
+}

@@ -1127,7 +1127,11 @@ impl HttpMcpClient {
         let mut custom_headers = reqwest::header::HeaderMap::new();
         for (k, v) in &cfg.headers {
             let trimmed_k = k.trim();
-            if trimmed_k.is_empty() || crate::wire::is_reserved_transport_header(trimmed_k) {
+            if trimmed_k.is_empty()
+                || crate::wire::is_reserved_transport_header(trimmed_k)
+                || trimmed_k.eq_ignore_ascii_case("mcp-session-id")
+                || trimmed_k.eq_ignore_ascii_case("mcp-protocol-version")
+            {
                 tracing::warn!(
                     server = %name,
                     header = %k,
@@ -1506,6 +1510,8 @@ impl HttpMcpClient {
                 reqwest::header::HeaderName::from_static("mcp-session-id"),
                 hval,
             );
+        } else {
+            headers.remove("mcp-session-id");
         }
         let sent_token = self
             .resolve_auth_token(force_refresh_auth, failed_token)
@@ -3072,6 +3078,11 @@ impl McpManager {
         &self.tools
     }
 
+    /// Returns the live tool catalog including any HTTP servers that recovered mid-session.
+    pub fn live_tools(&self) -> Vec<McpToolInfo> {
+        self.merged_tools()
+    }
+
     /// Returns the merged live tool catalog: startup tools for non-recovered servers plus fresh
     /// recovered tools for any HTTP server that reconnected after startup.
     fn merged_tools(&self) -> Vec<McpToolInfo> {
@@ -3117,6 +3128,11 @@ impl McpManager {
         &self.resources
     }
 
+    /// Returns the live resource catalog including any HTTP servers that recovered mid-session.
+    pub fn live_resources(&self) -> Vec<McpResourceInfo> {
+        self.merged_resources()
+    }
+
     fn merged_resources(&self) -> Vec<McpResourceInfo> {
         let recovered = self
             .recovered_servers
@@ -3139,7 +3155,7 @@ impl McpManager {
         out
     }
 
-    fn resource_count(&self) -> usize {
+    pub fn resource_count(&self) -> usize {
         let recovered = self
             .recovered_servers
             .read()
@@ -3158,6 +3174,11 @@ impl McpManager {
 
     pub fn prompts(&self) -> &[McpPromptInfo] {
         &self.prompts
+    }
+
+    /// Returns the live prompt catalog including any HTTP servers that recovered mid-session.
+    pub fn live_prompts(&self) -> Vec<McpPromptInfo> {
+        self.merged_prompts()
     }
 
     fn merged_prompts(&self) -> Vec<McpPromptInfo> {
@@ -3182,7 +3203,7 @@ impl McpManager {
         out
     }
 
-    fn prompt_count(&self) -> usize {
+    pub fn prompt_count(&self) -> usize {
         let recovered = self
             .recovered_servers
             .read()

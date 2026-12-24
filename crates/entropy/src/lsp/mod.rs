@@ -1913,6 +1913,7 @@ impl LspManager {
         }
         let mut collected: Vec<(String, LspDiagnostic)> = Vec::new();
         for client in clients_guard.values() {
+            let encoding = client.position_encoding();
             let Ok(diag_guard) = client.shared.diagnostics.lock() else {
                 continue;
             };
@@ -1932,10 +1933,39 @@ impl LspManager {
                 {
                     continue;
                 }
-                for diag in &entry.items {
-                    if diag.severity <= 2 {
-                        collected.push((rel.clone(), diag.clone()));
+                let mut file_diags: Vec<LspDiagnostic> = entry
+                    .items
+                    .iter()
+                    .filter(|d| d.severity <= 2)
+                    .cloned()
+                    .collect();
+                if encoding != PositionEncoding::Utf16
+                    && !file_diags.is_empty()
+                    && !is_foreign_unc_path(&path, &self.canonical_workspace_root)
+                    && let Ok(text) = crate::fs_util::read_bounded_utf8(
+                        &path,
+                        MAX_LSP_SYNC_FILE_BYTES as usize,
+                        true,
+                    )
+                {
+                    let lines: Vec<&str> = text
+                        .split('\n')
+                        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                        .collect();
+                    for diag in &mut file_diags {
+                        let line_0 = diag.line.saturating_sub(1) as usize;
+                        if let Some(&line_str) = lines.get(line_0) {
+                            diag.col = encoding_col_to_utf16(
+                                line_str,
+                                diag.col.saturating_sub(1),
+                                encoding,
+                            )
+                            .saturating_add(1);
+                        }
                     }
+                }
+                for diag in file_diags {
+                    collected.push((rel.clone(), diag));
                 }
             }
         }
