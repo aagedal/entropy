@@ -3614,3 +3614,93 @@ fn evicting_completed_subagents_keeps_agents_overlay_selection_and_detail_stable
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn save_global_config_preserves_global_endpoint_for_project_only_profile() {
+    let mut state = test_state();
+    let cfg_path = state.workspace_root.join("global-config.toml");
+    std::fs::write(
+        &cfg_path,
+        "provider = \"anthropic\"\napi_key = \"sk-ant-secret\"\nmodel = \"claude-sonnet-4-5\"\n",
+    )
+    .unwrap();
+
+    state.connection.profile = Some("corp-project-only".into());
+    state.connection.provider = None;
+    state.connection.base_url = "https://corp.internal/v1".into();
+    state.connection.model = "corp-llm".into();
+
+    state.save_global_config_to(&cfg_path);
+
+    let saved = entropy::EntropyConfig::load_file(&cfg_path).unwrap();
+    assert_eq!(saved.provider.as_deref(), Some("anthropic"));
+    assert_eq!(saved.api_key.as_deref(), Some("sk-ant-secret"));
+    assert_eq!(saved.profile, None, "project-only profile must not be written to global config");
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn stale_patch_applied_ignored_and_mcp_timeout_surfaces_statuses_and_notice() {
+    let mut state = test_state();
+    state.workspace_seq = 5;
+    let orig_chat = state.chat.id.clone();
+    let notices_before = state.notices.len();
+
+    // Stale workspace_seq or chat_id must be dropped silently.
+    state.apply_event(TuiEvent::PatchApplied {
+        workspace_seq: 4,
+        chat_id: orig_chat.clone(),
+        subagent_id: "sub_1".into(),
+        result: Ok("applied stale".into()),
+    });
+    state.apply_event(TuiEvent::PatchApplied {
+        workspace_seq: 5,
+        chat_id: "other-chat".into(),
+        subagent_id: "sub_1".into(),
+        result: Ok("applied wrong chat".into()),
+    });
+    assert_eq!(state.notices.len(), notices_before);
+
+    // Timed-out MCP ready event must surface both statuses and an error notice.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let empty_mgr = rt.block_on(async {
+        Arc::new(
+            entropy::McpManager::connect_all(&std::collections::BTreeMap::new(), &state.workspace_root)
+                .await,
+        )
+    });
+    let seq = state.mcp_seq;
+    state.apply_event(TuiEvent::McpReady {
+        seq,
+        manager: empty_mgr,
+        timed_out_statuses: Some(vec![entropy::McpServerStatus {
+            name: "slow-mcp".into(),
+            command: "npx slow-mcp".into(),
+            connected: false,
+            tools: Vec::new(),
+            resources: 0,
+            prompts: 0,
+            protocol: None,
+            error: Some("connection timed out after 20s".into()),
+        }]),
+    });
+    assert_eq!(state.mcp_statuses.len(), 1);
+    assert_eq!(state.mcp_statuses[0].name, "slow-mcp");
+    assert!(
+        state
+            .notices
+            .iter()
+            .any(|n| n.is_error && n.text.contains("timed out after 20s")),
+        "expected MCP timeout notice"
+    );
+
+    // Switching model or connecting must reset idle cache-warm activity tracking.
+    state.last_llm_activity = Some(std::time::Instant::now());
+    state.idle_warm_count = 3;
+    state.select_model(entropy::ModelInfo::new("claude-opus-4-5", Some(200_000)));
+    assert!(state.last_llm_activity.is_none());
+    assert_eq!(state.idle_warm_count, 0);
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

@@ -1366,7 +1366,8 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
             || reply.content.contains("[TOOL_CALLS]")
             || reply.content.contains("<|content_invoke_tool_json|>"))
     {
-        let (cleaned, extracted) = extract_text_tool_calls(&reply.content, tools);
+        let (cleaned, extracted) =
+            repair::extract_text_tool_calls_with_truncation(&reply.content, tools, !preserve_final_call);
         if !extracted.is_empty() {
             reply.content = cleaned;
             reply.calls = extracted;

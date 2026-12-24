@@ -1173,6 +1173,12 @@ impl Workspace {
         self.resolver.main()
     }
 
+    /// Returns the active shell runner's persisted working directory, if any (e.g. when running
+    /// with a [`PersistentShellRunner`](crate::tools::PersistentShellRunner)).
+    pub fn persistent_shell_cwd(&self) -> Option<PathBuf> {
+        self.runner.as_ref().and_then(|r| r.current_cwd())
+    }
+
     /// Returns `true` when file edits (`write`/`edit`/patch apply) are enabled on this workspace.
     pub fn allows_edits(&self) -> bool {
         self.edits

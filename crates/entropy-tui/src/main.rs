@@ -950,8 +950,17 @@ async fn main() -> anyhow::Result<()> {
         )?
     };
 
-    let custom_chats_dir = cli.chats_dir.clone();
-    let store = match cli.chats_dir {
+    let custom_chats_dir = cli.chats_dir.map(|dir| {
+        if dir.is_absolute() {
+            state::canonicalize_workspace_path(&dir).unwrap_or(dir)
+        } else {
+            let joined = std::env::current_dir()
+                .map(|cwd| cwd.join(&dir))
+                .unwrap_or(dir);
+            state::canonicalize_workspace_path(&joined).unwrap_or(joined)
+        }
+    });
+    let store = match custom_chats_dir.clone() {
         Some(dir) => ChatStore::at(dir),
         None => ChatStore::default_store()?,
     };
@@ -2578,7 +2587,11 @@ async fn tui_event_loop<W: io::Write>(
                 }
                 let mut refresh_git = matches!(
                     &ev,
-                    TuiEvent::ShellFinished { .. } | TuiEvent::PatchApplied { .. }
+                    TuiEvent::ShellFinished { seq, .. } if *seq == state.workspace_seq
+                ) || matches!(
+                    &ev,
+                    TuiEvent::PatchApplied { workspace_seq, .. }
+                        if *workspace_seq == state.workspace_seq
                 );
                 let is_turn_finished = matches!(&ev, TuiEvent::TurnFinished { .. });
                 if matches!(&ev, TuiEvent::FilesIndexed { seq, .. } if *seq == state.workspace_seq) {
@@ -2623,7 +2636,11 @@ async fn tui_event_loop<W: io::Write>(
                     }
                     if matches!(
                         &next,
-                        TuiEvent::ShellFinished { .. } | TuiEvent::PatchApplied { .. }
+                        TuiEvent::ShellFinished { seq, .. } if *seq == state.workspace_seq
+                    ) || matches!(
+                        &next,
+                        TuiEvent::PatchApplied { workspace_seq, .. }
+                            if *workspace_seq == state.workspace_seq
                     ) {
                         refresh_git = true;
                     }
@@ -2732,6 +2749,7 @@ async fn tui_event_loop<W: io::Write>(
             _ = idle_check.tick() => {
                 let can_warm = state.connection.cache_warming == entropy::CacheWarmingMode::Idle
                     && state.connection.wire == entropy::WireProtocol::AnthropicMessages
+                    && state.connection.is_ready()
                     && !state.busy
                     && !state.connection.connecting
                     && !state.cache_warm_in_flight
@@ -3085,22 +3103,42 @@ pub(crate) fn spawn_mcp_connect_with_pending(
     entropy::register_process_stripped_env_vars(&stripped_env);
     let tx = tx.clone();
     tokio::spawn(async move {
-        let mgr = match tokio::time::timeout(
+        let (mgr, timed_out_statuses) = match tokio::time::timeout(
             Duration::from_secs(20),
             McpManager::connect_all_with_stripped_env(&allowed_mcp, &root, &stripped_env),
         )
         .await
         {
-            Ok(m) => Arc::new(m),
+            Ok(m) => (Arc::new(m), None),
             Err(_) => {
+                let statuses: Vec<entropy::McpServerStatus> = allowed_mcp
+                    .iter()
+                    .map(|(name, cfg)| entropy::McpServerStatus {
+                        name: name.clone(),
+                        command: cfg
+                            .url
+                            .clone()
+                            .unwrap_or_else(|| cfg.command.clone()),
+                        connected: false,
+                        tools: Vec::new(),
+                        resources: 0,
+                        prompts: 0,
+                        protocol: cfg.protocol.clone(),
+                        error: Some("connection timed out after 20s".to_string()),
+                    })
+                    .collect();
                 let empty = std::collections::BTreeMap::new();
-                Arc::new(McpManager::connect_all(&empty, &root).await)
+                (
+                    Arc::new(McpManager::connect_all(&empty, &root).await),
+                    Some(statuses),
+                )
             }
         };
         let _ = mcp_watch_tx.send(Some(mgr.clone()));
         let _ = tx.send(TuiEvent::McpReady {
             seq: mcp_seq,
             manager: mgr,
+            timed_out_statuses,
         });
     });
 }
@@ -3690,6 +3728,7 @@ pub(crate) fn save_profile_cli_to(
         prof.api_key = None;
         prof.api_key_env = None;
         prof.headers.clear();
+        prof.extra_body.clear();
         prof.model = None;
         prof.context_window = None;
     }

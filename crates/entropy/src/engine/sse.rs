@@ -217,25 +217,11 @@ pub(crate) fn find_unopened_closing_think_tag(raw: &str) -> Option<(usize, usize
     const CLOSE_TAGS: &[&str] = &["</think>", "</thought>", "<|/thought|>"];
 
     let bytes = raw.as_bytes();
-    // Pre-scan maximal backtick runs once (O(N)) so we can detect unmatched backtick runs per
-    // CommonMark §6.1 in O(1) without quadratic lookahead: a single stray backtick in thinking
-    // prose must stay literal text rather than blinding subsequent fences and `</think>` tags.
-    let mut last_backtick_run: std::collections::HashMap<usize, usize> =
-        std::collections::HashMap::new();
-    if bytes.contains(&b'`') {
-        let mut p = 0usize;
-        while p < bytes.len() {
-            if bytes[p] == b'`' {
-                let start = p;
-                while p < bytes.len() && bytes[p] == b'`' {
-                    p += 1;
-                }
-                last_backtick_run.insert(p - start, start);
-            } else {
-                p += 1;
-            }
-        }
-    }
+    // Track unmatched backtick run lengths on the current line (cleared on `\n`) so inline code
+    // span detection stays strictly O(N) while a stray backtick in prose never crosses `\n` to
+    // pair with backticks in the visible answer after `</think>` or inside a fenced block.
+    let mut failed_backtick_runs: std::collections::HashSet<usize> =
+        std::collections::HashSet::new();
 
     let mut i = 0usize;
     let mut at_line_start = true;
@@ -270,6 +256,7 @@ pub(crate) fn find_unopened_closing_think_tag(raw: &str) -> Option<(usize, usize
                             }
                             if rest == bytes.len() || bytes[rest] == b'\n' {
                                 fence = None;
+                                failed_backtick_runs.clear();
                                 i = if rest < bytes.len() { rest + 1 } else { rest };
                                 at_line_start = true;
                                 continue;
@@ -284,6 +271,7 @@ pub(crate) fn find_unopened_closing_think_tag(raw: &str) -> Option<(usize, usize
                         // (prevents inline spans like ```` ```foo``` ```` from opening a fence).
                         if ch == b'~' || !bytes[k..line_end].contains(&b'`') {
                             fence = Some((ch, run));
+                            failed_backtick_runs.clear();
                             i = if line_end < bytes.len() {
                                 line_end + 1
                             } else {
@@ -309,11 +297,10 @@ pub(crate) fn find_unopened_closing_think_tag(raw: &str) -> Option<(usize, usize
                 k += 1;
             }
             let run = k - i;
-            if last_backtick_run.get(&run).is_some_and(|&last| last >= k) {
-                // Guaranteed to find a matching closing run of exact length `run`; skip the
-                // entire inline code span in one pass so total work stays O(N).
+            if !failed_backtick_runs.contains(&run) {
                 let mut p = k;
-                while p < bytes.len() {
+                let mut found = false;
+                while p < bytes.len() && bytes[p] != b'\n' {
                     if bytes[p] == b'`' {
                         let c_start = p;
                         while p < bytes.len() && bytes[p] == b'`' {
@@ -321,11 +308,15 @@ pub(crate) fn find_unopened_closing_think_tag(raw: &str) -> Option<(usize, usize
                         }
                         if p - c_start == run {
                             k = p;
+                            found = true;
                             break;
                         }
                     } else {
                         p += 1;
                     }
+                }
+                if !found {
+                    failed_backtick_runs.insert(run);
                 }
             }
             at_line_start = false;
@@ -369,6 +360,7 @@ pub(crate) fn find_unopened_closing_think_tag(raw: &str) -> Option<(usize, usize
 
         if b == b'\n' {
             at_line_start = true;
+            failed_backtick_runs.clear();
         } else if !matches!(b, b' ' | b'\t' | b'\r') {
             at_line_start = false;
         }
@@ -387,22 +379,8 @@ pub(crate) fn find_closing_think_tag(raw: &str, close_tag: &str) -> Option<usize
     if bytes.len() < close_bytes.len() {
         return None;
     }
-    let mut last_backtick_run: std::collections::HashMap<usize, usize> =
-        std::collections::HashMap::new();
-    if bytes.contains(&b'`') {
-        let mut p = 0usize;
-        while p < bytes.len() {
-            if bytes[p] == b'`' {
-                let start = p;
-                while p < bytes.len() && bytes[p] == b'`' {
-                    p += 1;
-                }
-                last_backtick_run.insert(p - start, start);
-            } else {
-                p += 1;
-            }
-        }
-    }
+    let mut failed_backtick_runs: std::collections::HashSet<usize> =
+        std::collections::HashSet::new();
 
     let mut i = 0usize;
     let mut at_line_start = true;
@@ -437,6 +415,7 @@ pub(crate) fn find_closing_think_tag(raw: &str, close_tag: &str) -> Option<usize
                             }
                             if rest == bytes.len() || bytes[rest] == b'\n' {
                                 fence = None;
+                                failed_backtick_runs.clear();
                                 i = if rest < bytes.len() { rest + 1 } else { rest };
                                 at_line_start = true;
                                 continue;
@@ -449,6 +428,7 @@ pub(crate) fn find_closing_think_tag(raw: &str, close_tag: &str) -> Option<usize
                         }
                         if ch == b'~' || !bytes[k..line_end].contains(&b'`') {
                             fence = Some((ch, run));
+                            failed_backtick_runs.clear();
                             i = if line_end < bytes.len() {
                                 line_end + 1
                             } else {
@@ -474,9 +454,10 @@ pub(crate) fn find_closing_think_tag(raw: &str, close_tag: &str) -> Option<usize
                 k += 1;
             }
             let run = k - i;
-            if last_backtick_run.get(&run).is_some_and(|&last| last >= k) {
+            if !failed_backtick_runs.contains(&run) {
                 let mut p = k;
-                while p < bytes.len() {
+                let mut found = false;
+                while p < bytes.len() && bytes[p] != b'\n' {
                     if bytes[p] == b'`' {
                         let c_start = p;
                         while p < bytes.len() && bytes[p] == b'`' {
@@ -484,11 +465,15 @@ pub(crate) fn find_closing_think_tag(raw: &str, close_tag: &str) -> Option<usize
                         }
                         if p - c_start == run {
                             k = p;
+                            found = true;
                             break;
                         }
                     } else {
                         p += 1;
                     }
+                }
+                if !found {
+                    failed_backtick_runs.insert(run);
                 }
             }
             at_line_start = false;
@@ -511,6 +496,7 @@ pub(crate) fn find_closing_think_tag(raw: &str, close_tag: &str) -> Option<usize
 
         if b == b'\n' {
             at_line_start = true;
+            failed_backtick_runs.clear();
         } else if !matches!(b, b' ' | b'\t' | b'\r') {
             at_line_start = false;
         }

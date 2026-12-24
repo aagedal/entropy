@@ -169,9 +169,23 @@ impl ServerCapabilities {
 const MAX_STDERR_TAIL_BYTES: usize = 4_096;
 const STDIO_WRITER_QUEUE_CAPACITY: usize = 128;
 
+enum StdioWriteAckError {
+    Io(String),
+    Timeout,
+}
+
+impl std::fmt::Display for StdioWriteAckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(msg) => f.write_str(msg),
+            Self::Timeout => f.write_str("MCP stdin write timed out"),
+        }
+    }
+}
+
 struct StdioWriteItem {
     line: String,
-    ack: Option<oneshot::Sender<Result<(), String>>>,
+    ack: Option<oneshot::Sender<Result<(), StdioWriteAckError>>>,
 }
 
 enum StdioDeadReason {
@@ -407,9 +421,14 @@ impl StdioProcess {
 
         match tokio::time::timeout_at(deadline, ack_rx).await {
             Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(err))) => {
+            Ok(Ok(Err(StdioWriteAckError::Io(err)))) => {
                 guard.send_cancel_on_drop = false;
                 return Err(StdioError::TransportWrite(anyhow::anyhow!("{err}")));
+            }
+            Ok(Ok(Err(StdioWriteAckError::Timeout))) => {
+                return Err(StdioError::Timeout(anyhow::anyhow!(
+                    "MCP request `{method}` write timed out"
+                )));
             }
             Ok(Err(_)) => {
                 guard.send_cancel_on_drop = false;
@@ -722,7 +741,7 @@ impl StdioMcpClient {
                     Ok(Err(err)) => {
                         let msg = err.to_string();
                         if let Some(ack) = item.ack {
-                            let _ = ack.send(Err(msg.clone()));
+                            let _ = ack.send(Err(StdioWriteAckError::Io(msg.clone())));
                         }
                         tracing::debug!(
                             server = %writer_shared.server_name,
@@ -734,7 +753,7 @@ impl StdioMcpClient {
                     }
                     Err(_) => {
                         if let Some(ack) = item.ack {
-                            let _ = ack.send(Err("MCP stdin write timed out".into()));
+                            let _ = ack.send(Err(StdioWriteAckError::Timeout));
                         }
                         tracing::debug!(
                             server = %writer_shared.server_name,

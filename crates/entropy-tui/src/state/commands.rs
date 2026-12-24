@@ -168,7 +168,12 @@ impl AppState {
         } else {
             EntropyConfig::default()
         };
-        apply_connection_to_config(&self.connection, &mut to_save);
+        let is_project_only_profile = self.connection.profile.as_deref().is_some_and(|p| {
+            !to_save.profiles.contains_key(p) && entropy::find_provider_preset(p).is_none()
+        });
+        if !is_project_only_profile {
+            apply_connection_to_config(&self.connection, &mut to_save);
+        }
         // Never persist minimal mode's temporary `ApprovalPolicy::Never` override as the user's
         // permanent global approval policy.
         let base_approvals = if self.minimal_context {

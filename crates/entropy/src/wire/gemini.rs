@@ -445,6 +445,15 @@ fn needs_gemini_json_schema_fallback_inner(schema: &Value, depth: usize) -> bool
             {
                 return true;
             }
+            if let Some(Value::Array(arr)) = map.get("type")
+                && arr
+                    .iter()
+                    .filter(|v| v.as_str().is_some_and(|t| t != "null"))
+                    .count()
+                    > 1
+            {
+                return true;
+            }
             if let Some(c) = map.get("const")
                 && !c.is_string()
             {

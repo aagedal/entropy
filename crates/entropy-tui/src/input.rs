@@ -1724,6 +1724,8 @@ fn handle_overlay_key(
                                 } else {
                                     sub.patch_status = Some("applying…".into());
                                     let root = state.workspace_root.clone();
+                                    let ws_seq = state.workspace_seq;
+                                    let chat_id = state.chat.id.clone();
                                     let path_rules =
                                         state.config.permissions.path_boundary_rules();
                                     let tx = tx.clone();
@@ -1737,6 +1739,8 @@ fn handle_overlay_key(
                                         .await
                                         .map_err(|e| format!("{e:#}"));
                                         let _ = tx.send(TuiEvent::PatchApplied {
+                                            workspace_seq: ws_seq,
+                                            chat_id,
                                             subagent_id: sub_id,
                                             result: res,
                                         });
@@ -2118,6 +2122,7 @@ fn handle_overlay_key(
                                     state.start_new_chat();
                                 }
                                 *items = state.store.list(&state.project_id);
+                                state.session_tree_cache.borrow_mut().valid = false;
                                 state.session_tree_cache.borrow_mut().ensure(items, filter);
                                 let new_len = state.session_tree_cache.borrow().rows.len();
                                 if *selected >= new_len {

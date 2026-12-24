@@ -1436,6 +1436,7 @@ pub async fn discover_skill_imports_from_git(
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_ATTR_NOSYSTEM", "1");
             crate::tools::apply_noninteractive_git_ssh_env(&mut std_cmd);
+            std_cmd.env_remove("OSC7577_TOKEN");
             crate::secrets::strip_provider_env(&mut std_cmd, &[]);
             #[cfg(unix)]
             std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);

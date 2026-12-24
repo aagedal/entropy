@@ -2666,3 +2666,74 @@ fn worktree_subagent_bash_enforces_path_rules_and_symlinks_when_unsandboxed() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn pre_cancelled_subagent_does_not_persist_orphan_chat_or_emit_started() {
+    let base = std::env::temp_dir().join(format!(
+        "entropy-subagent-precancel-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let ws = base.join("ws");
+    let chats = base.join("chats");
+    std::fs::create_dir_all(&ws).unwrap();
+    let store = crate::chat::ChatStore::at(chats);
+    let persistence = SubagentPersistence {
+        store: store.clone(),
+        project_id: "proj".into(),
+    };
+
+    struct CountObserver(std::sync::atomic::AtomicUsize);
+    impl SubagentObserver for CountObserver {
+        fn on_event(&self, _ev: SubagentEvent) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let obs = CountObserver(std::sync::atomic::AtomicUsize::new(0));
+    let (_p_tx, p_rx) = tokio::sync::watch::channel(true);
+    let (_s_tx, s_rx) = tokio::sync::watch::channel(false);
+    let req = SubagentRequest {
+        id: "sub_precancel".into(),
+        role: "Explore".into(),
+        title: "Cancelled before start".into(),
+        prompt: "inspect repo".into(),
+        mode: SubagentMode::ReadOnly,
+        max_steps: Some(4),
+        resume: None,
+    };
+    let endpoint = ModelEndpoint::new("http://127.0.0.1:1/v1/chat/completions", "", "test", 32_768);
+    let out = run_subagent_loop_with_capabilities(
+        "proj",
+        "parent_1",
+        &[WorkspaceFolder {
+            path: ws.clone(),
+            writable: true,
+        }],
+        &endpoint,
+        "test",
+        &req,
+        p_rx,
+        s_rx,
+        Some(&obs),
+        Some(&persistence),
+        SubagentBudget::for_endpoint(&endpoint),
+        None,
+        SubagentCapabilities::default(),
+    )
+    .await;
+
+    assert!(out.contains("Not run"), "unexpected output: {out}");
+    assert_eq!(
+        obs.0.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "pre-cancelled subagent must not emit Started/Context events"
+    );
+    assert!(
+        store.list("proj").is_empty(),
+        "pre-cancelled subagent must not persist an orphan child chat"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

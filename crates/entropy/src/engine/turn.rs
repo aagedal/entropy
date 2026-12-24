@@ -2868,8 +2868,12 @@ async fn run_turn_inner(
                             let is_bg_ctrl = crate::wire::parse_tool_args_object(&call.arguments)
                                 .and_then(|v| v["bg"].as_str().map(str::trim).map(str::to_string))
                                 .is_some_and(|s| !s.is_empty());
+                            let default_bash_cwd_owned = cfg
+                                .workspace
+                                .persistent_shell_cwd()
+                                .and_then(|p| relative_persisted_bash_cwd(&p, cfg.workspace.main()));
                             let is_denied = matches!(
-                                cfg.approval_rules.evaluate(
+                                cfg.approval_rules.evaluate_with_default_cwd(
                                     "bash",
                                     &call.arguments,
                                     ApprovalPolicy::Commands,
@@ -2877,6 +2881,7 @@ async fn run_turn_inner(
                                     &[],
                                     &[],
                                     false,
+                                    default_bash_cwd_owned.as_deref(),
                                 ),
                                 ApprovalDecision::Deny { .. }
                             );
@@ -3446,6 +3451,21 @@ fn extract_tool_path(raw_args: &str) -> Option<String> {
         .and_then(|v| v.get("path").and_then(Value::as_str).map(str::to_string))
 }
 
+fn relative_persisted_bash_cwd(
+    persisted: &std::path::Path,
+    workspace_root: &std::path::Path,
+) -> Option<String> {
+    if let Some(rel) = crate::path_rules::strip_prefix_posix_fs(persisted, workspace_root) {
+        return (!rel.is_empty()).then_some(rel);
+    }
+    if let Ok(canon_root) = std::fs::canonicalize(workspace_root)
+        && let Some(rel) = crate::path_rules::strip_prefix_posix_fs(persisted, &canon_root)
+    {
+        return (!rel.is_empty()).then_some(rel);
+    }
+    Some(persisted.to_string_lossy().into_owned())
+}
+
 async fn authorize_call(
     sessions: &SessionManager,
     sink: &dyn EventSink,
@@ -3459,7 +3479,14 @@ async fn authorize_call(
     let session_tools = sessions.session_allowed_tools_for_chat(chat_id);
     let session_auto = sessions.is_auto_allow_session_for_chat(chat_id);
 
-    let decision = match cfg.approval_rules.evaluate(
+    let persisted_cwd = (call.name == "bash")
+        .then(|| cfg.workspace.persistent_shell_cwd())
+        .flatten();
+    let default_bash_cwd_owned = persisted_cwd
+        .as_deref()
+        .and_then(|p| relative_persisted_bash_cwd(p, cfg.workspace.main()));
+
+    let decision = match cfg.approval_rules.evaluate_with_default_cwd(
         &call.name,
         &call.arguments,
         cfg.approvals,
@@ -3467,6 +3494,7 @@ async fn authorize_call(
         &session_prefixes,
         &session_tools,
         session_auto,
+        default_bash_cwd_owned.as_deref(),
     ) {
         ApprovalDecision::Allow
             if call.name == "bash"
@@ -3475,9 +3503,10 @@ async fn authorize_call(
                     || cfg.approval_rules.ask_on_recursive_rm)
                 && cfg
                     .approval_rules
-                    .bash_command_escapes_workspace_via_symlink(
+                    .bash_command_escapes_workspace_via_symlink_with_default_cwd(
                         &call.arguments,
                         cfg.workspace.main(),
+                        persisted_cwd.as_deref(),
                     ) =>
         {
             ApprovalDecision::Ask
@@ -3495,7 +3524,7 @@ async fn authorize_call(
             {
                 false
             } else {
-                cfg.approval_rules.evaluate(
+                cfg.approval_rules.evaluate_with_default_cwd(
                     &call.name,
                     &call.arguments,
                     cfg.approvals,
@@ -3503,6 +3532,7 @@ async fn authorize_call(
                     &[],
                     &[],
                     false,
+                    default_bash_cwd_owned.as_deref(),
                 ) == ApprovalDecision::Ask
             };
             Ok(if base_would_ask {

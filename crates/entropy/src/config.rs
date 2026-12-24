@@ -3111,9 +3111,14 @@ impl EntropyConfig {
                 || (resolved.base_url.is_none() && resolved.provider.is_some());
             if target_changed {
                 resolved.provider = None;
+                resolved.wire = sub.wire;
+                resolved.raw_endpoint_url = None;
                 resolved.api_key = None;
                 resolved.api_key_env = None;
+                resolved.model = None;
+                resolved.context_window = None;
                 resolved.request_overrides.headers.clear();
+                resolved.request_overrides.extra_body.clear();
             }
             apply_endpoint_url_wire(&mut resolved, url, sub.wire.is_some());
         }
@@ -3276,11 +3281,19 @@ fn finalize_resolved_endpoint(
         context_window,
         reasoning_effort,
         first_step_effort: resolved.first_step_effort,
-        reasoning_summary: resolved.reasoning_summary.unwrap_or(parent.reasoning_summary),
+        reasoning_summary: resolved.reasoning_summary.unwrap_or_else(|| {
+            if different_endpoint {
+                ReasoningSummary::default()
+            } else {
+                parent.reasoning_summary
+            }
+        }),
         wire: resolved_wire.or_else(|| (!switched_base).then(|| parent.wire_protocol())),
-        stream_idle_timeout_secs: resolved
-            .stream_idle_timeout_secs
-            .or(parent.stream_idle_timeout_secs),
+        stream_idle_timeout_secs: resolved.stream_idle_timeout_secs.or_else(|| {
+            (!different_endpoint)
+                .then_some(parent.stream_idle_timeout_secs)
+                .flatten()
+        }),
         request_overrides: if !switched_base {
             let mut merged = parent.request_overrides.clone();
             merged.merge_from(&resolved.request_overrides);
@@ -3387,19 +3400,19 @@ fn apply_preset(out: &mut ResolvedEndpointConfig, preset: &crate::models::Provid
     out.label = Some(preset.label.to_string());
     out.base_url = Some(preset.base_url.to_string());
     out.raw_endpoint_url = None;
-    // Always clear any prior provider's credentials and custom headers before applying the new
-    // preset so keys/tokens never leak across providers.
+    // Always clear any prior provider's credentials, headers, extra_body, model, and context
+    // window before applying the new preset so settings never leak across providers.
     out.api_key = None;
     out.api_key_env = None;
+    out.model = preset.default_model.map(str::to_string);
+    out.context_window = None;
     out.request_overrides.headers.clear();
+    out.request_overrides.extra_body.clear();
     if let Some((env_name, val)) = preset.resolve_api_key_from_env() {
         out.api_key_env = Some(env_name.to_string());
         out.api_key = Some(val);
     } else if let Some(env_name) = preset.api_key_env {
         out.api_key_env = Some(env_name.to_string());
-    }
-    if let Some(default_model) = preset.default_model {
-        out.model = Some(default_model.to_string());
     }
 }
 
@@ -5316,5 +5329,65 @@ profile = "my-claude"
             loaded.warnings
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subagent_override_and_different_endpoint_do_not_leak_wire_model_context_or_idle_timeout() {
+        let mut parent = ModelEndpoint::new(
+            "http://127.0.0.1:8080/v1/chat/completions",
+            "local-key",
+            "local-qwen",
+            32_768,
+        );
+        parent.stream_idle_timeout_secs = Some(60);
+        parent.reasoning_summary = ReasoningSummary::Detailed;
+
+        // Case A: [subagent] inherits Anthropic profile then overrides `base_url` to local OpenAI server.
+        let cfg: EntropyConfig = toml::from_str(
+            r#"
+[profiles.claude]
+provider = "anthropic"
+model = "claude-sonnet-4-5"
+context_window = 200000
+
+[subagent]
+profile = "claude"
+base_url = "http://127.0.0.1:9999/v1"
+"#,
+        )
+        .unwrap();
+        let sub = cfg.resolve_subagent_endpoint(&parent).unwrap();
+        assert_eq!(sub.completions_url, "http://127.0.0.1:9999/v1/chat/completions");
+        assert_eq!(sub.wire_protocol(), WireProtocol::OpenAiCompletions);
+        assert!(sub.model.is_empty(), "stale profile model leaked: {}", sub.model);
+        assert_eq!(sub.context_window, 32_768);
+        assert_eq!(
+            sub.stream_idle_timeout_secs, None,
+            "parent stream_idle_timeout_secs must not leak across different endpoints"
+        );
+        assert_eq!(sub.reasoning_summary, ReasoningSummary::Auto);
+
+        // Case B: [subagent] inherits Anthropic profile then switches `provider` to preset with no default_model.
+        let cfg_b: EntropyConfig = toml::from_str(
+            r#"
+[profiles.claude]
+provider = "anthropic"
+model = "claude-sonnet-4-5"
+context_window = 200000
+
+[subagent]
+profile = "claude"
+provider = "ollama"
+"#,
+        )
+        .unwrap();
+        let sub_b = cfg_b.resolve_subagent_endpoint(&parent).unwrap();
+        assert_eq!(sub_b.wire_protocol(), WireProtocol::OpenAiCompletions);
+        assert!(
+            sub_b.model.is_empty(),
+            "stale profile model leaked into ollama preset: {}",
+            sub_b.model
+        );
+        assert_eq!(sub_b.context_window, 32_768);
     }
 }

@@ -651,23 +651,33 @@ impl AppState {
                 }
                 self.push_notice(message, is_error);
             }
-            TuiEvent::PatchApplied { subagent_id, result } => match result {
-                Ok(summary) => {
-                    if let Some(sub) = self.active_subagents.get_mut(&subagent_id) {
-                        sub.patch_status = Some("applied".into());
-                        sub.refresh_patch_exists();
-                    }
-                    self.push_notice(summary, false);
+            TuiEvent::PatchApplied {
+                workspace_seq,
+                chat_id,
+                subagent_id,
+                result,
+            } => {
+                if workspace_seq != self.workspace_seq || chat_id != self.chat.id {
+                    return;
                 }
-                Err(err) => {
-                    if let Some(sub) = self.active_subagents.get_mut(&subagent_id)
-                        && sub.patch_status.as_deref() == Some("applying…")
-                    {
-                        sub.patch_status = None;
+                match result {
+                    Ok(summary) => {
+                        if let Some(sub) = self.active_subagents.get_mut(&subagent_id) {
+                            sub.patch_status = Some("applied".into());
+                            sub.refresh_patch_exists();
+                        }
+                        self.push_notice(summary, false);
                     }
-                    self.push_notice(format!("Apply patch failed: {err}"), true);
+                    Err(err) => {
+                        if let Some(sub) = self.active_subagents.get_mut(&subagent_id)
+                            && sub.patch_status.as_deref() == Some("applying…")
+                        {
+                            sub.patch_status = None;
+                        }
+                        self.push_notice(format!("Apply patch failed: {err}"), true);
+                    }
                 }
-            },
+            }
             TuiEvent::DiffLoaded { seq, title, result } => {
                 if seq != self.workspace_seq {
                     return;
@@ -918,18 +928,28 @@ impl AppState {
                 }
             }
             TuiEvent::McpAuthSucceeded { .. } => {}
-            TuiEvent::McpReady { seq, manager: mgr } => {
+            TuiEvent::McpReady {
+                seq,
+                manager: mgr,
+                timed_out_statuses,
+            } => {
                 if seq != self.mcp_seq {
                     return;
                 }
-                self.mcp_statuses = mgr.statuses().to_vec();
+                let timed_out = timed_out_statuses.is_some();
+                self.mcp_statuses = timed_out_statuses.unwrap_or_else(|| mgr.statuses().to_vec());
                 let connected = self.mcp_statuses.iter().filter(|s| s.connected).count();
                 let tool_count = mgr.tool_count();
                 let prompt_count = mgr.prompts().len();
                 self.mcp_manager = Some(mgr);
                 self.mcp_pending = None;
                 self.slash_suggest_cache.borrow_mut().valid = false;
-                if connected > 0 {
+                if timed_out {
+                    self.push_notice(
+                        "MCP connection timed out after 20s; continuing without MCP tools. Run `/mcp reconnect` to retry.",
+                        true,
+                    );
+                } else if connected > 0 {
                     let prompt_note = if prompt_count > 0 {
                         format!(", {prompt_count} prompt(s)")
                     } else {
@@ -1017,6 +1037,8 @@ impl AppState {
                 self.models_seq = self.models_seq.wrapping_add(1);
                 self.warm_seq = self.warm_seq.wrapping_add(1);
                 self.cache_warm_in_flight = false;
+                self.last_llm_activity = None;
+                self.idle_warm_count = 0;
                 let was_warning = conn.startup_warning.clone();
                 let reachable = conn.reachable;
                 let had_prior = !self.connection.base_url.is_empty() || !self.chat.messages.is_empty();

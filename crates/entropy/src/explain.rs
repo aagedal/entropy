@@ -660,7 +660,12 @@ fn explain_single_segment(seg: &str) -> (String, CommandRisk, Vec<String>) {
     }
 
     if cmd_tokens.is_empty() {
-        return ("No-op".into(), risk, warnings);
+        let msg = if redirect_note.is_empty() {
+            "No-op".into()
+        } else {
+            format!("Redirect output{redirect_note}")
+        };
+        return (msg, risk, warnings);
     }
 
     let env_count = cmd_tokens
@@ -683,13 +688,16 @@ fn explain_single_segment(seg: &str) -> (String, CommandRisk, Vec<String>) {
     }
 
     if unwrapped.is_empty() {
-        let msg = if let Some(priv_tool) = via_priv {
+        let mut msg = if let Some(priv_tool) = via_priv {
             format!("Run interactive/wrapper command with `{priv_tool}`")
         } else if env_count > 0 {
             format!("Set {env_count} shell environment variable(s)")
         } else {
             format!("Run `{}`", cmd_tokens.join(" "))
         };
+        if !redirect_note.is_empty() {
+            msg.push_str(&redirect_note);
+        }
         return (msg, risk, warnings);
     }
 
@@ -1053,5 +1061,21 @@ mod tests {
         }
         let fd_dup = explain_shell_command("echo hello 2>&1");
         assert_eq!(fd_dup.risk, CommandRisk::Low);
+
+        let bare_trunc = explain_shell_command("> /etc/crontab");
+        assert!(bare_trunc.risk >= CommandRisk::Medium);
+        assert!(
+            bare_trunc.summary.contains("/etc/crontab") && bare_trunc.summary != "No-op",
+            "pure redirection must describe target file instead of No-op: {}",
+            bare_trunc.summary
+        );
+
+        let env_trunc = explain_shell_command("FOO=1 > /etc/crontab");
+        assert!(env_trunc.risk >= CommandRisk::Medium);
+        assert!(
+            env_trunc.summary.contains("/etc/crontab"),
+            "env-only segment with redirection must include target file: {}",
+            env_trunc.summary
+        );
     }
 }
