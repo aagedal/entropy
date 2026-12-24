@@ -2553,8 +2553,8 @@ impl EntropyConfig {
         if other.expand_tools.is_some() {
             self.expand_tools = other.expand_tools;
         }
-        if other.theme.is_some() {
-            self.theme = other.theme;
+        if let Some(theme) = non_empty(other.theme) {
+            self.theme = Some(theme);
         }
         if other.max_conversation_width.is_some() {
             self.max_conversation_width = other.max_conversation_width;

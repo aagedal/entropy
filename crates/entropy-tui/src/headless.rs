@@ -139,8 +139,18 @@ impl JsonlSink {
                     let _ = guard.flush();
                 }
                 JsonlWriter::Async { tx, .. } => {
-                    if let Some(sender) = tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                        let _ = sender.send(buf);
+                    let sender = tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Some(sender) = sender {
+                        let send_fn = || {
+                            let _ = sender.send(buf);
+                        };
+                        if tokio::runtime::Handle::try_current()
+                            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+                        {
+                            tokio::task::block_in_place(send_fn);
+                        } else {
+                            send_fn();
+                        }
                     }
                 }
             }
@@ -157,6 +167,15 @@ impl JsonlSink {
             }
         }
     }
+}
+
+impl Drop for JsonlSink {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+impl JsonlSink {
 
     pub(crate) fn emit_summary(
         &self,

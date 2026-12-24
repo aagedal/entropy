@@ -1611,9 +1611,13 @@ pub(crate) fn build_turn_config_with_host(
         let allow_stdio = capabilities.bash && !sandbox.is_enabled();
         allow_stdio
             || mcp.as_ref().is_some_and(|m| {
-                let connected: Vec<_> = m.statuses().iter().filter(|s| s.connected).collect();
-                !connected.is_empty()
-                    && connected.iter().all(|s| {
+                let statuses = m.live_statuses();
+                let enabled: Vec<_> = statuses
+                    .iter()
+                    .filter(|s| s.error.as_deref() != Some("disabled"))
+                    .collect();
+                !enabled.is_empty()
+                    && enabled.iter().all(|s| {
                         config
                             .mcp
                             .get(&s.name)
