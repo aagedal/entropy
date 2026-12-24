@@ -4551,3 +4551,60 @@ fn markdown_inline_triple_backtick_at_line_start_does_not_open_unclosed_fence() 
         "following paragraph should render cleanly:\n{joined}"
     );
 }
+
+#[test]
+fn markdown_bold_does_not_open_unclosed_italic_and_respects_escapes_and_tables() {
+    use ratatui::style::Modifier;
+
+    // 1. `**` bold markers must not satisfy single-`*` italic lookahead.
+    let rows = super::markdown::render_markdown_rows("2*x + **y**", 80);
+    let spans = &rows[0];
+    let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(text, "2*x + y");
+    assert!(
+        spans.iter().all(|s| !s.style.add_modifier.contains(Modifier::ITALIC)),
+        "lone `*` before `**y**` must not open italic: {spans:?}"
+    );
+
+    // 2. Backslash-escaped backtick must not break bold, and escaped `\*` must not open italic.
+    let rows2 = super::markdown::render_markdown_rows(r"**bold with \` inside** and *unclosed \*", 80);
+    let spans2 = &rows2[0];
+    let text2: String = spans2.iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(text2, "bold with ` inside and *unclosed *");
+    assert!(
+        spans2.iter().any(|s| s.content.contains("bold with ` inside") && s.style.add_modifier.contains(Modifier::BOLD)),
+        "expected bold span across escaped backtick: {spans2:?}"
+    );
+    assert!(
+        spans2.iter().all(|s| !s.style.add_modifier.contains(Modifier::ITALIC)),
+        "escaped `\\*` must not satisfy italic lookahead: {spans2:?}"
+    );
+
+    // 3. GFM tables must preserve non-pipe backslashes (paths/regexes/escapes) and escaped trailing `\|`.
+    let table = "| Path | Regex | Text |\n|---|---|---|\n| C:\\Users\\foo | \\d+\\s+ | \\*literal\\* |";
+    let t_rows = super::markdown::render_markdown_rows(table, 120);
+    let joined: String = t_rows
+        .iter()
+        .map(|row| row.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains(r"C:\Users\foo"), "Windows path backslashes lost:\n{joined}");
+    assert!(joined.contains(r"\d+\s+"), "regex backslashes lost:\n{joined}");
+    assert!(joined.contains("*literal*"), "escaped stars lost:\n{joined}");
+    assert!(
+        t_rows
+            .iter()
+            .flat_map(|r| r.iter())
+            .all(|s| !s.style.add_modifier.contains(Modifier::ITALIC)),
+        "escaped stars in table cell must not italicize"
+    );
+
+    let trailing_pipe_table = "a | b\\|\n---|---\nc | d\\|";
+    let tp_rows = super::markdown::render_markdown_rows(trailing_pipe_table, 80);
+    let tp_joined: String = tp_rows
+        .iter()
+        .map(|row| row.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(tp_joined.contains("b|") && tp_joined.contains("d|"), "escaped trailing `\\|` stripped:\n{tp_joined}");
+}

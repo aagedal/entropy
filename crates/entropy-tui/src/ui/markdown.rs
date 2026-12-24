@@ -444,15 +444,31 @@ fn is_table_separator(line: &str) -> bool {
 fn split_table_cells(line: &str) -> Vec<String> {
     let t = line.trim();
     let stripped = t.strip_prefix('|').unwrap_or(t);
-    let stripped = stripped.strip_suffix('|').unwrap_or(stripped);
+    let stripped = if let Some(prefix) = stripped.strip_suffix('|') {
+        let trailing_bs = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
+        if trailing_bs.is_multiple_of(2) {
+            prefix
+        } else {
+            stripped
+        }
+    } else {
+        stripped
+    };
     // Split on unescaped `|` outside inline backtick code spans so `` `a | b` `` and `\|` stay intact.
+    // Only unescape `\|`; preserve all other backslashes (Windows paths, regexes, Markdown escapes
+    // such as `\*`) verbatim for downstream inline parsing.
     let mut cells = Vec::new();
     let mut cur = String::new();
     let mut in_code = false;
     let mut escaped = false;
     for ch in stripped.chars() {
         if escaped {
-            cur.push(ch);
+            if ch == '|' {
+                cur.push('|');
+            } else {
+                cur.push('\\');
+                cur.push(ch);
+            }
             escaped = false;
         } else if ch == '\\' && !in_code {
             escaped = true;
@@ -658,15 +674,31 @@ impl InlineDelimIndex {
         if !runs.is_empty() {
             let mut next_by_len: HashMap<usize, usize> = HashMap::new();
             for &(start, count) in runs.iter().rev() {
-                if let Some(&close_end) = next_by_len.get(&count) {
-                    backtick_close_after.insert(start, close_end);
+                let mut bs = 0usize;
+                while bs < start && chars[start - 1 - bs] == '\\' {
+                    bs += 1;
                 }
+                let escaped_opener = bs % 2 == 1;
+                if !escaped_opener {
+                    if let Some(&close_end) = next_by_len.get(&count) {
+                        backtick_close_after.insert(start, close_end);
+                    }
+                } else if count > 1
+                    && let Some(&close_end) = next_by_len.get(&(count - 1))
+                {
+                    // `\` consumes the first backtick outside inline code, leaving `count - 1`
+                    // unescaped backticks starting at `start + 1`.
+                    backtick_close_after.insert(start + 1, close_end);
+                }
+                // Backslashes are literal inside inline code spans, so every run can still close
+                // an earlier opening run of the same length (e.g. `` `foo\` ``).
                 next_by_len.insert(count, start + count);
             }
         }
 
-        // 2. One O(L) forward pass skipping matched backtick spans, splitting segments at unclosed
-        //    backticks and recording the last valid closing position of each delimiter per segment.
+        // 2. One O(L) forward pass skipping matched backtick spans and backslash escapes,
+        //    splitting segments at unclosed backticks and recording the last valid closing
+        //    position of each delimiter per segment.
         let mut segments: Vec<InlineDelimSegment> = Vec::new();
         let mut cur = InlineDelimSegment {
             end: len,
@@ -678,6 +710,13 @@ impl InlineDelimIndex {
         let mut j = 0usize;
         while j < len {
             let ch = chars[j];
+            if ch == '\\'
+                && j + 1 < len
+                && matches!(chars[j + 1], '*' | '_' | '`' | '~' | '\\' | '[' | ']' | '|')
+            {
+                j += 2;
+                continue;
+            }
             if ch == '`' {
                 if let Some(&after) = backtick_close_after.get(&j) {
                     j = after;
@@ -701,24 +740,41 @@ impl InlineDelimIndex {
                 };
                 continue;
             }
-            if j > 0 && !chars[j - 1].is_whitespace() {
-                match ch {
-                    '*' => {
-                        cur.last_star = j;
-                        if j + 1 < len && chars[j + 1] == '*' {
-                            cur.last_bold = j;
-                        }
-                    }
-                    '~' => {
-                        if j + 1 < len && chars[j + 1] == '~' {
-                            cur.last_strike = j;
-                        }
-                    }
-                    '_' if !(j + 1 < len && chars[j + 1].is_alphanumeric()) => {
-                        cur.last_under = j;
-                    }
-                    _ => {}
+            if ch == '*' {
+                let mut run_len = 1usize;
+                while j + run_len < len && chars[j + run_len] == '*' {
+                    run_len += 1;
                 }
+                if j > 0 && !chars[j - 1].is_whitespace() {
+                    if run_len >= 2 {
+                        cur.last_bold = j + run_len - 2;
+                    }
+                    // Even `*` runs (`**`, `****`) are always consumed as `**` bold delimiters by
+                    // `parse_inline_spans_with_base` and can never close a single-`*` italic span.
+                    if run_len % 2 == 1 {
+                        cur.last_star = j + run_len - 1;
+                    }
+                }
+                j += run_len;
+                continue;
+            }
+            if ch == '~' {
+                let mut run_len = 1usize;
+                while j + run_len < len && chars[j + run_len] == '~' {
+                    run_len += 1;
+                }
+                if j > 0 && !chars[j - 1].is_whitespace() && run_len >= 2 {
+                    cur.last_strike = j + run_len - 2;
+                }
+                j += run_len;
+                continue;
+            }
+            if j > 0
+                && !chars[j - 1].is_whitespace()
+                && ch == '_'
+                && !(j + 1 < len && chars[j + 1].is_alphanumeric())
+            {
+                cur.last_under = j;
             }
             j += 1;
         }

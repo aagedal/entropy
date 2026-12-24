@@ -467,6 +467,7 @@ impl AppState {
         }
         let tab = requested_tab.unwrap_or_else(|| default_copy_tab(&items));
         self.clear_selection();
+        self.copy_filter_cache.borrow_mut().valid = false;
         self.overlay = Some(Overlay::Copy {
             items,
             tab,

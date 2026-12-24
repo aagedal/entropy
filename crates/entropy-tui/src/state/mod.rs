@@ -1134,6 +1134,8 @@ pub enum TuiEvent {
         is_error: bool,
     },
     PatchApplied {
+        workspace_seq: u64,
+        chat_id: String,
         subagent_id: String,
         result: Result<String, String>,
     },
@@ -1160,6 +1162,7 @@ pub enum TuiEvent {
     McpReady {
         seq: u64,
         manager: Arc<McpManager>,
+        timed_out_statuses: Option<Vec<McpServerStatus>>,
     },
     McpAuthSucceeded {
         seq: u64,
@@ -3806,6 +3809,8 @@ impl AppState {
         self.diff_cache.borrow_mut().clear();
         self.agent_detail_cache.borrow_mut().clear();
         self.command_detail_cache.borrow_mut().clear();
+        self.copy_filter_cache.borrow_mut().valid = false;
+        self.session_tree_cache.borrow_mut().valid = false;
         self.tool_started_at.clear();
         self.tool_durations_ms.clear();
         self.turn_started_at = None;
@@ -5011,6 +5016,7 @@ impl AppState {
 
     pub fn open_sessions_overlay(&mut self) {
         let items = self.store.list(&self.project_id);
+        self.session_tree_cache.borrow_mut().valid = false;
         let selected = build_session_tree(&items, "")
             .iter()
             .position(|row| row.summary.id == self.chat.id)
@@ -5989,6 +5995,10 @@ impl AppState {
     }
 
     pub fn select_model(&mut self, model: ModelInfo) {
+        self.warm_seq = self.warm_seq.wrapping_add(1);
+        self.cache_warm_in_flight = false;
+        self.last_llm_activity = None;
+        self.idle_warm_count = 0;
         self.connection.model = model.id.clone();
         if let Some(ctx) = model
             .context_window

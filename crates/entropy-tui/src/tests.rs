@@ -3547,3 +3547,55 @@ fn spawn_mcp_connect_clears_stale_mcp_statuses_when_disconnected_by_mode_or_sand
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn save_profile_cli_clears_stale_extra_body_when_target_changes() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-save-profile-extra-body-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[profiles.work]
+provider = "openrouter"
+model = "anthropic/claude-sonnet-4"
+
+[profiles.work.extra_body]
+min_p = 0.05
+"#,
+    )
+    .unwrap();
+
+    save_profile_cli_to(
+        &cfg_path,
+        "work",
+        Some("anthropic"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+
+    let saved = EntropyConfig::load_file(&cfg_path).unwrap();
+    let prof = saved.profiles.get("work").unwrap();
+    assert_eq!(prof.provider.as_deref(), Some("anthropic"));
+    assert!(
+        prof.extra_body.is_empty(),
+        "switching profile target must clear stale extra_body: {:?}",
+        prof.extra_body
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
