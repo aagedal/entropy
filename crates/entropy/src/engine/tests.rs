@@ -4415,3 +4415,47 @@ async fn minimal_context_tail_recovery_does_not_replay_disabled_read_tool() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stray_backtick_in_thinking_prose_does_not_swallow_closing_think_tag() {
+    // Explicit `<think>` with a stray backtick in thought prose and inline code in the answer.
+    let mut reply = StreamReply {
+        content: "<think>\nCheck for a stray ` character in the input.\n</think>\nUpdate `src/lib.rs` to handle it.".into(),
+        ..Default::default()
+    };
+    crate::engine::sse::normalize_inline_thinking(&mut reply);
+    assert!(!reply.cut_mid_thought);
+    assert!(reply.reasoning.contains("stray ` character"));
+    assert_eq!(reply.content, "Update `src/lib.rs` to handle it.");
+
+    // Prompt-prefilled (unopened) `</think>` with stray backtick in thought prose and backticks in answer.
+    let mut prefilled = StreamReply {
+        content: "Check for a stray ` character.\n</think>\nRun `cargo test` now.".into(),
+        ..Default::default()
+    };
+    crate::engine::sse::normalize_inline_thinking(&mut prefilled);
+    assert!(!prefilled.cut_mid_thought);
+    assert!(prefilled.reasoning.contains("stray ` character"));
+    assert_eq!(prefilled.content, "Run `cargo test` now.");
+}
+
+#[test]
+fn tasks_items_replacement_deduplicates_explicit_and_default_ids() {
+    let mut chat = Chat::new("proj");
+    let sink = CollectingSink::new();
+    let args = json!({
+        "items": [
+            { "id": "2", "title": "First", "status": "pending" },
+            { "title": "Second", "status": "pending" },
+            { "id": "2", "title": "Duplicate explicit", "status": "pending" },
+            { "title": "Fourth", "status": "pending" }
+        ]
+    })
+    .to_string();
+    let _ = run_tasks_tool(&mut chat, &args, &sink);
+    let ids: Vec<&str> = chat.tasks.iter().map(|t| t.id.as_str()).collect();
+    let unique: std::collections::HashSet<&str> = ids.iter().copied().collect();
+    assert_eq!(ids.len(), 4);
+    assert_eq!(unique.len(), 4, "task IDs must be unique: {ids:?}");
+    assert_eq!(ids[0], "2");
+}

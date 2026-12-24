@@ -737,6 +737,14 @@ pub fn visible_stream_prefix(content: &str) -> &str {
 /// Only accepts calls whose `name` matches one of the offered `allowed_tools` and ignores
 /// matches inside fenced or inline Markdown code spans so prose discussing syntax never misfires.
 pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (String, Vec<ToolCall>) {
+    extract_text_tool_calls_with_truncation(content, allowed_tools, true)
+}
+
+pub(crate) fn extract_text_tool_calls_with_truncation(
+    content: &str,
+    allowed_tools: &[Value],
+    allow_unclosed_repair: bool,
+) -> (String, Vec<ToolCall>) {
     let allowed_names: std::collections::HashSet<&str> = allowed_tools
         .iter()
         .filter_map(|t| {
@@ -991,25 +999,31 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
                         continue;
                     }
                     _ => {
-                        // Try repairing up to the next opener or end of content.
-                        let next_open = content[abs_json_start..]
-                            .find(OPEN_INK)
-                            .map(|r| abs_json_start + r)
-                            .unwrap_or(content.len());
-                        let candidate = content[abs_json_start..next_open].trim();
-                        let repaired = repair_tool_arguments(candidate);
-                        if let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(&repaired)
-                            && let Some((name, arguments)) =
-                                parse_json_tool_call_value(&val, &allowed_names, allowed_tools)
-                        {
-                            cleaned.push_str(&content[cursor..start]);
-                            calls.push(ToolCall {
-                                id: super::next_synthetic_call_id("call_text"),
-                                name,
-                                arguments,
-                            });
-                            cursor = next_open;
-                            continue;
+                        // Do not synthesize closing braces onto a truncated/prematurely-closed
+                        // stream (`allow_unclosed_repair == false`), so a cut-off Inkling tool call
+                        // cannot execute with missing required fields.
+                        if allow_unclosed_repair {
+                            // Try repairing up to the next opener or end of content.
+                            let next_open = content[abs_json_start..]
+                                .find(OPEN_INK)
+                                .map(|r| abs_json_start + r)
+                                .unwrap_or(content.len());
+                            let candidate = content[abs_json_start..next_open].trim();
+                            let repaired = repair_tool_arguments(candidate);
+                            if let Ok(val @ Value::Object(_)) =
+                                serde_json::from_str::<Value>(&repaired)
+                                && let Some((name, arguments)) =
+                                    parse_json_tool_call_value(&val, &allowed_names, allowed_tools)
+                            {
+                                cleaned.push_str(&content[cursor..start]);
+                                calls.push(ToolCall {
+                                    id: super::next_synthetic_call_id("call_text"),
+                                    name,
+                                    arguments,
+                                });
+                                cursor = next_open;
+                                continue;
+                            }
                         }
                         let after = start + OPEN_INK.len();
                         cleaned.push_str(&content[cursor..after]);
@@ -1078,6 +1092,11 @@ pub(crate) fn find_inline_code_span_ranges(
         } else {
             len
         };
+        if bytes[i] == b'\n' {
+            failed_lengths.clear();
+            i += 1;
+            continue;
+        }
         if bytes[i] != b'`' {
             i += 1;
             continue;
@@ -1090,9 +1109,11 @@ pub(crate) fn find_inline_code_span_ranges(
         if failed_lengths.contains(&tick_count) {
             continue;
         }
+        // Bound inline code spans to the current line so a stray unmatched backtick in prose
+        // never crosses `\n` into a subsequent `<tool_call>` block containing backticks.
         let mut scan = i;
         let mut closed = None;
-        while scan < seg_end {
+        while scan < seg_end && bytes[scan] != b'\n' {
             if bytes[scan] == b'`' {
                 let close_start = scan;
                 while scan < seg_end && bytes[scan] == b'`' {

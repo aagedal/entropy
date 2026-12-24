@@ -393,8 +393,10 @@ pub(crate) fn run_tasks_tool(
         return "Error: `items` must be an array of `{title, status}` objects.".into();
     };
 
-    let mut next_tasks = Vec::with_capacity(arr.len().min(MAX_TASKS));
-    for (idx, item) in arr.iter().take(MAX_TASKS).enumerate() {
+    let mut parsed_items: Vec<(Option<String>, String, crate::chat::TaskStatus)> =
+        Vec::with_capacity(arr.len().min(MAX_TASKS));
+    let mut reserved_ids = std::collections::HashSet::new();
+    for item in arr.iter().take(MAX_TASKS) {
         let Some(raw_title) = item.get("title").and_then(Value::as_str) else {
             continue;
         };
@@ -412,21 +414,34 @@ pub(crate) fn run_tasks_tool(
             .get("status")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or(crate::chat::TaskStatus::Pending);
-        let id = item
-            .get("id")
-            .and_then(|v| {
-                v.as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| v.as_u64().map(|n| n.to_string()))
-            })
-            .unwrap_or_else(|| (idx + 1).to_string());
-        next_tasks.push(crate::chat::TaskItem {
-            id,
-            title: clean_title,
-            status,
+        let explicit_id = item.get("id").and_then(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
         });
+        if let Some(ref eid) = explicit_id {
+            reserved_ids.insert(eid.clone());
+        }
+        parsed_items.push((explicit_id, clean_title, status));
+    }
+
+    let mut next_tasks = Vec::with_capacity(parsed_items.len());
+    let mut used_ids = std::collections::HashSet::with_capacity(parsed_items.len());
+    let mut next_auto_id = 1usize;
+    for (explicit_id, title, status) in parsed_items {
+        let id = match explicit_id {
+            Some(eid) if used_ids.insert(eid.clone()) => eid,
+            _ => loop {
+                let cand = next_auto_id.to_string();
+                next_auto_id += 1;
+                if !reserved_ids.contains(&cand) && used_ids.insert(cand.clone()) {
+                    break cand;
+                }
+            },
+        };
+        next_tasks.push(crate::chat::TaskItem { id, title, status });
     }
 
     chat.tasks = next_tasks;

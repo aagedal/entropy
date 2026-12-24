@@ -5921,3 +5921,84 @@ fn openai_completions_hoists_input_image_parts_from_tool_messages() {
         "expected hoisted input_image part in OpenAiCompletions payload: {hoisted}"
     );
 }
+
+#[test]
+fn stray_backtick_in_prose_does_not_blind_text_tool_call_extraction() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "parameters": {
+                "type": "object",
+                "properties": { "command": { "type": "string" } }
+            }
+        }
+    })];
+    let text = "Found a stray ` in the template.\n<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"echo `date`\"}}</tool_call>";
+    let (cleaned, calls) = extract_text_tool_calls(text, &tools);
+    assert_eq!(calls.len(), 1, "expected tool call extracted despite prior stray backtick");
+    assert_eq!(calls[0].name, "bash");
+    assert_eq!(cleaned, "Found a stray ` in the template.");
+}
+
+#[test]
+fn truncated_inkling_tool_call_does_not_synthesize_closing_braces() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "edit",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "old_string": { "type": "string" },
+                    "new_string": { "type": "string" }
+                }
+            }
+        }
+    })];
+    let truncated = "<|content_invoke_tool_json|>{\"name\":\"edit\",\"arguments\":{\"path\":\"a.rs\",\"old_string\":\"foo\",";
+    let (_cleaned, calls) =
+        repair::extract_text_tool_calls_with_truncation(truncated, &tools, false);
+    assert!(
+        calls.is_empty(),
+        "truncated stream must not synthesize closing braces for unclosed Inkling tool call: {calls:?}"
+    );
+}
+
+#[test]
+fn gemini_multi_type_union_uses_parameters_json_schema_fallback() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "description": "Look up an item",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": ["string", "integer"] }
+                },
+                "required": ["id"]
+            }
+        }
+    })];
+    let body = build_stream_request_for_window_with_summary(
+        WireProtocol::GoogleGenAi,
+        "gemini-2.5-pro",
+        "sys",
+        &[json!({ "role": "user", "content": "hi" })],
+        &tools,
+        ReasoningEffort::default(),
+        ReasoningSummary::default(),
+        None,
+    );
+    let decl = &body["tools"][0]["functionDeclarations"][0];
+    assert!(
+        decl.get("parametersJsonSchema").is_some(),
+        "multi-type JSON Schema union must fall back to parametersJsonSchema: {decl}"
+    );
+    assert_eq!(
+        decl["parametersJsonSchema"]["properties"]["id"]["type"],
+        json!(["string", "integer"])
+    );
+}

@@ -850,8 +850,14 @@ pub fn html_to_markdown(html: &str) -> String {
                 continue;
             }
             let is_close = trimmed.starts_with('/');
-            let is_self_closing = !is_close && trimmed.ends_with('/');
-            let inner = trimmed.trim_start_matches('/').trim_end_matches('/').trim();
+            let is_self_closing = !is_close && is_html_self_closing_tag(trimmed);
+            let inner = if is_self_closing {
+                trimmed.trim_end_matches('/')
+            } else {
+                trimmed
+            }
+            .trim_start_matches('/')
+            .trim();
             let tag_name = inner
                 .split(|c: char| c.is_ascii_whitespace() || c == '/')
                 .next()
@@ -1052,6 +1058,39 @@ pub fn html_to_markdown(html: &str) -> String {
     } else {
         cleaned
     }
+}
+
+fn is_html_self_closing_tag(trimmed: &str) -> bool {
+    let Some(before) = trimmed.strip_suffix('/') else {
+        return false;
+    };
+    if before.is_empty() {
+        return false;
+    }
+    let mut quote: Option<u8> = None;
+    let mut token_has_eq = false;
+    for b in before.bytes() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b if b.is_ascii_whitespace() => token_has_eq = false,
+                b'=' => token_has_eq = true,
+                _ => {}
+            }
+        }
+    }
+    if quote.is_some() {
+        return false;
+    }
+    let last = *before.as_bytes().last().unwrap();
+    if last.is_ascii_whitespace() || last == b'"' || last == b'\'' {
+        return true;
+    }
+    !token_has_eq
 }
 
 fn push_block_break(out: &mut String) {
@@ -1515,5 +1554,21 @@ mod tests {
             "expected clean link in markdown: {md:?}"
         );
         assert!(!md.contains("href="), "raw html attribute leaked: {md:?}");
+    }
+
+    #[test]
+    fn html_to_markdown_unquoted_trailing_slash_urls_are_not_self_closing() {
+        let md = html_to_markdown(
+            r#"<p><a href=https://example.com/>Docs</a></p><script src=https://cdn.example.com/a/>var secret = 1;</script><p>End</p>"#,
+        );
+        assert!(
+            md.contains("[Docs](https://example.com/)"),
+            "unquoted trailing-slash href must preserve full URL and link text: {md:?}"
+        );
+        assert!(
+            !md.contains("var secret"),
+            "script tag with unquoted trailing-slash src must still skip script body: {md:?}"
+        );
+        assert!(md.contains("End"), "trailing content lost: {md:?}");
     }
 }
