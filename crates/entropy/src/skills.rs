@@ -514,8 +514,9 @@ pub fn save_edited_skill_in(
         return save_skill_in(default_base_dir, scope, name, &desc, body);
     };
 
-    // Case 1: Same slug — update `SKILL.md` atomically in place without moving directories.
-    if slug == old.name {
+    // Case 1: Same slug or target directory already matches `old_dir` (e.g. aligning mismatched
+    // frontmatter `name` with its existing directory) — update `SKILL.md` atomically in place.
+    if slug == old.name || old_root.join(&slug) == old_dir {
         reject_skill_symlink(old_dir)?;
         reject_skill_symlink(&old.path)?;
         let content = render_skill_md(&slug, &desc, body);
@@ -1305,6 +1306,38 @@ mod tests {
         assert!(renamed2_dir.join(".env.example").is_file());
         assert!(renamed2_dir.join(".templates/note.txt").is_file());
         assert!(!renamed2_dir.join(".DS_Store").exists());
+
+        // A hand-authored skill whose frontmatter `name` differs from its directory name must
+        // succeed when edited to match its own directory name.
+        let mismatched_dir = skills_dir.join("dir-slug");
+        std::fs::create_dir_all(&mismatched_dir).unwrap();
+        let mismatched_path = mismatched_dir.join("SKILL.md");
+        std::fs::write(
+            &mismatched_path,
+            "---\nname: other-name\ndescription: Mismatched\n---\nBody.\n",
+        )
+        .unwrap();
+        let mismatched_skill = Skill {
+            name: "other-name".into(),
+            description: "Mismatched".into(),
+            instructions: "Body.".into(),
+            scope: SkillScope::Project,
+            path: mismatched_path.clone(),
+        };
+        let aligned = save_edited_skill_in(
+            Some(&mismatched_skill),
+            &skills_dir,
+            SkillScope::Project,
+            "dir-slug",
+            "Aligned",
+            "Updated body.",
+        )
+        .unwrap();
+        assert_eq!(aligned.name, "dir-slug");
+        assert_eq!(
+            aligned.path,
+            std::fs::canonicalize(&mismatched_path).unwrap_or(mismatched_path)
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
