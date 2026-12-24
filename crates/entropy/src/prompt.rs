@@ -891,6 +891,9 @@ pub struct PromptConfig {
     /// Optional extra host/user custom instructions appended to `project_instructions` and
     /// accurately counted in [`PromptBreakdown`].
     pub extra_instructions: Option<String>,
+    /// Workspace path boundary rules (`[permissions] hidden_paths` / `write_protected_paths`)
+    /// enforced when reading workspace instruction, override, and project memory files.
+    pub path_rules: crate::path_rules::PathBoundaryRules,
 }
 
 impl PromptConfig {
@@ -920,6 +923,7 @@ impl PromptConfig {
             include_global_memory: true,
             global_memory_override: None,
             extra_instructions: None,
+            path_rules: crate::path_rules::PathBoundaryRules::default(),
         }
     }
 
@@ -989,9 +993,16 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
     // Pi-style full system prompt override if explicitly trusted and defined by the project.
     // Always preserve read-only/Plan-mode and sandbox/environment guard instructions so a custom
     // `SYSTEM.md` can never silently disable safety constraints.
+    let main_roots = [cfg.main_folder.clone()];
+    let main_path_rules = (!cfg.path_rules.hidden_paths.is_empty())
+        .then_some((&cfg.path_rules, main_roots.as_slice()));
     if cfg.trust_project_prompts {
         for rel in SYSTEM_OVERRIDE_FILES {
-            if let Some(custom) = read_contained_project_file(&cfg.main_folder, rel) {
+            if let Some(custom) = read_contained_no_symlink_file(
+                &cfg.main_folder,
+                &cfg.main_folder.join(rel),
+                main_path_rules,
+            ) {
                 let trimmed = custom.trim();
                 if !trimmed.is_empty() {
                     let mut prompt = clip(trimmed, MAX_INSTRUCTIONS * 2);
@@ -1107,7 +1118,11 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
 
     if cfg.trust_project_prompts {
         for rel in SYSTEM_APPEND_FILES {
-            if let Some(extra) = read_contained_project_file(&cfg.main_folder, rel) {
+            if let Some(extra) = read_contained_no_symlink_file(
+                &cfg.main_folder,
+                &cfg.main_folder.join(rel),
+                main_path_rules,
+            ) {
                 let trimmed = extra.trim();
                 if !trimmed.is_empty() {
                     prompt.push_str(&format!("\n{}\n", clip(trimmed, MAX_INSTRUCTIONS)));
@@ -1118,7 +1133,7 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
     }
 
     out.system_prompt = prompt;
-    append_project_instructions(&cfg.main_folder, &mut out.project_instructions);
+    append_project_instructions(&cfg.main_folder, &cfg.path_rules, &mut out.project_instructions);
     if let Some(extra) = cfg
         .extra_instructions
         .as_deref()
@@ -1130,6 +1145,7 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
     }
     append_project_memory_section(
         &cfg.main_folder,
+        &cfg.path_rules,
         cfg.include_global_memory,
         cfg.global_memory_override.as_deref(),
         &mut out.memory,
@@ -1208,7 +1224,11 @@ fn append_override_guards(cfg: &PromptConfig, prompt: &mut String) {
     }
 }
 
-fn append_project_instructions(main: &Path, prompt: &mut String) {
+fn append_project_instructions(
+    main: &Path,
+    path_rules: &crate::path_rules::PathBoundaryRules,
+    prompt: &mut String,
+) {
     let Ok(canon_main) = std::fs::canonicalize(main) else {
         return;
     };
@@ -1258,7 +1278,14 @@ fn append_project_instructions(main: &Path, prompt: &mut String) {
             if !canon_cand.starts_with(&dir) || !seen_files.insert(canon_cand.clone()) {
                 continue;
             }
-            if let Some(text) = read_contained_no_symlink_file(&dir, &candidate, None) {
+            let rule_roots: Vec<PathBuf> = if containment_root != canon_main {
+                vec![canon_main.clone(), containment_root.clone()]
+            } else {
+                vec![canon_main.clone()]
+            };
+            let rules_ctx = (!path_rules.hidden_paths.is_empty())
+                .then_some((path_rules, rule_roots.as_slice()));
+            if let Some(text) = read_contained_no_symlink_file(&dir, &candidate, rules_ctx) {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
                     let clipped = clip(trimmed, remaining);
@@ -1283,6 +1310,7 @@ fn append_project_instructions(main: &Path, prompt: &mut String) {
 
 fn append_project_memory_section(
     main: &Path,
+    path_rules: &crate::path_rules::PathBoundaryRules,
     include_global: bool,
     global_override: Option<&str>,
     prompt: &mut String,
@@ -1301,7 +1329,13 @@ fn append_project_memory_section(
             ));
         }
     }
-    if let Some(memory) = load_project_memory(main) {
+    let memory = if !path_rules.hidden_paths.is_empty() {
+        let roots = [main.to_path_buf()];
+        load_project_memory_with_rules(main, path_rules, &roots)
+    } else {
+        load_project_memory(main)
+    };
+    if let Some(memory) = memory {
         prompt.push_str(&format!(
             "\nProject memory ({PROJECT_MEMORY_FILE}):\n\n{memory}\n"
         ));
@@ -2029,5 +2063,42 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_breakdown_respects_prompt_config_path_rules() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-prompt-hidden-rules-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".entropy")).unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), "SECRET_CLAUDE_RULE").unwrap();
+        std::fs::write(dir.join(".entropy").join("MEMORY.md"), "SECRET_PROJECT_MEM").unwrap();
+        std::fs::write(
+            dir.join(".entropy").join("APPEND_SYSTEM.md"),
+            "SECRET_APPEND_SYS",
+        )
+        .unwrap();
+
+        let mut cfg = PromptConfig::local("demo", dir.clone(), "bash");
+        cfg.include_global_memory = false;
+        cfg.trust_project_prompts = true;
+        cfg.path_rules = crate::path_rules::PathBoundaryRules::new(
+            vec!["CLAUDE.md".into(), ".entropy/".into()],
+            vec![],
+        );
+
+        let built = build(&cfg);
+        assert!(!built.contains("SECRET_CLAUDE_RULE"), "{built}");
+        assert!(!built.contains("SECRET_PROJECT_MEM"), "{built}");
+        assert!(!built.contains("SECRET_APPEND_SYS"), "{built}");
+
+        // Trusted `.entropy/SYSTEM.md` override is also hidden when matched by `hidden_paths`.
+        std::fs::write(dir.join(".entropy").join("SYSTEM.md"), "SECRET_SYS_OVERRIDE").unwrap();
+        let built2 = build(&cfg);
+        assert!(!built2.contains("SECRET_SYS_OVERRIDE"), "{built2}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

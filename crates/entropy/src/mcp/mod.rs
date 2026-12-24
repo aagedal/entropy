@@ -3201,7 +3201,14 @@ impl McpManager {
 
     /// Reads an MCP resource (`resources/read`) from `server` (or infers the server if `uri` is unique).
     pub async fn read_resource(&self, server: Option<&str>, uri: &str) -> anyhow::Result<String> {
-        let server_name = self.resolve_resource_server(server, uri)?;
+        let server_name = match self.resolve_resource_server(server, uri) {
+            Ok(name) => name,
+            Err(_) if server.is_none_or(|s| s.trim().is_empty()) => {
+                self.retry_failed_http_servers().await;
+                self.resolve_resource_server(server, uri)?
+            }
+            Err(e) => return Err(e),
+        };
         let client = self.ensure_client(&server_name).await?;
         client.read_resource(uri).await
     }
@@ -3213,7 +3220,14 @@ impl McpManager {
         name: &str,
         arguments: Value,
     ) -> anyhow::Result<Vec<McpPromptMessage>> {
-        let server_name = self.resolve_prompt_server(server, name)?;
+        let server_name = match self.resolve_prompt_server(server, name) {
+            Ok(name) => name,
+            Err(_) if server.is_none_or(|s| s.trim().is_empty()) => {
+                self.retry_failed_http_servers().await;
+                self.resolve_prompt_server(server, name)?
+            }
+            Err(e) => return Err(e),
+        };
         let client = self.ensure_client(&server_name).await?;
         client.get_prompt(name, arguments).await
     }
@@ -4023,6 +4037,14 @@ impl ToolProvider for McpManager {
                         },
                     };
                 }
+                let cancelled = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel) => true,
+                    _ = self.retry_failed_http_servers() => false,
+                };
+                if cancelled {
+                    return "Not run: the user stopped the agent.".into();
+                }
                 return self.list_resources_text(&parsed_args);
             }
 
@@ -4064,6 +4086,14 @@ impl ToolProvider for McpManager {
                             Err(e) => format!("Error: {e:#}"),
                         },
                     };
+                }
+                let cancelled = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel) => true,
+                    _ = self.retry_failed_http_servers() => false,
+                };
+                if cancelled {
+                    return "Not run: the user stopped the agent.".into();
                 }
                 return self.list_prompts_text(&parsed_args);
             }
@@ -4434,12 +4464,20 @@ fn resolve_tool_in_slice(tools: &[McpToolInfo], requested: &str) -> Option<McpTo
         let srv = srv.trim();
         let tool = tool.trim();
         if !srv.is_empty() && !tool.is_empty() {
+            // Prefer exact `(server, remote_name)` before falling back to normalized qualified
+            // names so punctuation-colliding servers (`a.b` vs `a_b`) or tools (`get.user` vs
+            // `get/user`) route to the explicitly requested target.
+            if let Some(t) = tools
+                .iter()
+                .find(|t| t.server.eq_ignore_ascii_case(srv) && t.remote_name.eq_ignore_ascii_case(tool))
+            {
+                return Some(t.clone());
+            }
             let normalized_qual = qualify_tool_name(srv, tool);
-            if let Some(t) = tools.iter().find(|t| {
-                t.qualified_name.eq_ignore_ascii_case(&normalized_qual)
-                    || (t.server.eq_ignore_ascii_case(srv)
-                        && t.remote_name.eq_ignore_ascii_case(tool))
-            }) {
+            if let Some(t) = tools
+                .iter()
+                .find(|t| t.qualified_name.eq_ignore_ascii_case(&normalized_qual))
+            {
                 return Some(t.clone());
             }
         }

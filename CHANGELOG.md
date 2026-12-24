@@ -2,6 +2,26 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [0.17.0] - 2026-12-24
+
+### Session Export, Resilient Resume, Auto-Resized Images & TUI Ergonomics
+- **`/export` (Markdown & JSON) & graceful moved-workspace resume/fork**: Added `/export [md|json] [path]` with secret masking, dynamic code-fence escaping, and multimodal tool-image summaries without dumping raw base64; upgraded `--session` / `--fork` to recover and fork sessions smoothly when a project directory was moved, renamed, or deleted, while validating `--session` and `--image` before creating `--worktree` checkouts.
+- **Automatic oversized image resizing & EXIF orientation preservation**: Added automatic downscaling of oversized PNG/JPEG/WebP/GIF attachments and tool-returned images to a `2048px` long edge (with EXIF orientation applied before resizing and graceful fallback for `<= 10 MiB` images hitting codec/memory limits), configurable via `image_auto_resize` / `image_max_dimension` (`docs/config.schema.json`) and `--no-image-resize` / `--image-max-dimension` CLI flags.
+- **Queued `/compact` & cancel-all sub-agents hotkey**: Added queuing for `/compact [focus]` while a turn is busy (automatically cancelled on `Esc` or `Ctrl+C`), plus `X` in the Agents overlay to cancel all active sub-agents and chat-scoped single-agent cancellation (`x`) with list-selection clamping.
+- **Non-interactive Git SSH, unsafe snapshot guards & reasoning-aware compaction**: Enforced `GIT_SSH_COMMAND` `BatchMode=yes` across platforms, added unsafe Git snapshot guards, parent-directory `fsync` on atomic writes, and reasoning-aware compaction caps.
+
+### Security, Sandbox & Boundary Hardening
+- **Shell approval parser, path rules & OS sandbox hardening**: Fixed a critical POSIX shell `#` comment parser bypass after `$(...)` and `` `...` `` substitutions (`echo $()#; rm -rf /`, ``echo `true`#; rm -rf /``); hardened wrapper-prefixed `cd` (`builtin cd`, `FOO=1 cd`), `<<<` here-strings, and absolute/`..` paths against root-anchored `hidden_paths` / `write_protected_paths` and symlink escapes; hardened shell approval wrappers, Linux Bubblewrap/Landlock glob and symlink rules, macOS Seatbelt escaping, Windows `tar` extraction, and host-side Git filter/merge-driver neutralization across checkpoints, worktrees, and `/import skills` `git clone`.
+- **Prompt, header & profile credential isolation**: Enforced `PromptConfig.path_rules` (`hidden_paths`) across root `AGENTS.md`/`CLAUDE.md`, `.entropy/MEMORY.md`, and trusted `SYSTEM.md`/`APPEND_SYSTEM.md`; isolated top-level `[headers]` from named `[profiles.<name>]` endpoints and cleared prior profile `headers` / `api_key` / `api_key_env` when `[subagent].base_url` or CLI `--save-profile` switches endpoints; fixed `parse_header_entry` for `Name=Value` headers containing colons (e.g. `HTTP-Referer=https://...`).
+
+### Core Engine, Wire, Tools, LSP & MCP Reliability
+- **Wire streaming, retries & engine correctness**: Guarded mid-tool-call SSE EOF, SSE multi-redirects, repetition-guard UTF-8 resets, backticks inside `<think>` blocks, Responses API IDs/usage, unified diff headers, and late steer draining before doom-loop termination; preserved query strings on wire overrides without `base_url` and enforced dangling tool-call replay policies.
+- **Tools, LSP, MCP & sub-agent fixes**: Hardened `read` allowlists, child PID reaping, and Windows `clippy::collapsible_if` in `BackgroundProcessManager::stop`; normalized incoming LSP `definition`, `references`, `workspace_symbol`, and `diagnostics` columns (alongside `WorkspaceEdit`s) from non-UTF-16 `positionEncoding` back to UTF-16; fixed MCP tool disambiguation to prefer exact `(server, remote_name)` on punctuation collisions, skipped redundant OAuth refreshes on 401, and enabled HTTP server recovery for `mcp_resource` / `mcp_prompt` (`list`/`read`/`get`); preserved `SubagentMeta.patch_path` when a resumed worktree patch fails to re-apply with no new edits; failed closed on malformed edit previews.
+
+### TUI, ACP, RPC, Benchmarking & Packaging
+- **TUI, ACP & RPC lifecycle fixes**: Fixed ACP `PromptFinished` sequencing and `session/close` + stdin EOF draining so cancelled prompt responses are never dropped; rewrote `[modes]`, `[subagent]`, and `[oracle]` profile references when renaming profiles in `/provider` (`Ctrl+E`); cleared stale sub-agent previews, preserved explicit profile wire overrides and CLI endpoint flags, rejected incompatible `--image` / `--session` flags with `--acp` / `--rpc`, allowed Windows AltGr input, counted UTF-8 characters accurately in memory, and improved TUI/ACP/RPC responsiveness and cache invalidation.
+- **Benchmarking, Homebrew & release pipeline**: Hardened `benchmarks/context-bench`, `packaging/homebrew/render_formula.py`, `.github/workflows/release.yml`, and `docs/config.schema.json`.
+
 ## [0.16.1] - 2026-12-22
 
 ### Built-In Custom API Endpoints (Local, LAN & Remote)

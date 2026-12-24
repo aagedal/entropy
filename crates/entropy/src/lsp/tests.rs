@@ -1896,3 +1896,51 @@ async fn lsp_workspace_edit_preserves_utf8_encoding_across_secondary_folders_dir
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn normalize_incoming_locations_symbols_and_diagnostics_from_utf8_to_utf16() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-lsp-norm-incoming-utf8-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("demo.rs");
+    // `let s = "🚀"; foo();`
+    // UTF-8 byte offset of `foo`: 9 (`let s = "`) + 4 (`🚀`) + 3 (`"; `) = 16 -> 1-based col 17.
+    // UTF-16 code-unit offset of `foo`: 9 + 2 (`🚀`) + 3 = 14 -> 1-based col 15.
+    std::fs::write(&file, "let s = \"🚀\"; foo();\n").unwrap();
+    let canon_dir = std::fs::canonicalize(&dir).unwrap();
+    let canon_file = std::fs::canonicalize(&file).unwrap();
+
+    let mut locs = vec![LspLocation {
+        path: "demo.rs".into(),
+        line: 1,
+        col: 17,
+    }];
+    normalize_lsp_locations_to_utf16(&mut locs, PositionEncoding::Utf8, &canon_dir).await;
+    assert_eq!(locs[0].col, 15);
+
+    let mut syms = vec![LspWorkspaceSymbol {
+        name: "foo".into(),
+        kind: "fn",
+        container: None,
+        path: canon_file.clone(),
+        line: 1,
+        col: 17,
+    }];
+    normalize_workspace_symbols_to_utf16(&mut syms, PositionEncoding::Utf8, &canon_dir).await;
+    assert_eq!(syms[0].col, 15);
+
+    let mut diags = vec![LspDiagnostic {
+        line: 1,
+        col: 17,
+        severity: 1,
+        code: None,
+        message: "err".into(),
+    }];
+    normalize_lsp_diagnostics_to_utf16(&mut diags, &canon_file, PositionEncoding::Utf8).await;
+    assert_eq!(diags[0].col, 15);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

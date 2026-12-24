@@ -2569,28 +2569,26 @@ impl BackgroundProcessManager {
             )
         };
 
+        // Give the process group a short grace window to handle SIGTERM cleanly before SIGKILL.
+        #[cfg(unix)]
         if !*exited_rx.borrow() {
-            // Give the process group a short grace window to handle SIGTERM cleanly before SIGKILL.
-            #[cfg(unix)]
-            {
-                send_stop_signal(&stop_tx, BgStopSignal::Terminate);
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(200),
-                    exited_rx.wait_for(|&done| done),
-                )
-                .await;
-            }
+            send_stop_signal(&stop_tx, BgStopSignal::Terminate);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(200),
+                exited_rx.wait_for(|&done| done),
+            )
+            .await;
+        }
 
-            if !*exited_rx.borrow() {
-                send_stop_signal(&stop_tx, BgStopSignal::Kill);
-                // Wait for the monitor task to observe the OS reap (bounded so an unkillable
-                // kernel D-state process never hangs teardown indefinitely).
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(500),
-                    exited_rx.wait_for(|&done| done),
-                )
-                .await;
-            }
+        if !*exited_rx.borrow() {
+            send_stop_signal(&stop_tx, BgStopSignal::Kill);
+            // Wait for the monitor task to observe the OS reap (bounded so an unkillable
+            // kernel D-state process never hangs teardown indefinitely).
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                exited_rx.wait_for(|&done| done),
+            )
+            .await;
         }
 
         let (summary, tail, trim_prefix) = {

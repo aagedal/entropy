@@ -3301,3 +3301,168 @@ fn validate_session_exists_before_worktree_rejects_missing_and_accepts_existing(
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn save_profile_clears_stale_credentials_on_target_change_and_rename_rewrites_refs() {
+    let root = std::env::temp_dir().join(format!(
+        "entropy-profile-cred-rename-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let cfg_path = root.join("config.toml");
+
+    // 1. Seed a cloud profile with API key and custom header, then update it to a local URL.
+    crate::save_profile_cli_to(
+        &cfg_path,
+        "work",
+        Some("openai"),
+        None,
+        None,
+        Some("sk-live-secret"),
+        None,
+        Some("gpt-5"),
+        Some(128_000),
+        None,
+        None,
+        std::collections::BTreeMap::from([("OpenAI-Organization".into(), "org-123".into())]),
+    )
+    .unwrap();
+
+    // Updating only the model on the same provider preserves credentials and headers.
+    crate::save_profile_cli_to(
+        &cfg_path,
+        "work",
+        Some("openai"),
+        None,
+        None,
+        None,
+        None,
+        Some("gpt-5.1"),
+        None,
+        None,
+        None,
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    let same_target = EntropyConfig::load_file(&cfg_path).unwrap();
+    let same_prof = same_target.profiles.get("work").unwrap();
+    assert_eq!(same_prof.api_key.as_deref(), Some("sk-live-secret"));
+    assert_eq!(
+        same_prof.headers.get("OpenAI-Organization").map(String::as_str),
+        Some("org-123")
+    );
+
+    // Switching the same profile name to a different URL must clear stale key, headers, model, and context_window.
+    crate::save_profile_cli_to(
+        &cfg_path,
+        "work",
+        None,
+        Some("http://127.0.0.1:8001/v1"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    let switched = EntropyConfig::load_file(&cfg_path).unwrap();
+    let switched_prof = switched.profiles.get("work").unwrap();
+    assert!(switched_prof.api_key.is_none());
+    assert!(switched_prof.api_key_env.is_none());
+    assert!(switched_prof.headers.is_empty());
+    assert!(switched_prof.model.is_none());
+    assert!(switched_prof.context_window.is_none());
+
+    // 2. Renaming a profile rewrites `[modes]`, `[subagent]`, and `[oracle]` references on disk and in memory.
+    let mut cfg = switched;
+    cfg.profile = Some("work".into());
+    cfg.modes.plan_profile = Some("work".into());
+    cfg.modes.build_profile = Some("work".into());
+    cfg.subagent.profile = Some("work".into());
+    cfg.oracle.profile = Some("work".into());
+    cfg.save_file(&cfg_path).unwrap();
+
+    let store = ChatStore::at(root.join("chats"));
+    let project_id = project_id_for_path(&root);
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        Connection {
+            base_url: "http://127.0.0.1:8001/v1".into(),
+            api_key: String::new(),
+            model: "local".into(),
+            context_window: 32_768,
+            available_models: Vec::new(),
+            source_label: "work".into(),
+            profile: Some("work".into()),
+            provider: None,
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: ReasoningEffort::Auto,
+            first_step_effort: None,
+            reasoning_summary: entropy::ReasoningSummary::Auto,
+            cache_warming: entropy::CacheWarmingMode::Off,
+            stream_idle_timeout_secs: None,
+            request_overrides: entropy::RequestOverrides::default(),
+            cli_headers: Default::default(),
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            auto_detected: false,
+            startup_warning: None,
+        },
+        cfg.clone(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new(&project_id),
+    );
+    state
+        .save_custom_endpoint_profile_to(
+            &cfg_path,
+            Some("work"),
+            "work-v2".into(),
+            cfg.profiles.get("work").unwrap().clone(),
+        )
+        .unwrap();
+
+    assert_eq!(state.config.modes.plan_profile.as_deref(), Some("work-v2"));
+    assert_eq!(state.config.modes.build_profile.as_deref(), Some("work-v2"));
+    assert_eq!(state.config.subagent.profile.as_deref(), Some("work-v2"));
+    assert_eq!(state.config.oracle.profile.as_deref(), Some("work-v2"));
+
+    let reloaded = EntropyConfig::load_file(&cfg_path).unwrap();
+    assert_eq!(reloaded.modes.plan_profile.as_deref(), Some("work-v2"));
+    assert_eq!(reloaded.modes.build_profile.as_deref(), Some("work-v2"));
+    assert_eq!(reloaded.subagent.profile.as_deref(), Some("work-v2"));
+    assert_eq!(reloaded.oracle.profile.as_deref(), Some("work-v2"));
+
+    // 3. Ctrl+C while busy clears queued `/compact` and restores queued prompt to composer.
+    state.busy = true;
+    state.queued_compact = Some(Some("focus".into()));
+    state.queued_prompt = Some(crate::state::QueuedPrompt {
+        text: "follow up".into(),
+        images: Vec::new(),
+    });
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let _ = handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    assert!(state.queued_compact.is_none());
+    assert!(state.queued_prompt.is_none());
+    assert_eq!(state.composer.text, "follow up");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

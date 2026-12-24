@@ -77,12 +77,10 @@ pub fn parse_header_entry(raw: &str) -> Result<(String, String), String> {
     if trimmed.is_empty() {
         return Err("Header entry cannot be empty.".into());
     }
-    let (name_raw, val_raw) = trimmed
-        .split_once(':')
-        .or_else(|| trimmed.split_once('='))
-        .ok_or_else(|| {
-            format!("Invalid header `{trimmed}` (expected `Header-Name: value`).")
-        })?;
+    let delim = trimmed.find([':', '=']).ok_or_else(|| {
+        format!("Invalid header `{trimmed}` (expected `Header-Name: value`).")
+    })?;
+    let (name_raw, val_raw) = (&trimmed[..delim], &trimmed[delim + 1..]);
     let name = name_raw.trim();
     let val = val_raw.trim();
     if name.is_empty()
@@ -2939,6 +2937,18 @@ impl EntropyConfig {
             resolved.wire = Some(wire);
         }
         if let Some(url) = sub.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let new_norm = normalize_base_url(url);
+            let target_changed = resolved
+                .base_url
+                .as_deref()
+                .is_some_and(|prev| prev != new_norm)
+                || (resolved.base_url.is_none() && resolved.provider.is_some());
+            if target_changed {
+                resolved.provider = None;
+                resolved.api_key = None;
+                resolved.api_key_env = None;
+                resolved.request_overrides.headers.clear();
+            }
             apply_endpoint_url_wire(&mut resolved, url, sub.wire.is_some());
         }
         if let Some(env_name) = sub.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -3171,8 +3181,39 @@ impl EntropyConfig {
         if let Some(timeout) = self.stream_idle_timeout_secs {
             out.stream_idle_timeout_secs = Some(timeout);
         }
-        out.request_overrides
-            .merge_from(&self.top_level_request_overrides());
+        let mut top_overrides = self.top_level_request_overrides();
+        // Never leak top-level `[headers]` into a profile that defines its own endpoint or when
+        // top-level `provider` / `base_url` points to a different endpoint than `out`.
+        let top_base = self
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_base_url);
+        let top_provider = self
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let profile_owns_endpoint =
+            out.profile.is_some() && (out.base_url.is_some() || out.provider.is_some());
+        let top_conflicts_base = top_base
+            .as_deref()
+            .is_some_and(|tb| out.base_url.as_deref() != Some(tb));
+        let top_conflicts_provider = top_provider.is_some_and(|tp| {
+            out.provider
+                .as_deref()
+                .is_none_or(|op| !op.eq_ignore_ascii_case(tp))
+        });
+        if profile_owns_endpoint || top_conflicts_base || top_conflicts_provider {
+            top_overrides.headers.clear();
+        } else {
+            // Preserve profile-specific headers rather than overwriting them with top-level ones.
+            top_overrides
+                .headers
+                .retain(|k, _| !out.request_overrides.headers.contains_key(k));
+        }
+        out.request_overrides.merge_from(&top_overrides);
     }
 }
 
@@ -4919,5 +4960,76 @@ profile = "fast_model"
             "https://res.openai.azure.com/openai/deployments/gpt4/responses?api-version=2024-06-01"
         );
         assert_eq!(prof_ep.wire, Some(WireProtocol::OpenAiResponses));
+    }
+
+    #[test]
+    fn parse_header_entry_supports_equals_with_colon_in_value_and_isolates_profile_and_subagent_headers() {
+        assert_eq!(
+            parse_header_entry("HTTP-Referer=https://myapp.com").unwrap(),
+            ("HTTP-Referer".into(), "https://myapp.com".into())
+        );
+        assert_eq!(
+            parse_header_entry("X-Custom: a=b:c").unwrap(),
+            ("X-Custom".into(), "a=b:c".into())
+        );
+
+        // Top-level `[headers]` must not leak into or clobber a named profile with its own endpoint.
+        let toml_src = r#"
+base_url = "https://gw.corp.example/v1"
+profile = "openai"
+
+[headers]
+cf-aig-authorization = "Bearer corp-secret"
+X-Tenant = "default"
+
+[profiles.openai]
+provider = "openai"
+model = "gpt-5"
+
+[profiles.openai.headers]
+X-Tenant = "openai-team"
+
+[profiles.gw]
+base_url = "https://gw.example.com/v1"
+api_key = "sk-gw-secret"
+
+[profiles.gw.headers]
+cf-aig-authorization = "Bearer gw-secret"
+
+[subagent]
+profile = "gw"
+base_url = "https://other.example.com/v1"
+"#;
+        let cfg: EntropyConfig = toml::from_str(toml_src).unwrap();
+        let resolved = cfg.resolve_endpoint(None, None);
+        assert!(
+            !resolved
+                .request_overrides
+                .headers
+                .contains_key("cf-aig-authorization"),
+            "top-level gateway header must not leak into named profile: {:?}",
+            resolved.request_overrides.headers
+        );
+        assert_eq!(
+            resolved
+                .request_overrides
+                .headers
+                .get("X-Tenant")
+                .map(String::as_str),
+            Some("openai-team")
+        );
+
+        // `[subagent]` overriding `base_url` away from `subagent.profile` must clear prior headers & key.
+        let parent = ModelEndpoint::new("https://api.openai.com/v1/chat/completions", "sk-parent", "gpt-5", 128_000);
+        let sub = cfg.resolve_subagent_endpoint(&parent).unwrap();
+        assert!(
+            sub.request_overrides.headers.is_empty(),
+            "switching subagent base_url must clear profile headers: {:?}",
+            sub.request_overrides.headers
+        );
+        assert!(
+            sub.api_key.is_empty(),
+            "switching subagent base_url must clear profile api_key"
+        );
     }
 }

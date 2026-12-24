@@ -951,6 +951,7 @@ fn format_acp_context_breakdown(sess: &AcpSession) -> String {
         "shell",
     );
     prompt_cfg.edits = sess.capabilities.edits;
+    prompt_cfg.path_rules = sess.config.permissions.path_boundary_rules();
     prompt_cfg.commands = sess.capabilities.bash;
     prompt_cfg.subagents = if minimal_context {
         false

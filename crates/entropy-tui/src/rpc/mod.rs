@@ -951,6 +951,7 @@ where
                         prompt_cfg.resource_meter = cfg.config.resource_meter_enabled();
                         prompt_cfg.goal = chat.goal.clone();
                         prompt_cfg.trust_project_prompts = cfg.workspace_trusted;
+                        prompt_cfg.path_rules = cfg.config.permissions.path_boundary_rules();
                         prompt_cfg.model =
                             (!cfg.connection.model.is_empty()).then(|| cfg.connection.model.clone());
                         let system_val = json!({

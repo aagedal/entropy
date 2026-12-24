@@ -1351,7 +1351,7 @@ pub fn discover_skill_imports(
 
 /// Builds the `git` CLI arguments for shallowly cloning a validated repository URL with only the
 /// validated scheme (`https` or `ssh`) permitted across redirects and `insteadOf` rewrites.
-fn git_clone_args(validated_url: &str) -> [&str; 27] {
+fn git_clone_args(validated_url: &str) -> [&str; 29] {
     let protocol_allow = if validated_url
         .get(..8)
         .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
@@ -1364,11 +1364,17 @@ fn git_clone_args(validated_url: &str) -> [&str; 27] {
     const NO_HOOKS_PATH: &str = "core.hooksPath=NUL";
     #[cfg(not(windows))]
     const NO_HOOKS_PATH: &str = "core.hooksPath=/dev/null";
+    #[cfg(windows)]
+    const NO_ATTRS_FILE: &str = "core.attributesFile=NUL";
+    #[cfg(not(windows))]
+    const NO_ATTRS_FILE: &str = "core.attributesFile=/dev/null";
     [
         "-c",
         "core.symlinks=false",
         "-c",
         NO_HOOKS_PATH,
+        "-c",
+        NO_ATTRS_FILE,
         "-c",
         "core.fsmonitor=false",
         "-c",
@@ -1396,8 +1402,8 @@ fn git_clone_args(validated_url: &str) -> [&str; 27] {
 }
 
 /// Shallowly clones a validated Git repository URL into a private temporary directory with
-/// symlinks and hooks disabled, scans it for skills, and returns both the report and an RAII
-/// cleanup guard.
+/// symlinks, hooks, and host/system smudge/process filters disabled, scans it for skills, and
+/// returns both the report and an RAII cleanup guard.
 pub async fn discover_skill_imports_from_git(
     raw_url: &str,
 ) -> anyhow::Result<(SkillImportReport, TempGitClone)> {
@@ -1411,11 +1417,21 @@ pub async fn discover_skill_imports_from_git(
         dir: clone_dir.clone(),
     };
 
+    let clone_dir_for_filters = clone_dir.clone();
+    let filter_overrides = tokio::task::spawn_blocking(move || {
+        crate::checkpoint::collect_git_filter_override_args(&clone_dir_for_filters)
+    })
+    .await
+    .context("git filter probe task panicked")??;
+
     let mut std_cmd = std::process::Command::new("git");
     std_cmd
+        .args(&filter_overrides)
         .args(git_clone_args(&url))
         .arg(&clone_dir)
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1");
     crate::tools::apply_noninteractive_git_ssh_env(&mut std_cmd);
     crate::secrets::strip_provider_env(&mut std_cmd, &[]);
     #[cfg(unix)]

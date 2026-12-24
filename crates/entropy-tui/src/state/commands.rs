@@ -699,6 +699,7 @@ impl AppState {
         prompt_cfg.commands = self.capabilities.bash;
         prompt_cfg.subagents = self.capabilities.subagents && !minimal;
         prompt_cfg.trust_project_prompts = self.is_workspace_trusted();
+        prompt_cfg.path_rules = self.config.permissions.path_boundary_rules();
         prompt_cfg.skills = if minimal || !self.config.auto_load_skills_enabled() {
             Vec::new()
         } else {

@@ -1770,7 +1770,7 @@ impl LspManager {
                 let Some(client) = client else {
                     return server_collected;
                 };
-                let mut synced: Vec<(String, String, u64)> = Vec::new();
+                let mut synced: Vec<(String, PathBuf, String, u64)> = Vec::new();
                 for (path, canon) in paths {
                     match client.sync_file(&path, true).await {
                         Ok((uri, prev_rev, _)) => {
@@ -1779,7 +1779,7 @@ impl LspManager {
                                 self.raw_workspace_root.as_deref(),
                                 &canon,
                             );
-                            synced.push((rel, uri, prev_rev));
+                            synced.push((rel, canon, uri, prev_rev));
                         }
                         Err(err) => {
                             tracing::debug!(path = %path.display(), error = %err, "LSP file sync failed");
@@ -1791,15 +1791,19 @@ impl LspManager {
                 }
                 let tracked: Vec<(String, u64)> = synced
                     .iter()
-                    .map(|(_, uri, prev)| (uri.clone(), *prev))
+                    .map(|(_, _, uri, prev)| (uri.clone(), *prev))
                     .collect();
                 client.wait_for_updates(&tracked, self.wait, cancel).await;
-                for (rel, uri, _) in synced {
-                    for diag in client.diagnostics_of(&uri) {
-                        // Only report Errors (1) and Warnings (2); omit noisy Info/Hint items.
-                        if diag.severity <= 2 {
-                            server_collected.push((rel.clone(), diag));
-                        }
+                let encoding = client.position_encoding();
+                for (rel, canon, uri, _) in synced {
+                    let mut diags: Vec<LspDiagnostic> = client
+                        .diagnostics_of(&uri)
+                        .into_iter()
+                        .filter(|diag| diag.severity <= 2)
+                        .collect();
+                    normalize_lsp_diagnostics_to_utf16(&mut diags, &canon, encoding).await;
+                    for diag in diags {
+                        server_collected.push((rel.clone(), diag));
                     }
                 }
                 server_collected
@@ -1868,10 +1872,19 @@ impl LspManager {
             self.raw_workspace_root.as_deref(),
             canon_path.as_deref().unwrap_or(path),
         );
-        let mut collected: Vec<(String, LspDiagnostic)> = client
+        let mut diags: Vec<LspDiagnostic> = client
             .diagnostics_of(&uri)
             .into_iter()
             .filter(|diag| diag.severity <= 2)
+            .collect();
+        normalize_lsp_diagnostics_to_utf16(
+            &mut diags,
+            canon_path.as_deref().unwrap_or(path),
+            client.position_encoding(),
+        )
+        .await;
+        let mut collected: Vec<(String, LspDiagnostic)> = diags
+            .into_iter()
             .map(|diag| (rel.clone(), diag))
             .collect();
         Ok(format_lsp_diagnostics(&mut collected))
@@ -1988,11 +2001,17 @@ impl LspManager {
             }
             _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
         };
-        let locs = parse_lsp_locations(
+        let mut locs = parse_lsp_locations(
             &resp,
             &self.canonical_workspace_root,
             self.raw_workspace_root.as_deref(),
         );
+        normalize_lsp_locations_to_utf16(
+            &mut locs,
+            client.position_encoding(),
+            &self.canonical_workspace_root,
+        )
+        .await;
         Ok((!locs.is_empty()).then_some(locs))
     }
 
@@ -2041,11 +2060,17 @@ impl LspManager {
             }
             _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
         };
-        let locs = parse_lsp_locations(
+        let mut locs = parse_lsp_locations(
             &resp,
             &self.canonical_workspace_root,
             self.raw_workspace_root.as_deref(),
         );
+        normalize_lsp_locations_to_utf16(
+            &mut locs,
+            client.position_encoding(),
+            &self.canonical_workspace_root,
+        )
+        .await;
         Ok((!locs.is_empty()).then_some(locs))
     }
 
@@ -2207,13 +2232,23 @@ impl LspManager {
                     }
                     _ = wait_cancelled(&mut cancel_rx) => Err("cancelled".to_string()),
                 };
-                resp.map(|val| {
-                    parse_workspace_symbols_with_raw(
-                        &val,
-                        &self.canonical_workspace_root,
-                        self.raw_workspace_root.as_deref(),
-                    )
-                })
+                match resp {
+                    Ok(val) => {
+                        let mut syms = parse_workspace_symbols_with_raw(
+                            &val,
+                            &self.canonical_workspace_root,
+                            self.raw_workspace_root.as_deref(),
+                        );
+                        normalize_workspace_symbols_to_utf16(
+                            &mut syms,
+                            client.position_encoding(),
+                            &self.canonical_workspace_root,
+                        )
+                        .await;
+                        Ok(syms)
+                    }
+                    Err(e) => Err(e),
+                }
             }
         });
         let results = futures_util::future::join_all(query_futs).await;
@@ -4105,6 +4140,96 @@ async fn convert_outgoing_range_positions(
         .map(|l| utf16_col_to_encoding(l, end_utf16_0, encoding))
         .unwrap_or(end_utf16_0);
     (start_enc, end_enc)
+}
+
+async fn normalize_lsp_diagnostics_to_utf16(
+    diags: &mut [LspDiagnostic],
+    path: &Path,
+    encoding: PositionEncoding,
+) {
+    if encoding == PositionEncoding::Utf16 || diags.is_empty() {
+        return;
+    }
+    let Some(text) = read_file_utf8_for_encoding(path).await else {
+        return;
+    };
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    for diag in diags.iter_mut() {
+        let line_0 = diag.line.saturating_sub(1) as usize;
+        if let Some(&line_str) = lines.get(line_0) {
+            diag.col =
+                encoding_col_to_utf16(line_str, diag.col.saturating_sub(1), encoding).saturating_add(1);
+        }
+    }
+}
+
+async fn normalize_lsp_locations_to_utf16(
+    locs: &mut [LspLocation],
+    encoding: PositionEncoding,
+    canonical_workspace_root: &Path,
+) {
+    if encoding == PositionEncoding::Utf16 || locs.is_empty() {
+        return;
+    }
+    let mut text_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
+    for loc in locs.iter_mut() {
+        let candidate = Path::new(&loc.path);
+        let full = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            canonical_workspace_root.join(candidate)
+        };
+        if is_foreign_unc_path(&full, canonical_workspace_root) {
+            continue;
+        }
+        let Ok(canon) = tokio::fs::canonicalize(&full).await else {
+            continue;
+        };
+        if !canon.starts_with(canonical_workspace_root) {
+            continue;
+        }
+        if !text_cache.contains_key(&canon) {
+            let loaded = read_file_utf8_for_encoding(&canon).await;
+            text_cache.insert(canon.clone(), loaded);
+        }
+        if let Some(text) = text_cache.get(&canon).and_then(Option::as_deref)
+            && let Some(line_str) = line_str_at(text, loc.line.saturating_sub(1))
+        {
+            loc.col =
+                encoding_col_to_utf16(line_str, loc.col.saturating_sub(1), encoding).saturating_add(1);
+        }
+    }
+}
+
+async fn normalize_workspace_symbols_to_utf16(
+    syms: &mut [LspWorkspaceSymbol],
+    encoding: PositionEncoding,
+    canonical_workspace_root: &Path,
+) {
+    if encoding == PositionEncoding::Utf16 || syms.is_empty() {
+        return;
+    }
+    let mut text_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
+    for sym in syms.iter_mut() {
+        if is_foreign_unc_path(&sym.path, canonical_workspace_root)
+            || !sym.path.starts_with(canonical_workspace_root)
+        {
+            continue;
+        }
+        if !text_cache.contains_key(&sym.path) {
+            let loaded = read_file_utf8_for_encoding(&sym.path).await;
+            text_cache.insert(sym.path.clone(), loaded);
+        }
+        if let Some(text) = text_cache.get(&sym.path).and_then(Option::as_deref)
+            && let Some(line_str) = line_str_at(text, sym.line.saturating_sub(1))
+        {
+            sym.col =
+                encoding_col_to_utf16(line_str, sym.col.saturating_sub(1), encoding).saturating_add(1);
+        }
+    }
 }
 
 async fn normalize_workspace_edit_to_utf16(
