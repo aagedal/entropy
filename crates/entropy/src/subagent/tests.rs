@@ -2584,3 +2584,85 @@ async fn resume_worktree_subagent_with_verify_mode_is_rejected_and_elapsed_clock
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn worktree_subagent_bash_enforces_path_rules_and_symlinks_when_unsandboxed() {
+    let base = std::env::temp_dir().join(format!(
+        "entropy-subagent-worktree-rules-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let ws = base.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+    std::fs::write(ws.join("Cargo.lock"), "lock\n").unwrap();
+    let rules = crate::approval::ApprovalRules {
+        hidden_paths: vec![".env".into()],
+        write_protected_paths: vec!["Cargo.lock".into()],
+        ..Default::default()
+    };
+    let tools = vec![];
+    let mk = |cmd: &str| ToolCall {
+        id: "c1".into(),
+        name: "bash".into(),
+        arguments: serde_json::json!({ "command": cmd }).to_string(),
+    };
+
+    // Unsandboxed worktree sub-agent must block hidden_paths read, bulk-reader, and write_protected mutation.
+    assert!(
+        prepare_subagent_tool_args(&mk("cat .env"), &tools, SubagentMode::Worktree, &rules, &ws, false)
+            .is_err(),
+        "unsandboxed worktree bash must block hidden_paths"
+    );
+    assert!(
+        prepare_subagent_tool_args(&mk("rg SECRET ."), &tools, SubagentMode::Worktree, &rules, &ws, false)
+            .is_err(),
+        "unsandboxed worktree bash must block bulk reader while hidden_paths is configured"
+    );
+    assert!(
+        prepare_subagent_tool_args(
+            &mk("echo bad >> Cargo.lock"),
+            &tools,
+            SubagentMode::Worktree,
+            &rules,
+            &ws,
+            false,
+        )
+        .is_err(),
+        "unsandboxed worktree bash must block write_protected_paths mutation"
+    );
+    // Normal workspace command remains allowed.
+    assert!(
+        prepare_subagent_tool_args(
+            &mk("echo ok > src.txt"),
+            &tools,
+            SubagentMode::Worktree,
+            &rules,
+            &ws,
+            false,
+        )
+        .is_ok(),
+        "normal workspace command should remain allowed in worktree mode"
+    );
+
+    #[cfg(unix)]
+    {
+        let outside = base.join("outside.txt");
+        std::fs::write(&outside, "outside\n").unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("escape")).unwrap();
+        assert!(
+            prepare_subagent_tool_args(
+                &mk("cat escape"),
+                &tools,
+                SubagentMode::Worktree,
+                &rules,
+                &ws,
+                true,
+            )
+            .is_err(),
+            "external symlink escape must be blocked in worktree mode even when sandboxed"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -310,12 +310,15 @@ impl SandboxedShellRunner {
     }
 
     #[cfg(target_os = "macos")]
-    fn seatbelt_profile_for_temp(&self, tmpdir: &Path) -> std::borrow::Cow<'_, str> {
+    fn seatbelt_profile_for_temp(
+        &self,
+        tmpdir: &Path,
+    ) -> Result<std::borrow::Cow<'_, str>, String> {
         // When workspace `path_rules` are active, ancestor `file-write-unlink` protections and
         // external symlink denies reflect live workspace entries, so rebuild per command instead
         // of reusing a stale cached SBPL profile.
         if !self.path_rules.is_empty() {
-            return std::borrow::Cow::Owned(build_macos_seatbelt_profile_inner(
+            return build_macos_seatbelt_profile_inner(
                 &self.cwd,
                 self.home_dir.as_deref(),
                 tmpdir,
@@ -323,7 +326,8 @@ impl SandboxedShellRunner {
                 &self.extra_writable_paths,
                 self.sensitive_targets_cached(),
                 &self.path_rules,
-            ));
+            )
+            .map(std::borrow::Cow::Owned);
         }
         let (cached_tmp, cached_profile) = self.cached_sbpl_profile.get_or_init(|| {
             let profile = build_macos_seatbelt_profile_inner(
@@ -334,13 +338,14 @@ impl SandboxedShellRunner {
                 &self.extra_writable_paths,
                 self.sensitive_targets_cached(),
                 &self.path_rules,
-            );
+            )
+            .expect("empty path_rules cannot trigger scan truncation");
             (tmpdir.to_path_buf(), profile)
         });
         if cached_tmp == tmpdir {
-            std::borrow::Cow::Borrowed(cached_profile.as_str())
+            Ok(std::borrow::Cow::Borrowed(cached_profile.as_str()))
         } else {
-            std::borrow::Cow::Owned(build_macos_seatbelt_profile_inner(
+            build_macos_seatbelt_profile_inner(
                 &self.cwd,
                 self.home_dir.as_deref(),
                 tmpdir,
@@ -348,7 +353,8 @@ impl SandboxedShellRunner {
                 &self.extra_writable_paths,
                 self.sensitive_targets_cached(),
                 &self.path_rules,
-            ))
+            )
+            .map(std::borrow::Cow::Owned)
         }
     }
 
@@ -604,7 +610,7 @@ impl CommandRunner for SandboxedShellRunner {
         #[cfg(target_os = "macos")]
         {
             let tmpdir = self.ensure_session_temp_dir()?;
-            let profile = self.seatbelt_profile_for_temp(&tmpdir);
+            let profile = self.seatbelt_profile_for_temp(&tmpdir)?;
             let mut c = std::process::Command::new("/usr/bin/sandbox-exec");
             c.args(["-p", profile.as_ref(), &self.shell_program, "-c", command]);
             c.current_dir(&self.cwd);
@@ -1382,6 +1388,7 @@ pub fn build_macos_seatbelt_profile_with_extras(
         &targets,
         &crate::path_rules::PathBoundaryRules::default(),
     )
+    .expect("empty path_rules cannot trigger scan truncation")
 }
 
 fn build_macos_seatbelt_profile_inner(
@@ -1392,7 +1399,7 @@ fn build_macos_seatbelt_profile_inner(
     extra_writable: &[PathBuf],
     sensitive: &[PathBuf],
     path_rules: &crate::path_rules::PathBoundaryRules,
-) -> String {
+) -> Result<String, String> {
     let ws_resolved = resolve_best_effort(workspace_root);
     let ws = sbpl_escape(&ws_resolved);
     let mut writable_roots: Vec<PathBuf> = vec![ws_resolved.clone()];
@@ -1550,8 +1557,22 @@ fn build_macos_seatbelt_profile_inner(
         // `**`-prefixed directory renames inside the workspace), and deny resolved symlink
         // targets of hidden and write-protected workspace symlinks (both external and in-workspace
         // targets whose canonical paths do not themselves match the lexical rule).
-        let (hidden_hits, ro_hits) =
-            collect_bwrap_path_rule_targets(&ws_resolved, home_dir, path_rules, 256);
+        let (hidden_hits, ro_hits, truncated) =
+            collect_bwrap_path_rule_targets_checked(&ws_resolved, home_dir, path_rules, 256);
+        if truncated
+            && (!path_rules.hidden_paths.is_empty()
+                || !path_rules.write_protected_paths.is_empty())
+        {
+            let active_rule = if !path_rules.hidden_paths.is_empty() {
+                "`permissions.hidden_paths`"
+            } else {
+                "`permissions.write_protected_paths`"
+            };
+            return Err(format!(
+                "macOS Seatbelt sandbox refused to execute: workspace `{}` exceeded path_rules scan cap while {active_rule} is active; narrow path rules or run unsandboxed with explicit approval.",
+                ws_resolved.display()
+            ));
+        }
         let ws_roots = std::slice::from_ref(&ws_resolved);
         let mut resolved_hidden_targets: Vec<PathBuf> = Vec::new();
         let mut resolved_ro_targets: Vec<PathBuf> = Vec::new();
@@ -1750,7 +1771,7 @@ fn build_macos_seatbelt_profile_inner(
          (allow network-bind (local unix-socket (require-any\n{unix_sock_subpaths})))\n"
     ));
 
-    rules
+    Ok(rules)
 }
 
 /// If `resolv_path` resolves to a regular file under `run_prefix` (outside `/run/systemd/resolve`),
@@ -4442,14 +4463,14 @@ mod tests {
         }
 
         let tmpdir = runner.ensure_session_temp_dir().unwrap();
-        let p1 = runner.seatbelt_profile_for_temp(&tmpdir);
+        let p1 = runner.seatbelt_profile_for_temp(&tmpdir).unwrap();
         assert!(matches!(p1, std::borrow::Cow::Borrowed(_)));
         let canon_extra = std::fs::canonicalize(&extra).unwrap();
         assert!(!p1.contains(&canon_extra.display().to_string()));
 
         let runner = runner.with_extra_writable_paths([extra.clone()]);
         let tmpdir2 = runner.ensure_session_temp_dir().unwrap();
-        let p2 = runner.seatbelt_profile_for_temp(&tmpdir2);
+        let p2 = runner.seatbelt_profile_for_temp(&tmpdir2).unwrap();
         assert!(
             p2.contains(&canon_extra.display().to_string()),
             "expected invalidated SBPL profile to include newly added extra writable path"
@@ -4665,7 +4686,8 @@ mod tests {
                 vec![],
                 vec![".github/workflows/".into()],
             ),
-        );
+        )
+        .unwrap();
         assert!(
             sbpl.contains("(deny file-write-unlink (regex #\"")
                 && sbpl.contains("\\.[gG][iI][tT][hH][uU][bB]$"),
@@ -4949,7 +4971,8 @@ mod tests {
             &[],
             &[],
             &rules,
-        );
+        )
+        .unwrap();
         // Raw SBPL regex literals (`#"..."`) must contain single `\.` escapes (never `\\.`),
         // and the workspace root prefix must match case-insensitively on APFS. Check only regex
         // lines because non-regex `subpath`/`literal` rules on Windows legitimately escape `\` as
@@ -5000,7 +5023,8 @@ mod tests {
             &[],
             &sensitive,
             &wild_rules,
-        );
+        )
+        .unwrap();
         assert!(
             wild_sbpl.contains("[cC][rR][aA][tT][eE][sS]/[^/]*$\"))"),
             "expected wildcard ancestor unlink guard in SBPL:\n{wild_sbpl}"
@@ -5024,7 +5048,8 @@ mod tests {
             &[],
             &[],
             &deep_rules,
-        );
+        )
+        .unwrap();
         assert!(
             deep_sbpl.contains("(deny file-write-unlink (regex #\"^/")
                 && deep_sbpl.contains("(.*/)?[sS][eE][cC][rR][eE][tT][sS]$\"))"),
@@ -5043,7 +5068,8 @@ mod tests {
             &[],
             &[],
             &rules,
-        );
+        )
+        .unwrap();
         assert!(
             !quoted_sbpl.contains("#\"^/"),
             "regex containing `\"` must not use raw `#\"...\"` literal:\n{quoted_sbpl}"
@@ -5122,7 +5148,8 @@ mod tests {
             &[],
             &[],
             &rules,
-        );
+        )
+        .unwrap();
         let ws_canon = resolve_best_effort(&ws);
         let ws_posix = ws_canon.to_string_lossy().replace('\\', "/");
         for ancestor in ["apps", "apps/web", "crates", "crates/foo"] {
@@ -5315,7 +5342,8 @@ mod tests {
             std::slice::from_ref(&go_root),
             &[],
             &rules,
-        );
+        )
+        .unwrap();
         let repo_res = resolve_best_effort(&repo);
         for ancestor in [
             repo_res.as_path(),
@@ -5416,7 +5444,8 @@ mod tests {
             &[],
             &[],
             &rules,
-        );
+        )
+        .unwrap();
         let secret_canon = resolve_best_effort(&secret_target);
         let lock_canon = resolve_best_effort(&lock_target);
         let secret_esc = sbpl_escape(&secret_canon);
@@ -5453,7 +5482,8 @@ mod tests {
             &[],
             &sensitive,
             &crate::path_rules::PathBoundaryRules::default(),
-        );
+        )
+        .unwrap();
         for anc in [
             home.join(".config"),
             home.join(".local"),
@@ -5468,5 +5498,43 @@ mod tests {
                 "expected sensitive ancestor unlink protection {expected} in profile:\n{profile}"
             );
         }
+    }
+
+    #[test]
+    fn macos_seatbelt_fails_closed_when_path_rules_scan_truncates() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-seatbelt-trunc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        // Exceed the 256 matched-path cap.
+        for i in 0..260 {
+            std::fs::write(ws.join(format!("secret_{i}.env")), "K=V\n").unwrap();
+        }
+        let rules = crate::path_rules::PathBoundaryRules {
+            hidden_paths: vec!["*.env".into()],
+            write_protected_paths: vec![],
+        };
+        let err = build_macos_seatbelt_profile_inner(
+            &ws,
+            None,
+            &base.join("tmp"),
+            false,
+            &[],
+            &[],
+            &rules,
+        )
+        .expect_err("expected macOS Seatbelt profile build to fail closed on scan truncation");
+        assert!(
+            err.contains("exceeded path_rules scan cap"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1277,9 +1277,22 @@ pub(crate) fn extract_inline_command_substitutions(input: &str) -> Vec<String> {
     let bytes = input.as_bytes();
     let mut i = 0usize;
     let mut in_single = false;
+    let mut in_ansi_single = false;
+    let mut ansi_escaped = false;
     let mut in_double = false;
     while i < bytes.len() {
         let b = bytes[i];
+        if in_ansi_single {
+            if ansi_escaped {
+                ansi_escaped = false;
+            } else if b == b'\\' {
+                ansi_escaped = true;
+            } else if b == b'\'' {
+                in_ansi_single = false;
+            }
+            i += 1;
+            continue;
+        }
         if in_single {
             if b == b'\'' {
                 in_single = false;
@@ -1298,6 +1311,11 @@ pub(crate) fn extract_inline_command_substitutions(input: &str) -> Vec<String> {
                 continue;
             }
         } else {
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                in_ansi_single = true;
+                i += 2;
+                continue;
+            }
             if b == b'\'' {
                 in_single = true;
                 i += 1;
@@ -1311,67 +1329,41 @@ pub(crate) fn extract_inline_command_substitutions(input: &str) -> Vec<String> {
         }
         if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
             let start = i + 2;
-            let mut j = start;
-            let mut depth = 1usize;
-            let mut inner_single = false;
-            let mut inner_double = false;
-            while j < bytes.len() && depth > 0 {
-                let c = bytes[j];
-                if inner_single {
-                    if c == b'\'' {
-                        inner_single = false;
+            match scan_dollar_paren_end(input, start, 0) {
+                ScanParenResult::Closed(end_j) => {
+                    let body = input[start..end_j - 1].trim();
+                    if !body.is_empty() {
+                        out.push(body.to_string());
                     }
-                    j += 1;
-                    continue;
+                    i = end_j;
                 }
-                if c == b'\\' && j + 1 < bytes.len() {
-                    j += 2;
-                    continue;
-                }
-                if inner_double {
-                    if c == b'"' {
-                        inner_double = false;
+                ScanParenResult::DepthExceeded | ScanParenResult::Unclosed => {
+                    // Fail closed: still surface the remainder so destructive checks inspect it.
+                    let body = input[start..].trim();
+                    if !body.is_empty() {
+                        out.push(body.to_string());
                     }
-                    j += 1;
-                    continue;
-                }
-                match c {
-                    b'\'' => inner_single = true,
-                    b'"' => inner_double = true,
-                    b'(' => depth += 1,
-                    b')' => depth -= 1,
-                    _ => {}
-                }
-                j += 1;
-            }
-            if depth == 0 && j > start {
-                let body = input[start..j - 1].trim();
-                if !body.is_empty() {
-                    out.push(body.to_string());
+                    break;
                 }
             }
-            i = j;
             continue;
         }
         if b == b'`' {
             let start = i + 1;
-            let mut j = start;
-            while j < bytes.len() {
-                if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                    j += 2;
-                    continue;
+            if let Some(end_j) = scan_backtick_end(bytes, start) {
+                let unescaped = unescape_backtick_body(&input[start..end_j - 1], in_double);
+                let body = unescaped.trim();
+                if !body.is_empty() {
+                    out.push(body.to_string());
                 }
-                if bytes[j] == b'`' {
-                    let body = input[start..j].trim();
-                    if !body.is_empty() {
-                        out.push(body.to_string());
-                    }
-                    j += 1;
-                    break;
+                i = end_j;
+            } else {
+                let body = input[start..].trim();
+                if !body.is_empty() {
+                    out.push(body.to_string());
                 }
-                j += 1;
+                break;
             }
-            i = j;
             continue;
         }
         i += 1;
@@ -1402,6 +1394,64 @@ impl ApprovalRules {
         }
         bash_command_touches_path_rules_depth(&self.write_protected_paths, command, cwd, 0)
             || bash_command_has_unquoted_glob_depth(command, 0)
+    }
+
+    /// Checks boundary guards for `worktree` sub-agent `bash` calls.
+    ///
+    /// Always checks workspace-escaping symlinks (even when an OS sandbox is active, since
+    /// Seatbelt/Bubblewrap/Landlock permit reading non-denylisted host files). When the OS
+    /// sandbox is disabled (`!sandbox_enabled`), also enforces `hidden_paths`,
+    /// `write_protected_paths`, and unsandboxed bulk-reader guards.
+    pub(crate) fn check_worktree_bash_boundary(
+        &self,
+        effective_args: &str,
+        workspace_root: &std::path::Path,
+        sandbox_enabled: bool,
+    ) -> Option<&'static str> {
+        if self.bash_command_escapes_workspace_via_symlink(effective_args, workspace_root) {
+            return Some(
+                "bash arguments traverse a symlink escaping the workspace or touching restricted paths",
+            );
+        }
+        if !sandbox_enabled {
+            let parsed = parse_bash_args_object(effective_args);
+            let cmd = parsed
+                .as_ref()
+                .and_then(|v| v.get("command"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            let cwd = parsed
+                .as_ref()
+                .and_then(|v| v.get("cwd"))
+                .and_then(Value::as_str);
+            if !cmd.is_empty() {
+                if self.bash_command_touches_hidden_path(cmd, cwd) {
+                    return Some("bash command references a configured hidden_paths target");
+                }
+                if !self.hidden_paths.is_empty()
+                    && self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(cmd, 0)
+                {
+                    return Some(
+                        "unsandboxed bulk-reader command could expose configured hidden_paths",
+                    );
+                }
+                if !self.write_protected_paths.is_empty()
+                    && !is_builtin_readonly_only_command(cmd)
+                    && (bash_command_touches_path_rules_depth(
+                        &self.write_protected_paths,
+                        cmd,
+                        cwd,
+                        0,
+                    ) || bash_command_has_unquoted_glob_depth(cmd, 0))
+                {
+                    return Some(
+                        "unsandboxed bash command may mutate a configured write_protected_paths target",
+                    );
+                }
+            }
+        }
+        None
     }
 
     /// Checks on-disk symlink resolution for `bash` command arguments and `cwd` against
@@ -1648,6 +1698,15 @@ fn bash_command_escapes_workspace_via_symlink_depth(
             }
             let stripped = tok.trim_start_matches(['@', '<', '>']);
             if stripped.len() < tok.len() && check_candidate_str(stripped, &effective_dir) {
+                return true;
+            }
+            // Inspect attached short-flag path payloads (e.g. `-f./symlink`, `-C./symlink`).
+            if tok.starts_with('-')
+                && !tok.starts_with("--")
+                && tok.len() > 2
+                && tok.is_char_boundary(2)
+                && check_candidate_str(&tok[2..], &effective_dir)
+            {
                 return true;
             }
         }
@@ -2334,6 +2393,8 @@ pub fn suggest_command_prefix(command: &str) -> Option<String> {
                     | ("terraform", "destroy" | "apply")
                     | ("helm", "uninstall" | "delete")
                     | ("cargo", "run")
+                    | ("go", "run")
+                    | ("uv", "tool")
                     | ("swift", "run" | "repl")
             ) {
                 return None;
@@ -3668,11 +3729,18 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
             if has_external_or_traversal_arg(command, args) {
                 return false;
             }
+            let has_no_deref = args.iter().any(|t| t == "--no-dereference");
             !args.iter().any(|t| {
                 t == "-X"
                     || t == "--exclude-from"
                     || t.starts_with("--exclude-from=")
                     || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('X'))
+                    || (!has_no_deref
+                        && (t == "-r"
+                            || t == "--recursive"
+                            || (t.starts_with('-')
+                                && !t.starts_with("--")
+                                && t[1..].contains('r'))))
             })
         }
         "file" => {
@@ -10678,6 +10746,53 @@ mod tests {
             "in-workspace hidden_paths symlink is enforced by the OS sandbox when sandbox_enforces_path_rules is true"
         );
 
+        // Attached short-flag symlink payload (`-f./escape_link`) must also be caught.
+        let attached_flag_args = json!({ "command": "grep -f./escape_link foo" }).to_string();
+        assert!(
+            rules.bash_command_escapes_workspace_via_symlink(&attached_flag_args, &ws),
+            "attached short-flag symlink escape must be detected"
+        );
+
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn destructive_command_inside_case_or_ansi_quote_substitution_is_detected() {
+        let case_cmd = "echo \"$(case x in a) terraform destroy -auto-approve ;; esac)\"";
+        assert!(
+            is_destructive_infra_or_sql_command(case_cmd).is_some(),
+            "case arm ')' inside $(...) must not truncate destructive command detection"
+        );
+        let ansi_cmd = "echo $(printf $'a\\'b'; kubectl delete pod prod-api)";
+        assert!(
+            is_destructive_infra_or_sql_command(ansi_cmd).is_some(),
+            "ANSI-C quote inside $(...) must not desynchronize destructive command detection"
+        );
+    }
+
+    #[test]
+    fn diff_recursive_requires_no_dereference_and_go_run_uv_tool_refuse_prefix() {
+        let rules = ApprovalRules::default();
+        for cmd in ["diff -r dir_a dir_b", "diff -ru dir_a dir_b", "diff --recursive dir_a dir_b"] {
+            assert_eq!(
+                rules.evaluate("bash", &bash_args(cmd), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "recursive diff without --no-dereference must require approval: {cmd}"
+            );
+        }
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args("diff -ru --no-dereference dir_a dir_b"),
+                ApprovalPolicy::Commands,
+                None,
+                &[],
+                &[],
+                false,
+            ),
+            ApprovalDecision::Allow
+        );
+        assert_eq!(suggest_command_prefix("go run ./cmd/app"), None);
+        assert_eq!(suggest_command_prefix("uv tool run black ."), None);
     }
 }

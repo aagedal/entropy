@@ -2348,6 +2348,7 @@ async fn run_subagent_loop_with_capabilities_inner(
                             req.mode,
                             &caps.rules,
                             workspace.main(),
+                            caps.sandbox.is_enabled(),
                         ) {
                             Err(err_msg) => (false, err_msg),
                             Ok(effective_args) => {
@@ -2968,6 +2969,7 @@ fn prepare_subagent_tool_args(
     mode: SubagentMode,
     rules: &ApprovalRules,
     workspace_root: &std::path::Path,
+    sandbox_enabled: bool,
 ) -> Result<String, String> {
     if sub_call.name != "bash" {
         return Ok(sub_call.arguments.clone());
@@ -3041,6 +3043,11 @@ fn prepare_subagent_tool_args(
                 );
             }
         }
+    } else if mode == SubagentMode::Worktree
+        && let Some(reason) =
+            rules.check_worktree_bash_boundary(&effective_args, workspace_root, sandbox_enabled)
+    {
+        return Err(format!("Error: Blocked in `worktree` mode — {reason}."));
     }
     Ok(effective_args)
 }
