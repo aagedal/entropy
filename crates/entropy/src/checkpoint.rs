@@ -1020,41 +1020,92 @@ fn restore_git_tree_snapshot_with_current(
         }
     }
 
-    // If any `.gitignore` file was modified or removed during the turn, restore `.gitignore`
-    // entries from `tree_oid` FIRST and exclude any `to_remove` paths that were ignored under
-    // `tree_oid` so `/undo` never deletes pre-existing gitignored user files (e.g. `.env`).
-    // Fail closed if restoring `.gitignore` or querying `git check-ignore` fails so we never
-    // delete gitignored user files on an error/timeout.
+    // If any `.gitignore` file was added, modified, or removed during the turn, remove newly added
+    // `.gitignore` files and restore pre-turn `.gitignore` entries from `tree_oid` FIRST, then
+    // exclude any remaining `to_remove` paths that were ignored under `tree_oid` so `/undo` never
+    // deletes pre-existing gitignored user files (e.g. `.env` un-ignored by a negation rule).
+    // Fail closed if removing/restoring `.gitignore` or querying `git check-ignore` fails so we
+    // never delete gitignored user files on an error/timeout.
+    let mut added_gitignores: Vec<(String, PathBuf)> = Vec::new();
+    let mut non_gitignore_to_remove: Vec<(String, PathBuf)> = Vec::with_capacity(to_remove.len());
+    for entry in to_remove {
+        if entry.0 == ".gitignore" || entry.0.ends_with("/.gitignore") {
+            added_gitignores.push(entry);
+        } else {
+            non_gitignore_to_remove.push(entry);
+        }
+    }
+    let mut to_remove = non_gitignore_to_remove;
+
+    for (_, path) in &added_gitignores {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            #[cfg(windows)]
+            if meta.permissions().readonly() {
+                let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(path, perms);
+            }
+            #[cfg(not(windows))]
+            let _ = meta;
+            if let Err(err) = std::fs::remove_file(path) {
+                if !to_remove.is_empty() {
+                    anyhow::bail!(
+                        "failed to remove added .gitignore {} before pruning new files: {err}",
+                        path.display()
+                    );
+                }
+            } else {
+                report.removed.push(path.clone());
+                let mut parent = path.parent();
+                while let Some(dir) = parent {
+                    if dir == repo_root || !dir.starts_with(repo_root) {
+                        break;
+                    }
+                    if std::fs::remove_dir(dir).is_err() {
+                        break;
+                    }
+                    parent = dir.parent();
+                }
+            }
+        }
+    }
+
     let gitignore_restore_rels: Vec<String> = to_restore_rel
         .iter()
         .filter(|rel| *rel == ".gitignore" || rel.ends_with("/.gitignore"))
         .cloned()
         .collect();
-    if !to_remove.is_empty() && !gitignore_restore_rels.is_empty() {
-        let mut gi_cmd = hardened_git_cmd_with_overrides(repo_root, &filter_args);
-        gi_cmd
-            .args([
-                "-c",
-                "core.autocrlf=false",
-                "-c",
-                "core.safecrlf=false",
-                "checkout-index",
-                "-f",
-                "--stdin",
-                "-z",
-            ])
-            .env("GIT_INDEX_FILE", tmp_index);
-        let gi_out = run_git_cmd_with_stdin_and_timeout(
-            &mut gi_cmd,
-            encode_nul_paths(&gitignore_restore_rels),
-            CHECKPOINT_GIT_TIMEOUT,
-        )
-        .map_err(|e| anyhow::anyhow!("failed to restore .gitignore before pruning new files: {e}"))?;
-        if !gi_out.status.success() {
-            anyhow::bail!(
-                "git checkout-index (.gitignore) failed: {}",
-                String::from_utf8_lossy(&gi_out.stderr).trim()
-            );
+    if !to_remove.is_empty() && (!gitignore_restore_rels.is_empty() || !added_gitignores.is_empty())
+    {
+        if !gitignore_restore_rels.is_empty() {
+            let mut gi_cmd = hardened_git_cmd_with_overrides(repo_root, &filter_args);
+            gi_cmd
+                .args([
+                    "-c",
+                    "core.autocrlf=false",
+                    "-c",
+                    "core.safecrlf=false",
+                    "checkout-index",
+                    "-f",
+                    "--stdin",
+                    "-z",
+                ])
+                .env("GIT_INDEX_FILE", tmp_index);
+            let gi_out = run_git_cmd_with_stdin_and_timeout(
+                &mut gi_cmd,
+                encode_nul_paths(&gitignore_restore_rels),
+                CHECKPOINT_GIT_TIMEOUT,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!("failed to restore .gitignore before pruning new files: {e}")
+            })?;
+            if !gi_out.status.success() {
+                anyhow::bail!(
+                    "git checkout-index (.gitignore) failed: {}",
+                    String::from_utf8_lossy(&gi_out.stderr).trim()
+                );
+            }
         }
 
         let rels: Vec<String> = to_remove.iter().map(|(rel, _)| rel.clone()).collect();
@@ -1153,11 +1204,16 @@ fn restore_git_tree_snapshot_with_current(
     Ok(report)
 }
 
-/// Filters `files` down to only paths ignored by `.gitignore` under `repo_root` so Git-tree
-/// checkpoints stay deduplicated for tracked/untracked files without dropping snapshots of
-/// edited gitignored files.
+/// Filters `files` down to paths that the Git-tree snapshot cannot restore on its own:
+/// - paths ignored by the current `.gitignore`,
+/// - pre-existing files (`Some(_)`) that were absent from `tree_before` (e.g. gitignored before
+///   the turn even if `.gitignore` was later edited so they are no longer ignored), and
+/// - newly created files (`None`) absent from `tree_before` when `.gitignore` changed during the
+///   turn (since `/undo` restores pre-turn `.gitignore` before pruning `to_remove`).
 fn retain_git_ignored_files(
     repo_root: &Path,
+    tree_before: &str,
+    tree_after: &str,
     files: BTreeMap<PathBuf, Option<Vec<u8>>>,
 ) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     if files.is_empty() {
@@ -1196,14 +1252,68 @@ fn retain_git_ignored_files(
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).replace('\\', "/"))
         .collect();
-    let ignored_orig: BTreeSet<PathBuf> = rel_to_orig
+
+    // Query which candidate paths actually existed in `tree_before` so pre-turn gitignored files
+    // whose `.gitignore` rule was removed during the turn keep their per-file pre-turn snapshot.
+    let mut in_tree_before: BTreeSet<String> = BTreeSet::new();
+    for chunk in rels.chunks(256) {
+        let mut ls_cmd = hardened_git_cmd(repo_root);
+        ls_cmd
+            .args(["ls-tree", "-r", "--name-only", "-z", tree_before, "--"])
+            .args(chunk);
+        let Ok(ls_out) = run_git_cmd_with_timeout(&mut ls_cmd, CHECKPOINT_GIT_TIMEOUT) else {
+            return files;
+        };
+        if !ls_out.status.success() {
+            return files;
+        }
+        for s in ls_out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            in_tree_before.insert(String::from_utf8_lossy(s).replace('\\', "/"));
+        }
+    }
+
+    let gitignore_changed = {
+        let mut dt_cmd = hardened_git_cmd(repo_root);
+        dt_cmd.args([
+            "diff-tree",
+            "-r",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            tree_before,
+            tree_after,
+        ]);
+        match run_git_cmd_with_timeout(&mut dt_cmd, CHECKPOINT_GIT_TIMEOUT) {
+            Ok(dt_out) if dt_out.status.success() => dt_out
+                .stdout
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .any(|s| {
+                    let p = String::from_utf8_lossy(s).replace('\\', "/");
+                    p == ".gitignore" || p.ends_with("/.gitignore")
+                }),
+            _ => true,
+        }
+    };
+
+    let orig_to_rel: BTreeMap<PathBuf, String> = rel_to_orig
         .into_iter()
-        .filter(|(rel, _)| ignored_rels.contains(rel))
-        .map(|(_, orig)| orig)
+        .map(|(rel, orig)| (orig, rel))
         .collect();
     files
         .into_iter()
-        .filter(|(p, _)| ignored_orig.contains(p))
+        .filter(|(p, contents)| {
+            let Some(rel) = orig_to_rel.get(p) else {
+                return false;
+            };
+            if ignored_rels.contains(rel) {
+                return true;
+            }
+            if !in_tree_before.contains(rel) {
+                return contents.is_some() || gitignore_changed;
+            }
+            false
+        })
         .collect()
 }
 
@@ -1645,9 +1755,9 @@ impl CheckpointRecorder {
         files: BTreeMap<PathBuf, Option<Vec<u8>>>,
     ) -> Option<TurnCheckpoint> {
         if let Some((repo_root, tree_before)) = self.git_baseline.get() {
-            let tree_changed = capture_git_tree_snapshot(repo_root)
-                .is_some_and(|after| after != *tree_before);
-            if tree_changed {
+            if let Some(tree_after) = capture_git_tree_snapshot(repo_root)
+                && tree_after != *tree_before
+            {
                 let mut in_repo = BTreeMap::new();
                 let mut outside_repo = BTreeMap::new();
                 for (p, contents) in files {
@@ -1659,9 +1769,11 @@ impl CheckpointRecorder {
                     }
                 }
                 // Keep per-file snapshots for `.gitignore`d in-repo files (which empty-index
-                // `git add -A` skips) plus any files edited in extra writable folders outside the
-                // git repository so `/undo` restores both the repo tree and external edits.
-                let mut retained = retain_git_ignored_files(repo_root, in_repo);
+                // `git add -A` skips, including pre-turn ignored files whose `.gitignore` changed)
+                // plus any files edited in extra writable folders outside the git repository so
+                // `/undo` restores both the repo tree and external edits.
+                let mut retained =
+                    retain_git_ignored_files(repo_root, tree_before, &tree_after, in_repo);
                 retained.extend(outside_repo);
                 return Some(TurnCheckpoint {
                     turn_message_index: self.turn_message_index,
@@ -2562,6 +2674,71 @@ mod tests {
         assert_eq!(std::fs::read_to_string(base.join("tracked.txt")).unwrap(), "original\n");
         assert!(!base.join("new_file.txt").exists());
         assert!(report.removed.iter().any(|p| p.ends_with("new_file.txt")));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_git_tree_preserves_ignored_file_when_turn_adds_negation_gitignore_and_restores_edited_ignored_file() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-ckpt-negation-gitignore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&base)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(base.join(".gitignore"), "*.env\n*.local\n").unwrap();
+        std::fs::write(base.join("sub/.env"), "KEEP_PREEXISTING_ENV\n").unwrap();
+        std::fs::write(base.join("notes.local"), "v1\n").unwrap();
+        git(&["add", ".gitignore"]);
+        git(&["commit", "-m", "init"]);
+
+        // Scenario 1: turn adds `sub/.gitignore` with `!*.env` that un-ignores pre-existing `sub/.env`.
+        let baseline = capture_git_tree_snapshot(&base).expect("baseline tree");
+        std::fs::write(base.join("sub/.gitignore"), "!*.env\n").unwrap();
+        std::fs::write(base.join("sub/created.txt"), "remove_me\n").unwrap();
+
+        let report = restore_git_tree_snapshot(&base, &baseline).expect("restore should succeed");
+        assert!(!base.join("sub/.gitignore").exists());
+        assert!(!base.join("sub/created.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(base.join("sub/.env")).unwrap(),
+            "KEEP_PREEXISTING_ENV\n",
+            "pre-existing gitignored file un-ignored by a newly added .gitignore must not be deleted"
+        );
+        assert!(report.removed.iter().any(|p| p.ends_with(".gitignore")));
+
+        // Scenario 2: turn edits pre-existing gitignored `notes.local` AND removes `*.local` from `.gitignore`.
+        let rec = CheckpointRecorder::new_in_workspace(0, "edit ignored + gitignore", &base);
+        rec.record_before_write(&base.join("notes.local"));
+        std::fs::write(base.join("notes.local"), "v2\n").unwrap();
+        rec.record_before_write(&base.join(".gitignore"));
+        std::fs::write(base.join(".gitignore"), "*.env\n").unwrap();
+        let ckpt = rec.finish().expect("checkpoint created");
+        ckpt.restore().expect("restore should succeed");
+
+        assert_eq!(
+            std::fs::read_to_string(base.join(".gitignore")).unwrap(),
+            "*.env\n*.local\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("notes.local")).unwrap(),
+            "v1\n",
+            "pre-turn snapshot of edited gitignored file must survive .gitignore edits"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
