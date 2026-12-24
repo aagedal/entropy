@@ -757,18 +757,21 @@ async fn main() -> anyhow::Result<()> {
             .and_then(|n| n.to_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("workspace");
-        let resolved_ep = loaded
-            .config
-            .resolve_endpoint(cli.profile.as_deref(), cli.provider.as_deref());
-        let ctx_window = cli
-            .context
-            .or(resolved_ep.context_window)
-            .or(loaded.config.context_window)
+        let spec = ConnectionSpec::from_cli_and_config(
+            &loaded.config,
+            cli.profile.clone(),
+            cli.provider.clone(),
+            cli.url.clone(),
+            cli.api_key.clone(),
+            cli.model.clone(),
+            cli.context,
+            cli.think.map(Into::into),
+        );
+        let ctx_window = spec
+            .context_window
             .or_else(|| {
-                cli.model
+                spec.model
                     .as_deref()
-                    .or(resolved_ep.model.as_deref())
-                    .or(loaded.config.model.as_deref())
                     .and_then(entropy::infer_context_window)
             })
             .unwrap_or(connect::DEFAULT_CONTEXT_WINDOW);
@@ -3738,7 +3741,7 @@ pub(crate) fn save_profile_cli_to(
             prof.provider.as_deref(),
             prof.base_url.as_deref(),
         );
-    } else if target_specified {
+    } else if effective_target_changed {
         // Switching to a new provider preset or URL without `--wire` resets any stale wire
         // override from the previous profile so resolution infers cleanly from the new target.
         prof.wire = None;

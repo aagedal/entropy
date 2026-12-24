@@ -1802,7 +1802,9 @@ fn build_acp_session(
         let eff_minimal = cfg.cli_overrides.minimal_context
             || eff_cfg
                 .effective_minimal_context_for_active_profile(cfg.connection.profile.as_deref());
-        let eff_approvals = if eff_minimal && cfg.cli_overrides.approvals.is_none() {
+        let eff_approvals = if let Some(cli_pol) = cfg.cli_overrides.approvals {
+            cli_pol
+        } else if eff_minimal {
             match eff_cfg.approval_policy() {
                 Some(explicit) => stricter_approval_policy(explicit, cfg.approvals),
                 None => cfg.approvals,
@@ -1813,10 +1815,14 @@ fn build_acp_session(
                 cfg.approvals,
             )
         };
-        let eff_sandbox = stricter_sandbox_mode(
-            eff_cfg.sandbox_mode().unwrap_or(SandboxMode::Off),
-            cfg.sandbox,
-        );
+        let eff_sandbox = if let Some(cli_sb) = cfg.cli_overrides.sandbox {
+            cli_sb
+        } else {
+            stricter_sandbox_mode(
+                eff_cfg.sandbox_mode().unwrap_or(SandboxMode::Off),
+                cfg.sandbox,
+            )
+        };
         let trusted = matches!(loaded.trust, entropy::WorkspaceTrustStatus::Trusted { .. });
         (eff_cfg, eff_approvals, eff_sandbox, trusted)
     };

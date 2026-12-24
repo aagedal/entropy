@@ -3241,3 +3241,79 @@ async fn acp_sink_non_monotonic_delta_does_not_duplicate_streamed_text() {
     assert_eq!(msg_text, "Hello world <tool", "must not duplicate text on non-monotonic delta");
     assert_eq!(thought_text, "Step 1 <think", "must not duplicate reasoning on non-monotonic delta");
 }
+
+#[tokio::test]
+async fn acp_secondary_cwd_honors_explicit_cli_approvals_and_sandbox_overrides() {
+    let base = std::env::temp_dir().join(format!(
+        "entropy-acp-cli-overrides-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let ws_a = base.join("ws_a");
+    let ws_b = base.join("ws_b");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+
+    let cfg = AcpConfig {
+        workspace_root: ws_a.clone(),
+        store: ChatStore::at(base.join("chats")),
+        connection: mock_connection("http://127.0.0.1:1/v1".into()),
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        max_steps: 4,
+        workspace_trusted: false,
+        cli_overrides: crate::state::CliConfigOverrides {
+            approvals: Some(ApprovalPolicy::Never),
+            sandbox: Some(SandboxMode::Off),
+            ..Default::default()
+        },
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuffer(out_buf.clone()));
+    let server = tokio::spawn(async move {
+        run_acp_io(cfg, TokioBufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "session/new",
+        "params": { "cwd": ws_b.display().to_string() }
+    });
+    client_tx
+        .write_all(format!("{req}\n").as_bytes())
+        .await
+        .unwrap();
+    drop(client_tx);
+    server.await.unwrap();
+
+    let msgs = read_emitted_json(&out_buf);
+    let ok_res = msgs.iter().find(|m| m.get("id") == Some(&json!(1))).unwrap();
+    let opts = ok_res["result"]["configOptions"].as_array().unwrap();
+    let approvals_opt = opts.iter().find(|o| o["id"] == "approvals").unwrap();
+    assert_eq!(
+        approvals_opt["currentValue"], "never",
+        "explicit CLI `--approvals never` must be honored for secondary cwd sessions"
+    );
+    let sandbox_opt = opts.iter().find(|o| o["id"] == "sandbox").unwrap();
+    assert_eq!(
+        sandbox_opt["currentValue"], "off",
+        "explicit CLI `--sandbox off` must be honored for secondary cwd sessions"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
