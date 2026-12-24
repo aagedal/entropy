@@ -3064,11 +3064,13 @@ pub(crate) fn spawn_mcp_connect_with_pending(
         entropy::PendingMcpProvider::new(server_names, mcp_watch_rx).with_all_http(all_http),
     ));
     let root = state.workspace_root.clone();
+    let stripped_env = entropy::collect_config_secret_env_vars(&state.config);
+    entropy::register_process_stripped_env_vars(&stripped_env);
     let tx = tx.clone();
     tokio::spawn(async move {
         let mgr = match tokio::time::timeout(
             Duration::from_secs(20),
-            McpManager::connect_all(&allowed_mcp, &root),
+            McpManager::connect_all_with_stripped_env(&allowed_mcp, &root, &stripped_env),
         )
         .await
         {

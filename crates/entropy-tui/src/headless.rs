@@ -376,12 +376,18 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     let mcp = if minimal_context {
         None
     } else {
+        let stripped_env = entropy::collect_config_secret_env_vars(&config);
+        entropy::register_process_stripped_env_vars(&stripped_env);
         let allowed_mcp = filter_allowed_mcp_servers(&config.mcp, capabilities, sandbox);
         if !allowed_mcp.is_empty() {
             tokio::select! {
                 res = tokio::time::timeout(
                     std::time::Duration::from_secs(20),
-                    McpManager::connect_all(&allowed_mcp, &workspace_root),
+                    McpManager::connect_all_with_stripped_env(
+                        &allowed_mcp,
+                        &workspace_root,
+                        &stripped_env,
+                    ),
                 ) => match res {
                     Ok(mgr) => Some(Arc::new(mgr)),
                     Err(_) => {
@@ -404,7 +410,8 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     } else {
         let lsp_auto = entropy::is_lsp_post_edit_mode(config.post_edit_check.as_deref());
         if lsp_auto || !config.lsp.is_empty() {
-            let mgr = LspManager::new(&workspace_root, config.lsp.clone(), lsp_auto);
+            let mgr = LspManager::new(&workspace_root, config.lsp.clone(), lsp_auto)
+                .with_stripped_env(entropy::collect_config_secret_env_vars(&config));
             mgr.is_active().then(|| Arc::new(mgr))
         } else {
             None

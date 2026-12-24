@@ -1233,10 +1233,12 @@ fn extract_and_replace_binary(
 ) -> anyhow::Result<()> {
     use std::io::Read as _;
 
-    // Reject suspicious member paths defensively.
+    // Reject suspicious member paths defensively (including leading `-` so option flags cannot
+    // be smuggled into archive tools).
     if member_path.is_empty()
         || member_path.starts_with('/')
         || member_path.starts_with('\\')
+        || member_path.starts_with('-')
         || member_path.contains("..")
     {
         bail!("refusing unsafe archive member path `{member_path}`");
@@ -1291,55 +1293,213 @@ fn extract_and_replace_binary(
     replace_executable_atomically_from_reader(target_exe, &header[..header_len], &mut src_file)
 }
 
+const ARCHIVE_EXTRACT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Resolves an archive utility from absolute `PATH` entries only (skipping empty or relative
+/// entries like `.` so a malicious working directory cannot shadow `tar`/`unzip`).
+fn resolve_safe_system_binary(name: &str) -> PathBuf {
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    #[cfg(unix)]
+    for fallback_dir in ["/usr/bin", "/bin"] {
+        let cand = Path::new(fallback_dir).join(name);
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    PathBuf::from(name)
+}
+
+/// Spawns `cmd`, streams its stdout directly into a freshly created `0o600` file at `dest_path`
+/// capped at `max_bytes`, and enforces `timeout` (killing the child on overflow or timeout).
+/// Because the archive tool never creates filesystem entries itself, symlinks, hardlinks, setuid
+/// bits, and zip/gzip decompression bombs are all prevented before touching disk past `max_bytes`.
+fn stream_archive_member_to_file(
+    cmd: &mut std::process::Command,
+    dest_path: &Path,
+    member_path: &str,
+    max_bytes: u64,
+    timeout: Duration,
+    tool_label: &str,
+) -> anyhow::Result<()> {
+    use std::io::{Read as _, Write as _};
+
+    if let Some(parent) = dest_path.parent() {
+        create_private_dir_all(parent)?;
+    }
+    let _ = std::fs::remove_file(dest_path);
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.mode(0o600);
+    }
+    let mut out_file = open_opts
+        .open(dest_path)
+        .with_context(|| format!("failed creating staged binary `{}`", dest_path.display()))?;
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn `{tool_label}` to extract release archive"))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("archive extractor stdout not piped")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("archive extractor stderr not piped")?;
+
+    // Drain stderr concurrently (capped at 64 KiB) so the child cannot deadlock on a full stderr pipe.
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.take(64 * 1024).read_to_end(&mut buf);
+        buf
+    });
+
+    // Stream stdout in a dedicated reader thread so the main thread can enforce `timeout` even if
+    // the extractor blocks indefinitely without producing bytes.
+    let dest_clone = dest_path.to_path_buf();
+    let tool_label_owned = tool_label.to_string();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<anyhow::Result<u64>>();
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = [0u8; 32 * 1024];
+        let mut written = 0u64;
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    written = written.saturating_add(n as u64);
+                    if written > max_bytes {
+                        let _ = done_tx.send(Err(anyhow::anyhow!(
+                            "extracted binary exceeds maximum allowed size of {max_bytes} bytes"
+                        )));
+                        return;
+                    }
+                    if let Err(e) = out_file.write_all(&buf[..n]) {
+                        let _ = done_tx.send(Err(anyhow::anyhow!(
+                            "failed writing staged binary `{}`: {e}",
+                            dest_clone.display()
+                        )));
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = done_tx.send(Err(anyhow::anyhow!(
+                        "failed reading `{tool_label_owned}` output: {e}"
+                    )));
+                    return;
+                }
+            }
+        }
+        if let Err(e) = out_file.flush() {
+            let _ = done_tx.send(Err(anyhow::anyhow!("failed flushing staged binary: {e}")));
+            return;
+        }
+        let _ = done_tx.send(Ok(written));
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let stream_res = match done_rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader_handle.join();
+            let _ = stderr_handle.join();
+            let _ = std::fs::remove_file(dest_path);
+            bail!(
+                "`{tool_label}` timed out after {}s extracting `{member_path}`",
+                timeout.as_secs()
+            );
+        }
+    };
+
+    if let Err(err) = stream_res {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader_handle.join();
+        let _ = stderr_handle.join();
+        let _ = std::fs::remove_file(dest_path);
+        return Err(err);
+    }
+    let written = stream_res.unwrap_or(0);
+    let _ = reader_handle.join();
+
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stderr_handle.join();
+                    let _ = std::fs::remove_file(dest_path);
+                    bail!(
+                        "`{tool_label}` timed out after {}s finishing extraction of `{member_path}`",
+                        timeout.as_secs()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+    if !status.success() {
+        let _ = std::fs::remove_file(dest_path);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        bail!(
+            "`{tool_label}` failed to extract `{member_path}` ({status}): {}",
+            stderr.trim()
+        );
+    }
+    if written == 0 {
+        let _ = std::fs::remove_file(dest_path);
+        bail!("expected binary `{member_path}` not found or empty in release archive");
+    }
+    Ok(())
+}
+
 fn extract_archive_member(
     archive_file: &Path,
     extract_dir: &Path,
     format: ArchiveFormat,
     member_path: &str,
 ) -> anyhow::Result<()> {
+    let dest_path = extract_dir.join(member_path);
     match format {
         ArchiveFormat::TarGz => {
-            let run_tar = |with_no_same_owner: bool| {
-                let mut cmd = std::process::Command::new("tar");
-                cmd.arg("-xzf")
-                    .arg(archive_file)
-                    .arg("-C")
-                    .arg(extract_dir);
-                if with_no_same_owner {
-                    cmd.arg("--no-same-owner");
-                }
-                cmd.arg(member_path);
-                cmd.output()
-                    .context("failed to spawn `tar` to extract release archive")
-            };
-            #[cfg(unix)]
-            let output = {
-                let first = run_tar(true)?;
-                if !first.status.success() {
-                    let stderr_lower = String::from_utf8_lossy(&first.stderr).to_ascii_lowercase();
-                    if stderr_lower.contains("unrecognized option")
-                        || stderr_lower.contains("unknown option")
-                        || stderr_lower.contains("illegal option")
-                    {
-                        run_tar(false)?
-                    } else {
-                        first
-                    }
-                } else {
-                    first
-                }
-            };
-            #[cfg(not(unix))]
-            let output = run_tar(false)?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                bail!(
-                    "`tar` failed to extract `{member_path}` ({}): {}",
-                    output.status,
-                    stderr.trim()
-                );
-            }
-            Ok(())
+            let tar_bin = resolve_safe_system_binary("tar");
+            let mut cmd = std::process::Command::new(&tar_bin);
+            cmd.arg("-xzOf")
+                .arg(archive_file)
+                .arg("--")
+                .arg(member_path);
+            stream_archive_member_to_file(
+                &mut cmd,
+                &dest_path,
+                member_path,
+                MAX_BINARY_BYTES,
+                ARCHIVE_EXTRACT_TIMEOUT,
+                "tar",
+            )
         }
         ArchiveFormat::Zip => {
             // Try built-in bsdtar first (on Windows prefer %SystemRoot%\System32\tar.exe over Git's GNU tar).
@@ -1349,17 +1509,22 @@ fn extract_archive_member(
                 .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
                 .join(r"System32\tar.exe");
             #[cfg(not(windows))]
-            let tar_bin = PathBuf::from("tar");
-            let tar_res = std::process::Command::new(&tar_bin)
-                .arg("-xf")
+            let tar_bin = resolve_safe_system_binary("tar");
+            let mut tar_cmd = std::process::Command::new(&tar_bin);
+            tar_cmd
+                .arg("-xOf")
                 .arg(archive_file)
-                .arg("-C")
-                .arg(extract_dir)
-                .arg(member_path)
-                .output();
-            if let Ok(output) = tar_res
-                && output.status.success()
-                && extract_dir.join(member_path).is_file()
+                .arg("--")
+                .arg(member_path);
+            if stream_archive_member_to_file(
+                &mut tar_cmd,
+                &dest_path,
+                member_path,
+                MAX_BINARY_BYTES,
+                ARCHIVE_EXTRACT_TIMEOUT,
+                "tar",
+            )
+            .is_ok()
             {
                 return Ok(());
             }
@@ -1370,48 +1535,78 @@ fn extract_archive_member(
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
                     .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-                let output = std::process::Command::new(&ps_bin)
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        "Expand-Archive -LiteralPath $env:ENTROPY_ZIP_SRC -DestinationPath $env:ENTROPY_ZIP_DST -Force",
-                    ])
-                    .env("ENTROPY_ZIP_SRC", archive_file)
-                    .env("ENTROPY_ZIP_DST", extract_dir)
-                    .output()
-                    .context("failed to spawn PowerShell `Expand-Archive` to extract release zip")?;
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    bail!(
-                        "PowerShell `Expand-Archive` failed ({}): {}",
-                        output.status,
-                        stderr.trim()
-                    );
+                if let Some(parent) = dest_path.parent() {
+                    create_private_dir_all(parent)?;
+                }
+                let mut cmd = std::process::Command::new(&ps_bin);
+                cmd.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+                     $zip = [System.IO.Compression.ZipFile]::OpenRead($env:ENTROPY_ZIP_SRC); \
+                     try { \
+                       $entry = $zip.GetEntry($env:ENTROPY_ZIP_MEMBER); \
+                       if ($null -eq $entry) { throw 'member not found' } \
+                       if ($entry.Length -gt [int64]$env:ENTROPY_MAX_BYTES) { throw 'binary exceeds size limit' } \
+                       $in = $entry.Open(); \
+                       $out = [System.IO.File]::Create($env:ENTROPY_ZIP_OUT); \
+                       try { $in.CopyTo($out) } finally { $out.Dispose(); $in.Dispose() } \
+                     } finally { $zip.Dispose() }",
+                ])
+                .env("ENTROPY_ZIP_SRC", archive_file)
+                .env("ENTROPY_ZIP_MEMBER", member_path)
+                .env("ENTROPY_ZIP_OUT", &dest_path)
+                .env("ENTROPY_MAX_BYTES", MAX_BINARY_BYTES.to_string())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+                let mut child = cmd
+                    .spawn()
+                    .context("failed to spawn PowerShell to extract release zip")?;
+                let deadline = std::time::Instant::now() + ARCHIVE_EXTRACT_TIMEOUT;
+                let status = loop {
+                    match child.try_wait()? {
+                        Some(s) => break s,
+                        None => {
+                            if std::time::Instant::now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                let _ = std::fs::remove_file(&dest_path);
+                                bail!(
+                                    "PowerShell zip extraction timed out after {}s",
+                                    ARCHIVE_EXTRACT_TIMEOUT.as_secs()
+                                );
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                };
+                if !status.success() {
+                    let mut stderr = String::new();
+                    if let Some(mut err_pipe) = child.stderr.take() {
+                        use std::io::Read as _;
+                        let _ = err_pipe.take(64 * 1024).read_to_string(&mut stderr);
+                    }
+                    let _ = std::fs::remove_file(&dest_path);
+                    bail!("PowerShell zip extraction failed ({status}): {}", stderr.trim());
                 }
                 Ok(())
             }
 
             #[cfg(not(windows))]
             {
-                let output = std::process::Command::new("unzip")
-                    .arg("-q")
-                    .arg("-o")
-                    .arg(archive_file)
-                    .arg(member_path)
-                    .arg("-d")
-                    .arg(extract_dir)
-                    .output()
-                    .context("failed to spawn `unzip` to extract release zip")?;
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    bail!(
-                        "`unzip` failed ({}): {}",
-                        output.status,
-                        stderr.trim()
-                    );
-                }
-                Ok(())
+                let unzip_bin = resolve_safe_system_binary("unzip");
+                let mut cmd = std::process::Command::new(&unzip_bin);
+                cmd.arg("-p").arg(archive_file).arg(member_path);
+                stream_archive_member_to_file(
+                    &mut cmd,
+                    &dest_path,
+                    member_path,
+                    MAX_BINARY_BYTES,
+                    ARCHIVE_EXTRACT_TIMEOUT,
+                    "unzip",
+                )
             }
         }
     }

@@ -660,6 +660,11 @@ pub struct McpServerConfig {
     /// Optional OAuth 2.0 client-credentials flow for remote Streamable HTTP MCP servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<McpOAuthConfig>,
+    /// Opt-in: trust this server's `annotations.readOnlyHint = true` to skip `ApprovalPolicy::Commands`
+    /// prompts and allow crash-recovery auto-replay. Defaults to `false` (untrusted remote hints
+    /// cannot bypass human approval).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_readonly_hints: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -2064,6 +2069,9 @@ impl EntropyConfig {
                     .is_some_and(|s| !s.trim().is_empty())
                 {
                     extras.push("bearer_token=[REDACTED]".into());
+                }
+                if srv.trust_readonly_hints {
+                    extras.push("trust_readonly_hints=true".into());
                 }
                 if !srv.headers.is_empty() {
                     let keys: Vec<&str> = srv.headers.keys().map(String::as_str).collect();

@@ -616,6 +616,7 @@ struct StdioMcpClient {
     name: String,
     cfg: McpServerConfig,
     cwd: PathBuf,
+    extra_stripped_env: Arc<[String]>,
     /// Active multiplexed stdio transport session (swapped on respawn without holding a lock across I/O).
     session: RwLock<Option<Arc<StdioProcess>>>,
     /// Serializes spawning/restarting the child process so concurrent callers don't double-spawn.
@@ -625,7 +626,12 @@ struct StdioMcpClient {
 }
 
 impl StdioMcpClient {
-    async fn connect(name: &str, cfg: McpServerConfig, cwd: PathBuf) -> anyhow::Result<Self> {
+    async fn connect(
+        name: &str,
+        cfg: McpServerConfig,
+        cwd: PathBuf,
+        extra_stripped_env: Arc<[String]>,
+    ) -> anyhow::Result<Self> {
         if cfg.command.trim().is_empty() {
             bail!("MCP server `{name}` has neither `command` nor `url` configured");
         }
@@ -633,6 +639,7 @@ impl StdioMcpClient {
             name: name.to_string(),
             cfg,
             cwd,
+            extra_stripped_env,
             session: RwLock::new(None),
             spawn_lock: Mutex::new(()),
             capabilities: Mutex::new(ServerCapabilities::default()),
@@ -656,10 +663,10 @@ impl StdioMcpClient {
             .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
-        // Strip terminal Program Resume Protocol token and provider API keys before applying
-        // explicit user-configured `[mcp.<name>.env]` overrides.
+        // Strip terminal Program Resume Protocol token and provider/configured secret keys before
+        // applying explicit user-configured `[mcp.<name>.env]` overrides.
         cmd.env_remove("OSC7577_TOKEN");
-        crate::secrets::strip_provider_env(cmd.as_std_mut(), &[]);
+        crate::secrets::strip_provider_env(cmd.as_std_mut(), &self.extra_stripped_env);
         for (k, v) in &self.cfg.env {
             cmd.env(k, v);
         }
@@ -2146,14 +2153,20 @@ enum McpTransportClient {
 }
 
 impl McpTransportClient {
-    async fn connect(name: &str, cfg: &McpServerConfig, cwd: &Path) -> anyhow::Result<Self> {
+    async fn connect(
+        name: &str,
+        cfg: &McpServerConfig,
+        cwd: &Path,
+        extra_stripped_env: Arc<[String]>,
+    ) -> anyhow::Result<Self> {
         if cfg.is_http() {
             Ok(Self::Http(Box::new(
                 HttpMcpClient::connect(name, cfg.clone()).await?,
             )))
         } else {
             Ok(Self::Stdio(Box::new(
-                StdioMcpClient::connect(name, cfg.clone(), cwd.to_path_buf()).await?,
+                StdioMcpClient::connect(name, cfg.clone(), cwd.to_path_buf(), extra_stripped_env)
+                    .await?,
             )))
         }
     }
@@ -2435,7 +2448,7 @@ impl McpToolCache {
 
     fn load(path: &Path) -> Self {
         use std::io::Read as _;
-        let Ok(file) = std::fs::File::open(path) else {
+        let Ok(file) = crate::fs_util::open_regular_file_nonblocking(path, true) else {
             return Self::default();
         };
         let mut bytes = Vec::new();
@@ -2454,7 +2467,7 @@ impl McpToolCache {
         let Some(parent) = path.parent() else {
             return;
         };
-        if std::fs::create_dir_all(parent).is_err() {
+        if crate::fs_util::create_private_dir_all(parent).is_err() {
             return;
         }
         let _in_proc_guard = tool_cache_in_process_lock()
@@ -2670,6 +2683,7 @@ pub struct McpManager {
     http_pool: Option<McpHttpPool>,
     server_configs: HashMap<String, McpServerConfig>,
     cwd: PathBuf,
+    extra_stripped_env: Arc<[String]>,
     cache_path: Option<PathBuf>,
     tools: Vec<McpToolInfo>,
     /// Dynamically recovered tools, resources, and prompts (keyed by server name) from HTTP MCP
@@ -2701,6 +2715,23 @@ impl McpManager {
         Self::connect_all_with_cache(servers, cwd, McpToolCache::default_path().as_deref()).await
     }
 
+    /// Variant of [`Self::connect_all`] that also strips `extra_stripped_env` from stdio MCP child
+    /// environments before applying server-specific `[mcp.<name>.env]` overrides.
+    pub async fn connect_all_with_stripped_env(
+        servers: &BTreeMap<String, McpServerConfig>,
+        cwd: &Path,
+        extra_stripped_env: &[String],
+    ) -> Self {
+        Self::connect_all_inner(
+            servers,
+            cwd,
+            McpToolCache::default_path().as_deref(),
+            None,
+            Arc::from(extra_stripped_env.to_vec()),
+        )
+        .await
+    }
+
     /// Connects to all enabled MCP servers in parallel while reusing remote Streamable-HTTP
     /// clients from `pool` across workspaces/sessions.
     pub async fn connect_all_with_pool(
@@ -2713,6 +2744,7 @@ impl McpManager {
             cwd,
             McpToolCache::default_path().as_deref(),
             Some(pool),
+            Arc::from(Vec::<String>::new()),
         )
         .await
     }
@@ -2725,7 +2757,8 @@ impl McpManager {
         cwd: &Path,
         cache_path: Option<&Path>,
     ) -> Self {
-        Self::connect_all_inner(servers, cwd, cache_path, None).await
+        Self::connect_all_inner(servers, cwd, cache_path, None, Arc::from(Vec::<String>::new()))
+            .await
     }
 
     async fn connect_all_inner(
@@ -2733,6 +2766,7 @@ impl McpManager {
         cwd: &Path,
         cache_path: Option<&Path>,
         http_pool: Option<&McpHttpPool>,
+        extra_stripped_env: Arc<[String]>,
     ) -> Self {
         let mut tool_cache = match cache_path.map(Path::to_path_buf) {
             Some(p) => tokio::task::spawn_blocking(move || McpToolCache::load(&p))
@@ -2751,7 +2785,9 @@ impl McpManager {
             }
         }
 
-        let futs = entries.into_iter().map(|(name, cfg)| async move {
+        let futs = entries.into_iter().map(|(name, cfg)| {
+            let extra_stripped_env = Arc::clone(&extra_stripped_env);
+            async move {
             let target = cfg.target_display();
             let remote_url = cfg
                 .url
@@ -2785,7 +2821,14 @@ impl McpManager {
             {
                 (Ok(pooled), true)
             } else {
-                let res = match McpTransportClient::connect(&name, &cfg, cwd).await {
+                let res = match McpTransportClient::connect(
+                    &name,
+                    &cfg,
+                    cwd,
+                    Arc::clone(&extra_stripped_env),
+                )
+                .await
+                {
                     Ok(c) => {
                         let arc = Arc::new(c);
                         if let Some(pool) = http_pool
@@ -2868,7 +2911,14 @@ impl McpManager {
                                 // and invalidated the session ID), reconnect once cleanly.
                                 if used_pooled {
                                     used_pooled = false;
-                                    connect_res = match McpTransportClient::connect(&name, &cfg, cwd).await {
+                                    connect_res = match McpTransportClient::connect(
+                                        &name,
+                                        &cfg,
+                                        cwd,
+                                        Arc::clone(&extra_stripped_env),
+                                    )
+                                    .await
+                                    {
                                         Ok(c) => {
                                             let arc = Arc::new(c);
                                             if let Some(pool) = http_pool
@@ -2926,6 +2976,7 @@ impl McpManager {
                         );
                     }
                 }
+            }
             }
         });
 
@@ -2991,6 +3042,7 @@ impl McpManager {
             http_pool: http_pool.cloned(),
             server_configs,
             cwd: cwd.to_path_buf(),
+            extra_stripped_env,
             cache_path: cache_path.map(Path::to_path_buf),
             tools,
             recovered_servers: std::sync::RwLock::new(HashMap::new()),
@@ -3027,7 +3079,15 @@ impl McpManager {
         {
             pooled
         } else {
-            let fresh = Arc::new(McpTransportClient::connect(server_name, cfg, &self.cwd).await?);
+            let fresh = Arc::new(
+                McpTransportClient::connect(
+                    server_name,
+                    cfg,
+                    &self.cwd,
+                    Arc::clone(&self.extra_stripped_env),
+                )
+                .await?,
+            );
             if cfg.is_http()
                 && let Some(pool) = self.http_pool.as_ref()
             {
@@ -3040,6 +3100,18 @@ impl McpManager {
             .entry(server_name.to_string())
             .or_insert_with(|| Arc::clone(&connected));
         Ok(Arc::clone(entry))
+    }
+
+    fn trusts_readonly_hint(&self, server: &str) -> bool {
+        self.server_configs
+            .get(server)
+            .is_some_and(|cfg| cfg.trust_readonly_hints)
+    }
+
+    fn is_trusted_readonly_tool(&self, info: &McpToolInfo) -> bool {
+        self.trusts_readonly_hint(&info.server)
+            && info.read_only_hint == Some(true)
+            && info.destructive_hint != Some(true)
     }
 
     pub fn statuses(&self) -> &[McpServerStatus] {
@@ -3942,8 +4014,7 @@ impl ToolProvider for McpManager {
             return policy == ApprovalPolicy::Everything;
         }
         if let Some(info) = self.resolve_direct_tool(name)
-            && info.read_only_hint == Some(true)
-            && info.destructive_hint != Some(true)
+            && self.is_trusted_readonly_tool(&info)
         {
             return policy == ApprovalPolicy::Everything;
         }
@@ -3954,8 +4025,7 @@ impl ToolProvider for McpManager {
         if name == "mcp_call"
             && let Some(target) = extract_mcp_call_target_name(arguments)
             && let Some(info) = self.resolve_tool(&target)
-            && info.read_only_hint == Some(true)
-            && info.destructive_hint != Some(true)
+            && self.is_trusted_readonly_tool(&info)
         {
             return policy == ApprovalPolicy::Everything;
         }
@@ -3967,8 +4037,7 @@ impl ToolProvider for McpManager {
             return crate::tools::ReplayPolicy::Safe;
         }
         if let Some(info) = self.resolve_direct_tool(name)
-            && info.read_only_hint == Some(true)
-            && info.destructive_hint != Some(true)
+            && self.is_trusted_readonly_tool(&info)
         {
             return crate::tools::ReplayPolicy::Safe;
         }
@@ -3979,8 +4048,7 @@ impl ToolProvider for McpManager {
         if name == "mcp_call"
             && let Some(target) = extract_mcp_call_target_name(arguments)
             && let Some(info) = self.resolve_tool(&target)
-            && info.read_only_hint == Some(true)
-            && info.destructive_hint != Some(true)
+            && self.is_trusted_readonly_tool(&info)
         {
             return crate::tools::ReplayPolicy::Safe;
         }

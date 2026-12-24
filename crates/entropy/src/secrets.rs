@@ -266,10 +266,44 @@ pub(crate) fn is_secret_env_name(name: &str) -> bool {
         || upper.ends_with("_BEARER")
 }
 
-/// Removes [`PROVIDER_SECRET_ENV_VARS`] plus `extra_vars` from `cmd`'s child environment.
+fn process_stripped_env_vars() -> &'static std::sync::RwLock<BTreeSet<String>> {
+    static VARS: std::sync::OnceLock<std::sync::RwLock<BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    VARS.get_or_init(|| std::sync::RwLock::new(BTreeSet::new()))
+}
+
+/// Registers additional custom secret environment variable names (e.g. from
+/// [`collect_config_secret_env_vars`]) so every subprocess spawned through
+/// [`strip_provider_env`] (shell, MCP, LSP, git, checkpointing, and skill import) strips them
+/// automatically in addition to any per-call `extra_vars`.
+pub fn register_process_stripped_env_vars(vars: &[String]) {
+    if vars.is_empty() {
+        return;
+    }
+    let mut guard = process_stripped_env_vars()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    for var in vars {
+        let trimmed = var.trim();
+        if !trimmed.is_empty() {
+            guard.insert(trimmed.to_string());
+        }
+    }
+}
+
+/// Removes [`PROVIDER_SECRET_ENV_VARS`], process-registered secret env vars, plus `extra_vars`
+/// from `cmd`'s child environment.
 pub fn strip_provider_env(cmd: &mut std::process::Command, extra_vars: &[String]) {
     for &var in PROVIDER_SECRET_ENV_VARS {
         cmd.env_remove(var);
+    }
+    {
+        let guard = process_stripped_env_vars()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        for var in guard.iter() {
+            cmd.env_remove(var);
+        }
     }
     for var in extra_vars {
         let trimmed = var.trim();

@@ -451,6 +451,7 @@ impl LspClient {
         cfg: &LspServerConfig,
         workspace_root: &Path,
         raw_workspace_root: Option<&Path>,
+        extra_stripped_env: &[String],
     ) -> anyhow::Result<Self> {
         let mut cmd = Command::new(&cfg.command);
         cmd.args(&cfg.args)
@@ -461,10 +462,10 @@ impl LspClient {
             .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
-        // Strip terminal Program Resume Protocol token and provider API keys before applying
-        // explicit user-configured `[lsp.<name>.env]` overrides.
+        // Strip terminal Program Resume Protocol token and provider/configured secret keys before
+        // applying explicit user-configured `[lsp.<name>.env]` overrides.
         cmd.env_remove("OSC7577_TOKEN");
-        crate::secrets::strip_provider_env(cmd.as_std_mut(), &[]);
+        crate::secrets::strip_provider_env(cmd.as_std_mut(), extra_stripped_env);
         for (k, v) in &cfg.env {
             cmd.env(k, v);
         }
@@ -1341,6 +1342,7 @@ pub struct LspManager {
     configured: BTreeMap<String, LspServerConfig>,
     auto_detect: bool,
     wait: Duration,
+    extra_stripped_env: Arc<[String]>,
     clients: Mutex<HashMap<String, Arc<LspClient>>>,
     spawn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     unavailable: Mutex<HashMap<String, tokio::time::Instant>>,
@@ -1393,6 +1395,7 @@ impl LspManager {
             configured,
             auto_detect,
             wait: DEFAULT_LSP_DIAGNOSTIC_WAIT,
+            extra_stripped_env: Arc::from(Vec::<String>::new()),
             clients: Mutex::new(HashMap::new()),
             spawn_locks: Mutex::new(HashMap::new()),
             unavailable: Mutex::new(HashMap::new()),
@@ -1403,6 +1406,20 @@ impl LspManager {
 
     pub fn with_wait(mut self, wait: Duration) -> Self {
         self.wait = wait;
+        self
+    }
+
+    /// Configures additional secret environment variable names to strip from spawned LSP children
+    /// before applying server-specific `[lsp.<name>.env]` overrides.
+    pub fn with_stripped_env(mut self, vars: impl IntoIterator<Item = String>) -> Self {
+        let mut deduped = Vec::new();
+        for var in vars {
+            let trimmed = var.trim();
+            if !trimmed.is_empty() && !deduped.iter().any(|existing: &String| existing == trimmed) {
+                deduped.push(trimmed.to_string());
+            }
+        }
+        self.extra_stripped_env = Arc::from(deduped);
         self
     }
 
@@ -1684,6 +1701,7 @@ impl LspManager {
             cfg,
             &self.canonical_workspace_root,
             self.raw_workspace_root.as_deref(),
+            &self.extra_stripped_env,
         )
         .await
         {

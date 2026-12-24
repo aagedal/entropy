@@ -1687,11 +1687,13 @@ pub(super) fn refresh_acp_mcp(
         sess.mcp_pending = Some(Arc::new(
             entropy::PendingMcpProvider::new(server_names, mcp_watch_rx).with_all_http(all_http),
         ));
+        let stripped_env = entropy::collect_config_secret_env_vars(&sess.config);
+        entropy::register_process_stripped_env_vars(&stripped_env);
         let tx = internal_tx.clone();
         tokio::spawn(async move {
             let mgr = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                McpManager::connect_all(&next_allowed, &mcp_cwd),
+                McpManager::connect_all_with_stripped_env(&next_allowed, &mcp_cwd, &stripped_env),
             )
             .await
             .ok()
@@ -1864,10 +1866,16 @@ fn build_acp_session(
         let pending = Arc::new(
             entropy::PendingMcpProvider::new(server_names, mcp_watch_rx).with_all_http(all_http),
         );
+        let stripped_env = entropy::collect_config_secret_env_vars(&session_config);
+        entropy::register_process_stripped_env_vars(&stripped_env);
         tokio::spawn(async move {
             let mgr = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                McpManager::connect_all(&connect_configs, &mcp_cwd),
+                McpManager::connect_all_with_stripped_env(
+                    &connect_configs,
+                    &mcp_cwd,
+                    &stripped_env,
+                ),
             )
             .await
             .ok()
@@ -1885,10 +1893,13 @@ fn build_acp_session(
     };
 
     let lsp_auto = entropy::is_lsp_post_edit_mode(session_config.post_edit_check.as_deref());
+    let lsp_stripped_env = entropy::collect_config_secret_env_vars(&session_config);
+    entropy::register_process_stripped_env_vars(&lsp_stripped_env);
     let lsp_manager = if initial_minimal || !workspace_trusted {
         None
     } else if lsp_auto || !session_config.lsp.is_empty() {
-        let mgr = LspManager::new(&cwd, session_config.lsp.clone(), lsp_auto);
+        let mgr = LspManager::new(&cwd, session_config.lsp.clone(), lsp_auto)
+            .with_stripped_env(lsp_stripped_env);
         mgr.is_active().then(|| Arc::new(mgr))
     } else {
         None
@@ -1972,6 +1983,7 @@ fn parse_acp_mcp_server(item: &Value, idx: usize) -> Option<(String, McpServerCo
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
                 oauth: None,
+                trust_readonly_hints: false,
                 enabled: true,
             },
         ));
@@ -2011,6 +2023,7 @@ fn parse_acp_mcp_server(item: &Value, idx: usize) -> Option<(String, McpServerCo
             bearer_token_env: None,
             protocol: None,
             oauth: None,
+            trust_readonly_hints: false,
             enabled: true,
         },
     ))

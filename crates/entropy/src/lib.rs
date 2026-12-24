@@ -163,7 +163,7 @@ pub use sandbox::{
 pub use secrets::{
     MIN_MASKABLE_SECRET_LEN, PROVIDER_SECRET_ENV_VARS, SecretMasker, StreamingSecretMasker,
     collect_config_direct_secrets, collect_config_secret_env_vars,
-    collect_endpoint_direct_secrets, strip_provider_env,
+    collect_endpoint_direct_secrets, register_process_stripped_env_vars, strip_provider_env,
 };
 pub use skills::{Skill, SkillScope, format_skill_index, save_edited_skill_in};
 pub use subagent::{
