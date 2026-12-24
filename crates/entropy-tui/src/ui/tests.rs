@@ -214,7 +214,7 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
     state.overlay = Some(Overlay::Agents {
         selected: 0,
         detail: Some(AgentDetailView {
-            index: 0,
+            id: "sub_1".into(),
             scroll: 0,
             expanded_steps: std::collections::HashSet::from([0]),
             focused_step: 0,
@@ -3277,7 +3277,7 @@ fn subagent_detail_and_sidebar_show_context_meter_and_live_thinking() {
     state.overlay = Some(Overlay::Agents {
         selected: 0,
         detail: Some(crate::state::AgentDetailView {
-            index: 0,
+            id: "sub_ctx".into(),
             scroll: 0,
             expanded_steps: std::collections::HashSet::new(),
             focused_step: 0,

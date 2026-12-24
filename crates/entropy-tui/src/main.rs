@@ -2388,9 +2388,18 @@ async fn tui_event_loop<W: io::Write>(
                                     recreated_stream = true;
                                 }
                                 LoopEffect::EditConfig => {
+                                    let prev_sandbox = state.sandbox;
+                                    let prev_minimal = state.minimal_context;
+                                    let prev_mcp = state.config.mcp.clone();
                                     drop(term_events);
                                     if let Err(err) = open_config_editor(terminal, &mut state) {
                                         state.push_notice(format!("Config editor error: {err:#}"), true);
+                                    }
+                                    if state.sandbox != prev_sandbox
+                                        || state.minimal_context != prev_minimal
+                                        || state.config.mcp != prev_mcp
+                                    {
+                                        spawn_mcp_connect_with_pending(&mut state, &tx);
                                     }
                                     term_events = EventStream::new();
                                     recreated_stream = true;
@@ -3055,6 +3064,7 @@ pub(crate) fn spawn_mcp_connect_with_pending(
     state.mcp_seq = state.mcp_seq.wrapping_add(1);
     state.mcp_manager = None;
     state.mcp_pending = None;
+    state.mcp_statuses.clear();
     if state.minimal_context {
         return;
     }

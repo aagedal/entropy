@@ -2579,7 +2579,9 @@ fn draw_agent_detail_overlay(
     if total == 0 {
         return;
     }
-    let idx = view.index.min(total - 1);
+    let Some(idx) = view.resolve_index(&state.subagent_order) else {
+        return;
+    };
     let sub_id = &state.subagent_order[idx];
     let Some(sub) = state.active_subagents.get(sub_id) else {
         return;
