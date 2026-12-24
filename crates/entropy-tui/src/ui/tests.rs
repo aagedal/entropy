@@ -4608,3 +4608,53 @@ fn markdown_bold_does_not_open_unclosed_italic_and_respects_escapes_and_tables()
         .join("\n");
     assert!(tp_joined.contains("b|") && tp_joined.contains("d|"), "escaped trailing `\\|` stripped:\n{tp_joined}");
 }
+
+#[test]
+fn markdown_inline_parser_does_not_cross_close_italics_or_close_on_whitespace_preceded_delims() {
+    use ratatui::style::Modifier;
+
+    for (input, expected_text, expected_mod) in [
+        ("_2 * 3 = 6_", "2 * 3 = 6", Modifier::ITALIC),
+        ("*see foo_bar_ here*", "see foo_bar_ here", Modifier::ITALIC),
+        ("*a * b*", "a * b", Modifier::ITALIC),
+        ("**a ** b**", "a ** b", Modifier::BOLD),
+        ("~~a ~~ b~~", "a ~~ b", Modifier::CROSSED_OUT),
+    ] {
+        let rows = super::markdown::render_markdown_rows(input, 80);
+        let spans = &rows[0];
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, expected_text, "literal delimiter lost for `{input}`: {spans:?}");
+        assert!(
+            spans.iter().all(|s| s.style.add_modifier.contains(expected_mod)),
+            "entire span should carry {expected_mod:?} for `{input}`: {spans:?}"
+        );
+    }
+}
+
+#[test]
+fn endpoint_editor_ctrl_w_deletes_across_url_and_hyphen_separators() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut ed = super::endpoint_editor::CustomEndpointEditor::new_empty(Vec::new(), false);
+    // Field 0 is Base URL, Field 1 is Profile Name; test URL segments first.
+    ed.active_field = super::endpoint_editor::EndpointField::Name;
+    for ch in "my-local".chars() {
+        ed.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    ed.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    assert_eq!(ed.name, "my-");
+    ed.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    assert_eq!(ed.name, "", "Ctrl+W must not wedge on trailing `-`");
+
+    ed.active_field = super::endpoint_editor::EndpointField::BaseUrl;
+    for ch in "http://localhost:8001/v1".chars() {
+        ed.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    ed.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    assert_eq!(ed.base_url, "http://localhost:8001/");
+    ed.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    assert_eq!(ed.base_url, "http://localhost:");
+    ed.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    assert_eq!(ed.base_url, "http://");
+    ed.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    assert_eq!(ed.base_url, "");
+}

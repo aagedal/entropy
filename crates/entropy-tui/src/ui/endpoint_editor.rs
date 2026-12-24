@@ -1299,11 +1299,15 @@ fn pop_grapheme(buf: &mut String) {
 }
 
 fn pop_word(buf: &mut String) {
-    while buf.ends_with(char::is_whitespace) {
+    let is_sep = |ch: char| ch.is_whitespace() || matches!(ch, '/' | ':' | ';' | '-');
+    while let Some(ch) = buf.chars().next_back() {
+        if !is_sep(ch) {
+            break;
+        }
         pop_grapheme(buf);
     }
     while let Some(ch) = buf.chars().next_back() {
-        if ch.is_whitespace() || matches!(ch, '/' | ':' | ';' | '-') {
+        if is_sep(ch) {
             break;
         }
         pop_grapheme(buf);

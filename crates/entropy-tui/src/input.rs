@@ -865,6 +865,7 @@ pub(crate) fn handle_key_event(
             {
                 state.composer.history_prev();
                 state.slash_dismissed = true;
+                state.at_dismissed = true;
             }
         }
         KeyCode::Down => {
@@ -881,6 +882,7 @@ pub(crate) fn handle_key_event(
             {
                 state.composer.history_next();
                 state.slash_dismissed = true;
+                state.at_dismissed = true;
             }
         }
         KeyCode::F(1) => {
@@ -4903,6 +4905,15 @@ fn extract_last_user_prompt_text(chat: &entropy::Chat) -> Option<String> {
             serde_json::Value::String(s) => s.trim().to_string(),
             serde_json::Value::Array(parts) => parts
                 .iter()
+                .filter(|p| {
+                    !p.get("entropy_meta")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                        && !p
+                            .get("superviser_meta")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false)
+                })
                 .filter_map(|p| {
                     (p["type"].as_str() == Some("text"))
                         .then(|| p["text"].as_str())
