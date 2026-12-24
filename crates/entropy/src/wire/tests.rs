@@ -6002,3 +6002,108 @@ fn gemini_multi_type_union_uses_parameters_json_schema_fallback() {
         json!(["string", "integer"])
     );
 }
+
+#[test]
+fn gemini_root_combinator_and_map_schemas_use_parameters_json_schema_and_typeless_string_enums_get_type() {
+    let tools = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "union_tool",
+                "description": "Root anyOf tool",
+                "parameters": {
+                    "type": "object",
+                    "anyOf": [
+                        { "properties": { "a": { "type": "string" } }, "required": ["a"] },
+                        { "properties": { "b": { "type": "integer" } }, "required": ["b"] }
+                    ]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "map_tool",
+                "description": "Root additionalProperties tool",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "empty_tool",
+                "description": "Truly parameterless tool",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "const_enum_tool",
+                "description": "Typeless string const and enum",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "mode": { "const": "fast" },
+                        "fmt": { "enum": ["json", "text"] }
+                    }
+                }
+            }
+        }),
+    ];
+    let body = build_stream_request_for_window_with_summary(
+        WireProtocol::GoogleGenAi,
+        "gemini-2.5-pro",
+        "sys",
+        &[json!({ "role": "user", "content": "hi" })],
+        &tools,
+        ReasoningEffort::default(),
+        ReasoningSummary::default(),
+        None,
+    );
+    let decls = body["tools"][0]["functionDeclarations"].as_array().unwrap();
+
+    // Root `anyOf` and `additionalProperties` must not be dropped as empty objects.
+    assert!(decls[0].get("parametersJsonSchema").is_some(), "union_tool: {}", decls[0]);
+    assert!(decls[1].get("parametersJsonSchema").is_some(), "map_tool: {}", decls[1]);
+    // Truly parameterless tool still omits both fields.
+    assert!(decls[2].get("parameters").is_none() && decls[2].get("parametersJsonSchema").is_none());
+    // Typeless string `const` and `enum` stay on native `parameters` with `"type": "string"`.
+    let props = &decls[3]["parameters"]["properties"];
+    assert_eq!(props["mode"]["type"], json!("string"));
+    assert_eq!(props["mode"]["enum"], json!(["fast"]));
+    assert_eq!(props["fmt"]["type"], json!("string"));
+    assert_eq!(props["fmt"]["enum"], json!(["json", "text"]));
+}
+
+#[test]
+fn anthropic_message_delta_zero_placeholders_do_not_clobber_message_start_usage() {
+    let mut reply = StreamReply::default();
+    let mut state = AnthropicStreamState::default();
+    let mut calls = Vec::new();
+
+    let start = br#"event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":5000,"cache_read_input_tokens":10000,"cache_creation_input_tokens":200,"output_tokens":1}}}
+"#;
+    consume_anthropic_sse(start, &mut reply, &mut calls, &mut state).unwrap();
+    assert_eq!(reply.usage.as_ref().unwrap().prompt_tokens, 15_200);
+    assert_eq!(reply.usage.as_ref().unwrap().cached_tokens, 10_000);
+
+    // Gateway emits placeholder `input_tokens: 0` and `cache_read_input_tokens: 0` in message_delta.
+    let delta = br#"event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,"cache_read_input_tokens":0,"output_tokens":300}}
+"#;
+    consume_anthropic_sse(delta, &mut reply, &mut calls, &mut state).unwrap();
+    let u = reply.usage.as_ref().unwrap();
+    assert_eq!(u.prompt_tokens, 15_200, "zero placeholders must not clobber message_start input_tokens");
+    assert_eq!(u.cached_tokens, 10_000, "zero placeholders must not clobber cached_tokens");
+    assert_eq!(u.cache_write_tokens, 200);
+    assert_eq!(u.completion_tokens, 300);
+}
