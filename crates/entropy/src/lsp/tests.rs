@@ -1944,3 +1944,64 @@ async fn normalize_incoming_locations_symbols_and_diagnostics_from_utf8_to_utf16
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn concurrent_dirty_buffer_guards_and_non_utf16_position_conversion_preserve_override() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-lsp-dirty-stack-utf8-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("dirty.rs");
+    // Disk has ASCII-only line, whereas dirty buffer prepends an emoji (4 UTF-8 bytes / 2 UTF-16 units).
+    std::fs::write(&file, "let x = foo();\n").unwrap();
+    let canon_dir = std::fs::canonicalize(&dir).unwrap();
+    let canon_file = std::fs::canonicalize(&file).unwrap();
+
+    let mgr = LspManager::new(&dir, BTreeMap::new(), false);
+    let dirty_v1 = "let s = \"🚀\"; foo();\n".to_string();
+    let dirty_v2 = "let s = \"🚀🚀\"; foo();\n".to_string();
+
+    let g1 = mgr.scoped_buffer_override(&file, dirty_v1.clone());
+    let g2 = mgr.scoped_buffer_override(&file, dirty_v2.clone());
+    assert_eq!(mgr.buffer_override(&canon_file).as_deref().map(String::as_str), Some(dirty_v2.as_str()));
+
+    // Dropping the first guard must NOT wipe out the second active guard's override!
+    drop(g1);
+    assert_eq!(mgr.buffer_override(&canon_file).as_deref().map(String::as_str), Some(dirty_v2.as_str()));
+
+    // Outgoing UTF-16 -> UTF-8 conversion and incoming UTF-8 -> UTF-16 normalization must use
+    // the active dirty buffer rather than stale disk bytes.
+    // In `dirty_v2`: `let s = "` (9) + `🚀🚀` (4 UTF-16 / 8 UTF-8) + `"; ` (3) ->
+    // `foo` is at UTF-16 col 16 (0-based) and UTF-8 byte 20 (0-based).
+    let ov = mgr.buffer_override(&file);
+    let out_utf8 = convert_outgoing_position_with_override(
+        &file,
+        ov.as_deref().map(String::as_str),
+        0,
+        16,
+        PositionEncoding::Utf8,
+    )
+    .await;
+    assert_eq!(out_utf8, 20);
+
+    let mut locs = vec![LspLocation {
+        path: "dirty.rs".into(),
+        line: 1,
+        col: 21, // 1-based UTF-8 col for `foo` in dirty_v2
+    }];
+    normalize_lsp_locations_to_utf16_with_manager(
+        &mut locs,
+        PositionEncoding::Utf8,
+        &canon_dir,
+        Some(&mgr),
+    )
+    .await;
+    assert_eq!(locs[0].col, 17); // 1-based UTF-16 col for `foo` in dirty_v2
+
+    drop(g2);
+    assert!(mgr.buffer_override(&canon_file).is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
