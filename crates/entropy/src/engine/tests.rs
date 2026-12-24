@@ -4336,3 +4336,82 @@ fn sse_redirected_unnamed_slot_is_not_overwritten_by_named_call_on_that_wire_ind
     assert_eq!(calls[2].id, "call_3");
     assert!(calls[2].arguments.contains("c.rs"));
 }
+
+#[tokio::test]
+async fn minimal_context_tail_recovery_does_not_replay_disabled_read_tool() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-minctx-recovery-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("note.txt"), "hello\n").unwrap();
+
+    let final_sse =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered cleanly.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+            .to_string();
+    let url = spawn_engine_mock_sse(vec![final_sse]).await;
+
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "read note.txt"}));
+    chat.messages.push(json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "call_read_1",
+            "type": "function",
+            "function": {"name": "read", "arguments": "{\"path\":\"note.txt\"}"}
+        }]
+    }));
+    store.save(&mut chat).unwrap();
+
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let runner: Arc<dyn crate::tools::CommandRunner> =
+        Arc::new(crate::tools::LocalShellRunner::new(&dir));
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        Some(runner),
+        true,
+    )
+    .unwrap()
+    .with_bash_only(true);
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url, "", "test", 32_768),
+        "sys",
+        ws,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_minimal_context(true);
+    let sink = Arc::new(CollectingSink::new());
+
+    run_turn(&sessions, sink, cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    let tool_msg = chat
+        .messages
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "call_read_1")
+        .expect("expected reconciled tool message");
+    let content = tool_msg["content"].as_str().unwrap_or("");
+    assert!(
+        content.starts_with("Interrupted:"),
+        "minimal_context recovery must record an interrupted receipt instead of executing disabled `read`, got: {content}"
+    );
+    assert!(
+        !content.contains("only exposes the `bash` tool"),
+        "disabled `read` tool must not be executed during minimal_context recovery: {content}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

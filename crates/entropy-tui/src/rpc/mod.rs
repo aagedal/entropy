@@ -1370,8 +1370,6 @@ where
                                     }
                                 }
                             }
-                        } else {
-                            checkpoints.retain(|c| c.turn_message_index < target);
                         }
                         if let Some(err) = restore_err {
                             // Persist remaining checkpoints so disk stays consistent with partial restore.
@@ -1403,9 +1401,16 @@ where
                             chat.compaction = prev_compaction;
                             chat.clear_before_index = prev_clear_before;
                             chat.prune_state = prev_prune_state;
-                            let _ = cfg.store.save_checkpoints(&project_id, &chat.id, &checkpoints);
+                            if restore_files {
+                                let _ = cfg
+                                    .store
+                                    .save_checkpoints(&project_id, &chat.id, &checkpoints);
+                            }
                             write_err(&writer, req_id, format!("rewind save failed: {e:#}")).await;
                             continue;
+                        }
+                        if !restore_files {
+                            checkpoints.retain(|c| c.turn_message_index < target);
                         }
                         redo_checkpoints.clear();
                         persistent_runner = None;

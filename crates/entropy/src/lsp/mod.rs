@@ -1390,23 +1390,36 @@ pub struct LspManager {
     spawn_history: Mutex<HashMap<String, (tokio::time::Instant, u32)>>,
     path_lookup_cache: std::sync::Mutex<HashMap<String, Option<PathBuf>>>,
     /// Temporary per-path in-memory buffer overrides (e.g. unsaved ACP `HostFileSystem` buffers)
-    /// synced to LSP instead of stale on-disk files during an LSP query.
-    dirty_overrides: std::sync::Mutex<HashMap<PathBuf, Arc<String>>>,
+    /// synced to LSP instead of stale on-disk files during an LSP query. Stored as a tokenized
+    /// stack so concurrent LSP queries on the same file do not wipe each other's overrides on drop.
+    dirty_overrides: std::sync::Mutex<HashMap<PathBuf, DirtyOverrideStack>>,
+    next_override_token: std::sync::atomic::AtomicU64,
 }
+
+type DirtyOverrideStack = Vec<(u64, Arc<String>)>;
 
 /// RAII guard removing a temporary in-memory LSP buffer override when the query completes.
 pub struct LspDirtyBufferGuard<'a> {
     manager: &'a LspManager,
     key: PathBuf,
+    token: u64,
 }
 
 impl Drop for LspDirtyBufferGuard<'_> {
     fn drop(&mut self) {
-        self.manager
+        let mut map = self
+            .manager
             .dirty_overrides
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(stack) = map.get_mut(&self.key) {
+            if let Some(pos) = stack.iter().rposition(|(tok, _)| *tok == self.token) {
+                stack.remove(pos);
+            }
+            if stack.is_empty() {
+                map.remove(&self.key);
+            }
+        }
     }
 }
 
@@ -1460,28 +1473,49 @@ impl LspManager {
             spawn_history: Mutex::new(HashMap::new()),
             path_lookup_cache: std::sync::Mutex::new(HashMap::new()),
             dirty_overrides: std::sync::Mutex::new(HashMap::new()),
+            next_override_token: std::sync::atomic::AtomicU64::new(1),
         }
+    }
+
+    fn dirty_override_key(&self, path: &Path) -> PathBuf {
+        let norm = lexical_normalize_path(path);
+        if let Some(raw) = &self.raw_workspace_root
+            && let Ok(rel) = norm.strip_prefix(raw)
+        {
+            return self.canonical_workspace_root.join(rel);
+        }
+        norm
     }
 
     /// Registers a scoped in-memory buffer override (e.g., an unsaved editor buffer from
     /// [`crate::tools::HostFileSystem`]) so LSP queries on `path` sync the exact dirty buffer
     /// instead of stale on-disk bytes. Automatically cleared when the returned guard drops.
     pub fn scoped_buffer_override(&self, path: &Path, text: String) -> LspDirtyBufferGuard<'_> {
-        let key = lexical_normalize_path(path);
+        let key = self.dirty_override_key(path);
+        let token = self
+            .next_override_token
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.dirty_overrides
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key.clone(), Arc::new(text));
-        LspDirtyBufferGuard { manager: self, key }
+            .entry(key.clone())
+            .or_default()
+            .push((token, Arc::new(text)));
+        LspDirtyBufferGuard {
+            manager: self,
+            key,
+            token,
+        }
     }
 
     fn buffer_override(&self, path: &Path) -> Option<Arc<String>> {
-        let key = lexical_normalize_path(path);
+        let key = self.dirty_override_key(path);
         self.dirty_overrides
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
-            .cloned()
+            .and_then(|stack| stack.last())
+            .map(|(_, s)| Arc::clone(s))
     }
 
     pub fn with_wait(mut self, wait: Duration) -> Self {
@@ -1899,7 +1933,14 @@ impl LspManager {
                         .into_iter()
                         .filter(|diag| diag.severity <= 2)
                         .collect();
-                    normalize_lsp_diagnostics_to_utf16(&mut diags, &canon, encoding).await;
+                    let override_text = self.buffer_override(&canon);
+                    normalize_lsp_diagnostics_to_utf16_with_override(
+                        &mut diags,
+                        &canon,
+                        override_text.as_deref().map(String::as_str),
+                        encoding,
+                    )
+                    .await;
                     for diag in diags {
                         server_collected.push((rel.clone(), diag));
                     }
@@ -1976,9 +2017,14 @@ impl LspManager {
             .into_iter()
             .filter(|diag| diag.severity <= 2)
             .collect();
-        normalize_lsp_diagnostics_to_utf16(
+        let diag_path = canon_path.as_deref().unwrap_or(path);
+        let diag_override = self
+            .buffer_override(diag_path)
+            .or_else(|| self.buffer_override(path));
+        normalize_lsp_diagnostics_to_utf16_with_override(
             &mut diags,
-            canon_path.as_deref().unwrap_or(path),
+            diag_path,
+            diag_override.as_deref().map(String::as_str),
             client.position_encoding(),
         )
         .await;
@@ -2115,8 +2161,10 @@ impl LspManager {
     ) -> Result<Option<Vec<LspLocation>>, String> {
         let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _, _)| (c, u))?;
         let line_0 = line.saturating_sub(1);
-        let char_0 = convert_outgoing_position(
+        let override_text = self.buffer_override(path);
+        let char_0 = convert_outgoing_position_with_override(
             path,
+            override_text.as_deref().map(String::as_str),
             line_0,
             col.saturating_sub(1),
             client.position_encoding(),
@@ -2140,10 +2188,11 @@ impl LspManager {
             &self.canonical_workspace_root,
             self.raw_workspace_root.as_deref(),
         );
-        normalize_lsp_locations_to_utf16(
+        normalize_lsp_locations_to_utf16_with_manager(
             &mut locs,
             client.position_encoding(),
             &self.canonical_workspace_root,
+            Some(self),
         )
         .await;
         Ok((!locs.is_empty()).then_some(locs))
@@ -2171,8 +2220,10 @@ impl LspManager {
     ) -> Result<Option<Vec<LspLocation>>, String> {
         let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _, _)| (c, u))?;
         let line_0 = line.saturating_sub(1);
-        let char_0 = convert_outgoing_position(
+        let override_text = self.buffer_override(path);
+        let char_0 = convert_outgoing_position_with_override(
             path,
+            override_text.as_deref().map(String::as_str),
             line_0,
             col.saturating_sub(1),
             client.position_encoding(),
@@ -2199,10 +2250,11 @@ impl LspManager {
             &self.canonical_workspace_root,
             self.raw_workspace_root.as_deref(),
         );
-        normalize_lsp_locations_to_utf16(
+        normalize_lsp_locations_to_utf16_with_manager(
             &mut locs,
             client.position_encoding(),
             &self.canonical_workspace_root,
+            Some(self),
         )
         .await;
         Ok((!locs.is_empty()).then_some(locs))
@@ -2233,8 +2285,10 @@ impl LspManager {
     ) -> Result<Option<String>, String> {
         let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _, _)| (c, u))?;
         let line_0 = line.saturating_sub(1);
-        let char_0 = convert_outgoing_position(
+        let override_text = self.buffer_override(path);
+        let char_0 = convert_outgoing_position_with_override(
             path,
+            override_text.as_deref().map(String::as_str),
             line_0,
             col.saturating_sub(1),
             client.position_encoding(),
@@ -2373,10 +2427,11 @@ impl LspManager {
                             &self.canonical_workspace_root,
                             self.raw_workspace_root.as_deref(),
                         );
-                        normalize_workspace_symbols_to_utf16(
+                        normalize_workspace_symbols_to_utf16_with_manager(
                             &mut syms,
                             client.position_encoding(),
                             &self.canonical_workspace_root,
+                            Some(self),
                         )
                         .await;
                         Ok(syms)
@@ -2446,8 +2501,15 @@ impl LspManager {
         let (client, uri, _, _) = self.client_and_synced_uri_with_rev(path, &cancel).await?;
         let encoding = client.position_encoding();
         let line_0 = line.saturating_sub(1);
-        let char_0 =
-            convert_outgoing_position(path, line_0, col.saturating_sub(1), encoding).await;
+        let override_text = self.buffer_override(path);
+        let char_0 = convert_outgoing_position_with_override(
+            path,
+            override_text.as_deref().map(String::as_str),
+            line_0,
+            col.saturating_sub(1),
+            encoding,
+        )
+        .await;
         let params = json!({
             "textDocument": { "uri": uri },
             "position": {
@@ -2479,10 +2541,11 @@ impl LspManager {
                     if !resp.is_null() {
                         let edit = parse_workspace_edit(&resp)?;
                         if !edit.is_empty() {
-                            let edit = normalize_workspace_edit_to_utf16(
+                            let edit = normalize_workspace_edit_to_utf16_with_manager(
                                 edit,
                                 encoding,
                                 &self.canonical_workspace_root,
+                                Some(self),
                             )
                             .await;
                             return Ok(Some(edit));
@@ -2549,8 +2612,10 @@ impl LspManager {
             end_col.saturating_sub(1)
         };
         let encoding = client.position_encoding();
-        let (start_char_enc, end_char_enc) = convert_outgoing_range_positions(
+        let override_text = self.buffer_override(path);
+        let (start_char_enc, end_char_enc) = convert_outgoing_range_positions_with_override(
             path,
+            override_text.as_deref().map(String::as_str),
             start_line_0,
             start_char_0,
             end_line_0,
@@ -2582,10 +2647,11 @@ impl LspManager {
             for action in &mut actions {
                 if let Some(edit) = action.edit.take() {
                     action.edit = Some(
-                        normalize_workspace_edit_to_utf16(
+                        normalize_workspace_edit_to_utf16_with_manager(
                             edit,
                             encoding,
                             &self.canonical_workspace_root,
+                            Some(self),
                         )
                         .await,
                     );
@@ -2625,10 +2691,11 @@ impl LspManager {
         };
         if let Some(edit_val) = resp.get("edit").filter(|v| !v.is_null()) {
             let edit = parse_workspace_edit(edit_val)?;
-            let edit = normalize_workspace_edit_to_utf16(
+            let edit = normalize_workspace_edit_to_utf16_with_manager(
                 edit,
                 client.position_encoding(),
                 &self.canonical_workspace_root,
+                Some(self),
             )
             .await;
             Ok((!edit.is_empty()).then_some(edit))
@@ -4236,8 +4303,9 @@ async fn read_file_utf8_for_encoding(path: &Path) -> Option<String> {
     .flatten()
 }
 
-async fn convert_outgoing_position(
+async fn convert_outgoing_position_with_override(
     path: &Path,
+    override_text: Option<&str>,
     line_0: u32,
     utf16_char_0: u32,
     encoding: PositionEncoding,
@@ -4245,16 +4313,24 @@ async fn convert_outgoing_position(
     if encoding == PositionEncoding::Utf16 {
         return utf16_char_0;
     }
-    let Some(text) = read_file_utf8_for_encoding(path).await else {
-        return utf16_char_0;
+    let disk_text;
+    let text = if let Some(ov) = override_text {
+        ov
+    } else {
+        let Some(loaded) = read_file_utf8_for_encoding(path).await else {
+            return utf16_char_0;
+        };
+        disk_text = loaded;
+        &disk_text
     };
-    line_str_at(&text, line_0)
+    line_str_at(text, line_0)
         .map(|l| utf16_col_to_encoding(l, utf16_char_0, encoding))
         .unwrap_or(utf16_char_0)
 }
 
-async fn convert_outgoing_range_positions(
+async fn convert_outgoing_range_positions_with_override(
     path: &Path,
+    override_text: Option<&str>,
     start_line_0: u32,
     start_utf16_0: u32,
     end_line_0: u32,
@@ -4264,28 +4340,52 @@ async fn convert_outgoing_range_positions(
     if encoding == PositionEncoding::Utf16 {
         return (start_utf16_0, end_utf16_0);
     }
-    let Some(text) = read_file_utf8_for_encoding(path).await else {
-        return (start_utf16_0, end_utf16_0);
+    let disk_text;
+    let text = if let Some(ov) = override_text {
+        ov
+    } else {
+        let Some(loaded) = read_file_utf8_for_encoding(path).await else {
+            return (start_utf16_0, end_utf16_0);
+        };
+        disk_text = loaded;
+        &disk_text
     };
-    let start_enc = line_str_at(&text, start_line_0)
+    let start_enc = line_str_at(text, start_line_0)
         .map(|l| utf16_col_to_encoding(l, start_utf16_0, encoding))
         .unwrap_or(start_utf16_0);
-    let end_enc = line_str_at(&text, end_line_0)
+    let end_enc = line_str_at(text, end_line_0)
         .map(|l| utf16_col_to_encoding(l, end_utf16_0, encoding))
         .unwrap_or(end_utf16_0);
     (start_enc, end_enc)
 }
 
+#[cfg(test)]
 async fn normalize_lsp_diagnostics_to_utf16(
     diags: &mut [LspDiagnostic],
     path: &Path,
     encoding: PositionEncoding,
 ) {
+    normalize_lsp_diagnostics_to_utf16_with_override(diags, path, None, encoding).await;
+}
+
+async fn normalize_lsp_diagnostics_to_utf16_with_override(
+    diags: &mut [LspDiagnostic],
+    path: &Path,
+    override_text: Option<&str>,
+    encoding: PositionEncoding,
+) {
     if encoding == PositionEncoding::Utf16 || diags.is_empty() {
         return;
     }
-    let Some(text) = read_file_utf8_for_encoding(path).await else {
-        return;
+    let disk_text;
+    let text = if let Some(ov) = override_text {
+        ov
+    } else {
+        let Some(loaded) = read_file_utf8_for_encoding(path).await else {
+            return;
+        };
+        disk_text = loaded;
+        &disk_text
     };
     let lines: Vec<&str> = text
         .split('\n')
@@ -4300,10 +4400,21 @@ async fn normalize_lsp_diagnostics_to_utf16(
     }
 }
 
+#[cfg(test)]
 async fn normalize_lsp_locations_to_utf16(
     locs: &mut [LspLocation],
     encoding: PositionEncoding,
     canonical_workspace_root: &Path,
+) {
+    normalize_lsp_locations_to_utf16_with_manager(locs, encoding, canonical_workspace_root, None)
+        .await;
+}
+
+async fn normalize_lsp_locations_to_utf16_with_manager(
+    locs: &mut [LspLocation],
+    encoding: PositionEncoding,
+    canonical_workspace_root: &Path,
+    manager: Option<&LspManager>,
 ) {
     if encoding == PositionEncoding::Utf16 || locs.is_empty() {
         return;
@@ -4326,7 +4437,13 @@ async fn normalize_lsp_locations_to_utf16(
             continue;
         }
         if !text_cache.contains_key(&canon) {
-            let loaded = read_file_utf8_for_encoding(&canon).await;
+            let loaded = match manager.and_then(|m| {
+                m.buffer_override(&canon)
+                    .or_else(|| m.buffer_override(&full))
+            }) {
+                Some(ov) => Some((*ov).clone()),
+                None => read_file_utf8_for_encoding(&canon).await,
+            };
             text_cache.insert(canon.clone(), loaded);
         }
         if let Some(text) = text_cache.get(&canon).and_then(Option::as_deref)
@@ -4338,10 +4455,26 @@ async fn normalize_lsp_locations_to_utf16(
     }
 }
 
+#[cfg(test)]
 async fn normalize_workspace_symbols_to_utf16(
     syms: &mut [LspWorkspaceSymbol],
     encoding: PositionEncoding,
     canonical_workspace_root: &Path,
+) {
+    normalize_workspace_symbols_to_utf16_with_manager(
+        syms,
+        encoding,
+        canonical_workspace_root,
+        None,
+    )
+    .await;
+}
+
+async fn normalize_workspace_symbols_to_utf16_with_manager(
+    syms: &mut [LspWorkspaceSymbol],
+    encoding: PositionEncoding,
+    canonical_workspace_root: &Path,
+    manager: Option<&LspManager>,
 ) {
     if encoding == PositionEncoding::Utf16 || syms.is_empty() {
         return;
@@ -4354,7 +4487,10 @@ async fn normalize_workspace_symbols_to_utf16(
             continue;
         }
         if !text_cache.contains_key(&sym.path) {
-            let loaded = read_file_utf8_for_encoding(&sym.path).await;
+            let loaded = match manager.and_then(|m| m.buffer_override(&sym.path)) {
+                Some(ov) => Some((*ov).clone()),
+                None => read_file_utf8_for_encoding(&sym.path).await,
+            };
             text_cache.insert(sym.path.clone(), loaded);
         }
         if let Some(text) = text_cache.get(&sym.path).and_then(Option::as_deref)
@@ -4366,10 +4502,21 @@ async fn normalize_workspace_symbols_to_utf16(
     }
 }
 
+#[cfg(test)]
 async fn normalize_workspace_edit_to_utf16(
+    edit: LspWorkspaceEdit,
+    encoding: PositionEncoding,
+    canonical_workspace_root: &Path,
+) -> LspWorkspaceEdit {
+    normalize_workspace_edit_to_utf16_with_manager(edit, encoding, canonical_workspace_root, None)
+        .await
+}
+
+async fn normalize_workspace_edit_to_utf16_with_manager(
     mut edit: LspWorkspaceEdit,
     encoding: PositionEncoding,
     canonical_workspace_root: &Path,
+    manager: Option<&LspManager>,
 ) -> LspWorkspaceEdit {
     if encoding == PositionEncoding::Utf16 || edit.files.is_empty() {
         return edit;
@@ -4400,7 +4547,7 @@ async fn normalize_workspace_edit_to_utf16(
     }
 
     let mut text_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
-    for ((_, edits), key_opt) in edit.files.iter_mut().zip(batch_keys) {
+    for ((raw_path, edits), key_opt) in edit.files.iter_mut().zip(batch_keys) {
         let Some(canon_key) = key_opt else {
             continue;
         };
@@ -4409,7 +4556,13 @@ async fn normalize_workspace_edit_to_utf16(
             *c
         });
         if !text_cache.contains_key(&canon_key) {
-            let loaded = read_file_utf8_for_encoding(&canon_key).await;
+            let loaded = match manager.and_then(|m| {
+                m.buffer_override(&canon_key)
+                    .or_else(|| m.buffer_override(raw_path))
+            }) {
+                Some(ov) => Some((*ov).clone()),
+                None => read_file_utf8_for_encoding(&canon_key).await,
+            };
             text_cache.insert(canon_key.clone(), loaded);
         }
         let Some(text) = text_cache.get(&canon_key).and_then(Option::as_deref) else {

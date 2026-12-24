@@ -1934,11 +1934,18 @@ impl ActiveSubagent {
 /// Interactive child-transcript inspection state inside `Overlay::Agents`.
 #[derive(Debug, Clone)]
 pub struct AgentDetailView {
-    pub index: usize,
+    /// Stable sub-agent identifier (`subagent_order` entry) so eviction never shifts targets.
+    pub id: String,
     pub scroll: usize,
     pub expanded_steps: HashSet<usize>,
     pub focused_step: usize,
     pub expand_all: bool,
+}
+
+impl AgentDetailView {
+    pub fn resolve_index(&self, order: &[String]) -> Option<usize> {
+        order.iter().position(|cid| cid == &self.id)
+    }
 }
 
 /// Lifecycle state of a tracked foreground `bash` tool call in the current session.
@@ -4295,6 +4302,20 @@ impl AppState {
             };
             let evicted = self.subagent_order.remove(pos);
             self.active_subagents.remove(&evicted);
+            if let Some(Overlay::Agents { selected, detail }) = &mut self.overlay {
+                if pos < *selected {
+                    *selected = selected.saturating_sub(1);
+                }
+                if self.subagent_order.is_empty() {
+                    *selected = 0;
+                    *detail = None;
+                } else {
+                    *selected = (*selected).min(self.subagent_order.len() - 1);
+                    if detail.as_ref().is_some_and(|v| v.id == evicted) {
+                        *detail = None;
+                    }
+                }
+            }
         }
     }
 
@@ -4314,10 +4335,11 @@ impl AppState {
             return;
         }
         let idx = index.min(self.subagent_order.len() - 1);
+        let id = self.subagent_order[idx].clone();
         self.overlay = Some(Overlay::Agents {
             selected: idx,
             detail: Some(AgentDetailView {
-                index: idx,
+                id,
                 scroll: 0,
                 expanded_steps: std::collections::HashSet::new(),
                 focused_step: 0,

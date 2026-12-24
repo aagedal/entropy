@@ -1757,6 +1757,7 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
 fn validate_config_warnings(
     raw_toml: &str,
     cfg: &EntropyConfig,
+    inherited_profiles: Option<&BTreeMap<String, ProfileConfig>>,
     source_label: &str,
     warnings: &mut Vec<String>,
 ) {
@@ -1800,6 +1801,7 @@ fn validate_config_warnings(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         && !cfg.profiles.contains_key(prof)
+        && !inherited_profiles.is_some_and(|g| g.contains_key(prof))
         && find_provider_preset(prof).is_none()
     {
         warnings.push(format!(
@@ -1811,7 +1813,7 @@ fn validate_config_warnings(
             && let Some(flow) = oauth.flow.as_deref().map(str::trim).filter(|s| !s.is_empty())
             && !matches!(
                 flow.to_ascii_lowercase().as_str(),
-                "client_credentials" | "authorization_code" | "pkce"
+                "client_credentials" | "authorization_code" | "pkce" | "interactive"
             )
         {
             warnings.push(format!(
@@ -2437,7 +2439,13 @@ impl EntropyConfig {
         let global = match global_path {
             Some(p) if p.exists() => match load_config_file_with_raw(p) {
                 Ok((cfg, raw)) => {
-                    validate_config_warnings(&raw, &cfg, &p.display().to_string(), &mut warnings);
+                    validate_config_warnings(
+                        &raw,
+                        &cfg,
+                        None,
+                        &p.display().to_string(),
+                        &mut warnings,
+                    );
                     cfg
                 }
                 Err(err) => {
@@ -2473,6 +2481,7 @@ impl EntropyConfig {
                             validate_config_warnings(
                                 &raw_str,
                                 &proj,
+                                Some(&global.profiles),
                                 &proj_path.display().to_string(),
                                 &mut warnings,
                             );
@@ -3246,8 +3255,12 @@ fn finalize_resolved_endpoint(
             }
         })
         .unwrap_or_else(|| {
-            if different_endpoint && crate::models::is_local_url(&completions_url) {
-                32_768
+            if different_endpoint {
+                if crate::models::is_local_url(&completions_url) {
+                    32_768
+                } else {
+                    128_000
+                }
             } else {
                 parent.context_window
             }
@@ -5233,5 +5246,75 @@ unknown_typo_key = true
                 "KNOWN_TOP_LEVEL_CONFIG_KEYS entry `{key}` missing from docs/config.schema.json"
             );
         }
+    }
+
+    #[test]
+    fn remote_switched_endpoint_with_unknown_model_does_not_leak_parent_context_window() {
+        let cfg: EntropyConfig = toml::from_str(
+            r#"
+[subagent]
+base_url = "https://gateway.example.com/v1"
+model = "custom-org/unrecognized-gateway-model-v9"
+"#,
+        )
+        .unwrap();
+        let parent = ModelEndpoint::new(
+            "https://generativelanguage.googleapis.com/v1beta",
+            "sk-gemini",
+            "gemini-2.5-pro",
+            1_048_576,
+        );
+        let sub = cfg.resolve_subagent_endpoint(&parent).unwrap();
+        assert_eq!(sub.model, "custom-org/unrecognized-gateway-model-v9");
+        assert_eq!(
+            sub.context_window, 128_000,
+            "remote switched endpoint with unrecognized model must default to 128k instead of leaking parent 1M window"
+        );
+    }
+
+    #[test]
+    fn project_oracle_profile_referencing_global_profile_and_interactive_oauth_do_not_warn() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-cfg-oracle-oauth-warn-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join(".entropy")).unwrap();
+        let global_path = dir.join("config.toml");
+        std::fs::write(
+            &global_path,
+            r#"
+[profiles.my-claude]
+provider = "anthropic"
+model = "claude-sonnet-4-5"
+
+[mcp.remote]
+url = "https://mcp.example.com/mcp"
+
+[mcp.remote.oauth]
+flow = "interactive"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".entropy/config.toml"),
+            r#"
+[oracle]
+profile = "my-claude"
+"#,
+        )
+        .unwrap();
+
+        let loaded = EntropyConfig::load_from_paths(Some(&global_path), Some(&ws), None, true);
+        assert!(
+            loaded.warnings.is_empty(),
+            "expected no spurious warnings for global oracle profile or interactive OAuth flow, got: {:?}",
+            loaded.warnings
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

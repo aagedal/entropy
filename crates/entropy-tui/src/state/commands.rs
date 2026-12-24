@@ -3283,6 +3283,24 @@ impl AppState {
                             .map(|p| (p.server.clone(), p.name.clone()))
                     })
                 {
+                    let allowed_mcp = if self.minimal_context {
+                        std::collections::BTreeMap::new()
+                    } else {
+                        crate::filter_allowed_mcp_servers(
+                            &self.config.mcp,
+                            self.capabilities,
+                            self.sandbox,
+                        )
+                    };
+                    if !allowed_mcp.contains_key(&server) {
+                        self.push_notice(
+                            format!(
+                                "MCP prompt `/{server}:{name}` is disabled in the current mode/sandbox."
+                            ),
+                            true,
+                        );
+                        return CommandAction::None;
+                    }
                     self.push_notice(
                         format!("Fetching MCP prompt `/{server}:{name}`…"),
                         false,

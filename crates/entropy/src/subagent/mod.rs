@@ -1888,7 +1888,6 @@ async fn run_subagent_loop_with_capabilities_inner(
                     let masker_ref = &secret_masker;
                     let cancel_rx = tool_cancel_rx.clone();
                     let parent_cancel_rx = parent_cancel.clone();
-                    let sub_cancel_rx = subagent_cancel.clone();
                     let wt_path = worktree_ws_path.clone();
                     let caps_ref = &caps;
                     let nested_sem = nested_sem.clone();
@@ -1987,10 +1986,10 @@ async fn run_subagent_loop_with_capabilities_inner(
                                                 )
                                             };
                                             let (combined, h) =
-                                                combine_nested_cancel(sub_cancel_rx, own_rx);
+                                                combine_nested_cancel(cancel_rx, own_rx);
                                             (combined, Some(h))
                                         } else {
-                                            (sub_cancel_rx, None)
+                                            (cancel_rx, None)
                                         };
                                     let _child_cancel_guard = NestedCancelCleanup {
                                         sessions,
@@ -2250,11 +2249,13 @@ async fn run_subagent_loop_with_capabilities_inner(
                                                 &child_req.id,
                                             )
                                         };
-                                        let (combined, h) =
-                                            combine_nested_cancel(subagent_cancel.clone(), own_rx);
+                                        let (combined, h) = combine_nested_cancel(
+                                            tool_cancel_rx.clone(),
+                                            own_rx,
+                                        );
                                         (combined, Some(h))
                                     } else {
-                                        (subagent_cancel.clone(), None)
+                                        (tool_cancel_rx.clone(), None)
                                     };
                                 let _child_cancel_guard = SeqNestedCancelCleanup {
                                     sessions,

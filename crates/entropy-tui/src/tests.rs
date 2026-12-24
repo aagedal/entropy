@@ -642,7 +642,7 @@ fn enter_on_explicit_slash_args_does_not_overwrite_and_agents_patch_apply_is_gua
     state.overlay = Some(Overlay::Agents {
         selected: 0,
         detail: Some(AgentDetailView {
-            index: 0,
+            id: "sub1".into(),
             scroll: 0,
             expanded_steps: std::collections::HashSet::new(),
             focused_step: 0,
@@ -3463,6 +3463,87 @@ fn save_profile_clears_stale_credentials_on_target_change_and_rename_rewrites_re
     assert!(state.queued_compact.is_none());
     assert!(state.queued_prompt.is_none());
     assert_eq!(state.composer.text, "follow up");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn spawn_mcp_connect_clears_stale_mcp_statuses_when_disconnected_by_mode_or_sandbox() {
+    let root = std::env::temp_dir().join(format!(
+        "entropy-tui-mcp-status-clear-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let project_id = project_id_for_path(&root);
+    let mut cfg = EntropyConfig::default();
+    cfg.mcp.insert(
+        "demo".into(),
+        entropy::McpServerConfig {
+            command: "echo".into(),
+            ..Default::default()
+        },
+    );
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        Connection {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            api_key: String::new(),
+            model: "local".into(),
+            context_window: 32_768,
+            available_models: Vec::new(),
+            source_label: "local".into(),
+            profile: None,
+            provider: None,
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: entropy::ReasoningEffort::Auto,
+            reasoning_summary: entropy::ReasoningSummary::Auto,
+            cache_warming: entropy::CacheWarmingMode::Off,
+            stream_idle_timeout_secs: None,
+            request_overrides: entropy::RequestOverrides::default(),
+            cli_headers: Default::default(),
+            first_step_effort: None,
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            auto_detected: false,
+            startup_warning: None,
+        },
+        cfg,
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new(&project_id),
+    );
+    state.mcp_statuses = vec![entropy::McpServerStatus {
+        name: "demo".into(),
+        command: "echo".into(),
+        connected: true,
+        tools: vec!["tool_a".into()],
+        resources: 0,
+        prompts: 0,
+        protocol: None,
+        error: None,
+    }];
+    state.sandbox = SandboxMode::Workspace;
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    spawn_mcp_connect_with_pending(&mut state, &tx);
+
+    assert!(state.mcp_manager.is_none());
+    assert!(state.mcp_pending.is_none());
+    assert!(
+        state.mcp_statuses.is_empty(),
+        "stale MCP statuses must be cleared when sandbox/minimal/plan disables all MCP servers"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

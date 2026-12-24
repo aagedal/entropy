@@ -942,7 +942,10 @@ fn handle_overlay_key(
             }
             Overlay::Agents { selected, detail } if detail.is_some() => {
                 if let Some(view) = detail.take() {
-                    *selected = view.index.min(state.subagent_order.len().saturating_sub(1));
+                    *selected = view
+                        .resolve_index(&state.subagent_order)
+                        .unwrap_or(*selected)
+                        .min(state.subagent_order.len().saturating_sub(1));
                 }
                 state.overlay = Some(overlay);
                 return LoopEffect::None;
@@ -1528,11 +1531,14 @@ fn handle_overlay_key(
         Overlay::Agents { selected, detail } => {
             let total = state.subagent_order.len();
             if let Some(view) = detail.as_mut() {
-                let idx = view.index.min(total.saturating_sub(1));
+                let Some(idx) = view.resolve_index(&state.subagent_order) else {
+                    *detail = None;
+                    state.overlay = Some(overlay);
+                    return LoopEffect::None;
+                };
                 let step_count = state
-                    .subagent_order
-                    .get(idx)
-                    .and_then(|id| state.active_subagents.get(id))
+                    .active_subagents
+                    .get(&view.id)
                     .map_or(0, |s| s.steps.len());
 
                 // `Alt+←` / `Alt+→` (macOS `Opt+←` / `Opt+→`, or `[` / `]`) cycles between sibling sub-agents.
@@ -1543,7 +1549,9 @@ fn handle_overlay_key(
                 ) || key.code == KeyCode::Char('[')
                 {
                     if total > 1 {
-                        view.index = if idx == 0 { total - 1 } else { idx - 1 };
+                        let next_idx = if idx == 0 { total - 1 } else { idx - 1 };
+                        view.id = state.subagent_order[next_idx].clone();
+                        *selected = next_idx;
                         view.scroll = 0;
                         view.focused_step = 0;
                         view.expanded_steps.clear();
@@ -1554,7 +1562,9 @@ fn handle_overlay_key(
                 ) || key.code == KeyCode::Char(']')
                 {
                     if total > 1 {
-                        view.index = (idx + 1) % total;
+                        let next_idx = (idx + 1) % total;
+                        view.id = state.subagent_order[next_idx].clone();
+                        *selected = next_idx;
                         view.scroll = 0;
                         view.focused_step = 0;
                         view.expanded_steps.clear();
@@ -1805,8 +1815,9 @@ fn handle_overlay_key(
                     KeyCode::Enter => {
                         if total > 0 {
                             let idx = (*selected).min(total - 1);
+                            let id = state.subagent_order[idx].clone();
                             *detail = Some(AgentDetailView {
-                                index: idx,
+                                id,
                                 scroll: 0,
                                 expanded_steps: HashSet::new(),
                                 focused_step: 0,

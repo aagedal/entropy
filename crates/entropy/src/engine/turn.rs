@@ -1016,7 +1016,12 @@ async fn run_turn_inner(
             let mut interrupted_other = 0usize;
             for item in dangling {
                 let policy = replay_policy_for_tool_call(&item.call, &cfg);
+                let tool_disabled = cfg.minimal_context
+                    || (cfg.workspace.is_bash_only()
+                        && matches!(item.call.name.as_str(), "read" | "glob" | "grep" | "lsp"))
+                    || (item.call.name == "tasks" && cfg.non_interactive);
                 let can_replay = policy == ReplayPolicy::Safe
+                    && !tool_disabled
                     && !*stopped.borrow()
                     && !tool_call_needs_approval(&item.call, &cfg);
                 let content = if can_replay {

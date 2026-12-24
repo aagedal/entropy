@@ -1544,14 +1544,23 @@ fn extract_archive_member(
                     "-NonInteractive",
                     "-Command",
                     "Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+                     $maxBytes = [int64]$env:ENTROPY_MAX_BYTES; \
                      $zip = [System.IO.Compression.ZipFile]::OpenRead($env:ENTROPY_ZIP_SRC); \
                      try { \
                        $entry = $zip.GetEntry($env:ENTROPY_ZIP_MEMBER); \
                        if ($null -eq $entry) { throw 'member not found' } \
-                       if ($entry.Length -gt [int64]$env:ENTROPY_MAX_BYTES) { throw 'binary exceeds size limit' } \
+                       if ($entry.Length -gt $maxBytes) { throw 'binary exceeds size limit' } \
                        $in = $entry.Open(); \
                        $out = [System.IO.File]::Create($env:ENTROPY_ZIP_OUT); \
-                       try { $in.CopyTo($out) } finally { $out.Dispose(); $in.Dispose() } \
+                       try { \
+                         $buf = New-Object byte[] 65536; \
+                         [int64]$total = 0; \
+                         while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) { \
+                           $total += $n; \
+                           if ($total -gt $maxBytes) { throw 'binary exceeds size limit' } \
+                           $out.Write($buf, 0, $n); \
+                         } \
+                       } finally { $out.Dispose(); $in.Dispose() } \
                      } finally { $zip.Dispose() }",
                 ])
                 .env("ENTROPY_ZIP_SRC", archive_file)
@@ -1559,11 +1568,21 @@ fn extract_archive_member(
                 .env("ENTROPY_ZIP_OUT", &dest_path)
                 .env("ENTROPY_MAX_BYTES", MAX_BINARY_BYTES.to_string())
                 .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped());
                 let mut child = cmd
                     .spawn()
                     .context("failed to spawn PowerShell to extract release zip")?;
+                let err_pipe = child.stderr.take();
+                let err_handle = std::thread::spawn(move || {
+                    use std::io::Read as _;
+                    let mut buf = Vec::new();
+                    if let Some(mut pipe) = err_pipe {
+                        let _ = pipe.by_ref().take(64 * 1024).read_to_end(&mut buf);
+                        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+                    }
+                    String::from_utf8_lossy(&buf).into_owned()
+                });
                 let deadline = std::time::Instant::now() + ARCHIVE_EXTRACT_TIMEOUT;
                 let status = loop {
                     match child.try_wait()? {
@@ -1572,6 +1591,7 @@ fn extract_archive_member(
                             if std::time::Instant::now() >= deadline {
                                 let _ = child.kill();
                                 let _ = child.wait();
+                                let _ = err_handle.join();
                                 let _ = std::fs::remove_file(&dest_path);
                                 bail!(
                                     "PowerShell zip extraction timed out after {}s",
@@ -1582,12 +1602,8 @@ fn extract_archive_member(
                         }
                     }
                 };
+                let stderr = err_handle.join().unwrap_or_default();
                 if !status.success() {
-                    let mut stderr = String::new();
-                    if let Some(mut err_pipe) = child.stderr.take() {
-                        use std::io::Read as _;
-                        let _ = err_pipe.take(64 * 1024).read_to_string(&mut stderr);
-                    }
                     let _ = std::fs::remove_file(&dest_path);
                     bail!("PowerShell zip extraction failed ({status}): {}", stderr.trim());
                 }

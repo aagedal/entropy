@@ -3539,3 +3539,78 @@ fn composer_paste_chips_stay_atomic_across_cursor_movement_and_word_deletes() {
     assert!(!c.expanded_text().contains("payload line 1"));
     assert_eq!(c.expanded_char_estimate(), c.text.len());
 }
+
+#[test]
+fn evicting_completed_subagents_keeps_agents_overlay_selection_and_detail_stable() {
+    let mut state = test_state();
+    for i in 0..64 {
+        let id = format!("sub_{i:02}");
+        state.subagent_order.push(id.clone());
+        state.active_subagents.insert(
+            id.clone(),
+            ActiveSubagent {
+                id,
+                role: "Explore".into(),
+                title: format!("Task {i}"),
+                status: "done".into(),
+                ..ActiveSubagent::default()
+            },
+        );
+    }
+
+    // Open detail inspector on sub_10 (index 10).
+    state.open_agent_detail(10);
+    // Add a 65th sub-agent -> evicts sub_00 (index 0), shifting sub_10 from index 10 to index 9.
+    state.subagent_order.push("sub_64".into());
+    state.active_subagents.insert(
+        "sub_64".into(),
+        ActiveSubagent {
+            id: "sub_64".into(),
+            role: "Explore".into(),
+            title: "Task 64".into(),
+            status: "running".into(),
+            ..ActiveSubagent::default()
+        },
+    );
+    state.evict_excess_completed_subagents();
+
+    match &state.overlay {
+        Some(Overlay::Agents {
+            selected,
+            detail: Some(view),
+        }) => {
+            assert_eq!(*selected, 9, "selected index should shift left with sub_10");
+            assert_eq!(view.id, "sub_10");
+            assert_eq!(view.resolve_index(&state.subagent_order), Some(9));
+        }
+        other => panic!("expected Agents detail still pinned to sub_10, got {other:?}"),
+    }
+
+    // Now inspect sub_01 (currently at index 0) and trigger another eviction -> sub_01 is evicted
+    // and its detail view must close cleanly instead of silently pointing at sub_02.
+    state.open_agent_detail(0);
+    state.subagent_order.push("sub_65".into());
+    state.active_subagents.insert(
+        "sub_65".into(),
+        ActiveSubagent {
+            id: "sub_65".into(),
+            role: "Explore".into(),
+            title: "Task 65".into(),
+            status: "running".into(),
+            ..ActiveSubagent::default()
+        },
+    );
+    state.evict_excess_completed_subagents();
+
+    match &state.overlay {
+        Some(Overlay::Agents { detail, .. }) => {
+            assert!(
+                detail.is_none(),
+                "evicting the inspected sub-agent must close detail instead of retargeting"
+            );
+        }
+        other => panic!("expected Agents list overlay, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

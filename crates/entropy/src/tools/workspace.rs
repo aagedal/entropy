@@ -1961,6 +1961,7 @@ impl Workspace {
         if let Some(listing) = dir_listing {
             return Ok(listing);
         }
+        let mut host_outline_text: Option<String> = None;
         let bytes = if let Some(bytes) = eager_bytes {
             bytes
         } else if let Some(host_fs) = &self.host_fs
@@ -1976,6 +1977,9 @@ impl Workspace {
                     "{shown} is too large to read ({} bytes)",
                     text.len()
                 ));
+            }
+            if outline_flag && self.lsp.is_some() {
+                host_outline_text = Some(text.clone());
             }
             text.into_bytes()
         } else {
@@ -2020,17 +2024,20 @@ impl Workspace {
         }
 
         if outline_flag {
-            if let Some(lsp) = &self.lsp
-                && let Some(symbols) = lsp.document_symbols(&path, cancel).await
-            {
-                let body = crate::lsp::format_lsp_symbols(&symbols, byte_budget);
-                if !body.is_empty() {
-                    let total = tokio::task::spawn_blocking(move || {
-                        String::from_utf8_lossy(&bytes).lines().count()
-                    })
-                    .await
-                    .unwrap_or(0);
-                    return Ok(format!("[{shown} — {total} lines (outline via lsp)]\n{body}"));
+            if let Some(lsp) = &self.lsp {
+                let _dirty_guard = host_outline_text
+                    .take()
+                    .map(|text| lsp.scoped_buffer_override(&path, text));
+                if let Some(symbols) = lsp.document_symbols(&path, cancel).await {
+                    let body = crate::lsp::format_lsp_symbols(&symbols, byte_budget);
+                    if !body.is_empty() {
+                        let total = tokio::task::spawn_blocking(move || {
+                            String::from_utf8_lossy(&bytes).lines().count()
+                        })
+                        .await
+                        .unwrap_or(0);
+                        return Ok(format!("[{shown} — {total} lines (outline via lsp)]\n{body}"));
+                    }
                 }
             }
             let path_for_outline = path.clone();
