@@ -445,6 +445,84 @@ fn run_git_cmd_with_timeout(
     })
 }
 
+/// Runs a synchronous git command that consumes `stdin_bytes` with a hard wall-clock timeout,
+/// feeding stdin and draining stdout/stderr concurrently so large inputs or outputs never deadlock
+/// and killing the child on timeout.
+fn run_git_cmd_with_stdin_and_timeout(
+    cmd: &mut std::process::Command,
+    stdin_bytes: Vec<u8>,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::{Read as _, Write as _};
+    use std::process::Stdio;
+
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let in_handle = std::thread::spawn(move || {
+        if let Some(mut s) = stdin {
+            let _ = s.write_all(&stdin_bytes);
+        }
+    });
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr {
+            let _ = s.take(256 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = in_handle.join();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("git command timed out after {}s", timeout.as_secs()),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    };
+    let _ = in_handle.join();
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
+}
+
+fn encode_nul_paths(paths: &[String]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(paths.iter().map(|p| p.len() + 1).sum());
+    for rel in paths {
+        bytes.extend_from_slice(rel.as_bytes());
+        bytes.push(0);
+    }
+    bytes
+}
+
 /// Discovers any configured `filter.<name>.{clean,smudge,process,required}` or
 /// `merge.<name>.driver` keys across effective Git config scopes (repo-local `.git/config`,
 /// worktree config, `[include]`, global config) and returns `-c` override arguments that
@@ -855,9 +933,6 @@ fn restore_git_tree_snapshot_with_current(
     tree_oid: &str,
     precomputed_current_tree: Option<&str>,
 ) -> anyhow::Result<RestoreReport> {
-    use std::io::Write as _;
-    use std::process::Stdio;
-
     if tree_oid.len() < 7 || !tree_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
         anyhow::bail!("invalid git tree OID `{tree_oid}`");
     }
@@ -948,13 +1023,16 @@ fn restore_git_tree_snapshot_with_current(
     // If any `.gitignore` file was modified or removed during the turn, restore `.gitignore`
     // entries from `tree_oid` FIRST and exclude any `to_remove` paths that were ignored under
     // `tree_oid` so `/undo` never deletes pre-existing gitignored user files (e.g. `.env`).
+    // Fail closed if restoring `.gitignore` or querying `git check-ignore` fails so we never
+    // delete gitignored user files on an error/timeout.
     let gitignore_restore_rels: Vec<String> = to_restore_rel
         .iter()
         .filter(|rel| *rel == ".gitignore" || rel.ends_with("/.gitignore"))
         .cloned()
         .collect();
     if !to_remove.is_empty() && !gitignore_restore_rels.is_empty() {
-        let mut gi_child = hardened_git_cmd_with_overrides(repo_root, &filter_args)
+        let mut gi_cmd = hardened_git_cmd_with_overrides(repo_root, &filter_args);
+        gi_cmd
             .args([
                 "-c",
                 "core.autocrlf=false",
@@ -965,61 +1043,43 @@ fn restore_git_tree_snapshot_with_current(
                 "--stdin",
                 "-z",
             ])
-            .env("GIT_INDEX_FILE", tmp_index)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let gi_writer = gi_child.stdin.take().map(|mut stdin| {
-            std::thread::spawn(move || {
-                for rel in gitignore_restore_rels {
-                    if stdin.write_all(rel.as_bytes()).is_err() || stdin.write_all(&[0]).is_err() {
-                        break;
-                    }
-                }
-            })
-        });
-        let gi_status = gi_child.wait();
-        if let Some(handle) = gi_writer {
-            let _ = handle.join();
+            .env("GIT_INDEX_FILE", tmp_index);
+        let gi_out = run_git_cmd_with_stdin_and_timeout(
+            &mut gi_cmd,
+            encode_nul_paths(&gitignore_restore_rels),
+            CHECKPOINT_GIT_TIMEOUT,
+        )
+        .map_err(|e| anyhow::anyhow!("failed to restore .gitignore before pruning new files: {e}"))?;
+        if !gi_out.status.success() {
+            anyhow::bail!(
+                "git checkout-index (.gitignore) failed: {}",
+                String::from_utf8_lossy(&gi_out.stderr).trim()
+            );
         }
-        if gi_status.is_ok_and(|s| s.success())
-            && let Ok(mut ci_child) = hardened_git_cmd(repo_root)
-                .args(["check-ignore", "--no-index", "--stdin", "-z"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-        {
-            let rels: Vec<String> = to_remove.iter().map(|(rel, _)| rel.clone()).collect();
-            let ci_writer = ci_child.stdin.take().map(|mut stdin| {
-                std::thread::spawn(move || {
-                    for rel in rels {
-                        if stdin.write_all(rel.as_bytes()).is_err()
-                            || stdin.write_all(&[0]).is_err()
-                        {
-                            break;
-                        }
-                    }
-                })
-            });
-            let ci_out = ci_child.wait_with_output();
-            if let Some(handle) = ci_writer {
-                let _ = handle.join();
-            }
-            if let Ok(out) = ci_out
-                && (out.status.success() || out.status.code() == Some(1))
-            {
-                let ignored_rels: BTreeSet<String> = out
-                    .stdout
-                    .split(|&b| b == 0)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| String::from_utf8_lossy(s).replace('\\', "/"))
-                    .collect();
-                if !ignored_rels.is_empty() {
-                    to_remove.retain(|(rel, _)| !ignored_rels.contains(rel));
-                }
-            }
+
+        let rels: Vec<String> = to_remove.iter().map(|(rel, _)| rel.clone()).collect();
+        let mut ci_cmd = hardened_git_cmd(repo_root);
+        ci_cmd.args(["check-ignore", "--no-index", "--stdin", "-z"]);
+        let ci_out = run_git_cmd_with_stdin_and_timeout(
+            &mut ci_cmd,
+            encode_nul_paths(&rels),
+            CHECKPOINT_GIT_TIMEOUT,
+        )
+        .map_err(|e| anyhow::anyhow!("failed to check ignored paths before pruning new files: {e}"))?;
+        if !ci_out.status.success() && ci_out.status.code() != Some(1) {
+            anyhow::bail!(
+                "git check-ignore failed during restore: {}",
+                String::from_utf8_lossy(&ci_out.stderr).trim()
+            );
+        }
+        let ignored_rels: BTreeSet<String> = ci_out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).replace('\\', "/"))
+            .collect();
+        if !ignored_rels.is_empty() {
+            to_remove.retain(|(rel, _)| !ignored_rels.contains(rel));
         }
     }
 
@@ -1064,7 +1124,8 @@ fn restore_git_tree_snapshot_with_current(
     }
 
     if !to_restore_rel.is_empty() {
-        let mut child = hardened_git_cmd_with_overrides(repo_root, &filter_args)
+        let mut co_cmd = hardened_git_cmd_with_overrides(repo_root, &filter_args);
+        co_cmd
             .args([
                 "-c",
                 "core.autocrlf=false",
@@ -1075,28 +1136,12 @@ fn restore_git_tree_snapshot_with_current(
                 "--stdin",
                 "-z",
             ])
-            .env("GIT_INDEX_FILE", tmp_index)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let writer = child.stdin.take().map(|mut stdin| {
-            let paths = to_restore_rel;
-            std::thread::spawn(move || {
-                for rel in paths {
-                    if stdin.write_all(rel.as_bytes()).is_err()
-                        || stdin.write_all(&[0]).is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-        });
-        let co_res = child.wait_with_output();
-        if let Some(handle) = writer {
-            let _ = handle.join();
-        }
-        let co = co_res?;
+            .env("GIT_INDEX_FILE", tmp_index);
+        let co = run_git_cmd_with_stdin_and_timeout(
+            &mut co_cmd,
+            encode_nul_paths(&to_restore_rel),
+            CHECKPOINT_GIT_TIMEOUT,
+        )?;
         if !co.status.success() {
             anyhow::bail!(
                 "git checkout-index failed: {}",
@@ -1115,9 +1160,6 @@ fn retain_git_ignored_files(
     repo_root: &Path,
     files: BTreeMap<PathBuf, Option<Vec<u8>>>,
 ) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
-    use std::io::Write as _;
-    use std::process::Stdio;
-
     if files.is_empty() {
         return files;
     }
@@ -1134,30 +1176,14 @@ fn retain_git_ignored_files(
     if rel_to_orig.is_empty() {
         return BTreeMap::new();
     }
-    let Ok(mut child) = hardened_git_cmd(repo_root)
-        .args(["check-ignore", "--no-index", "--stdin", "-z"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return files;
-    };
-    let writer = child.stdin.take().map(|mut stdin| {
-        let rels: Vec<String> = rel_to_orig.iter().map(|(rel, _)| rel.clone()).collect();
-        std::thread::spawn(move || {
-            for rel in rels {
-                if stdin.write_all(rel.as_bytes()).is_err() || stdin.write_all(&[0]).is_err() {
-                    break;
-                }
-            }
-        })
-    });
-    let out_res = child.wait_with_output();
-    if let Some(handle) = writer {
-        let _ = handle.join();
-    }
-    let Ok(out) = out_res else {
+    let rels: Vec<String> = rel_to_orig.iter().map(|(rel, _)| rel.clone()).collect();
+    let mut ci_cmd = hardened_git_cmd(repo_root);
+    ci_cmd.args(["check-ignore", "--no-index", "--stdin", "-z"]);
+    let Ok(out) = run_git_cmd_with_stdin_and_timeout(
+        &mut ci_cmd,
+        encode_nul_paths(&rels),
+        CHECKPOINT_GIT_TIMEOUT,
+    ) else {
         return files;
     };
     // `git check-ignore` exits 0 when at least one path is ignored, 1 when none are ignored.

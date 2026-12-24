@@ -1418,108 +1418,113 @@ pub async fn discover_skill_imports_from_git(
     };
 
     let clone_dir_for_filters = clone_dir.clone();
-    let filter_overrides = tokio::task::spawn_blocking(move || {
+    let filter_overrides_res = tokio::task::spawn_blocking(move || {
         crate::checkpoint::collect_git_filter_override_args(&clone_dir_for_filters)
     })
     .await
-    .context("git filter probe task panicked")??;
+    .context("git filter probe task panicked")?;
 
-    let mut std_cmd = std::process::Command::new("git");
-    std_cmd
-        .args(&filter_overrides)
-        .args(git_clone_args(&url))
-        .arg(&clone_dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_ATTR_NOSYSTEM", "1");
-    crate::tools::apply_noninteractive_git_ssh_env(&mut std_cmd);
-    crate::secrets::strip_provider_env(&mut std_cmd, &[]);
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);
+    let git_clone_err: Option<String> = match filter_overrides_res {
+        Err(err) => Some(format!("failed to prepare `git clone`: {err:#}")),
+        Ok(filter_overrides) => {
+            let mut std_cmd = std::process::Command::new("git");
+            std_cmd
+                .args(&filter_overrides)
+                .args(git_clone_args(&url))
+                .arg(&clone_dir)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_ATTR_NOSYSTEM", "1");
+            crate::tools::apply_noninteractive_git_ssh_env(&mut std_cmd);
+            crate::secrets::strip_provider_env(&mut std_cmd, &[]);
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);
 
-    let mut cmd = tokio::process::Command::from(std_cmd);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+            let mut cmd = tokio::process::Command::from(std_cmd);
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
 
-    let git_clone_err: Option<String> = match crate::tools::spawn_tokio_command(&mut cmd) {
-        Err(spawn_err) => Some(format!("failed to run `git clone`: {spawn_err}")),
-        Ok(mut child) => {
-            struct ProcessGroupKillGuard(Option<u32>);
-            impl Drop for ProcessGroupKillGuard {
-                fn drop(&mut self) {
-                    crate::tools::kill_process_group(self.0.take());
-                }
-            }
-            // Declare `pg_guard` AFTER `child` so timeout/cancellation signals `-pgid` before `child`
-            // is dropped and queued for reaping.
-            let mut pg_guard = ProcessGroupKillGuard(child.id());
-            let stderr = child.stderr.take().expect("piped");
+            match crate::tools::spawn_tokio_command(&mut cmd) {
+                Err(spawn_err) => Some(format!("failed to run `git clone`: {spawn_err}")),
+                Ok(mut child) => {
+                    struct ProcessGroupKillGuard(Option<u32>);
+                    impl Drop for ProcessGroupKillGuard {
+                        fn drop(&mut self) {
+                            crate::tools::kill_process_group(self.0.take());
+                        }
+                    }
+                    // Declare `pg_guard` AFTER `child` so timeout/cancellation signals `-pgid` before `child`
+                    // is dropped and queued for reaping.
+                    let mut pg_guard = ProcessGroupKillGuard(child.id());
+                    let stderr = child.stderr.take().expect("piped");
 
-            let output = match tokio::time::timeout(GIT_CLONE_TIMEOUT, async {
-                use tokio::io::AsyncReadExt as _;
-                let err_res = async {
-                    let mut buf = Vec::new();
-                    let mut limited = stderr.take(MAX_GIT_CLONE_STDERR_BYTES);
-                    limited.read_to_end(&mut buf).await?;
-                    let mut rest = limited.into_inner();
-                    let _ = tokio::io::copy(&mut rest, &mut tokio::io::sink()).await;
-                    Ok::<Vec<u8>, std::io::Error>(buf)
-                }
-                .await;
-                let status = child.wait().await?;
-                pg_guard.0 = None;
-                Ok::<std::process::Output, std::io::Error>(std::process::Output {
-                    status,
-                    stdout: Vec::new(),
-                    stderr: err_res.unwrap_or_default(),
-                })
-            })
-            .await
-            {
-                Ok(Ok(res)) => Some(res),
-                Ok(Err(e)) => {
-                    return Err(anyhow::anyhow!("failed to run `git clone` for {url}: {e}"));
-                }
-                Err(_) => {
-                    let pid = pg_guard.0.take();
-                    #[cfg(windows)]
-                    {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            crate::tools::kill_process_group(pid);
-                        })
+                    let output = match tokio::time::timeout(GIT_CLONE_TIMEOUT, async {
+                        use tokio::io::AsyncReadExt as _;
+                        let err_res = async {
+                            let mut buf = Vec::new();
+                            let mut limited = stderr.take(MAX_GIT_CLONE_STDERR_BYTES);
+                            limited.read_to_end(&mut buf).await?;
+                            let mut rest = limited.into_inner();
+                            let _ = tokio::io::copy(&mut rest, &mut tokio::io::sink()).await;
+                            Ok::<Vec<u8>, std::io::Error>(buf)
+                        }
                         .await;
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        crate::tools::kill_process_group(pid);
-                    }
-                    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
-                    bail!(
-                        "`git clone` timed out after {}s for {url}",
-                        GIT_CLONE_TIMEOUT.as_secs()
-                    );
-                }
-            };
-            match output {
-                Some(out) if out.status.success() => None,
-                Some(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    let first_err = stderr
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .take(3)
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    Some(if first_err.is_empty() {
-                        format!("`git clone` failed for {url}")
-                    } else {
-                        format!("`git clone` failed for {url}: {first_err}")
+                        let status = child.wait().await?;
+                        pg_guard.0 = None;
+                        Ok::<std::process::Output, std::io::Error>(std::process::Output {
+                            status,
+                            stdout: Vec::new(),
+                            stderr: err_res.unwrap_or_default(),
+                        })
                     })
+                    .await
+                    {
+                        Ok(Ok(res)) => Some(res),
+                        Ok(Err(e)) => {
+                            return Err(anyhow::anyhow!("failed to run `git clone` for {url}: {e}"));
+                        }
+                        Err(_) => {
+                            let pid = pg_guard.0.take();
+                            #[cfg(windows)]
+                            {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    crate::tools::kill_process_group(pid);
+                                })
+                                .await;
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                crate::tools::kill_process_group(pid);
+                            }
+                            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+                            bail!(
+                                "`git clone` timed out after {}s for {url}",
+                                GIT_CLONE_TIMEOUT.as_secs()
+                            );
+                        }
+                    };
+                    match output {
+                        Some(out) if out.status.success() => None,
+                        Some(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr);
+                            let first_err = stderr
+                                .lines()
+                                .map(str::trim)
+                                .filter(|l| !l.is_empty())
+                                .take(3)
+                                .collect::<Vec<_>>()
+                                .join(" | ");
+                            Some(if first_err.is_empty() {
+                                format!("`git clone` failed for {url}")
+                            } else {
+                                format!("`git clone` failed for {url}: {first_err}")
+                            })
+                        }
+                        None => Some(format!("`git clone` failed for {url}")),
+                    }
                 }
-                None => Some(format!("`git clone` failed for {url}")),
             }
         }
     };
