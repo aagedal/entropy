@@ -1036,14 +1036,6 @@ impl LspClient {
             .collect()
     }
 
-    async fn sync_file(
-        &self,
-        path: &Path,
-        notify_save: bool,
-    ) -> anyhow::Result<(String, u64, bool)> {
-        self.sync_file_with_override(path, notify_save, None).await
-    }
-
     async fn sync_file_with_override(
         &self,
         path: &Path,
@@ -1902,16 +1894,39 @@ impl LspManager {
                 let Some(client) = client else {
                     return server_collected;
                 };
-                let mut synced: Vec<(String, PathBuf, String, u64)> = Vec::new();
+                struct SyncedPath {
+                    rel: String,
+                    canon: PathBuf,
+                    uri: String,
+                    prev_rev: u64,
+                    override_text: Option<Arc<String>>,
+                }
+                let mut synced: Vec<SyncedPath> = Vec::new();
                 for (path, canon) in paths {
-                    match client.sync_file(&path, true).await {
+                    let override_text = self
+                        .buffer_override(&canon)
+                        .or_else(|| self.buffer_override(&path));
+                    match client
+                        .sync_file_with_override(
+                            &path,
+                            override_text.is_none(),
+                            override_text.as_deref().map(String::as_str),
+                        )
+                        .await
+                    {
                         Ok((uri, prev_rev, _)) => {
                             let rel = display_rel_path_cached(
                                 &self.canonical_workspace_root,
                                 self.raw_workspace_root.as_deref(),
                                 &canon,
                             );
-                            synced.push((rel, canon, uri, prev_rev));
+                            synced.push(SyncedPath {
+                                rel,
+                                canon,
+                                uri,
+                                prev_rev,
+                                override_text,
+                            });
                         }
                         Err(err) => {
                             tracing::debug!(path = %path.display(), error = %err, "LSP file sync failed");
@@ -1923,26 +1938,25 @@ impl LspManager {
                 }
                 let tracked: Vec<(String, u64)> = synced
                     .iter()
-                    .map(|(_, _, uri, prev)| (uri.clone(), *prev))
+                    .map(|s| (s.uri.clone(), s.prev_rev))
                     .collect();
                 client.wait_for_updates(&tracked, self.wait, cancel).await;
                 let encoding = client.position_encoding();
-                for (rel, canon, uri, _) in synced {
+                for item in synced {
                     let mut diags: Vec<LspDiagnostic> = client
-                        .diagnostics_of(&uri)
+                        .diagnostics_of(&item.uri)
                         .into_iter()
                         .filter(|diag| diag.severity <= 2)
                         .collect();
-                    let override_text = self.buffer_override(&canon);
                     normalize_lsp_diagnostics_to_utf16_with_override(
                         &mut diags,
-                        &canon,
-                        override_text.as_deref().map(String::as_str),
+                        &item.canon,
+                        item.override_text.as_deref().map(String::as_str),
                         encoding,
                     )
                     .await;
                     for diag in diags {
-                        server_collected.push((rel.clone(), diag));
+                        server_collected.push((item.rel.clone(), diag));
                     }
                 }
                 server_collected

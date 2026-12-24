@@ -840,6 +840,12 @@ async fn run_subagent_loop_with_capabilities_inner(
     caps: SubagentCapabilities,
     sessions: Option<&SessionManager>,
 ) -> (String, Option<TokenUsage>) {
+    if *parent_cancel.borrow() {
+        return (NOT_RUN.to_string(), None);
+    }
+    if *subagent_cancel.borrow() {
+        return ("Stopped by user.".to_string(), None);
+    }
     let started_at = Instant::now();
     let max_steps = sub_budget.max_steps.max(1);
     let mut prior_messages: Vec<Value> = Vec::new();
@@ -1900,8 +1906,37 @@ async fn run_subagent_loop_with_capabilities_inner(
                                 Err(err_msg) => return (false, err_msg, None),
                                 Ok(mut child_req) => {
                                     // Bound nested parallel sub-agent concurrency to match the
-                                    // endpoint's RuntimeProfile / local KV-cache slot count.
-                                    let _permit = nested_sem.acquire_owned().await.ok();
+                                    // endpoint's RuntimeProfile / local KV-cache slot count,
+                                    // aborting immediately if cancelled while queued.
+                                    if *parent_cancel_rx.borrow() {
+                                        return (false, NOT_RUN.to_string(), None);
+                                    }
+                                    if *cancel_rx.borrow() {
+                                        return (false, "Stopped by user.".to_string(), None);
+                                    }
+                                    async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
+                                        if *rx.borrow() {
+                                            return;
+                                        }
+                                        while rx.changed().await.is_ok() {
+                                            if *rx.borrow() {
+                                                return;
+                                            }
+                                        }
+                                        std::future::pending::<()>().await;
+                                    }
+                                    let mut wait_parent = parent_cancel_rx.clone();
+                                    let mut wait_cancel = cancel_rx.clone();
+                                    let _permit = tokio::select! {
+                                        biased;
+                                        _ = wait_watch_true(&mut wait_parent) => {
+                                            return (false, NOT_RUN.to_string(), None);
+                                        }
+                                        _ = wait_watch_true(&mut wait_cancel) => {
+                                            return (false, "Stopped by user.".to_string(), None);
+                                        }
+                                        permit = nested_sem.acquire_owned() => permit.ok(),
+                                    };
                                     // Namespace nested child IDs under the parent subagent ID so
                                     // local servers that reset tool call IDs per conversation
                                     // (`call_0`, `call_1`, ...) never overwrite parent/sibling
