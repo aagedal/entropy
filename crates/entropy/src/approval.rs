@@ -4822,7 +4822,7 @@ fn tokens_invoke_shell(tokens: &[String]) -> bool {
     if is_shell_binary_base(base.as_str()) || matches!(base.as_str(), "eval" | "source" | ".") {
         return true;
     }
-    if let Some(xargs_idx) = xargs_command_start(&stripped)
+    if let Some(xargs_idx) = xargs_command_start(stripped)
         && xargs_idx < stripped.len()
     {
         return tokens_invoke_shell(&stripped[xargs_idx..]);

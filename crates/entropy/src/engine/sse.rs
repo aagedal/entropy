@@ -681,8 +681,12 @@ fn read_delta_with_state(
                         existing
                     } else {
                         let mapped = state.index_to_slot.get(&wire_idx).copied().unwrap_or(wire_idx);
+                        let claimed_by_other_wire = !state.index_to_slot.contains_key(&wire_idx)
+                            && (state.redirected_slots.contains(&mapped)
+                                || state.index_to_slot.values().any(|&s| s == mapped));
                         let slot_already_occupied = mapped < calls.len()
-                            && ((!calls[mapped].id.is_empty() && calls[mapped].id != id)
+                            && (claimed_by_other_wire
+                                || (!calls[mapped].id.is_empty() && calls[mapped].id != id)
                                 || (calls[mapped].id.is_empty()
                                     && !calls[mapped].name.is_empty()
                                     && (incoming_name

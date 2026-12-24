@@ -4287,3 +4287,52 @@ fn replay_policy_rejects_disabled_extra_tools_and_unavailable_lsp() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn doom_loop_guard_canonicalizes_json_key_order_despite_preserve_order() {
+    let mut guard = DoomLoopGuard::default();
+    assert!(guard.record("read", r#"{"path":"src/lib.rs","offset":1}"#, "ok").is_none());
+    assert!(guard.record("read", r#"{"offset":1,"path":"src/lib.rs"}"#, "ok").is_none());
+    assert!(
+        guard
+            .record("read", r#"{"path":"src/lib.rs","offset":1}"#, "ok")
+            .is_some(),
+        "identical tool arguments with reordered JSON keys must trigger DoomLoopGuard"
+    );
+}
+
+#[test]
+fn sse_redirected_unnamed_slot_is_not_overwritten_by_named_call_on_that_wire_index() {
+    let mut reply = StreamReply::default();
+    let mut calls: Vec<ToolCall> = Vec::new();
+    let mut state = OpenAiStreamState::default();
+
+    // Call 1: unnamed on index 0 with complete JSON args -> slot 0.
+    consume_sse_event_with_state(
+        br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#,
+        &mut reply,
+        &mut calls,
+        &mut state,
+    )
+    .unwrap();
+    // Call 2: unnamed on index 0 again with empty args -> redirected to slot 1.
+    consume_sse_event_with_state(
+        br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":""}}]}}]}"#,
+        &mut reply,
+        &mut calls,
+        &mut state,
+    )
+    .unwrap();
+    // Call 3: named call arriving on wire index 1 must allocate slot 2 rather than overwriting slot 1.
+    consume_sse_event_with_state(
+        br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_3","function":{"name":"read","arguments":"{\"path\":\"c.rs\"}"}}]}}]}"#,
+        &mut reply,
+        &mut calls,
+        &mut state,
+    )
+    .unwrap();
+
+    assert_eq!(calls.len(), 3, "expected 3 distinct tool calls, got {calls:?}");
+    assert_eq!(calls[2].id, "call_3");
+    assert!(calls[2].arguments.contains("c.rs"));
+}
