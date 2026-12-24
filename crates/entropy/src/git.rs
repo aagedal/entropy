@@ -2228,7 +2228,7 @@ pub async fn collect_review_diff_with_rules(
         ReviewTarget::Uncommitted => {
             let diff_out = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", "--"], dir, Duration::from_secs(15)).await?;
             let (stat, diff) = if diff_out.status.success() {
-                let st = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--stat", "--no-color", "HEAD", "--"], dir, Duration::from_secs(10))
+                let st = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--stat=10000,10000", "--no-color", "HEAD", "--"], dir, Duration::from_secs(10))
                     .await
                     .ok()
                     .filter(|o| o.status.success())
@@ -2255,8 +2255,8 @@ pub async fn collect_review_diff_with_rules(
                 }
                 let mut stat_parts = Vec::new();
                 for args in [
-                    &["diff", "--no-ext-diff", "--no-textconv", "--stat", "--no-color", "--"][..],
-                    &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--stat", "--no-color", "--"][..],
+                    &["diff", "--no-ext-diff", "--no-textconv", "--stat=10000,10000", "--no-color", "--"][..],
+                    &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--stat=10000,10000", "--no-color", "--"][..],
                 ] {
                     if let Ok(o) = run_cmd("git", args, dir, Duration::from_secs(10)).await
                         && o.status.success()
@@ -2285,7 +2285,7 @@ pub async fn collect_review_diff_with_rules(
             if diff.trim().is_empty() {
                 bail!("No staged changes to review. Stage files first or run `/review` for all uncommitted changes.");
             }
-            let stat = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--stat", "--no-color", "--"], dir, Duration::from_secs(10))
+            let stat = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--stat=10000,10000", "--no-color", "--"], dir, Duration::from_secs(10))
                 .await
                 .ok()
                 .filter(|o| o.status.success())
@@ -2309,7 +2309,7 @@ pub async fn collect_review_diff_with_rules(
             if diff.trim().is_empty() {
                 bail!("No changes to review for `{used_range}`.");
             }
-            let stat = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--stat", "--no-color", &used_range, "--"], dir, Duration::from_secs(10))
+            let stat = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--stat=10000,10000", "--no-color", &used_range, "--"], dir, Duration::from_secs(10))
                 .await
                 .ok()
                 .filter(|o| o.status.success())
@@ -2873,7 +2873,7 @@ async fn branch_summary(root: &Path) -> (Vec<String>, String) {
             .collect()
     };
     let stat = if let Some(b) = base {
-        run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--stat", &format!("{b}...HEAD"), "--"], root, Duration::from_secs(5))
+        run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--stat=10000,10000", &format!("{b}...HEAD"), "--"], root, Duration::from_secs(5))
             .await
             .ok()
             .filter(|o| o.status.success())

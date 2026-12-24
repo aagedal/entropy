@@ -1990,9 +1990,18 @@ fn build_linux_bwrap_args_impl(
         let ws_root = resolve_best_effort(workspace_root);
         let (hidden_hits, ro_hits, truncated) =
             collect_bwrap_path_rule_targets_checked(&ws_root, home_dir, path_rules, 256);
-        if fail_closed_on_hidden_truncation && truncated && !path_rules.hidden_paths.is_empty() {
+        if fail_closed_on_hidden_truncation
+            && truncated
+            && (!path_rules.hidden_paths.is_empty()
+                || !path_rules.write_protected_paths.is_empty())
+        {
+            let active_rule = if !path_rules.hidden_paths.is_empty() {
+                "`permissions.hidden_paths`"
+            } else {
+                "`permissions.write_protected_paths`"
+            };
             return Err(format!(
-                "Bubblewrap sandbox refused to execute: workspace `{}` exceeded path_rules scan/mount cap while `permissions.hidden_paths` is active; narrow `hidden_paths` or run unsandboxed with explicit approval.",
+                "Bubblewrap sandbox refused to execute: workspace `{}` exceeded path_rules scan/mount cap while {active_rule} is active; narrow path rules or run unsandboxed with explicit approval.",
                 ws_root.display()
             ));
         }
@@ -2418,13 +2427,18 @@ fn build_linux_landlock_policy_with_rules_impl(
     let precollected_checked = (!path_rules.is_empty())
         .then(|| collect_bwrap_path_rule_targets_checked(&ws, home_dir, path_rules, 256));
     if fail_closed_on_hidden_truncation
-        && !path_rules.hidden_paths.is_empty()
+        && (!path_rules.hidden_paths.is_empty() || !path_rules.write_protected_paths.is_empty())
         && precollected_checked
             .as_ref()
             .is_some_and(|(_, _, truncated)| *truncated)
     {
+        let active_rule = if !path_rules.hidden_paths.is_empty() {
+            "`permissions.hidden_paths`"
+        } else {
+            "`permissions.write_protected_paths`"
+        };
         return Err(format!(
-            "Linux Landlock sandbox refused to execute: workspace `{}` exceeded path_rules scan/mount cap while `permissions.hidden_paths` is active; narrow `hidden_paths` or run unsandboxed with explicit approval.",
+            "Linux Landlock sandbox refused to execute: workspace `{}` exceeded path_rules scan/mount cap while {active_rule} is active; narrow path rules or run unsandboxed with explicit approval.",
             ws.display()
         ));
     }
