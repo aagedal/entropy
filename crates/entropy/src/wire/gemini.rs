@@ -435,7 +435,13 @@ fn needs_gemini_json_schema_fallback_inner(schema: &Value, depth: usize) -> bool
     }
     match schema {
         Value::Object(map) => {
-            if map.contains_key("oneOf") || map.contains_key("allOf") || map.contains_key("not") {
+            // Only fall back on `oneOf`/`allOf`/`not` when the node lacks an OpenAPI `type` or
+            // `anyOf`, since stripping combinators on a typeless node leaves an invalid `{}`
+            // schema while constraint-only `oneOf` alongside `"type": "object"` strips cleanly.
+            if (map.contains_key("oneOf") || map.contains_key("allOf") || map.contains_key("not"))
+                && !map.contains_key("type")
+                && !map.contains_key("anyOf")
+            {
                 return true;
             }
             if let Some(c) = map.get("const")
