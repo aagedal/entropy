@@ -423,7 +423,7 @@ fn copy_companion_files_rejecting_symlinks(
         // as `.env.example`, `.gitignore`, `.prettierrc`, or `.templates/`.
         if name_str.starts_with(".SKILL.md.")
             || matches!(name_str.as_ref(), ".git" | ".DS_Store" | "Thumbs.db")
-            || (depth == 0 && name_str == "SKILL.md")
+            || (depth == 0 && name_str.eq_ignore_ascii_case("SKILL.md"))
         {
             continue;
         }
@@ -515,8 +515,15 @@ pub fn save_edited_skill_in(
     };
 
     // Case 1: Same slug or target directory already matches `old_dir` (e.g. aligning mismatched
-    // frontmatter `name` with its existing directory) — update `SKILL.md` atomically in place.
-    if slug == old.name || old_root.join(&slug) == old_dir {
+    // frontmatter `name` with its existing directory, including case-only differences on
+    // case-insensitive filesystems) — update `SKILL.md` atomically in place.
+    let target_dir = old_root.join(&slug);
+    let same_dir = target_dir == old_dir
+        || std::fs::canonicalize(&target_dir)
+            .ok()
+            .zip(std::fs::canonicalize(old_dir).ok())
+            .is_some_and(|(a, b)| a == b);
+    if slug == old.name || same_dir {
         reject_skill_symlink(old_dir)?;
         reject_skill_symlink(&old.path)?;
         let content = render_skill_md(&slug, &desc, body);
@@ -676,7 +683,12 @@ pub(crate) fn validate_skill_base_dir(base_dir: &Path, scope: SkillScope) -> any
 /// symlink (and that the filename is `SKILL.md`) so untrusted symlink swaps cannot unlink
 /// arbitrary external files.
 pub fn delete_skill(skill: &Skill) -> anyhow::Result<()> {
-    if skill.path.file_name() != Some(std::ffi::OsStr::new("SKILL.md")) {
+    if !skill
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md"))
+    {
         anyhow::bail!(
             "refusing to delete non-SKILL.md path {}",
             skill.path.display()
@@ -1338,6 +1350,58 @@ mod tests {
             aligned.path,
             std::fs::canonicalize(&mismatched_path).unwrap_or(mismatched_path)
         );
+
+        // Lowercase `skill.md` must not overwrite freshly saved `SKILL.md` during rename, and
+        // `delete_skill` must accept case-variant `skill.md`.
+        let lower_dir = skills_dir.join("lower-orig");
+        std::fs::create_dir_all(&lower_dir).unwrap();
+        let lower_path = lower_dir.join("skill.md");
+        std::fs::write(
+            &lower_path,
+            "---\nname: lower-orig\ndescription: Old desc\n---\nStale body.\n",
+        )
+        .unwrap();
+        let lower_skill = Skill {
+            name: "lower-orig".into(),
+            description: "Old desc".into(),
+            instructions: "Stale body.".into(),
+            scope: SkillScope::Project,
+            path: lower_path.clone(),
+        };
+        let renamed_lower = save_edited_skill_in(
+            Some(&lower_skill),
+            &skills_dir,
+            SkillScope::Project,
+            "lower-renamed",
+            "New desc",
+            "Fresh updated body.",
+        )
+        .unwrap();
+        let renamed_disk = std::fs::read_to_string(&renamed_lower.path).unwrap();
+        assert!(
+            renamed_disk.contains("Fresh updated body.") && renamed_disk.contains("name: lower-renamed"),
+            "lowercase companion skill.md must not overwrite renamed SKILL.md:\n{renamed_disk}"
+        );
+        assert!(
+            !renamed_lower.path.parent().unwrap().join("skill.md").exists()
+                || std::fs::read_to_string(renamed_lower.path.parent().unwrap().join("skill.md"))
+                    .unwrap()
+                    .contains("Fresh updated body.")
+        );
+
+        let del_dir = skills_dir.join("lower-del");
+        std::fs::create_dir_all(&del_dir).unwrap();
+        let del_path = del_dir.join("skill.md");
+        std::fs::write(&del_path, "---\nname: lower-del\n---\nBody.\n").unwrap();
+        let del_skill = Skill {
+            name: "lower-del".into(),
+            description: "Desc".into(),
+            instructions: "Body.".into(),
+            scope: SkillScope::Project,
+            path: del_path.clone(),
+        };
+        delete_skill(&del_skill).expect("delete_skill must accept lowercase skill.md");
+        assert!(!del_path.exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }

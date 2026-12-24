@@ -265,6 +265,7 @@ struct DiagnosticEntry {
 struct LspShared {
     pending: std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
     diagnostics: std::sync::Mutex<HashMap<String, DiagnosticEntry>>,
+    diag_revision: AtomicU64,
     diag_notify: Notify,
     progress_notify: Notify,
     dead_notify: Notify,
@@ -492,6 +493,7 @@ impl LspClient {
         let shared = Arc::new(LspShared {
             pending: std::sync::Mutex::new(HashMap::new()),
             diagnostics: std::sync::Mutex::new(HashMap::new()),
+            diag_revision: AtomicU64::new(0),
             diag_notify: Notify::new(),
             progress_notify: Notify::new(),
             dead_notify: Notify::new(),
@@ -731,44 +733,7 @@ impl LspClient {
                         })
                         .unwrap_or_default();
                     let key = normalize_uri_key_cached(&reader_shared, uri);
-                    {
-                        let mut guard = reader_shared
-                            .diagnostics
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if !guard.contains_key(&key) && guard.len() >= MAX_TRACKED_DIAGNOSTIC_URIS {
-                            let target_remove = guard.len() / 2;
-                            let mut removed = 0usize;
-                            guard.retain(|_, entry| {
-                                if removed < target_remove && entry.items.is_empty() {
-                                    removed += 1;
-                                    false
-                                } else {
-                                    true
-                                }
-                            });
-                            if removed < target_remove {
-                                guard.retain(|_, _| {
-                                    if removed < target_remove {
-                                        removed += 1;
-                                        false
-                                    } else {
-                                        true
-                                    }
-                                });
-                            }
-                        }
-                        let next_rev = guard.get(&key).map_or(1, |e| e.revision.saturating_add(1));
-                        guard.insert(
-                            key,
-                            DiagnosticEntry {
-                                revision: next_rev,
-                                items: parsed,
-                                raw_items,
-                            },
-                        );
-                    }
-                    reader_shared.diag_notify.notify_waiters();
+                    record_published_diagnostics(&reader_shared, key, parsed, raw_items);
                 } else if msg["method"].as_str() == Some("$/progress")
                     && let Some(params) = msg.get("params")
                 {
@@ -2809,6 +2774,55 @@ fn cache_uri_key(shared: &LspShared, uri: &str, key: String) {
         });
     }
     cache.insert(uri.to_string(), key);
+}
+
+fn record_published_diagnostics(
+    shared: &LspShared,
+    key: String,
+    items: Vec<LspDiagnostic>,
+    raw_items: Vec<Value>,
+) {
+    {
+        let mut guard = shared
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.contains_key(&key) && guard.len() >= MAX_TRACKED_DIAGNOSTIC_URIS {
+            let target_remove = guard.len() / 2;
+            let mut removed = 0usize;
+            guard.retain(|_, entry| {
+                if removed < target_remove && entry.items.is_empty() {
+                    removed += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            if removed < target_remove {
+                guard.retain(|_, _| {
+                    if removed < target_remove {
+                        removed += 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+        let next_rev = shared
+            .diag_revision
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        guard.insert(
+            key,
+            DiagnosticEntry {
+                revision: next_rev,
+                items,
+                raw_items,
+            },
+        );
+    }
+    shared.diag_notify.notify_waiters();
 }
 
 fn normalize_uri_key_cached(shared: &LspShared, uri: &str) -> String {

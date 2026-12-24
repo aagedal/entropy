@@ -3453,3 +3453,73 @@ fn resolve_tool_in_slice_prefers_exact_server_and_remote_name_over_punctuation_c
     assert_eq!(picked_tool.remote_name, "get/user");
     assert_eq!(picked_tool.qualified_name, "mcp__srv__get_user_2");
 }
+
+#[test]
+fn resolve_resource_and_prompt_server_deduplicates_duplicate_entries_from_single_server() {
+    let mut server_configs = HashMap::new();
+    server_configs.insert(
+        "alpha".to_string(),
+        McpServerConfig {
+            command: "true".to_string(),
+            ..Default::default()
+        },
+    );
+    server_configs.insert(
+        "beta".to_string(),
+        McpServerConfig {
+            command: "true".to_string(),
+            ..Default::default()
+        },
+    );
+    let mgr = McpManager {
+        clients: RwLock::new(HashMap::new()),
+        connect_locks: Mutex::new(HashMap::new()),
+        http_pool: None,
+        server_configs,
+        cwd: PathBuf::from("."),
+        extra_stripped_env: Arc::from(Vec::<String>::new()),
+        cache_path: None,
+        tools: Vec::new(),
+        recovered_servers: std::sync::RwLock::new(HashMap::new()),
+        resources: vec![
+            McpResourceInfo {
+                server: "alpha".into(),
+                uri: "file:///dup.txt".into(),
+                name: "dup".into(),
+                description: String::new(),
+                mime_type: None,
+            },
+            McpResourceInfo {
+                server: "alpha".into(),
+                uri: "file:///dup.txt".into(),
+                name: "dup".into(),
+                description: String::new(),
+                mime_type: None,
+            },
+        ],
+        prompts: vec![
+            McpPromptInfo {
+                server: "alpha".into(),
+                name: "summarize".into(),
+                description: String::new(),
+                arguments: vec![],
+            },
+            McpPromptInfo {
+                server: "alpha".into(),
+                name: "summarize".into(),
+                description: String::new(),
+                arguments: vec![],
+            },
+        ],
+        statuses: Vec::new(),
+    };
+
+    assert_eq!(
+        mgr.resolve_resource_server(None, "file:///dup.txt").unwrap(),
+        "alpha"
+    );
+    assert_eq!(
+        mgr.resolve_prompt_server(None, "summarize").unwrap(),
+        "alpha"
+    );
+}
