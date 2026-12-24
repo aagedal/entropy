@@ -784,7 +784,9 @@ fn lexical_normalize(path: &Path) -> PathBuf {
             }
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() && !has_root {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !has_root {
                     out.push(comp.as_os_str());
                 }
             }
@@ -1044,7 +1046,12 @@ fn resolve_best_effort_depth(path: &Path, depth: usize) -> Option<PathBuf> {
             }
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                if !resolved.pop() && !has_root {
+                if matches!(
+                    resolved.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                ) {
+                    resolved.pop();
+                } else if !has_root {
                     resolved.push(comp.as_os_str());
                 }
             }
@@ -5536,5 +5543,29 @@ mod tests {
             "unexpected error: {err}"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lexical_normalize_and_resolve_best_effort_preserve_consecutive_parent_dirs() {
+        assert_eq!(
+            lexical_normalize(Path::new("../../.ssh")),
+            PathBuf::from("../../.ssh")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("../../../.ssh")),
+            PathBuf::from("../../../.ssh")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("a/../../.ssh")),
+            PathBuf::from("../.ssh")
+        );
+        assert_eq!(
+            resolve_best_effort(Path::new("../../nonexistent-entropy-probe-xyz/.ssh")),
+            PathBuf::from("../../nonexistent-entropy-probe-xyz/.ssh")
+        );
+        assert_eq!(
+            resolve_best_effort(Path::new("../../../nonexistent-entropy-probe-xyz/.ssh")),
+            PathBuf::from("../../../nonexistent-entropy-probe-xyz/.ssh")
+        );
     }
 }
