@@ -3165,6 +3165,11 @@ impl Workspace {
                     .await
                     .map_err(|e| format!("LSP edit read task failed: {e}"))??
                 };
+                if !self.read_tracker.is_fresh(&path, before.as_bytes()) {
+                    return Err(format!(
+                        "{shown} changed on disk since it was last read — call `read` before applying LSP edits."
+                    ));
+                }
                 let new_idx = planned.len();
                 index_by_path.insert(path.clone(), new_idx);
                 planned.push(PlannedFile {
@@ -4678,6 +4683,12 @@ async fn capture_git_bash_snapshot(
     })
     .await
     .ok()??;
+    if ckpt
+        .as_ref()
+        .is_some_and(|c| c.has_git_baseline_for(&canon_workspace))
+    {
+        return None;
+    }
     let (pre_dirty, pre_untracked) = git_porcelain_paths(&git_root, &canon_workspace).await?;
     // Capture already-dirty and pre-existing untracked files into memory (without mutating
     // `CheckpointRecorder` yet) so read-only `bash` commands never snapshot untouched user files.

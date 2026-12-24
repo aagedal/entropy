@@ -848,7 +848,7 @@ fn restore_git_tree_snapshot_with_current(
         );
     }
 
-    let mut to_remove: Vec<PathBuf> = Vec::new();
+    let mut to_remove: Vec<(String, PathBuf)> = Vec::new();
     let mut to_restore: Vec<PathBuf> = Vec::new();
     let mut to_restore_rel: Vec<String> = Vec::new();
     let parts: Vec<&[u8]> = diff.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()).collect();
@@ -870,7 +870,8 @@ fn restore_git_tree_snapshot_with_current(
             continue;
         }
         if status.starts_with('A') {
-            to_remove.push(crate::fs_util::join_git_rel_path(repo_root, &rel));
+            let full = crate::fs_util::join_git_rel_path(repo_root, &rel);
+            to_remove.push((rel, full));
         } else {
             to_restore.push(crate::fs_util::join_git_rel_path(repo_root, &rel));
             to_restore_rel.push(rel);
@@ -903,9 +904,87 @@ fn restore_git_tree_snapshot_with_current(
         }
     }
 
+    // If any `.gitignore` file was modified or removed during the turn, restore `.gitignore`
+    // entries from `tree_oid` FIRST and exclude any `to_remove` paths that were ignored under
+    // `tree_oid` so `/undo` never deletes pre-existing gitignored user files (e.g. `.env`).
+    let gitignore_restore_rels: Vec<String> = to_restore_rel
+        .iter()
+        .filter(|rel| *rel == ".gitignore" || rel.ends_with("/.gitignore"))
+        .cloned()
+        .collect();
+    if !to_remove.is_empty() && !gitignore_restore_rels.is_empty() {
+        let mut gi_child = hardened_git_cmd_with_overrides(repo_root, &filter_args)
+            .args([
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.safecrlf=false",
+                "checkout-index",
+                "-f",
+                "--stdin",
+                "-z",
+            ])
+            .env("GIT_INDEX_FILE", tmp_index)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let gi_writer = gi_child.stdin.take().map(|mut stdin| {
+            std::thread::spawn(move || {
+                for rel in gitignore_restore_rels {
+                    if stdin.write_all(rel.as_bytes()).is_err() || stdin.write_all(&[0]).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        let gi_status = gi_child.wait();
+        if let Some(handle) = gi_writer {
+            let _ = handle.join();
+        }
+        if gi_status.is_ok_and(|s| s.success())
+            && let Ok(mut ci_child) = hardened_git_cmd(repo_root)
+                .args(["check-ignore", "--no-index", "--stdin", "-z"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+        {
+            let rels: Vec<String> = to_remove.iter().map(|(rel, _)| rel.clone()).collect();
+            let ci_writer = ci_child.stdin.take().map(|mut stdin| {
+                std::thread::spawn(move || {
+                    for rel in rels {
+                        if stdin.write_all(rel.as_bytes()).is_err()
+                            || stdin.write_all(&[0]).is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+            });
+            let ci_out = ci_child.wait_with_output();
+            if let Some(handle) = ci_writer {
+                let _ = handle.join();
+            }
+            if let Ok(out) = ci_out
+                && (out.status.success() || out.status.code() == Some(1))
+            {
+                let ignored_rels: BTreeSet<String> = out
+                    .stdout
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).replace('\\', "/"))
+                    .collect();
+                if !ignored_rels.is_empty() {
+                    to_remove.retain(|(rel, _)| !ignored_rels.contains(rel));
+                }
+            }
+        }
+    }
+
     // Remove newly added files (and prune any newly empty directories blocking restored files)
     // BEFORE `git checkout-index` so file-to-directory replacements restore cleanly.
-    for path in to_remove {
+    for (_, path) in to_remove {
         if let Ok(meta) = std::fs::symlink_metadata(&path) {
             #[cfg(windows)]
             if meta.permissions().readonly() {
@@ -929,6 +1008,17 @@ fn restore_git_tree_snapshot_with_current(
                     parent = dir.parent();
                 }
             }
+        }
+    }
+
+    // If a tracked file was replaced by an empty directory during the turn, remove the obstructing
+    // empty directory before `git checkout-index` so restoration doesn't fail with EISDIR.
+    for path in &to_restore {
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            let _ = std::fs::remove_dir(path);
         }
     }
 
@@ -1098,6 +1188,12 @@ fn write_checkpoint_regular_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()
         Err(e) => return Err(e.into()),
     };
 
+    #[cfg(unix)]
+    let existing_mode: Option<u32> = {
+        use std::os::unix::fs::PermissionsExt as _;
+        existing_perms.as_ref().map(|p| p.mode() & 0o777)
+    };
+
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1113,6 +1209,7 @@ fn write_checkpoint_regular_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(existing_mode.unwrap_or(0o666));
             opts.custom_flags(libc::O_NOFOLLOW);
         }
         match opts.open(&candidate) {
@@ -1135,11 +1232,12 @@ fn write_checkpoint_regular_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()
 
     let write_res = (|| -> anyhow::Result<()> {
         file.write_all(bytes)?;
-        file.flush()?;
         #[cfg(unix)]
-        if let Some(perms) = existing_perms.as_ref() {
-            let _ = file.set_permissions(perms.clone());
+        if let Some(mode) = existing_mode {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
         }
+        file.sync_all()?;
         drop(file);
         // On Windows, `rename` cannot overwrite an existing read-only file; clear the read-only
         // attribute on the target first and re-apply it after replacing.
@@ -1153,6 +1251,7 @@ fn write_checkpoint_regular_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()
             let _ = std::fs::set_permissions(path, writable);
         }
         std::fs::rename(&tmp_path, path)?;
+        crate::fs_util::sync_parent_dir(path);
         #[cfg(windows)]
         if let Some(perms) = existing_perms.as_ref()
             && perms.readonly()
@@ -1444,6 +1543,15 @@ impl CheckpointRecorder {
             return;
         }
         guard.insert(key, original);
+    }
+
+    /// Returns `true` when this recorder already holds a Git-tree baseline covering
+    /// `canon_workspace`, so per-`bash` `git status` snapshots of non-ignored files would be
+    /// redundant and discarded at turn end.
+    pub(crate) fn has_git_baseline_for(&self, canon_workspace: &Path) -> bool {
+        self.git_baseline
+            .get()
+            .is_some_and(|(repo_root, _)| canon_workspace.starts_with(repo_root))
     }
 
     /// Clones the recorded snapshots into a [`TurnCheckpoint`], or `None` if no files changed.
@@ -2335,6 +2443,58 @@ mod tests {
             args.iter().any(|a| a == "merge.evilmerge.driver=false"),
             "{args:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_git_tree_preserves_previously_ignored_files_when_gitignore_changes_and_handles_empty_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-ckpt-gitignore-undo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&base)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(base.join(".gitignore"), ".env\nlocal_data/\n").unwrap();
+        std::fs::write(base.join("tracked.txt"), "original\n").unwrap();
+        std::fs::write(base.join(".env"), "SECRET=keep_me\n").unwrap();
+        std::fs::create_dir_all(base.join("local_data")).unwrap();
+        std::fs::write(base.join("local_data/state.db"), "precious\n").unwrap();
+        git(&["add", ".gitignore", "tracked.txt"]);
+        git(&["commit", "-m", "init"]);
+
+        let baseline = capture_git_tree_snapshot(&base).expect("baseline tree");
+
+        // Turn edits/removes `.gitignore` (making `.env` and `local_data/state.db` non-ignored),
+        // creates a real new untracked file, and replaces `tracked.txt` with an empty directory.
+        std::fs::remove_file(base.join(".gitignore")).unwrap();
+        std::fs::write(base.join("new_file.txt"), "remove_me\n").unwrap();
+        std::fs::remove_file(base.join("tracked.txt")).unwrap();
+        std::fs::create_dir(base.join("tracked.txt")).unwrap();
+
+        let report = restore_git_tree_snapshot(&base, &baseline).expect("restore should succeed");
+        assert_eq!(std::fs::read_to_string(base.join(".env")).unwrap(), "SECRET=keep_me\n");
+        assert_eq!(
+            std::fs::read_to_string(base.join("local_data/state.db")).unwrap(),
+            "precious\n"
+        );
+        assert_eq!(std::fs::read_to_string(base.join("tracked.txt")).unwrap(), "original\n");
+        assert!(!base.join("new_file.txt").exists());
+        assert!(report.removed.iter().any(|p| p.ends_with("new_file.txt")));
 
         let _ = std::fs::remove_dir_all(&base);
     }
