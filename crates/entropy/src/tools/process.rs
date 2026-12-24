@@ -174,6 +174,13 @@ pub trait CommandRunner: Send + Sync {
         true
     }
 
+    /// Returns the runner's live working directory when it tracks persistent shell state across
+    /// invocations (e.g. [`PersistentShellRunner`]), or `None` when commands always start at the
+    /// workspace root.
+    fn current_cwd(&self) -> Option<PathBuf> {
+        None
+    }
+
     fn run(
         &self,
         command: &str,
@@ -509,13 +516,15 @@ where
     enum FrameKind {
         Root,
         CmdSubst { paren_depth: usize },
-        Backtick,
+        Backtick { in_double_quote: bool },
         ParamSubst { in_double_quote: bool },
     }
 
     struct QuoteFrame {
         state: QuoteState,
         quote_open_out_idx: Option<usize>,
+        #[cfg(not(windows))]
+        dq_escaped: bool,
         #[cfg(not(windows))]
         kind: FrameKind,
     }
@@ -525,6 +534,8 @@ where
     let mut frames = vec![QuoteFrame {
         state: QuoteState::Outside,
         quote_open_out_idx: None,
+        #[cfg(not(windows))]
+        dq_escaped: false,
         #[cfg(not(windows))]
         kind: FrameKind::Root,
     }];
@@ -541,10 +552,14 @@ where
             if let Some(val) = lookup(key) {
                 let end = i + 2 + close + 2;
                 #[cfg(not(windows))]
-                let backtick_depth = frames
+                let backtick_levels: Vec<bool> = frames
                     .iter()
-                    .filter(|f| f.kind == FrameKind::Backtick)
-                    .count();
+                    .rev()
+                    .filter_map(|f| match f.kind {
+                        FrameKind::Backtick { in_double_quote } => Some(in_double_quote),
+                        _ => None,
+                    })
+                    .collect();
                 let frame = frames.last_mut().unwrap();
                 #[cfg(not(windows))]
                 let in_dq_param_subst =
@@ -558,7 +573,7 @@ where
                             // quote. Escape shell-active characters directly and quote `}` as `"}"`
                             // so bash 3.2 (macOS `/bin/sh`) does not retain a literal `\}`.
                             let escaped_val = escape_for_dq_param_subst(&val, false);
-                            out.push_str(&escape_for_backticks(&escaped_val, backtick_depth));
+                            out.push_str(&escape_for_backticks(&escaped_val, &backtick_levels));
                             i = end;
                             continue;
                         }
@@ -569,7 +584,7 @@ where
                         #[cfg(not(windows))]
                         out.push_str(&escape_for_backticks(
                             &shell_single_quote(&val),
-                            backtick_depth,
+                            &backtick_levels,
                         ));
                         #[cfg(windows)]
                         out.push_str(&shell_single_quote(&val));
@@ -585,7 +600,7 @@ where
                             #[cfg(not(windows))]
                             out.push_str(&escape_for_backticks(
                                 &shell_single_quote(&val),
-                                backtick_depth,
+                                &backtick_levels,
                             ));
                             #[cfg(windows)]
                             out.push_str(&shell_single_quote(&val));
@@ -601,7 +616,7 @@ where
                             {
                                 out.push_str(&escape_for_backticks(
                                     &val.replace('\'', "'\\''"),
-                                    backtick_depth,
+                                    &backtick_levels,
                                 ));
                             }
                             frame.quote_open_out_idx = None;
@@ -626,7 +641,7 @@ where
                             #[cfg(not(windows))]
                             out.push_str(&escape_for_backticks(
                                 &shell_single_quote(&val),
-                                backtick_depth,
+                                &backtick_levels,
                             ));
                             #[cfg(windows)]
                             out.push_str(&shell_single_quote(&val));
@@ -639,7 +654,7 @@ where
                             #[cfg(not(windows))]
                             out.push_str(&escape_for_backticks(
                                 &shell_single_quote(&val),
-                                backtick_depth,
+                                &backtick_levels,
                             ));
                             #[cfg(windows)]
                             out.push_str(&shell_single_quote(&val));
@@ -655,7 +670,7 @@ where
                             // double quotes intact and splice `"` as `"\""` so bash 3.2 (macOS
                             // `/bin/sh`) does not retain a literal `\"` (`}` is literal here).
                             let escaped_val = escape_for_dq_param_subst(&val, true);
-                            out.push_str(&escape_for_backticks(&escaped_val, backtick_depth));
+                            out.push_str(&escape_for_backticks(&escaped_val, &backtick_levels));
                             frame.quote_open_out_idx = None;
                             i = end;
                             continue;
@@ -666,23 +681,37 @@ where
                             .is_some_and(|idx| ends_with_unescaped_dollar(&out[..idx]));
                         #[cfg(windows)]
                         let preceded_by_dollar = false;
+                        #[cfg(not(windows))]
+                        let (delim_len, close_delim) = if frame.dq_escaped {
+                            (2usize, "\\\"")
+                        } else {
+                            (1usize, "\"")
+                        };
+                        #[cfg(windows)]
+                        let (delim_len, close_delim) = (1usize, "\"");
                         let is_sole_token = !preceded_by_dollar
                             && frame
                                 .quote_open_out_idx
-                                .is_some_and(|idx| idx + 1 == out.len())
-                            && template[end..].starts_with('"');
+                                .is_some_and(|idx| idx + delim_len == out.len())
+                            && template[end..].starts_with(close_delim);
                         if is_sole_token {
-                            out.pop();
+                            for _ in 0..delim_len {
+                                out.pop();
+                            }
                             #[cfg(not(windows))]
                             out.push_str(&escape_for_backticks(
                                 &shell_single_quote(&val),
-                                backtick_depth,
+                                &backtick_levels,
                             ));
                             #[cfg(windows)]
                             out.push_str(&shell_single_quote(&val));
                             frame.state = QuoteState::Outside;
+                            #[cfg(not(windows))]
+                            {
+                                frame.dq_escaped = false;
+                            }
                             frame.quote_open_out_idx = None;
-                            i = end + 1;
+                            i = end + delim_len;
                         } else {
                             #[cfg(windows)]
                             {
@@ -698,12 +727,12 @@ where
                             }
                             #[cfg(not(windows))]
                             {
-                                out.push('"');
+                                out.push_str(close_delim);
                                 out.push_str(&escape_for_backticks(
                                     &shell_single_quote(&val),
-                                    backtick_depth,
+                                    &backtick_levels,
                                 ));
-                                out.push('"');
+                                out.push_str(close_delim);
                             }
                             frame.quote_open_out_idx = None;
                             i = end;
@@ -727,6 +756,24 @@ where
             QuoteState::Outside => {
                 #[cfg(not(windows))]
                 if ch == '\\' {
+                    if matches!(
+                        frames.last().unwrap().kind,
+                        FrameKind::Backtick {
+                            in_double_quote: true
+                        }
+                    ) && template[i + ch_len..].starts_with('"')
+                    {
+                        let trailing_bs = out.bytes().rev().take_while(|&b| b == b'\\').count();
+                        if (trailing_bs / 2).is_multiple_of(2) {
+                            let frame = frames.last_mut().unwrap();
+                            frame.quote_open_out_idx = Some(out.len());
+                            frame.state = QuoteState::DoubleQuoted;
+                            frame.dq_escaped = true;
+                            out.push_str("\\\"");
+                            i += ch_len + 1;
+                            continue;
+                        }
+                    }
                     escaped = true;
                     out.push(ch);
                     i += ch_len;
@@ -737,6 +784,7 @@ where
                     frames.push(QuoteFrame {
                         state: QuoteState::Outside,
                         quote_open_out_idx: None,
+                        dq_escaped: false,
                         kind: FrameKind::CmdSubst { paren_depth: 0 },
                     });
                     out.push_str("$(");
@@ -755,6 +803,7 @@ where
                     frames.push(QuoteFrame {
                         state: QuoteState::Outside,
                         quote_open_out_idx: None,
+                        dq_escaped: false,
                         kind: FrameKind::ParamSubst {
                             in_double_quote: parent_in_dq,
                         },
@@ -790,13 +839,18 @@ where
                 }
                 #[cfg(not(windows))]
                 if ch == '`' {
-                    if frames.last().unwrap().kind == FrameKind::Backtick && frames.len() > 1 {
+                    if matches!(frames.last().unwrap().kind, FrameKind::Backtick { .. })
+                        && frames.len() > 1
+                    {
                         frames.pop();
                     } else {
                         frames.push(QuoteFrame {
                             state: QuoteState::Outside,
                             quote_open_out_idx: None,
-                            kind: FrameKind::Backtick,
+                            dq_escaped: false,
+                            kind: FrameKind::Backtick {
+                                in_double_quote: false,
+                            },
                         });
                     }
                     out.push(ch);
@@ -825,9 +879,9 @@ where
                                 true
                             }
                         }
-                        FrameKind::Root | FrameKind::Backtick | FrameKind::ParamSubst { .. } => {
-                            false
-                        }
+                        FrameKind::Root
+                        | FrameKind::Backtick { .. }
+                        | FrameKind::ParamSubst { .. } => false,
                     };
                     if pop_frame && frames.len() > 1 {
                         frames.pop();
@@ -854,6 +908,10 @@ where
                     let frame = frames.last_mut().unwrap();
                     frame.quote_open_out_idx = Some(out.len());
                     frame.state = QuoteState::DoubleQuoted;
+                    #[cfg(not(windows))]
+                    {
+                        frame.dq_escaped = false;
+                    }
                     out.push(ch);
                     i += ch_len;
                     continue;
@@ -886,6 +944,19 @@ where
             QuoteState::DoubleQuoted => {
                 #[cfg(not(windows))]
                 if ch == '\\' {
+                    if frames.last().unwrap().dq_escaped && template[i + ch_len..].starts_with('"')
+                    {
+                        let trailing_bs = out.bytes().rev().take_while(|&b| b == b'\\').count();
+                        if (trailing_bs / 2).is_multiple_of(2) {
+                            let frame = frames.last_mut().unwrap();
+                            frame.state = QuoteState::Outside;
+                            frame.dq_escaped = false;
+                            frame.quote_open_out_idx = None;
+                        }
+                        out.push_str("\\\"");
+                        i += ch_len + 1;
+                        continue;
+                    }
                     escaped = true;
                     out.push(ch);
                     i += ch_len;
@@ -897,6 +968,7 @@ where
                     frames.push(QuoteFrame {
                         state: QuoteState::Outside,
                         quote_open_out_idx: None,
+                        dq_escaped: false,
                         kind: FrameKind::CmdSubst { paren_depth: 0 },
                     });
                     out.push_str("$(");
@@ -912,6 +984,7 @@ where
                     frames.push(QuoteFrame {
                         state: QuoteState::Outside,
                         quote_open_out_idx: None,
+                        dq_escaped: false,
                         kind: FrameKind::ParamSubst {
                             in_double_quote: true,
                         },
@@ -926,7 +999,10 @@ where
                     frames.push(QuoteFrame {
                         state: QuoteState::Outside,
                         quote_open_out_idx: None,
-                        kind: FrameKind::Backtick,
+                        dq_escaped: false,
+                        kind: FrameKind::Backtick {
+                            in_double_quote: true,
+                        },
                     });
                     out.push(ch);
                     i += ch_len;
@@ -934,8 +1010,14 @@ where
                 }
                 if ch == '"' {
                     let frame = frames.last_mut().unwrap();
-                    frame.state = QuoteState::Outside;
-                    frame.quote_open_out_idx = None;
+                    #[cfg(not(windows))]
+                    let close_bare = !frame.dq_escaped;
+                    #[cfg(windows)]
+                    let close_bare = true;
+                    if close_bare {
+                        frame.state = QuoteState::Outside;
+                        frame.quote_open_out_idx = None;
+                    }
                 }
                 out.push(ch);
             }
@@ -976,15 +1058,15 @@ fn escape_for_dq_param_subst(s: &str, in_nested_double_quote: bool) -> String {
 }
 
 #[cfg(not(windows))]
-fn escape_for_backticks(s: &str, depth: usize) -> String {
-    if depth == 0 {
+fn escape_for_backticks(s: &str, levels: &[bool]) -> String {
+    if levels.is_empty() {
         return s.to_string();
     }
     let mut cur = s.to_string();
-    for _ in 0..depth {
+    for &in_double_quote in levels {
         let mut next = String::with_capacity(cur.len());
         for ch in cur.chars() {
-            if matches!(ch, '\\' | '`' | '$') {
+            if matches!(ch, '\\' | '`' | '$') || (in_double_quote && ch == '"') {
                 next.push('\\');
             }
             next.push(ch);
@@ -1853,6 +1935,10 @@ impl CommandRunner for PersistentShellRunner {
 
     fn is_sandboxed(&self) -> bool {
         self.inner.is_sandboxed()
+    }
+
+    fn current_cwd(&self) -> Option<PathBuf> {
+        Some(self.current_cwd())
     }
 
     fn writable_temp_dir(&self) -> Option<PathBuf> {
@@ -4103,6 +4189,40 @@ mod tests {
             &[]
         ));
         assert!(is_trackable_persistent_env("RUST_LOG", "debug", &[]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interpolate_shell_template_blocks_injection_in_double_quoted_backticks() {
+        let payload = r#"$(echo PWNED) `echo PWNED` "quote" 'apos' a\"b"#;
+        for template in [
+            r#"echo "`printf '%s' \"{{msg}}\"`""#,
+            r#"echo "`printf '%s' \"pre {{msg}} post\"`""#,
+            r#"echo "`printf '%s' \"a\\\"{{msg}}\"`""#,
+        ] {
+            let rendered = interpolate_shell_template(template, |k| {
+                (k == "msg").then(|| payload.to_string())
+            });
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&rendered)
+                .output()
+                .expect("run /bin/sh");
+            assert!(
+                out.status.success(),
+                "/bin/sh failed for `{rendered}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains(payload),
+                "expected literal payload `{payload}` in `{stdout:?}` (rendered `{rendered}`)"
+            );
+            assert!(
+                !stdout.contains("PWNED") || stdout.contains("$(echo PWNED)"),
+                "command substitution executed in `{rendered}`: `{stdout:?}`"
+            );
+        }
     }
 }
 

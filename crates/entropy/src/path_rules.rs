@@ -127,13 +127,7 @@ impl PathBoundaryRules {
             return false;
         }
         for root in roots {
-            if let Ok(rel) = path.strip_prefix(root) {
-                let rel_lossy = rel.to_string_lossy();
-                let rel_posix: std::borrow::Cow<'_, str> = if rel_lossy.contains('\\') {
-                    std::borrow::Cow::Owned(rel_lossy.replace('\\', "/"))
-                } else {
-                    rel_lossy
-                };
+            if let Some(rel_posix) = strip_prefix_posix_fs(path, root) {
                 for rule in &self.hidden_paths {
                     let norm_cow: std::borrow::Cow<'_, str> = if is_already_normalized_rule(rule) {
                         std::borrow::Cow::Borrowed(rule)
@@ -363,6 +357,108 @@ pub fn path_matches_rule(rel_posix: &str, rule: &str) -> bool {
     glob_match_ci(norm_rule, rel)
 }
 
+/// Strips `root` from `path` using filesystem-appropriate prefix comparison (case-insensitive on
+/// macOS/Windows, and treating macOS `/private/{tmp,var,etc}` and `/{tmp,var,etc}` as equivalent)
+/// and returns the resulting relative path with POSIX `/` separators.
+pub(crate) fn strip_prefix_posix_fs(path: &Path, root: &Path) -> Option<String> {
+    if let Ok(rel) = path.strip_prefix(root) {
+        let rel_lossy = rel.to_string_lossy();
+        return Some(if rel_lossy.contains('\\') {
+            rel_lossy.replace('\\', "/")
+        } else {
+            rel_lossy.into_owned()
+        });
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        if let Some(rel) = strip_prefix_components_ci(path, root) {
+            return Some(rel);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(alt_root) = macos_private_alias(root)
+                && let Some(rel) = strip_prefix_components_ci(path, &alt_root)
+            {
+                return Some(rel);
+            }
+            if let Some(alt_path) = macos_private_alias(path)
+                && let Some(rel) = strip_prefix_components_ci(&alt_path, root)
+            {
+                return Some(rel);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn strip_prefix_components_ci(path: &Path, root: &Path) -> Option<String> {
+    use std::path::Component;
+    let mut path_it = path.components();
+    for root_comp in root.components() {
+        let path_comp = path_it.next()?;
+        let eq = match (path_comp, root_comp) {
+            (Component::Normal(a), Component::Normal(b)) => a
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy()),
+            (Component::Prefix(a), Component::Prefix(b)) => a
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+            (a, b) => a == b,
+        };
+        if !eq {
+            return None;
+        }
+    }
+    let rel: PathBuf = path_it.collect();
+    let rel_lossy = rel.to_string_lossy();
+    Some(if rel_lossy.contains('\\') {
+        rel_lossy.replace('\\', "/")
+    } else {
+        rel_lossy.into_owned()
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_private_alias(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut comps = path.components();
+    if comps.next() != Some(Component::RootDir) {
+        return None;
+    }
+    let Component::Normal(first) = comps.next()? else {
+        return None;
+    };
+    let first_s = first.to_string_lossy();
+    if first_s.eq_ignore_ascii_case("private") {
+        let Component::Normal(second) = comps.next()? else {
+            return None;
+        };
+        let second_s = second.to_string_lossy();
+        if second_s.eq_ignore_ascii_case("tmp")
+            || second_s.eq_ignore_ascii_case("var")
+            || second_s.eq_ignore_ascii_case("etc")
+        {
+            let mut out = PathBuf::from("/");
+            out.push(second);
+            out.extend(comps);
+            return Some(out);
+        }
+        return None;
+    }
+    if first_s.eq_ignore_ascii_case("tmp")
+        || first_s.eq_ignore_ascii_case("var")
+        || first_s.eq_ignore_ascii_case("etc")
+    {
+        let mut out = PathBuf::from("/private");
+        out.push(first);
+        out.extend(comps);
+        return Some(out);
+    }
+    None
+}
+
 fn matching_rule_for_roots<'a, P: AsRef<Path>>(
     path: &Path,
     roots: &[P],
@@ -372,13 +468,7 @@ fn matching_rule_for_roots<'a, P: AsRef<Path>>(
         return None;
     }
     for root in roots {
-        if let Ok(rel) = path.strip_prefix(root.as_ref()) {
-            let rel_lossy = rel.to_string_lossy();
-            let rel_posix: std::borrow::Cow<'_, str> = if rel_lossy.contains('\\') {
-                std::borrow::Cow::Owned(rel_lossy.replace('\\', "/"))
-            } else {
-                rel_lossy
-            };
+        if let Some(rel_posix) = strip_prefix_posix_fs(path, root.as_ref()) {
             for rule in rules {
                 if path_matches_rule(&rel_posix, rule) {
                     return Some(rule.as_str());
@@ -632,5 +722,36 @@ mod tests {
             !rules.is_hidden_dir(&root.join("nested/secrets"), roots),
             "root-anchored `secrets/**` must not prune `nested/secrets`"
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn path_rules_strip_prefix_handles_case_and_macos_private_aliases() {
+        let root = PathBuf::from("/Users/Alice/Proj");
+        let rules = PathBoundaryRules::new(vec!["secrets/".into()], vec!["tests/".into()]);
+        let roots = std::slice::from_ref(&root);
+        assert_eq!(
+            rules.matching_hidden_rule(Path::new("/users/alice/proj/secrets/key.pem"), roots),
+            Some("secrets/")
+        );
+        assert_eq!(
+            rules.matching_write_protected_rule(
+                Path::new("/USERS/ALICE/PROJ/tests/unit.rs"),
+                roots
+            ),
+            Some("tests/")
+        );
+        assert!(rules.is_hidden_dir(Path::new("/users/alice/proj/secrets"), roots));
+
+        #[cfg(target_os = "macos")]
+        {
+            let tmp_root = PathBuf::from("/private/tmp/ws");
+            let tmp_roots = std::slice::from_ref(&tmp_root);
+            assert_eq!(
+                rules.matching_hidden_rule(Path::new("/tmp/ws/secrets/token"), tmp_roots),
+                Some("secrets/")
+            );
+            assert!(rules.is_hidden_dir(Path::new("/tmp/ws/secrets"), tmp_roots));
+        }
     }
 }

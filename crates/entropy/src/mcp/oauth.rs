@@ -1954,6 +1954,8 @@ async fn write_http_html(
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn spawn_and_reap_browser(mut cmd: std::process::Command) {
+    cmd.env_remove("OSC7577_TOKEN");
+    crate::secrets::strip_provider_env(&mut cmd, &[]);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

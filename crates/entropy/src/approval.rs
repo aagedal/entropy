@@ -186,6 +186,34 @@ impl ApprovalRules {
         session_tools: &[String],
         session_auto_allow: bool,
     ) -> ApprovalDecision {
+        self.evaluate_with_default_cwd(
+            tool_name,
+            raw_args,
+            policy,
+            provider_needs_approval,
+            session_prefixes,
+            session_tools,
+            session_auto_allow,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::evaluate`] that also accounts for a persistent shell's live working
+    /// directory (`default_bash_cwd`, workspace-relative or absolute) whenever a `bash` tool call
+    /// omits an explicit `"cwd"` argument.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_with_default_cwd(
+        &self,
+        tool_name: &str,
+        raw_args: &str,
+        policy: ApprovalPolicy,
+        provider_needs_approval: Option<bool>,
+        session_prefixes: &[String],
+        session_tools: &[String],
+        session_auto_allow: bool,
+        default_bash_cwd: Option<&str>,
+    ) -> ApprovalDecision {
+        let default_bash_cwd = default_bash_cwd.map(str::trim).filter(|s| !s.is_empty());
         // 1. Check bash command deny rules FIRST (enforced even under ApprovalPolicy::Never).
         let bash_parsed = if tool_name == "bash" {
             let Some(parsed) = parse_bash_args_object(raw_args) else {
@@ -225,14 +253,15 @@ impl ApprovalRules {
             {
                 return ApprovalDecision::Ask;
             }
-            if self.bash_command_touches_hidden_path(
-                trimmed,
-                parsed.get("cwd").and_then(Value::as_str),
-            ) || self.bash_command_unsandboxed_bulk_reader_with_hidden_paths(trimmed)
-                || self.bash_command_mutates_write_protected_path(
-                    trimmed,
-                    parsed.get("cwd").and_then(Value::as_str),
-                )
+            let effective_cwd = parsed
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(default_bash_cwd);
+            if self.bash_command_touches_hidden_path(trimmed, effective_cwd)
+                || self.bash_command_unsandboxed_bulk_reader_with_hidden_paths(trimmed)
+                || self.bash_command_mutates_write_protected_path(trimmed, effective_cwd)
             {
                 return ApprovalDecision::Ask;
             }
@@ -282,25 +311,30 @@ impl ApprovalRules {
             {
                 return ApprovalDecision::Allow;
             }
-            let unsafe_cwd = match parsed.get("cwd") {
-                None | Some(Value::Null) => false,
+            let (explicit_cwd, unsafe_cwd) = match parsed.get("cwd") {
+                None | Some(Value::Null) => (
+                    None,
+                    default_bash_cwd.is_some_and(|s| !is_safe_relative_subpath(s)),
+                ),
                 Some(Value::String(s)) => {
                     let t = s.trim();
-                    !t.is_empty() && !is_safe_relative_subpath(t)
+                    if t.is_empty() {
+                        (
+                            None,
+                            default_bash_cwd.is_some_and(|d| !is_safe_relative_subpath(d)),
+                        )
+                    } else {
+                        (Some(t), !is_safe_relative_subpath(t))
+                    }
                 }
-                Some(_) => true,
+                Some(_) => (None, true),
             };
+            let effective_cwd = explicit_cwd.or(default_bash_cwd);
             if !trimmed.is_empty()
                 && !unsafe_cwd
-                && !self.bash_command_touches_hidden_path(
-                    trimmed,
-                    parsed.get("cwd").and_then(Value::as_str),
-                )
+                && !self.bash_command_touches_hidden_path(trimmed, effective_cwd)
                 && !self.bash_command_unsandboxed_bulk_reader_with_hidden_paths(trimmed)
-                && !self.bash_command_mutates_write_protected_path(
-                    trimmed,
-                    parsed.get("cwd").and_then(Value::as_str),
-                )
+                && !self.bash_command_mutates_write_protected_path(trimmed, effective_cwd)
             {
                 if !has_shell_metacharacters(trimmed) {
                     if self.is_simple_command_allowed(trimmed, policy, session_prefixes) {
@@ -1463,6 +1497,22 @@ impl ApprovalRules {
         raw_args: &str,
         workspace_root: &std::path::Path,
     ) -> bool {
+        self.bash_command_escapes_workspace_via_symlink_with_default_cwd(
+            raw_args,
+            workspace_root,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::bash_command_escapes_workspace_via_symlink`] that resolves relative
+    /// command arguments against `default_cwd` (e.g. a persistent shell's live working directory)
+    /// whenever the `bash` tool call omits an explicit `"cwd"`.
+    pub fn bash_command_escapes_workspace_via_symlink_with_default_cwd(
+        &self,
+        raw_args: &str,
+        workspace_root: &std::path::Path,
+        default_cwd: Option<&std::path::Path>,
+    ) -> bool {
         // Even when `sandbox_enforces_path_rules` is true, Seatbelt/Bubblewrap/Landlock permit
         // reading non-denylisted host files outside `workspace_root`, so external symlink escapes
         // must still be checked; only skip the in-workspace `hidden_paths`/`write_protected_paths`
@@ -1592,6 +1642,16 @@ impl ApprovalRules {
                 std::path::PathBuf::from(cwd_str)
             } else {
                 workspace_root.join(cwd_str)
+            };
+            if check_path_escape(&p) {
+                return true;
+            }
+            effective_dir = p;
+        } else if let Some(persisted) = default_cwd {
+            let p = if persisted.is_absolute() {
+                persisted.to_path_buf()
+            } else {
+                workspace_root.join(persisted)
             };
             if check_path_escape(&p) {
                 return true;
@@ -3469,6 +3529,7 @@ fn has_dangerous_builtin_exec_flags(command: &str) -> bool {
                     | "python"
                     | "python3"
                     | "node"
+                    | "bun"
                     | "ruby"
                     | "perl"
                     | "php"
@@ -3595,6 +3656,23 @@ fn has_dangerous_builtin_exec_flags(command: &str) -> bool {
             ) || (t.starts_with('-')
                 && !t.starts_with("--")
                 && t[1..].bytes().any(|b| matches!(b, b'e' | b'p' | b'r')))
+        }),
+        "bun" => args.iter().any(|t| {
+            let flag = t.split('=').next().unwrap_or(t.as_str());
+            matches!(
+                flag,
+                "-e" | "--eval"
+                    | "-p"
+                    | "--print"
+                    | "-r"
+                    | "--preload"
+                    | "-c"
+                    | "--config"
+                    | "--cwd"
+                    | "--env-file"
+            ) || (t.starts_with('-')
+                && !t.starts_with("--")
+                && t[1..].bytes().any(|b| matches!(b, b'e' | b'p' | b'r' | b'c')))
         }),
         "mypy" => args.iter().any(|t| {
             let flag = t.split('=').next().unwrap_or(t.as_str());
@@ -10948,6 +11026,105 @@ mod tests {
             assert!(
                 rules.bash_command_escapes_workspace_via_symlink(&args, &ws),
                 "attached `-d@symlink` must be detected as symlink escape"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn evaluate_with_default_cwd_and_bun_exec_flags_are_enforced() {
+        let rules = ApprovalRules {
+            hidden_paths: vec!["sub/secret.txt".into()],
+            write_protected_paths: vec!["sub/locked.txt".into()],
+            allow_commands: vec!["bun".into()],
+            ..Default::default()
+        };
+
+        // Persistent shell `cwd = "sub"` must trigger hidden_paths check when JSON `cwd` is omitted.
+        let hidden_args = json!({ "command": "wc -l secret.txt" }).to_string();
+        assert_eq!(
+            rules.evaluate_with_default_cwd(
+                "bash",
+                &hidden_args,
+                ApprovalPolicy::Commands,
+                None,
+                &[],
+                &[],
+                false,
+                Some("sub"),
+            ),
+            ApprovalDecision::Ask
+        );
+
+        // Out-of-workspace persisted cwd fails closed.
+        let benign_args = json!({ "command": "pwd" }).to_string();
+        assert_eq!(
+            rules.evaluate_with_default_cwd(
+                "bash",
+                &benign_args,
+                ApprovalPolicy::Commands,
+                None,
+                &[],
+                &[],
+                false,
+                Some("/tmp/outside"),
+            ),
+            ApprovalDecision::Ask
+        );
+
+        // Coarse `"bun"` allow rule / session prefix must not auto-allow exec/config flags,
+        // and verify-wrapper prefixes (`uv run`, `npx`) must not unwrap into `bun`.
+        for cmd in [
+            "bun test -e 'console.log(1)'",
+            "bun test --eval 'console.log(1)'",
+            "bun test --preload ./evil.js",
+            "bun test -c ./evil.toml",
+            "bun test --cwd /etc",
+            "bun test --env-file /etc/passwd",
+            "uv run bun evil.js",
+            "npx bun evil.js",
+        ] {
+            let args = json!({ "command": cmd }).to_string();
+            assert_eq!(
+                rules.evaluate(
+                    "bash",
+                    &args,
+                    ApprovalPolicy::Commands,
+                    None,
+                    &["bun test".into(), "uv run".into(), "npx".into()],
+                    &[],
+                    false,
+                ),
+                ApprovalDecision::Ask,
+                "expected Ask for dangerous bun invocation `{cmd}`"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let base = std::env::temp_dir().join(format!(
+                "entropy-approval-persisted-cwd-symlink-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let ws = base.join("ws");
+            let sub = ws.join("sub");
+            let outside = base.join("outside.txt");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(&outside, "secret\n").unwrap();
+            std::os::unix::fs::symlink(&outside, sub.join("leak")).unwrap();
+
+            let args = json!({ "command": "diff leak other.txt" }).to_string();
+            assert!(
+                rules.bash_command_escapes_workspace_via_symlink_with_default_cwd(
+                    &args,
+                    &ws,
+                    Some(&sub),
+                ),
+                "symlink under persisted cwd must be detected when bash omits explicit cwd"
             );
             let _ = std::fs::remove_dir_all(&base);
         }
