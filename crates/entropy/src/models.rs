@@ -168,6 +168,38 @@ impl ReasoningSummary {
     }
 }
 
+/// Output verbosity preference (maps to OpenAI Responses `text.verbosity` and headless `-p` output).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TextVerbosity {
+    #[default]
+    Auto,
+    Low,
+    Medium,
+    High,
+}
+
+impl TextVerbosity {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(Self::Auto),
+            "low" | "concise" | "short" | "quiet" => Some(Self::Low),
+            "medium" | "normal" | "med" => Some(Self::Medium),
+            "high" | "verbose" | "detailed" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    pub fn config_value(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
 /// Optional idle prompt-cache warming mode for cloud profiles with ephemeral TTL caches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

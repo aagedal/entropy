@@ -99,9 +99,10 @@ pub use engine::{
 pub use events::{DEFAULT_EVENT_LOG_CAPACITY, EventLog, SequencedEvent};
 pub use explain::{CommandExplanation, CommandRisk, explain_shell_command};
 pub use git::{
-    CommitResult, EphemeralWorktree, GitSummary, PrDraft, PullRequestInfo, PushResult, ReviewDiff,
-    ReviewTarget, SessionWorktreeInfo, WorktreeChanges, create_or_attach_session_worktree,
-    create_or_attach_session_worktree_with_rules,
+    CommitResult, EphemeralWorktree, GitSummary, GitWorktreeEntry, PrDraft, PullRequestInfo,
+    PushResult, ReviewDiff, ReviewTarget, SessionWorktreeInfo, WorktreeChanges,
+    create_or_attach_session_worktree, create_or_attach_session_worktree_with_rules,
+    list_git_worktrees, parse_git_worktree_porcelain,
 };
 pub use hooks::{
     HookConfig, HookEvent, HookRunner, PreToolHookOutcome, StopHookOutcome, UserPromptHookOutcome,
@@ -138,7 +139,8 @@ pub use mentions::{
 };
 pub use models::{
     BUILTIN_PROVIDERS, CacheWarmingMode, ModelInfo, ModelLoadStatus, ModelPricing, ProviderPreset,
-    ReasoningEffort, ReasoningSummary, RequestOverrides, WireProtocol, completions_url,
+    ReasoningEffort, ReasoningSummary, RequestOverrides, TextVerbosity, WireProtocol,
+    completions_url,
     default_stream_idle_timeout, endpoint_url, estimate_cost_usd, estimate_model_pricing,
     fetch_models, find_provider_by_url, find_provider_preset, format_usd, infer_context_window,
     is_local_url, normalize_base_url, suggest_profile_name_from_url,
@@ -180,11 +182,12 @@ pub use subagent::{
 };
 pub use wire::{
     CacheHint, DEFAULT_STREAM_IDLE_TIMEOUT, MAIN_CACHE_SLOT, MIN_ANSWER_HEADROOM_TOKENS,
-    RepetitionAbort, RepetitionChannel, RepetitionDetector, RepetitionKind, SUBAGENT_CACHE_SLOT,
-    StreamOptions, StreamRepetitionGuard, answer_headroom_tokens, apply_cache_hints,
-    cached_local_thinking_levels, clear_endpoint_capability_caches, compute_thinking_budget,
-    find_tool_parameters_schema, http_client, is_context_overflow_error,
-    parse_llama_props_thinking_levels, repair_tool_arguments, repair_tool_arguments_with_schema,
+    RateLimitSnapshot, RepetitionAbort, RepetitionChannel, RepetitionDetector, RepetitionKind,
+    SUBAGENT_CACHE_SLOT, StreamOptions, StreamRepetitionGuard, answer_headroom_tokens,
+    apply_cache_hints, cached_local_thinking_levels, clear_endpoint_capability_caches,
+    compute_thinking_budget, find_tool_parameters_schema, http_client, is_context_overflow_error,
+    latest_endpoint_rate_limit, parse_llama_props_thinking_levels, parse_rate_limit_headers,
+    record_endpoint_rate_limit, repair_tool_arguments, repair_tool_arguments_with_schema,
     stream_chat_with_cache, visible_stream_prefix, warm_prompt_cache,
 };
 pub use tools::{

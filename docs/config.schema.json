@@ -55,6 +55,11 @@
       "enum": ["auto", "concise", "detailed", "none"],
       "description": "Reasoning summary verbosity for OpenAI Responses API."
     },
+    "verbosity": {
+      "type": "string",
+      "enum": ["auto", "low", "medium", "high"],
+      "description": "Output verbosity preference (OpenAI Responses text.verbosity and headless -p output)."
+    },
     "cache_warming": {
       "type": "string",
       "enum": ["off", "idle"],
@@ -313,6 +318,10 @@
           "reasoning_summary": {
             "type": "string",
             "enum": ["auto", "concise", "detailed", "none"]
+          },
+          "verbosity": {
+            "type": "string",
+            "enum": ["auto", "low", "medium", "high"]
           },
           "cache_warming": { "type": "string", "enum": ["off", "idle"] },
           "stream_idle_timeout_secs": { "type": "integer", "minimum": 0 },
