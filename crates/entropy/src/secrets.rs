@@ -732,7 +732,9 @@ impl StreamingSecretMasker {
             cursor = emit_end;
         }
         if cursor > 0 {
-            self.pending.drain(..cursor);
+            let remainder = self.pending[cursor..].to_string();
+            self.pending.zeroize();
+            self.pending = remainder;
         }
         out
     }

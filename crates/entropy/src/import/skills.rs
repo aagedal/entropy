@@ -1648,18 +1648,42 @@ fn validate_tar_verbose_listing(listing: &str) -> anyhow::Result<()> {
         let cols: Vec<&str> = line.split_whitespace().collect();
         // GNU tar: `<mode> <owner/group> <size> <YYYY-MM-DD> <HH:MM> <path>`
         // BSD tar: `<mode> <links> <owner> <group> <size> <Mon> <DD> <HH:MM|YYYY> <path>`
+        let is_gnu_iso_date = |s: &str| {
+            let b = s.as_bytes();
+            b.len() == 10
+                && b[0..4].iter().all(u8::is_ascii_digit)
+                && b[4] == b'-'
+                && b[5..7].iter().all(u8::is_ascii_digit)
+                && b[7] == b'-'
+                && b[8..10].iter().all(u8::is_ascii_digit)
+        };
+        let is_gnu_time = |s: &str| {
+            let mut parts = s.split(':');
+            match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some(h), Some(m), sec, None) => {
+                    h.len() == 2
+                        && h.bytes().all(|b| b.is_ascii_digit())
+                        && m.len() == 2
+                        && m.bytes().all(|b| b.is_ascii_digit())
+                        && sec.is_none_or(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit()))
+                }
+                _ => false,
+            }
+        };
         let parsed_size = if cols.len() >= 6
+            && cols[1].contains('/')
             && cols[2].bytes().all(|b| b.is_ascii_digit())
-            && cols[3].contains('-')
+            && is_gnu_iso_date(cols[3])
+            && is_gnu_time(cols[4])
         {
             cols[2].parse::<u64>().ok()
-        } else if cols.len() >= 9 && cols[4].bytes().all(|b| b.is_ascii_digit()) {
+        } else if cols.len() >= 9
+            && cols[1].bytes().all(|b| b.is_ascii_digit())
+            && cols[4].bytes().all(|b| b.is_ascii_digit())
+        {
             cols[4].parse::<u64>().ok()
         } else {
-            // Fallback: pick the last purely numeric column before date/path in columns 2..=5.
-            (2..cols.len().min(6))
-                .rev()
-                .find_map(|idx| cols[idx].parse::<u64>().ok())
+            None
         };
         let Some(size) = parsed_size else {
             bail!("GitHub archive verbose listing had unparseable entry size");
@@ -4219,6 +4243,19 @@ mod tests {
         let bomb_entry =
             "-rw-r--r-- root/root 200000000 2025-01-01 00:00 repo-main/bomb.bin\n";
         assert!(validate_tar_verbose_listing(bomb_entry).is_err());
+
+        // BSD tar entry with numeric UID and hyphenated group name must not misparse UID as size.
+        let bsd_hyphen_group_bomb =
+            "-rw-r--r--  0 0      a-b   200000000 Jan  1  1970 repo-main/bomb.bin\n";
+        assert!(
+            validate_tar_verbose_listing(bsd_hyphen_group_bomb).is_err(),
+            "BSD tar entry with numeric UID and hyphenated group must still reject size bomb"
+        );
+        let bsd_hyphen_group_ok =
+            "-rw-r--r--  0 501    staff-ops   2048 Jan  1  2025 repo-main/SKILL.md\n";
+        assert!(validate_tar_verbose_listing(bsd_hyphen_group_ok).is_ok());
+        // Unrecognized listing layout must fail closed instead of guessing a column.
+        assert!(validate_tar_verbose_listing("-rw-r--r-- bogus 123\n").is_err());
 
         // Relative two-segment paths inside `workspace_root` must not be misclassified as GitHub.
         let ws = std::env::temp_dir().join(format!(
