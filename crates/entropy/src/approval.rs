@@ -1573,19 +1573,16 @@ impl ApprovalRules {
             // when `workspace_root` itself traverses a symlink such as `/tmp` -> `/private/tmp`)
             // and `probe`.
             if !saw_symlink
-                && let Some((base, rel)) = probe
-                    .strip_prefix(workspace_root)
-                    .ok()
-                    .map(|rel| (workspace_root, rel))
-                    .or_else(|| {
-                        probe
-                            .strip_prefix(&canon_root)
-                            .ok()
-                            .map(|rel| (canon_root.as_path(), rel))
-                    })
+                && let Some((base, rel)) =
+                    crate::path_rules::strip_prefix_posix_fs(&probe, &canon_root)
+                        .map(|rel| (canon_root.as_path(), rel))
+                        .or_else(|| {
+                            crate::path_rules::strip_prefix_posix_fs(&probe, workspace_root)
+                                .map(|rel| (workspace_root, rel))
+                        })
             {
                 let mut cur = base.to_path_buf();
-                for comp in rel.components() {
+                for comp in std::path::Path::new(&rel).components() {
                     cur.push(comp);
                     if std::fs::symlink_metadata(&cur)
                         .is_ok_and(|m| m.file_type().is_symlink())
@@ -1801,6 +1798,31 @@ fn bash_command_escapes_workspace_via_symlink_depth(
         }
         if is_dir_change {
             if let Some(target) = extract_cd_or_pushd_target(orig_tokens) {
+                if target.contains('{') && target.contains('}') {
+                    match expand_brace_candidates(target, 64, 4) {
+                        None => return true,
+                        Some(expanded) => {
+                            for cand in &expanded {
+                                if cand.is_empty() {
+                                    continue;
+                                }
+                                let cand_dir = if std::path::Path::new(cand).is_absolute() {
+                                    std::path::PathBuf::from(cand)
+                                } else {
+                                    seg_dir.join(cand)
+                                };
+                                if check_path_escape(&cand_dir) {
+                                    return true;
+                                }
+                            }
+                            if expanded.len() > 1 {
+                                // Multi-branch brace expansion on `cd`/`pushd` leaves the
+                                // resulting directory ambiguous across shells; fail closed.
+                                return true;
+                            }
+                        }
+                    }
+                }
                 let next_dir = if std::path::Path::new(target).is_absolute() {
                     std::path::PathBuf::from(target)
                 } else {
@@ -4996,6 +5018,12 @@ enum CaseScanState {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+struct CaseFrame {
+    state: CaseScanState,
+    base_paren_depth: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ScanParenResult {
     Closed(usize),
     Unclosed,
@@ -5102,6 +5130,8 @@ struct ConsumedHeredoc {
     body_end: usize,
     quoted: bool,
     owner_is_shell: bool,
+    pipeline_continues: bool,
+    pipeline_group_depth: usize,
 }
 
 /// Advances past any pending heredoc bodies immediately after consuming a newline at `pos`,
@@ -5148,6 +5178,8 @@ fn consume_heredoc_bodies(
                 body_end,
                 quoted: hd.quoted,
                 owner_is_shell: hd.owner_is_shell,
+                pipeline_continues: hd.in_pipeline,
+                pipeline_group_depth: hd.pipeline_group_depth,
             });
         }
     }
@@ -5460,28 +5492,33 @@ fn scan_dollar_paren_end(input: &str, inner_start: usize, depth: usize) -> ScanP
     let mut inner_dq = false;
     let mut inner_esc = false;
     let mut at_cmd_pos = true;
+    let mut at_word_start = true;
     let mut word_start: Option<usize> = None;
-    let mut case_stack: Vec<CaseScanState> = Vec::new();
+    let mut case_stack: Vec<CaseFrame> = Vec::new();
     let mut pending_heredocs: Vec<ParsedHeredoc> = Vec::new();
 
     let flush_word = |end: usize,
+                      paren_depth: usize,
                       word_start: &mut Option<usize>,
                       at_cmd_pos: &mut bool,
-                      case_stack: &mut Vec<CaseScanState>| {
+                      case_stack: &mut Vec<CaseFrame>| {
         let Some(ws) = word_start.take() else {
             return;
         };
         let word = &bytes[ws..end];
         if *at_cmd_pos && word == b"case" {
-            case_stack.push(CaseScanState::ExpectIn);
+            case_stack.push(CaseFrame {
+                state: CaseScanState::ExpectIn,
+                base_paren_depth: paren_depth,
+            });
             *at_cmd_pos = false;
             return;
         }
         if let Some(top) = case_stack.last_mut() {
-            match *top {
+            match top.state {
                 CaseScanState::ExpectIn => {
                     if word == b"in" {
-                        *top = CaseScanState::InPattern;
+                        top.state = CaseScanState::InPattern;
                         *at_cmd_pos = true;
                         return;
                     }
@@ -5522,6 +5559,19 @@ fn scan_dollar_paren_end(input: &str, inner_start: usize, depth: usize) -> ScanP
         let cb = bytes[j];
         if inner_esc {
             inner_esc = false;
+            if !inner_dq {
+                if cb == b'\r' && j + 1 < len && bytes[j + 1] == b'\n' {
+                    // POSIX line continuation (`\<CRLF>`) is deleted before tokenization and
+                    // preserves `at_word_start`.
+                    j += 2;
+                    continue;
+                }
+                if cb == b'\n' {
+                    j += 1;
+                    continue;
+                }
+                at_word_start = false;
+            }
             j += 1;
             continue;
         }
@@ -5578,20 +5628,23 @@ fn scan_dollar_paren_end(input: &str, inner_start: usize, depth: usize) -> ScanP
             if word_start.is_none() {
                 word_start = Some(j);
             }
+            at_word_start = false;
             j += 1;
             continue;
         }
-        flush_word(j, &mut word_start, &mut at_cmd_pos, &mut case_stack);
+        flush_word(j, paren_depth, &mut word_start, &mut at_cmd_pos, &mut case_stack);
 
         if cb == b'$' && j + 1 < len && bytes[j + 1] == b'\'' {
             inner_ansi_sq = true;
             at_cmd_pos = false;
+            at_word_start = false;
             j += 2;
             continue;
         }
         if cb == b'$' && j + 1 < len && bytes[j + 1] == b'"' {
             inner_dq = true;
             at_cmd_pos = false;
+            at_word_start = false;
             j += 2;
             continue;
         }
@@ -5599,6 +5652,7 @@ fn scan_dollar_paren_end(input: &str, inner_start: usize, depth: usize) -> ScanP
             match scan_dollar_brace_end(input, j + 2, depth + 1, false, None) {
                 ScanParenResult::Closed(next_j) => {
                     at_cmd_pos = false;
+                    at_word_start = false;
                     j = next_j;
                     continue;
                 }
@@ -5609,6 +5663,7 @@ fn scan_dollar_paren_end(input: &str, inner_start: usize, depth: usize) -> ScanP
             match scan_dollar_paren_end(input, j + 2, depth + 1) {
                 ScanParenResult::Closed(next_j) => {
                     at_cmd_pos = false;
+                    at_word_start = false;
                     j = next_j;
                     continue;
                 }
@@ -5619,6 +5674,7 @@ fn scan_dollar_paren_end(input: &str, inner_start: usize, depth: usize) -> ScanP
             && let Some(next_j) = scan_backtick_end(bytes, j + 1)
         {
             at_cmd_pos = false;
+            at_word_start = false;
             j = next_j;
             continue;
         }
@@ -5628,6 +5684,7 @@ fn scan_dollar_paren_end(input: &str, inner_start: usize, depth: usize) -> ScanP
             && bytes[j + 2] == b'<'
         {
             at_cmd_pos = false;
+            at_word_start = false;
             j += 3;
             continue;
         }
@@ -5638,17 +5695,11 @@ fn scan_dollar_paren_end(input: &str, inner_start: usize, depth: usize) -> ScanP
         {
             pending_heredocs.push(hd);
             at_cmd_pos = false;
+            at_word_start = false;
             j = next_j;
             continue;
         }
-        if cb == b'#'
-            && (j == inner_start
-                || bytes[j - 1].is_ascii_whitespace()
-                || matches!(
-                    bytes[j - 1],
-                    b';' | b'|' | b'&' | b'\n' | b'\r' | b'(' | b'{'
-                ))
-        {
+        if cb == b'#' && at_word_start {
             while j < len && !matches!(bytes[j], b'\n' | b'\r') {
                 j += 1;
             }
@@ -5656,52 +5707,59 @@ fn scan_dollar_paren_end(input: &str, inner_start: usize, depth: usize) -> ScanP
         }
         match cb {
             b'\\' => {
+                // Keep `at_word_start` intact until the escaped byte is inspected so `\<newline>`
+                // line continuations preserve prior word-boundary state.
                 inner_esc = true;
                 at_cmd_pos = false;
             }
             b'\'' => {
                 inner_sq = true;
                 at_cmd_pos = false;
+                at_word_start = false;
             }
             b'"' => {
                 inner_dq = true;
                 at_cmd_pos = false;
+                at_word_start = false;
             }
             b'(' => {
                 paren_depth += 1;
-                if case_stack.last().copied() != Some(CaseScanState::InPattern) {
+                if case_stack.last().map(|f| f.state) != Some(CaseScanState::InPattern) {
                     at_cmd_pos = true;
                 }
+                at_word_start = true;
             }
             b')' => {
-                if case_stack.last().copied() == Some(CaseScanState::InPattern) {
-                    if paren_depth > 1 {
+                if let Some(top) = case_stack.last_mut()
+                    && top.state == CaseScanState::InPattern
+                    && paren_depth >= top.base_paren_depth
+                {
+                    if paren_depth > top.base_paren_depth {
                         paren_depth -= 1;
                     }
-                    if paren_depth == 1 {
-                        if let Some(top) = case_stack.last_mut() {
-                            *top = CaseScanState::InBody;
-                        }
+                    if paren_depth == top.base_paren_depth {
+                        top.state = CaseScanState::InBody;
                         at_cmd_pos = true;
                     }
                 } else {
                     paren_depth -= 1;
                 }
+                at_word_start = true;
             }
             b';' => {
-                if case_stack.last().copied() == Some(CaseScanState::InBody)
+                if let Some(top) = case_stack.last_mut()
+                    && top.state == CaseScanState::InBody
                     && j + 1 < len
                     && matches!(bytes[j + 1], b';' | b'&')
                 {
-                    if let Some(top) = case_stack.last_mut() {
-                        *top = CaseScanState::InPattern;
-                    }
+                    top.state = CaseScanState::InPattern;
                     j += 1;
                     if j + 1 < len && bytes[j] == b';' && bytes[j + 1] == b'&' {
                         j += 1;
                     }
                 }
                 at_cmd_pos = true;
+                at_word_start = true;
             }
             b'\n' | b'\r' => {
                 if !pending_heredocs.is_empty() {
@@ -5711,23 +5769,39 @@ fn scan_dollar_paren_end(input: &str, inner_start: usize, depth: usize) -> ScanP
                         j += 1;
                     }
                     j = consume_heredoc_bodies(bytes, j, &mut pending_heredocs, None);
-                    if case_stack.last().copied() != Some(CaseScanState::InPattern) {
+                    if case_stack.last().map(|f| f.state) != Some(CaseScanState::InPattern) {
                         at_cmd_pos = true;
                     }
+                    at_word_start = true;
                     continue;
                 }
-                if case_stack.last().copied() != Some(CaseScanState::InPattern) {
+                if case_stack.last().map(|f| f.state) != Some(CaseScanState::InPattern) {
                     at_cmd_pos = true;
                 }
+                at_word_start = true;
             }
-            b'|' | b'&' | b'{' | b'}' => {
-                if case_stack.last().copied() != Some(CaseScanState::InPattern) {
+            b'|' | b'&' => {
+                if case_stack.last().map(|f| f.state) != Some(CaseScanState::InPattern) {
                     at_cmd_pos = true;
                 }
+                at_word_start = true;
             }
-            _ if cb.is_ascii_whitespace() => {}
+            b'{' | b'}' => {
+                if case_stack.last().map(|f| f.state) != Some(CaseScanState::InPattern) {
+                    at_cmd_pos = true;
+                }
+                at_word_start = false;
+            }
+            b'<' | b'>' => {
+                at_cmd_pos = false;
+                at_word_start = true;
+            }
+            _ if cb.is_ascii_whitespace() => {
+                at_word_start = true;
+            }
             _ => {
                 at_cmd_pos = false;
+                at_word_start = false;
             }
         }
         j += 1;
@@ -5770,11 +5844,32 @@ fn split_shell_segments_into_inner(
     let mut ansi_escaped = false;
     let mut in_double = false;
     let mut escaped = false;
+    let mut at_word_start = true;
     let mut embedded: Vec<(String, bool)> = Vec::new();
     let mut pending_seg_embedded: Vec<String> = Vec::new();
     let mut pending_heredocs: Vec<ParsedHeredoc> = Vec::new();
+    // Heredoc bodies whose pipeline continued across the heredoc newline (`cat <<'EOF' |\n...\nEOF\nsh`),
+    // stored as `(body, pipeline_group_depth)` until the post-heredoc pipeline completes.
+    let mut pending_piped_heredocs: Vec<(String, usize)> = Vec::new();
     let mut seg_buf: Option<String> = None;
     let mut group_depth: usize = 0;
+
+    let emit_piped_heredocs_if_shell = |seg: Option<&str>,
+                                        group_depth: usize,
+                                        pending_piped: &mut Vec<(String, usize)>,
+                                        embedded: &mut Vec<(String, bool)>| {
+        if seg.is_some_and(segment_invokes_shell) {
+            let mut idx = 0;
+            while idx < pending_piped.len() {
+                if group_depth >= pending_piped[idx].1 {
+                    let (body, _) = pending_piped.remove(idx);
+                    embedded.push((body, true));
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+    };
 
     let push_slice = |slice: &str, out: &mut Vec<String>| {
         let trimmed = slice.trim();
@@ -5819,6 +5914,19 @@ fn split_shell_segments_into_inner(
         let b = bytes[i];
         if escaped {
             escaped = false;
+            if !in_double {
+                if b == b'\r' && i + 1 < len && bytes[i + 1] == b'\n' {
+                    // POSIX line continuation (`\<CRLF>`) is deleted before tokenization and
+                    // preserves `at_word_start`.
+                    i += 2;
+                    continue;
+                }
+                if b == b'\n' {
+                    i += 1;
+                    continue;
+                }
+                at_word_start = false;
+            }
             i += 1;
             continue;
         }
@@ -5862,6 +5970,7 @@ fn split_shell_segments_into_inner(
                     &mut pending_seg_embedded,
                     &mut embedded,
                 );
+                at_word_start = true;
                 i += 1;
                 seg_start = i;
                 continue;
@@ -5918,11 +6027,13 @@ fn split_shell_segments_into_inner(
 
         if b == b'$' && i + 1 < len && bytes[i + 1] == b'\'' {
             in_ansi_single = true;
+            at_word_start = false;
             i += 2;
             continue;
         }
         if b == b'$' && i + 1 < len && bytes[i + 1] == b'"' {
             in_double = true;
+            at_word_start = false;
             i += 2;
             continue;
         }
@@ -5935,6 +6046,7 @@ fn split_shell_segments_into_inner(
                 Some(&mut pending_seg_embedded),
             ) {
                 ScanParenResult::Closed(end_j) => {
+                    at_word_start = false;
                     i = end_j;
                     continue;
                 }
@@ -5954,6 +6066,7 @@ fn split_shell_segments_into_inner(
                     seg_buf
                         .get_or_insert_with(String::new)
                         .push_str(&input[seg_start..i]);
+                    at_word_start = false;
                     i = end_j;
                     seg_start = end_j;
                     continue;
@@ -5970,12 +6083,14 @@ fn split_shell_segments_into_inner(
         // current command segment so `shell_split_unquote_for_deny` can strip them cleanly instead
         // of tearing `2>&1 rm -rf /` or `&>|/dev/null sudo id` into bogus segments.
         if b == b'<' && i + 1 < len && bytes[i + 1] == b'&' {
+            at_word_start = false;
             i += 2;
             continue;
         }
         if b == b'>' && i + 1 < len {
             let next = bytes[i + 1];
             if next == b'&' || next == b'>' {
+                at_word_start = false;
                 i += if i + 2 < len && matches!(bytes[i + 2], b'|' | b'!') {
                     3
                 } else {
@@ -5984,11 +6099,13 @@ fn split_shell_segments_into_inner(
                 continue;
             }
             if next == b'|' || next == b'!' {
+                at_word_start = false;
                 i += 2;
                 continue;
             }
         }
         if b == b'&' && i + 1 < len && bytes[i + 1] == b'>' {
+            at_word_start = false;
             i += 2;
             if i < len && bytes[i] == b'>' {
                 i += 1;
@@ -6003,6 +6120,7 @@ fn split_shell_segments_into_inner(
         // heredoc, and track `<<` / `<<-` heredoc delimiters so quotes/metacharacters inside
         // heredoc bodies cannot desynchronize quote state and hide subsequent commands.
         if b == b'<' && i + 2 < len && bytes[i + 1] == b'<' && bytes[i + 2] == b'<' {
+            at_word_start = false;
             i += 3;
             continue;
         }
@@ -6013,23 +6131,15 @@ fn split_shell_segments_into_inner(
         {
             hd.owner_group_depth = group_depth;
             pending_heredocs.push(hd);
+            at_word_start = false;
             i = next_i;
             continue;
         }
 
-        // Unquoted `#` at a word boundary starts a shell comment until the next newline.
-        // Do NOT treat `#` immediately after `$(...)` or `` `...` `` as a comment: in POSIX
-        // shells `echo $()#; rm -rf /` and ``echo `true`#; rm -rf /`` keep `#` literal and still
-        // execute `rm -rf /`.
-        if b == b'#'
-            && ((i == 0 && seg_buf.is_none())
-                || (i > 0
-                    && (bytes[i - 1].is_ascii_whitespace()
-                        || matches!(
-                            bytes[i - 1],
-                            b';' | b'|' | b'&' | b'\n' | b'\r' | b'(' | b'{'
-                        ))))
-        {
+        // Unquoted `#` at a true word boundary starts a shell comment until the next newline.
+        // Using `at_word_start` ensures `{#`, `a\ #`, `a\\\n#`, `$()#`, `` `true`# ``, and `"x"#`
+        // keep `#` literal just like POSIX `sh`/`bash`/`zsh`.
+        if b == b'#' && at_word_start {
             let flushed = flush_segment(
                 seg_start,
                 i,
@@ -6039,13 +6149,17 @@ fn split_shell_segments_into_inner(
                 &mut embedded,
             );
             let seg = flushed.then(|| out.last().map(String::as_str)).flatten();
+            emit_piped_heredocs_if_shell(seg, group_depth, &mut pending_piped_heredocs, &mut embedded);
+            if flushed {
+                pending_piped_heredocs.retain(|(_, pipe_depth)| group_depth > *pipe_depth);
+            }
             for hd in &mut pending_heredocs {
                 if !hd.owner_finished {
                     if seg.is_some_and(segment_invokes_shell) {
                         hd.owner_is_shell = true;
                     }
                     hd.owner_finished = true;
-                } else if hd.in_pipeline {
+                } else if hd.in_pipeline && flushed {
                     if seg.is_some_and(segment_invokes_shell) {
                         hd.owner_is_shell = true;
                     }
@@ -6070,6 +6184,7 @@ fn split_shell_segments_into_inner(
             seg_buf
                 .get_or_insert_with(String::new)
                 .push_str(&input[seg_start..i]);
+            at_word_start = false;
             i = end_j;
             seg_start = end_j;
             continue;
@@ -6078,35 +6193,49 @@ fn split_shell_segments_into_inner(
         match b {
             b'\\' => {
                 if !windows_cmd {
+                    // Preserve `at_word_start` until the next byte is checked for `\<newline>`.
                     escaped = true;
+                } else {
+                    at_word_start = false;
                 }
                 i += 1;
             }
             b'\'' => {
                 in_single = true;
+                at_word_start = false;
                 i += 1;
             }
             b'"' => {
                 in_double = true;
+                at_word_start = false;
                 i += 1;
             }
             b'\n' | b'\r' => {
                 let flushed = flush_segment(
-                seg_start,
-                i,
-                &mut seg_buf,
-                out,
-                &mut pending_seg_embedded,
-                &mut embedded,
-            );
+                    seg_start,
+                    i,
+                    &mut seg_buf,
+                    out,
+                    &mut pending_seg_embedded,
+                    &mut embedded,
+                );
                 let seg = flushed.then(|| out.last().map(String::as_str)).flatten();
+                emit_piped_heredocs_if_shell(
+                    seg,
+                    group_depth,
+                    &mut pending_piped_heredocs,
+                    &mut embedded,
+                );
+                if flushed {
+                    pending_piped_heredocs.retain(|(_, pipe_depth)| group_depth > *pipe_depth);
+                }
                 for hd in &mut pending_heredocs {
                     if !hd.owner_finished {
                         if seg.is_some_and(segment_invokes_shell) {
                             hd.owner_is_shell = true;
                         }
                         hd.owner_finished = true;
-                    } else if hd.in_pipeline {
+                    } else if hd.in_pipeline && flushed {
                         if seg.is_some_and(segment_invokes_shell) {
                             hd.owner_is_shell = true;
                         }
@@ -6130,20 +6259,29 @@ fn split_shell_segments_into_inner(
                     for hd in bodies {
                         if hd.owner_is_shell || parent_is_shell {
                             embedded.push((input[hd.body_start..hd.body_end].to_string(), true));
-                        } else if !hd.quoted {
-                            let mut unquoted_subs = Vec::new();
-                            extract_unquoted_heredoc_substitutions(
-                                &input[hd.body_start..hd.body_end],
-                                depth,
-                                &mut unquoted_subs,
-                                depth_exceeded,
-                            );
-                            for sub in unquoted_subs {
-                                embedded.push((sub, false));
+                        } else {
+                            if !hd.quoted {
+                                let mut unquoted_subs = Vec::new();
+                                extract_unquoted_heredoc_substitutions(
+                                    &input[hd.body_start..hd.body_end],
+                                    depth,
+                                    &mut unquoted_subs,
+                                    depth_exceeded,
+                                );
+                                for sub in unquoted_subs {
+                                    embedded.push((sub, false));
+                                }
+                            }
+                            if hd.pipeline_continues {
+                                pending_piped_heredocs.push((
+                                    input[hd.body_start..hd.body_end].to_string(),
+                                    hd.pipeline_group_depth,
+                                ));
                             }
                         }
                     }
                 }
+                at_word_start = true;
                 seg_start = i;
             }
             b'{' => {
@@ -6162,14 +6300,20 @@ fn split_shell_segments_into_inner(
                     || matches!(bytes[i + 1], b';' | b'\n' | b'\r' | b'(' | b'{');
                 if prev_delim && next_delim {
                     let flushed = flush_segment(
-                seg_start,
-                i,
-                &mut seg_buf,
-                out,
-                &mut pending_seg_embedded,
-                &mut embedded,
-            );
+                        seg_start,
+                        i,
+                        &mut seg_buf,
+                        out,
+                        &mut pending_seg_embedded,
+                        &mut embedded,
+                    );
                     let seg = flushed.then(|| out.last().map(String::as_str)).flatten();
+                    emit_piped_heredocs_if_shell(
+                        seg,
+                        group_depth,
+                        &mut pending_piped_heredocs,
+                        &mut embedded,
+                    );
                     for hd in &mut pending_heredocs {
                         if !hd.owner_finished {
                             if seg.is_some_and(segment_invokes_shell) {
@@ -6181,9 +6325,11 @@ fn split_shell_segments_into_inner(
                         }
                     }
                     group_depth = group_depth.saturating_add(1);
+                    at_word_start = false;
                     i += 1;
                     seg_start = i;
                 } else {
+                    at_word_start = false;
                     i += 1;
                 }
             }
@@ -6199,15 +6345,22 @@ fn split_shell_segments_into_inner(
                     );
                 if prev_delim && next_delim {
                     let flushed = flush_segment(
-                seg_start,
-                i,
-                &mut seg_buf,
-                out,
-                &mut pending_seg_embedded,
-                &mut embedded,
-            );
+                        seg_start,
+                        i,
+                        &mut seg_buf,
+                        out,
+                        &mut pending_seg_embedded,
+                        &mut embedded,
+                    );
                     let seg = flushed.then(|| out.last().map(String::as_str)).flatten();
+                    emit_piped_heredocs_if_shell(
+                        seg,
+                        group_depth,
+                        &mut pending_piped_heredocs,
+                        &mut embedded,
+                    );
                     group_depth = group_depth.saturating_sub(1);
+                    pending_piped_heredocs.retain(|(_, pipe_depth)| group_depth >= *pipe_depth);
                     for hd in &mut pending_heredocs {
                         if !hd.owner_finished {
                             if seg.is_some_and(segment_invokes_shell) {
@@ -6222,22 +6375,30 @@ fn split_shell_segments_into_inner(
                             hd.can_pipe_from_group = true;
                         }
                     }
+                    at_word_start = false;
                     i += 1;
                     seg_start = i;
                 } else {
+                    at_word_start = false;
                     i += 1;
                 }
             }
             b'(' => {
                 let flushed = flush_segment(
-                seg_start,
-                i,
-                &mut seg_buf,
-                out,
-                &mut pending_seg_embedded,
-                &mut embedded,
-            );
+                    seg_start,
+                    i,
+                    &mut seg_buf,
+                    out,
+                    &mut pending_seg_embedded,
+                    &mut embedded,
+                );
                 let seg = flushed.then(|| out.last().map(String::as_str)).flatten();
+                emit_piped_heredocs_if_shell(
+                    seg,
+                    group_depth,
+                    &mut pending_piped_heredocs,
+                    &mut embedded,
+                );
                 for hd in &mut pending_heredocs {
                     if !hd.owner_finished {
                         if seg.is_some_and(segment_invokes_shell) {
@@ -6249,20 +6410,28 @@ fn split_shell_segments_into_inner(
                     }
                 }
                 group_depth = group_depth.saturating_add(1);
+                at_word_start = true;
                 i += 1;
                 seg_start = i;
             }
             b')' => {
                 let flushed = flush_segment(
-                seg_start,
-                i,
-                &mut seg_buf,
-                out,
-                &mut pending_seg_embedded,
-                &mut embedded,
-            );
+                    seg_start,
+                    i,
+                    &mut seg_buf,
+                    out,
+                    &mut pending_seg_embedded,
+                    &mut embedded,
+                );
                 let seg = flushed.then(|| out.last().map(String::as_str)).flatten();
+                emit_piped_heredocs_if_shell(
+                    seg,
+                    group_depth,
+                    &mut pending_piped_heredocs,
+                    &mut embedded,
+                );
                 group_depth = group_depth.saturating_sub(1);
+                pending_piped_heredocs.retain(|(_, pipe_depth)| group_depth >= *pipe_depth);
                 for hd in &mut pending_heredocs {
                     if !hd.owner_finished {
                         if seg.is_some_and(segment_invokes_shell) {
@@ -6277,18 +6446,19 @@ fn split_shell_segments_into_inner(
                         hd.can_pipe_from_group = true;
                     }
                 }
+                at_word_start = true;
                 i += 1;
                 seg_start = i;
             }
             b';' | b'|' | b'&' | b'`' => {
                 let flushed = flush_segment(
-                seg_start,
-                i,
-                &mut seg_buf,
-                out,
-                &mut pending_seg_embedded,
-                &mut embedded,
-            );
+                    seg_start,
+                    i,
+                    &mut seg_buf,
+                    out,
+                    &mut pending_seg_embedded,
+                    &mut embedded,
+                );
                 let seg = flushed.then(|| out.last().map(String::as_str)).flatten();
                 let is_single_pipe = (b == b'|'
                     && bytes.get(i + 1) != Some(&b'|')
@@ -6297,6 +6467,15 @@ fn split_shell_segments_into_inner(
                         && i > 0
                         && bytes[i - 1] == b'|'
                         && (i < 2 || bytes[i - 2] != b'|'));
+                emit_piped_heredocs_if_shell(
+                    seg,
+                    group_depth,
+                    &mut pending_piped_heredocs,
+                    &mut embedded,
+                );
+                if !is_single_pipe {
+                    pending_piped_heredocs.retain(|(_, pipe_depth)| group_depth > *pipe_depth);
+                }
                 for hd in &mut pending_heredocs {
                     if !hd.owner_finished {
                         if seg.is_some_and(segment_invokes_shell) {
@@ -6326,18 +6505,29 @@ fn split_shell_segments_into_inner(
                         hd.can_pipe_from_group = false;
                     }
                 }
+                at_word_start = true;
                 i += 1;
                 seg_start = i;
             }
-            _ => i += 1,
+            _ => {
+                at_word_start = b.is_ascii_whitespace() || matches!(b, b'<' | b'>');
+                i += 1;
+            }
         }
     }
-    flush_segment(
+    let flushed = flush_segment(
         seg_start,
         len,
         &mut seg_buf,
         out,
         &mut pending_seg_embedded,
+        &mut embedded,
+    );
+    let seg = flushed.then(|| out.last().map(String::as_str)).flatten();
+    emit_piped_heredocs_if_shell(
+        seg,
+        group_depth,
+        &mut pending_piped_heredocs,
         &mut embedded,
     );
     if in_single || in_ansi_single || in_double {
@@ -11627,5 +11817,111 @@ mod tests {
                 "version check with extra args `{blocked}` must require approval"
             );
         }
+    }
+
+    #[test]
+    fn shell_comment_word_start_multiline_piped_heredoc_and_subshell_case_do_not_bypass_deny() {
+        let rules = ApprovalRules::default();
+
+        // 1. `#` after `{`, escaped whitespace/operator, or line-continuation is NOT a comment in
+        // POSIX sh/bash/zsh and must not swallow trailing dangerous commands.
+        for cmd in [
+            "echo {#; rm -rf /",
+            "echo a\\ #; rm -rf /",
+            "echo a\\;#; rm -rf /",
+            "echo a\\\n#; rm -rf /",
+            "echo \"$(echo a\\ #; rm -rf /)\"",
+            "echo \"$(echo a\\ #)\"; rm -rf /",
+            "echo \"$(echo {#; rm -rf /)\"",
+            "echo \"$(echo {#)\"; rm -rf /",
+            // 2. Multiline piped quoted heredoc (`| \n ... \n EOF \n sh`) executes body in `sh`.
+            "cat <<'EOF' |\nrm -rf /\nEOF\nsh",
+            "cat <<'EOF' | # comment\nrm -rf /\nEOF\ncat |\nsh",
+            "cat <<'EOF' |\nrm -rf /\nEOF\n(sh)",
+            // 3. `case` inside a subshell inside double-quoted `$(...)` must not steal the
+            // subshell's paren depth and terminate `$(...)` prematurely.
+            "echo \"$( (case x in a) echo 1;; esac); rm -rf / )\"",
+            "echo \"$( (case x in (a) echo 1;; esac); rm -rf / )\"",
+        ] {
+            let args = json!({ "command": cmd }).to_string();
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &args, ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected hard Deny for `{cmd}`"
+            );
+        }
+
+        // Genuine comment at word start after unescaped space still suppresses commented text.
+        let safe_comment = json!({ "command": "echo ok # rm -rf /" }).to_string();
+        assert_eq!(
+            rules.evaluate("bash", &safe_comment, ApprovalPolicy::Commands, None, &[], &[], false),
+            ApprovalDecision::Allow
+        );
+
+        // Quoted heredoc piped only to non-shell `cat` followed on the next line by unrelated `sh`
+        // must NOT treat the heredoc body as shell input.
+        let non_shell_pipe =
+            json!({ "command": "cat <<'EOF' |\nrm -rf /\nEOF\ncat\necho done" }).to_string();
+        assert!(
+            !matches!(
+                rules.evaluate("bash", &non_shell_pipe, ApprovalPolicy::Never, None, &[], &[], false),
+                ApprovalDecision::Deny { .. }
+            ),
+            "quoted heredoc piped only to cat must not falsely trigger shell-input deny"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_detects_cd_brace_expansion_and_non_canonical_parent_aliases() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-symlink-brace-alias-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(ws.join("safe")).unwrap();
+        std::fs::write(outside.join("secret.txt"), "topsecret").unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("link_dir")).unwrap();
+
+        let canon_ws = std::fs::canonicalize(&ws).unwrap();
+        let rules = ApprovalRules::default();
+
+        // 1. Brace-expanded `cd` / `pushd` target must not bypass symlink-escape detection.
+        for cmd in [
+            "cd {link_dir,safe} && cat secret.txt",
+            "pushd {link_dir,safe} && cat secret.txt",
+        ] {
+            let args = json!({ "command": cmd }).to_string();
+            assert!(
+                rules.bash_command_escapes_workspace_via_symlink(&args, &canon_ws),
+                "expected symlink escape detection for `{cmd}`"
+            );
+        }
+
+        // 2. Regular file accessed through a symlinked directory using a non-canonical workspace
+        // prefix (e.g. `/tmp/...` on macOS when `workspace_root` is `/private/tmp/...`, or
+        // differing ASCII case on macOS) must still detect the intermediate symlink.
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(rel_after_private) = canon_ws.to_str().and_then(|s| s.strip_prefix("/private")) {
+                let alias_target = format!("{rel_after_private}/link_dir/secret.txt");
+                let args = json!({ "command": format!("cat {alias_target}") }).to_string();
+                assert!(
+                    rules.bash_command_escapes_workspace_via_symlink(&args, &canon_ws),
+                    "expected symlink escape detection via /tmp alias `{alias_target}`"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -238,7 +238,10 @@ fn tokenize_segment_quote_aware(seg: &str) -> Vec<(String, bool)> {
                 cur_quoted = false;
                 has_token = false;
             }
-            if i + 1 < bytes.len() && matches!(bytes[i + 1], b'>' | b'|' | b'&') {
+            if i + 2 < bytes.len() && bytes[i + 1] == b'>' && bytes[i + 2] == b'|' {
+                op.push_str(">>|");
+                i += 3;
+            } else if i + 1 < bytes.len() && matches!(bytes[i + 1], b'>' | b'|' | b'&') {
                 op.push('>');
                 op.push(bytes[i + 1] as char);
                 i += 2;
@@ -593,7 +596,9 @@ fn parse_output_redirect(tok: &str) -> Option<(&'static str, Option<&str>, bool)
     } else {
         tok.trim_start_matches(|c: char| c.is_ascii_digit())
     };
-    if let Some(after) = rest.strip_prefix(">>") {
+    if let Some(after) = rest.strip_prefix(">>|") {
+        Some(("appending to", (!after.is_empty()).then_some(after), false))
+    } else if let Some(after) = rest.strip_prefix(">>") {
         Some(("appending to", (!after.is_empty()).then_some(after), false))
     } else if let Some(after) = rest.strip_prefix(">|") {
         Some(("overwriting", (!after.is_empty()).then_some(after), false))
@@ -1057,6 +1062,9 @@ mod tests {
             "echo pwn >&/etc/crontab",
             "echo pwn >| /etc/crontab",
             "echo pwn >|/etc/crontab",
+            "echo pwn >>| /etc/crontab",
+            "echo pwn >>|/etc/crontab",
+            "echo pwn 2>>| /etc/crontab",
             "echo pwn >/etc/crontab 2>/dev/null",
         ] {
             let exp = explain_shell_command(redir);
@@ -1064,6 +1072,11 @@ mod tests {
             assert!(
                 exp.summary.contains("/etc/crontab"),
                 "expected /etc/crontab in summary for `{redir}`: {}",
+                exp.summary
+            );
+            assert!(
+                !exp.summary.contains("appending to '|'"),
+                "redirect operator `>>|` must not swallow `|` as target for `{redir}`: {}",
                 exp.summary
             );
         }
