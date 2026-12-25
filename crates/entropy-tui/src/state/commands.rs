@@ -287,7 +287,7 @@ impl AppState {
         } else {
             next_sandbox
         };
-        if self.cli_overrides.sandbox.is_some() || sandbox_applied.is_enabled() {
+        if self.cli_overrides.sandbox.is_some() {
             merged.sandbox = Some(sandbox_applied.config_value().to_string());
         }
 
@@ -336,15 +336,23 @@ impl AppState {
             false,
         );
 
-        let next_minimal_context = (self.cli_overrides.minimal_context
-            || merged.effective_minimal_context_for_active_profile(self.connection.profile.as_deref()))
-            && self.capabilities.bash
-            && self.capabilities.edits
-            && !self.plan_mode;
+        let prev_config_minimal = self
+            .config
+            .effective_minimal_context_for_active_profile(self.connection.profile.as_deref());
+        let new_config_minimal =
+            merged.effective_minimal_context_for_active_profile(self.connection.profile.as_deref());
+        if new_config_minimal != prev_config_minimal {
+            self.minimal_context_user_override = None;
+            self.was_minimal_before_plan = false;
+        }
+        let wants_minimal = match self.minimal_context_user_override {
+            Some(flag) => flag,
+            None => self.cli_overrides.minimal_context || new_config_minimal,
+        };
+        let next_minimal_context =
+            wants_minimal && self.capabilities.bash && self.capabilities.edits && !self.plan_mode;
         let approvals_specified =
             self.cli_overrides.approvals.is_some() || merged.approval_policy().is_some();
-        self.minimal_context_user_override = None;
-        self.was_minimal_before_plan = false;
         if next_minimal_context {
             self.saved_approvals_before_minimal = Some(next_approvals);
             self.minimal_context = true;

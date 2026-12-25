@@ -410,6 +410,7 @@ impl Composer {
     }
 
     pub fn move_left(&mut self) {
+        self.history_idx = None;
         if self.cursor > 0 {
             self.cursor = prev_char_boundary(&self.text, self.cursor);
             self.snap_cursor_outside_paste_chip(true);
@@ -417,6 +418,7 @@ impl Composer {
     }
 
     pub fn move_right(&mut self) {
+        self.history_idx = None;
         if self.cursor < self.text.len() {
             self.cursor = next_char_boundary(&self.text, self.cursor);
             self.snap_cursor_outside_paste_chip(false);
@@ -424,11 +426,13 @@ impl Composer {
     }
 
     pub fn move_home(&mut self) {
+        self.history_idx = None;
         let before = &self.text[..self.cursor];
         self.cursor = before.rfind('\n').map_or(0, |i| i + 1);
     }
 
     pub fn move_end(&mut self) {
+        self.history_idx = None;
         let after = &self.text[self.cursor..];
         if let Some(rel) = after.find('\n') {
             self.cursor += rel;
@@ -472,6 +476,7 @@ impl Composer {
     }
 
     pub fn move_word_left(&mut self) {
+        self.history_idx = None;
         let mut idx = self.cursor;
         while idx > 0 {
             let p = prev_char_boundary(&self.text, idx);
@@ -492,6 +497,7 @@ impl Composer {
     }
 
     pub fn move_word_right(&mut self) {
+        self.history_idx = None;
         let mut idx = self.cursor;
         while idx < self.text.len() {
             let n = next_char_boundary(&self.text, idx);

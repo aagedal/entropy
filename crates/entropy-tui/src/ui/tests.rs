@@ -1226,6 +1226,8 @@ fn inline_scrollback_skips_completed_calls_diff_wrap_keeps_tail_and_code_highlig
         &[],
         false,
         false,
+        crate::state::ToolVisibility::ShowAll,
+        &HashMap::new(),
         false,
         90,
     );
@@ -4657,4 +4659,121 @@ fn endpoint_editor_ctrl_w_deletes_across_url_and_hyphen_separators() {
     assert_eq!(ed.base_url, "http://");
     ed.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
     assert_eq!(ed.base_url, "");
+}
+
+#[test]
+fn inline_scrollback_respects_tool_visibility_and_renders_tool_durations() {
+    use std::collections::{HashMap, HashSet};
+    let mut call_meta = HashMap::new();
+    call_meta.insert("call_ok".to_string(), ("read".to_string(), "src/main.rs".to_string()));
+    call_meta.insert("call_err".to_string(), ("bash".to_string(), "false".to_string()));
+    let mut durations = HashMap::new();
+    durations.insert("call_ok".to_string(), 1450u64);
+    let completed = HashSet::new();
+
+    let ok_tool = serde_json::json!({
+        "role": "tool",
+        "tool_call_id": "call_ok",
+        "content": "fn main() {}\n"
+    });
+    let err_tool = serde_json::json!({
+        "role": "tool",
+        "tool_call_id": "call_err",
+        "content": "Error: command failed"
+    });
+
+    // ShowAll renders tool card with duration badge.
+    let show_lines = super::render_message_for_scrollback_with_completed(
+        &ok_tool,
+        &call_meta,
+        &completed,
+        &[],
+        false,
+        false,
+        crate::state::ToolVisibility::ShowAll,
+        &durations,
+        false,
+        90,
+    );
+    let show_text: String = show_lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(show_text.contains("1.4s") || show_text.contains("1.5s"), "expected duration badge:\n{show_text}");
+
+    // HideAll / Zen suppresses tool cards completely.
+    for vis in [
+        crate::state::ToolVisibility::HideAll,
+        crate::state::ToolVisibility::Zen,
+    ] {
+        let hidden = super::render_message_for_scrollback_with_completed(
+            &ok_tool,
+            &call_meta,
+            &completed,
+            &[],
+            false,
+            false,
+            vis,
+            &durations,
+            false,
+            90,
+        );
+        assert!(hidden.is_empty(), "expected empty output for {vis:?}, got {hidden:?}");
+    }
+
+    // HideSuccessful skips successful tool cards but keeps errors.
+    let hide_ok = super::render_message_for_scrollback_with_completed(
+        &ok_tool,
+        &call_meta,
+        &completed,
+        &[],
+        false,
+        false,
+        crate::state::ToolVisibility::HideSuccessful,
+        &durations,
+        false,
+        90,
+    );
+    assert!(hide_ok.is_empty(), "successful tool must be hidden in HideSuccessful mode");
+
+    let keep_err = super::render_message_for_scrollback_with_completed(
+        &err_tool,
+        &call_meta,
+        &completed,
+        &[],
+        false,
+        false,
+        crate::state::ToolVisibility::HideSuccessful,
+        &durations,
+        false,
+        90,
+    );
+    assert!(!keep_err.is_empty(), "failed tool must still render in HideSuccessful mode");
+
+    // Zen mode collapses thinking even when `show_thinking` is true.
+    let asst = serde_json::json!({
+        "role": "assistant",
+        "reasoning": "secret chain of thought",
+        "content": "Final answer."
+    });
+    let zen_asst = super::render_message_for_scrollback_with_completed(
+        &asst,
+        &call_meta,
+        &completed,
+        &[],
+        true,
+        false,
+        crate::state::ToolVisibility::Zen,
+        &durations,
+        false,
+        90,
+    );
+    let zen_text: String = zen_asst
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!zen_text.contains("secret chain of thought"), "Zen mode must hide thinking body:\n{zen_text}");
+    assert!(zen_text.contains("Final answer."), "{zen_text}");
 }

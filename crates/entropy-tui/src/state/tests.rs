@@ -3828,3 +3828,136 @@ fn history_navigation_dismisses_at_suggestions_and_esc_recovery_skips_meta_parts
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn toggle_plan_mode_respects_minimal_off_even_with_cli_minimal_flag() {
+    let mut state = test_state();
+    state.cli_overrides.minimal_context = true;
+    state.enable_minimal_context(false);
+    assert!(state.minimal_context);
+    assert_eq!(state.approvals, ApprovalPolicy::Never);
+
+    // User explicitly opts out via `/minimal off`.
+    state.disable_minimal_context();
+    assert!(!state.minimal_context);
+    assert_eq!(state.minimal_context_user_override, Some(false));
+    assert_eq!(state.approvals, ApprovalPolicy::Commands);
+
+    // Toggling Plan -> Build must NOT re-enable minimal context or ApprovalPolicy::Never.
+    state.toggle_plan_mode();
+    assert!(state.plan_mode);
+    state.toggle_plan_mode();
+    assert!(!state.plan_mode);
+    assert!(
+        !state.minimal_context,
+        "exiting Plan mode must not re-enable minimal context after /minimal off"
+    );
+    assert_eq!(
+        state.approvals,
+        ApprovalPolicy::Commands,
+        "exiting Plan mode must not reset approvals to Never after /minimal off"
+    );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn reload_global_config_preserves_interactive_sandbox_and_minimal_overrides() {
+    let mut state = test_state();
+    let cfg_path = state.workspace_root.join("global-config.toml");
+    let trust_path = state.workspace_root.join("trusted.toml");
+
+    // 1. Interactive `/minimal off` against `minimal_context = true` in config.toml survives
+    //    unrelated `/config edit` saves, while an explicit config change takes effect.
+    std::fs::write(&cfg_path, "minimal_context = true\ntheme = \"dark\"\n").unwrap();
+    let _ = state.reload_global_config_from(&cfg_path, Some(&trust_path));
+    assert!(state.minimal_context);
+    state.disable_minimal_context();
+    assert!(!state.minimal_context);
+    assert_eq!(state.minimal_context_user_override, Some(false));
+
+    // Unrelated theme edit must preserve `/minimal off` and Approvals::Commands.
+    std::fs::write(&cfg_path, "minimal_context = true\ntheme = \"nord\"\n").unwrap();
+    let _ = state.reload_global_config_from(&cfg_path, Some(&trust_path));
+    assert!(
+        !state.minimal_context,
+        "unrelated config edit must preserve interactive /minimal off"
+    );
+    assert_eq!(state.approvals, ApprovalPolicy::Commands);
+
+    // 2. Interactive `/minimal on` against `minimal_context = false` survives unrelated edits.
+    std::fs::write(&cfg_path, "minimal_context = false\ntheme = \"dark\"\n").unwrap();
+    let _ = state.reload_global_config_from(&cfg_path, Some(&trust_path));
+    assert!(!state.minimal_context);
+    state.enable_minimal_context(false);
+    assert!(state.minimal_context);
+    std::fs::write(&cfg_path, "minimal_context = false\ntheme = \"nord\"\n").unwrap();
+    let _ = state.reload_global_config_from(&cfg_path, Some(&trust_path));
+    assert!(
+        state.minimal_context,
+        "unrelated config edit must preserve interactive /minimal on"
+    );
+
+    // 3. Interactive `/sandbox workspace` without `sandbox` in config.toml must survive repeated
+    //    unrelated `/config edit` reloads (when OS sandbox is available on this host).
+    if entropy::SandboxedShellRunner::check_available_for_mode(SandboxMode::Workspace).is_ok() {
+        state.sandbox = SandboxMode::Workspace;
+        state.config.sandbox = None;
+
+        std::fs::write(&cfg_path, "theme = \"dark\"\n").unwrap();
+        let _ = state.reload_global_config_from(&cfg_path, Some(&trust_path));
+        assert_eq!(state.sandbox, SandboxMode::Workspace);
+        assert_eq!(
+            state.config.sandbox, None,
+            "interactive sandbox must not pollute config.sandbox"
+        );
+
+        std::fs::write(&cfg_path, "theme = \"nord\"\n").unwrap();
+        let _ = state.reload_global_config_from(&cfg_path, Some(&trust_path));
+        assert_eq!(
+            state.sandbox,
+            SandboxMode::Workspace,
+            "second unrelated config edit must not silently drop interactive sandbox to Off"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn composer_horizontal_cursor_move_exits_history_mode_for_multiline_navigation() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut state = test_state();
+    state.composer_width.set(80);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    state.composer.text = "older single line".into();
+    state.composer.cursor = state.composer.text.len();
+    let _ = state.composer.take_and_record();
+
+    state.composer.text = "line1\nline2\nline3".into();
+    state.composer.cursor = state.composer.text.len();
+    let _ = state.composer.take_and_record();
+
+    // Up recalls the 3-line prompt (`history_idx = Some(1)`, cursor at end of line3).
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx);
+    assert_eq!(state.composer.text, "line1\nline2\nline3");
+    assert!(state.composer.history_idx.is_some());
+
+    // Pressing Left exits history-browsing mode so Up moves to line2 instead of replacing text.
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &tx);
+    assert!(state.composer.history_idx.is_none());
+
+    let before_up = state.composer.cursor;
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx);
+    assert_eq!(
+        state.composer.text, "line1\nline2\nline3",
+        "Up after Left inside recalled multi-line prompt must navigate lines, not switch history"
+    );
+    assert!(
+        state.composer.cursor < before_up,
+        "cursor should move up onto line2"
+    );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
