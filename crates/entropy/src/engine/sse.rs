@@ -329,7 +329,13 @@ pub(crate) fn find_unopened_closing_think_tag(raw: &str) -> Option<(usize, usize
                 if bytes.len() - i >= open.len()
                     && bytes[i..i + open.len()].eq_ignore_ascii_case(open.as_bytes())
                 {
-                    return None;
+                    let prev_char = i.checked_sub(1).map(|p| bytes[p]);
+                    let next_char = bytes.get(i + open.len()).copied();
+                    let quoted = matches!(prev_char, Some(b'"' | b'\'' | b'`'))
+                        || matches!(next_char, Some(b'"' | b'\'' | b'`'));
+                    if !quoted {
+                        return None;
+                    }
                 }
             }
             for close in CLOSE_TAGS {
@@ -1086,6 +1092,20 @@ mod tests {
         assert_eq!(calls[2].id, "c2");
         assert_eq!(calls[3].name, "grep");
         assert_eq!(calls[3].arguments, r#"{"pattern":"x"}"#);
+    }
+
+    #[test]
+    fn prompt_prefilled_thought_quoting_open_think_tag_still_splits_at_close_tag() {
+        let mut reply = StreamReply {
+            content: "Need to check how \"<think>\" and '<think>' are parsed.\n</think>\nFixed the parser.".into(),
+            ..Default::default()
+        };
+        normalize_inline_thinking(&mut reply);
+        assert_eq!(
+            reply.reasoning,
+            "Need to check how \"<think>\" and '<think>' are parsed."
+        );
+        assert_eq!(reply.content, "Fixed the parser.");
     }
 }
 

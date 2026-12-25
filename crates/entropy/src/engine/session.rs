@@ -200,17 +200,17 @@ impl SessionManager {
     }
 
     /// Cancels an individual running sub-agent without stopping the parent turn.
-    /// Checks exact key first, then falls back to a unique `":{subagent_id}"` chat-scoped match
-    /// when unambiguous.
+    /// Checks exact key first, then falls back to a unique `"{chat_id}:{subagent_id}"` chat-scoped
+    /// match when unambiguous (splitting on the first `:` so `::`-namespaced nested sub-agent IDs
+    /// like `chat1:parent::child` cannot collide with a top-level `child`).
     pub fn cancel_subagent(&self, subagent_id: &str) -> bool {
         let guard = self.subagent_cancels.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = guard.get(subagent_id) {
             return tx.send(true).is_ok();
         }
-        let suffix = format!(":{subagent_id}");
         let mut matches = guard
             .iter()
-            .filter(|(key, _)| key.ends_with(&suffix))
+            .filter(|(key, _)| key.split_once(':').is_some_and(|(_, id)| id == subagent_id))
             .map(|(_, tx)| tx);
         let Some(first) = matches.next() else {
             return false;

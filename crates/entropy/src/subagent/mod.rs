@@ -1823,7 +1823,14 @@ async fn run_subagent_loop_with_capabilities_inner(
                     .await;
                     continue;
                 }
-                let base = if reply.is_truncated() {
+                let base = if trimmed.is_empty() {
+                    if reply.is_thinking_only_stop() {
+                        "Sub-agent stopped after reasoning without producing a final summary."
+                            .to_string()
+                    } else {
+                        "Sub-agent returned an empty response without a final summary.".to_string()
+                    }
+                } else if reply.is_truncated() {
                     format!(
                         "{trimmed}\n\n[Note: sub-agent response reached the output token limit.]"
                     )

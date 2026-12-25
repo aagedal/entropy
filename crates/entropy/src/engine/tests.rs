@@ -1636,6 +1636,22 @@ fn chat_scoped_subagent_cancel_isolates_concurrent_chats_with_unique_legacy_fall
     assert!(*rx_b.borrow());
     mgr.unregister_subagent_cancel_for_chat("chat_b", "call_1");
     assert!(!mgr.cancel_subagent("call_1"));
+
+    // Nested `::`-namespaced sub-agent IDs (`chat_c:call_parent::call_0`) must not collide with
+    // a top-level `call_0` lookup (neither causing false ambiguity nor cancelling the child).
+    let rx_top = mgr.register_subagent_cancel_for_chat("chat_c", "call_0");
+    let rx_nested = mgr.register_subagent_cancel_for_chat("chat_c", "call_parent::call_0");
+    assert!(mgr.cancel_subagent("call_0"));
+    assert!(*rx_top.borrow());
+    assert!(!*rx_nested.borrow());
+    mgr.unregister_subagent_cancel_for_chat("chat_c", "call_0");
+
+    // With only the nested child remaining, cancelling `"call_0"` must not cancel `"call_parent::call_0"`.
+    assert!(!mgr.cancel_subagent("call_0"));
+    assert!(!*rx_nested.borrow());
+    assert!(mgr.cancel_subagent("call_parent::call_0"));
+    assert!(*rx_nested.borrow());
+    mgr.unregister_subagent_cancel_for_chat("chat_c", "call_parent::call_0");
 }
 
 #[tokio::test]
