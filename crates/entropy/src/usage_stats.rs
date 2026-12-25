@@ -68,13 +68,19 @@ impl ModelUsageRecord {
     }
 
     pub fn cache_hit_ratio(&self) -> Option<f64> {
-        (self.prompt_tokens > 0 && self.cached_tokens > 0)
-            .then(|| (self.cached_tokens as f64 / self.prompt_tokens as f64).clamp(0.0, 1.0))
+        if self.prompt_tokens > 0 && self.cached_tokens > 0 {
+            Some((self.cached_tokens as f64 / self.prompt_tokens as f64).clamp(0.0, 1.0))
+        } else {
+            None
+        }
     }
 
     pub fn avg_tokens_per_sec(&self) -> Option<f64> {
-        (self.llm_ms > 0 && self.completion_tokens > 0)
-            .then(|| self.completion_tokens as f64 / (self.llm_ms as f64 / 1_000.0))
+        if self.llm_ms > 0 && self.completion_tokens > 0 {
+            Some(self.completion_tokens as f64 / (self.llm_ms as f64 / 1_000.0))
+        } else {
+            None
+        }
     }
 }
 
@@ -313,9 +319,13 @@ impl UsageStatsSummary {
     }
 
     pub fn overall_cache_hit_ratio(&self) -> Option<f64> {
-        (self.total_prompt_tokens > 0 && self.total_cached_tokens > 0).then(|| {
-            (self.total_cached_tokens as f64 / self.total_prompt_tokens as f64).clamp(0.0, 1.0)
-        })
+        if self.total_prompt_tokens > 0 && self.total_cached_tokens > 0 {
+            Some(
+                (self.total_cached_tokens as f64 / self.total_prompt_tokens as f64).clamp(0.0, 1.0),
+            )
+        } else {
+            None
+        }
     }
 }
 
