@@ -6263,3 +6263,88 @@ async fn send_request_connection_error_redacts_url_credentials_and_query() {
         "wire connection error leaked URL credentials/query: {full}"
     );
 }
+
+#[test]
+fn hoisted_tool_image_merged_with_real_user_text_is_treated_as_turn_boundary() {
+    let mut body = json!({
+        "messages": [
+            { "role": "user", "content": "turn 1" },
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "read", "arguments": "{\"path\":\"a.png\"}" } }]
+            },
+            { "role": "tool", "tool_call_id": "c1", "content": "image loaded" },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "[Image(s) loaded by the preceding tool call(s)]" },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,AA==" } },
+                    { "type": "text", "text": "now do turn 2" }
+                ]
+            },
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{ "id": "c2", "type": "function", "function": { "name": "read", "arguments": "{\"path\":\"b.rs\"}" } }]
+            }
+        ]
+    });
+
+    assert!(fill_missing_reasoning_content_in_body(&mut body, true));
+    assert!(
+        body["messages"][1].get("reasoning_content").is_none(),
+        "older turn before merged user message must not be backfilled"
+    );
+    assert_eq!(body["messages"][4]["reasoning_content"], "");
+}
+
+#[tokio::test]
+async fn sparse_tool_call_index_eof_without_done_does_not_fail_on_empty_slot_zero() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        // Bridge emits a complete tool call at index 1 (leaving index 0 empty) and closes cleanly without [DONE].
+        let body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]}}]}\n\n";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+
+    let ep = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "test-model",
+        32_768,
+    );
+    let client = http_client();
+    let msgs = vec![json!({"role": "user", "content": "hi"})];
+    let reply = stream_chat_with_cache(
+        &client,
+        &ep,
+        "sys",
+        &msgs,
+        &[],
+        Duration::from_millis(50),
+        StreamOptions {
+            max_retries: 0,
+            ..StreamOptions::default()
+        },
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("complete sparse-index tool call should succeed on clean EOF");
+    assert_eq!(reply.calls.len(), 1);
+    assert_eq!(reply.calls[0].name, "read");
+    let _ = srv.await;
+}

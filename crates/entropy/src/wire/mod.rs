@@ -1231,13 +1231,16 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
             if !saw_terminal
                 && reply.stop_reason.is_none()
                 && !reply.is_repetition_aborted()
-                && !calls.is_empty()
+                && calls
+                    .iter()
+                    .any(|c| !(c.id.is_empty() && c.name.is_empty() && c.arguments.is_empty()))
                 && calls.iter().any(|c| {
-                    c.name.is_empty()
-                        || c.arguments.trim().is_empty()
-                        || serde_json::from_str::<Value>(c.arguments.trim())
-                            .ok()
-                            .is_none_or(|v| !v.is_object())
+                    !(c.id.is_empty() && c.name.is_empty() && c.arguments.is_empty())
+                        && (c.name.is_empty()
+                            || c.arguments.trim().is_empty()
+                            || serde_json::from_str::<Value>(c.arguments.trim())
+                                .ok()
+                                .is_none_or(|v| !v.is_object()))
                 })
             {
                 break 'attempt Err((
@@ -2945,13 +2948,16 @@ fn requires_reasoning_content_in_tool_turns(url: &str, model: &str) -> bool {
 /// `tool_calls` message lacking `reasoning_content` is populated.
 fn is_hoisted_tool_image_user_message(msg: &Value) -> bool {
     msg.get("role").and_then(Value::as_str) == Some("user")
-        && msg
-            .get("content")
-            .and_then(Value::as_array)
-            .and_then(|parts| parts.first())
-            .and_then(|first| first.get("text"))
-            .and_then(Value::as_str)
-            == Some("[Image(s) loaded by the preceding tool call(s)]")
+        && msg.get("content").and_then(Value::as_array).is_some_and(|parts| {
+            parts
+                .first()
+                .and_then(|first| first.get("text"))
+                .and_then(Value::as_str)
+                == Some("[Image(s) loaded by the preceding tool call(s)]")
+                && parts[1..]
+                    .iter()
+                    .all(|p| p.get("type").and_then(Value::as_str) == Some("image_url"))
+        })
 }
 
 pub(crate) fn fill_missing_reasoning_content_in_body(
