@@ -29,6 +29,7 @@ pub use anthropic::{
     AnthropicStreamState, build_anthropic_request, build_anthropic_request_for_window,
     build_anthropic_request_with_effort, consume_anthropic_sse,
 };
+pub(crate) use capabilities::is_local_props_probed;
 pub use capabilities::{
     cached_local_server_n_ctx, cached_local_thinking_levels, cached_local_total_slots,
     clear_endpoint_capability_caches, parse_llama_props_n_ctx, parse_llama_props_thinking_levels,

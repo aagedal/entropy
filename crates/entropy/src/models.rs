@@ -1146,7 +1146,7 @@ pub async fn fetch_models_for_wire_with_headers_and_timeout(
     if !is_models_list_payload(&body) {
         bail!("GET {url} returned JSON without a `data` or `models` model list");
     }
-    if is_local_url(&url) && crate::wire::cached_local_total_slots(base_url).is_none() {
+    if is_local_url(&url) && !crate::wire::is_local_props_probed(base_url) {
         let _ = crate::wire::probe_local_total_slots(base_url, key).await;
     }
     let mut parsed = parse_models_response_with_flags(&body);

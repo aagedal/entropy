@@ -6107,3 +6107,124 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
     assert_eq!(u.cache_write_tokens, 200);
     assert_eq!(u.completion_tokens, 300);
 }
+
+#[test]
+fn gemini_sanitized_schema_falls_back_for_array_without_items_typeless_and_unknown_keywords() {
+    let tools = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "array_no_items",
+                "description": "Array missing items",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "tags": { "type": "array", "description": "List of tags" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "typeless_prop",
+                "description": "Arbitrary JSON property",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "payload": { "description": "Any JSON value" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "unknown_keyword",
+                "description": "Schema with readOnly",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "readOnly": true }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "null_only_type",
+                "description": "Null-only type array",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "empty": { "type": ["null"] }
+                    }
+                }
+            }
+        }),
+    ];
+    let body = build_stream_request_for_window_with_summary(
+        WireProtocol::GoogleGenAi,
+        "gemini-2.5-pro",
+        "sys",
+        &[json!({ "role": "user", "content": "hi" })],
+        &tools,
+        ReasoningEffort::default(),
+        ReasoningSummary::default(),
+        None,
+    );
+    let decls = body["tools"][0]["functionDeclarations"].as_array().unwrap();
+    for decl in decls {
+        assert!(
+            decl.get("parametersJsonSchema").is_some() && decl.get("parameters").is_none(),
+            "expected parametersJsonSchema fallback for {}: {}",
+            decl["name"],
+            decl
+        );
+    }
+}
+
+#[tokio::test]
+async fn single_slot_fallback_does_not_suppress_props_discovery_of_n_ctx_and_thinking_levels() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+        let body = serde_json::json!({
+            "total_slots": 1,
+            "default_generation_settings": { "n_ctx": 32768 },
+            "chat_template": "{% if reasoning_effort == 'low' or reasoning_effort == 'xhigh' %}{% endif %}"
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+    });
+
+    let base_url = format!("http://{addr}/v1");
+    let completions_url = format!("http://{addr}/v1/chat/completions");
+    clear_endpoint_capability_caches(&base_url);
+
+    // Simulate an earlier 400 "Invalid slot ID" fallback before `/props` has been probed.
+    record_local_total_slots(&completions_url, 1);
+    assert_eq!(cached_local_total_slots(&base_url), Some(1));
+    assert_eq!(cached_local_server_n_ctx(&base_url), None);
+    assert!(!is_local_props_probed(&base_url));
+
+    let slots = probe_local_total_slots(&base_url, "").await;
+    assert_eq!(slots, Some(1));
+    assert!(is_local_props_probed(&base_url));
+    assert_eq!(cached_local_server_n_ctx(&base_url), Some(32_768));
+    let levels = cached_local_thinking_levels(&base_url).expect("thinking levels discovered");
+    assert!(levels.contains(&ReasoningEffort::XHigh));
+
+    clear_endpoint_capability_caches(&base_url);
+    assert!(!is_local_props_probed(&base_url));
+    let _ = server.await;
+}

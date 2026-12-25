@@ -284,6 +284,7 @@ pub fn build_gemini_request_for_model_and_window(
                         if has_empty_object_schema(&sanitized)
                             || needs_gemini_json_schema_fallback(raw_params)
                             || needs_gemini_json_schema_fallback(&sanitized)
+                            || sanitized_gemini_schema_needs_fallback(&sanitized)
                         {
                             decl["parametersJsonSchema"] = raw_params.clone();
                         } else {
@@ -531,6 +532,88 @@ fn needs_gemini_json_schema_fallback_inner(schema: &Value, depth: usize) -> bool
             .any(|v| needs_gemini_json_schema_fallback_inner(v, depth + 1)),
         _ => false,
     }
+}
+
+fn sanitized_gemini_schema_needs_fallback(schema: &Value) -> bool {
+    sanitized_gemini_schema_needs_fallback_inner(schema, 0)
+}
+
+fn sanitized_gemini_schema_needs_fallback_inner(schema: &Value, depth: usize) -> bool {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return false;
+    }
+    let Some(map) = schema.as_object() else {
+        return true;
+    };
+    let schema_type = map.get("type").and_then(Value::as_str);
+    let has_any_of = map
+        .get("anyOf")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    // Gemini `v1beta` `Schema` rejects nodes with neither `type` nor `anyOf` (e.g. untyped
+    // `{}` / `{"description": "..."}`, `{"nullable": true}` from `type: ["null"]`, or unresolved
+    // `$ref` stripped down to `{}`).
+    if schema_type.is_none() && !has_any_of {
+        return true;
+    }
+    // Gemini `v1beta` `ARRAY` schemas require an object `items` schema.
+    if schema_type.is_some_and(|t| t.eq_ignore_ascii_case("array"))
+        && !map.get("items").is_some_and(Value::is_object)
+    {
+        return true;
+    }
+    for (k, v) in map {
+        if !matches!(
+            k.as_str(),
+            "type"
+                | "format"
+                | "title"
+                | "description"
+                | "nullable"
+                | "enum"
+                | "maxItems"
+                | "minItems"
+                | "properties"
+                | "required"
+                | "minLength"
+                | "maxLength"
+                | "pattern"
+                | "minimum"
+                | "maximum"
+                | "items"
+                | "anyOf"
+                | "propertyOrdering"
+                | "example"
+        ) {
+            return true;
+        }
+        if k == "properties" {
+            let Some(props) = v.as_object() else {
+                return true;
+            };
+            if props
+                .values()
+                .any(|prop| sanitized_gemini_schema_needs_fallback_inner(prop, depth + 1))
+            {
+                return true;
+            }
+        } else if k == "items" {
+            if sanitized_gemini_schema_needs_fallback_inner(v, depth + 1) {
+                return true;
+            }
+        } else if k == "anyOf" {
+            let Some(branches) = v.as_array() else {
+                return true;
+            };
+            if branches
+                .iter()
+                .any(|branch| sanitized_gemini_schema_needs_fallback_inner(branch, depth + 1))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn has_empty_object_schema(schema: &Value) -> bool {
