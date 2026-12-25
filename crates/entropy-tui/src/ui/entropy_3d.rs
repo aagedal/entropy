@@ -161,45 +161,56 @@ fn make_particle(home: [f32; 3], normal: [f32; 3], seed: u32) -> Particle {
     }
 }
 
-/// Lazily builds the deterministic 3D volumetric `"E"` particle cloud (front/back faces +
-/// extruded beveled side walls).
-fn particles() -> &'static [Particle] {
-    static CLOUD: OnceLock<Vec<Particle>> = OnceLock::new();
-    CLOUD.get_or_init(|| {
-        let mut pts = Vec::with_capacity(900);
-        let step = 0.088f32;
-        let half_z = 0.22f32;
-        let mut seed = 1u32;
+/// Builds a deterministic 3D volumetric `"E"` particle cloud at the requested sampling step and
+/// extruded side-wall depth ribs.
+fn build_particle_cloud(step: f32, depth_ribs: &[f32], capacity: usize) -> Vec<Particle> {
+    let mut pts = Vec::with_capacity(capacity);
+    let half_z = 0.22f32;
+    let mut seed = 1u32;
 
-        let mut y = -0.80f32;
-        while y <= 0.805 {
-            let mut x = -0.58f32;
-            while x <= 0.585 {
-                if inside_e(x, y) {
-                    let edge_norm = boundary_normal_2d(x, y, step);
-                    // Front and back lit faces (slight bevel normal tilt on rim points).
-                    let (fnx, fny, fnz) = match edge_norm {
-                        Some([nx, ny]) => (nx * 0.35, ny * 0.35, 0.937),
-                        None => (0.0, 0.0, 1.0),
-                    };
-                    pts.push(make_particle([x, y, half_z], [fnx, fny, fnz], seed));
-                    seed = seed.wrapping_add(1);
-                    pts.push(make_particle([x, y, -half_z], [fnx, fny, -fnz], seed));
-                    seed = seed.wrapping_add(1);
+    let mut y = -0.80f32;
+    while y <= 0.805 {
+        let mut x = -0.58f32;
+        while x <= 0.585 {
+            if inside_e(x, y) {
+                let edge_norm = boundary_normal_2d(x, y, step);
+                // Front and back lit faces (slight bevel normal tilt on rim points).
+                let (fnx, fny, fnz) = match edge_norm {
+                    Some([nx, ny]) => (nx * 0.35, ny * 0.35, 0.937),
+                    None => (0.0, 0.0, 1.0),
+                };
+                pts.push(make_particle([x, y, half_z], [fnx, fny, fnz], seed));
+                seed = seed.wrapping_add(1);
+                pts.push(make_particle([x, y, -half_z], [fnx, fny, -fnz], seed));
+                seed = seed.wrapping_add(1);
 
-                    // Extruded 3D side-wall depth ribs along the silhouette boundary.
-                    if let Some([nx, ny]) = edge_norm {
-                        for z_step in [-0.11f32, 0.0, 0.11] {
-                            pts.push(make_particle([x, y, z_step], [nx, ny, 0.0], seed));
-                            seed = seed.wrapping_add(1);
-                        }
+                // Extruded 3D side-wall depth ribs along the silhouette boundary.
+                if let Some([nx, ny]) = edge_norm {
+                    for &z_step in depth_ribs {
+                        pts.push(make_particle([x, y, z_step], [nx, ny, 0.0], seed));
+                        seed = seed.wrapping_add(1);
                     }
                 }
-                x += step;
             }
-            y += step;
+            x += step;
         }
-        pts
+        y += step;
+    }
+    pts
+}
+
+/// Lazily builds the deterministic 3D volumetric `"E"` particle cloud (front/back faces +
+/// extruded beveled side walls) sized for the compact welcome stage.
+fn particles() -> &'static [Particle] {
+    static CLOUD: OnceLock<Vec<Particle>> = OnceLock::new();
+    CLOUD.get_or_init(|| build_particle_cloud(0.088, &[-0.11, 0.0, 0.11], 900))
+}
+
+/// High-density volumetric `"E"` particle cloud (~3,300 particles) for full-screen `/entropy full`.
+fn particles_hires() -> &'static [Particle] {
+    static CLOUD_HIRES: OnceLock<Vec<Particle>> = OnceLock::new();
+    CLOUD_HIRES.get_or_init(|| {
+        build_particle_cloud(0.032, &[-0.18, -0.12, -0.06, 0.0, 0.06, 0.12, 0.18], 3800)
     })
 }
 
@@ -288,6 +299,27 @@ pub fn render_entropy_3d_rows(
     rows: usize,
     has_color: bool,
 ) -> Vec<Vec<Span<'static>>> {
+    render_entropy_3d_rows_impl(tick, cols, rows, has_color, false)
+}
+
+/// Renders a high-resolution frame of the 3D Braille `"E"` entropy animation (~3,300 volumetric
+/// particles and dense harmonic gravity-wave rings) intended for full-screen `/entropy full`.
+pub fn render_entropy_3d_rows_hires(
+    tick: usize,
+    cols: usize,
+    rows: usize,
+    has_color: bool,
+) -> Vec<Vec<Span<'static>>> {
+    render_entropy_3d_rows_impl(tick, cols, rows, has_color, true)
+}
+
+fn render_entropy_3d_rows_impl(
+    tick: usize,
+    cols: usize,
+    rows: usize,
+    has_color: bool,
+    high_res: bool,
+) -> Vec<Vec<Span<'static>>> {
     if cols == 0 || rows == 0 {
         return Vec::new();
     }
@@ -371,7 +403,7 @@ pub fn render_entropy_3d_rows(
     let dot_aspect = 2.0 * terminal_cell_aspect();
     let half_dw = (dot_w as f32) * 0.5;
     let half_dh = (dot_h as f32) * 0.5;
-    let scale_y = (dot_h as f32) * 0.48;
+    let scale_y = (dot_h as f32) * if high_res { 0.44 } else { 0.48 };
     let scale_x = scale_y / dot_aspect.max(0.4);
     let cam_dist = 3.35f32;
 
@@ -412,7 +444,12 @@ pub fn render_entropy_3d_rows(
 
     // 1. Project and rasterize all 3D `"E"` particles across the entropy lifecycle.
     let rot = Rotation3D::from_euler(rot_x, rot_y, rot_z);
-    for p in particles() {
+    let cloud = if high_res {
+        particles_hires()
+    } else {
+        particles()
+    };
+    for p in cloud {
         // Compute per-particle dispersion factor `disp` in `0.0..=1.0`.
         let disp = if t < 0.30 {
             0.0
@@ -510,33 +547,51 @@ pub fn render_entropy_3d_rows(
     if wave_active {
         let wave_alpha = smoothstep(0.61, 0.66, t) * (1.0 - smoothstep(0.84, 0.90, t));
         if wave_alpha > 0.05 {
-            let wave_samples = 64usize;
+            let wave_samples = if high_res { 240usize } else { 64usize };
             let wave_rot = Rotation3D::from_euler(rot_x * 0.6, rot_y * 0.35, 0.0);
-            for i in 0..wave_samples {
-                let a = (i as f32 / wave_samples as f32) * TAU + t * 4.0;
-                // Subtle standing-wave ripple around the gravitational ring.
-                let ripple = 1.0 + 0.045 * (a * 6.0 - t * TAU * 4.0).sin();
-                let r = wave_radius * ripple;
-                let (sa, ca) = a.sin_cos();
-                let wx = r * ca;
-                let wy = r * sa * 0.86;
-                let wz = (a * 2.0).sin() * 0.12;
-                let pos = wave_rot.apply([wx, wy, wz]);
-                let depth = cam_dist - pos[2];
-                if depth <= 0.35 {
-                    continue;
+            let rings: &[(f32, f32, bool)] = if high_res {
+                &[(1.0, 1.0, true), (1.12, 0.42, false)]
+            } else {
+                &[(1.0, 1.0, true)]
+            };
+            for &(radius_mul, alpha_mul, allow_bold) in rings {
+                let eff_alpha = wave_alpha * alpha_mul;
+                for i in 0..wave_samples {
+                    let a = (i as f32 / wave_samples as f32) * TAU + t * 4.0;
+                    // Subtle standing-wave ripple around the gravitational ring.
+                    let ripple = 1.0 + 0.045 * (a * 6.0 - t * TAU * 4.0).sin();
+                    let r = wave_radius * radius_mul * ripple;
+                    let (sa, ca) = a.sin_cos();
+                    let wx = r * ca;
+                    let wy = r * sa * 0.86;
+                    let wz = (a * 2.0).sin() * 0.12;
+                    let pos = wave_rot.apply([wx, wy, wz]);
+                    let depth = cam_dist - pos[2];
+                    if depth <= 0.35 {
+                        continue;
+                    }
+                    let inv_z = cam_dist / depth;
+                    let sx = half_dw + pos[0] * scale_x * inv_z;
+                    let sy = half_dh - pos[1] * scale_y * inv_z;
+                    let col = if has_color {
+                        let ring_col = blend_color(
+                            branch,
+                            surface_fg,
+                            (0.45 + 0.50 * eff_alpha).clamp(0.0, 1.0),
+                        );
+                        blend_color(dim_col, ring_col, eff_alpha)
+                    } else {
+                        Color::Reset
+                    };
+                    // Draw slightly in front of distant particles so the gravity wave reads clearly.
+                    plot_dot(
+                        sx,
+                        sy,
+                        pos[2] + 0.15,
+                        col,
+                        allow_bold && has_color && wave_alpha > 0.4,
+                    );
                 }
-                let inv_z = cam_dist / depth;
-                let sx = half_dw + pos[0] * scale_x * inv_z;
-                let sy = half_dh - pos[1] * scale_y * inv_z;
-                let col = if has_color {
-                    let ring_col = blend_color(branch, surface_fg, (0.45 + 0.50 * wave_alpha).clamp(0.0, 1.0));
-                    blend_color(dim_col, ring_col, wave_alpha)
-                } else {
-                    Color::Reset
-                };
-                // Draw slightly in front of distant particles so the gravity wave reads clearly.
-                plot_dot(sx, sy, pos[2] + 0.15, col, has_color && wave_alpha > 0.4);
             }
         }
     }
@@ -654,5 +709,21 @@ mod tests {
                 assert_eq!(span.style.fg, None);
             }
         }
+    }
+
+    #[test]
+    fn entropy_3d_hires_renders_denser_fullscreen_detail_and_loops_seamlessly() {
+        let std_frame = rows_to_text(&render_entropy_3d_rows(0, 120, 36, true));
+        let hi_frame = rows_to_text(&render_entropy_3d_rows_hires(0, 120, 36, true));
+        let hi_wrap = rows_to_text(&render_entropy_3d_rows_hires(LOOP_TICKS, 120, 36, true));
+        let hi_wave = rows_to_text(&render_entropy_3d_rows_hires(118, 120, 36, true));
+        assert!(
+            braille_dot_count(&hi_frame) > braille_dot_count(&std_frame) * 2,
+            "expected hi-res cloud to populate significantly more dots on a large canvas ({} vs {})",
+            braille_dot_count(&hi_frame),
+            braille_dot_count(&std_frame),
+        );
+        assert_eq!(hi_frame, hi_wrap);
+        assert_ne!(hi_frame, hi_wave);
     }
 }

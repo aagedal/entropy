@@ -2134,6 +2134,15 @@ impl std::fmt::Debug for ProviderApiKeyPrompt {
     }
 }
 
+/// Inline custom-rate editor opened inside `Overlay::Stats` when the user presses `c`.
+#[derive(Debug, Clone)]
+pub struct StatsCostPrompt {
+    pub model: String,
+    pub is_local: bool,
+    pub input: String,
+    pub error: Option<String>,
+}
+
 /// Interactive modal overlays triggered by slash commands or hotkeys.
 #[derive(Debug, Clone)]
 pub enum Overlay {
@@ -2194,6 +2203,11 @@ pub enum Overlay {
         breakdown: Box<ContextBreakdown>,
         scroll: usize,
     },
+    Stats {
+        summary: Box<entropy::UsageStatsSummary>,
+        selected: usize,
+        cost_prompt: Option<StatsCostPrompt>,
+    },
     Rewind {
         turns: Vec<RewindTurn>,
         selected: usize,
@@ -2222,6 +2236,13 @@ pub enum Overlay {
     MinimalConfirm,
     Shortcuts {
         scroll: usize,
+    },
+    Entropy {
+        anim_tick: usize,
+        /// Remaining frames for one-shot playback (`None` loops infinitely in fullscreen mode).
+        remaining: Option<usize>,
+        fullscreen: bool,
+        paused: bool,
     },
     Help,
 }
@@ -2561,6 +2582,12 @@ pub struct AppState {
     pub last_mouse_click: Option<(Instant, u16, u16, u8)>,
     pub auto_follow: bool,
     pub tick: u64,
+    /// Remaining frames for the one-shot 3D Braille welcome animation (`0` = paused).
+    /// Runs once on launch (`LOOP_TICKS` frames) and pauses cleanly on the ordered 3D `"E"`
+    /// frame until explicitly replayed with `/entropy` (or looped via `/entropy loop`).
+    pub welcome_anim_remaining: usize,
+    /// Temporary session pause set by `/entropy stop` even when `/entropy loop` is enabled.
+    pub welcome_anim_paused: bool,
     pub should_quit: bool,
     pub last_ctrl_c_at: Option<Instant>,
     pub last_esc_at: Option<Instant>,
@@ -2771,6 +2798,12 @@ impl AppState {
             last_mouse_click: None,
             auto_follow: true,
             tick: 0,
+            welcome_anim_remaining: if has_existing_messages {
+                0
+            } else {
+                crate::ui::entropy_3d::LOOP_TICKS
+            },
+            welcome_anim_paused: false,
             should_quit: false,
             last_ctrl_c_at: None,
             last_esc_at: None,
@@ -2935,6 +2968,179 @@ impl AppState {
     /// Invalidates cached finalized transcript lines and incrementally indexed tool metadata.
     pub fn invalidate_transcript_cache(&self) {
         self.transcript_cache.borrow_mut().invalidate();
+    }
+
+    /// Loads persisted per-model usage stats (backfilling historical chats once if needed) and
+    /// computes API + optional custom/local model costs against `self.config.model_pricing`.
+    pub fn build_usage_stats_summary(&self) -> entropy::UsageStatsSummary {
+        let usage_store = entropy::UsageStore::for_chat_store(&self.store);
+        let ledger = usage_store.load_or_backfill(&self.store);
+        entropy::UsageStatsSummary::build(&ledger, &self.config.model_pricing)
+    }
+
+    /// Opens the interactive `/stats` split-pane token usage & cost overlay.
+    pub fn open_stats_overlay(&mut self) {
+        let summary = self.build_usage_stats_summary();
+        self.overlay_scroll = 0;
+        self.overlay = Some(Overlay::Stats {
+            summary: Box::new(summary),
+            selected: 0,
+            cost_prompt: None,
+        });
+    }
+
+    /// Sets or clears an optional custom $/1M token rate for `model` and persists it to global
+    /// `~/.config/entropy/config.toml`.
+    pub fn set_custom_model_pricing(
+        &mut self,
+        model: &str,
+        rate: Option<entropy::CustomModelPricing>,
+    ) {
+        let key = model.trim().to_string();
+        if key.is_empty() {
+            return;
+        }
+        // Remove any case-variant duplicate before inserting/clearing.
+        let existing_keys: Vec<String> = self
+            .config
+            .model_pricing
+            .keys()
+            .filter(|k| k.trim().eq_ignore_ascii_case(&key))
+            .cloned()
+            .collect();
+        for k in &existing_keys {
+            self.config.model_pricing.remove(k);
+        }
+        if let Some(pricing) = rate {
+            self.config.model_pricing.insert(key.clone(), pricing);
+        }
+        if !cfg!(test)
+            && let Some(path) = EntropyConfig::global_path()
+        {
+            let _ = mutate_global_config_file(&path, |global| {
+                let stale: Vec<String> = global
+                    .model_pricing
+                    .keys()
+                    .filter(|k| k.trim().eq_ignore_ascii_case(&key))
+                    .cloned()
+                    .collect();
+                for k in stale {
+                    global.model_pricing.remove(&k);
+                }
+                if let Some(pricing) = rate {
+                    global.model_pricing.insert(key.clone(), pricing);
+                }
+            });
+        }
+    }
+
+    /// Exports cumulative per-model token stats to CSV or JSON in the workspace (or `explicit_path`).
+    pub fn export_usage_stats(
+        &self,
+        summary: &entropy::UsageStatsSummary,
+        format: entropy::StatsExportFormat,
+        explicit_path: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        let dest = if let Some(raw) = explicit_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let expanded = if let Some(rest) = raw.strip_prefix("~/")
+                && let Some(dirs) = directories::BaseDirs::new()
+            {
+                dirs.home_dir().join(rest)
+            } else {
+                PathBuf::from(raw)
+            };
+            if expanded.is_absolute() {
+                expanded
+            } else {
+                self.workspace_root.join(expanded)
+            }
+        } else {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let ts = entropy::format_unix_utc(stamp)
+                .replace([':', '-'], "")
+                .replace('T', "-");
+            self.workspace_root
+                .join(format!("entropy-stats-{ts}.{}", format.extension()))
+        };
+        entropy::write_stats_export(summary, format, &dest).map_err(|e| format!("{e:#}"))?;
+        Ok(dest)
+    }
+
+    /// Returns `true` when the last measured transcript column is wide enough for the 3D Braille
+    /// welcome stage (`card_inner >= 50`).
+    pub fn welcome_stage_fits(&self) -> bool {
+        self.transcript_render_width
+            .get()
+            .saturating_sub(6)
+            .clamp(24, 78)
+            .saturating_sub(4)
+            >= 50
+    }
+
+    /// Returns `true` when the empty-chat welcome card is visible and can play the 3D Braille
+    /// animation inline without an overlay.
+    pub fn can_animate_welcome_card(&self) -> bool {
+        self.chat.messages.is_empty()
+            && self.streaming_content.is_empty()
+            && self.streaming_reasoning.is_empty()
+            && self.overlay.is_none()
+            && self.pending_approval.is_none()
+            && !self.busy
+            && !self.inline_mode
+            && self.welcome_stage_fits()
+    }
+
+    /// Replays one full cycle of the 3D Braille entropy animation: inline on the welcome card
+    /// when the empty-chat stage is visible, or in a centered modal overlay otherwise.
+    pub fn replay_entropy_animation(&mut self) {
+        let loop_ticks = crate::ui::entropy_3d::LOOP_TICKS;
+        self.welcome_anim_paused = false;
+        let welcome_ready = self.chat.messages.is_empty()
+            && self.streaming_content.is_empty()
+            && self.streaming_reasoning.is_empty()
+            && !self.busy
+            && !self.inline_mode
+            && self.pending_approval.is_none()
+            && (self.transcript_render_width.get() == 0 || self.welcome_stage_fits());
+        if welcome_ready {
+            self.overlay = None;
+            self.tick = 0;
+            self.welcome_anim_remaining = loop_ticks;
+        } else {
+            self.welcome_anim_remaining = 0;
+            self.overlay = Some(Overlay::Entropy {
+                anim_tick: 0,
+                remaining: Some(loop_ticks),
+                fullscreen: false,
+                paused: false,
+            });
+        }
+    }
+
+    /// Opens the full-screen high-resolution 3D Braille entropy animation with infinite looping.
+    pub fn open_entropy_fullscreen(&mut self) {
+        self.welcome_anim_remaining = 0;
+        self.overlay = Some(Overlay::Entropy {
+            anim_tick: 0,
+            remaining: None,
+            fullscreen: true,
+            paused: false,
+        });
+    }
+
+    /// Stops any active welcome or `/entropy` overlay animation and rests cleanly on frame 0.
+    pub fn pause_entropy_animation(&mut self) {
+        self.welcome_anim_remaining = 0;
+        self.welcome_anim_paused = true;
+        if !self.busy {
+            self.tick = 0;
+        }
+        if matches!(self.overlay, Some(Overlay::Entropy { .. })) {
+            self.overlay = None;
+        }
     }
 
     /// Approves the withheld `.entropy/config.toml` settings, optionally persisting trust to
@@ -3845,6 +4051,8 @@ impl AppState {
         self.persistent_runner = None;
         self.cache_warm_in_flight = false;
         self.warm_seq = self.warm_seq.wrapping_add(1);
+        self.welcome_anim_remaining = 0;
+        self.welcome_anim_paused = false;
         self.invalidate_transcript_cache();
         self.usage_used = 0;
         self.usage_cached = 0;

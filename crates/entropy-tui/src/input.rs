@@ -1000,6 +1000,11 @@ fn handle_overlay_key(
                 state.overlay = Some(overlay);
                 return LoopEffect::None;
             }
+            Overlay::Stats { cost_prompt, .. } if cost_prompt.is_some() => {
+                *cost_prompt = None;
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
             Overlay::Models { filter, selected, .. }
             | Overlay::Sessions { filter, selected, .. }
             | Overlay::Providers { filter, selected, .. }
@@ -1286,6 +1291,216 @@ fn handle_overlay_key(
                     return LoopEffect::None;
                 }
                 _ => {}
+            }
+        }
+        Overlay::Entropy {
+            anim_tick,
+            remaining,
+            fullscreen,
+            paused,
+        } => match key.code {
+            KeyCode::Char(' ') if no_ctrl_alt => {
+                if *remaining == Some(0) {
+                    *anim_tick = 0;
+                    *remaining = Some(crate::ui::entropy_3d::LOOP_TICKS);
+                    *paused = false;
+                } else {
+                    *paused = !*paused;
+                }
+            }
+            KeyCode::Char('r' | 'R') if no_ctrl_alt => {
+                *anim_tick = 0;
+                *paused = false;
+                if remaining.is_some() {
+                    *remaining = Some(crate::ui::entropy_3d::LOOP_TICKS);
+                }
+            }
+            KeyCode::Enter => {
+                *anim_tick = 0;
+                *paused = false;
+                if remaining.is_some() {
+                    *remaining = Some(crate::ui::entropy_3d::LOOP_TICKS);
+                }
+            }
+            KeyCode::Char('f' | 'F') if no_ctrl_alt => {
+                *fullscreen = !*fullscreen;
+                *paused = false;
+                if *fullscreen {
+                    *remaining = None;
+                } else {
+                    *anim_tick = 0;
+                    *remaining = Some(crate::ui::entropy_3d::LOOP_TICKS);
+                }
+            }
+            KeyCode::Char('q' | 'Q') if no_ctrl_alt => {
+                return LoopEffect::None;
+            }
+            _ => {}
+        },
+        Overlay::Stats {
+            summary,
+            selected,
+            cost_prompt,
+        } => {
+            if let Some(prompt) = cost_prompt.as_mut() {
+                if is_ctrl_shortcut(key.modifiers) {
+                    match key.code {
+                        KeyCode::Char('u') => {
+                            prompt.input.clear();
+                            prompt.error = None;
+                        }
+                        KeyCode::Char('w') => {
+                            pop_filter_word(&mut prompt.input);
+                            prompt.error = None;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Backspace => {
+                            pop_grapheme(&mut prompt.input);
+                            prompt.error = None;
+                        }
+                        KeyCode::Enter => {
+                            let model_name = prompt.model.clone();
+                            let raw_input = prompt.input.clone();
+                            match entropy::parse_custom_pricing_input(&raw_input) {
+                                Ok(parsed_rate) => {
+                                    state.set_custom_model_pricing(&model_name, parsed_rate);
+                                    let refreshed = state.build_usage_stats_summary();
+                                    let new_idx = refreshed
+                                        .models
+                                        .iter()
+                                        .position(|m| m.record.model == model_name)
+                                        .unwrap_or(0);
+                                    **summary = refreshed;
+                                    *selected = new_idx;
+                                    *cost_prompt = None;
+                                    if let Some(rate) = parsed_rate {
+                                        state.set_toast(format!(
+                                            "Saved rate for `{model_name}`: ${:.4} in / ${:.4} out per 1M.",
+                                            rate.input_per_mtok, rate.output_per_mtok
+                                        ));
+                                    } else {
+                                        state.set_info_toast(format!(
+                                            "Cleared custom rate for `{model_name}`."
+                                        ));
+                                    }
+                                }
+                                Err(err) => {
+                                    prompt.error = Some(err);
+                                }
+                            }
+                        }
+                        KeyCode::Char(c) if no_ctrl_alt && !c.is_control() => {
+                            prompt.input.push(c);
+                            prompt.error = None;
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                let len = summary.models.len();
+                match key.code {
+                    KeyCode::Up => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('k') if no_ctrl_alt => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down if len > 0 => {
+                        *selected = (*selected + 1).min(len - 1);
+                    }
+                    KeyCode::Char('j') if no_ctrl_alt && len > 0 => {
+                        *selected = (*selected + 1).min(len - 1);
+                    }
+                    KeyCode::PageUp => {
+                        *selected = selected.saturating_sub(8);
+                    }
+                    KeyCode::PageDown if len > 0 => {
+                        *selected = (*selected + 8).min(len - 1);
+                    }
+                    KeyCode::Home => {
+                        *selected = 0;
+                    }
+                    KeyCode::Char('g') if no_ctrl_alt => {
+                        *selected = 0;
+                    }
+                    KeyCode::End if len > 0 => {
+                        *selected = len - 1;
+                    }
+                    KeyCode::Char('G') if no_ctrl_alt && len > 0 => {
+                        *selected = len - 1;
+                    }
+                    KeyCode::Char('c' | 'C') if no_ctrl_alt && len > 0 => {
+                        let idx = (*selected).min(len - 1);
+                        let item = &summary.models[idx];
+                        let prefill = entropy::lookup_custom_pricing(
+                            &state.config.model_pricing,
+                            &item.record.model,
+                        )
+                        .map(|p| {
+                            if (p.input_per_mtok - p.output_per_mtok).abs() < 1e-9 {
+                                format!("{}", p.input_per_mtok)
+                            } else {
+                                format!("{} / {}", p.input_per_mtok, p.output_per_mtok)
+                            }
+                        })
+                        .unwrap_or_default();
+                        *cost_prompt = Some(crate::state::StatsCostPrompt {
+                            model: item.record.model.clone(),
+                            is_local: item.record.is_local,
+                            input: prefill,
+                            error: None,
+                        });
+                    }
+                    KeyCode::Char('e' | 'E') if no_ctrl_alt => {
+                        match state.export_usage_stats(
+                            summary,
+                            entropy::StatsExportFormat::Json,
+                            None,
+                        ) {
+                            Ok(dest) => {
+                                state.set_toast(format!("Exported JSON stats to {}", dest.display()));
+                            }
+                            Err(err) => {
+                                state.set_error_toast(format!("JSON export failed: {err}"));
+                            }
+                        }
+                    }
+                    KeyCode::Char('v' | 'V') if no_ctrl_alt => {
+                        match state.export_usage_stats(
+                            summary,
+                            entropy::StatsExportFormat::Csv,
+                            None,
+                        ) {
+                            Ok(dest) => {
+                                state.set_toast(format!("Exported CSV stats to {}", dest.display()));
+                            }
+                            Err(err) => {
+                                state.set_error_toast(format!("CSV export failed: {err}"));
+                            }
+                        }
+                    }
+                    KeyCode::Char('r' | 'R') if no_ctrl_alt => {
+                        let current_model = summary
+                            .models
+                            .get(*selected)
+                            .map(|m| m.record.model.clone());
+                        let refreshed = state.build_usage_stats_summary();
+                        *selected = current_model
+                            .and_then(|name| {
+                                refreshed.models.iter().position(|m| m.record.model == name)
+                            })
+                            .unwrap_or(0);
+                        **summary = refreshed;
+                        state.set_info_toast("Refreshed token stats.");
+                    }
+                    KeyCode::Char('q' | 'Q') if no_ctrl_alt => {
+                        return LoopEffect::None;
+                    }
+                    _ => {}
+                }
             }
         }
         Overlay::Commands { selected, detail } => {
@@ -3180,6 +3395,21 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 state.overlay_scroll = state.overlay_scroll.saturating_add(step).min(max_scroll);
             }
         }
+        Overlay::Entropy { .. } => {}
+        Overlay::Stats {
+            summary,
+            selected,
+            cost_prompt,
+        } => {
+            if cost_prompt.is_none() {
+                let len = summary.models.len();
+                if up {
+                    *selected = selected.saturating_sub(1);
+                } else if len > 0 {
+                    *selected = (*selected + 1).min(len - 1);
+                }
+            }
+        }
         Overlay::Shortcuts { scroll }
         | Overlay::Diff { scroll, .. }
         | Overlay::Status { scroll, .. }
@@ -3754,6 +3984,14 @@ pub(crate) fn handle_overlay_paste(
                 prompt.error = None;
                 true
             }
+        }
+        Overlay::Stats {
+            cost_prompt: Some(prompt),
+            ..
+        } => {
+            prompt.input.push_str(&single);
+            prompt.error = None;
+            true
         }
         Overlay::Sessions { filter, selected, .. } => {
             state.confirm_delete_session = None;

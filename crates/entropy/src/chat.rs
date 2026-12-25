@@ -372,6 +372,11 @@ impl ChatStore {
         Self { root: chats_dir.into() }
     }
 
+    /// Returns the filesystem root directory containing per-project chat folders.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Default standalone Entropy chat store under the platform application-data directory.
     pub fn default_store() -> anyhow::Result<Self> {
         let dirs = directories::ProjectDirs::from("me", "aagedal", "Entropy")

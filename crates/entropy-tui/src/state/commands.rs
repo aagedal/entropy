@@ -197,6 +197,12 @@ impl AppState {
         if self.config.theme.is_some() {
             to_save.theme = self.config.theme.clone();
         }
+        if self.config.welcome_animation_loop.is_some() {
+            to_save.welcome_animation_loop = self.config.welcome_animation_loop;
+        }
+        if !self.config.model_pricing.is_empty() {
+            to_save.model_pricing = self.config.model_pricing.clone();
+        }
         if self.config.macos_option_shortcuts.is_some() {
             to_save.macos_option_shortcuts = self.config.macos_option_shortcuts;
         }
@@ -1159,9 +1165,159 @@ impl AppState {
                 self.overlay = Some(Overlay::Help);
                 CommandAction::None
             }
+            "entropy" => {
+                let mut parts = rest.split_whitespace();
+                let first = parts.next().unwrap_or("").to_ascii_lowercase();
+                let second = parts.next().map(|s| s.to_ascii_lowercase());
+                if matches!(first.as_str(), "stop" | "pause" | "off") {
+                    self.pause_entropy_animation();
+                    self.set_info_toast("Entropy animation paused.");
+                } else if first == "loop" {
+                    let next_loop = match second.as_deref() {
+                        None => !self.config.welcome_animation_loop_enabled(),
+                        Some("on" | "true" | "1" | "enable" | "yes") => true,
+                        Some("off" | "false" | "0" | "disable" | "no") => false,
+                        Some(_) => {
+                            self.push_notice(
+                                "Usage: `/entropy loop [on|off]` to toggle continuous welcome animation looping.",
+                                true,
+                            );
+                            return CommandAction::None;
+                        }
+                    };
+                    self.config.welcome_animation_loop = Some(next_loop);
+                    if !cfg!(test)
+                        && let Some(path) = EntropyConfig::global_path()
+                    {
+                        let _ = super::mutate_global_config_file(&path, |global| {
+                            global.welcome_animation_loop = Some(next_loop);
+                        });
+                    }
+                    if next_loop {
+                        self.welcome_anim_paused = false;
+                        self.set_toast(
+                            "Welcome animation loop: ON (loops while visible & focused).",
+                        );
+                    } else {
+                        self.welcome_anim_remaining = 0;
+                        self.welcome_anim_paused = false;
+                        if !self.busy && self.chat.messages.is_empty() {
+                            self.tick = 0;
+                        }
+                        self.set_toast(
+                            "Welcome animation loop: OFF (plays once on launch; `/entropy` to replay).",
+                        );
+                    }
+                } else if matches!(
+                    first.as_str(),
+                    "full" | "fullscreen" | "hd" | "hires" | "hi-res"
+                ) {
+                    self.open_entropy_fullscreen();
+                } else if first.is_empty()
+                    || matches!(first.as_str(), "play" | "run" | "replay" | "start")
+                {
+                    self.replay_entropy_animation();
+                } else {
+                    self.push_notice(
+                        "Usage: `/entropy` (replay once), `/entropy full` (hi-res fullscreen), `/entropy loop [on|off]`, or `/entropy stop`.",
+                        true,
+                    );
+                }
+                CommandAction::None
+            }
             "status" => {
                 self.status_breakdown_cache.borrow_mut().take();
                 self.overlay = Some(Overlay::Status { tab: 0, scroll: 0 });
+                CommandAction::None
+            }
+            "stats" => {
+                let trimmed = rest.trim();
+                if trimmed.is_empty() {
+                    self.open_stats_overlay();
+                    return CommandAction::None;
+                }
+                let mut parts = trimmed.split_whitespace();
+                let first = parts.next().unwrap_or("").to_ascii_lowercase();
+                if first == "export" {
+                    let fmt_raw = parts.next().unwrap_or("");
+                    let path_arg = parts.collect::<Vec<_>>().join(" ");
+                    if let Some(fmt) = entropy::StatsExportFormat::parse(fmt_raw) {
+                        let summary = self.build_usage_stats_summary();
+                        let explicit = (!path_arg.is_empty()).then_some(path_arg.as_str());
+                        match self.export_usage_stats(&summary, fmt, explicit) {
+                            Ok(dest) => {
+                                self.push_notice(
+                                    format!(
+                                        "Exported token stats ({}) to {}.",
+                                        fmt.label(),
+                                        dest.display()
+                                    ),
+                                    false,
+                                );
+                            }
+                            Err(err) => {
+                                self.push_notice(format!("Couldn't export stats: {err}"), true);
+                            }
+                        }
+                    } else {
+                        self.push_notice("Usage: `/stats csv [path]` or `/stats json [path]`.", true);
+                    }
+                } else if let Some(fmt) = entropy::StatsExportFormat::parse(&first) {
+                    let path_arg = parts.collect::<Vec<_>>().join(" ");
+                    let summary = self.build_usage_stats_summary();
+                    let explicit = (!path_arg.is_empty()).then_some(path_arg.as_str());
+                    match self.export_usage_stats(&summary, fmt, explicit) {
+                        Ok(dest) => {
+                            self.push_notice(
+                                format!(
+                                    "Exported token stats ({}) to {}.",
+                                    fmt.label(),
+                                    dest.display()
+                                ),
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            self.push_notice(format!("Couldn't export stats: {err}"), true);
+                        }
+                    }
+                } else if first == "cost" || first == "price" || first == "rate" {
+                    let Some(model_name) = parts.next() else {
+                        self.push_notice(
+                            "Usage: `/stats cost <model> <$/1M>` (or `<in> <out>`, or `clear`).",
+                            true,
+                        );
+                        return CommandAction::None;
+                    };
+                    let rate_raw = parts.collect::<Vec<_>>().join(" ");
+                    match entropy::parse_custom_pricing_input(&rate_raw) {
+                        Ok(Some(rate)) => {
+                            self.set_custom_model_pricing(model_name, Some(rate));
+                            self.push_notice(
+                                format!(
+                                    "Saved custom token cost for `{model_name}`: ${:.4} in / ${:.4} out per 1M tokens.",
+                                    rate.input_per_mtok, rate.output_per_mtok
+                                ),
+                                false,
+                            );
+                        }
+                        Ok(None) => {
+                            self.set_custom_model_pricing(model_name, None);
+                            self.push_notice(
+                                format!("Cleared custom token cost for `{model_name}`."),
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            self.push_notice(err, true);
+                        }
+                    }
+                } else {
+                    self.push_notice(
+                        "Usage: `/stats`, `/stats csv [path]`, `/stats json [path]`, or `/stats cost <model> <$/1M>`.",
+                        true,
+                    );
+                }
                 CommandAction::None
             }
             "theme" => {

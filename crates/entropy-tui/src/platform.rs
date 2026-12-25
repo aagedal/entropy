@@ -6,8 +6,9 @@ use std::path::PathBuf;
 
 use base64::Engine as _;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -20,6 +21,28 @@ use tokio::sync::mpsc;
 
 use crate::KBD_ENHANCED;
 use crate::state::{AppState, TuiEvent};
+
+/// Enables terminal mouse reporting for clicks, scroll wheel, and button-held drags
+/// (`?1000h`, `?1002h`, `?1015h`, `?1006h`) without any-event hover tracking (`?1003h`),
+/// preventing idle event-loop wakeups when the cursor merely passes over the terminal window.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EnableButtonMouseCapture;
+
+impl crossterm::Command for EnableButtonMouseCapture {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1015h\x1b[?1006h")
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        crossterm::Command::execute_winapi(&crossterm::event::EnableMouseCapture)
+    }
+
+    #[cfg(windows)]
+    fn is_ansi_code_supported(&self) -> bool {
+        crossterm::Command::is_ansi_code_supported(&crossterm::event::EnableMouseCapture)
+    }
+}
 
 /// Terminal suspend/restore primitive operations used around external subprocesses (e.g. `$EDITOR`).
 pub(crate) trait TerminalSuspendOps {
@@ -46,6 +69,7 @@ impl<W: io::Write> TerminalSuspendOps for CrosstermSuspendOps<'_, W> {
     }
 
     fn suspend_modes(&mut self, inline_mode: bool) -> io::Result<()> {
+        let _ = execute!(self.0.backend_mut(), DisableFocusChange);
         if inline_mode {
             execute!(self.0.backend_mut(), DisableBracketedPaste)?;
         } else {
@@ -68,10 +92,11 @@ impl<W: io::Write> TerminalSuspendOps for CrosstermSuspendOps<'_, W> {
     }
 
     fn enable_mouse(&mut self) -> io::Result<()> {
-        execute!(self.0.backend_mut(), EnableMouseCapture)
+        execute!(self.0.backend_mut(), EnableButtonMouseCapture)
     }
 
     fn enable_paste(&mut self) -> io::Result<()> {
+        let _ = execute!(self.0.backend_mut(), EnableFocusChange);
         execute!(self.0.backend_mut(), EnableBracketedPaste)
     }
 

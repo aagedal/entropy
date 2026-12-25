@@ -789,6 +789,7 @@ async fn run_turn_inner(
     let mut final_step_nudged = false;
     let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
     struct TurnMetricsGuard {
+        store: crate::chat::ChatStore,
         chat_id: String,
         model: String,
         completions_url: String,
@@ -844,6 +845,21 @@ async fn run_turn_inner(
                     "finished turn"
                 );
             }
+            let _ = crate::usage_stats::UsageStore::for_chat_store(&self.store).record(
+                &crate::usage_stats::UsageDelta {
+                    chat_id: self.chat_id.clone(),
+                    model: self.model.clone(),
+                    endpoint_url: self.completions_url.clone(),
+                    turns: 1,
+                    steps: self.steps as u64,
+                    tool_calls: self.tool_calls as u64,
+                    prompt_tokens: self.prompt_tokens,
+                    completion_tokens: self.completion_tokens,
+                    cached_tokens: self.cached_tokens,
+                    cache_write_tokens: self.cache_write_tokens,
+                    llm_ms: self.llm_ms,
+                },
+            );
             self.sink.emit(HarnessEvent::Metrics {
                 chat: self.chat_id.clone(),
                 metrics,
@@ -887,6 +903,7 @@ async fn run_turn_inner(
         }
     }
     let mut metrics_guard = TurnMetricsGuard {
+        store: cfg.store.clone(),
         chat_id: chat.id.clone(),
         model: cfg.endpoint.model.clone(),
         completions_url: cfg.endpoint.completions_url.clone(),

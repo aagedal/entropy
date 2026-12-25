@@ -3986,3 +3986,297 @@ fn persist_model_settings_preserves_in_memory_global_credentials_during_cli_over
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn welcome_animation_runs_once_and_replays_via_entropy_command() {
+    let loop_ticks = crate::ui::entropy_3d::LOOP_TICKS;
+    let mut state = test_state();
+
+    // 1. Fresh empty session launches with exactly one full animation cycle queued.
+    assert_eq!(state.welcome_anim_remaining, loop_ticks);
+    state.transcript_render_width.set(100);
+    assert!(state.can_animate_welcome_card());
+
+    // 2. `/entropy` and `/entropy ` sub-options are discoverable via slash autocomplete.
+    state.composer.text = "/entr".into();
+    state.composer.cursor = state.composer.text.len();
+    let suggs = state.slash_suggestions();
+    assert!(
+        suggs.iter().any(|s| s.insert == "/entropy"),
+        "expected /entropy in slash suggestions: {suggs:?}"
+    );
+    state.composer.text = "/entropy ".into();
+    state.composer.cursor = state.composer.text.len();
+    let sub_suggs = state.slash_suggestions();
+    assert!(
+        sub_suggs.iter().any(|s| s.insert == "/entropy full")
+            && sub_suggs.iter().any(|s| s.insert == "/entropy loop")
+            && sub_suggs.iter().any(|s| s.insert == "/entropy stop"),
+        "expected /entropy full, loop & stop sub-suggestions: {sub_suggs:?}"
+    );
+
+    // 2b. `/entropy loop` toggles continuous looping on/off cleanly (and `/entropy stop`
+    //     pauses the session without wiping the saved preference).
+    assert!(!state.config.welcome_animation_loop_enabled());
+    state.handle_slash_command("/entropy loop");
+    assert!(state.config.welcome_animation_loop_enabled());
+    assert!(!state.welcome_anim_paused);
+    state.handle_slash_command("/entropy stop");
+    assert!(state.welcome_anim_paused);
+    assert!(state.config.welcome_animation_loop_enabled());
+    state.handle_slash_command("/entropy loop");
+    assert!(!state.config.welcome_animation_loop_enabled());
+    assert!(!state.welcome_anim_paused);
+    state.handle_slash_command("/entropy loop on");
+    assert!(state.config.welcome_animation_loop_enabled());
+    state.handle_slash_command("/entropy loop off");
+    assert!(!state.config.welcome_animation_loop_enabled());
+
+    // 3. `/entropy stop` pauses immediately and lands cleanly on frame 0.
+    state.tick = 42;
+    state.handle_slash_command("/entropy stop");
+    assert_eq!(state.welcome_anim_remaining, 0);
+    assert_eq!(state.tick, 0);
+    assert!(state.overlay.is_none());
+
+    // 4. `/entropy` on empty wide welcome card replays inline without opening an overlay.
+    state.tick = 17;
+    state.handle_slash_command("/entropy");
+    assert_eq!(state.welcome_anim_remaining, loop_ticks);
+    assert_eq!(state.tick, 0);
+    assert!(state.overlay.is_none());
+
+    // 5. `/entropy` during an active chat opens the centered `Overlay::Entropy` replay modal.
+    state
+        .chat
+        .messages
+        .push(serde_json::json!({"role": "user", "content": "hi"}));
+    state.handle_slash_command("/entropy");
+    assert_eq!(state.welcome_anim_remaining, 0);
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Entropy {
+            anim_tick: 0,
+            remaining: Some(rem),
+            fullscreen: false,
+            paused: false,
+        }) if rem == loop_ticks
+    ));
+
+    // 6. `/entropy full` opens full-screen infinite-looping hi-res mode (`remaining: None`).
+    state.handle_slash_command("/entropy full");
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Entropy {
+            anim_tick: 0,
+            remaining: None,
+            fullscreen: true,
+            paused: false,
+        })
+    ));
+
+    // 7. `/entropy stop` closes the overlay and `start_new_chat` starts paused.
+    state.handle_slash_command("/entropy stop");
+    assert!(state.overlay.is_none());
+    state.welcome_anim_remaining = 10;
+    state.start_new_chat();
+    assert_eq!(state.welcome_anim_remaining, 0);
+
+    // 8. Keybindings inside `Overlay::Entropy`: Space pauses/resumes, `r` restarts, `f` toggles
+    //    fullscreen infinite loop, and `Esc` returns cleanly to regular input.
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    state.overlay = Some(Overlay::Entropy {
+        anim_tick: 55,
+        remaining: None,
+        fullscreen: true,
+        paused: false,
+    });
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Entropy {
+            anim_tick: 55,
+            remaining: None,
+            fullscreen: true,
+            paused: true,
+        })
+    ));
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Entropy {
+            anim_tick: 0,
+            remaining: None,
+            fullscreen: true,
+            paused: false,
+        })
+    ));
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Entropy {
+            anim_tick: 0,
+            remaining: Some(rem),
+            fullscreen: false,
+            paused: false,
+        }) if rem == loop_ticks
+    ));
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(state.overlay.is_none());
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn stats_overlay_navigates_models_edits_local_cost_and_exports_csv_json() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut state = test_state();
+    let usage_store = entropy::UsageStore::for_chat_store(&state.store);
+    usage_store
+        .record(&entropy::UsageDelta {
+            chat_id: "c1".into(),
+            model: "qwen3-coder:30b".into(),
+            endpoint_url: "http://127.0.0.1:8080/v1/chat/completions".into(),
+            turns: 3,
+            steps: 7,
+            tool_calls: 5,
+            prompt_tokens: 400_000,
+            completion_tokens: 60_000,
+            cached_tokens: 100_000,
+            cache_write_tokens: 0,
+            llm_ms: 8_000,
+        })
+        .unwrap();
+    usage_store
+        .record(&entropy::UsageDelta {
+            chat_id: "c2".into(),
+            model: "claude-sonnet-4-5".into(),
+            endpoint_url: "https://api.anthropic.com/v1/messages".into(),
+            turns: 2,
+            steps: 4,
+            tool_calls: 2,
+            prompt_tokens: 200_000,
+            completion_tokens: 20_000,
+            cached_tokens: 120_000,
+            cache_write_tokens: 20_000,
+            llm_ms: 5_000,
+        })
+        .unwrap();
+
+    // 1. `/stats` opens the overlay sorted by total tokens (qwen3-coder:30b first, claude second).
+    state.handle_slash_command("/stats");
+    match &state.overlay {
+        Some(Overlay::Stats {
+            summary,
+            selected,
+            cost_prompt,
+        }) => {
+            assert_eq!(*selected, 0);
+            assert!(cost_prompt.is_none());
+            assert_eq!(summary.total_models, 2);
+            assert_eq!(summary.models[0].record.model, "qwen3-coder:30b");
+            assert_eq!(summary.models[1].record.model, "claude-sonnet-4-5");
+            assert!(summary.models[0].estimated_cost_usd.is_none());
+            assert!(summary.models[1].estimated_cost_usd.unwrap() > 0.0);
+        }
+        other => panic!("expected Overlay::Stats, got {other:?}"),
+    }
+
+    // 2. Arrow Down / Up switches selected model.
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    assert!(matches!(state.overlay, Some(Overlay::Stats { selected: 1, .. })));
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx);
+    assert!(matches!(state.overlay, Some(Overlay::Stats { selected: 0, .. })));
+
+    // 3. Press `c` on the local model, enter `0.05 / 0.20`, press Enter -> updates local cost!
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Stats {
+            cost_prompt: Some(_),
+            ..
+        })
+    ));
+    for ch in "0.05 / 0.20".chars() {
+        crate::input::handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &tx,
+        );
+    }
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+    );
+    match &state.overlay {
+        Some(Overlay::Stats {
+            summary,
+            cost_prompt,
+            ..
+        }) => {
+            assert!(cost_prompt.is_none());
+            assert_eq!(
+                summary.models[0].pricing_source,
+                entropy::PricingSource::Custom
+            );
+            // 400k * 0.05 / 1M + 60k * 0.20 / 1M = 0.02 + 0.012 = $0.032
+            assert!((summary.local_cost_usd - 0.032).abs() < 1e-9);
+        }
+        other => panic!("expected updated Overlay::Stats, got {other:?}"),
+    }
+
+    // 4. Esc inside cost prompt only cancels the prompt; Esc again closes Stats.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+        &tx,
+    );
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Stats {
+            cost_prompt: None,
+            ..
+        })
+    ));
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(state.overlay.is_none());
+
+    // 5. `/stats csv <path>` and `/stats json <path>` export real files.
+    let csv_path = state.workspace_root.join("out-stats.csv");
+    let json_path = state.workspace_root.join("out-stats.json");
+    state.handle_slash_command(&format!("/stats csv {}", csv_path.display()));
+    state.handle_slash_command(&format!("/stats json {}", json_path.display()));
+    let csv_body = std::fs::read_to_string(&csv_path).unwrap();
+    assert!(csv_body.contains("qwen3-coder:30b,local,"));
+    assert!(csv_body.contains("claude-sonnet-4-5,api,anthropic,"));
+    let json_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+    assert_eq!(json_val["totals"]["total_tokens"], 680_000);
+    assert_eq!(json_val["models"].as_array().unwrap().len(), 2);
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

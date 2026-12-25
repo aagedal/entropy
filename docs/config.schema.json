@@ -116,6 +116,25 @@
       "maximum": 65535,
       "description": "Max conversation column width on wide terminals (default 120; 0 = full width)."
     },
+    "welcome_animation_loop": {
+      "type": "boolean",
+      "default": false,
+      "description": "Continuously loop the 3D Braille welcome animation while visible and focused (default false: plays once on launch, toggle via `/entropy loop`)."
+    },
+    "model_pricing": {
+      "type": "object",
+      "description": "Optional per-model token cost overrides in USD per 1M tokens (useful for local model power/hardware estimates or custom cloud rates).",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "input_per_mtok": { "type": "number", "minimum": 0 },
+          "output_per_mtok": { "type": "number", "minimum": 0 },
+          "cache_read_per_mtok": { "type": "number", "minimum": 0 },
+          "cache_write_per_mtok": { "type": "number", "minimum": 0 }
+        },
+        "additionalProperties": false
+      }
+    },
     "macos_option_shortcuts": { "type": "boolean" },
     "auto_update_check": { "type": "boolean" },
     "image_auto_resize": {

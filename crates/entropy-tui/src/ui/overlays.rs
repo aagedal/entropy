@@ -73,6 +73,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         | Overlay::Diff { .. }
         | Overlay::Status { .. }
         | Overlay::Context { .. }
+        | Overlay::Stats { .. }
         | Overlay::Skills { detail_scroll: Some(_), .. } => centered_rect(88, 82, area),
         Overlay::Providers {
             endpoint_editor: Some(_),
@@ -88,6 +89,19 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         | Overlay::HistorySearch { .. }
         | Overlay::Copy { .. } => {
             centered_rect(84, 78, area)
+        }
+        Overlay::Entropy { fullscreen: true, .. } => area,
+        Overlay::Entropy {
+            fullscreen: false, ..
+        } => {
+            let w = 52u16.min(area.width.saturating_sub(4).max(1));
+            let h = 13u16.min(area.height.saturating_sub(2).max(1));
+            Rect {
+                x: area.x + area.width.saturating_sub(w) / 2,
+                y: area.y + area.height.saturating_sub(h) / 2,
+                width: w,
+                height: h,
+            }
         }
         _ => centered_rect(74, 68, area),
     }
@@ -130,6 +144,13 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         }
         Overlay::Context { breakdown, scroll } => {
             draw_context_overlay(frame, popup, state, breakdown, *scroll);
+        }
+        Overlay::Stats {
+            summary,
+            selected,
+            cost_prompt,
+        } => {
+            draw_stats_overlay(frame, popup, summary, *selected, cost_prompt.as_ref());
         }
         Overlay::Rewind { turns, selected } => {
             let title_pos = if turns.is_empty() {
@@ -1217,6 +1238,14 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         Overlay::Shortcuts { scroll } => {
             draw_shortcuts_overlay(frame, popup, state, *scroll);
         }
+        Overlay::Entropy {
+            anim_tick,
+            remaining,
+            fullscreen,
+            paused,
+        } => {
+            draw_entropy_overlay(frame, popup, *anim_tick, *remaining, *fullscreen, *paused);
+        }
         Overlay::Help => {
             let help_row = |cmd: &'static str, desc: &'static str| -> Line<'static> {
                 Line::from(vec![
@@ -1236,6 +1265,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/minimal [on|off]", "Minimal context (bash-only) mode with auto-approvals (security warning)"),
                 help_row("/goal <objective|clear>", "Autonomous Goal mode: work & verify until complete"),
                 help_row("/status", "Open tabbed status & settings panel (with quick-edit hotkeys)"),
+                help_row("/stats [csv|json|cost]", "Per-model token usage, API/local costs, and CSV/JSON export"),
                 help_row("/sandbox [mode]", "OS shell sandbox: workspace | workspace-net | off"),
                 help_row("/approvals <mode>", "Approval policy: commands | everything | never"),
                 help_row("/trust [status|revoke]", "Review or manage trusted .entropy/config.toml settings"),
@@ -1268,6 +1298,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/tools · /thinking", "Toggle expanded tool output · reasoning blocks"),
                 help_row("/mcp [auth] · /skills", "Inspect/OAuth-login MCP servers · browse SKILL.md"),
                 help_row("/import [skills] [src]", "Migrate MCP servers or skills (--apply / --adapt)"),
+                help_row("/entropy [full|loop|stop]", "Replay 3D animation, `full` hi-res loop, or toggle `loop`"),
                 help_row("/keys · /quit", "Open keyboard shortcuts viewer · exit Entropy"),
             ];
             let block = Block::default()
@@ -1280,6 +1311,639 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             render_scrollable_modal_lines(frame, popup, state, block, lines);
         }
     }
+}
+
+fn format_rate_per_mtok(rate: f64) -> String {
+    if rate == 0.0 {
+        "$0".into()
+    } else if rate < 0.01 {
+        format!("${rate:.4}")
+    } else if rate < 1.0 {
+        format!("${rate:.3}")
+    } else {
+        format!("${rate:.2}")
+    }
+}
+
+fn draw_stats_overlay(
+    frame: &mut Frame,
+    popup: Rect,
+    summary: &entropy::UsageStatsSummary,
+    selected: usize,
+    cost_prompt: Option<&crate::state::StatsCostPrompt>,
+) {
+    let bottom_hint = if cost_prompt.is_some() {
+        " Enter save · empty/clear to remove · Esc cancel "
+    } else {
+        " ↑↓ select model · c set cost · e export JSON · v export CSV · r refresh · Esc close "
+    };
+    let outer = Block::default()
+        .title(Span::styled(
+            " Token Stats ",
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(bottom_hint, Style::default().fg(c_muted())))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_border_focus()))
+        .style(surface_style());
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+    if inner.width < 10 || inner.height < 4 {
+        return;
+    }
+
+    // Top overview panel + split bottom master/detail view.
+    let overview_h = 4u16.min(inner.height);
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(overview_h), Constraint::Min(1)])
+        .split(inner);
+
+    // 1. Top Total Usage overview.
+    let cache_part = summary
+        .overall_cache_hit_ratio()
+        .map(|r| format!(" · {:.0}% cached", r * 100.0))
+        .unwrap_or_default();
+    let avg_tps_part = if summary.total_llm_ms > 0 && summary.total_completion_tokens > 0 {
+        let tps = summary.total_completion_tokens as f64 / (summary.total_llm_ms as f64 / 1_000.0);
+        format!(" · {tps:.1} tok/s")
+    } else {
+        String::new()
+    };
+    let mut cost_spans = vec![Span::styled("  Cost   ", Style::default().fg(c_muted()))];
+    if summary.has_any_priced_model {
+        cost_spans.push(Span::styled(
+            entropy::format_usd(summary.total_cost_usd),
+            Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
+        ));
+        let mut breakdown = Vec::new();
+        if summary.api_cost_usd > 0.0 {
+            breakdown.push(format!("API {}", entropy::format_usd(summary.api_cost_usd)));
+        }
+        if summary.local_cost_usd > 0.0 {
+            breakdown.push(format!(
+                "Local {}",
+                entropy::format_usd(summary.local_cost_usd)
+            ));
+        }
+        if !breakdown.is_empty() {
+            cost_spans.push(Span::styled(
+                format!(" ({})", breakdown.join(" · ")),
+                Style::default().fg(c_muted()),
+            ));
+        }
+        if summary.unpriced_local_models > 0 {
+            cost_spans.push(Span::styled(
+                format!(
+                    " · {} local unpriced",
+                    summary.unpriced_local_models
+                ),
+                Style::default().fg(c_muted()),
+            ));
+        }
+    } else if summary.total_models == 0 {
+        cost_spans.push(Span::styled("$0.00", Style::default().fg(c_muted())));
+    } else {
+        cost_spans.push(Span::styled(
+            "unpriced (press c to set optional $/1M cost)",
+            Style::default().fg(c_muted()),
+        ));
+    }
+
+    let rule_w = sections[0].width as usize;
+    let overview_lines = vec![
+        Line::from(vec![
+            Span::styled(
+                "  TOTAL USAGE  ",
+                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "{} model{} · {} turn{} · {} step{} · {} tool{}{avg_tps_part}",
+                    summary.total_models,
+                    if summary.total_models == 1 { "" } else { "s" },
+                    summary.total_turns,
+                    if summary.total_turns == 1 { "" } else { "s" },
+                    summary.total_steps,
+                    if summary.total_steps == 1 { "" } else { "s" },
+                    summary.total_tool_calls,
+                    if summary.total_tool_calls == 1 { "" } else { "s" },
+                ),
+                Style::default().fg(c_muted()),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  Tokens ", Style::default().fg(c_muted())),
+            Span::styled(
+                fmt_tokens_detailed(summary.total_tokens),
+                Style::default()
+                    .fg(c_surface_fg())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "  ({} in · {} out{cache_part})",
+                    fmt_tokens(summary.total_prompt_tokens),
+                    fmt_tokens(summary.total_completion_tokens),
+                ),
+                Style::default().fg(c_muted()),
+            ),
+        ]),
+        Line::from(cost_spans),
+        Line::from(Span::styled(
+            "─".repeat(rule_w),
+            Style::default().fg(c_border_subtle()),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(overview_lines), sections[0]);
+
+    let body = sections[1];
+    if summary.models.is_empty() {
+        let empty = vec![
+            Line::default(),
+            Line::from(Span::styled(
+                "  No token usage recorded yet.",
+                Style::default()
+                    .fg(c_surface_fg())
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::default(),
+            Line::from(Span::styled(
+                "  Send a prompt to start tracking per-model token usage and API/local costs.",
+                Style::default().fg(c_muted()),
+            )),
+            Line::from(Span::styled(
+                "  You can also pre-configure local model costs with `/stats cost <model> <$/1M>`.",
+                Style::default().fg(c_muted()),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(empty).wrap(Wrap { trim: false }), body);
+        return;
+    }
+
+    let clamped_sel = selected.min(summary.models.len() - 1);
+    let (left_area, right_area, side_by_side) = if body.width >= 58 {
+        let left_w = ((body.width as usize) * 36 / 100)
+            .clamp(22, 36)
+            .min(body.width.saturating_sub(30) as usize) as u16;
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(left_w), Constraint::Min(24)])
+            .split(body);
+        (panes[0], panes[1], true)
+    } else {
+        let list_h = (summary.models.len() as u16 + 1).clamp(3, 6).min(body.height / 2);
+        let panes = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(list_h), Constraint::Min(3)])
+            .split(body);
+        (panes[0], panes[1], false)
+    };
+
+    // 2. Left pane: selectable list of models.
+    let left_header = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(left_area);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                format!(" Models ({}) ", summary.models.len()),
+                Style::default()
+                    .fg(c_accent_alt())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("tok", Style::default().fg(c_muted())),
+        ])),
+        left_header[0],
+    );
+
+    let list_inner_w = left_header[1].width as usize;
+    let items: Vec<ListItem> = summary
+        .models
+        .iter()
+        .map(|m| {
+            let tok_str = fmt_tokens(m.record.total_tokens());
+            let tag = if m.record.is_local { "L" } else { "A" };
+            let tag_col = if m.record.is_local {
+                c_accent_alt()
+            } else {
+                c_accent()
+            };
+            // Reserve 2 (highlight symbol) + 3 (`L `) + 1 + tok_str + 1 margin.
+            let name_budget = list_inner_w
+                .saturating_sub(tok_str.len() + 7)
+                .max(6);
+            let name = truncate_display(
+                &sanitize_terminal_text(&m.record.model),
+                name_budget,
+            );
+            let pad = name_budget.saturating_sub(name.width());
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{tag} "), Style::default().fg(tag_col)),
+                Span::styled(name, Style::default().fg(c_surface_fg())),
+                Span::raw(" ".repeat(pad + 1)),
+                Span::styled(tok_str, Style::default().fg(c_muted())),
+            ]))
+        })
+        .collect();
+    let list = List::new(items)
+        .highlight_style(list_highlight_style())
+        .highlight_symbol("▸ ");
+    let mut list_state = ListState::default();
+    list_state.select(Some(clamped_sel));
+    frame.render_stateful_widget(list, left_header[1], &mut list_state);
+
+    // 3. Right pane: detailed stats for the selected model (+ optional inline cost editor).
+    let detail_block = if side_by_side {
+        Block::default()
+            .borders(Borders::LEFT)
+            .border_style(Style::default().fg(c_border_subtle()))
+            .style(surface_style())
+    } else {
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(c_border_subtle()))
+            .style(surface_style())
+    };
+    let detail_inner = detail_block.inner(right_area);
+    frame.render_widget(detail_block, right_area);
+    if detail_inner.width < 8 || detail_inner.height < 2 {
+        return;
+    }
+
+    let m = &summary.models[clamped_sel];
+    let r = &m.record;
+    let prompt_h = if cost_prompt.is_some() { 4u16 } else { 0u16 };
+    let detail_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(1),
+            Constraint::Length(prompt_h.min(detail_inner.height)),
+        ])
+        .split(detail_inner);
+
+    let w = detail_chunks[0].width.saturating_sub(2) as usize;
+    let (ep_badge, ep_col) = if r.is_local {
+        (" Local ", c_accent_alt())
+    } else {
+        (" API ", c_accent())
+    };
+    let model_title = truncate_display(
+        &sanitize_terminal_text(&r.model),
+        w.saturating_sub(ep_badge.len() + 3).max(8),
+    );
+    let bar_w = w.saturating_sub(24).clamp(8, 28);
+    let filled = ((m.token_share * bar_w as f64).round() as usize).min(bar_w);
+    let share_bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
+
+    let row_kv = |label: &'static str, val: String, val_col: Color| -> Line<'static> {
+        Line::from(vec![
+            Span::styled(format!("  {label:<12} "), Style::default().fg(c_muted())),
+            Span::styled(val, Style::default().fg(val_col)),
+        ])
+    };
+
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                model_title,
+                Style::default()
+                    .fg(c_surface_fg())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                ep_badge,
+                Style::default()
+                    .fg(c_badge_fg())
+                    .bg(ep_col)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(Span::styled(
+            format!(" {}", "─".repeat(w.max(1))),
+            Style::default().fg(c_border_subtle()),
+        )),
+    ];
+
+    if !r.provider.is_empty() {
+        lines.push(row_kv(
+            "Endpoint",
+            sanitize_terminal_text(&r.provider),
+            c_surface_fg(),
+        ));
+    }
+    lines.push(Line::from(vec![
+        Span::styled(format!("  {:<12} ", "Share"), Style::default().fg(c_muted())),
+        Span::styled(share_bar, Style::default().fg(ep_col)),
+        Span::styled(
+            format!("  {:.1}%", m.token_share * 100.0),
+            Style::default().fg(c_surface_fg()),
+        ),
+    ]));
+    lines.push(row_kv(
+        "Total",
+        fmt_tokens_detailed(r.total_tokens()),
+        c_surface_fg(),
+    ));
+    lines.push(row_kv(
+        "  Prompt",
+        format!(
+            "{}  (uncached {})",
+            fmt_tokens_detailed(r.prompt_tokens),
+            fmt_tokens(r.uncached_prompt_tokens())
+        ),
+        c_surface_fg(),
+    ));
+    if r.cached_tokens > 0 || r.cache_write_tokens > 0 {
+        let hit_note = r
+            .cache_hit_ratio()
+            .map(|ratio| format!(" · {:.0}% hit", ratio * 100.0))
+            .unwrap_or_default();
+        lines.push(row_kv(
+            "  Cached",
+            format!(
+                "{} read · {} write{hit_note}",
+                fmt_tokens(r.cached_tokens),
+                fmt_tokens(r.cache_write_tokens)
+            ),
+            c_ok(),
+        ));
+    }
+    lines.push(row_kv(
+        "  Output",
+        fmt_tokens_detailed(r.completion_tokens),
+        c_surface_fg(),
+    ));
+    lines.push(row_kv(
+        "Activity",
+        format!(
+            "{} session{} · {} turn{} · {} step{} · {} tool{}",
+            r.sessions,
+            if r.sessions == 1 { "" } else { "s" },
+            r.turns,
+            if r.turns == 1 { "" } else { "s" },
+            r.steps,
+            if r.steps == 1 { "" } else { "s" },
+            r.tool_calls,
+            if r.tool_calls == 1 { "" } else { "s" },
+        ),
+        c_surface_fg(),
+    ));
+    if let Some(tps) = r.avg_tokens_per_sec() {
+        let secs = r.llm_ms as f64 / 1_000.0;
+        lines.push(row_kv(
+            "Throughput",
+            format!("{tps:.1} tok/s  ({secs:.1}s LLM time)"),
+            c_accent_alt(),
+        ));
+    }
+    if r.last_used_at > 0 {
+        let last = entropy::format_unix_utc(r.last_used_at)
+            .replace('T', " ")
+            .replace('Z', " UTC");
+        lines.push(row_kv("Last used", last, c_muted()));
+    }
+
+    lines.push(Line::default());
+    let src_badge = match m.pricing_source {
+        entropy::PricingSource::Custom => ("custom", c_accent_alt()),
+        entropy::PricingSource::BuiltInApi => ("built-in API", c_accent()),
+        entropy::PricingSource::Unpriced => {
+            if r.is_local {
+                ("local · optional", c_muted())
+            } else {
+                ("unpriced", c_muted())
+            }
+        }
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            "  Cost & Pricing  ",
+            Style::default()
+                .fg(c_accent())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("[{}]", src_badge.0), Style::default().fg(src_badge.1)),
+    ]));
+    if let Some(pricing) = m.pricing {
+        lines.push(row_kv(
+            "  Rate / 1M",
+            format!(
+                "{} in / {} out",
+                format_rate_per_mtok(pricing.input_per_mtok),
+                format_rate_per_mtok(pricing.output_per_mtok),
+            ),
+            c_surface_fg(),
+        ));
+        if (pricing.cache_read_per_mtok - pricing.input_per_mtok).abs() > 1e-6
+            || (pricing.cache_write_per_mtok - pricing.input_per_mtok).abs() > 1e-6
+        {
+            lines.push(row_kv(
+                "  Cache / 1M",
+                format!(
+                    "{} read / {} write",
+                    format_rate_per_mtok(pricing.cache_read_per_mtok),
+                    format_rate_per_mtok(pricing.cache_write_per_mtok),
+                ),
+                c_muted(),
+            ));
+        }
+        if let Some(usd) = m.estimated_cost_usd {
+            lines.push(row_kv(
+                "  Est. cost",
+                entropy::format_usd(usd),
+                c_ok(),
+            ));
+        }
+        lines.push(Line::from(Span::styled(
+            "  Press [c] to edit or clear custom $/1M rate.",
+            Style::default().fg(c_muted()),
+        )));
+    } else if r.is_local {
+        lines.push(row_kv("  Est. cost", "$0.00 (local)".into(), c_muted()));
+        lines.push(Line::from(Span::styled(
+            "  Press [c] to add optional $/1M cost (e.g. power / hardware).",
+            Style::default().fg(c_muted()),
+        )));
+    } else {
+        lines.push(row_kv(
+            "  Est. cost",
+            "— (unknown model rate)".into(),
+            c_muted(),
+        ));
+        lines.push(Line::from(Span::styled(
+            "  Press [c] to set a custom $/1M token rate.",
+            Style::default().fg(c_muted()),
+        )));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }),
+        detail_chunks[0],
+    );
+
+    if let Some(prompt) = cost_prompt
+        && detail_chunks[1].height >= 3
+    {
+        let label = if prompt.is_local {
+            " Custom local rate ($/1M tok) "
+        } else {
+            " Custom rate override ($/1M tok) "
+        };
+        let prompt_block = Block::default()
+            .title(Span::styled(
+                label,
+                Style::default()
+                    .fg(c_accent_alt())
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(c_accent_alt()))
+            .style(surface_style());
+        let prompt_inner = prompt_block.inner(detail_chunks[1]);
+        frame.render_widget(prompt_block, detail_chunks[1]);
+
+        let mut p_lines = vec![Line::from(vec![
+            Span::styled(" $ ", Style::default().fg(c_accent())),
+            Span::styled(
+                prompt.input.as_str(),
+                Style::default()
+                    .fg(c_surface_fg())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("▏", Style::default().fg(c_accent())),
+        ])];
+        if let Some(err) = &prompt.error {
+            p_lines.push(Line::from(Span::styled(
+                format!(" {err}"),
+                Style::default().fg(c_err()),
+            )));
+        } else {
+            p_lines.push(Line::from(Span::styled(
+                " e.g. `0.05` (flat) or `0.05 / 0.20` (in / out); empty clears",
+                Style::default().fg(c_muted()),
+            )));
+        }
+        frame.render_widget(Paragraph::new(p_lines), prompt_inner);
+    }
+}
+
+fn draw_entropy_overlay(
+    frame: &mut Frame,
+    popup: Rect,
+    anim_tick: usize,
+    remaining: Option<usize>,
+    fullscreen: bool,
+    paused: bool,
+) {
+    let has_color = c_accent() != Color::Reset;
+    let is_paused = paused || remaining == Some(0);
+    let cycle_t = (anim_tick % super::entropy_3d::LOOP_TICKS) as f32
+        / (super::entropy_3d::LOOP_TICKS as f32);
+    let phase = super::entropy_3d::EntropyPhase::from_unit(cycle_t);
+    let (phase_glyph, phase_col) = match phase {
+        super::entropy_3d::EntropyPhase::OrderPulse => ("◆", c_accent()),
+        super::entropy_3d::EntropyPhase::Dispersion => ("✧", c_accent_alt()),
+        super::entropy_3d::EntropyPhase::GravityWave => ("◎", c_branch()),
+        super::entropy_3d::EntropyPhase::Reformation => ("✦", c_ok()),
+    };
+
+    if fullscreen {
+        let stage_cols = (popup.width as usize).max(1);
+        let stage_rows = (popup.height.saturating_sub(1) as usize).max(1);
+        let braille_rows = super::entropy_3d::render_entropy_3d_rows_hires(
+            anim_tick,
+            stage_cols,
+            stage_rows,
+            has_color,
+        );
+        let mut lines: Vec<Line<'static>> = Vec::with_capacity(popup.height as usize);
+        for row in braille_rows {
+            lines.push(Line::from(row));
+        }
+        if popup.height >= 2 {
+            let mut hud = vec![
+                Span::styled(
+                    " ❖ ENTROPY ",
+                    Style::default()
+                        .fg(c_accent())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("· ", Style::default().fg(c_border_subtle())),
+                Span::styled(format!("{phase_glyph} "), Style::default().fg(phase_col)),
+                Span::styled(
+                    phase.label(),
+                    Style::default().fg(blend_color(c_muted(), phase_col, 0.55)),
+                ),
+            ];
+            if is_paused {
+                hud.push(Span::styled(" · paused", Style::default().fg(c_warn())));
+            }
+            hud.push(Span::styled(
+                if is_paused {
+                    "   Space resume · r restart · f compact · Esc exit"
+                } else {
+                    "   Space pause · r restart · f compact · Esc exit"
+                },
+                Style::default().fg(c_muted()),
+            ));
+            lines.push(Line::from(hud).centered());
+        }
+        frame.render_widget(Paragraph::new(lines), popup);
+        return;
+    }
+
+    let inner_w = popup.width.saturating_sub(2) as usize;
+    let inner_h = popup.height.saturating_sub(2) as usize;
+    let stage_cols = inner_w.saturating_sub(4).clamp(10, 26);
+    let stage_rows = inner_h.saturating_sub(3).clamp(4, 7);
+
+    let braille_rows =
+        super::entropy_3d::render_entropy_3d_rows(anim_tick, stage_cols, stage_rows, has_color);
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(stage_rows + 3);
+    lines.push(Line::default());
+    let left_pad = inner_w.saturating_sub(stage_cols) / 2;
+    for row in braille_rows {
+        let mut spans = Vec::with_capacity(row.len() + 1);
+        if left_pad > 0 {
+            spans.push(Span::raw(" ".repeat(left_pad)));
+        }
+        spans.extend(row);
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::default());
+    let mut caption = vec![
+        Span::styled(format!("{phase_glyph} "), Style::default().fg(phase_col)),
+        Span::styled(
+            phase.label(),
+            Style::default().fg(blend_color(c_muted(), phase_col, 0.55)),
+        ),
+    ];
+    if is_paused {
+        caption.push(Span::styled("  · paused", Style::default().fg(c_muted())));
+    }
+    lines.push(Line::from(caption).centered());
+
+    let block = Block::default()
+        .title(Span::styled(
+            " ❖ Entropy ",
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            " f fullscreen · r replay · Esc close ",
+            Style::default().fg(c_muted()),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_border_focus()))
+        .style(surface_style());
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
 fn draw_copy_overlay(

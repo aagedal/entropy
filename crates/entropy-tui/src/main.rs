@@ -22,9 +22,10 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use clap::{Parser, ValueEnum};
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, Event, EventStream, KeyCode, KeyEventKind, KeyModifiers,
+    KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::{execute, queue};
 use crossterm::terminal::{
@@ -53,8 +54,9 @@ use crate::input::{
     handle_overlay_paste, match_alt_shortcut_with,
 };
 use crate::platform::{
-    copy_last_response, copy_text_to_clipboard, open_config_editor, open_external_editor,
-    open_memory_editor, spawn_clipboard_image_attach, try_attach_dropped_image,
+    EnableButtonMouseCapture, copy_last_response, copy_text_to_clipboard, open_config_editor,
+    open_external_editor, open_memory_editor, spawn_clipboard_image_attach,
+    try_attach_dropped_image,
 };
 #[cfg(test)]
 use crate::platform::{
@@ -1735,6 +1737,7 @@ where
     F: FnOnce() -> io::Result<()>,
 {
     let _ = execute!(out, EndSynchronizedUpdate);
+    let _ = execute!(out, DisableFocusChange);
     if pop_kbd {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
@@ -1929,7 +1932,7 @@ async fn run_tui(
     let mut terminal = if inline_mode {
         let (_, rows) = crossterm::terminal::size().unwrap_or((100, 28));
         let inline_h = rows.saturating_sub(4).clamp(10, 18);
-        execute!(stdout, EnableBracketedPaste)?;
+        execute!(stdout, EnableBracketedPaste, EnableFocusChange)?;
         term_guard.enabled_paste = true;
         if kbd_enhanced
             && execute!(
@@ -1951,8 +1954,9 @@ async fn run_tui(
         execute!(
             stdout,
             EnterAlternateScreen,
-            EnableMouseCapture,
-            EnableBracketedPaste
+            EnableButtonMouseCapture,
+            EnableBracketedPaste,
+            EnableFocusChange
         )?;
         term_guard.entered_alt = true;
         term_guard.enabled_paste = true;
@@ -2031,6 +2035,7 @@ async fn run_tui(
     // Best-effort restore every terminal mode without short-circuiting so a failure in
     // `disable_raw_mode()` never skips leaving the alternate screen or showing the cursor.
     let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+    let _ = execute!(terminal.backend_mut(), DisableFocusChange);
     if KBD_ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
     }
@@ -2139,7 +2144,8 @@ async fn tui_event_loop<W: io::Write>(
     let mut term_events = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // Dedicated 20 FPS ticker for the looping 3D Braille welcome animation (0% CPU once chat starts).
+    // Dedicated 20 FPS ticker for the one-shot 3D Braille launch / `/entropy` animation
+    // (disarmed automatically once the cycle completes, leaving 0 idle wakeups).
     let mut welcome_ticker = tokio::time::interval(Duration::from_millis(50));
     welcome_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut term_signals = TermSignals::install();
@@ -2234,8 +2240,7 @@ async fn tui_event_loop<W: io::Write>(
     }
     let mut osc7577 = resume::Osc7577Resume::from_env();
     let mut last_osc_key: Option<OscResumeKey> = None;
-    let mut last_user_interaction = Instant::now();
-    const WELCOME_IDLE_PAUSE: Duration = Duration::from_secs(60);
+    let mut terminal_focused = true;
     let mut idle_check = tokio::time::interval(Duration::from_secs(15));
     idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut warm_handle: Option<tokio::task::JoinHandle<()>> = None;
@@ -2313,32 +2318,42 @@ async fn tui_event_loop<W: io::Write>(
             }
         }
 
-        let welcome_visible = state.chat.messages.is_empty()
-            && state.streaming_content.is_empty()
-            && state.streaming_reasoning.is_empty()
-            && state.overlay.is_none()
-            && state.pending_approval.is_none();
-        let welcome_stage_fits = state
-            .transcript_render_width
-            .get()
-            .saturating_sub(6)
-            .clamp(24, 78)
-            .saturating_sub(4)
-            >= 50;
-        let welcome_animating = welcome_visible
-            && welcome_stage_fits
-            && !state.busy
-            && !state.inline_mode
-            && last_user_interaction.elapsed() < WELCOME_IDLE_PAUSE;
+        if state.welcome_anim_remaining > 0 && !state.chat.messages.is_empty() {
+            state.welcome_anim_remaining = 0;
+        }
+        let entropy_overlay_animating = matches!(
+            state.overlay,
+            Some(crate::state::Overlay::Entropy {
+                remaining,
+                paused: false,
+                ..
+            }) if remaining.is_none_or(|r| r > 0)
+        ) && terminal_focused;
+        let welcome_looping =
+            state.config.welcome_animation_loop_enabled() && !state.welcome_anim_paused;
+        let welcome_animating = state.can_animate_welcome_card()
+            && terminal_focused
+            && (welcome_looping || state.welcome_anim_remaining > 0);
+        let fast_animating = welcome_animating || entropy_overlay_animating;
         let needs_animation = state.busy
             || state.connection.connecting
             || state.update_in_progress
-            || welcome_animating
+            || fast_animating
             || state.queued_prompt.is_some()
             || state.queued_compact.is_some()
             || !state.queued_turn_items.is_empty()
             || state.active_subagents.values().any(|s| s.is_running())
             || state.has_running_bash_commands();
+        let needs_idle_warm_check = state.connection.cache_warming
+            == entropy::CacheWarmingMode::Idle
+            && state.connection.wire == entropy::WireProtocol::AnthropicMessages
+            && state.connection.is_ready()
+            && !state.busy
+            && !state.connection.connecting
+            && !state.cache_warm_in_flight
+            && !state.chat.messages.is_empty()
+            && state.idle_warm_count < MAX_IDLE_WARMS
+            && state.last_llm_activity.is_some();
         let toast_expiry = if !needs_animation {
             state.toast_remaining()
         } else {
@@ -2362,7 +2377,6 @@ async fn tui_event_loop<W: io::Write>(
                 let Some(Ok(first_ev)) = maybe_ev else {
                     break;
                 };
-                last_user_interaction = Instant::now();
                 // Drain immediately ready terminal events (up to 64) before drawing so high-rate
                 // mouse drags, wheel bursts, and key repeats coalesce cleanly within FRAME_BUDGET.
                 let mut next_ev = Some(first_ev);
@@ -2535,6 +2549,12 @@ async fn tui_event_loop<W: io::Write>(
                             state.clear_selection();
                             dirty = true;
                             urgent_draw = true;
+                        }
+                        Event::FocusLost => {
+                            terminal_focused = false;
+                        }
+                        Event::FocusGained => {
+                            terminal_focused = true;
                         }
                         _ => {}
                     }
@@ -2726,15 +2746,40 @@ async fn tui_event_loop<W: io::Write>(
             _ = tokio::time::sleep(pending_frame_wait.unwrap_or(Duration::from_secs(3600))), if pending_frame_wait.is_some() => {
                 urgent_draw = true;
             }
-            _ = welcome_ticker.tick(), if welcome_animating => {
+            _ = welcome_ticker.tick(), if fast_animating => {
                 if state.toast.is_some() && state.active_toast().is_none() {
                     state.toast = None;
                 }
-                state.tick = state.tick.wrapping_add(1);
+                if let Some(crate::state::Overlay::Entropy {
+                    anim_tick,
+                    remaining,
+                    paused: false,
+                    ..
+                }) = &mut state.overlay
+                    && remaining.is_none_or(|r| r > 0)
+                {
+                    *anim_tick = anim_tick.wrapping_add(1);
+                    if let Some(rem) = remaining.as_mut() {
+                        *rem -= 1;
+                        if *rem == 0 {
+                            *anim_tick = 0;
+                        }
+                    }
+                } else if welcome_animating {
+                    state.tick = state.tick.wrapping_add(1);
+                    if !welcome_looping {
+                        state.welcome_anim_remaining =
+                            state.welcome_anim_remaining.saturating_sub(1);
+                        if state.welcome_anim_remaining == 0 {
+                            // Land cleanly on the ordered 3D "E" rest frame.
+                            state.tick = 0;
+                        }
+                    }
+                }
                 dirty = true;
                 urgent_draw = true;
             }
-            _ = ticker.tick(), if needs_animation && !welcome_animating => {
+            _ = ticker.tick(), if needs_animation && !fast_animating => {
                 if state.toast.is_some() && state.active_toast().is_none() {
                     state.toast = None;
                 }
@@ -2749,7 +2794,7 @@ async fn tui_event_loop<W: io::Write>(
                     urgent_draw = true;
                 }
             }
-            _ = idle_check.tick() => {
+            _ = idle_check.tick(), if needs_idle_warm_check => {
                 let can_warm = state.connection.cache_warming == entropy::CacheWarmingMode::Idle
                     && state.connection.wire == entropy::WireProtocol::AnthropicMessages
                     && state.connection.is_ready()
@@ -2963,6 +3008,7 @@ fn enter_raw_scrollback_view<W: io::Write>(
         let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
     }
     let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), DisableFocusChange);
     let _ = execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
@@ -3021,8 +3067,9 @@ fn enter_raw_scrollback_view<W: io::Write>(
     let _ = execute!(
         terminal.backend_mut(),
         EnterAlternateScreen,
-        EnableMouseCapture,
-        EnableBracketedPaste
+        EnableButtonMouseCapture,
+        EnableBracketedPaste,
+        EnableFocusChange
     );
     if had_kbd
         && execute!(

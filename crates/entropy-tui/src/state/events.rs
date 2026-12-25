@@ -1052,6 +1052,9 @@ impl AppState {
                 };
                 self.usage_size = conn.context_window;
                 self.connection = conn;
+                if !self.busy && self.welcome_anim_remaining == 0 && self.chat.messages.is_empty() {
+                    self.tick = 0;
+                }
                 if let Some(Overlay::Models {
                     items,
                     filter,

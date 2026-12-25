@@ -3859,3 +3859,16 @@ fn delete_confirmations_clear_on_esc_reopen_scroll_and_paste() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn button_mouse_capture_omits_any_event_hover_tracking() {
+    let mut ansi = String::new();
+    crossterm::Command::write_ansi(&crate::platform::EnableButtonMouseCapture, &mut ansi).unwrap();
+    assert!(ansi.contains("\x1b[?1000h"), "expected button click tracking: {ansi:?}");
+    assert!(ansi.contains("\x1b[?1002h"), "expected button-held drag tracking: {ansi:?}");
+    assert!(ansi.contains("\x1b[?1006h"), "expected SGR mouse coords: {ansi:?}");
+    assert!(
+        !ansi.contains("\x1b[?1003h"),
+        "must not enable any-event hover tracking (?1003h) which wakes idle TUI on cursor movement: {ansi:?}"
+    );
+}
