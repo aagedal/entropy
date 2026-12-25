@@ -1956,7 +1956,7 @@ pub(crate) fn workspace_repo_rel_prefix(dir: &Path, repo_root: &Path) -> Option<
     }
 }
 
-fn is_hidden_git_rel_path(
+pub(crate) fn is_hidden_git_rel_path(
     rel: &str,
     rules: &crate::path_rules::PathBoundaryRules,
     ws_prefix: Option<&str>,
@@ -2089,8 +2089,28 @@ pub(crate) fn filter_git_diff_hidden_paths_with_prefix(
     rules: &crate::path_rules::PathBoundaryRules,
     ws_prefix: Option<&str>,
 ) -> String {
+    let (mut out, suppressed) = filter_git_diff_hidden_paths_for_patch(diff, rules, ws_prefix);
+    if suppressed > 0 && !out.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "[omitted {suppressed} diff section(s) matching hidden_paths]\n"
+        ));
+    }
+    out
+}
+
+/// Filters hidden `diff --git` sections without appending a human-readable omission footer,
+/// returning `(filtered_patch, suppressed_sections)` so saved patch files remain strictly valid
+/// input for `git apply`.
+pub(crate) fn filter_git_diff_hidden_paths_for_patch(
+    diff: &str,
+    rules: &crate::path_rules::PathBoundaryRules,
+    ws_prefix: Option<&str>,
+) -> (String, usize) {
     if rules.hidden_paths.is_empty() || diff.is_empty() {
-        return diff.to_string();
+        return (diff.to_string(), 0);
     }
     let mut out = String::with_capacity(diff.len());
     let mut preamble = String::new();
@@ -2291,15 +2311,7 @@ pub(crate) fn filter_git_diff_hidden_paths_with_prefix(
     if !seen_diff && !preamble.is_empty() {
         out.push_str(&filter_git_stat_hidden_paths(&preamble, rules, ws_prefix));
     }
-    if suppressed > 0 && !out.is_empty() {
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(&format!(
-            "[omitted {suppressed} diff section(s) matching hidden_paths]\n"
-        ));
-    }
-    out
+    (out, suppressed)
 }
 
 /// Parses `/review` arguments (`[staged|base] [focus]`) and collects the matching diff, `--stat`,
@@ -3853,46 +3865,58 @@ pub async fn apply_prepared_patch(
         remove_index_lock: bool,
     ) -> Vec<String> {
         let mut errs = Vec::new();
+        let mut missing_paths: Vec<PathBuf> = Vec::new();
+        let mut regular_snaps: Vec<(PathBuf, Vec<u8>, std::fs::Permissions)> = Vec::new();
         for (path, orig) in data.file_snaps {
             match orig {
-                FileSnap::Regular { bytes, perms } => {
-                    if let Some(parent) = path.parent()
-                        && let Err(e) = std::fs::create_dir_all(parent)
-                    {
-                        errs.push(format!("create_dir_all {}: {e}", parent.display()));
-                        continue;
-                    }
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    if let Ok(meta) = std::fs::symlink_metadata(&path)
-                        && meta.permissions().readonly()
-                    {
-                        let mut writable = meta.permissions();
-                        writable.set_readonly(false);
-                        let _ = std::fs::set_permissions(&path, writable);
-                    }
-                    if let Err(e) = std::fs::write(&path, bytes) {
-                        errs.push(format!("write {}: {e}", path.display()));
-                    } else if let Err(e) = std::fs::set_permissions(&path, perms) {
-                        errs.push(format!("set_permissions {}: {e}", path.display()));
-                    }
+                FileSnap::Missing => missing_paths.push(path),
+                FileSnap::Regular { bytes, perms } => regular_snaps.push((path, bytes, perms)),
+            }
+        }
+        // Pass 1: Remove newly created files before restoring regular files so file-to-directory
+        // replacement conflicts (e.g. file `a` replaced by `a/b`) empty and prune directory `a`
+        // before Pass 2 writes the original regular file `a` back.
+        for path in &missing_paths {
+            if let Err(e) = std::fs::remove_file(path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                errs.push(format!("remove {}: {e}", path.display()));
+            }
+        }
+        // Prune empty parent directories deepest-first so nested siblings do not block removal.
+        missing_paths.sort_by_key(|a| std::cmp::Reverse(a.components().count()));
+        for path in &missing_paths {
+            let mut cur = path.parent();
+            while let Some(dir) = cur {
+                if dir == data.base_for_restore || !dir.starts_with(&data.base_for_restore) {
+                    break;
                 }
-                FileSnap::Missing => {
-                    if let Err(e) = std::fs::remove_file(&path)
-                        && e.kind() != std::io::ErrorKind::NotFound
-                    {
-                        errs.push(format!("remove {}: {e}", path.display()));
-                    }
-                    let mut cur = path.parent();
-                    while let Some(dir) = cur {
-                        if dir == data.base_for_restore || !dir.starts_with(&data.base_for_restore) {
-                            break;
-                        }
-                        if std::fs::remove_dir(dir).is_err() {
-                            break;
-                        }
-                        cur = dir.parent();
-                    }
+                if std::fs::remove_dir(dir).is_err() {
+                    break;
                 }
+                cur = dir.parent();
+            }
+        }
+        // Pass 2: Restore all snapshotted regular files and permissions.
+        for (path, bytes, perms) in regular_snaps {
+            if let Some(parent) = path.parent()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                errs.push(format!("create_dir_all {}: {e}", parent.display()));
+                continue;
+            }
+            #[allow(clippy::permissions_set_readonly_false)]
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && meta.permissions().readonly()
+            {
+                let mut writable = meta.permissions();
+                writable.set_readonly(false);
+                let _ = std::fs::set_permissions(&path, writable);
+            }
+            if let Err(e) = std::fs::write(&path, bytes) {
+                errs.push(format!("write {}: {e}", path.display()));
+            } else if let Err(e) = std::fs::set_permissions(&path, perms) {
+                errs.push(format!("set_permissions {}: {e}", path.display()));
             }
         }
         if let Some((idx_p, snap)) = data.idx_snap {
@@ -5275,6 +5299,36 @@ diff --git a/conflict.txt b/conflict.txt\nindex 1111111..2222222 100644\n--- a/c
         assert!(
             !base.join("new.txt").exists(),
             "rename destination new.txt must be cleaned up after 3-way conflict rollback"
+        );
+
+        // 4. 3-way apply conflict when a patch replaces file `a` with directory `a/b` must remove
+        // `a/b` and directory `a` first so original file `a` is restored intact.
+        std::fs::write(base.join("a"), "original file a\n").unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-m", "add file a"]);
+        let file_to_dir_patch = base.join("file_to_dir.patch");
+        std::fs::write(
+            &file_to_dir_patch,
+            "diff --git a/a b/a\ndeleted file mode 100644\nindex 1111111..0000000\n--- a/a\n+++ /dev/null\n@@ -1 +0,0 @@\n-original file a\n\
+diff --git a/a/b b/a/b\nnew file mode 100644\nindex 0000000..2222222\n--- /dev/null\n+++ b/a/b\n@@ -0,0 +1 @@\n+nested file\n\
+diff --git a/conflict.txt b/conflict.txt\nindex 1111111..2222222 100644\n--- a/conflict.txt\n+++ b/conflict.txt\n@@ -1,2 +1,2 @@\n-line1\n+patch-change\n line2\n",
+        )
+        .unwrap();
+        let res = apply_patch_file_with_rules(
+            &base,
+            &file_to_dir_patch,
+            true,
+            Some(&crate::path_rules::PathBoundaryRules::default()),
+        )
+        .await;
+        assert!(res.is_err(), "conflicting file-to-dir 3-way patch must fail");
+        assert!(
+            base.join("a").is_file(),
+            "original regular file `a` must be restored instead of deleted"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("a")).unwrap(),
+            "original file a\n"
         );
 
         let _ = std::fs::remove_dir_all(&base);

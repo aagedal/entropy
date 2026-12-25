@@ -4848,3 +4848,35 @@ async fn glob_and_grep_error_on_nonexistent_path() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_process_start_sets_noninteractive_env() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-bg-noninteractive-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let runner = LocalShellRunner::new(dir.clone());
+    let mgr = BackgroundProcessManager::new();
+    let (id, _) = mgr
+        .start_with_id(&runner, "printf '%s|%s' \"$GIT_TERMINAL_PROMPT\" \"$CI\"")
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut out = String::new();
+    while tokio::time::Instant::now() < deadline {
+        let status = mgr.output(&id).unwrap();
+        out = status;
+        if out.contains("0|1") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        out.contains("0|1"),
+        "expected GIT_TERMINAL_PROMPT=0 and CI=1 in background process output, got: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
