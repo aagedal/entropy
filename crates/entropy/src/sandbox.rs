@@ -125,6 +125,21 @@ pub struct LandlockPolicy {
     pub block_tcp_network: bool,
 }
 
+/// RAII guard for a [`SandboxedShellRunner`]'s per-session temporary directory.
+///
+/// Wrapped in an `Arc` and shared with any backgrounded child processes spawned by the runner
+/// (via [`CommandRunner::background_keepalive`]) so `$TMPDIR` is not deleted while background
+/// commands are still running after the originating turn drops its runner.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct SessionTempDirGuard(PathBuf);
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Drop for SessionTempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// OS-sandboxed shell [`CommandRunner`] (macOS Seatbelt / Linux Bubblewrap + Landlock fallback).
 pub struct SandboxedShellRunner {
     #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
@@ -135,7 +150,7 @@ pub struct SandboxedShellRunner {
     path_rules: crate::path_rules::PathBoundaryRules,
     home_dir: Option<PathBuf>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    session_temp_dir: PathBuf,
+    session_temp_dir: std::sync::Arc<SessionTempDirGuard>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     cached_sensitive_targets: std::sync::OnceLock<Vec<PathBuf>>,
     #[cfg(target_os = "linux")]
@@ -207,7 +222,7 @@ impl SandboxedShellRunner {
         let (shell_program, shell_label) = ("sh".to_string(), "unsupported sandbox".to_string());
 
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let session_temp_dir = {
+        let session_temp_dir = std::sync::Arc::new(SessionTempDirGuard({
             let mut rand_bytes = [0u8; 8];
             if getrandom::fill(&mut rand_bytes).is_err() {
                 let nanos = std::time::SystemTime::now()
@@ -220,7 +235,7 @@ impl SandboxedShellRunner {
                 std::process::id(),
                 hex::encode(rand_bytes)
             ))
-        };
+        }));
 
         let home_dir = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
 
@@ -360,11 +375,12 @@ impl SandboxedShellRunner {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn ensure_session_temp_dir(&self) -> Result<PathBuf, String> {
+        let dir_path = &self.session_temp_dir.0;
         let validate_existing = |meta: &std::fs::Metadata| -> Result<(), String> {
             if !meta.is_dir() || meta.file_type().is_symlink() {
                 return Err(format!(
                     "sandbox temp path `{}` is not a regular directory",
-                    self.session_temp_dir.display()
+                    dir_path.display()
                 ));
             }
             #[cfg(unix)]
@@ -375,13 +391,13 @@ impl SandboxedShellRunner {
                 if meta.uid() != euid {
                     return Err(format!(
                         "sandbox temp path `{}` is not owned by the current user",
-                        self.session_temp_dir.display()
+                        dir_path.display()
                     ));
                 }
             }
             Ok(())
         };
-        match std::fs::symlink_metadata(&self.session_temp_dir) {
+        match std::fs::symlink_metadata(dir_path) {
             Ok(meta) => validate_existing(&meta)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let mut builder = std::fs::DirBuilder::new();
@@ -390,10 +406,10 @@ impl SandboxedShellRunner {
                     use std::os::unix::fs::DirBuilderExt as _;
                     builder.mode(0o700);
                 }
-                match builder.create(&self.session_temp_dir) {
+                match builder.create(dir_path) {
                     Ok(()) => {}
                     Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                        let meta = std::fs::symlink_metadata(&self.session_temp_dir)
+                        let meta = std::fs::symlink_metadata(dir_path)
                             .map_err(|e| format!("failed to inspect sandbox temp dir: {e}"))?;
                         validate_existing(&meta)?;
                     }
@@ -402,8 +418,7 @@ impl SandboxedShellRunner {
             }
             Err(e) => return Err(format!("failed to inspect sandbox temp dir: {e}")),
         }
-        Ok(std::fs::canonicalize(&self.session_temp_dir)
-            .unwrap_or_else(|_| self.session_temp_dir.clone()))
+        Ok(std::fs::canonicalize(dir_path).unwrap_or_else(|_| dir_path.clone()))
     }
 
     /// Grants write access to additional cache/build paths (e.g. `~/.cargo`, `~/.npm`) inside
@@ -529,13 +544,6 @@ impl SandboxedShellRunner {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-impl Drop for SandboxedShellRunner {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.session_temp_dir);
-    }
-}
-
 impl CommandRunner for SandboxedShellRunner {
     fn shell_description(&self) -> &str {
         &self.shell_label
@@ -543,6 +551,17 @@ impl CommandRunner for SandboxedShellRunner {
 
     fn is_sandboxed(&self) -> bool {
         true
+    }
+
+    fn background_keepalive(&self) -> Option<Box<dyn Send + 'static>> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            Some(Box::new(std::sync::Arc::clone(&self.session_temp_dir)))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            None
+        }
     }
 
     fn for_worktree(&self, worktree_root: &Path) -> Option<std::sync::Arc<dyn CommandRunner>> {
@@ -561,7 +580,7 @@ impl CommandRunner for SandboxedShellRunner {
                 Ok(dir) => Some(dir),
                 Err(err) => {
                     tracing::warn!(
-                        path = %self.session_temp_dir.display(),
+                        path = %self.session_temp_dir.0.display(),
                         error = %err,
                         "failed to prepare sandbox session temp directory"
                     );
@@ -5567,5 +5586,34 @@ mod tests {
             resolve_best_effort(Path::new("../../../nonexistent-entropy-probe-xyz/.ssh")),
             PathBuf::from("../../../nonexistent-entropy-probe-xyz/.ssh")
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn background_keepalive_preserves_session_temp_dir_until_released() {
+        let ws = std::env::temp_dir().join(format!(
+            "entropy-sb-keepalive-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&ws);
+        let runner = SandboxedShellRunner::new(&ws, SandboxMode::Workspace);
+        let tmpdir = runner.ensure_session_temp_dir().unwrap();
+        assert!(tmpdir.is_dir());
+
+        let keepalive = runner
+            .background_keepalive()
+            .expect("sandbox runner must return keepalive guard");
+        drop(runner);
+        assert!(
+            tmpdir.is_dir(),
+            "session_temp_dir must remain alive while background keepalive is held"
+        );
+
+        drop(keepalive);
+        assert!(
+            !tmpdir.exists(),
+            "session_temp_dir must be removed once the last keepalive drops"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }
