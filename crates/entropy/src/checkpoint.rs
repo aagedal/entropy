@@ -209,10 +209,17 @@ impl TurnCheckpoint {
         // workspace half-restored.
         let mut redo_files = BTreeMap::new();
         let mut oversized_paths = BTreeSet::new();
-        for path in self.files.keys() {
+        for (path, original) in &self.files {
             validate_checkpoint_target(path, canon_roots.as_deref())?;
             let current = match std::fs::symlink_metadata(path) {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    None
+                }
                 Err(err) => {
                     anyhow::bail!(
                         "cannot inspect checkpoint target `{}`: {err}",
@@ -243,6 +250,20 @@ impl TurnCheckpoint {
                 Ok(meta) if meta.is_file() => {
                     oversized_paths.insert(path.clone());
                     continue;
+                }
+                Ok(meta)
+                    if meta.is_dir()
+                        && original.is_some()
+                        && (self.files.iter().any(|(other, orig)| {
+                            orig.is_none() && other != path && other.starts_with(path)
+                        }) || std::fs::read_dir(path)
+                            .is_ok_and(|mut entries| entries.next().is_none())) =>
+                {
+                    // File-to-directory turn (e.g. file `a` was replaced by directory `a/`
+                    // containing `a/b`, or by an empty directory `a/`): Pass 1 will remove
+                    // checkpointed descendants and prune empty directories before Pass 2 writes
+                    // the original regular file back.
+                    None
                 }
                 Ok(_) => {
                     anyhow::bail!(
@@ -288,6 +309,8 @@ impl TurnCheckpoint {
         }
 
         let mut report = combined_report;
+        let mut to_remove: Vec<&PathBuf> = Vec::new();
+        let mut to_restore: Vec<(&PathBuf, &[u8])> = Vec::new();
         for (path, original) in &self.files {
             if oversized_paths.contains(path) {
                 // Skip overwriting files too large to capture in `redo_files` to avoid silent data loss,
@@ -296,40 +319,87 @@ impl TurnCheckpoint {
                 continue;
             }
             match original {
-                Some(bytes) => {
-                    validate_checkpoint_target(path, canon_roots.as_deref())?;
-                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    validate_checkpoint_target(path, canon_roots.as_deref())?;
-                    if let Ok(meta) = std::fs::symlink_metadata(path)
-                        && meta.file_type().is_symlink()
-                    {
-                        anyhow::bail!(
-                            "refusing to overwrite symlink `{}` during checkpoint restore",
-                            path.display()
-                        );
-                    }
-                    write_checkpoint_regular_file(path, bytes)?;
-                    report.restored.push(path.clone());
+                Some(bytes) => to_restore.push((path, bytes.as_slice())),
+                None => to_remove.push(path),
+            }
+        }
+
+        // Pass 1: Remove newly created files before restoring original files, then prune newly
+        // empty parent directories deepest-first so file-to-directory replacements (e.g. file `a`
+        // replaced by `a/b`) clear directory `a/` before Pass 2 writes regular file `a` back.
+        for path in &to_remove {
+            validate_checkpoint_target(path, canon_roots.as_deref())?;
+            if let Ok(meta) = std::fs::symlink_metadata(path)
+                && !meta.file_type().is_symlink()
+            {
+                #[cfg(windows)]
+                if meta.permissions().readonly() {
+                    let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(path, perms);
                 }
-                None => {
-                    validate_checkpoint_target(path, canon_roots.as_deref())?;
-                    if let Ok(meta) = std::fs::symlink_metadata(path)
-                        && !meta.file_type().is_symlink()
-                    {
-                        #[cfg(windows)]
-                        if meta.permissions().readonly() {
-                            let mut perms = meta.permissions();
-                            #[allow(clippy::permissions_set_readonly_false)]
-                            perms.set_readonly(false);
-                            let _ = std::fs::set_permissions(path, perms);
-                        }
-                        std::fs::remove_file(path)?;
-                        report.removed.push(path.clone());
-                    }
+                match std::fs::remove_file(path) {
+                    Ok(()) => report.removed.push((*path).clone()),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(e) => return Err(e.into()),
                 }
             }
+        }
+        to_remove.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        for path in &to_remove {
+            let mut cur = path.parent();
+            while let Some(dir) = cur {
+                if dir.as_os_str().is_empty() {
+                    break;
+                }
+                let can_prune = if let Some(roots) = canon_roots.as_deref() {
+                    std::fs::canonicalize(dir).ok().is_some_and(|canon_dir| {
+                        roots
+                            .iter()
+                            .any(|r| canon_dir != *r && canon_dir.starts_with(r))
+                    })
+                } else {
+                    // Without explicit workspace roots, only prune directories obstructing (or
+                    // nested inside) a file being restored in this checkpoint.
+                    to_restore
+                        .iter()
+                        .any(|(restore_path, _)| dir == *restore_path || dir.starts_with(restore_path))
+                };
+                if !can_prune {
+                    break;
+                }
+                if std::fs::remove_dir(dir).is_err() {
+                    break;
+                }
+                cur = dir.parent();
+            }
+        }
+
+        // Pass 2: Restore all snapshotted regular files.
+        for (path, bytes) in to_restore {
+            validate_checkpoint_target(path, canon_roots.as_deref())?;
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            validate_checkpoint_target(path, canon_roots.as_deref())?;
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                if meta.file_type().is_symlink() {
+                    anyhow::bail!(
+                        "refusing to overwrite symlink `{}` during checkpoint restore",
+                        path.display()
+                    );
+                }
+                if meta.is_dir() {
+                    let _ = std::fs::remove_dir(path);
+                }
+            }
+            write_checkpoint_regular_file(path, bytes)?;
+            report.restored.push(path.clone());
         }
         let redo = TurnCheckpoint {
             turn_message_index: self.turn_message_index,
@@ -2799,6 +2869,80 @@ mod tests {
                 .any(|p| p.ends_with("local_vendor/.gitignore")),
             "nested gitignored .gitignore must not be reported as removed"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn per_file_checkpoint_undo_and_redo_handle_file_and_directory_replacements() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-ckpt-file-dir-swap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Case 1: Directory-to-file turn (`a/b` existed -> deleted `a/b` & `a/`, created file `a`).
+        let path_a = base.join("a");
+        let path_ab = base.join("a/b");
+        std::fs::create_dir_all(&path_a).unwrap();
+        std::fs::write(&path_ab, b"nested original").unwrap();
+        let rec = CheckpointRecorder::new(0, "dir-to-file");
+        rec.record_before_write(&path_ab);
+        std::fs::remove_file(&path_ab).unwrap();
+        std::fs::remove_dir(&path_a).unwrap();
+        rec.record_before_write(&path_a);
+        std::fs::write(&path_a, b"now a file").unwrap();
+        let ckpt = rec.finish().expect("checkpoint created");
+
+        // `/undo` must succeed without ENOTDIR on `a/b`, restoring `a/b` and removing file `a`.
+        let (_, redo) = ckpt
+            .restore_with_redo_in(std::slice::from_ref(&base))
+            .expect("dir-to-file undo must succeed");
+        assert_eq!(std::fs::read(&path_ab).unwrap(), b"nested original");
+        assert!(path_a.is_dir());
+
+        // `/redo` (file-to-directory in reverse) must remove `a/b`, prune `a/`, and restore file `a`.
+        let (_, undo_again) = redo
+            .restore_with_redo_in(std::slice::from_ref(&base))
+            .expect("dir-to-file redo must succeed");
+        assert!(path_a.is_file());
+        assert_eq!(std::fs::read(&path_a).unwrap(), b"now a file");
+        assert!(!path_ab.exists());
+
+        // Second `/undo` round-trip.
+        undo_again
+            .restore_with_redo_in(std::slice::from_ref(&base))
+            .expect("second undo must succeed");
+        assert_eq!(std::fs::read(&path_ab).unwrap(), b"nested original");
+
+        // Case 2: File-to-directory turn (`f` existed -> deleted `f`, created `f/sub/leaf`).
+        let path_f = base.join("f");
+        let path_leaf = base.join("f/sub/leaf");
+        std::fs::write(&path_f, b"original file f").unwrap();
+        let rec2 = CheckpointRecorder::new(1, "file-to-dir");
+        rec2.record_before_write(&path_f);
+        std::fs::remove_file(&path_f).unwrap();
+        std::fs::create_dir_all(path_leaf.parent().unwrap()).unwrap();
+        rec2.record_before_write(&path_leaf);
+        std::fs::write(&path_leaf, b"leaf bytes").unwrap();
+        let ckpt2 = rec2.finish().expect("checkpoint2 created");
+
+        let (_, redo2) = ckpt2
+            .restore_with_redo_in(std::slice::from_ref(&base))
+            .expect("file-to-dir undo must succeed");
+        assert!(path_f.is_file());
+        assert_eq!(std::fs::read(&path_f).unwrap(), b"original file f");
+        assert!(!path_leaf.exists());
+
+        redo2
+            .restore_with_redo_in(std::slice::from_ref(&base))
+            .expect("file-to-dir redo must succeed");
+        assert!(path_f.is_dir());
+        assert_eq!(std::fs::read(&path_leaf).unwrap(), b"leaf bytes");
 
         let _ = std::fs::remove_dir_all(&base);
     }

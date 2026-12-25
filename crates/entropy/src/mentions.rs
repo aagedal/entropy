@@ -251,7 +251,7 @@ pub fn expand_special_at_mentions_with_rules(
                             "--no-ext-diff",
                             "--no-textconv",
                             "--no-color",
-                            "--stat",
+                            "--stat=10000,10000",
                             "--patch",
                             "--first-parent",
                             "-m",
@@ -466,6 +466,27 @@ mod tests {
             "blob OID @git:<sha> leaked hidden `.env`: {show_blob}"
         );
         assert!(show_blob.contains("unavailable"), "{show_blob}");
+
+        // 5. Deeply nested hidden paths (>80 cols) must not bypass `--stat` filtering via `.../`
+        // path abbreviation when using a directory-prefix `hidden_paths` rule.
+        let deep_rules = crate::path_rules::PathBoundaryRules::new(
+            vec!["services/very-long-billing-service-name/production/".into()],
+            vec![],
+        );
+        let deep_rel =
+            "services/very-long-billing-service-name/production/credentials/stripe_live_key.env";
+        std::fs::create_dir_all(dir.join(deep_rel).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(deep_rel), "STRIPE_SECRET=sk_live_hidden\n").unwrap();
+        std::fs::write(dir.join("visible.txt"), "hello visible\n").unwrap();
+        git(&["add", deep_rel, "visible.txt"]);
+        git(&["commit", "-m", "deep hidden file"]);
+        let show_deep =
+            expand_special_at_mentions_with_rules("Inspect @git:HEAD", &dir, None, &deep_rules);
+        assert!(
+            !show_deep.contains("stripe_live_key.env") && !show_deep.contains("sk_live_hidden"),
+            "deep hidden path leaked through truncated --stat in @git:HEAD:\n{show_deep}"
+        );
+        assert!(show_deep.contains("visible.txt"), "{show_deep}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

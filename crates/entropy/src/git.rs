@@ -735,7 +735,7 @@ impl EphemeralWorktree {
                 "diff",
                 "--no-ext-diff",
                 "--no-textconv",
-                "--stat",
+                "--stat=10000,10000",
                 "--no-color",
                 &self.base_commit,
                 "--",
@@ -3802,8 +3802,8 @@ pub async fn apply_prepared_patch(
                     IndexSnap::Missing => 0,
                 });
             let mut file_snaps: Vec<(PathBuf, FileSnap)> = Vec::with_capacity(rels.len());
-            for rel in rels {
-                let target = base_for_snap.join(&rel);
+            for rel in &rels {
+                let target = base_for_snap.join(rel);
                 match std::fs::symlink_metadata(&target) {
                     Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
                         let remaining =
@@ -3825,8 +3825,28 @@ pub async fn apply_prepared_patch(
                             },
                         ));
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
                         file_snaps.push((target, FileSnap::Missing));
+                    }
+                    Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
+                        // Directory-to-file replacement (e.g. patch deletes `a/b` and creates
+                        // regular file `a`): `a` was a directory holding another touched path,
+                        // not a regular file, so record it as `Missing` to remove if created.
+                        let prefix = format!("{rel}/");
+                        let is_parent_of_touched = rels.iter().any(|other| other.starts_with(&prefix));
+                        if is_parent_of_touched {
+                            file_snaps.push((target, FileSnap::Missing));
+                        } else {
+                            bail!(
+                                "cannot snapshot non-regular path `{}` before 3-way apply",
+                                target.display()
+                            );
+                        }
                     }
                     Ok(_) => {
                         bail!(
@@ -3877,8 +3897,27 @@ pub async fn apply_prepared_patch(
         // replacement conflicts (e.g. file `a` replaced by `a/b`) empty and prune directory `a`
         // before Pass 2 writes the original regular file `a` back.
         for path in &missing_paths {
+            match std::fs::symlink_metadata(path) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
+                    // Still a directory (e.g. dir-to-file apply failed before replacing it);
+                    // leave directory cleanup to empty-dir pruning / Pass 2 restoration.
+                    continue;
+                }
+                _ => {}
+            }
             if let Err(e) = std::fs::remove_file(path)
-                && e.kind() != std::io::ErrorKind::NotFound
+                && !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                )
             {
                 errs.push(format!("remove {}: {e}", path.display()));
             }
@@ -3905,13 +3944,17 @@ pub async fn apply_prepared_patch(
                 errs.push(format!("create_dir_all {}: {e}", parent.display()));
                 continue;
             }
-            #[allow(clippy::permissions_set_readonly_false)]
-            if let Ok(meta) = std::fs::symlink_metadata(&path)
-                && meta.permissions().readonly()
-            {
-                let mut writable = meta.permissions();
-                writable.set_readonly(false);
-                let _ = std::fs::set_permissions(&path, writable);
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_dir(&path);
+                } else if meta.permissions().readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    {
+                        let mut writable = meta.permissions();
+                        writable.set_readonly(false);
+                        let _ = std::fs::set_permissions(&path, writable);
+                    }
+                }
             }
             if let Err(e) = std::fs::write(&path, bytes) {
                 errs.push(format!("write {}: {e}", path.display()));
@@ -5301,8 +5344,8 @@ diff --git a/conflict.txt b/conflict.txt\nindex 1111111..2222222 100644\n--- a/c
             "rename destination new.txt must be cleaned up after 3-way conflict rollback"
         );
 
-        // 4. 3-way apply conflict when a patch replaces file `a` with directory `a/b` must remove
-        // `a/b` and directory `a` first so original file `a` is restored intact.
+        // 4. 3-way apply conflict when a patch replaces file `a` with directory `a/b` must NOT
+        // fail pre-snapshot with ENOTDIR, and must roll back cleanly so original file `a` survives.
         std::fs::write(base.join("a"), "original file a\n").unwrap();
         git(&["add", "a"]);
         git(&["commit", "-m", "add file a"]);
@@ -5314,14 +5357,19 @@ diff --git a/a/b b/a/b\nnew file mode 100644\nindex 0000000..2222222\n--- /dev/n
 diff --git a/conflict.txt b/conflict.txt\nindex 1111111..2222222 100644\n--- a/conflict.txt\n+++ b/conflict.txt\n@@ -1,2 +1,2 @@\n-line1\n+patch-change\n line2\n",
         )
         .unwrap();
-        let res = apply_patch_file_with_rules(
+        let err = apply_patch_file_with_rules(
             &base,
             &file_to_dir_patch,
             true,
             Some(&crate::path_rules::PathBoundaryRules::default()),
         )
-        .await;
-        assert!(res.is_err(), "conflicting file-to-dir 3-way patch must fail");
+        .await
+        .expect_err("conflicting file-to-dir 3-way patch must fail");
+        let err_msg = format!("{err:#}");
+        assert!(
+            !err_msg.contains("cannot inspect") && !err_msg.contains("rollback error"),
+            "file-to-dir 3-way pre-snapshot/rollback must not fail with ENOTDIR: {err_msg}"
+        );
         assert!(
             base.join("a").is_file(),
             "original regular file `a` must be restored instead of deleted"
@@ -5331,6 +5379,95 @@ diff --git a/conflict.txt b/conflict.txt\nindex 1111111..2222222 100644\n--- a/c
             "original file a\n"
         );
 
+        // 5. 3-way apply conflict when a patch replaces directory `d/inner` with regular file `d`
+        // must also pre-snapshot and roll back without failing on non-regular directory `d`.
+        std::fs::create_dir_all(base.join("d")).unwrap();
+        std::fs::write(base.join("d/inner"), "original inner\n").unwrap();
+        git(&["add", "d/inner"]);
+        git(&["commit", "-m", "add d/inner"]);
+        let dir_to_file_patch = base.join("dir_to_file.patch");
+        std::fs::write(
+            &dir_to_file_patch,
+            "diff --git a/d/inner b/d/inner\ndeleted file mode 100644\nindex 1111111..0000000\n--- a/d/inner\n+++ /dev/null\n@@ -1 +0,0 @@\n-original inner\n\
+diff --git a/d b/d\nnew file mode 100644\nindex 0000000..2222222\n--- /dev/null\n+++ b/d\n@@ -0,0 +1 @@\n+now a regular file\n\
+diff --git a/conflict.txt b/conflict.txt\nindex 1111111..2222222 100644\n--- a/conflict.txt\n+++ b/conflict.txt\n@@ -1,2 +1,2 @@\n-line1\n+patch-change\n line2\n",
+        )
+        .unwrap();
+        let err = apply_patch_file_with_rules(
+            &base,
+            &dir_to_file_patch,
+            true,
+            Some(&crate::path_rules::PathBoundaryRules::default()),
+        )
+        .await
+        .expect_err("conflicting dir-to-file 3-way patch must fail");
+        let err_msg = format!("{err:#}");
+        assert!(
+            !err_msg.contains("cannot snapshot non-regular path")
+                && !err_msg.contains("rollback error"),
+            "dir-to-file 3-way pre-snapshot/rollback must succeed cleanly: {err_msg}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("d/inner")).unwrap(),
+            "original inner\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_worktree_stat_does_not_truncate_deep_paths_past_hidden_filter() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-git-wt-deep-stat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&base)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(base.join("README.md"), "init\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "init"]);
+
+        let wt = EphemeralWorktree::create(&base, "deep-stat")
+            .await
+            .expect("create worktree");
+        let deep_rel =
+            "services/very-long-billing-service-name/production/credentials/stripe_live_key.env";
+        std::fs::create_dir_all(wt.path.join(deep_rel).parent().unwrap()).unwrap();
+        std::fs::write(wt.path.join(deep_rel), "STRIPE_SECRET=sk_live_wt\n").unwrap();
+        std::fs::write(wt.path.join("README.md"), "updated\n").unwrap();
+
+        let changes = wt.collect_changes().await.expect("collect changes");
+        assert!(
+            changes.stat.contains(deep_rel),
+            "worktree --stat must emit unabbreviated deep path so hidden_paths filtering matches:\n{}",
+            changes.stat
+        );
+        let rules = crate::path_rules::PathBoundaryRules::new(
+            vec!["services/very-long-billing-service-name/production/".into()],
+            vec![],
+        );
+        let filtered_stat = filter_git_stat_hidden_paths(&changes.stat, &rules, None);
+        assert!(
+            !filtered_stat.contains("stripe_live_key.env"),
+            "hidden deep path leaked through filtered worktree stat:\n{filtered_stat}"
+        );
+        assert!(filtered_stat.contains("README.md"), "{filtered_stat}");
+
+        wt.cleanup().await;
         let _ = std::fs::remove_dir_all(&base);
     }
 }
