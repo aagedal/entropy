@@ -3736,3 +3736,126 @@ fn doctor_context_window_uses_connection_spec_without_leaking_top_level_local_co
         "expected gpt-5 context window, got {ctx_url}"
     );
 }
+
+#[test]
+fn delete_confirmations_clear_on_esc_reopen_scroll_and_paste() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-tui-confirm-clear-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = entropy::ChatStore::at(dir.join("chats"));
+    let mut chat1 = entropy::Chat::new("pconfirm");
+    chat1.title = "First".into();
+    store.save(&mut chat1).unwrap();
+    let mut chat2 = entropy::Chat::new("pconfirm");
+    chat2.title = "Second".into();
+    store.save(&mut chat2).unwrap();
+
+    let mut cfg = entropy::EntropyConfig::default();
+    cfg.profiles.insert(
+        "custom-a".into(),
+        entropy::ProfileConfig {
+            base_url: Some("http://127.0.0.1:8081/v1".into()),
+            ..Default::default()
+        },
+    );
+    let conn = crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    let mut state = AppState::new(
+        dir.clone(),
+        store,
+        conn,
+        cfg,
+        entropy::ApprovalPolicy::Commands,
+        state::WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat1,
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // 1. Sessions: first Esc clears delete confirmation without closing overlay.
+    state.open_sessions_overlay();
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx);
+    assert!(state.confirm_delete_session.is_some());
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(state.confirm_delete_session.is_none());
+    assert!(matches!(state.overlay, Some(Overlay::Sessions { .. })));
+
+    // 2. Sessions: mouse scroll clears delete confirmation.
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx);
+    assert!(state.confirm_delete_session.is_some());
+    let scroll_down = MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 10,
+        row: 10,
+        modifiers: KeyModifiers::NONE,
+    };
+    let _ = input::handle_mouse_event(&mut state, scroll_down);
+    assert!(state.confirm_delete_session.is_none());
+
+    // 3. Sessions: paste into filter clears delete confirmation.
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx);
+    assert!(state.confirm_delete_session.is_some());
+    let _ = crate::handle_paste_event(&mut state, "First", &tx);
+    assert!(state.confirm_delete_session.is_none());
+
+    // 4. Sessions: reopening overlay clears any stale confirmation.
+    state.confirm_delete_session = Some("stale".into());
+    state.open_sessions_overlay();
+    assert!(state.confirm_delete_session.is_none());
+
+    // 5. Providers: mouse scroll and paste clear `confirm_delete_profile`.
+    state.open_providers_overlay();
+    if let Some(Overlay::Providers {
+        items, selected, ..
+    }) = &mut state.overlay
+    {
+        *selected = items
+            .iter()
+            .position(|p| p.kind == crate::state::ProviderTarget::Profile("custom-a".into()))
+            .unwrap();
+    }
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx);
+    assert!(matches!(
+        &state.overlay,
+        Some(Overlay::Providers {
+            confirm_delete_profile: Some(n),
+            ..
+        }) if n == "custom-a"
+    ));
+    let _ = input::handle_mouse_event(&mut state, scroll_down);
+    assert!(matches!(
+        &state.overlay,
+        Some(Overlay::Providers {
+            confirm_delete_profile: None,
+            ..
+        })
+    ));
+
+    if let Some(Overlay::Providers {
+        items, selected, ..
+    }) = &mut state.overlay
+    {
+        *selected = items
+            .iter()
+            .position(|p| p.kind == crate::state::ProviderTarget::Profile("custom-a".into()))
+            .unwrap();
+    }
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx);
+    let _ = crate::handle_paste_event(&mut state, "custom", &tx);
+    assert!(matches!(
+        &state.overlay,
+        Some(Overlay::Providers {
+            confirm_delete_profile: None,
+            ..
+        })
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

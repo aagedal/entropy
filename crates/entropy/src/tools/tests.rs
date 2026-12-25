@@ -4848,3 +4848,44 @@ async fn glob_and_grep_error_on_nonexistent_path() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_process_start_sets_noninteractive_env() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-bg-noninteractive-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let runner = LocalShellRunner::new(dir.clone());
+    let mgr = BackgroundProcessManager::new();
+    let expected_git = std::env::var("GIT_TERMINAL_PROMPT").unwrap_or_else(|_| "0".to_string());
+    let expected_pip = std::env::var("PIP_NO_INPUT").unwrap_or_else(|_| "1".to_string());
+    let expected_askpass =
+        std::env::var("SSH_ASKPASS_REQUIRE").unwrap_or_else(|_| "never".to_string());
+    let expected_ci = std::env::var("CI").unwrap_or_else(|_| "1".to_string());
+    let expected = format!("{expected_git}|{expected_pip}|{expected_askpass}|{expected_ci}");
+    let (id, _) = mgr
+        .start_with_id(
+            &runner,
+            "printf '%s|%s|%s|%s' \"$GIT_TERMINAL_PROMPT\" \"$PIP_NO_INPUT\" \"$SSH_ASKPASS_REQUIRE\" \"$CI\"",
+        )
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut out = String::new();
+    while tokio::time::Instant::now() < deadline {
+        let status = mgr.output(&id).unwrap();
+        out = status;
+        if out.contains(&expected) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        out.contains(&expected),
+        "expected non-interactive env `{expected}` in background process output, got: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

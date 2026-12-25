@@ -1808,6 +1808,7 @@ async fn worktree_salvage_appends_masked_assistant_message_preserving_role_alter
         Some(&wt),
         "sub_salvage_test",
         Some(dir.as_path()),
+        &crate::path_rules::PathBoundaryRules::default(),
         Some(&persistence),
         &mut child_chat,
         None,
@@ -2736,4 +2737,87 @@ async fn pre_cancelled_subagent_does_not_persist_orphan_chat_or_emit_started() {
         "pre-cancelled subagent must not persist an orphan child chat"
     );
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn finalize_worktree_summary_omits_hidden_paths_from_summary_and_saved_patch() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-subagent-wt-hidden-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    std::fs::write(dir.join("visible.txt"), "v1\n").unwrap();
+    std::fs::write(dir.join(".env"), "PUBLIC=1\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let rules = crate::path_rules::PathBoundaryRules {
+        hidden_paths: vec![".env".into(), "secrets/**".into()],
+        write_protected_paths: Vec::new(),
+    };
+
+    // Case 1: Only hidden files modified/created -> no patch file saved, no secret leaked.
+    let wt1 = crate::git::EphemeralWorktree::create_with_rules(&dir, "wt-hidden-1", &rules)
+        .await
+        .unwrap();
+    std::fs::write(wt1.path.join(".env"), "SECRET_TOKEN=super-secret-value\n").unwrap();
+    std::fs::create_dir_all(wt1.path.join("secrets")).unwrap();
+    std::fs::write(wt1.path.join("secrets/key.pem"), "PRIVATE KEY DATA\n").unwrap();
+    let (summary1, patch1, clean1) = finalize_worktree_summary(
+        "Done.".into(),
+        Some(&wt1),
+        "wt_hidden_only",
+        Some(&dir),
+        &rules,
+    )
+    .await;
+    wt1.cleanup().await;
+    assert!(clean1);
+    assert!(patch1.is_none(), "hidden-only changes must not save a patch file");
+    assert!(!summary1.contains("super-secret-value"), "summary leaked .env content: {summary1}");
+    assert!(!summary1.contains("PRIVATE KEY DATA"), "summary leaked secrets/ content: {summary1}");
+    assert!(!summary1.contains("key.pem"), "summary leaked hidden untracked filename: {summary1}");
+    assert!(summary1.contains("omitted changes matching hidden_paths"), "{summary1}");
+
+    // Case 2: Both visible and hidden files modified -> visible diff kept & patch valid, hidden stripped.
+    let wt2 = crate::git::EphemeralWorktree::create_with_rules(&dir, "wt-hidden-2", &rules)
+        .await
+        .unwrap();
+    std::fs::write(wt2.path.join("visible.txt"), "v2\n").unwrap();
+    std::fs::write(wt2.path.join(".env"), "ANOTHER_SECRET=do-not-leak\n").unwrap();
+    let (summary2, patch2, clean2) = finalize_worktree_summary(
+        "Done.".into(),
+        Some(&wt2),
+        "wt_mixed",
+        Some(&dir),
+        &rules,
+    )
+    .await;
+    wt2.cleanup().await;
+    assert!(clean2);
+    assert!(summary2.contains("visible.txt"), "{summary2}");
+    assert!(!summary2.contains("do-not-leak"), "summary leaked .env content: {summary2}");
+    let patch_path = patch2.expect("visible changes should still save a patch file");
+    let patch_text = std::fs::read_to_string(&patch_path).unwrap();
+    assert!(patch_text.contains("visible.txt"), "{patch_text}");
+    assert!(!patch_text.contains("do-not-leak"), "saved patch leaked .env: {patch_text}");
+    assert!(!patch_text.contains("[omitted"), "saved patch must remain pure git diff: {patch_text}");
+    let _ = std::fs::remove_file(&patch_path);
+    let _ = std::fs::remove_dir_all(&dir);
 }

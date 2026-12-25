@@ -2842,6 +2842,14 @@ impl EntropyConfig {
                 }
                 return out;
             }
+            // Do not silently fall through to top-level cloud endpoint/credentials when the user
+            // explicitly requested an unknown `--profile` on the CLI (matching `--provider`).
+            if cli_profile.is_some() {
+                if out.minimal_context.is_none() {
+                    out.minimal_context = self.minimal_context;
+                }
+                return out;
+            }
         }
 
         // 3. Top-level `provider` preset + top-level overrides (`base_url`, `api_key`, `api_key_env`, `model`).
@@ -5389,5 +5397,28 @@ provider = "ollama"
             sub_b.model
         );
         assert_eq!(sub_b.context_window, 32_768);
+    }
+
+    #[test]
+    fn resolve_endpoint_unknown_cli_profile_does_not_fall_back_to_top_level_cloud_credentials() {
+        let cfg: EntropyConfig = toml::from_str(
+            r#"
+provider = "anthropic"
+api_key = "sk-ant-top-level-secret"
+model = "claude-sonnet-4-5"
+
+[profiles.local]
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen3"
+"#,
+        )
+        .unwrap();
+
+        let unknown = cfg.resolve_endpoint(Some("locl"), None);
+        assert!(unknown.profile.is_none());
+        assert!(unknown.provider.is_none());
+        assert!(unknown.base_url.is_none());
+        assert!(unknown.api_key.is_none());
+        assert!(unknown.model.is_none());
     }
 }

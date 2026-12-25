@@ -1230,13 +1230,21 @@ async fn register_oauth_client_scoped(
 
 /// Refreshes an expired PKCE OAuth access token using its persisted `refresh_token`.
 pub async fn refresh_oauth_token(
-    _http: &reqwest::Client,
+    http: &reqwest::Client,
     existing: &McpOAuthTokenRecord,
 ) -> anyhow::Result<McpOAuthTokenRecord> {
     let allow_loopback = existing
         .resource
         .as_deref()
         .is_some_and(url_is_loopback);
+    refresh_oauth_token_with_loopback(http, existing, allow_loopback).await
+}
+
+async fn refresh_oauth_token_with_loopback(
+    _http: &reqwest::Client,
+    existing: &McpOAuthTokenRecord,
+    allow_loopback: bool,
+) -> anyhow::Result<McpOAuthTokenRecord> {
     let (parsed_token_url, client) = resolve_and_pin_oauth_client(
         &existing.token_url,
         "token_endpoint",
@@ -1475,7 +1483,13 @@ pub async fn load_or_refresh_stored_token_with_options(
 
             let expected_access_token = latest.access_token.clone();
             let expected_updated_at_unix = latest.updated_at_unix;
-            let refreshed = refresh_oauth_token(&http_owned, &latest).await?;
+            let allow_loopback = latest
+                .resource
+                .as_deref()
+                .is_some_and(url_is_loopback)
+                || url_is_loopback(&server_url_owned);
+            let refreshed =
+                refresh_oauth_token_with_loopback(&http_owned, &latest, allow_loopback).await?;
             let save_path = store_path_owned.clone();
             let save_url = server_url_owned.clone();
             let save_record = refreshed.clone();

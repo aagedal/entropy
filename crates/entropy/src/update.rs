@@ -1360,15 +1360,17 @@ fn stream_archive_member_to_file(
         .stdout
         .take()
         .context("archive extractor stdout not piped")?;
-    let stderr = child
+    let mut stderr = child
         .stderr
         .take()
         .context("archive extractor stderr not piped")?;
 
-    // Drain stderr concurrently (capped at 64 KiB) so the child cannot deadlock on a full stderr pipe.
+    // Drain stderr concurrently (retaining up to 64 KiB for error diagnostics while draining the
+    // remainder to sink) so the child never deadlocks or dies with SIGPIPE on noisy warnings.
     let stderr_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stderr.take(64 * 1024).read_to_end(&mut buf);
+        let _ = stderr.by_ref().take(64 * 1024).read_to_end(&mut buf);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
         buf
     });
 

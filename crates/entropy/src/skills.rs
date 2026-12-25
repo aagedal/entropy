@@ -514,6 +514,39 @@ pub fn save_edited_skill_in(
         return save_skill_in(default_base_dir, scope, name, &desc, body);
     };
 
+    if !old
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md"))
+    {
+        bail!(
+            "Refusing to overwrite non-SKILL.md path `{}`.",
+            old.path.display()
+        );
+    }
+    let project_anchor = validate_skill_base_dir(old_root, scope)?;
+    let canon_old_root = std::fs::canonicalize(old_root)
+        .with_context(|| format!("resolving {}", old_root.display()))?;
+    if let Some(canon_anchor) = project_anchor
+        && !canon_old_root.starts_with(&canon_anchor)
+    {
+        bail!(
+            "Skills directory `{}` escapes project root.",
+            old_root.display()
+        );
+    }
+    reject_skill_symlink(old_dir)?;
+    let canon_old_dir = std::fs::canonicalize(old_dir)
+        .with_context(|| format!("resolving {}", old_dir.display()))?;
+    if !canon_old_dir.starts_with(&canon_old_root) {
+        bail!(
+            "Skill folder `{}` escapes skills directory.",
+            old_dir.display()
+        );
+    }
+    reject_skill_symlink(&old.path)?;
+
     // Case 1: Same slug or target directory already matches `old_dir` (e.g. aligning mismatched
     // frontmatter `name` with its existing directory, including case-only differences on
     // case-insensitive filesystems) — update `SKILL.md` atomically in place.
@@ -524,38 +557,6 @@ pub fn save_edited_skill_in(
             .zip(std::fs::canonicalize(old_dir).ok())
             .is_some_and(|(a, b)| a == b);
     if slug == old.name || same_dir {
-        if !old
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md"))
-        {
-            bail!(
-                "Refusing to overwrite non-SKILL.md path `{}`.",
-                old.path.display()
-            );
-        }
-        let project_anchor = validate_skill_base_dir(old_root, scope)?;
-        let canon_old_root = std::fs::canonicalize(old_root)
-            .with_context(|| format!("resolving {}", old_root.display()))?;
-        if let Some(canon_anchor) = project_anchor
-            && !canon_old_root.starts_with(&canon_anchor)
-        {
-            bail!(
-                "Skills directory `{}` escapes project root.",
-                old_root.display()
-            );
-        }
-        reject_skill_symlink(old_dir)?;
-        let canon_old_dir = std::fs::canonicalize(old_dir)
-            .with_context(|| format!("resolving {}", old_dir.display()))?;
-        if !canon_old_dir.starts_with(&canon_old_root) {
-            bail!(
-                "Skill folder `{}` escapes skills directory.",
-                old_dir.display()
-            );
-        }
-        reject_skill_symlink(&old.path)?;
         let content = render_skill_md(&slug, &desc, body);
         let seq = {
             use std::sync::atomic::{AtomicU64, Ordering};
@@ -1471,6 +1472,21 @@ Real skill instructions.
             .is_err()
         );
         assert_eq!(std::fs::read_to_string(&bogus_path).unwrap(), "keep me");
+
+        // Rename path must also reject non-SKILL.md paths without deleting old_dir.
+        assert!(
+            save_edited_skill_in(
+                Some(&bogus_skill),
+                &skills_dir,
+                SkillScope::Project,
+                "renamed-bogus",
+                "Updated",
+                "Rename overwrite attempt.",
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&bogus_path).unwrap(), "keep me");
+        assert!(!skills_dir.join("renamed-bogus").exists());
 
         #[cfg(unix)]
         {

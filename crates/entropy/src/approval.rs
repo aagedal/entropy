@@ -4131,6 +4131,12 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
             })
         }
         "cargo" => {
+            if args.first().map(String::as_str) == Some("--version") {
+                return matches!(
+                    args.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+                    ["--version"] | ["--version", "-v" | "--verbose"]
+                );
+            }
             if has_external_or_traversal_arg(command, args) {
                 return false;
             }
@@ -4147,7 +4153,26 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
                 ) || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('Z'))
             })
         }
+        "rustc" => {
+            // `rustc` processes `@<response-file>` arguments even when `--version` is present,
+            // so restrict auto-allowed `rustc --version` strictly to bare version queries.
+            matches!(
+                args.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+                ["--version"] | ["--version", "-v" | "--verbose"]
+            )
+        }
+        "python3" => {
+            // Unwrapped `python3 -m <tool>` is handled above; direct `python3` is only auto-allowed
+            // for bare `python3 --version`.
+            matches!(
+                args.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+                ["--version"]
+            )
+        }
         "go" => {
+            if args.first().map(String::as_str) == Some("version") {
+                return args.len() == 1;
+            }
             if has_external_or_traversal_arg(command, args) {
                 return false;
             }
@@ -4353,6 +4378,9 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
             })
         }
         "node" => {
+            if args.first().map(String::as_str) == Some("--version") {
+                return args.len() == 1;
+            }
             if has_external_or_traversal_arg(command, args) {
                 return false;
             }
@@ -11556,6 +11584,47 @@ mod tests {
                 suggest_command_prefix(unsafe_prefix_cmd),
                 None,
                 "`{unsafe_prefix_cmd}` must not suggest a broad reusable session prefix"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_version_checks_reject_response_files_and_trailing_args() {
+        let rules = ApprovalRules::default();
+
+        for allowed in [
+            "rustc --version",
+            "rustc --version -v",
+            "rustc --version --verbose",
+            "cargo --version",
+            "cargo --version -v",
+            "node --version",
+            "python3 --version",
+            "go version",
+        ] {
+            let args = json!({ "command": allowed }).to_string();
+            assert_eq!(
+                rules.evaluate("bash", &args, ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Allow,
+                "bare version check `{allowed}` should auto-allow"
+            );
+        }
+
+        for blocked in [
+            "rustc --version @/etc/passwd",
+            "rustc --version @secret.txt",
+            "rustc --version main.rs",
+            "cargo --version --config foo=bar",
+            "node --version script.js",
+            "python3 --version -c 'print(1)'",
+            "go version /bin/sh",
+            "go version -m /bin/sh",
+        ] {
+            let args = json!({ "command": blocked }).to_string();
+            assert_eq!(
+                rules.evaluate("bash", &args, ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "version check with extra args `{blocked}` must require approval"
             );
         }
     }

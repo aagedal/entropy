@@ -1672,8 +1672,14 @@ async fn run_subagent_loop_with_capabilities_inner(
                     workspace
                         .stop_background_processes_and_wait(Duration::from_secs(2))
                         .await;
-                    let (final_text, patch, clean_diff) =
-                        finalize_worktree_summary(base, worktree.as_ref(), &req.id, main_ws_root).await;
+                    let (final_text, patch, clean_diff) = finalize_worktree_summary(
+                        base,
+                        worktree.as_ref(),
+                        &req.id,
+                        main_ws_root,
+                        &caps.rules.path_boundary_rules(),
+                    )
+                    .await;
                     saved_patch_path = patch;
                     worktree_diff_clean = clean_diff;
                     return Ok(SubagentOutcome::Completed(final_text));
@@ -1717,8 +1723,14 @@ async fn run_subagent_loop_with_capabilities_inner(
                     workspace
                         .stop_background_processes_and_wait(Duration::from_secs(2))
                         .await;
-                    let (final_text, patch, clean_diff) =
-                        finalize_worktree_summary(base, worktree.as_ref(), &req.id, main_ws_root).await;
+                    let (final_text, patch, clean_diff) = finalize_worktree_summary(
+                        base,
+                        worktree.as_ref(),
+                        &req.id,
+                        main_ws_root,
+                        &caps.rules.path_boundary_rules(),
+                    )
+                    .await;
                     saved_patch_path = patch;
                     worktree_diff_clean = clean_diff;
                     return Ok(SubagentOutcome::Completed(final_text));
@@ -1840,8 +1852,14 @@ async fn run_subagent_loop_with_capabilities_inner(
                 workspace
                     .stop_background_processes_and_wait(Duration::from_secs(2))
                     .await;
-                let (final_text, patch, clean_diff) =
-                    finalize_worktree_summary(base, worktree.as_ref(), &req.id, main_ws_root).await;
+                let (final_text, patch, clean_diff) = finalize_worktree_summary(
+                    base,
+                    worktree.as_ref(),
+                    &req.id,
+                    main_ws_root,
+                    &caps.rules.path_boundary_rules(),
+                )
+                .await;
                 saved_patch_path = patch;
                 worktree_diff_clean = clean_diff;
                 return Ok(SubagentOutcome::Completed(final_text));
@@ -2787,8 +2805,14 @@ async fn run_subagent_loop_with_capabilities_inner(
         workspace
             .stop_background_processes_and_wait(Duration::from_secs(2))
             .await;
-        let (final_text, patch, clean_diff) =
-            finalize_worktree_summary(base_summary, worktree.as_ref(), &req.id, main_ws_root).await;
+        let (final_text, patch, clean_diff) = finalize_worktree_summary(
+            base_summary,
+            worktree.as_ref(),
+            &req.id,
+            main_ws_root,
+            &caps.rules.path_boundary_rules(),
+        )
+        .await;
         saved_patch_path = patch;
         worktree_diff_clean = clean_diff;
         Ok(SubagentOutcome::Completed(final_text))
@@ -2806,11 +2830,13 @@ async fn run_subagent_loop_with_capabilities_inner(
     let outcome = match outcome {
         Err(err) if worktree.is_some() => {
             let main_ws_root = folders.first().map(|f| f.path.as_path());
+            let salvage_path_rules = caps.rules.path_boundary_rules();
             if let Some((salvaged, patch, clean_diff)) = try_salvage_worktree_on_synthesis_error(
                 &err,
                 worktree.as_ref(),
                 &req.id,
                 main_ws_root,
+                &salvage_path_rules,
                 persistence,
                 &mut child_chat,
                 combine_persisted_usage(prior_usage, has_prior_usage, run_usage, has_run_usage),
@@ -3169,6 +3195,7 @@ async fn try_salvage_worktree_on_synthesis_error(
     worktree: Option<&EphemeralWorktree>,
     req_id: &str,
     main_ws_root: Option<&std::path::Path>,
+    path_rules: &crate::path_rules::PathBoundaryRules,
     persistence: Option<&SubagentPersistence>,
     child_chat: &mut Option<Chat>,
     usage: Option<TokenUsage>,
@@ -3181,6 +3208,7 @@ async fn try_salvage_worktree_on_synthesis_error(
         worktree,
         req_id,
         main_ws_root,
+        path_rules,
     )
     .await;
     let patch = patch?;
@@ -3600,6 +3628,7 @@ async fn finalize_worktree_summary(
     worktree: Option<&EphemeralWorktree>,
     call_id: &str,
     workspace_root: Option<&std::path::Path>,
+    path_rules: &crate::path_rules::PathBoundaryRules,
 ) -> (String, Option<std::path::PathBuf>, bool) {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -3609,11 +3638,65 @@ async fn finalize_worktree_summary(
     let Some(wt) = worktree else {
         return (summary, None, false);
     };
+    let ws_prefix: Option<String> = wt
+        .workspace_path
+        .strip_prefix(&wt.path)
+        .ok()
+        .and_then(|rel| {
+            let posix = rel.to_string_lossy().replace('\\', "/");
+            let trimmed = posix.trim_matches('/');
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(format!("{trimmed}/"))
+            }
+        });
     let mut saved_patch: Option<std::path::PathBuf> = None;
     let mut diff_collected_cleanly = false;
     match wt.collect_changes().await {
         Ok(changes) if !changes.is_empty() => {
             diff_collected_cleanly = true;
+            let filtered_stat = crate::git::filter_git_stat_hidden_paths(
+                &changes.stat,
+                path_rules,
+                ws_prefix.as_deref(),
+            );
+            let (clean_patch_diff, suppressed_diff_sections) =
+                crate::git::filter_git_diff_hidden_paths_for_patch(
+                    &changes.diff,
+                    path_rules,
+                    ws_prefix.as_deref(),
+                );
+            let mut omitted_untracked = 0usize;
+            let filtered_untracked: Vec<String> = changes
+                .untracked
+                .into_iter()
+                .filter(|rel| {
+                    if !path_rules.hidden_paths.is_empty()
+                        && crate::git::is_hidden_git_rel_path(
+                            rel,
+                            path_rules,
+                            ws_prefix.as_deref(),
+                        )
+                    {
+                        omitted_untracked += 1;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+
+            if clean_patch_diff.trim().is_empty()
+                && filtered_untracked.is_empty()
+                && (suppressed_diff_sections > 0 || omitted_untracked > 0)
+            {
+                summary.push_str(
+                    "\n\n[Worktree changes: omitted changes matching hidden_paths]",
+                );
+                return (summary, None, true);
+            }
+
             let safe_id: String = call_id
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
@@ -3621,8 +3704,8 @@ async fn finalize_worktree_summary(
                 .collect();
             let safe_id = if safe_id.is_empty() { "wt".to_string() } else { safe_id };
             let seq = PATCH_SEQ.fetch_add(1, Ordering::Relaxed);
-            let saved_canon = if !changes.diff.trim().is_empty() {
-                let diff_bytes = changes.diff.clone().into_bytes();
+            let saved_canon = if !clean_patch_diff.trim().is_empty() {
+                let diff_bytes = clean_patch_diff.clone().into_bytes();
                 let safe_id_owned = safe_id.clone();
                 tokio::task::spawn_blocking(move || {
                     let patch_dir =
@@ -3663,21 +3746,26 @@ async fn finalize_worktree_summary(
             };
 
             let mut section = String::from("\n\n## Worktree Changes");
-            if !changes.stat.trim().is_empty() {
+            if !filtered_stat.trim().is_empty() {
                 section.push_str("\n```\n");
-                section.push_str(changes.stat.trim());
+                section.push_str(filtered_stat.trim());
                 section.push_str("\n```");
             }
-            if !changes.untracked.is_empty() {
+            if !filtered_untracked.is_empty() {
                 section.push_str(&format!(
                     "\nNew files: {}",
-                    changes.untracked.join(", ")
+                    filtered_untracked.join(", ")
                 ));
             }
-            if !changes.diff.trim().is_empty() {
+            if !clean_patch_diff.trim().is_empty() {
                 section.push_str("\n\n```diff\n");
-                section.push_str(&clip(changes.diff.trim_end(), 8_000));
+                section.push_str(&clip(clean_patch_diff.trim_end(), 8_000));
                 section.push_str("\n```");
+            }
+            if suppressed_diff_sections > 0 {
+                section.push_str(&format!(
+                    "\n[omitted {suppressed_diff_sections} diff section(s) matching hidden_paths]"
+                ));
             }
             // Place the saved-patch footer at the very end so head+tail truncation (`offload_if_large`)
             // never slices it out of the middle.

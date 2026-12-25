@@ -2516,8 +2516,8 @@ impl BackgroundProcessManager {
     ) -> Result<(String, String), String> {
         let slot = self.reserve_slot()?;
 
-        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut std_cmd = build_command_blocking(runner, command)?;
+        apply_noninteractive_env(&mut std_cmd);
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);
 
