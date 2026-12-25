@@ -425,11 +425,11 @@ pub(crate) fn offload_if_large_for_workspace_with_head_pct(
     let pct = head_pct.clamp(10, 90);
     let head_len = (max_inline_chars.saturating_mul(pct)) / 100;
     let tail_len = max_inline_chars.saturating_sub(head_len);
-    let head_end_byte = text
+    let raw_head_end = text
         .char_indices()
         .nth(head_len)
         .map_or(text.len(), |(idx, _)| idx);
-    let tail_start_byte = if tail_len == 0 {
+    let raw_tail_start = if tail_len == 0 {
         text.len()
     } else {
         text.char_indices()
@@ -437,30 +437,15 @@ pub(crate) fn offload_if_large_for_workspace_with_head_pct(
             .nth(tail_len - 1)
             .map_or(0, |(idx, _)| idx)
     };
+    let (head_end_byte, tail_start_byte) =
+        snap_middle_cut_boundaries(text, raw_head_end, raw_tail_start);
     let head = &text[..head_end_byte];
     let tail = &text[tail_start_byte..];
-    let omitted = count.saturating_sub(head_len.saturating_add(tail_len).min(count));
+    let omitted = text[head_end_byte..tail_start_byte.max(head_end_byte)]
+        .chars()
+        .count();
     let total_lines = text.lines().count();
-    let omit_span = if total_lines > 1 {
-        let head_newlines = head.bytes().filter(|&b| b == b'\n').count();
-        let start_line = (head_newlines + 1).min(total_lines);
-        let mid_newlines = text[head_end_byte..tail_start_byte.max(head_end_byte)]
-            .bytes()
-            .filter(|&b| b == b'\n')
-            .count();
-        let tail_newlines = head_newlines + mid_newlines;
-        let tail_starts_on_newline =
-            tail_start_byte > 0 && text.as_bytes()[tail_start_byte - 1] == b'\n';
-        let end_line = if tail_starts_on_newline {
-            tail_newlines
-        } else {
-            tail_newlines + 1
-        }
-        .clamp(start_line, total_lines);
-        Some((start_line, end_line))
-    } else {
-        None
-    };
+    let omit_span = compute_omitted_line_span(text, head_end_byte, tail_start_byte, total_lines);
 
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -500,7 +485,7 @@ pub(crate) fn offload_if_large_for_workspace_with_head_pct(
         for old in evicted {
             let _ = std::fs::remove_file(&old);
         }
-        let saved_label = if text.contains("bytes cut] …") {
+        let saved_label = if text.contains("bytes omitted] …") || text.contains("bytes cut] …") {
             "captured output (middle truncated during command capture)"
         } else {
             "full output"
@@ -519,8 +504,10 @@ pub(crate) fn offload_if_large_for_workspace_with_head_pct(
                 canonical.display()
             )
         }
+    } else if let Some((start_line, end_line)) = omit_span {
+        format!("{head}\n… [{omitted} chars omitted (lines {start_line}–{end_line})] …\n{tail}")
     } else {
-        format!("{head}\n… [{omitted} characters cut] …\n{tail}")
+        format!("{head}\n… [{omitted} chars omitted] …\n{tail}")
     };
     match display_opt {
         Some(display) => crate::attachments::encode_tool_with_display(&offloaded, display),
@@ -671,7 +658,77 @@ pub fn clip_inline(line: &str, max: usize) -> String {
     format!("{head} … [{omitted} chars omitted] … {tail}")
 }
 
-/// `text` cut to about `max` characters, keeping its start and end.
+/// Snaps middle-truncation `(head_end_byte, tail_start_byte)` to clean newline boundaries within
+/// the outer 25% of each half when `text` is multiline, preserving complete compiler headers and
+/// trailing error summary lines instead of cutting mid-line.
+fn snap_middle_cut_boundaries(
+    text: &str,
+    head_end_byte: usize,
+    tail_start_byte: usize,
+) -> (usize, usize) {
+    let mut head_end = head_end_byte.min(text.len());
+    let mut tail_start = tail_start_byte.min(text.len());
+    if head_end >= tail_start || !text.contains('\n') {
+        return (head_end, tail_start);
+    }
+
+    // Snap `head_end` backward to a newline inside the last 50% of the head slice (avoiding a
+    // trailing `\n` right before the omission banner).
+    let min_head = head_end / 2;
+    if let Some(rel_nl) = text[min_head..head_end].rfind('\n') {
+        let snapped = min_head + rel_nl;
+        if snapped > 0 {
+            head_end = snapped;
+        }
+    }
+
+    // Snap `tail_start` forward past the next newline inside the first 50% of the tail slice so
+    // the tail begins cleanly on a full line.
+    let tail_len = text.len().saturating_sub(tail_start);
+    let max_tail = tail_start.saturating_add(tail_len / 2).min(text.len());
+    if tail_start > 0
+        && text.as_bytes()[tail_start - 1] != b'\n'
+        && let Some(rel_nl) = text[tail_start..max_tail].find('\n')
+    {
+        let snapped = tail_start + rel_nl + 1;
+        if snapped < text.len() && snapped >= head_end {
+            tail_start = snapped;
+        }
+    }
+
+    (head_end, tail_start)
+}
+
+fn compute_omitted_line_span(
+    text: &str,
+    head_end_byte: usize,
+    tail_start_byte: usize,
+    total_lines: usize,
+) -> Option<(usize, usize)> {
+    if total_lines <= 1 {
+        return None;
+    }
+    let head = &text[..head_end_byte];
+    let head_newlines = head.bytes().filter(|&b| b == b'\n').count();
+    let start_line = (head_newlines + 1).min(total_lines);
+    let mid_newlines = text[head_end_byte..tail_start_byte.max(head_end_byte)]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count();
+    let tail_newlines = head_newlines + mid_newlines;
+    let tail_starts_on_newline =
+        tail_start_byte > 0 && text.as_bytes()[tail_start_byte - 1] == b'\n';
+    let end_line = if tail_starts_on_newline {
+        tail_newlines
+    } else {
+        tail_newlines + 1
+    }
+    .clamp(start_line, total_lines);
+    Some((start_line, end_line))
+}
+
+/// `text` cut to about `max` characters, preserving complete head and tail lines with a unified
+/// omission marker (`… [N chars omitted (lines A–B)] …` or `… [N chars omitted] …`).
 pub fn clip(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
@@ -682,11 +739,11 @@ pub fn clip(text: &str, max: usize) -> String {
     }
     let head_len = max.saturating_mul(2) / 3;
     let tail_len = max / 3;
-    let head_end = text
+    let raw_head_end = text
         .char_indices()
         .nth(head_len)
         .map_or(text.len(), |(idx, _)| idx);
-    let tail_start = if tail_len == 0 {
+    let raw_tail_start = if tail_len == 0 {
         text.len()
     } else {
         text.char_indices()
@@ -694,10 +751,18 @@ pub fn clip(text: &str, max: usize) -> String {
             .nth(tail_len - 1)
             .map_or(0, |(idx, _)| idx)
     };
+    let (head_end, tail_start) = snap_middle_cut_boundaries(text, raw_head_end, raw_tail_start);
     let head = &text[..head_end];
     let tail = &text[tail_start..];
-    let omitted = count.saturating_sub(head_len.saturating_add(tail_len).min(count));
-    format!("{head}\n… [{omitted} characters cut] …\n{tail}")
+    let omitted = text[head_end..tail_start.max(head_end)].chars().count();
+    let total_lines = text.lines().count();
+    if let Some((start_line, end_line)) =
+        compute_omitted_line_span(text, head_end, tail_start, total_lines)
+    {
+        format!("{head}\n… [{omitted} chars omitted (lines {start_line}–{end_line})] …\n{tail}")
+    } else {
+        format!("{head}\n… [{omitted} chars omitted] …\n{tail}")
+    }
 }
 
 #[cfg(test)]
@@ -749,8 +814,24 @@ mod registry_unit_tests {
         assert!(jp.len() > 6);
         assert_eq!(clip(jp, 6), jp);
         assert_eq!(clip_inline(jp, 6), jp);
-        assert!(clip("abcdefghij", 6).contains("characters cut"));
+        assert!(clip("abcdefghij", 6).contains("chars omitted"));
         assert!(clip_inline("abcdefghij", 6).contains("chars omitted"));
+
+        // Multiline clip snaps to newline boundaries and includes omitted line span.
+        let multiline: String = (1..=40)
+            .map(|i| format!("compiler diagnostic line {i:02}: ok\n"))
+            .collect();
+        let clipped = clip(&multiline, 260);
+        assert!(clipped.contains("chars omitted (lines "), "{clipped}");
+        assert!(clipped.starts_with("compiler diagnostic line 01: ok\n"), "{clipped}");
+        assert!(clipped.ends_with("compiler diagnostic line 40: ok\n"), "{clipped}");
+        let (head_part, rest) = clipped.split_once("\n… [").unwrap();
+        let (_, tail_part) = rest.split_once("] …\n").unwrap();
+        assert!(head_part.ends_with(": ok"), "head should snap to full line: {head_part:?}");
+        assert!(
+            tail_part.starts_with("compiler diagnostic line "),
+            "tail should start on full line: {tail_part:?}"
+        );
     }
 }
 

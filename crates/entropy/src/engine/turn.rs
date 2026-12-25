@@ -748,6 +748,18 @@ async fn run_turn_inner(
         cfg.subagents = None;
         cfg.extra_tools.clear();
     }
+    if !cfg.extra_tools.is_empty() {
+        for provider in &cfg.extra_tools {
+            let cancelled = tokio::select! {
+                biased;
+                _ = crate::wait_cancelled(&mut stopped) => true,
+                _ = provider.prepare_turn() => false,
+            };
+            if cancelled {
+                break;
+            }
+        }
+    }
     let tools = cfg.tool_definitions();
     let system = json!({ "role": "system", "content": cfg.system_prompt });
     let client = crate::wire::http_client();
