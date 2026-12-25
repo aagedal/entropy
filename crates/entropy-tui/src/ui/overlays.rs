@@ -196,10 +196,132 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             list_state.select(Some((*selected).min(turns.len().saturating_sub(1))));
             frame.render_stateful_widget(list, popup, &mut list_state);
         }
-        Overlay::Sessions { items, filter, selected } => {
+        Overlay::Sessions {
+            items,
+            filter,
+            selected,
+            worktrees,
+            show_worktrees,
+        } => {
+            if *show_worktrees {
+                let q = filter.trim().to_ascii_lowercase();
+                let visible: Vec<&crate::state::WorktreeSessionEntry> = worktrees
+                    .iter()
+                    .filter(|wt| {
+                        q.is_empty()
+                            || wt
+                                .branch
+                                .as_deref()
+                                .is_some_and(|b| b.to_ascii_lowercase().contains(&q))
+                            || wt.path.to_string_lossy().to_ascii_lowercase().contains(&q)
+                            || wt
+                                .latest_session
+                                .as_ref()
+                                .is_some_and(|s| s.title.to_ascii_lowercase().contains(&q))
+                    })
+                    .collect();
+                let title_pos = if visible.is_empty() {
+                    " Worktrees ".to_string()
+                } else {
+                    format!(
+                        " Worktrees ({}/{}) · Tab: Sessions ",
+                        (*selected).min(visible.len() - 1) + 1,
+                        visible.len()
+                    )
+                };
+                let bottom_hint = Span::styled(
+                    " Enter jump to worktree · Tab sessions · Esc close ",
+                    Style::default().fg(c_muted()),
+                );
+                let block = Block::default()
+                    .title(Span::styled(
+                        title_pos,
+                        Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+                    ))
+                    .title_bottom(bottom_hint)
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(c_border_focus()))
+                    .style(surface_style());
+                let inner = block.inner(popup);
+                frame.render_widget(block, popup);
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(1), Constraint::Min(1)])
+                    .split(inner);
+                draw_filter_bar(frame, chunks[0], filter, worktrees.len(), visible.len());
+                if visible.is_empty() {
+                    frame.render_widget(
+                        Paragraph::new("No matching git worktrees.")
+                            .style(Style::default().fg(c_muted())),
+                        chunks[1],
+                    );
+                    return;
+                }
+                let inner_w = chunks[1].width.saturating_sub(2) as usize;
+                let sel_idx = (*selected).min(visible.len().saturating_sub(1));
+                let (win_start, win_end) =
+                    super::centered_scroll_window(visible.len(), sel_idx, chunks[1].height as usize);
+                let list_items: Vec<ListItem> = visible[win_start..win_end]
+                    .iter()
+                    .map(|wt| {
+                        let active = if wt.is_current { "● " } else { "  " };
+                        let branch = wt
+                            .branch
+                            .as_deref()
+                            .or(wt.head_short.as_deref())
+                            .unwrap_or("detached");
+                        let sess_badge = if wt.session_count == 0 {
+                            " · no sessions".to_string()
+                        } else if wt.session_count == 1 {
+                            " · 1 session".to_string()
+                        } else {
+                            format!(" · {} sessions", wt.session_count)
+                        };
+                        let path_str = wt.path.display().to_string();
+                        let path_budget = inner_w.saturating_sub(
+                            2 + branch.width() + sess_badge.width() + 3,
+                        );
+                        let spans = vec![
+                            Span::styled(
+                                active,
+                                Style::default().fg(if wt.is_current { c_ok() } else { c_muted() }),
+                            ),
+                            Span::styled(
+                                branch.to_string(),
+                                Style::default()
+                                    .fg(if wt.is_current { c_accent() } else { c_branch() })
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!("  {}", truncate_display(&path_str, path_budget.max(12))),
+                                Style::default().fg(c_surface_fg()),
+                            ),
+                            Span::styled(sess_badge, Style::default().fg(c_muted())),
+                        ];
+                        ListItem::new(Line::from(spans))
+                    })
+                    .collect();
+                let list = List::new(list_items)
+                    .highlight_style(
+                        Style::default()
+                            .bg(c_accent())
+                            .fg(c_surface_bg())
+                            .add_modifier(Modifier::BOLD),
+                    );
+                let mut list_state = ListState::default();
+                list_state.select(Some(sel_idx.saturating_sub(win_start)));
+                frame.render_stateful_widget(list, chunks[1], &mut list_state);
+                return;
+            }
             state.session_tree_cache.borrow_mut().ensure(items, filter);
             let tree_cache = state.session_tree_cache.borrow();
             let rows = &tree_cache.rows;
+            let wt_hint = if worktrees.len() > 1 {
+                format!(" · Tab worktrees ({})", worktrees.len())
+            } else {
+                String::new()
+            };
             let bottom_hint = if state.confirm_delete_session.is_some() {
                 Span::styled(
                     " Press Ctrl+D again to confirm delete · any other key cancels ",
@@ -207,7 +329,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 )
             } else {
                 Span::styled(
-                    " Enter resume · Ctrl+N new · Ctrl+D delete · Esc close ",
+                    format!(" Enter resume · Ctrl+N new · Ctrl+D delete{wt_hint} · Esc close "),
                     Style::default().fg(c_muted()),
                 )
             };
@@ -2257,6 +2379,8 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
                 ("Ctrl+T", "Collapse / expand model reasoning blocks"),
                 ("Ctrl+E", "Toggle compact vs. full tool output (when composer empty; else line end)"),
                 ("Ctrl+O", "Copy last assistant response to clipboard (OSC 52 + OS)"),
+                ("Alt+V / F8", "Vim transcript copy mode (hjkl · v/V select · y yank · Enter open link)"),
+                ("Ctrl/Cmd+Click", "Open URL or workspace file:line directly from transcript"),
                 (copy_keys.as_str(), "Open /copy picker for latest bash commands, outputs & code blocks"),
                 ("Mouse drag", "Select & copy transcript text directly (2× word · 3× full line)"),
                 (raw_keys.as_str(), "Toggle borderless raw native scrollback for text selection"),
@@ -2273,7 +2397,7 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
                 ("Ctrl+Z / Ctrl+Y", "Undo / redo composer edits (recovers accidental Esc clear + pastes)"),
                 ("Ctrl+V", "Paste image directly from OS clipboard (also drag-and-drop path)"),
                 ("Ctrl+G", "Edit current draft in external $VISUAL / $EDITOR"),
-                ("/ · @ · !", "Slash command autocomplete · @file fuzzy attach · !local shell"),
+                ("/ · @ · !", "Slash autocomplete · @file / @file#start-end · !local shell"),
             ],
         ),
     ];
@@ -3921,9 +4045,9 @@ fn draw_status_overlay(
     };
 
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let ep = state.connection.endpoint();
     match tab {
         0 => {
-            let ep = state.connection.endpoint();
             let mode = if state.plan_mode {
                 "Plan (read-only)"
             } else if state.minimal_context {
@@ -4015,6 +4139,26 @@ fn draw_status_overlay(
                 },
                 "config.toml: cache_warming = \"idle\"|\"off\" ([e])",
             ));
+            if let Some(rl) = entropy::latest_endpoint_rate_limit(&ep.completions_url) {
+                let summary = rl.summary_line();
+                if !summary.is_empty() {
+                    let rl_color = if rl.is_low() {
+                        c_err()
+                    } else if rl.requests_remaining_pct().is_some_and(|p| p <= 25)
+                        || rl.tokens_remaining_pct().is_some_and(|p| p <= 25)
+                    {
+                        c_warn()
+                    } else {
+                        c_ok()
+                    };
+                    lines.push(kv_hint(
+                        "Rate limit",
+                        sanitize_terminal_text(&summary),
+                        rl_color,
+                        "live x-ratelimit-* / anthropic-ratelimit-* headers (see [2] Telemetry)",
+                    ));
+                }
+            }
             lines.push(Line::default());
             lines.push(section_hdr("Session, Appearance & Workspace"));
             lines.push(kv_hint(
@@ -4178,6 +4322,63 @@ fn draw_status_overlay(
                 ));
             } else {
                 lines.push(kv("Est. session cost", "local / unpriced".into(), c_muted()));
+            }
+            if let Some(rl) = entropy::latest_endpoint_rate_limit(&ep.completions_url) {
+                lines.push(Line::default());
+                lines.push(section_hdr("Provider Rate Limits & Quota"));
+                if let Some(rem) = rl.requests_remaining {
+                    let color = match rl.requests_remaining_pct() {
+                        Some(p) if p <= 10 => c_err(),
+                        Some(p) if p <= 25 => c_warn(),
+                        _ => c_ok(),
+                    };
+                    let mut val = match rl.requests_limit.filter(|&l| l > 0) {
+                        Some(limit) => format!(
+                            "{rem} / {limit} remaining ({}%)",
+                            rl.requests_remaining_pct().unwrap_or(0)
+                        ),
+                        None => format!("{rem} remaining"),
+                    };
+                    if let Some(ref reset) = rl.requests_reset {
+                        val.push_str(&format!(" · resets {}", sanitize_terminal_text(reset)));
+                    }
+                    lines.push(kv("Requests (RPM)", val, color));
+                }
+                if let Some(rem) = rl.tokens_remaining {
+                    let color = match rl.tokens_remaining_pct() {
+                        Some(p) if p <= 10 => c_err(),
+                        Some(p) if p <= 25 => c_warn(),
+                        _ => c_ok(),
+                    };
+                    let mut val = match rl.tokens_limit.filter(|&l| l > 0) {
+                        Some(limit) => format!(
+                            "{} / {} remaining ({}%)",
+                            fmt_tokens_detailed(rem),
+                            fmt_tokens_detailed(limit),
+                            rl.tokens_remaining_pct().unwrap_or(0)
+                        ),
+                        None => format!("{} remaining", fmt_tokens_detailed(rem)),
+                    };
+                    if let Some(ref reset) = rl.tokens_reset {
+                        val.push_str(&format!(" · resets {}", sanitize_terminal_text(reset)));
+                    }
+                    lines.push(kv("Tokens (TPM)", val, color));
+                }
+                if rl.unified_status.is_some() || rl.unified_reset.is_some() {
+                    let status = rl.unified_status.as_deref().unwrap_or("active");
+                    let color = if status.eq_ignore_ascii_case("rejected") {
+                        c_err()
+                    } else if status.eq_ignore_ascii_case("allowed_warning") {
+                        c_warn()
+                    } else {
+                        c_ok()
+                    };
+                    let mut val = sanitize_terminal_text(status);
+                    if let Some(ref reset) = rl.unified_reset {
+                        val.push_str(&format!(" · resets {}", sanitize_terminal_text(reset)));
+                    }
+                    lines.push(kv("Plan quota", val, color));
+                }
             }
         }
         2 => {

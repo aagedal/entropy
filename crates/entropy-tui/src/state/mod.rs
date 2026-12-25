@@ -148,6 +148,80 @@ impl TranscriptSelection {
     }
 }
 
+/// Visual selection mode active inside keyboard-only Vim transcript copy mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VimVisualKind {
+    None,
+    Char,
+    Line,
+}
+
+/// Keyboard-only Vim-style transcript navigation, visual selection, yank, and link-open state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptCopyMode {
+    pub cursor: SelectionPoint,
+    pub visual: VimVisualKind,
+    pub anchor: SelectionPoint,
+}
+
+impl TranscriptCopyMode {
+    pub fn new(line: usize) -> Self {
+        let pt = SelectionPoint { line, col: 0 };
+        Self {
+            cursor: pt,
+            visual: VimVisualKind::None,
+            anchor: pt,
+        }
+    }
+
+    /// Computes the active [`TranscriptSelection`] when in visual char (`v`) or visual line (`V`) mode.
+    pub fn selection(self) -> Option<TranscriptSelection> {
+        match self.visual {
+            VimVisualKind::None => None,
+            VimVisualKind::Char => {
+                let (start, end) = if self.anchor <= self.cursor {
+                    (
+                        self.anchor,
+                        SelectionPoint {
+                            line: self.cursor.line,
+                            col: self.cursor.col.saturating_add(1),
+                        },
+                    )
+                } else {
+                    (
+                        self.cursor,
+                        SelectionPoint {
+                            line: self.anchor.line,
+                            col: self.anchor.col.saturating_add(1),
+                        },
+                    )
+                };
+                Some(TranscriptSelection {
+                    anchor: start,
+                    head: end,
+                    dragging: false,
+                    mode: SelectionMode::Char,
+                })
+            }
+            VimVisualKind::Line => {
+                let lo = self.anchor.line.min(self.cursor.line);
+                let hi = self.anchor.line.max(self.cursor.line);
+                let start = SelectionPoint { line: lo, col: 0 };
+                let end = SelectionPoint {
+                    line: hi,
+                    col: usize::MAX,
+                };
+                Some(TranscriptSelection {
+                    anchor: start,
+                    head: end,
+                    dragging: false,
+                    mode: SelectionMode::Line(start, end),
+                })
+            }
+        }
+    }
+}
+
 /// Active mouse text selection in screen cell coordinates (used while a modal overlay is open).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenSelection {
@@ -976,6 +1050,8 @@ pub struct CliConfigOverrides {
     pub model: Option<String>,
     pub context: Option<u64>,
     pub think: Option<ReasoningEffort>,
+    pub reasoning_summary: Option<entropy::ReasoningSummary>,
+    pub verbosity: Option<entropy::TextVerbosity>,
     pub stream_idle_timeout_secs: Option<u64>,
     pub approvals: Option<ApprovalPolicy>,
     pub sandbox: Option<SandboxMode>,
@@ -1009,6 +1085,7 @@ impl CliConfigOverrides {
             self.think,
         )
         .with_wire_override(self.wire)
+        .with_reasoning_summary_override(self.reasoning_summary)
         .with_api_key_env_override(self.api_key_env.clone(), has_explicit_api_key)
         .with_header_overrides(self.headers.clone())
         .with_stream_idle_timeout_override(self.stream_idle_timeout_secs)
@@ -1019,6 +1096,12 @@ impl CliConfigOverrides {
     pub fn apply(&self, cfg: &mut EntropyConfig) {
         if let Some(check) = &self.check {
             cfg.post_edit_check = Some(check.clone());
+        }
+        if let Some(rs) = self.reasoning_summary {
+            cfg.reasoning_summary = Some(rs);
+        }
+        if let Some(v) = self.verbosity {
+            cfg.verbosity = Some(v);
         }
         if self.web_fetch {
             cfg.web_fetch = Some(true);
@@ -2143,6 +2226,17 @@ pub struct StatsCostPrompt {
     pub error: Option<String>,
 }
 
+/// One active git worktree surfaced inside `/sessions` for quick cross-worktree jumping.
+#[derive(Debug, Clone)]
+pub struct WorktreeSessionEntry {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    pub head_short: Option<String>,
+    pub is_current: bool,
+    pub session_count: usize,
+    pub latest_session: Option<ChatSummary>,
+}
+
 /// Interactive modal overlays triggered by slash commands or hotkeys.
 #[derive(Debug, Clone)]
 pub enum Overlay {
@@ -2150,6 +2244,8 @@ pub enum Overlay {
         items: Vec<ChatSummary>,
         filter: String,
         selected: usize,
+        worktrees: Vec<WorktreeSessionEntry>,
+        show_worktrees: bool,
     },
     Search {
         query: String,
@@ -2576,6 +2672,8 @@ pub struct AppState {
     pub transcript_total_lines: Cell<usize>,
     /// Active mouse text selection inside the transcript (when no modal overlay is active).
     pub transcript_selection: Option<TranscriptSelection>,
+    /// Active keyboard-only Vim transcript navigation / visual-selection copy mode (`Alt+V` / `F8` / `/select`).
+    pub transcript_copy_mode: Option<TranscriptCopyMode>,
     /// Active screen-coordinate mouse selection (when a modal overlay is open).
     pub screen_selection: Option<ScreenSelection>,
     /// Tracks consecutive left clicks `(time, col, row, count)` for double/triple-click selection.
@@ -2794,6 +2892,7 @@ impl AppState {
             transcript_scroll_top: Cell::new(0),
             transcript_total_lines: Cell::new(0),
             transcript_selection: None,
+            transcript_copy_mode: None,
             screen_selection: None,
             last_mouse_click: None,
             auto_follow: true,
@@ -3693,7 +3792,69 @@ impl AppState {
     /// Clears any active mouse text selection (transcript or overlay).
     pub fn clear_selection(&mut self) {
         self.transcript_selection = None;
+        self.transcript_copy_mode = None;
         self.screen_selection = None;
+    }
+
+    /// Enters keyboard-only Vim transcript copy/browse mode positioned on the current viewport.
+    pub fn enter_transcript_copy_mode(&mut self) {
+        let total = self.transcript_total_lines.get();
+        if total == 0 {
+            self.set_info_toast("Transcript is empty.");
+            return;
+        }
+        let top = self.transcript_scroll_top.get();
+        let vis = self.transcript_viewport.get().height as usize;
+        let initial_line = if vis > 0 {
+            top.saturating_add(vis.saturating_sub(1)).min(total.saturating_sub(1))
+        } else {
+            total.saturating_sub(1)
+        };
+        self.transcript_selection = None;
+        self.transcript_copy_mode = Some(TranscriptCopyMode::new(initial_line));
+        self.sync_copy_mode_selection();
+    }
+
+    /// Exits keyboard-only Vim transcript copy mode and clears any visual selection.
+    pub fn exit_transcript_copy_mode(&mut self) {
+        self.transcript_copy_mode = None;
+        self.transcript_selection = None;
+    }
+
+    /// Synchronizes `transcript_selection` and scroll viewport to keep the Vim copy-mode cursor visible.
+    pub fn sync_copy_mode_selection(&mut self) {
+        let Some(mut mode) = self.transcript_copy_mode else {
+            return;
+        };
+        let total = self.transcript_total_lines.get();
+        if total > 0 {
+            mode.cursor.line = mode.cursor.line.min(total - 1);
+            mode.anchor.line = mode.anchor.line.min(total - 1);
+        } else {
+            mode.cursor.line = 0;
+            mode.anchor.line = 0;
+        }
+        self.transcript_copy_mode = Some(mode);
+        self.transcript_selection = mode.selection();
+
+        // Keep cursor line inside the visible transcript viewport.
+        let vis = (self.transcript_viewport.get().height as usize).max(1);
+        let max_scroll = total.saturating_sub(vis);
+        let cur_top = self.transcript_scroll_top.get();
+        let new_top = if mode.cursor.line < cur_top {
+            Some(mode.cursor.line)
+        } else if mode.cursor.line >= cur_top.saturating_add(vis) {
+            Some(mode.cursor.line.saturating_add(1).saturating_sub(vis))
+        } else {
+            None
+        };
+        if let Some(target_top) = new_top {
+            let clamped = target_top.min(max_scroll);
+            self.scroll_top_anchor.set(Some(clamped));
+            self.transcript_scroll_top.set(clamped);
+            self.scroll_from_bottom = max_scroll.saturating_sub(clamped);
+            self.auto_follow = self.scroll_from_bottom == 0;
+        }
     }
 
     /// Registers a left-button click at `(col, row)` and returns the click streak (`1`, `2`, or `3`).
@@ -5232,10 +5393,29 @@ impl AppState {
             .iter()
             .position(|row| row.summary.id == self.chat.id)
             .unwrap_or(0);
+        let worktrees = entropy::list_git_worktrees(&self.workspace_root)
+            .into_iter()
+            .map(|wt| {
+                let wt_pid = entropy::project_id_for_path(&wt.path);
+                let wt_sessions = self.store.list(&wt_pid);
+                let session_count = wt_sessions.len();
+                let latest_session = wt_sessions.into_iter().next();
+                WorktreeSessionEntry {
+                    path: wt.path,
+                    branch: wt.branch,
+                    head_short: wt.head_short,
+                    is_current: wt.is_current,
+                    session_count,
+                    latest_session,
+                }
+            })
+            .collect();
         self.overlay = Some(Overlay::Sessions {
             items,
             filter: String::new(),
             selected,
+            worktrees,
+            show_worktrees: false,
         });
     }
 

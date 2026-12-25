@@ -2,7 +2,7 @@
 //! fail-safe terminal suspend/restore, dragged-image attachment, and clipboard text/image glue.
 
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use crossterm::event::{
@@ -876,5 +876,275 @@ pub(crate) fn copy_text_to_clipboard(state: &mut AppState, label: &str, text: &s
         "Copied {label} ({} chars) to clipboard.",
         text.chars().count()
     ));
+}
+
+/// A linkable URL or workspace file reference extracted from a transcript line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OpenLinkTarget {
+    Url(String),
+    File {
+        path: PathBuf,
+        display: String,
+        line: Option<usize>,
+    },
+}
+
+fn trim_link_wrappers(raw: &str) -> &str {
+    raw.trim_start_matches(['(', '[', '<', '"', '\'', '`', '*'])
+        .trim_end_matches(['.', ',', ';', ')', ']', '>', '"', '\'', '`', '*', '!', '?'])
+}
+
+/// Extracts a clickable/openable URL (`https://...`) or existing workspace file reference
+/// (`path`, `path:line`, `path:line:col`, `path#line`, `path#start-end`, `@path#start-end`)
+/// from a plain transcript line. When `target_col` is `Some(col)`, prefers the token whose
+/// display-column span covers `col`, falling back to the first valid link on the line when
+/// `target_col` is `None` (or no token directly covers `col` and `fallback_first` is true).
+pub(crate) fn extract_link_from_line(
+    line: &str,
+    target_col: Option<usize>,
+    workspace_root: &Path,
+    fallback_first: bool,
+) -> Option<OpenLinkTarget> {
+    use unicode_width::UnicodeWidthStr as _;
+
+    let canon_root = std::fs::canonicalize(workspace_root).ok();
+    let mut candidates: Vec<(usize, usize, OpenLinkTarget)> = Vec::new();
+    let bytes = line.as_bytes();
+    let mut idx = 0usize;
+    let mut col = 0usize;
+
+    while idx < bytes.len() {
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            let ch = line[idx..].chars().next().unwrap_or(' ');
+            col += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            idx += ch.len_utf8();
+        }
+        if idx >= bytes.len() {
+            break;
+        }
+        let start = idx;
+        let start_col = col;
+        while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+            let ch = line[idx..].chars().next().unwrap_or(' ');
+            col += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            idx += ch.len_utf8();
+        }
+        let raw_tok = &line[start..idx];
+        let trimmed = trim_link_wrappers(raw_tok);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let end_col = start_col + raw_tok.width();
+
+        // Markdown link `[label](target)` — peel out the `(target)` portion.
+        let inner = if let Some(pos) = trimmed.find("](") {
+            trimmed[pos + 2..].trim_end_matches(')')
+        } else {
+            trimmed
+        };
+        let inner = trim_link_wrappers(inner);
+        if (inner.starts_with("https://") || inner.starts_with("http://"))
+            && inner.len() > 10
+            && !inner.chars().any(char::is_control)
+        {
+            candidates.push((start_col, end_col, OpenLinkTarget::Url(inner.to_string())));
+            continue;
+        }
+
+        // Workspace file path (`@src/auth.rs#20-45`, `src/auth.rs:42:5`, `./Cargo.toml`).
+        let cleaned = inner.strip_prefix('@').unwrap_or(inner);
+        let (path_part, line_no) = split_path_and_line(cleaned);
+        let rel = path_part.strip_prefix("./").unwrap_or(path_part);
+        if rel.is_empty() || rel.contains('\0') {
+            continue;
+        }
+        let candidate_path = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            workspace_root.join(rel)
+        };
+        if let Ok(canon) = std::fs::canonicalize(&candidate_path)
+            && canon.is_file()
+            && canon_root
+                .as_ref()
+                .is_none_or(|root| canon.starts_with(root))
+        {
+            let display = match line_no {
+                Some(l) => format!("{rel}:{l}"),
+                None => rel.to_string(),
+            };
+            candidates.push((
+                start_col,
+                end_col,
+                OpenLinkTarget::File {
+                    path: canon,
+                    display,
+                    line: line_no,
+                },
+            ));
+        }
+    }
+
+    if let Some(c) = target_col {
+        if let Some((_, _, hit)) = candidates.iter().find(|(s, e, _)| c >= *s && c <= *e) {
+            return Some(hit.clone());
+        }
+        if !fallback_first {
+            return None;
+        }
+    }
+    candidates.into_iter().next().map(|(_, _, hit)| hit)
+}
+
+fn split_path_and_line(raw: &str) -> (&str, Option<usize>) {
+    // Handle `#L20-L45`, `#20-45`, `#20`.
+    if let Some((p, frag)) = raw.rsplit_once('#') {
+        let first = frag.split('-').next().unwrap_or(frag);
+        let digits = first
+            .strip_prefix('L')
+            .or_else(|| first.strip_prefix('l'))
+            .unwrap_or(first);
+        if !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(n) = digits.parse::<usize>()
+            && n >= 1
+        {
+            return (p, Some(n));
+        }
+    }
+    // Handle `path:line:col` and `path:line`.
+    if let Some((prefix, last)) = raw.rsplit_once(':')
+        && !last.is_empty()
+        && last.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(last_n) = last.parse::<usize>()
+    {
+        if let Some((path_only, mid)) = prefix.rsplit_once(':')
+            && !mid.is_empty()
+            && mid.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(mid_n) = mid.parse::<usize>()
+            && mid_n >= 1
+        {
+            return (path_only, Some(mid_n));
+        }
+        if last_n >= 1 {
+            return (prefix, Some(last_n));
+        }
+    }
+    (raw, None)
+}
+
+/// Opens a validated URL or workspace file path in the user's browser, GUI editor, or OS default
+/// application on a detached thread so the TUI event loop never blocks.
+pub(crate) fn open_link_target(state: &mut AppState, target: OpenLinkTarget) {
+    match target {
+        OpenLinkTarget::Url(url) => {
+            let label = url.clone();
+            let _ = std::thread::Builder::new()
+                .name("entropy-open-url".into())
+                .spawn(move || {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = std::process::Command::new("open")
+                            .arg(&url)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    {
+                        let _ = std::process::Command::new("xdg-open")
+                            .arg(&url)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                    #[cfg(windows)]
+                    {
+                        let _ = std::process::Command::new("cmd")
+                            .args(["/C", "start", "", &url])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                });
+            state.set_info_toast(format!("Opened {label}"));
+        }
+        OpenLinkTarget::File {
+            path,
+            display,
+            line,
+        } => {
+            let editor = std::env::var("VISUAL")
+                .or_else(|_| std::env::var("EDITOR"))
+                .ok()
+                .unwrap_or_default();
+            let _ = std::thread::Builder::new()
+                .name("entropy-open-file".into())
+                .spawn(move || {
+                    let editor_bin = editor
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    // Prefer GUI editors with direct `:line` jump support when configured.
+                    if matches!(
+                        editor_bin.as_str(),
+                        "code" | "code-insiders" | "cursor" | "zed" | "subl" | "windsurf"
+                    ) {
+                        let target_arg = match line {
+                            Some(l) => format!("{}:{l}", path.display()),
+                            None => path.display().to_string(),
+                        };
+                        let mut cmd = std::process::Command::new(
+                            editor.split_whitespace().next().unwrap_or(&editor_bin),
+                        );
+                        if matches!(editor_bin.as_str(), "code" | "code-insiders" | "cursor" | "windsurf") {
+                            cmd.arg("--goto");
+                        }
+                        let _ = cmd
+                            .arg(target_arg)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                        return;
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = std::process::Command::new("open")
+                            .arg(&path)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    {
+                        let _ = std::process::Command::new("xdg-open")
+                            .arg(&path)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                    #[cfg(windows)]
+                    {
+                        let _ = std::process::Command::new("cmd")
+                            .args(["/C", "start", "", &path.display().to_string()])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                });
+            state.set_info_toast(format!("Opened {display}"));
+        }
+    }
 }
 

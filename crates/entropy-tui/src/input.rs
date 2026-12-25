@@ -32,6 +32,7 @@ pub(crate) enum LoopEffect {
     RawScrollback,
     CopyLastResponse,
     CopyText { label: String, text: String },
+    OpenLink(crate::platform::OpenLinkTarget),
     StopBackgroundProcess(String),
     BackgroundForegroundCommand,
 }
@@ -43,6 +44,7 @@ pub(crate) enum MouseEffect {
     Redraw,
     CopyText { label: String, text: String },
     CopyScreenSelection,
+    OpenLink(crate::platform::OpenLinkTarget),
 }
 
 /// Cross-platform Alt/Option shortcuts, including macOS terminals that send composed Unicode
@@ -53,6 +55,7 @@ pub(crate) enum AltShortcut {
     Model,
     RawScrollback,
     CopyPicker,
+    VimCopy,
     StashDraft,
     WordLeft,
     WordRight,
@@ -81,6 +84,7 @@ pub(crate) fn match_alt_shortcut_with(
             KeyCode::F(3) => return Some(AltShortcut::Model),
             KeyCode::F(4) => return Some(AltShortcut::RawScrollback),
             KeyCode::F(5) => return Some(AltShortcut::CopyPicker),
+            KeyCode::F(8) => return Some(AltShortcut::VimCopy),
             _ => {}
         }
     }
@@ -91,6 +95,7 @@ pub(crate) fn match_alt_shortcut_with(
             KeyCode::Char('m' | 'M') => return Some(AltShortcut::Model),
             KeyCode::Char('r' | 'R') => return Some(AltShortcut::RawScrollback),
             KeyCode::Char('c' | 'C') => return Some(AltShortcut::CopyPicker),
+            KeyCode::Char('v' | 'V') => return Some(AltShortcut::VimCopy),
             KeyCode::Char('s' | 'S') => return Some(AltShortcut::StashDraft),
             KeyCode::Left | KeyCode::Char('b' | 'B') => return Some(AltShortcut::WordLeft),
             KeyCode::Right | KeyCode::Char('f' | 'F') => return Some(AltShortcut::WordRight),
@@ -236,6 +241,7 @@ pub(crate) fn handle_key_event(
         if let Some(sel) = state.transcript_selection.take()
             && !sel.is_empty()
         {
+            state.transcript_copy_mode = None;
             state.last_ctrl_c_at = None;
             if let Some(text) = crate::ui::extract_transcript_selection(state, sel) {
                 return LoopEffect::CopyText {
@@ -243,6 +249,10 @@ pub(crate) fn handle_key_event(
                     text,
                 };
             }
+            return LoopEffect::None;
+        }
+        if state.transcript_copy_mode.take().is_some() {
+            state.last_ctrl_c_at = None;
             return LoopEffect::None;
         }
         if state.pending_approval.is_none() && !state.composer.text.is_empty() {
@@ -266,6 +276,11 @@ pub(crate) fn handle_key_event(
     // Overlay navigation takes precedence.
     if state.overlay.is_some() {
         return handle_overlay_key(state, key, tx);
+    }
+
+    // Keyboard-only Vim transcript copy & link-open mode (`Alt+V` / `F6` / `/select`).
+    if state.transcript_copy_mode.is_some() {
+        return handle_vim_copy_mode_key(state, key);
     }
 
     // Pending approval prompt takes precedence over typing, but ignore modified chords
@@ -419,6 +434,10 @@ pub(crate) fn handle_key_event(
             AltShortcut::RawScrollback => return LoopEffect::RawScrollback,
             AltShortcut::CopyPicker => {
                 state.open_copy_overlay(None);
+                return LoopEffect::None;
+            }
+            AltShortcut::VimCopy => {
+                state.enter_transcript_copy_mode();
                 return LoopEffect::None;
             }
             AltShortcut::StashDraft => {
@@ -2317,98 +2336,186 @@ fn handle_overlay_key(
                 _ => {}
             }
         }
-        Overlay::Sessions { items, filter, selected } => {
-            state.session_tree_cache.borrow_mut().ensure(items, filter);
-            let filtered_len = state.session_tree_cache.borrow().rows.len();
-            if is_ctrl_shortcut(key.modifiers) {
-                match key.code {
-                    KeyCode::Char('n') => {
-                        state.confirm_delete_session = None;
-                        state.start_new_chat();
-                        return LoopEffect::None;
+        Overlay::Sessions {
+            items,
+            filter,
+            selected,
+            worktrees,
+            show_worktrees,
+        } => {
+            if *show_worktrees {
+                let q = filter.trim().to_ascii_lowercase();
+                let filtered_wt: Vec<usize> = worktrees
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, wt)| {
+                        q.is_empty()
+                            || wt
+                                .branch
+                                .as_deref()
+                                .is_some_and(|b| b.to_ascii_lowercase().contains(&q))
+                            || wt.path.to_string_lossy().to_ascii_lowercase().contains(&q)
+                            || wt
+                                .latest_session
+                                .as_ref()
+                                .is_some_and(|s| s.title.to_ascii_lowercase().contains(&q))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                let filtered_len = filtered_wt.len();
+                state.confirm_delete_session = None;
+                if is_ctrl_shortcut(key.modifiers) {
+                    match key.code {
+                        KeyCode::Char('p') => *selected = selected.saturating_sub(1),
+                        KeyCode::Char('u') => {
+                            filter.clear();
+                            *selected = 0;
+                        }
+                        KeyCode::Char('w') => {
+                            pop_filter_word(filter);
+                            *selected = 0;
+                        }
+                        _ => {}
                     }
-                    KeyCode::Char('d') => {
-                        let chosen = {
-                            let cache = state.session_tree_cache.borrow();
-                            cache
-                                .rows
-                                .get((*selected).min(filtered_len.saturating_sub(1)))
-                                .and_then(|row| items.get(row.item_idx))
-                                .cloned()
-                        };
-                        if let Some(item) = chosen {
-                            if state.confirm_delete_session.as_deref() == Some(item.id.as_str()) {
-                                state.confirm_delete_session = None;
-                                state.sessions.stop_and_delete(&item.id);
-                                let _ = state.store.delete(&state.project_id, &item.id);
-                                if item.id == state.chat.id {
-                                    state.start_new_chat();
-                                }
-                                *items = state.store.list(&state.project_id);
-                                state.session_tree_cache.borrow_mut().valid = false;
-                                state.session_tree_cache.borrow_mut().ensure(items, filter);
-                                let new_len = state.session_tree_cache.borrow().rows.len();
-                                if *selected >= new_len {
-                                    *selected = new_len.saturating_sub(1);
-                                }
-                                state.set_toast(format!("Deleted session `{}`.", item.title));
-                            } else {
-                                state.confirm_delete_session = Some(item.id.clone());
+                } else {
+                    match key.code {
+                        KeyCode::Tab | KeyCode::BackTab => {
+                            *show_worktrees = false;
+                            *selected = 0;
+                        }
+                        KeyCode::Up => *selected = selected.saturating_sub(1),
+                        KeyCode::Down => {
+                            if filtered_len > 0 {
+                                *selected = (*selected + 1).min(filtered_len - 1);
                             }
                         }
-                    }
-                    KeyCode::Char('p') => {
-                        state.confirm_delete_session = None;
-                        *selected = selected.saturating_sub(1);
-                    }
-                    KeyCode::Char('u') => {
-                        state.confirm_delete_session = None;
-                        filter.clear();
-                        *selected = 0;
-                    }
-                    KeyCode::Char('w') => {
-                        state.confirm_delete_session = None;
-                        pop_filter_word(filter);
-                        *selected = 0;
-                    }
-                    _ => {
-                        state.confirm_delete_session = None;
+                        KeyCode::Backspace => {
+                            pop_grapheme(filter);
+                            *selected = 0;
+                        }
+                        KeyCode::Enter => {
+                            if let Some(&wt_idx) =
+                                filtered_wt.get((*selected).min(filtered_len.saturating_sub(1)))
+                                && let Some(wt) = worktrees.get(wt_idx).cloned()
+                            {
+                                if wt.is_current {
+                                    return LoopEffect::None;
+                                }
+                                let action = state.change_workspace(&wt.path.to_string_lossy());
+                                if let Some(ref latest) = wt.latest_session {
+                                    state.switch_to_session(&latest.id);
+                                }
+                                return dispatch_action(state, action, tx);
+                            }
+                            return LoopEffect::None;
+                        }
+                        KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
+                            filter.push(ch);
+                            *selected = 0;
+                        }
+                        _ => {}
                     }
                 }
             } else {
-                state.confirm_delete_session = None;
-                match key.code {
-                    KeyCode::Up => {
-                        *selected = selected.saturating_sub(1);
-                    }
-                    KeyCode::Down => {
-                        if filtered_len > 0 {
-                            *selected = (*selected + 1).min(filtered_len - 1);
+                state.session_tree_cache.borrow_mut().ensure(items, filter);
+                let filtered_len = state.session_tree_cache.borrow().rows.len();
+                if is_ctrl_shortcut(key.modifiers) {
+                    match key.code {
+                        KeyCode::Char('n') => {
+                            state.confirm_delete_session = None;
+                            state.start_new_chat();
+                            return LoopEffect::None;
+                        }
+                        KeyCode::Char('d') => {
+                            let chosen = {
+                                let cache = state.session_tree_cache.borrow();
+                                cache
+                                    .rows
+                                    .get((*selected).min(filtered_len.saturating_sub(1)))
+                                    .and_then(|row| items.get(row.item_idx))
+                                    .cloned()
+                            };
+                            if let Some(item) = chosen {
+                                if state.confirm_delete_session.as_deref() == Some(item.id.as_str()) {
+                                    state.confirm_delete_session = None;
+                                    state.sessions.stop_and_delete(&item.id);
+                                    let _ = state.store.delete(&state.project_id, &item.id);
+                                    if item.id == state.chat.id {
+                                        state.start_new_chat();
+                                    }
+                                    *items = state.store.list(&state.project_id);
+                                    state.session_tree_cache.borrow_mut().valid = false;
+                                    state.session_tree_cache.borrow_mut().ensure(items, filter);
+                                    let new_len = state.session_tree_cache.borrow().rows.len();
+                                    if *selected >= new_len {
+                                        *selected = new_len.saturating_sub(1);
+                                    }
+                                    state.set_toast(format!("Deleted session `{}`.", item.title));
+                                } else {
+                                    state.confirm_delete_session = Some(item.id.clone());
+                                }
+                            }
+                        }
+                        KeyCode::Char('p') => {
+                            state.confirm_delete_session = None;
+                            *selected = selected.saturating_sub(1);
+                        }
+                        KeyCode::Char('u') => {
+                            state.confirm_delete_session = None;
+                            filter.clear();
+                            *selected = 0;
+                        }
+                        KeyCode::Char('w') => {
+                            state.confirm_delete_session = None;
+                            pop_filter_word(filter);
+                            *selected = 0;
+                        }
+                        _ => {
+                            state.confirm_delete_session = None;
                         }
                     }
-                    KeyCode::Backspace => {
-                        pop_grapheme(filter);
-                        *selected = 0;
-                    }
-                    KeyCode::Enter => {
-                        let chosen = {
-                            let cache = state.session_tree_cache.borrow();
-                            cache
-                                .rows
-                                .get((*selected).min(filtered_len.saturating_sub(1)))
-                                .and_then(|row| items.get(row.item_idx))
-                                .map(|c| c.id.clone())
-                        };
-                        if let Some(id) = chosen {
-                            state.switch_to_session(&id);
+                } else {
+                    state.confirm_delete_session = None;
+                    match key.code {
+                        KeyCode::Tab | KeyCode::BackTab if worktrees.len() > 1 => {
+                            *show_worktrees = true;
+                            *selected = worktrees
+                                .iter()
+                                .position(|w| w.is_current)
+                                .unwrap_or(0);
                         }
-                        return LoopEffect::None;
+                        KeyCode::Up => {
+                            *selected = selected.saturating_sub(1);
+                        }
+                        KeyCode::Down => {
+                            if filtered_len > 0 {
+                                *selected = (*selected + 1).min(filtered_len - 1);
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            pop_grapheme(filter);
+                            *selected = 0;
+                        }
+                        KeyCode::Enter => {
+                            let chosen = {
+                                let cache = state.session_tree_cache.borrow();
+                                cache
+                                    .rows
+                                    .get((*selected).min(filtered_len.saturating_sub(1)))
+                                    .and_then(|row| items.get(row.item_idx))
+                                    .map(|c| c.id.clone())
+                            };
+                            if let Some(id) = chosen {
+                                state.switch_to_session(&id);
+                            }
+                            return LoopEffect::None;
+                        }
+                        KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
+                            filter.push(ch);
+                            *selected = 0;
+                        }
+                        _ => {}
                     }
-                    KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
-                        filter.push(ch);
-                        *selected = 0;
-                    }
-                    _ => {}
                 }
             }
         }
@@ -3503,10 +3610,20 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 }
             }
         }
-        Overlay::Sessions { items, filter, selected } => {
+        Overlay::Sessions {
+            items,
+            filter,
+            selected,
+            worktrees,
+            show_worktrees,
+        } => {
             state.confirm_delete_session = None;
-            state.session_tree_cache.borrow_mut().ensure(items, filter);
-            let len = state.session_tree_cache.borrow().rows.len();
+            let len = if *show_worktrees {
+                worktrees.len()
+            } else {
+                state.session_tree_cache.borrow_mut().ensure(items, filter);
+                state.session_tree_cache.borrow().rows.len()
+            };
             if up {
                 *selected = selected.saturating_sub(1);
             } else if len > 0 {
@@ -3797,6 +3914,20 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                 state.transcript_selection = None;
                 return MouseEffect::None;
             };
+            if mouse
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT)
+                && let Some(line_text) = crate::ui::extract_transcript_line(state, pt.line)
+                && let Some(target) = crate::platform::extract_link_from_line(
+                    &line_text,
+                    Some(pt.col),
+                    &state.workspace_root,
+                    false,
+                )
+            {
+                state.transcript_selection = None;
+                return MouseEffect::OpenLink(target);
+            }
             let clicks = state.register_mouse_click(mouse.column, mouse.row);
             match clicks {
                 2 => {
@@ -4138,7 +4269,21 @@ pub(crate) fn dispatch_action(
             let project_id = state.project_id.clone();
             let chat_id = state.chat.id.clone();
             let store = state.store.clone();
-            let endpoint = state.connection.endpoint();
+            let mut endpoint = state
+                .connection
+                .endpoint()
+                .with_text_verbosity(state.config.verbosity.unwrap_or_default());
+            let (review_args, eff_ov, sum_ov, verb_ov) = parse_review_overrides(&args);
+            if let Some(eff) = eff_ov {
+                endpoint.reasoning_effort = eff;
+            }
+            if let Some(sum) = sum_ov {
+                endpoint.reasoning_summary = sum;
+            }
+            if let Some(verb) = verb_ov {
+                endpoint.text_verbosity = verb;
+            }
+            let args = review_args;
             let sessions = state.sessions.clone();
             let user_intent = entropy::extract_user_only_intent(&state.chat);
             let lsp = if state.capabilities.bash && !state.sandbox.is_enabled() {
@@ -5405,5 +5550,295 @@ fn cancel_all_active_subagents(state: &mut AppState) {
     } else {
         state.push_notice("No running sub-agents to cancel.", false);
     }
+}
+
+/// Parses optional inline reasoning/verbosity override flags from `/review` arguments:
+/// `--effort=<val>` / `--think=<val>`, `--summary=<val>` / `--reasoning-summary=<val>`,
+/// and `--verbosity=<val>`. Unrecognized tokens remain in the returned review target/focus string.
+pub(crate) fn parse_review_overrides(
+    raw: &str,
+) -> (
+    String,
+    Option<entropy::ReasoningEffort>,
+    Option<entropy::ReasoningSummary>,
+    Option<entropy::TextVerbosity>,
+) {
+    let mut effort = None;
+    let mut summary = None;
+    let mut verbosity = None;
+    let mut kept: Vec<&str> = Vec::new();
+    let mut iter = raw.split_whitespace().peekable();
+    while let Some(tok) = iter.next() {
+        if let Some(val) = tok
+            .strip_prefix("--effort=")
+            .or_else(|| tok.strip_prefix("--think="))
+            && let Some(parsed) = entropy::ReasoningEffort::parse(val)
+        {
+            effort = Some(parsed);
+            continue;
+        }
+        if matches!(tok, "--effort" | "--think")
+            && let Some(&next) = iter.peek()
+            && let Some(parsed) = entropy::ReasoningEffort::parse(next)
+        {
+            iter.next();
+            effort = Some(parsed);
+            continue;
+        }
+        if let Some(val) = tok
+            .strip_prefix("--summary=")
+            .or_else(|| tok.strip_prefix("--reasoning-summary="))
+            && let Some(parsed) = entropy::ReasoningSummary::parse(val)
+        {
+            summary = Some(parsed);
+            continue;
+        }
+        if matches!(tok, "--summary" | "--reasoning-summary")
+            && let Some(&next) = iter.peek()
+            && let Some(parsed) = entropy::ReasoningSummary::parse(next)
+        {
+            iter.next();
+            summary = Some(parsed);
+            continue;
+        }
+        if let Some(val) = tok.strip_prefix("--verbosity=")
+            && let Some(parsed) = entropy::TextVerbosity::parse(val)
+        {
+            verbosity = Some(parsed);
+            continue;
+        }
+        if tok == "--verbosity"
+            && let Some(&next) = iter.peek()
+            && let Some(parsed) = entropy::TextVerbosity::parse(next)
+        {
+            iter.next();
+            verbosity = Some(parsed);
+            continue;
+        }
+        kept.push(tok);
+    }
+    (kept.join(" "), effort, summary, verbosity)
+}
+
+/// Handles Vim-style keyboard navigation, visual selection (`v`/`V`), yank (`y`), and
+/// link/file opening (`Enter`/`o`) inside the transcript viewport.
+fn handle_vim_copy_mode_key(state: &mut AppState, key: KeyEvent) -> LoopEffect {
+    use crate::state::VimVisualKind;
+    use unicode_width::UnicodeWidthStr as _;
+
+    let Some(mut mode) = state.transcript_copy_mode else {
+        return LoopEffect::None;
+    };
+    let total = state.transcript_total_lines.get();
+    if total == 0 {
+        state.exit_transcript_copy_mode();
+        return LoopEffect::None;
+    }
+    let half_page = (state.transcript_viewport.get().height as usize / 2).max(1);
+    let max_line = total.saturating_sub(1);
+
+    let line_width = |state: &AppState, abs_line: usize| -> usize {
+        crate::ui::extract_transcript_line(state, abs_line)
+            .map(|s| s.width())
+            .unwrap_or(0)
+    };
+
+    if is_ctrl_shortcut(key.modifiers) {
+        match key.code {
+            KeyCode::Char('d') => {
+                mode.cursor.line = mode.cursor.line.saturating_add(half_page).min(max_line);
+            }
+            KeyCode::Char('u') => {
+                mode.cursor.line = mode.cursor.line.saturating_sub(half_page);
+            }
+            KeyCode::Char('f') => {
+                mode.cursor.line = mode
+                    .cursor
+                    .line
+                    .saturating_add(half_page.saturating_mul(2))
+                    .min(max_line);
+            }
+            KeyCode::Char('b') => {
+                mode.cursor.line = mode
+                    .cursor
+                    .line
+                    .saturating_sub(half_page.saturating_mul(2));
+            }
+            _ => {}
+        }
+        state.transcript_copy_mode = Some(mode);
+        state.sync_copy_mode_selection();
+        return LoopEffect::None;
+    }
+
+    match key.code {
+        KeyCode::Esc => {
+            if mode.visual != VimVisualKind::None {
+                mode.visual = VimVisualKind::None;
+                state.transcript_copy_mode = Some(mode);
+                state.sync_copy_mode_selection();
+            } else {
+                state.exit_transcript_copy_mode();
+            }
+            return LoopEffect::None;
+        }
+        KeyCode::Char('q') => {
+            state.exit_transcript_copy_mode();
+            return LoopEffect::None;
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            mode.cursor.line = mode.cursor.line.saturating_add(1).min(max_line);
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            mode.cursor.line = mode.cursor.line.saturating_sub(1);
+        }
+        KeyCode::Char('h') | KeyCode::Left => {
+            mode.cursor.col = mode.cursor.col.saturating_sub(1);
+        }
+        KeyCode::Char('l') | KeyCode::Right => {
+            let max_col = line_width(state, mode.cursor.line).saturating_sub(1);
+            mode.cursor.col = mode.cursor.col.saturating_add(1).min(max_col);
+        }
+        KeyCode::Char('0') | KeyCode::Home => {
+            mode.cursor.col = 0;
+        }
+        KeyCode::Char('$') | KeyCode::End => {
+            mode.cursor.col = line_width(state, mode.cursor.line).saturating_sub(1);
+        }
+        KeyCode::Char('g') => {
+            mode.cursor.line = 0;
+            mode.cursor.col = 0;
+        }
+        KeyCode::Char('G') => {
+            mode.cursor.line = max_line;
+            mode.cursor.col = 0;
+        }
+        KeyCode::PageDown => {
+            mode.cursor.line = mode
+                .cursor
+                .line
+                .saturating_add(half_page.saturating_mul(2))
+                .min(max_line);
+        }
+        KeyCode::PageUp => {
+            mode.cursor.line = mode
+                .cursor
+                .line
+                .saturating_sub(half_page.saturating_mul(2));
+        }
+        KeyCode::Char('w') => {
+            if let Some(line_text) = crate::ui::extract_transcript_line(state, mode.cursor.line) {
+                let next_col = next_word_col(&line_text, mode.cursor.col);
+                mode.cursor.col = next_col;
+            }
+        }
+        KeyCode::Char('b') => {
+            if let Some(line_text) = crate::ui::extract_transcript_line(state, mode.cursor.line) {
+                let prev_col = prev_word_col(&line_text, mode.cursor.col);
+                mode.cursor.col = prev_col;
+            }
+        }
+        KeyCode::Char('v') => {
+            if mode.visual == VimVisualKind::Char {
+                mode.visual = VimVisualKind::None;
+            } else {
+                mode.visual = VimVisualKind::Char;
+                mode.anchor = mode.cursor;
+            }
+        }
+        KeyCode::Char('V') => {
+            if mode.visual == VimVisualKind::Line {
+                mode.visual = VimVisualKind::None;
+            } else {
+                mode.visual = VimVisualKind::Line;
+                mode.anchor = mode.cursor;
+            }
+        }
+        KeyCode::Char('y') => {
+            let copied = if let Some(sel) = mode.selection() {
+                crate::ui::extract_transcript_selection(state, sel)
+            } else {
+                crate::ui::extract_transcript_line(state, mode.cursor.line)
+                    .map(|s| s.trim_end().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            state.exit_transcript_copy_mode();
+            if let Some(text) = copied {
+                return LoopEffect::CopyText {
+                    label: "transcript selection".into(),
+                    text,
+                };
+            }
+            state.set_info_toast("Nothing to copy on this line.");
+            return LoopEffect::None;
+        }
+        KeyCode::Enter | KeyCode::Char('o') => {
+            if let Some(line_text) = crate::ui::extract_transcript_line(state, mode.cursor.line)
+                && let Some(target) = crate::platform::extract_link_from_line(
+                    &line_text,
+                    Some(mode.cursor.col),
+                    &state.workspace_root,
+                    true,
+                )
+            {
+                return LoopEffect::OpenLink(target);
+            }
+            state.set_info_toast("No file path or URL found on this line.");
+            return LoopEffect::None;
+        }
+        _ => {}
+    }
+
+    state.transcript_copy_mode = Some(mode);
+    state.sync_copy_mode_selection();
+    LoopEffect::None
+}
+
+fn next_word_col(line: &str, cur_col: usize) -> usize {
+    use unicode_width::UnicodeWidthChar as _;
+    let mut cols: Vec<(usize, bool)> = Vec::new();
+    let mut c = 0usize;
+    for ch in line.chars() {
+        let w = ch.width().unwrap_or(0);
+        cols.push((c, ch.is_whitespace()));
+        c += w;
+    }
+    if cols.is_empty() {
+        return 0;
+    }
+    let idx = cols.partition_point(|(col, _)| *col <= cur_col).saturating_sub(1);
+    let mut i = idx;
+    // Skip current non-whitespace run, then skip whitespace run.
+    while i < cols.len() && !cols[i].1 {
+        i += 1;
+    }
+    while i < cols.len() && cols[i].1 {
+        i += 1;
+    }
+    cols.get(i)
+        .or_else(|| cols.last())
+        .map_or(cur_col, |(col, _)| *col)
+}
+
+fn prev_word_col(line: &str, cur_col: usize) -> usize {
+    use unicode_width::UnicodeWidthChar as _;
+    let mut cols: Vec<(usize, bool)> = Vec::new();
+    let mut c = 0usize;
+    for ch in line.chars() {
+        let w = ch.width().unwrap_or(0);
+        cols.push((c, ch.is_whitespace()));
+        c += w;
+    }
+    if cols.is_empty() || cur_col == 0 {
+        return 0;
+    }
+    let mut i = cols.partition_point(|(col, _)| *col < cur_col);
+    while i > 0 && cols[i - 1].1 {
+        i -= 1;
+    }
+    while i > 0 && !cols[i - 1].1 {
+        i -= 1;
+    }
+    cols.get(i).map_or(0, |(col, _)| *col)
 }
 

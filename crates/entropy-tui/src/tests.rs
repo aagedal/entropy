@@ -3872,3 +3872,156 @@ fn button_mouse_capture_omits_any_event_hover_tracking() {
         "must not enable any-event hover tracking (?1003h) which wakes idle TUI on cursor movement: {ansi:?}"
     );
 }
+
+#[test]
+fn parse_review_overrides_extracts_effort_summary_and_verbosity() {
+    let (rest, effort, summary, verbosity) = input::parse_review_overrides(
+        "--effort=high --summary=detailed --verbosity=low staged check auth",
+    );
+    assert_eq!(rest, "staged check auth");
+    assert_eq!(effort, Some(entropy::ReasoningEffort::High));
+    assert_eq!(summary, Some(entropy::ReasoningSummary::Detailed));
+    assert_eq!(verbosity, Some(entropy::TextVerbosity::Low));
+
+    let (rest2, effort2, summary2, verbosity2) =
+        input::parse_review_overrides("--think medium --reasoning-summary concise HEAD~1");
+    assert_eq!(rest2, "HEAD~1");
+    assert_eq!(effort2, Some(entropy::ReasoningEffort::Medium));
+    assert_eq!(summary2, Some(entropy::ReasoningSummary::Concise));
+    assert_eq!(verbosity2, None);
+}
+
+#[test]
+fn extract_link_from_line_handles_urls_workspace_files_and_rejects_escape() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-link-extract-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/auth.rs"), "pub fn check() {}\n").unwrap();
+
+    // URL extraction
+    let url = crate::platform::extract_link_from_line(
+        "See docs at https://example.com/guide, thanks!",
+        Some(15),
+        &dir,
+        false,
+    );
+    assert_eq!(
+        url,
+        Some(crate::platform::OpenLinkTarget::Url(
+            "https://example.com/guide".into()
+        ))
+    );
+
+    // Workspace file with `:line` and `@file#start-end`
+    let file_hit = crate::platform::extract_link_from_line(
+        "Bug in `src/auth.rs:42:5` found",
+        None,
+        &dir,
+        true,
+    );
+    assert!(matches!(
+        file_hit,
+        Some(crate::platform::OpenLinkTarget::File {
+            line: Some(42),
+            ..
+        })
+    ));
+
+    let pinned_hit = crate::platform::extract_link_from_line(
+        "Check @src/auth.rs#10-20 for details",
+        None,
+        &dir,
+        true,
+    );
+    assert!(matches!(
+        pinned_hit,
+        Some(crate::platform::OpenLinkTarget::File {
+            line: Some(10),
+            ..
+        })
+    ));
+
+    // Must not open files outside workspace_root
+    let outside = crate::platform::extract_link_from_line("Inspect /etc/hosts", None, &dir, true);
+    assert_eq!(outside, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vim_copy_mode_navigates_selects_and_yanks_transcript_text() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-vim-copy-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = entropy::ChatStore::at(dir.join("chats"));
+    let chat = entropy::Chat::new("p1");
+    let conn = crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    let mut state = AppState::new(
+        dir.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        entropy::ApprovalPolicy::Commands,
+        state::WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    state.chat.messages.push(serde_json::json!({
+        "role": "assistant",
+        "content": "Alpha line one\nBeta line two\nGamma line three"
+    }));
+    // Render once into a test buffer to populate transcript viewport/line metrics.
+    let backend = ratatui::backend::TestBackend::new(80, 24);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| crate::ui::draw(f, &state)).unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    // Enter Vim copy mode via Alt+V
+    input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT),
+        &tx,
+    );
+    assert!(state.transcript_copy_mode.is_some());
+
+    // Enter visual-line mode (`V`), move up (`k`), and yank (`y`).
+    input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT),
+        &tx,
+    );
+    input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+        &tx,
+    );
+    let eff = input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(state.transcript_copy_mode.is_none());
+    match eff {
+        input::LoopEffect::CopyText { text, .. } => {
+            assert!(!text.trim().is_empty(), "expected non-empty yanked text");
+        }
+        _ => panic!("expected LoopEffect::CopyText from Vim yank"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

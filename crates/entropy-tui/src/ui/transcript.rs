@@ -1039,6 +1039,12 @@ pub(super) fn draw_transcript(
         None
     };
 
+    let copy_cursor = if state.overlay.is_none() {
+        state.transcript_copy_mode.map(|m| (m.cursor, m.visual))
+    } else {
+        None
+    };
+
     // Jump directly to the first visible segment via binary search and clone ONLY `scroll_top..end`.
     let mut visible_lines: Vec<Line<'static>> = Vec::with_capacity(end.saturating_sub(scroll_top));
     let mut hit_rows: Vec<(u16, crate::state::TranscriptRowAction)> = Vec::new();
@@ -1112,6 +1118,11 @@ pub(super) fn draw_transcript(
                     if c_start < c_end {
                         line = highlight_selection_in_line(line, c_start, c_end);
                     }
+                } else if let Some((cursor_pt, _)) = copy_cursor
+                    && abs_line == cursor_pt.line
+                {
+                    let c_end = cursor_pt.col.saturating_add(1);
+                    line = highlight_selection_in_line(line, cursor_pt.col, c_end);
                 }
                 visible_lines.push(line);
             }
@@ -1135,6 +1146,42 @@ pub(super) fn draw_transcript(
             .thumb_symbol("┃")
             .thumb_style(Style::default().fg(c_border_subtle()));
         frame.render_stateful_widget(scrollbar, inner, &mut sb_state);
+    }
+
+    // Floating Vim copy-mode status pill when keyboard-only transcript selection is active.
+    if let Some(mode) = state.transcript_copy_mode
+        && state.overlay.is_none()
+        && inner.width >= 24
+        && inner.height >= 2
+    {
+        let label = match mode.visual {
+            crate::state::VimVisualKind::None => {
+                " VIM COPY · hjkl/wb · v/V select · y yank · Enter open · q/Esc exit "
+            }
+            crate::state::VimVisualKind::Char => {
+                " VISUAL · hjkl/wb extend · y yank · Esc cancel "
+            }
+            crate::state::VimVisualKind::Line => {
+                " VISUAL LINE · j/k extend · y yank · Esc cancel "
+            }
+        };
+        let pill_w = (label.width() as u16).min(inner.width.saturating_sub(2));
+        let pill_area = Rect {
+            x: inner.x.saturating_add(1),
+            y: inner.y + inner.height.saturating_sub(1),
+            width: pill_w,
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_display(label, pill_w as usize),
+                Style::default()
+                    .fg(c_badge_fg())
+                    .bg(c_accent())
+                    .add_modifier(Modifier::BOLD),
+            ))),
+            pill_area,
+        );
     }
 
     // Floating scroll-to-bottom pill when scrolled up so users immediately see unread output.
@@ -1406,6 +1453,31 @@ pub(super) fn highlight_selection_in_line(
         }
     }
     Line::from(out_spans)
+}
+
+/// Extracts the plain rendered text of a single absolute transcript line `abs_line`.
+pub fn extract_transcript_line(state: &AppState, abs_line: usize) -> Option<String> {
+    let width = state.transcript_render_width.get().max(16);
+    let theme_gen = super::theme_generation();
+    let mut cache = state.transcript_cache.borrow_mut();
+    let (mut segments, seg_starts, total_lines, _) = build_transcript_segments(
+        state,
+        &mut cache,
+        width,
+        theme_gen,
+        state.main_agent_activity().as_ref(),
+    );
+    if abs_line >= total_lines {
+        return None;
+    }
+    let seg_idx = seg_starts
+        .partition_point(|&s| s <= abs_line)
+        .saturating_sub(1);
+    let cursor = seg_starts[seg_idx];
+    ensure_segment_materialized(&mut segments[seg_idx], state, &mut cache, width);
+    let slice = seg_slice(&segments[seg_idx], &cache);
+    let line = slice.get(abs_line.saturating_sub(cursor))?;
+    Some(line_content_text(line))
 }
 
 /// Extracts clean text for `sel` from the rendered transcript, stripping right-edge padding,
