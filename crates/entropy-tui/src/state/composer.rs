@@ -1077,6 +1077,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("think", "<level>", "Set model reasoning budget: auto | off | low | medium | high | xhigh", true),
     ("thinking", "", "Toggle reasoning visibility (Ctrl+T)", false),
     ("theme", "[preset|new|edit]", "Open live theme picker, create/edit custom themes, or switch palette", false),
+    ("entropy", "[full|loop|stop]", "Replay 3D animation once, `full` for hi-res fullscreen, or `loop` to toggle", false),
     ("width", "[cols|auto|off]", "Cap max conversation column width on wide terminals (default 120; /width off for full)", false),
     ("cd", "[path|-|~]", "Switch active workspace directory (resets trust, approvals, & session)", false),
     ("update", "[check|<version>|--force]", "Check for or install a new verified Entropy release", false),
@@ -1443,6 +1444,33 @@ impl AppState {
                             arg_hint: String::new(),
                             description: (*desc).to_string(),
                             badge: Some("Sandbox".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "entropy" => {
+                    let loop_desc = if self.config.welcome_animation_loop_enabled() {
+                        "Toggle continuous welcome animation loop (currently ON; saved to config)"
+                    } else {
+                        "Toggle continuous welcome animation loop (currently OFF; saved to config)"
+                    };
+                    let opts: [(&str, &str); 3] = [
+                        (
+                            "full",
+                            "Full-screen high-resolution 3D Braille animation (infinite loop; Esc to exit)",
+                        ),
+                        ("loop", loop_desc),
+                        ("stop", "Pause any running entropy animation"),
+                    ];
+                    return opts
+                        .iter()
+                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/entropy {opt}"),
+                            label: format!("/entropy {opt}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some("Animation".into()),
                             needs_more_input: false,
                         })
                         .collect();

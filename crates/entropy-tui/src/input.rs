@@ -1288,6 +1288,50 @@ fn handle_overlay_key(
                 _ => {}
             }
         }
+        Overlay::Entropy {
+            anim_tick,
+            remaining,
+            fullscreen,
+            paused,
+        } => match key.code {
+            KeyCode::Char(' ') if no_ctrl_alt => {
+                if *remaining == Some(0) {
+                    *anim_tick = 0;
+                    *remaining = Some(crate::ui::entropy_3d::LOOP_TICKS);
+                    *paused = false;
+                } else {
+                    *paused = !*paused;
+                }
+            }
+            KeyCode::Char('r' | 'R') if no_ctrl_alt => {
+                *anim_tick = 0;
+                *paused = false;
+                if remaining.is_some() {
+                    *remaining = Some(crate::ui::entropy_3d::LOOP_TICKS);
+                }
+            }
+            KeyCode::Enter => {
+                *anim_tick = 0;
+                *paused = false;
+                if remaining.is_some() {
+                    *remaining = Some(crate::ui::entropy_3d::LOOP_TICKS);
+                }
+            }
+            KeyCode::Char('f' | 'F') if no_ctrl_alt => {
+                *fullscreen = !*fullscreen;
+                *paused = false;
+                if *fullscreen {
+                    *remaining = None;
+                } else {
+                    *anim_tick = 0;
+                    *remaining = Some(crate::ui::entropy_3d::LOOP_TICKS);
+                }
+            }
+            KeyCode::Char('q' | 'Q') if no_ctrl_alt => {
+                return LoopEffect::None;
+            }
+            _ => {}
+        },
         Overlay::Commands { selected, detail } => {
             // `Ctrl+B` or `F6` cleanly toggles the Commands overlay closed.
             if (is_ctrl_shortcut(key.modifiers) && key.code == KeyCode::Char('b'))
@@ -3180,6 +3224,7 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 state.overlay_scroll = state.overlay_scroll.saturating_add(step).min(max_scroll);
             }
         }
+        Overlay::Entropy { .. } => {}
         Overlay::Shortcuts { scroll }
         | Overlay::Diff { scroll, .. }
         | Overlay::Status { scroll, .. }

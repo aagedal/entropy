@@ -151,6 +151,15 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    if let Some(overlay @ crate::state::Overlay::Entropy { fullscreen: true, .. }) = &state.overlay {
+        draw_overlay(frame, area, state, overlay);
+        if let Some(sel) = state.screen_selection
+            && !sel.is_empty()
+        {
+            apply_screen_selection_highlight(frame.buffer_mut(), sel);
+        }
+        return;
+    }
     let split_diff_active = matches!(
         state.overlay,
         Some(crate::state::Overlay::Diff { split_pane: true, .. })

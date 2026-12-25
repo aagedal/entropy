@@ -116,6 +116,11 @@
       "maximum": 65535,
       "description": "Max conversation column width on wide terminals (default 120; 0 = full width)."
     },
+    "welcome_animation_loop": {
+      "type": "boolean",
+      "default": false,
+      "description": "Continuously loop the 3D Braille welcome animation while visible and focused (default false: plays once on launch, toggle via `/entropy loop`)."
+    },
     "macos_option_shortcuts": { "type": "boolean" },
     "auto_update_check": { "type": "boolean" },
     "image_auto_resize": {

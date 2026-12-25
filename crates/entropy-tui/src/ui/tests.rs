@@ -1966,8 +1966,21 @@ fn launch_screen_animates_across_ticks_and_caches_diff_and_cow_sanitizer() {
     assert!(
         frame0.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
             && frame0.contains("order")
-            && frame0.contains("◈"),
-        "{frame0}"
+            && frame0.contains("─━◈━─"),
+        "expected centered resting rule pulse `─━◈━─` and order label on tick 0:\n{frame0}"
+    );
+    // Verify the resting `◆ order` label is horizontally centered beneath `◈`.
+    let rule_col = frame0
+        .lines()
+        .find_map(|l| l.find('◈').map(|b| l[..b].chars().count()))
+        .expect("expected rule pulse glyph `◈`");
+    let order_col = frame0
+        .lines()
+        .find_map(|l| l.find("◆ order").map(|b| l[..b].chars().count() + 3))
+        .expect("expected `◆ order` phase label");
+    assert!(
+        rule_col.abs_diff(order_col) <= 2,
+        "expected `◆ order` (center col {order_col}) to align beneath `◈` (col {rule_col}):\n{frame0}"
     );
 
     state.tick = 76;
@@ -4793,4 +4806,99 @@ fn inline_scrollback_respects_tool_visibility_and_renders_tool_durations() {
         .join("\n");
     assert!(!zen_text.contains("secret chain of thought"), "Zen mode must hide thinking body:\n{zen_text}");
     assert!(zen_text.contains("Final answer."), "{zen_text}");
+}
+
+#[test]
+fn entropy_overlay_renders_3d_braille_and_paused_caption() {
+    let root = std::env::temp_dir().join(format!(
+        "entropy-tui-entropy-overlay-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new("p-entropy");
+    let conn = Connection {
+        base_url: "http://127.0.0.1:8787/v1".into(),
+        api_key: String::new(),
+        model: "qwen3".into(),
+        context_window: 65_536,
+        available_models: Vec::new(),
+        source_label: "local".into(),
+        profile: None,
+        provider: None,
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
+        first_step_effort: None,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        auto_detected: false,
+        startup_warning: None,
+    };
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    state.overlay = Some(Overlay::Entropy {
+        anim_tick: 76,
+        remaining: Some(40),
+        fullscreen: false,
+        paused: false,
+    });
+    let mut term = Terminal::new(TestBackend::new(90, 24)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let playing = render_buf_text(term.backend().buffer());
+    assert!(
+        playing.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+            && playing.contains("Entropy")
+            && playing.contains("dispersion")
+            && !playing.contains("paused"),
+        "expected playing Entropy overlay:\n{playing}"
+    );
+
+    state.overlay = Some(Overlay::Entropy {
+        anim_tick: 0,
+        remaining: Some(0),
+        fullscreen: false,
+        paused: false,
+    });
+    term.draw(|f| draw(f, &state)).unwrap();
+    let paused = render_buf_text(term.backend().buffer());
+    assert!(
+        paused.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+            && paused.contains("order")
+            && paused.contains("paused"),
+        "expected paused Entropy overlay on ordered frame:\n{paused}"
+    );
+
+    state.overlay = Some(Overlay::Entropy {
+        anim_tick: 118,
+        remaining: None,
+        fullscreen: true,
+        paused: false,
+    });
+    term.draw(|f| draw(f, &state)).unwrap();
+    let full = render_buf_text(term.backend().buffer());
+    assert!(
+        full.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+            && full.contains("ENTROPY")
+            && full.contains("gravity wave")
+            && full.contains("Esc exit"),
+        "expected full-screen hi-res Entropy overlay:\n{full}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

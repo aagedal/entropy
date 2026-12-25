@@ -1801,17 +1801,16 @@ fn render_welcome_card(out: &mut Vec<Line<'static>>, state: &AppState, width: us
             Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
         )];
 
-        // Traveling "entropy -> order" signal pulse along the divider rule.
+        // Traveling "entropy -> order" signal pulse along the divider rule, starting and resting
+        // centered on the line at `tick % LOOP_TICKS == 0`.
         let rule_len = right_budget.min(44);
         let mut rule_row = Vec::new();
         if rule_len >= 12 {
-            let span_len = rule_len.saturating_sub(1).max(1);
-            let travel = tick % (span_len * 2);
-            let pos = if travel <= span_len {
-                travel
-            } else {
-                span_len * 2 - travel
-            };
+            let max_pos = rule_len.saturating_sub(1);
+            let center = (max_pos as f32) * 0.5;
+            let pos = (center + (cycle_t * std::f32::consts::TAU).sin() * center)
+                .round()
+                .clamp(0.0, max_pos as f32) as usize;
             let left_plain = pos.saturating_sub(2);
             if left_plain > 0 {
                 rule_row.push(Span::styled(
@@ -1849,13 +1848,21 @@ fn render_welcome_card(out: &mut Vec<Line<'static>>, state: &AppState, width: us
             super::entropy_3d::EntropyPhase::GravityWave => ("◎", c_branch()),
             super::entropy_3d::EntropyPhase::Reformation => ("✦", c_ok()),
         };
-        let phase_row = vec![
-            Span::styled(format!("{phase_glyph} "), Style::default().fg(phase_col)),
-            Span::styled(
-                entropy_phase.label(),
-                Style::default().fg(blend_color(c_muted(), phase_col, 0.55)),
-            ),
-        ];
+        let phase_label = entropy_phase.label();
+        let phase_width = phase_glyph.width() + 1 + phase_label.width();
+        let phase_pad = rule_len.saturating_sub(phase_width) / 2;
+        let mut phase_row = Vec::with_capacity(3);
+        if phase_pad > 0 {
+            phase_row.push(Span::raw(" ".repeat(phase_pad)));
+        }
+        phase_row.push(Span::styled(
+            format!("{phase_glyph} "),
+            Style::default().fg(phase_col),
+        ));
+        phase_row.push(Span::styled(
+            phase_label,
+            Style::default().fg(blend_color(c_muted(), phase_col, 0.55)),
+        ));
 
         let right_rows: [Vec<Span<'static>>; STAGE_ROWS] = [
             Vec::new(),

@@ -3986,3 +3986,160 @@ fn persist_model_settings_preserves_in_memory_global_credentials_during_cli_over
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn welcome_animation_runs_once_and_replays_via_entropy_command() {
+    let loop_ticks = crate::ui::entropy_3d::LOOP_TICKS;
+    let mut state = test_state();
+
+    // 1. Fresh empty session launches with exactly one full animation cycle queued.
+    assert_eq!(state.welcome_anim_remaining, loop_ticks);
+    state.transcript_render_width.set(100);
+    assert!(state.can_animate_welcome_card());
+
+    // 2. `/entropy` and `/entropy ` sub-options are discoverable via slash autocomplete.
+    state.composer.text = "/entr".into();
+    state.composer.cursor = state.composer.text.len();
+    let suggs = state.slash_suggestions();
+    assert!(
+        suggs.iter().any(|s| s.insert == "/entropy"),
+        "expected /entropy in slash suggestions: {suggs:?}"
+    );
+    state.composer.text = "/entropy ".into();
+    state.composer.cursor = state.composer.text.len();
+    let sub_suggs = state.slash_suggestions();
+    assert!(
+        sub_suggs.iter().any(|s| s.insert == "/entropy full")
+            && sub_suggs.iter().any(|s| s.insert == "/entropy loop")
+            && sub_suggs.iter().any(|s| s.insert == "/entropy stop"),
+        "expected /entropy full, loop & stop sub-suggestions: {sub_suggs:?}"
+    );
+
+    // 2b. `/entropy loop` toggles continuous looping on/off cleanly (and `/entropy stop`
+    //     pauses the session without wiping the saved preference).
+    assert!(!state.config.welcome_animation_loop_enabled());
+    state.handle_slash_command("/entropy loop");
+    assert!(state.config.welcome_animation_loop_enabled());
+    assert!(!state.welcome_anim_paused);
+    state.handle_slash_command("/entropy stop");
+    assert!(state.welcome_anim_paused);
+    assert!(state.config.welcome_animation_loop_enabled());
+    state.handle_slash_command("/entropy loop");
+    assert!(!state.config.welcome_animation_loop_enabled());
+    assert!(!state.welcome_anim_paused);
+    state.handle_slash_command("/entropy loop on");
+    assert!(state.config.welcome_animation_loop_enabled());
+    state.handle_slash_command("/entropy loop off");
+    assert!(!state.config.welcome_animation_loop_enabled());
+
+    // 3. `/entropy stop` pauses immediately and lands cleanly on frame 0.
+    state.tick = 42;
+    state.handle_slash_command("/entropy stop");
+    assert_eq!(state.welcome_anim_remaining, 0);
+    assert_eq!(state.tick, 0);
+    assert!(state.overlay.is_none());
+
+    // 4. `/entropy` on empty wide welcome card replays inline without opening an overlay.
+    state.tick = 17;
+    state.handle_slash_command("/entropy");
+    assert_eq!(state.welcome_anim_remaining, loop_ticks);
+    assert_eq!(state.tick, 0);
+    assert!(state.overlay.is_none());
+
+    // 5. `/entropy` during an active chat opens the centered `Overlay::Entropy` replay modal.
+    state
+        .chat
+        .messages
+        .push(serde_json::json!({"role": "user", "content": "hi"}));
+    state.handle_slash_command("/entropy");
+    assert_eq!(state.welcome_anim_remaining, 0);
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Entropy {
+            anim_tick: 0,
+            remaining: Some(rem),
+            fullscreen: false,
+            paused: false,
+        }) if rem == loop_ticks
+    ));
+
+    // 6. `/entropy full` opens full-screen infinite-looping hi-res mode (`remaining: None`).
+    state.handle_slash_command("/entropy full");
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Entropy {
+            anim_tick: 0,
+            remaining: None,
+            fullscreen: true,
+            paused: false,
+        })
+    ));
+
+    // 7. `/entropy stop` closes the overlay and `start_new_chat` starts paused.
+    state.handle_slash_command("/entropy stop");
+    assert!(state.overlay.is_none());
+    state.welcome_anim_remaining = 10;
+    state.start_new_chat();
+    assert_eq!(state.welcome_anim_remaining, 0);
+
+    // 8. Keybindings inside `Overlay::Entropy`: Space pauses/resumes, `r` restarts, `f` toggles
+    //    fullscreen infinite loop, and `Esc` returns cleanly to regular input.
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    state.overlay = Some(Overlay::Entropy {
+        anim_tick: 55,
+        remaining: None,
+        fullscreen: true,
+        paused: false,
+    });
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Entropy {
+            anim_tick: 55,
+            remaining: None,
+            fullscreen: true,
+            paused: true,
+        })
+    ));
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Entropy {
+            anim_tick: 0,
+            remaining: None,
+            fullscreen: true,
+            paused: false,
+        })
+    ));
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Entropy {
+            anim_tick: 0,
+            remaining: Some(rem),
+            fullscreen: false,
+            paused: false,
+        }) if rem == loop_ticks
+    ));
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(state.overlay.is_none());
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

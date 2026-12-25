@@ -197,6 +197,9 @@ impl AppState {
         if self.config.theme.is_some() {
             to_save.theme = self.config.theme.clone();
         }
+        if self.config.welcome_animation_loop.is_some() {
+            to_save.welcome_animation_loop = self.config.welcome_animation_loop;
+        }
         if self.config.macos_option_shortcuts.is_some() {
             to_save.macos_option_shortcuts = self.config.macos_option_shortcuts;
         }
@@ -1157,6 +1160,66 @@ impl AppState {
         match cmd {
             "help" => {
                 self.overlay = Some(Overlay::Help);
+                CommandAction::None
+            }
+            "entropy" => {
+                let mut parts = rest.split_whitespace();
+                let first = parts.next().unwrap_or("").to_ascii_lowercase();
+                let second = parts.next().map(|s| s.to_ascii_lowercase());
+                if matches!(first.as_str(), "stop" | "pause" | "off") {
+                    self.pause_entropy_animation();
+                    self.set_info_toast("Entropy animation paused.");
+                } else if first == "loop" {
+                    let next_loop = match second.as_deref() {
+                        None => !self.config.welcome_animation_loop_enabled(),
+                        Some("on" | "true" | "1" | "enable" | "yes") => true,
+                        Some("off" | "false" | "0" | "disable" | "no") => false,
+                        Some(_) => {
+                            self.push_notice(
+                                "Usage: `/entropy loop [on|off]` to toggle continuous welcome animation looping.",
+                                true,
+                            );
+                            return CommandAction::None;
+                        }
+                    };
+                    self.config.welcome_animation_loop = Some(next_loop);
+                    if !cfg!(test)
+                        && let Some(path) = EntropyConfig::global_path()
+                    {
+                        let _ = super::mutate_global_config_file(&path, |global| {
+                            global.welcome_animation_loop = Some(next_loop);
+                        });
+                    }
+                    if next_loop {
+                        self.welcome_anim_paused = false;
+                        self.set_toast(
+                            "Welcome animation loop: ON (loops while visible & focused).",
+                        );
+                    } else {
+                        self.welcome_anim_remaining = 0;
+                        self.welcome_anim_paused = false;
+                        if !self.busy && self.chat.messages.is_empty() {
+                            self.tick = 0;
+                        }
+                        self.set_toast(
+                            "Welcome animation loop: OFF (plays once on launch; `/entropy` to replay).",
+                        );
+                    }
+                } else if matches!(
+                    first.as_str(),
+                    "full" | "fullscreen" | "hd" | "hires" | "hi-res"
+                ) {
+                    self.open_entropy_fullscreen();
+                } else if first.is_empty()
+                    || matches!(first.as_str(), "play" | "run" | "replay" | "start")
+                {
+                    self.replay_entropy_animation();
+                } else {
+                    self.push_notice(
+                        "Usage: `/entropy` (replay once), `/entropy full` (hi-res fullscreen), `/entropy loop [on|off]`, or `/entropy stop`.",
+                        true,
+                    );
+                }
                 CommandAction::None
             }
             "status" => {

@@ -89,6 +89,19 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         | Overlay::Copy { .. } => {
             centered_rect(84, 78, area)
         }
+        Overlay::Entropy { fullscreen: true, .. } => area,
+        Overlay::Entropy {
+            fullscreen: false, ..
+        } => {
+            let w = 52u16.min(area.width.saturating_sub(4).max(1));
+            let h = 13u16.min(area.height.saturating_sub(2).max(1));
+            Rect {
+                x: area.x + area.width.saturating_sub(w) / 2,
+                y: area.y + area.height.saturating_sub(h) / 2,
+                width: w,
+                height: h,
+            }
+        }
         _ => centered_rect(74, 68, area),
     }
     .intersection(area);
@@ -1217,6 +1230,14 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         Overlay::Shortcuts { scroll } => {
             draw_shortcuts_overlay(frame, popup, state, *scroll);
         }
+        Overlay::Entropy {
+            anim_tick,
+            remaining,
+            fullscreen,
+            paused,
+        } => {
+            draw_entropy_overlay(frame, popup, *anim_tick, *remaining, *fullscreen, *paused);
+        }
         Overlay::Help => {
             let help_row = |cmd: &'static str, desc: &'static str| -> Line<'static> {
                 Line::from(vec![
@@ -1268,6 +1289,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/tools · /thinking", "Toggle expanded tool output · reasoning blocks"),
                 help_row("/mcp [auth] · /skills", "Inspect/OAuth-login MCP servers · browse SKILL.md"),
                 help_row("/import [skills] [src]", "Migrate MCP servers or skills (--apply / --adapt)"),
+                help_row("/entropy [full|loop|stop]", "Replay 3D animation, `full` hi-res loop, or toggle `loop`"),
                 help_row("/keys · /quit", "Open keyboard shortcuts viewer · exit Entropy"),
             ];
             let block = Block::default()
@@ -1280,6 +1302,119 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             render_scrollable_modal_lines(frame, popup, state, block, lines);
         }
     }
+}
+
+fn draw_entropy_overlay(
+    frame: &mut Frame,
+    popup: Rect,
+    anim_tick: usize,
+    remaining: Option<usize>,
+    fullscreen: bool,
+    paused: bool,
+) {
+    let has_color = c_accent() != Color::Reset;
+    let is_paused = paused || remaining == Some(0);
+    let cycle_t = (anim_tick % super::entropy_3d::LOOP_TICKS) as f32
+        / (super::entropy_3d::LOOP_TICKS as f32);
+    let phase = super::entropy_3d::EntropyPhase::from_unit(cycle_t);
+    let (phase_glyph, phase_col) = match phase {
+        super::entropy_3d::EntropyPhase::OrderPulse => ("◆", c_accent()),
+        super::entropy_3d::EntropyPhase::Dispersion => ("✧", c_accent_alt()),
+        super::entropy_3d::EntropyPhase::GravityWave => ("◎", c_branch()),
+        super::entropy_3d::EntropyPhase::Reformation => ("✦", c_ok()),
+    };
+
+    if fullscreen {
+        let stage_cols = (popup.width as usize).max(1);
+        let stage_rows = (popup.height.saturating_sub(1) as usize).max(1);
+        let braille_rows = super::entropy_3d::render_entropy_3d_rows_hires(
+            anim_tick,
+            stage_cols,
+            stage_rows,
+            has_color,
+        );
+        let mut lines: Vec<Line<'static>> = Vec::with_capacity(popup.height as usize);
+        for row in braille_rows {
+            lines.push(Line::from(row));
+        }
+        if popup.height >= 2 {
+            let mut hud = vec![
+                Span::styled(
+                    " ❖ ENTROPY ",
+                    Style::default()
+                        .fg(c_accent())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("· ", Style::default().fg(c_border_subtle())),
+                Span::styled(format!("{phase_glyph} "), Style::default().fg(phase_col)),
+                Span::styled(
+                    phase.label(),
+                    Style::default().fg(blend_color(c_muted(), phase_col, 0.55)),
+                ),
+            ];
+            if is_paused {
+                hud.push(Span::styled(" · paused", Style::default().fg(c_warn())));
+            }
+            hud.push(Span::styled(
+                if is_paused {
+                    "   Space resume · r restart · f compact · Esc exit"
+                } else {
+                    "   Space pause · r restart · f compact · Esc exit"
+                },
+                Style::default().fg(c_muted()),
+            ));
+            lines.push(Line::from(hud).centered());
+        }
+        frame.render_widget(Paragraph::new(lines), popup);
+        return;
+    }
+
+    let inner_w = popup.width.saturating_sub(2) as usize;
+    let inner_h = popup.height.saturating_sub(2) as usize;
+    let stage_cols = inner_w.saturating_sub(4).clamp(10, 26);
+    let stage_rows = inner_h.saturating_sub(3).clamp(4, 7);
+
+    let braille_rows =
+        super::entropy_3d::render_entropy_3d_rows(anim_tick, stage_cols, stage_rows, has_color);
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(stage_rows + 3);
+    lines.push(Line::default());
+    let left_pad = inner_w.saturating_sub(stage_cols) / 2;
+    for row in braille_rows {
+        let mut spans = Vec::with_capacity(row.len() + 1);
+        if left_pad > 0 {
+            spans.push(Span::raw(" ".repeat(left_pad)));
+        }
+        spans.extend(row);
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::default());
+    let mut caption = vec![
+        Span::styled(format!("{phase_glyph} "), Style::default().fg(phase_col)),
+        Span::styled(
+            phase.label(),
+            Style::default().fg(blend_color(c_muted(), phase_col, 0.55)),
+        ),
+    ];
+    if is_paused {
+        caption.push(Span::styled("  · paused", Style::default().fg(c_muted())));
+    }
+    lines.push(Line::from(caption).centered());
+
+    let block = Block::default()
+        .title(Span::styled(
+            " ❖ Entropy ",
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            " f fullscreen · r replay · Esc close ",
+            Style::default().fg(c_muted()),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_border_focus()))
+        .style(surface_style());
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
 fn draw_copy_overlay(

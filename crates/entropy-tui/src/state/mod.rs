@@ -2223,6 +2223,13 @@ pub enum Overlay {
     Shortcuts {
         scroll: usize,
     },
+    Entropy {
+        anim_tick: usize,
+        /// Remaining frames for one-shot playback (`None` loops infinitely in fullscreen mode).
+        remaining: Option<usize>,
+        fullscreen: bool,
+        paused: bool,
+    },
     Help,
 }
 
@@ -2561,6 +2568,12 @@ pub struct AppState {
     pub last_mouse_click: Option<(Instant, u16, u16, u8)>,
     pub auto_follow: bool,
     pub tick: u64,
+    /// Remaining frames for the one-shot 3D Braille welcome animation (`0` = paused).
+    /// Runs once on launch (`LOOP_TICKS` frames) and pauses cleanly on the ordered 3D `"E"`
+    /// frame until explicitly replayed with `/entropy` (or looped via `/entropy loop`).
+    pub welcome_anim_remaining: usize,
+    /// Temporary session pause set by `/entropy stop` even when `/entropy loop` is enabled.
+    pub welcome_anim_paused: bool,
     pub should_quit: bool,
     pub last_ctrl_c_at: Option<Instant>,
     pub last_esc_at: Option<Instant>,
@@ -2771,6 +2784,12 @@ impl AppState {
             last_mouse_click: None,
             auto_follow: true,
             tick: 0,
+            welcome_anim_remaining: if has_existing_messages {
+                0
+            } else {
+                crate::ui::entropy_3d::LOOP_TICKS
+            },
+            welcome_anim_paused: false,
             should_quit: false,
             last_ctrl_c_at: None,
             last_esc_at: None,
@@ -2935,6 +2954,80 @@ impl AppState {
     /// Invalidates cached finalized transcript lines and incrementally indexed tool metadata.
     pub fn invalidate_transcript_cache(&self) {
         self.transcript_cache.borrow_mut().invalidate();
+    }
+
+    /// Returns `true` when the last measured transcript column is wide enough for the 3D Braille
+    /// welcome stage (`card_inner >= 50`).
+    pub fn welcome_stage_fits(&self) -> bool {
+        self.transcript_render_width
+            .get()
+            .saturating_sub(6)
+            .clamp(24, 78)
+            .saturating_sub(4)
+            >= 50
+    }
+
+    /// Returns `true` when the empty-chat welcome card is visible and can play the 3D Braille
+    /// animation inline without an overlay.
+    pub fn can_animate_welcome_card(&self) -> bool {
+        self.chat.messages.is_empty()
+            && self.streaming_content.is_empty()
+            && self.streaming_reasoning.is_empty()
+            && self.overlay.is_none()
+            && self.pending_approval.is_none()
+            && !self.busy
+            && !self.inline_mode
+            && self.welcome_stage_fits()
+    }
+
+    /// Replays one full cycle of the 3D Braille entropy animation: inline on the welcome card
+    /// when the empty-chat stage is visible, or in a centered modal overlay otherwise.
+    pub fn replay_entropy_animation(&mut self) {
+        let loop_ticks = crate::ui::entropy_3d::LOOP_TICKS;
+        self.welcome_anim_paused = false;
+        let welcome_ready = self.chat.messages.is_empty()
+            && self.streaming_content.is_empty()
+            && self.streaming_reasoning.is_empty()
+            && !self.busy
+            && !self.inline_mode
+            && self.pending_approval.is_none()
+            && (self.transcript_render_width.get() == 0 || self.welcome_stage_fits());
+        if welcome_ready {
+            self.overlay = None;
+            self.tick = 0;
+            self.welcome_anim_remaining = loop_ticks;
+        } else {
+            self.welcome_anim_remaining = 0;
+            self.overlay = Some(Overlay::Entropy {
+                anim_tick: 0,
+                remaining: Some(loop_ticks),
+                fullscreen: false,
+                paused: false,
+            });
+        }
+    }
+
+    /// Opens the full-screen high-resolution 3D Braille entropy animation with infinite looping.
+    pub fn open_entropy_fullscreen(&mut self) {
+        self.welcome_anim_remaining = 0;
+        self.overlay = Some(Overlay::Entropy {
+            anim_tick: 0,
+            remaining: None,
+            fullscreen: true,
+            paused: false,
+        });
+    }
+
+    /// Stops any active welcome or `/entropy` overlay animation and rests cleanly on frame 0.
+    pub fn pause_entropy_animation(&mut self) {
+        self.welcome_anim_remaining = 0;
+        self.welcome_anim_paused = true;
+        if !self.busy {
+            self.tick = 0;
+        }
+        if matches!(self.overlay, Some(Overlay::Entropy { .. })) {
+            self.overlay = None;
+        }
     }
 
     /// Approves the withheld `.entropy/config.toml` settings, optionally persisting trust to
@@ -3845,6 +3938,8 @@ impl AppState {
         self.persistent_runner = None;
         self.cache_warm_in_flight = false;
         self.warm_seq = self.warm_seq.wrapping_add(1);
+        self.welcome_anim_remaining = 0;
+        self.welcome_anim_paused = false;
         self.invalidate_transcript_cache();
         self.usage_used = 0;
         self.usage_cached = 0;
