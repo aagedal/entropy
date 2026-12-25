@@ -1066,7 +1066,12 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
             let reasoning_summary = spec.reasoning_summary.unwrap_or_default();
             let cache_warming = spec.cache_warming.unwrap_or_default();
             let stream_idle_timeout_secs = spec.stream_idle_timeout_secs;
+            let cli_headers = spec.cli_headers.clone();
             join_set.spawn(async move {
+                let request_overrides = RequestOverrides {
+                    headers: cli_headers.clone(),
+                    ..Default::default()
+                };
                 let mut conn = finalize_connection(
                     preset.base_url.to_string(),
                     key,
@@ -1081,8 +1086,8 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                     reasoning_summary,
                     cache_warming,
                     stream_idle_timeout_secs,
-                    RequestOverrides::default(),
-                    BTreeMap::new(),
+                    request_overrides,
+                    cli_headers,
                     Some(env_var.to_string()),
                     Duration::from_secs(5),
                 )

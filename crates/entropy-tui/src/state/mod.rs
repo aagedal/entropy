@@ -5961,7 +5961,9 @@ impl AppState {
     /// Persists model switches to `~/.config/entropy/config.toml` only when the active endpoint
     /// matches the saved global endpoint (preserving CLI/project overrides and saved keys).
     pub(crate) fn persist_model_settings(&mut self) {
-        commands::apply_connection_to_config(&self.connection, &mut self.config);
+        if commands::connection_matches_global_endpoint(&self.connection, &self.config) {
+            commands::apply_connection_to_config(&self.connection, &mut self.config);
+        }
         if !cfg!(test)
             && let Some(path) = EntropyConfig::global_path()
             && let Err(err) = self.persist_model_settings_to(&path)

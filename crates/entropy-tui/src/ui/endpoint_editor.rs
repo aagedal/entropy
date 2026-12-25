@@ -1258,10 +1258,17 @@ fn mask_auth_headers_display(raw: &str) -> String {
     }
     let mut out = Vec::new();
     for seg in raw.split(';') {
-        if let Some((name, val)) = seg.split_once(':') {
+        if let Some(pos) = seg.find([':', '=']) {
+            let delim = seg.as_bytes()[pos] as char;
+            let name = &seg[..pos];
+            let val = &seg[pos + 1..];
             if entropy::secrets::is_auth_header_name(name.trim()) && !val.trim().is_empty() {
                 let dots = "•".repeat(val.trim().chars().count().min(12));
-                out.push(format!("{}: {dots}", name));
+                if delim == ':' {
+                    out.push(format!("{name}: {dots}"));
+                } else {
+                    out.push(format!("{name}={dots}"));
+                }
             } else {
                 out.push(seg.to_string());
             }
@@ -1311,5 +1318,22 @@ fn pop_word(buf: &mut String) {
             break;
         }
         pop_grapheme(buf);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_auth_headers_display_masks_both_colon_and_equals_delimiters() {
+        let masked = mask_auth_headers_display(
+            "Authorization=Bearer sk-secret-123; X-Custom=visible; x-api-key: sk-999",
+        );
+        assert!(!masked.contains("sk-secret-123"), "{masked}");
+        assert!(!masked.contains("sk-999"), "{masked}");
+        assert!(masked.contains("Authorization=••••••••••••"), "{masked}");
+        assert!(masked.contains("X-Custom=visible"), "{masked}");
+        assert!(masked.contains("x-api-key: ••••••"), "{masked}");
     }
 }
