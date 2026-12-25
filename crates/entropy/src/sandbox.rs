@@ -2367,11 +2367,12 @@ pub fn build_linux_landlock_policy(
 /// [`crate::path_rules::PathBoundaryRules`] (`hidden_paths` and `write_protected_paths`) by carving
 /// out existing matching entries under `workspace_root` (omitting `hidden_paths` and granting only
 /// read-only access to `write_protected_paths`).
-/// Carves `ws` out of a read-only system ancestor (e.g., `/opt`, `/var/lib`, `/nix`, `/usr`) so
-/// additive Landlock `PATH_BENEATH` rules on that ancestor cannot leak workspace `hidden_paths`.
-fn carve_workspace_from_readonly_ancestor(
+/// Carves all `excluded` paths (e.g. the workspace root and any external `hidden_paths` symlink
+/// targets) out of a read-only system ancestor (e.g. `/opt`, `/var/lib`, `/nix`, `/etc`) so
+/// additive Landlock `PATH_BENEATH` rules on that ancestor cannot leak hidden files.
+fn carve_paths_from_readonly_ancestor(
     ancestor: &Path,
-    ws: &Path,
+    excluded: &[&Path],
     read_only_paths: &mut Vec<PathBuf>,
     read_dir_only_paths: &mut Vec<PathBuf>,
 ) {
@@ -2380,29 +2381,42 @@ fn carve_workspace_from_readonly_ancestor(
             list.push(p);
         }
     };
-    let Ok(rel) = ws.strip_prefix(ancestor) else {
-        return;
-    };
-    let mut cur = ancestor.to_path_buf();
-    for comp in rel.components() {
+    let mut stack = vec![ancestor.to_path_buf()];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
         push_unique(read_dir_only_paths, cur.clone());
-        let next = cur.join(comp);
-        if let Ok(rd) = std::fs::read_dir(&cur) {
-            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            entries.sort();
-            for entry in entries {
-                let resolved = resolve_best_effort(&entry);
-                if entry == next
-                    || resolved == next
-                    || path_starts_with_fs(ws, &resolved)
-                    || path_starts_with_fs(&resolved, ws)
-                {
-                    continue;
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for entry in entries {
+            let resolved = resolve_best_effort(&entry);
+            let mut is_excluded_or_inside = false;
+            let mut is_strict_ancestor = false;
+            for &ex in excluded {
+                if path_starts_with_fs(&entry, ex) || path_starts_with_fs(&resolved, ex) {
+                    is_excluded_or_inside = true;
+                    break;
                 }
+                if path_starts_with_fs(ex, &entry) || path_starts_with_fs(ex, &resolved) {
+                    is_strict_ancestor = true;
+                }
+            }
+            if is_excluded_or_inside {
+                continue;
+            }
+            if is_strict_ancestor {
+                if entry.is_dir() && !entry.is_symlink() {
+                    stack.push(entry);
+                }
+            } else {
                 push_unique(read_only_paths, entry);
             }
         }
-        cur = next;
     }
 }
 
@@ -2532,16 +2546,29 @@ fn build_linux_landlock_policy_with_rules_impl(
         } else {
             resolve_best_effort(Path::new(sys_dir))
         };
-        if !path_rules.is_empty() && path_starts_with_fs(&ws, &target) {
-            if ws != target {
-                carve_workspace_from_readonly_ancestor(
-                    &target,
-                    &ws,
-                    &mut read_only_paths,
-                    &mut read_dir_only_paths,
-                );
+        if !path_rules.is_empty() {
+            let mut excluded: Vec<&Path> = Vec::new();
+            if path_starts_with_fs(&ws, &target) {
+                excluded.push(ws.as_path());
             }
-            continue;
+            if let Some((hidden_hits, _)) = precollected_targets.as_ref() {
+                for (h_path, _) in hidden_hits {
+                    if !h_path.starts_with(&ws) && path_starts_with_fs(h_path, &target) {
+                        excluded.push(h_path.as_path());
+                    }
+                }
+            }
+            if !excluded.is_empty() {
+                if !excluded.contains(&target.as_path()) {
+                    carve_paths_from_readonly_ancestor(
+                        &target,
+                        &excluded,
+                        &mut read_only_paths,
+                        &mut read_dir_only_paths,
+                    );
+                }
+                continue;
+            }
         }
         push_unique(&mut read_only_paths, target);
     }
@@ -5268,17 +5295,36 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join(".env"), "SECRET=1").unwrap();
 
+        let company_dir = fake_opt.join("company");
+        std::fs::create_dir_all(&company_dir).unwrap();
+        let prod_env = company_dir.join("prod.env");
+        let public_cfg = company_dir.join("public.toml");
+        std::fs::write(&prod_env, "PROD_SECRET=1").unwrap();
+        std::fs::write(&public_cfg, "ok = true").unwrap();
+
         let fake_opt_canon = resolve_best_effort(&fake_opt);
         let ws_canon = resolve_best_effort(&ws);
         let sibling_canon = resolve_best_effort(&sibling);
+        let company_canon = resolve_best_effort(&company_dir);
+        let prod_env_canon = resolve_best_effort(&prod_env);
+        let public_cfg_canon = resolve_best_effort(&public_cfg);
         let mut ro = Vec::new();
         let mut rdo = Vec::new();
-        carve_workspace_from_readonly_ancestor(&fake_opt_canon, &ws_canon, &mut ro, &mut rdo);
+        carve_paths_from_readonly_ancestor(
+            &fake_opt_canon,
+            &[ws_canon.as_path(), prod_env_canon.as_path()],
+            &mut ro,
+            &mut rdo,
+        );
 
         assert!(rdo.contains(&fake_opt_canon));
+        assert!(rdo.contains(&company_canon));
         assert!(ro.contains(&sibling_canon));
+        assert!(ro.contains(&public_cfg_canon));
         assert!(!ro.contains(&fake_opt_canon));
+        assert!(!ro.contains(&company_canon));
         assert!(!ro.contains(&ws_canon));
+        assert!(!ro.contains(&prod_env_canon));
 
         // Checked Linux builders succeed cleanly when scan limits are not exceeded.
         let rules = crate::path_rules::PathBoundaryRules {

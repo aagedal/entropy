@@ -180,10 +180,27 @@ fn tokenize_segment_quote_aware(seg: &str) -> Vec<(String, bool)> {
     let bytes = seg.as_bytes();
     let mut i = 0usize;
     let mut in_single = false;
+    let mut in_ansi_single = false;
+    let mut ansi_escaped = false;
     let mut in_double = false;
 
     while i < bytes.len() {
         let b = bytes[i];
+        if in_ansi_single {
+            let ch = seg[i..].chars().next().unwrap();
+            if ansi_escaped {
+                ansi_escaped = false;
+                cur.push(ch);
+            } else if ch == '\\' {
+                ansi_escaped = true;
+            } else if ch == '\'' {
+                in_ansi_single = false;
+            } else {
+                cur.push(ch);
+            }
+            i += ch.len_utf8();
+            continue;
+        }
         if in_single {
             let ch = seg[i..].chars().next().unwrap();
             if ch == '\'' {
@@ -201,6 +218,20 @@ fn tokenize_segment_quote_aware(seg: &str) -> Vec<(String, bool)> {
                 i += 1 + next_ch.len_utf8();
                 continue;
             }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                match crate::approval::scan_dollar_brace_end(seg, i + 2, 0, true, None) {
+                    crate::approval::ScanParenResult::Closed(end_j) => {
+                        cur.push_str(&seg[i..end_j]);
+                        i = end_j;
+                        continue;
+                    }
+                    crate::approval::ScanParenResult::Unclosed
+                    | crate::approval::ScanParenResult::DepthExceeded => {
+                        cur.push_str(&seg[i..]);
+                        break;
+                    }
+                }
+            }
             let ch = seg[i..].chars().next().unwrap();
             if ch == '"' {
                 in_double = false;
@@ -209,6 +240,28 @@ fn tokenize_segment_quote_aware(seg: &str) -> Vec<(String, bool)> {
             }
             i += ch.len_utf8();
             continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            in_ansi_single = true;
+            cur_quoted = true;
+            has_token = true;
+            i += 2;
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            has_token = true;
+            match crate::approval::scan_dollar_brace_end(seg, i + 2, 0, false, None) {
+                crate::approval::ScanParenResult::Closed(end_j) => {
+                    cur.push_str(&seg[i..end_j]);
+                    i = end_j;
+                    continue;
+                }
+                crate::approval::ScanParenResult::Unclosed
+                | crate::approval::ScanParenResult::DepthExceeded => {
+                    cur.push_str(&seg[i..]);
+                    break;
+                }
+            }
         }
         // Emit unquoted output redirection operators (`&>>`, `&>`, `>>`, `>|`, `>&`, `>`) as
         // separate unquoted tokens so `pwn>/etc/crontab` and `>"/etc/crontab"` parse cleanly.
@@ -479,10 +532,25 @@ fn split_shell_segments(cmd: &str) -> Vec<(Option<&'static str>, String)> {
     let bytes = cmd.as_bytes();
     let mut i = 0usize;
     let mut in_single = false;
+    let mut in_ansi_single = false;
+    let mut ansi_escaped = false;
     let mut in_double = false;
 
     while i < bytes.len() {
         let b = bytes[i];
+        if in_ansi_single {
+            let ch = cmd[i..].chars().next().unwrap();
+            cur.push(ch);
+            if ansi_escaped {
+                ansi_escaped = false;
+            } else if ch == '\\' {
+                ansi_escaped = true;
+            } else if ch == '\'' {
+                in_ansi_single = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
         if in_single {
             let ch = cmd[i..].chars().next().unwrap();
             cur.push(ch);
@@ -500,6 +568,20 @@ fn split_shell_segments(cmd: &str) -> Vec<(Option<&'static str>, String)> {
                 i += 1 + next_ch.len_utf8();
                 continue;
             }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                match crate::approval::scan_dollar_brace_end(cmd, i + 2, 0, true, None) {
+                    crate::approval::ScanParenResult::Closed(end_j) => {
+                        cur.push_str(&cmd[i..end_j]);
+                        i = end_j;
+                        continue;
+                    }
+                    crate::approval::ScanParenResult::Unclosed
+                    | crate::approval::ScanParenResult::DepthExceeded => {
+                        cur.push_str(&cmd[i..]);
+                        break;
+                    }
+                }
+            }
             let ch = cmd[i..].chars().next().unwrap();
             cur.push(ch);
             if ch == '"' {
@@ -507,6 +589,26 @@ fn split_shell_segments(cmd: &str) -> Vec<(Option<&'static str>, String)> {
             }
             i += ch.len_utf8();
             continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            in_ansi_single = true;
+            cur.push_str("$'");
+            i += 2;
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            match crate::approval::scan_dollar_brace_end(cmd, i + 2, 0, false, None) {
+                crate::approval::ScanParenResult::Closed(end_j) => {
+                    cur.push_str(&cmd[i..end_j]);
+                    i = end_j;
+                    continue;
+                }
+                crate::approval::ScanParenResult::Unclosed
+                | crate::approval::ScanParenResult::DepthExceeded => {
+                    cur.push_str(&cmd[i..]);
+                    break;
+                }
+            }
         }
         match b {
             b'\'' => {
@@ -1098,5 +1200,25 @@ mod tests {
             "env-only segment with redirection must include target file: {}",
             env_trunc.summary
         );
+    }
+
+    #[test]
+    fn explain_handles_ansi_c_quotes_and_double_quoted_dollar_brace() {
+        for cmd in [
+            "echo $'\\'' ; rm -rf /tmp/foo",
+            "echo \"${x:-\"'\"}\" ; rm -rf /tmp/foo",
+            "echo \"${x:-\"'\"}\" $(rm -rf /tmp/foo)",
+        ] {
+            let exp = explain_shell_command(cmd);
+            assert_eq!(
+                exp.risk,
+                CommandRisk::High,
+                "expected High risk for `{cmd}`, got {exp:?}"
+            );
+            assert!(
+                exp.warnings.iter().any(|w| w.contains("rm -r") || w.contains("Recursive")),
+                "expected recursive delete warning for `{cmd}`, got {exp:?}"
+            );
+        }
     }
 }
