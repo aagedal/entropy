@@ -716,8 +716,9 @@ pub struct TranscriptCache {
     /// Cached `Ctrl+F` transcript search line matches.
     pub search: TranscriptSearchCache,
     /// Cached foldable turn spans (`(start_idx, final_asst_idx, tool_count, step_count)`),
-    /// keyed by `chat.messages.len()` so folded transcripts do not rescan all messages every 80ms.
-    pub foldable_spans_msg_len: usize,
+    /// keyed by `(messages.len(), busy, clear_before_index, compaction_before_index)` so folded
+    /// transcripts stay fresh across busy/clear/compaction transitions without rescanning every 80ms.
+    pub foldable_spans_key: Option<(usize, bool, Option<usize>, Option<usize>)>,
     pub foldable_spans: Vec<(usize, usize, usize, usize)>,
 }
 
@@ -743,7 +744,7 @@ impl TranscriptCache {
         self.streaming.clear();
         self.streaming_thinking.clear();
         self.search.clear();
-        self.foldable_spans_msg_len = 0;
+        self.foldable_spans_key = None;
         self.foldable_spans.clear();
     }
 
@@ -859,7 +860,7 @@ impl TranscriptCache {
         self.streaming.clear();
         self.streaming_thinking.clear();
         self.search.clear();
-        self.foldable_spans_msg_len = 0;
+        self.foldable_spans_key = None;
         self.foldable_spans.clear();
     }
 

@@ -6228,3 +6228,38 @@ async fn single_slot_fallback_does_not_suppress_props_discovery_of_n_ctx_and_thi
     assert!(!is_local_props_probed(&base_url));
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn send_request_connection_error_redacts_url_credentials_and_query() {
+    let client = http_client();
+    let endpoint = ModelEndpoint::new(
+        "http://alice:supersecret_pass@127.0.0.1:1/v1/chat/completions?key=AIzaLeakMe",
+        "",
+        "test-model",
+        8_192,
+    );
+    let mut body = json!({ "model": "test-model", "messages": [] });
+    let mut remaining = 0usize;
+    let opts = StreamOptions {
+        max_retries: 0,
+        idle_timeout: Duration::from_millis(250),
+        ..StreamOptions::default()
+    };
+    let err = send_request_with_retry_budget(
+        &client,
+        &endpoint,
+        WireProtocol::OpenAiCompletions,
+        &mut body,
+        false,
+        opts,
+        &mut remaining,
+        None,
+    )
+    .await
+    .expect_err("unreachable endpoint should fail");
+    let full = format!("{err:#}");
+    assert!(
+        !full.contains("supersecret_pass") && !full.contains("AIzaLeakMe"),
+        "wire connection error leaked URL credentials/query: {full}"
+    );
+}

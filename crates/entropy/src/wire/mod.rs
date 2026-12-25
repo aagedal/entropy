@@ -251,7 +251,7 @@ fn resolve_wire_error_dump_dir() -> Option<PathBuf> {
     }
 }
 
-fn redact_url_for_dump(raw: &str) -> String {
+pub(crate) fn redact_url_for_dump(raw: &str) -> String {
     match reqwest::Url::parse(raw) {
         Ok(mut parsed) => {
             let _ = parsed.set_username("");
@@ -2246,7 +2246,7 @@ async fn send_request_with_retry_budget<'a, 'b>(
                     tokio::time::sleep(delay).await;
                     continue;
                 }
-                return Err(err).context("couldn't reach the model server");
+                return Err(err.without_url()).context("couldn't reach the model server");
             }
             Err(_elapsed) => {
                 if let Some(retry_num) =

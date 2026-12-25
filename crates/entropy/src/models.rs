@@ -1132,21 +1132,26 @@ pub async fn fetch_models_for_wire_with_headers_and_timeout(
         custom_headers,
     );
     let key = api_key.trim();
+    let safe_url = crate::wire::redact_url_for_dump(&url);
     let resp = req
         .send()
         .await
-        .with_context(|| format!("couldn't reach {url}"))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("couldn't reach {safe_url}"))?;
     const MAX_MODELS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
     let status = resp.status();
     let raw_bytes = read_bounded_response_bytes(resp, MAX_MODELS_RESPONSE_BYTES).await?;
     if !status.is_success() {
         let text = String::from_utf8_lossy(&raw_bytes);
-        bail!("GET {url} returned {status}: {}", crate::tools::clip(&text, 500));
+        bail!(
+            "GET {safe_url} returned {status}: {}",
+            crate::tools::clip(&text, 500)
+        );
     }
     let body: Value =
         serde_json::from_slice(&raw_bytes).context("invalid JSON from /v1/models")?;
     if !is_models_list_payload(&body) {
-        bail!("GET {url} returned JSON without a `data` or `models` model list");
+        bail!("GET {safe_url} returned JSON without a `data` or `models` model list");
     }
     if is_local_url(&url) && !crate::wire::is_local_props_probed(base_url) {
         let _ = crate::wire::probe_local_total_slots(base_url, key).await;
@@ -1621,7 +1626,12 @@ pub fn validate_and_normalize_endpoint_url(raw: &str) -> Result<String, String> 
 
     let cleaned = expanded.trim_end_matches('/');
     if is_native_gemini_url(cleaned) && !has_non_root_path(cleaned) {
-        Ok(format!("{cleaned}/v1beta"))
+        if let Some(split_idx) = cleaned.find(['?', '#']) {
+            let (prefix, suffix) = cleaned.split_at(split_idx);
+            Ok(format!("{}/v1beta{suffix}", prefix.trim_end_matches('/')))
+        } else {
+            Ok(format!("{cleaned}/v1beta"))
+        }
     } else if cleaned.contains('?') || WireProtocol::explicit_from_endpoint_url(cleaned).is_some() {
         Ok(cleaned.to_string())
     } else {
@@ -2562,7 +2572,8 @@ mod tests {
             .unwrap(),
             "https://my-azure.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"
         );
-        // Bare native Gemini host must normalize to `/v1beta` rather than dropping the version path.
+        // Bare native Gemini host must normalize to `/v1beta` rather than dropping the version path,
+        // and must insert `/v1beta` before any query string or fragment.
         assert_eq!(
             validate_and_normalize_endpoint_url("https://generativelanguage.googleapis.com")
                 .unwrap(),
@@ -2571,6 +2582,20 @@ mod tests {
         assert_eq!(
             validate_and_normalize_endpoint_url("generativelanguage.googleapis.com").unwrap(),
             "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert_eq!(
+            validate_and_normalize_endpoint_url(
+                "https://generativelanguage.googleapis.com?key=AIzaTest123"
+            )
+            .unwrap(),
+            "https://generativelanguage.googleapis.com/v1beta?key=AIzaTest123"
+        );
+        assert_eq!(
+            validate_and_normalize_endpoint_url(
+                "https://generativelanguage.googleapis.com/?key=AIzaTest123"
+            )
+            .unwrap(),
+            "https://generativelanguage.googleapis.com/v1beta?key=AIzaTest123"
         );
         assert_eq!(
             normalize_base_url("https://generativelanguage.googleapis.com"),
@@ -2615,5 +2640,23 @@ mod tests {
         for &w in WireProtocol::ALL {
             assert_eq!(WireProtocol::parse(w.config_value()), Some(w));
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_models_errors_redact_url_userinfo_and_query_credentials() {
+        let err = fetch_models_for_wire_with_headers_and_timeout(
+            "http://alice:supersecret_pass@127.0.0.1:1/v1?key=AIzaLeakMe",
+            "",
+            Some(WireProtocol::GoogleGenAi),
+            &std::collections::BTreeMap::new(),
+            Duration::from_millis(250),
+        )
+        .await
+        .expect_err("unreachable endpoint should fail");
+        let full = format!("{err:#}");
+        assert!(
+            !full.contains("supersecret_pass") && !full.contains("AIzaLeakMe"),
+            "models fetch error leaked URL credentials/query: {full}"
+        );
     }
 }
