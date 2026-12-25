@@ -200,6 +200,9 @@ impl AppState {
         if self.config.welcome_animation_loop.is_some() {
             to_save.welcome_animation_loop = self.config.welcome_animation_loop;
         }
+        if !self.config.model_pricing.is_empty() {
+            to_save.model_pricing = self.config.model_pricing.clone();
+        }
         if self.config.macos_option_shortcuts.is_some() {
             to_save.macos_option_shortcuts = self.config.macos_option_shortcuts;
         }
@@ -1225,6 +1228,96 @@ impl AppState {
             "status" => {
                 self.status_breakdown_cache.borrow_mut().take();
                 self.overlay = Some(Overlay::Status { tab: 0, scroll: 0 });
+                CommandAction::None
+            }
+            "stats" => {
+                let trimmed = rest.trim();
+                if trimmed.is_empty() {
+                    self.open_stats_overlay();
+                    return CommandAction::None;
+                }
+                let mut parts = trimmed.split_whitespace();
+                let first = parts.next().unwrap_or("").to_ascii_lowercase();
+                if first == "export" {
+                    let fmt_raw = parts.next().unwrap_or("");
+                    let path_arg = parts.collect::<Vec<_>>().join(" ");
+                    if let Some(fmt) = entropy::StatsExportFormat::parse(fmt_raw) {
+                        let summary = self.build_usage_stats_summary();
+                        let explicit = (!path_arg.is_empty()).then_some(path_arg.as_str());
+                        match self.export_usage_stats(&summary, fmt, explicit) {
+                            Ok(dest) => {
+                                self.push_notice(
+                                    format!(
+                                        "Exported token stats ({}) to {}.",
+                                        fmt.label(),
+                                        dest.display()
+                                    ),
+                                    false,
+                                );
+                            }
+                            Err(err) => {
+                                self.push_notice(format!("Couldn't export stats: {err}"), true);
+                            }
+                        }
+                    } else {
+                        self.push_notice("Usage: `/stats csv [path]` or `/stats json [path]`.", true);
+                    }
+                } else if let Some(fmt) = entropy::StatsExportFormat::parse(&first) {
+                    let path_arg = parts.collect::<Vec<_>>().join(" ");
+                    let summary = self.build_usage_stats_summary();
+                    let explicit = (!path_arg.is_empty()).then_some(path_arg.as_str());
+                    match self.export_usage_stats(&summary, fmt, explicit) {
+                        Ok(dest) => {
+                            self.push_notice(
+                                format!(
+                                    "Exported token stats ({}) to {}.",
+                                    fmt.label(),
+                                    dest.display()
+                                ),
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            self.push_notice(format!("Couldn't export stats: {err}"), true);
+                        }
+                    }
+                } else if first == "cost" || first == "price" || first == "rate" {
+                    let Some(model_name) = parts.next() else {
+                        self.push_notice(
+                            "Usage: `/stats cost <model> <$/1M>` (or `<in> <out>`, or `clear`).",
+                            true,
+                        );
+                        return CommandAction::None;
+                    };
+                    let rate_raw = parts.collect::<Vec<_>>().join(" ");
+                    match entropy::parse_custom_pricing_input(&rate_raw) {
+                        Ok(Some(rate)) => {
+                            self.set_custom_model_pricing(model_name, Some(rate));
+                            self.push_notice(
+                                format!(
+                                    "Saved custom token cost for `{model_name}`: ${:.4} in / ${:.4} out per 1M tokens.",
+                                    rate.input_per_mtok, rate.output_per_mtok
+                                ),
+                                false,
+                            );
+                        }
+                        Ok(None) => {
+                            self.set_custom_model_pricing(model_name, None);
+                            self.push_notice(
+                                format!("Cleared custom token cost for `{model_name}`."),
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            self.push_notice(err, true);
+                        }
+                    }
+                } else {
+                    self.push_notice(
+                        "Usage: `/stats`, `/stats csv [path]`, `/stats json [path]`, or `/stats cost <model> <$/1M>`.",
+                        true,
+                    );
+                }
                 CommandAction::None
             }
             "theme" => {

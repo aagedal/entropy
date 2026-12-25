@@ -954,6 +954,41 @@ impl std::fmt::Debug for WebSearchConfig {
     }
 }
 
+/// Optional user-defined per-model token pricing in USD per 1,000,000 tokens (e.g. for
+/// estimating local-model power/hardware costs or overriding cloud API rates).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CustomModelPricing {
+    /// Input (prompt) cost in USD per 1,000,000 tokens.
+    #[serde(default)]
+    pub input_per_mtok: f64,
+    /// Output (completion) cost in USD per 1,000,000 tokens.
+    #[serde(default)]
+    pub output_per_mtok: f64,
+    /// Optional cached-input read cost in USD per 1,000,000 tokens (defaults to `input_per_mtok`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_per_mtok: Option<f64>,
+    /// Optional cache-write cost in USD per 1,000,000 tokens (defaults to `input_per_mtok`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_per_mtok: Option<f64>,
+}
+
+impl CustomModelPricing {
+    pub fn to_model_pricing(self) -> crate::models::ModelPricing {
+        crate::models::ModelPricing {
+            input_per_mtok: self.input_per_mtok.max(0.0),
+            output_per_mtok: self.output_per_mtok.max(0.0),
+            cache_read_per_mtok: self
+                .cache_read_per_mtok
+                .unwrap_or(self.input_per_mtok)
+                .max(0.0),
+            cache_write_per_mtok: self
+                .cache_write_per_mtok
+                .unwrap_or(self.input_per_mtok)
+                .max(0.0),
+        }
+    }
+}
+
 /// Persisted Entropy configuration (global + per-project merged).
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct EntropyConfig {
@@ -1065,6 +1100,10 @@ pub struct EntropyConfig {
     /// `/entropy loop`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub welcome_animation_loop: Option<bool>,
+    /// Optional user-defined per-model token pricing in USD per 1,000,000 tokens (supports local
+    /// models for power/hardware cost estimates as well as custom cloud overrides).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_pricing: BTreeMap<String, CustomModelPricing>,
     /// Map macOS Option-composed characters (`π`, `µ`, `®`, `∫`, `ƒ`, `∂`) to Alt shortcuts.
     /// Defaults to `true` on macOS and `false` elsewhere; set `true` on Linux/Windows when driving
     /// Entropy remotely from a Mac terminal without Option-as-Meta, or `false` on macOS to type
@@ -1232,6 +1271,7 @@ impl std::fmt::Debug for EntropyConfig {
             theme,
             max_conversation_width,
             welcome_animation_loop,
+            model_pricing,
             macos_option_shortcuts,
             auto_update_check,
             image_auto_resize,
@@ -1287,6 +1327,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("theme", theme)
             .field("max_conversation_width", max_conversation_width)
             .field("welcome_animation_loop", welcome_animation_loop)
+            .field("model_pricing", model_pricing)
             .field("macos_option_shortcuts", macos_option_shortcuts)
             .field("auto_update_check", auto_update_check)
             .field("image_auto_resize", image_auto_resize)
@@ -1741,6 +1782,7 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "theme",
     "max_conversation_width",
     "welcome_animation_loop",
+    "model_pricing",
     "macos_option_shortcuts",
     "auto_update_check",
     "image_auto_resize",
@@ -1871,6 +1913,7 @@ impl EntropyConfig {
         safe.theme = self.theme.clone();
         safe.max_conversation_width = self.max_conversation_width;
         safe.welcome_animation_loop = self.welcome_animation_loop;
+        safe.model_pricing = self.model_pricing.clone();
         safe.macos_option_shortcuts = self.macos_option_shortcuts;
         match self.auto_update_check {
             Some(false) => safe.auto_update_check = Some(false),
@@ -2736,6 +2779,9 @@ impl EntropyConfig {
         }
         if other.welcome_animation_loop.is_some() {
             self.welcome_animation_loop = other.welcome_animation_loop;
+        }
+        for (model, pricing) in other.model_pricing {
+            self.model_pricing.insert(model, pricing);
         }
         if other.macos_option_shortcuts.is_some() {
             self.macos_option_shortcuts = other.macos_option_shortcuts;

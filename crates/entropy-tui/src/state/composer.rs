@@ -1029,6 +1029,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("minimal", "[on|off]", "Toggle minimal context (bash-only) mode with auto-approvals (shows security warning)", false),
     ("goal", "<objective|status|clear>", "Autonomous Goal mode: work thoroughly & verify until complete", true),
     ("status", "", "Open tabbed live status panel (overview, context/cost, sandbox, tools)", false),
+    ("stats", "[csv|json|cost]", "Inspect per-model token usage, API/local costs, and export CSV/JSON", false),
     ("context", "[text|<size>|auto]", "Open visual context breakdown or override context window (e.g. /context 128k)", false),
     ("connect", "[target] [key]", "Connect to local, preset (openai/anthropic/openrouter/...), profile, or URL", false),
     ("agents", "", "Inspect, navigate, or cancel sub-agents (Ctrl+A)", false),
@@ -1510,6 +1511,37 @@ impl AppState {
                                 description: (*desc).to_string(),
                                 badge: Some("Export".into()),
                                 needs_more_input: false,
+                            })
+                            .collect();
+                    }
+                    return Vec::new();
+                }
+                "stats" => {
+                    const STATS_OPTIONS: &[(&str, &str, &str, bool)] = &[
+                        ("csv", "[path]", "Export per-model token & cost stats to CSV", false),
+                        ("json", "[path]", "Export per-model token & cost stats to JSON", false),
+                        (
+                            "cost",
+                            "<model> <$/1M>",
+                            "Set or clear optional custom $/1M rate (e.g. local power cost)",
+                            true,
+                        ),
+                    ];
+                    if !arg_q.contains(char::is_whitespace) {
+                        return STATS_OPTIONS
+                            .iter()
+                            .filter(|(opt, _, _, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                            .map(|(opt, hint, desc, needs_more)| SlashSuggestion {
+                                insert: if *needs_more {
+                                    format!("/stats {opt} ")
+                                } else {
+                                    format!("/stats {opt}")
+                                },
+                                label: format!("/stats {opt}"),
+                                arg_hint: (*hint).to_string(),
+                                description: (*desc).to_string(),
+                                badge: Some("Stats".into()),
+                                needs_more_input: *needs_more,
                             })
                             .collect();
                     }

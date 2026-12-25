@@ -1,0 +1,981 @@
+//! Persistent per-model token usage statistics, optional local/custom pricing, and CSV/JSON export.
+//!
+//! Usage is stored in a compact ledger (`usage_stats.json`) alongside the [`ChatStore`] root so
+//! totals persist across sessions, survive deleting individual chats, and isolate cleanly under
+//! `--chats-dir` or tests.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::chat::ChatStore;
+use crate::config::CustomModelPricing;
+use crate::models::{ModelPricing, estimate_model_pricing, is_local_url};
+
+const LEDGER_VERSION: u32 = 1;
+const LEGACY_UNKNOWN_MODEL: &str = "(earlier sessions)";
+
+/// Persistent per-model cumulative usage record.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelUsageRecord {
+    pub model: String,
+    /// `true` when this model was most recently served by a local/LAN endpoint.
+    #[serde(default)]
+    pub is_local: bool,
+    /// Best-effort provider or endpoint host label (e.g. `"anthropic"`, `"127.0.0.1:8080"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    #[serde(default)]
+    pub sessions: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_chat_id: String,
+    #[serde(default)]
+    pub turns: u64,
+    #[serde(default)]
+    pub steps: u64,
+    #[serde(default)]
+    pub tool_calls: u64,
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub llm_ms: u64,
+    #[serde(default)]
+    pub first_used_at: u64,
+    #[serde(default)]
+    pub last_used_at: u64,
+}
+
+impl ModelUsageRecord {
+    pub fn total_tokens(&self) -> u64 {
+        self.prompt_tokens.saturating_add(self.completion_tokens)
+    }
+
+    pub fn uncached_prompt_tokens(&self) -> u64 {
+        self.prompt_tokens
+            .saturating_sub(self.cached_tokens)
+            .saturating_sub(self.cache_write_tokens)
+    }
+
+    pub fn cache_hit_ratio(&self) -> Option<f64> {
+        (self.prompt_tokens > 0 && self.cached_tokens > 0)
+            .then(|| (self.cached_tokens as f64 / self.prompt_tokens as f64).clamp(0.0, 1.0))
+    }
+
+    pub fn avg_tokens_per_sec(&self) -> Option<f64> {
+        (self.llm_ms > 0 && self.completion_tokens > 0)
+            .then(|| self.completion_tokens as f64 / (self.llm_ms as f64 / 1_000.0))
+    }
+}
+
+/// Incremental usage sample recorded at the end of a turn or sub-agent run.
+#[derive(Debug, Clone)]
+pub struct UsageDelta {
+    pub chat_id: String,
+    pub model: String,
+    pub endpoint_url: String,
+    pub turns: u64,
+    pub steps: u64,
+    pub tool_calls: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub llm_ms: u64,
+}
+
+impl UsageDelta {
+    pub fn is_empty(&self) -> bool {
+        self.prompt_tokens == 0 && self.completion_tokens == 0 && self.steps == 0
+    }
+}
+
+/// On-disk JSON ledger of cumulative per-model token usage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageLedger {
+    #[serde(default = "default_ledger_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelUsageRecord>,
+}
+
+fn default_ledger_version() -> u32 {
+    LEDGER_VERSION
+}
+
+impl Default for UsageLedger {
+    fn default() -> Self {
+        Self {
+            version: LEDGER_VERSION,
+            models: BTreeMap::new(),
+        }
+    }
+}
+
+impl UsageLedger {
+    /// Applies one completed turn or sub-agent usage delta to the ledger.
+    pub fn record(&mut self, delta: &UsageDelta, now_unix: u64) {
+        if delta.is_empty() {
+            return;
+        }
+        let model_key = normalize_model_key(&delta.model);
+        let is_local = !delta.endpoint_url.trim().is_empty() && is_local_url(&delta.endpoint_url);
+        let provider = infer_provider_label(&delta.endpoint_url, is_local);
+
+        let entry = self
+            .models
+            .entry(model_key.clone())
+            .or_insert_with(|| ModelUsageRecord {
+                model: model_key.clone(),
+                is_local,
+                provider: provider.clone(),
+                first_used_at: now_unix,
+                last_used_at: now_unix,
+                ..Default::default()
+            });
+
+        if !delta.endpoint_url.trim().is_empty() {
+            entry.is_local = is_local;
+        }
+        if !provider.is_empty() {
+            entry.provider = provider;
+        }
+        if !delta.chat_id.is_empty() && entry.last_chat_id != delta.chat_id {
+            entry.sessions = entry.sessions.saturating_add(1);
+            entry.last_chat_id = delta.chat_id.clone();
+        }
+        entry.turns = entry.turns.saturating_add(delta.turns);
+        entry.steps = entry.steps.saturating_add(delta.steps);
+        entry.tool_calls = entry.tool_calls.saturating_add(delta.tool_calls);
+        entry.prompt_tokens = entry.prompt_tokens.saturating_add(delta.prompt_tokens);
+        entry.completion_tokens = entry
+            .completion_tokens
+            .saturating_add(delta.completion_tokens);
+        entry.cached_tokens = entry.cached_tokens.saturating_add(delta.cached_tokens);
+        entry.cache_write_tokens = entry
+            .cache_write_tokens
+            .saturating_add(delta.cache_write_tokens);
+        entry.llm_ms = entry.llm_ms.saturating_add(delta.llm_ms);
+        if entry.first_used_at == 0 || (now_unix > 0 && now_unix < entry.first_used_at) {
+            entry.first_used_at = now_unix;
+        }
+        if now_unix >= entry.last_used_at {
+            entry.last_used_at = now_unix;
+        }
+    }
+}
+
+/// How a model's estimated USD cost was determined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PricingSource {
+    /// Explicit user-configured rate in `[model_pricing.<model>]` (local power/HW or cloud override).
+    Custom,
+    /// Built-in cloud API pricing table (`estimate_model_pricing`).
+    BuiltInApi,
+    /// No rate available (e.g. local model without an optional custom cost, or unknown cloud model).
+    Unpriced,
+}
+
+impl PricingSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Custom => "custom",
+            Self::BuiltInApi => "built-in API",
+            Self::Unpriced => "unpriced",
+        }
+    }
+}
+
+/// Enriched per-model usage row ready for UI rendering and export.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelStatsView {
+    pub record: ModelUsageRecord,
+    pub pricing_source: PricingSource,
+    pub pricing: Option<ModelPricing>,
+    pub estimated_cost_usd: Option<f64>,
+    pub token_share: f64,
+}
+
+/// Aggregated overview across all recorded models plus sorted per-model breakdowns.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageStatsSummary {
+    pub total_models: usize,
+    pub total_turns: u64,
+    pub total_steps: u64,
+    pub total_tool_calls: u64,
+    pub total_prompt_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub total_cached_tokens: u64,
+    pub total_cache_write_tokens: u64,
+    pub total_tokens: u64,
+    pub total_llm_ms: u64,
+    pub total_cost_usd: f64,
+    pub api_cost_usd: f64,
+    pub local_cost_usd: f64,
+    pub has_any_priced_model: bool,
+    pub unpriced_local_models: usize,
+    pub unpriced_api_models: usize,
+    pub models: Vec<ModelStatsView>,
+}
+
+impl UsageStatsSummary {
+    /// Builds a complete summary from a [`UsageLedger`] and optional custom per-model pricing table.
+    pub fn build(
+        ledger: &UsageLedger,
+        custom_pricing: &BTreeMap<String, CustomModelPricing>,
+    ) -> Self {
+        let mut summary = Self::default();
+        let mut raw_records: Vec<ModelUsageRecord> = ledger
+            .models
+            .values()
+            .filter(|r| r.total_tokens() > 0 || r.turns > 0 || r.steps > 0)
+            .cloned()
+            .collect();
+
+        raw_records.sort_by(|a, b| {
+            b.total_tokens()
+                .cmp(&a.total_tokens())
+                .then_with(|| b.last_used_at.cmp(&a.last_used_at))
+                .then_with(|| a.model.cmp(&b.model))
+        });
+
+        for rec in &raw_records {
+            summary.total_turns = summary.total_turns.saturating_add(rec.turns);
+            summary.total_steps = summary.total_steps.saturating_add(rec.steps);
+            summary.total_tool_calls = summary.total_tool_calls.saturating_add(rec.tool_calls);
+            summary.total_prompt_tokens = summary
+                .total_prompt_tokens
+                .saturating_add(rec.prompt_tokens);
+            summary.total_completion_tokens = summary
+                .total_completion_tokens
+                .saturating_add(rec.completion_tokens);
+            summary.total_cached_tokens = summary
+                .total_cached_tokens
+                .saturating_add(rec.cached_tokens);
+            summary.total_cache_write_tokens = summary
+                .total_cache_write_tokens
+                .saturating_add(rec.cache_write_tokens);
+            summary.total_tokens = summary.total_tokens.saturating_add(rec.total_tokens());
+            summary.total_llm_ms = summary.total_llm_ms.saturating_add(rec.llm_ms);
+        }
+        summary.total_models = raw_records.len();
+
+        let denom = summary.total_tokens.max(1) as f64;
+        for rec in raw_records {
+            let (pricing_source, pricing) = resolve_model_pricing(&rec, custom_pricing);
+            let estimated_cost_usd = pricing.map(|p| {
+                p.cost_usd(
+                    rec.prompt_tokens,
+                    rec.completion_tokens,
+                    rec.cached_tokens,
+                    rec.cache_write_tokens,
+                )
+            });
+            if let Some(usd) = estimated_cost_usd {
+                summary.has_any_priced_model = true;
+                summary.total_cost_usd += usd;
+                if rec.is_local {
+                    summary.local_cost_usd += usd;
+                } else {
+                    summary.api_cost_usd += usd;
+                }
+            } else if rec.is_local {
+                summary.unpriced_local_models += 1;
+            } else {
+                summary.unpriced_api_models += 1;
+            }
+            let token_share = if summary.total_tokens > 0 {
+                rec.total_tokens() as f64 / denom
+            } else {
+                0.0
+            };
+            summary.models.push(ModelStatsView {
+                record: rec,
+                pricing_source,
+                pricing,
+                estimated_cost_usd,
+                token_share,
+            });
+        }
+
+        summary
+    }
+
+    pub fn overall_cache_hit_ratio(&self) -> Option<f64> {
+        (self.total_prompt_tokens > 0 && self.total_cached_tokens > 0).then(|| {
+            (self.total_cached_tokens as f64 / self.total_prompt_tokens as f64).clamp(0.0, 1.0)
+        })
+    }
+}
+
+/// Resolves the effective pricing for a [`ModelUsageRecord`], preferring user-defined custom
+/// rates (including for local models) before falling back to the built-in cloud API table.
+pub fn resolve_model_pricing(
+    rec: &ModelUsageRecord,
+    custom_pricing: &BTreeMap<String, CustomModelPricing>,
+) -> (PricingSource, Option<ModelPricing>) {
+    if let Some(custom) = lookup_custom_pricing(custom_pricing, &rec.model) {
+        return (PricingSource::Custom, Some(custom.to_model_pricing()));
+    }
+    if rec.model == LEGACY_UNKNOWN_MODEL {
+        return (PricingSource::Unpriced, None);
+    }
+    if let Some(api) = estimate_model_pricing(&rec.model, rec.is_local) {
+        return (PricingSource::BuiltInApi, Some(api));
+    }
+    (PricingSource::Unpriced, None)
+}
+
+/// Looks up a custom pricing entry by exact key or case-insensitive match.
+pub fn lookup_custom_pricing(
+    custom_pricing: &BTreeMap<String, CustomModelPricing>,
+    model: &str,
+) -> Option<CustomModelPricing> {
+    if let Some(&exact) = custom_pricing.get(model) {
+        return Some(exact);
+    }
+    let needle = model.trim();
+    custom_pricing
+        .iter()
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(needle))
+        .map(|(_, &v)| v)
+}
+
+/// Parses user input for setting/clearing an optional custom per-model rate in USD per 1M tokens.
+///
+/// Accepted formats:
+/// - `""`, `"clear"`, `"none"`, `"off"`, `"reset"`, `"unset"` → `Ok(None)` (remove custom rate)
+/// - `"0.08"` or `"$0.08"` → flat `$0.08` per 1M input & output tokens
+/// - `"0.05 / 0.20"`, `"0.05 0.20"`, `"$0.05, $0.20"` → `$0.05` input, `$0.20` output per 1M
+pub fn parse_custom_pricing_input(raw: &str) -> Result<Option<CustomModelPricing>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "clear" | "none" | "off" | "reset" | "unset" | "delete" | "remove"
+        )
+    {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = trimmed
+        .split(|c: char| c.is_whitespace() || c == '/' || c == ',')
+        .map(|s| s.trim().trim_start_matches('$'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return Err(
+            "Enter `<flat>` or `<input> <output>` in USD per 1M tokens (e.g. `0.05` or `0.05 / 0.20`), or empty to clear."
+                .into(),
+        );
+    }
+    let parse_rate = |s: &str| -> Result<f64, String> {
+        let v: f64 = s
+            .parse()
+            .map_err(|_| format!("Invalid dollar rate `{s}` (expected a number like `0.05`)."))?;
+        if !v.is_finite() || v < 0.0 || v > 10_000.0 {
+            return Err(format!(
+                "Rate `{s}` out of range (expected `0.0` .. `10000.0` USD per 1M tokens)."
+            ));
+        }
+        Ok(v)
+    };
+    let input_per_mtok = parse_rate(parts[0])?;
+    let output_per_mtok = if parts.len() == 2 {
+        parse_rate(parts[1])?
+    } else {
+        input_per_mtok
+    };
+    Ok(Some(CustomModelPricing {
+        input_per_mtok,
+        output_per_mtok,
+        cache_read_per_mtok: None,
+        cache_write_per_mtok: None,
+    }))
+}
+
+/// Output format for `/stats` exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatsExportFormat {
+    Csv,
+    Json,
+}
+
+impl StatsExportFormat {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "csv" => Some(Self::Csv),
+            "json" => Some(Self::Json),
+            _ => None,
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Json => "json",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Csv => "CSV",
+            Self::Json => "JSON",
+        }
+    }
+}
+
+/// Formats a [`UsageStatsSummary`] as RFC-4180 CSV with one header row and one row per model.
+pub fn format_stats_csv(summary: &UsageStatsSummary) -> String {
+    let mut out = String::from(
+        "model,endpoint_type,provider,sessions,turns,steps,tool_calls,prompt_tokens,uncached_prompt_tokens,cached_tokens,cache_write_tokens,completion_tokens,total_tokens,llm_ms,avg_tok_per_sec,pricing_source,input_per_mtok_usd,output_per_mtok_usd,estimated_cost_usd,first_used_utc,last_used_utc\n",
+    );
+    for m in &summary.models {
+        let r = &m.record;
+        let endpoint_type = if r.is_local { "local" } else { "api" };
+        let avg_tps = r
+            .avg_tokens_per_sec()
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_default();
+        let in_rate = m
+            .pricing
+            .map(|p| format!("{:.6}", p.input_per_mtok))
+            .unwrap_or_default();
+        let out_rate = m
+            .pricing
+            .map(|p| format!("{:.6}", p.output_per_mtok))
+            .unwrap_or_default();
+        let cost = m
+            .estimated_cost_usd
+            .map(|v| format!("{v:.6}"))
+            .unwrap_or_default();
+        let first_utc = if r.first_used_at > 0 {
+            format_unix_utc(r.first_used_at)
+        } else {
+            String::new()
+        };
+        let last_utc = if r.last_used_at > 0 {
+            format_unix_utc(r.last_used_at)
+        } else {
+            String::new()
+        };
+        let row = [
+            csv_escape(&r.model),
+            endpoint_type.to_string(),
+            csv_escape(&r.provider),
+            r.sessions.to_string(),
+            r.turns.to_string(),
+            r.steps.to_string(),
+            r.tool_calls.to_string(),
+            r.prompt_tokens.to_string(),
+            r.uncached_prompt_tokens().to_string(),
+            r.cached_tokens.to_string(),
+            r.cache_write_tokens.to_string(),
+            r.completion_tokens.to_string(),
+            r.total_tokens().to_string(),
+            r.llm_ms.to_string(),
+            avg_tps,
+            m.pricing_source.label().to_string(),
+            in_rate,
+            out_rate,
+            cost,
+            first_utc,
+            last_utc,
+        ];
+        out.push_str(&row.join(","));
+        out.push('\n');
+    }
+    out
+}
+
+/// Formats a [`UsageStatsSummary`] as pretty-printed JSON including totals and per-model breakdowns.
+pub fn format_stats_json(summary: &UsageStatsSummary) -> anyhow::Result<String> {
+    let now = now_unix_secs();
+    let models: Vec<serde_json::Value> = summary
+        .models
+        .iter()
+        .map(|m| {
+            let r = &m.record;
+            json!({
+                "model": r.model,
+                "endpoint_type": if r.is_local { "local" } else { "api" },
+                "provider": r.provider,
+                "sessions": r.sessions,
+                "turns": r.turns,
+                "steps": r.steps,
+                "tool_calls": r.tool_calls,
+                "prompt_tokens": r.prompt_tokens,
+                "uncached_prompt_tokens": r.uncached_prompt_tokens(),
+                "cached_tokens": r.cached_tokens,
+                "cache_write_tokens": r.cache_write_tokens,
+                "completion_tokens": r.completion_tokens,
+                "total_tokens": r.total_tokens(),
+                "token_share": m.token_share,
+                "llm_ms": r.llm_ms,
+                "avg_tok_per_sec": r.avg_tokens_per_sec(),
+                "cache_hit_ratio": r.cache_hit_ratio(),
+                "pricing_source": m.pricing_source,
+                "pricing": m.pricing.map(|p| json!({
+                    "input_per_mtok_usd": p.input_per_mtok,
+                    "output_per_mtok_usd": p.output_per_mtok,
+                    "cache_read_per_mtok_usd": p.cache_read_per_mtok,
+                    "cache_write_per_mtok_usd": p.cache_write_per_mtok,
+                })),
+                "estimated_cost_usd": m.estimated_cost_usd,
+                "first_used_utc": (r.first_used_at > 0).then(|| format_unix_utc(r.first_used_at)),
+                "last_used_utc": (r.last_used_at > 0).then(|| format_unix_utc(r.last_used_at)),
+            })
+        })
+        .collect();
+    let payload = json!({
+        "exported_at_utc": format_unix_utc(now),
+        "totals": {
+            "models": summary.total_models,
+            "turns": summary.total_turns,
+            "steps": summary.total_steps,
+            "tool_calls": summary.total_tool_calls,
+            "prompt_tokens": summary.total_prompt_tokens,
+            "completion_tokens": summary.total_completion_tokens,
+            "cached_tokens": summary.total_cached_tokens,
+            "cache_write_tokens": summary.total_cache_write_tokens,
+            "total_tokens": summary.total_tokens,
+            "llm_ms": summary.total_llm_ms,
+            "cache_hit_ratio": summary.overall_cache_hit_ratio(),
+            "estimated_cost_usd": summary.has_any_priced_model.then_some(summary.total_cost_usd),
+            "api_cost_usd": summary.api_cost_usd,
+            "local_cost_usd": summary.local_cost_usd,
+        },
+        "models": models,
+    });
+    Ok(serde_json::to_string_pretty(&payload)?)
+}
+
+/// Writes exported stats to `dest` (creating parent directories if needed).
+pub fn write_stats_export(
+    summary: &UsageStatsSummary,
+    format: StatsExportFormat,
+    dest: &Path,
+) -> anyhow::Result<()> {
+    let body = match format {
+        StatsExportFormat::Csv => format_stats_csv(summary),
+        StatsExportFormat::Json => format_stats_json(summary)?,
+    };
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating export directory {}", parent.display()))?;
+    }
+    std::fs::write(dest, body).with_context(|| format!("writing {}", dest.display()))?;
+    Ok(())
+}
+
+/// Atomic filesystem store for [`UsageLedger`] located at `<chats_dir>/usage_stats.json`.
+#[derive(Debug, Clone)]
+pub struct UsageStore {
+    path: PathBuf,
+}
+
+impl UsageStore {
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn for_chat_store(store: &ChatStore) -> Self {
+        Self::at(store.root().join("usage_stats.json"))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Loads the existing ledger, returning an empty ledger when the file does not yet exist.
+    pub fn load(&self) -> anyhow::Result<UsageLedger> {
+        let gate = usage_write_gate(&self.path);
+        let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.load_unlocked()
+    }
+
+    /// Loads the ledger, performing a one-time best-effort backfill from existing chats in `store`
+    /// if `usage_stats.json` does not yet exist.
+    pub fn load_or_backfill(&self, store: &ChatStore) -> UsageLedger {
+        let gate = usage_write_gate(&self.path);
+        let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+        if self.path.exists()
+            && let Ok(ledger) = self.load_unlocked()
+        {
+            return ledger;
+        }
+        let backfilled = backfill_from_chat_store(store);
+        if !backfilled.models.is_empty() {
+            let _ = self.save_unlocked(&backfilled);
+        }
+        backfilled
+    }
+
+    /// Atomically loads, applies `delta`, and saves the updated ledger.
+    pub fn record(&self, delta: &UsageDelta) -> anyhow::Result<()> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let gate = usage_write_gate(&self.path);
+        let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ledger = self.load_unlocked().unwrap_or_default();
+        ledger.record(delta, now_unix_secs());
+        self.save_unlocked(&ledger)
+    }
+
+    fn load_unlocked(&self) -> anyhow::Result<UsageLedger> {
+        if !self.path.exists() {
+            return Ok(UsageLedger::default());
+        }
+        let raw = std::fs::read_to_string(&self.path)
+            .with_context(|| format!("reading {}", self.path.display()))?;
+        let ledger: UsageLedger = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing {}", self.path.display()))?;
+        Ok(ledger)
+    }
+
+    fn save_unlocked(&self, ledger: &UsageLedger) -> anyhow::Result<()> {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let payload = serde_json::to_string_pretty(ledger)?;
+        let tmp = self.path.with_extension(format!(
+            "json.tmp.{}.{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::write(&tmp, payload)?;
+        if let Err(err) = std::fs::rename(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+}
+
+fn usage_write_gate(path: &Path) -> Arc<Mutex<()>> {
+    static GATES: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map_mutex = GATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(path.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+/// Scans persisted chat JSON files once to seed initial stats for users upgrading from earlier
+/// versions before `usage_stats.json` existed.
+fn backfill_from_chat_store(store: &ChatStore) -> UsageLedger {
+    #[derive(Deserialize)]
+    struct MinimalChatUsage {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        created: u64,
+        #[serde(default)]
+        updated: u64,
+        #[serde(default)]
+        subagent: Option<crate::chat::SubagentMeta>,
+        #[serde(default)]
+        session_prompt_tokens: u64,
+        #[serde(default)]
+        session_completion_tokens: u64,
+        #[serde(default)]
+        session_cost_usd: f64,
+    }
+
+    let mut ledger = UsageLedger::default();
+    let Ok(project_dirs) = std::fs::read_dir(store.root()) else {
+        return ledger;
+    };
+    for proj in project_dirs.flatten() {
+        let proj_path = proj.path();
+        if !proj_path.is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&proj_path) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(chat) = serde_json::from_str::<MinimalChatUsage>(&raw) else {
+                continue;
+            };
+            let ts = if chat.updated > 0 {
+                chat.updated
+            } else {
+                chat.created
+            };
+            if let Some(sub) = chat.subagent {
+                let pt = sub.prompt_tokens.unwrap_or(0);
+                let ct = sub.completion_tokens.unwrap_or(0);
+                if pt > 0 || ct > 0 {
+                    let model = if sub.model.trim().is_empty() {
+                        LEGACY_UNKNOWN_MODEL.to_string()
+                    } else {
+                        sub.model
+                    };
+                    let is_local = estimate_model_pricing(&model, false).is_none();
+                    let delta = UsageDelta {
+                        chat_id: chat.id,
+                        model,
+                        endpoint_url: if is_local {
+                            "http://127.0.0.1/v1".into()
+                        } else {
+                            String::new()
+                        },
+                        turns: 1,
+                        steps: 1,
+                        tool_calls: 0,
+                        prompt_tokens: pt,
+                        completion_tokens: ct,
+                        cached_tokens: 0,
+                        cache_write_tokens: 0,
+                        llm_ms: sub.elapsed_ms.unwrap_or(0),
+                    };
+                    ledger.record(&delta, ts);
+                }
+            } else if chat.session_prompt_tokens > 0 || chat.session_completion_tokens > 0 {
+                let delta = UsageDelta {
+                    chat_id: chat.id,
+                    model: LEGACY_UNKNOWN_MODEL.to_string(),
+                    endpoint_url: if chat.session_cost_usd > 0.0 {
+                        String::new()
+                    } else {
+                        "http://127.0.0.1/v1".into()
+                    },
+                    turns: 1,
+                    steps: 1,
+                    tool_calls: 0,
+                    prompt_tokens: chat.session_prompt_tokens,
+                    completion_tokens: chat.session_completion_tokens,
+                    cached_tokens: 0,
+                    cache_write_tokens: 0,
+                    llm_ms: 0,
+                };
+                ledger.record(&delta, ts);
+            }
+        }
+    }
+    ledger
+}
+
+fn normalize_model_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "(unknown)".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn infer_provider_label(endpoint_url: &str, is_local: bool) -> String {
+    let trimmed = endpoint_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = after_scheme.split(['/', '?']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let lower = host_port.to_ascii_lowercase();
+    if lower.contains("anthropic.com") {
+        "anthropic".into()
+    } else if lower.contains("openai.com") {
+        "openai".into()
+    } else if lower.contains("openrouter.ai") {
+        "openrouter".into()
+    } else if lower.contains("generativelanguage.googleapis.com") {
+        "gemini".into()
+    } else if lower.contains("deepseek.com") {
+        "deepseek".into()
+    } else if lower.contains("groq.com") {
+        "groq".into()
+    } else if lower.contains("x.ai") {
+        "xai".into()
+    } else if lower.contains("mistral.ai") {
+        "mistral".into()
+    } else if lower.contains("together.xyz") {
+        "together".into()
+    } else if lower.contains("fireworks.ai") {
+        "fireworks".into()
+    } else if is_local {
+        format!("local ({host_port})")
+    } else {
+        host_port.to_string()
+    }
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn now_unix_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+/// Formats a Unix timestamp (seconds since 1970-01-01 UTC) as ISO-8601 `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn format_unix_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_store_persists_aggregates_and_computes_api_and_local_custom_costs() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-usage-stats-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let chat_store = ChatStore::at(&dir);
+        let store = UsageStore::for_chat_store(&chat_store);
+
+        store
+            .record(&UsageDelta {
+                chat_id: "c1".into(),
+                model: "claude-sonnet-4-5".into(),
+                endpoint_url: "https://api.anthropic.com/v1/messages".into(),
+                turns: 1,
+                steps: 3,
+                tool_calls: 2,
+                prompt_tokens: 100_000,
+                completion_tokens: 10_000,
+                cached_tokens: 60_000,
+                cache_write_tokens: 10_000,
+                llm_ms: 4_000,
+            })
+            .unwrap();
+        store
+            .record(&UsageDelta {
+                chat_id: "c1".into(),
+                model: "qwen3-coder:30b".into(),
+                endpoint_url: "http://127.0.0.1:8080/v1/chat/completions".into(),
+                turns: 2,
+                steps: 5,
+                tool_calls: 4,
+                prompt_tokens: 500_000,
+                completion_tokens: 50_000,
+                cached_tokens: 0,
+                cache_write_tokens: 0,
+                llm_ms: 10_000,
+            })
+            .unwrap();
+
+        let ledger = store.load().unwrap();
+        assert_eq!(ledger.models.len(), 2);
+
+        // Without custom pricing: local model is unpriced, API model uses built-in table.
+        let summary_default = UsageStatsSummary::build(&ledger, &BTreeMap::new());
+        assert_eq!(summary_default.total_models, 2);
+        assert_eq!(summary_default.total_tokens, 660_000);
+        assert_eq!(summary_default.models[0].record.model, "qwen3-coder:30b");
+        assert_eq!(summary_default.models[0].pricing_source, PricingSource::Unpriced);
+        assert!(summary_default.models[0].estimated_cost_usd.is_none());
+        assert_eq!(summary_default.unpriced_local_models, 1);
+        assert_eq!(summary_default.models[1].pricing_source, PricingSource::BuiltInApi);
+        assert!(summary_default.models[1].estimated_cost_usd.unwrap() > 0.0);
+        assert_eq!(summary_default.local_cost_usd, 0.0);
+
+        // With optional local custom cost (e.g. power usage estimate: $0.05 in / $0.20 out per 1M).
+        let mut custom = BTreeMap::new();
+        custom.insert(
+            "qwen3-coder:30b".into(),
+            CustomModelPricing {
+                input_per_mtok: 0.05,
+                output_per_mtok: 0.20,
+                cache_read_per_mtok: None,
+                cache_write_per_mtok: None,
+            },
+        );
+        let summary_custom = UsageStatsSummary::build(&ledger, &custom);
+        assert_eq!(summary_custom.unpriced_local_models, 0);
+        assert_eq!(summary_custom.models[0].pricing_source, PricingSource::Custom);
+        // 500k * 0.05 / 1M + 50k * 0.20 / 1M = 0.025 + 0.010 = $0.035
+        assert!((summary_custom.local_cost_usd - 0.035).abs() < 1e-9);
+        assert!((summary_custom.total_cost_usd - (summary_custom.api_cost_usd + 0.035)).abs() < 1e-9);
+
+        // CSV and JSON exports serialize cleanly.
+        let csv = format_stats_csv(&summary_custom);
+        assert!(csv.starts_with("model,endpoint_type,provider,"));
+        assert!(csv.contains("qwen3-coder:30b,local,"));
+        assert!(csv.contains("claude-sonnet-4-5,api,anthropic,"));
+
+        let json_str = format_stats_json(&summary_custom).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["totals"]["total_tokens"], 660_000);
+        assert_eq!(parsed["models"].as_array().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_custom_pricing_inputs_and_escapes_csv_fields() {
+        assert_eq!(parse_custom_pricing_input("").unwrap(), None);
+        assert_eq!(parse_custom_pricing_input("clear").unwrap(), None);
+        let flat = parse_custom_pricing_input("$0.12").unwrap().unwrap();
+        assert_eq!(flat.input_per_mtok, 0.12);
+        assert_eq!(flat.output_per_mtok, 0.12);
+        let pair = parse_custom_pricing_input("0.05 / 0.25").unwrap().unwrap();
+        assert_eq!(pair.input_per_mtok, 0.05);
+        assert_eq!(pair.output_per_mtok, 0.25);
+        assert!(parse_custom_pricing_input("-1.0").is_err());
+        assert!(parse_custom_pricing_input("1 2 3").is_err());
+
+        assert_eq!(csv_escape("simple"), "simple");
+        assert_eq!(csv_escape("a,b\"c"), "\"a,b\"\"c\"");
+    }
+}

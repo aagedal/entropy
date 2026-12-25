@@ -2134,6 +2134,15 @@ impl std::fmt::Debug for ProviderApiKeyPrompt {
     }
 }
 
+/// Inline custom-rate editor opened inside `Overlay::Stats` when the user presses `c`.
+#[derive(Debug, Clone)]
+pub struct StatsCostPrompt {
+    pub model: String,
+    pub is_local: bool,
+    pub input: String,
+    pub error: Option<String>,
+}
+
 /// Interactive modal overlays triggered by slash commands or hotkeys.
 #[derive(Debug, Clone)]
 pub enum Overlay {
@@ -2193,6 +2202,11 @@ pub enum Overlay {
     Context {
         breakdown: Box<ContextBreakdown>,
         scroll: usize,
+    },
+    Stats {
+        summary: Box<entropy::UsageStatsSummary>,
+        selected: usize,
+        cost_prompt: Option<StatsCostPrompt>,
     },
     Rewind {
         turns: Vec<RewindTurn>,
@@ -2954,6 +2968,105 @@ impl AppState {
     /// Invalidates cached finalized transcript lines and incrementally indexed tool metadata.
     pub fn invalidate_transcript_cache(&self) {
         self.transcript_cache.borrow_mut().invalidate();
+    }
+
+    /// Loads persisted per-model usage stats (backfilling historical chats once if needed) and
+    /// computes API + optional custom/local model costs against `self.config.model_pricing`.
+    pub fn build_usage_stats_summary(&self) -> entropy::UsageStatsSummary {
+        let usage_store = entropy::UsageStore::for_chat_store(&self.store);
+        let ledger = usage_store.load_or_backfill(&self.store);
+        entropy::UsageStatsSummary::build(&ledger, &self.config.model_pricing)
+    }
+
+    /// Opens the interactive `/stats` split-pane token usage & cost overlay.
+    pub fn open_stats_overlay(&mut self) {
+        let summary = self.build_usage_stats_summary();
+        self.overlay_scroll = 0;
+        self.overlay = Some(Overlay::Stats {
+            summary: Box::new(summary),
+            selected: 0,
+            cost_prompt: None,
+        });
+    }
+
+    /// Sets or clears an optional custom $/1M token rate for `model` and persists it to global
+    /// `~/.config/entropy/config.toml`.
+    pub fn set_custom_model_pricing(
+        &mut self,
+        model: &str,
+        rate: Option<entropy::CustomModelPricing>,
+    ) {
+        let key = model.trim().to_string();
+        if key.is_empty() {
+            return;
+        }
+        // Remove any case-variant duplicate before inserting/clearing.
+        let existing_keys: Vec<String> = self
+            .config
+            .model_pricing
+            .keys()
+            .filter(|k| k.trim().eq_ignore_ascii_case(&key))
+            .cloned()
+            .collect();
+        for k in &existing_keys {
+            self.config.model_pricing.remove(k);
+        }
+        if let Some(pricing) = rate {
+            self.config.model_pricing.insert(key.clone(), pricing);
+        }
+        if !cfg!(test)
+            && let Some(path) = EntropyConfig::global_path()
+        {
+            let _ = mutate_global_config_file(&path, |global| {
+                let stale: Vec<String> = global
+                    .model_pricing
+                    .keys()
+                    .filter(|k| k.trim().eq_ignore_ascii_case(&key))
+                    .cloned()
+                    .collect();
+                for k in stale {
+                    global.model_pricing.remove(&k);
+                }
+                if let Some(pricing) = rate {
+                    global.model_pricing.insert(key.clone(), pricing);
+                }
+            });
+        }
+    }
+
+    /// Exports cumulative per-model token stats to CSV or JSON in the workspace (or `explicit_path`).
+    pub fn export_usage_stats(
+        &self,
+        summary: &entropy::UsageStatsSummary,
+        format: entropy::StatsExportFormat,
+        explicit_path: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        let dest = if let Some(raw) = explicit_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let expanded = if let Some(rest) = raw.strip_prefix("~/")
+                && let Some(dirs) = directories::BaseDirs::new()
+            {
+                dirs.home_dir().join(rest)
+            } else {
+                PathBuf::from(raw)
+            };
+            if expanded.is_absolute() {
+                expanded
+            } else {
+                self.workspace_root.join(expanded)
+            }
+        } else {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let ts = entropy::format_unix_utc(stamp)
+                .replace([':', '-'], "")
+                .replace('T', "-");
+            self.workspace_root
+                .join(format!("entropy-stats-{ts}.{}", format.extension()))
+        };
+        entropy::write_stats_export(summary, format, &dest).map_err(|e| format!("{e:#}"))?;
+        Ok(dest)
     }
 
     /// Returns `true` when the last measured transcript column is wide enough for the 3D Braille

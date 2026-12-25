@@ -4902,3 +4902,111 @@ fn entropy_overlay_renders_3d_braille_and_paused_caption() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn stats_overlay_renders_overview_model_list_detail_and_cost_prompt() {
+    let root = std::env::temp_dir().join(format!(
+        "entropy-tui-stats-overlay-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let usage_store = entropy::UsageStore::for_chat_store(&store);
+    usage_store
+        .record(&entropy::UsageDelta {
+            chat_id: "c1".into(),
+            model: "qwen3-coder:30b".into(),
+            endpoint_url: "http://127.0.0.1:8080/v1/chat/completions".into(),
+            turns: 2,
+            steps: 5,
+            tool_calls: 3,
+            prompt_tokens: 300_000,
+            completion_tokens: 45_000,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            llm_ms: 9_000,
+        })
+        .unwrap();
+    usage_store
+        .record(&entropy::UsageDelta {
+            chat_id: "c2".into(),
+            model: "claude-sonnet-4-5".into(),
+            endpoint_url: "https://api.anthropic.com/v1/messages".into(),
+            turns: 1,
+            steps: 2,
+            tool_calls: 1,
+            prompt_tokens: 100_000,
+            completion_tokens: 15_000,
+            cached_tokens: 50_000,
+            cache_write_tokens: 10_000,
+            llm_ms: 3_000,
+        })
+        .unwrap();
+
+    let chat = Chat::new("p-stats");
+    let conn = Connection {
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        api_key: String::new(),
+        model: "qwen3-coder:30b".into(),
+        context_window: 65_536,
+        available_models: Vec::new(),
+        source_label: "local".into(),
+        profile: None,
+        provider: None,
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
+        first_step_effort: None,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        auto_detected: false,
+        startup_warning: None,
+    };
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    state.open_stats_overlay();
+
+    let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let screen = render_buf_text(term.backend().buffer());
+    assert!(
+        screen.contains("Token Stats")
+            && screen.contains("TOTAL USAGE")
+            && screen.contains("Models (2)")
+            && screen.contains("qwen3-coder:30b")
+            && screen.contains("claude-sonnet-4-5")
+            && screen.contains("Local")
+            && screen.contains("e export JSON")
+            && screen.contains("v export CSV"),
+        "expected split-pane Token Stats overlay:\n{screen}"
+    );
+
+    // Switch selection to API model (index 1) and verify right detail panel updates.
+    if let Some(Overlay::Stats { selected, .. }) = &mut state.overlay {
+        *selected = 1;
+    }
+    term.draw(|f| draw(f, &state)).unwrap();
+    let api_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        api_screen.contains("built-in API") && api_screen.contains("anthropic"),
+        "expected API pricing detail when claude-sonnet-4-5 is selected:\n{api_screen}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

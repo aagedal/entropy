@@ -43,6 +43,7 @@ pub mod skills;
 pub mod subagent;
 pub mod tools;
 pub mod update;
+pub mod usage_stats;
 pub mod wire;
 
 pub use agents::{
@@ -68,7 +69,8 @@ pub use checkpoint::{
     restore_git_tree_snapshot,
 };
 pub use config::{
-    CompactionConfig, CustomToolConfig, DEFAULT_MAX_CONVERSATION_WIDTH, EntropyConfig, LoadedConfig, McpOAuthConfig,
+    CompactionConfig, CustomModelPricing, CustomToolConfig, DEFAULT_MAX_CONVERSATION_WIDTH,
+    EntropyConfig, LoadedConfig, McpOAuthConfig,
     McpServerConfig, ModesConfig, OracleConfig, ProfileConfig, ProjectConfigSplit,
     ResolvedEndpointConfig, SubagentConfig, TrustedWorkspaceEntry, WORKSPACE_GENERAL_TRUST_DIGEST,
     WebSearchConfig, WebSearchProviderKind, WorkspaceTrustStatus, WorkspaceTrustStore,
@@ -207,6 +209,11 @@ pub use update::{
     parse_semver, parse_sha256sums, perform_update, perform_update_with_endpoints,
     perform_update_with_endpoints_and_progress, perform_update_with_progress,
     verify_executable_magic,
+};
+pub use usage_stats::{
+    ModelStatsView, ModelUsageRecord, PricingSource, StatsExportFormat, UsageDelta, UsageLedger,
+    UsageStatsSummary, UsageStore, format_stats_csv, format_stats_json, format_unix_utc,
+    lookup_custom_pricing, parse_custom_pricing_input, resolve_model_pricing, write_stats_export,
 };
 
 /// Synthetic approval tool name used exclusively for one-shot *"Retry outside sandbox"*

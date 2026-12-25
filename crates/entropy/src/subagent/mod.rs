@@ -831,6 +831,66 @@ async fn run_subagent_loop_with_capabilities_inner(
     endpoint: &ModelEndpoint,
     model_label: &str,
     req: &SubagentRequest,
+    parent_cancel: watch::Receiver<bool>,
+    subagent_cancel: watch::Receiver<bool>,
+    observer: Option<&dyn SubagentObserver>,
+    persistence: Option<&SubagentPersistence>,
+    sub_budget: SubagentBudget,
+    lsp: Option<Arc<LspManager>>,
+    caps: SubagentCapabilities,
+    sessions: Option<&SessionManager>,
+) -> (String, Option<TokenUsage>) {
+    let started = Instant::now();
+    let (summary, usage) = run_subagent_loop_with_capabilities_body(
+        project_name,
+        parent_chat_id,
+        folders,
+        endpoint,
+        model_label,
+        req,
+        parent_cancel,
+        subagent_cancel,
+        observer,
+        persistence,
+        sub_budget,
+        lsp,
+        caps,
+        sessions,
+    )
+    .await;
+    if let (Some(p), Some(u)) = (persistence, &usage) {
+        let model = if endpoint.model.trim().is_empty() {
+            model_label.to_string()
+        } else {
+            endpoint.model.clone()
+        };
+        let _ = crate::usage_stats::UsageStore::for_chat_store(&p.store).record(
+            &crate::usage_stats::UsageDelta {
+                chat_id: parent_chat_id.to_string(),
+                model,
+                endpoint_url: endpoint.completions_url.clone(),
+                turns: 1,
+                steps: 1,
+                tool_calls: 0,
+                prompt_tokens: u.prompt_tokens,
+                completion_tokens: u.completion_tokens,
+                cached_tokens: u.cached_tokens,
+                cache_write_tokens: u.cache_write_tokens,
+                llm_ms: started.elapsed().as_millis() as u64,
+            },
+        );
+    }
+    (summary, usage)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_subagent_loop_with_capabilities_body(
+    project_name: &str,
+    parent_chat_id: &str,
+    folders: &[WorkspaceFolder],
+    endpoint: &ModelEndpoint,
+    model_label: &str,
+    req: &SubagentRequest,
     mut parent_cancel: watch::Receiver<bool>,
     mut subagent_cancel: watch::Receiver<bool>,
     observer: Option<&dyn SubagentObserver>,
