@@ -610,7 +610,8 @@ pub async fn run_turn(
     steer_rx: mpsc::UnboundedReceiver<Value>,
     follow_up_rx: mpsc::UnboundedReceiver<Value>,
 ) -> anyhow::Result<()> {
-    Box::pin(run_turn_inner(
+    let bg_flusher = cfg.workspace.bg_git_flusher();
+    let result = Box::pin(run_turn_inner(
         sessions,
         sink,
         cfg,
@@ -619,7 +620,9 @@ pub async fn run_turn(
         steer_rx,
         follow_up_rx,
     ))
-    .await
+    .await;
+    bg_flusher.flush_finished().await;
+    result
 }
 
 /// Executes a synchronous Stage 2 compaction plan (with `PreCompact` hook, cancellation handling,
@@ -1898,7 +1901,7 @@ async fn run_turn_inner(
                         &post_active,
                         &tools,
                     ));
-                    let used_after = recovery
+                    let mut used_after = recovery
                         .last_reported_prompt_tokens
                         .map_or(post_est, |r| r.max(post_est));
                     let mut freed_note: Option<String> = None;
@@ -1920,12 +1923,13 @@ async fn run_turn_inner(
                                 &post_active,
                                 &tools,
                             ));
+                            used_after = post_est;
                             freed_note = Some(format!(
                                 "pruned {pruned} older tool output{}",
                                 if pruned == 1 { "" } else { "s" }
                             ));
                         }
-                        if post_est >= budget.compact_threshold() {
+                        if used_after >= budget.compact_threshold() {
                             let fixed_overhead =
                                 context::estimate_request_tokens(&system, &[], &tools);
                             let emergency_keep = (budget

@@ -145,19 +145,21 @@ impl StreamCursor {
         {
             return &final_text[self.sent_bytes..];
         }
+        // Stripped inline tags (e.g. `<think>...</think>` or `<tool_call>`) followed by a long
+        // body: check for the trailing streamed window BEFORE the head-prefix repetition-abort
+        // heuristic so unemitted trailing text is not dropped when `final_text` is shorter than
+        // `sent_bytes`.
+        if !self.tail.is_empty()
+            && let Some(pos) = final_text.rfind(&self.tail)
+        {
+            return &final_text[pos + self.tail.len()..];
+        }
         // Repetition-abort truncation: `final_text` is a shorter prefix of the already-streamed text.
         if final_text.len() < self.sent_bytes {
             let cmp_len = final_text.len().min(self.head_len);
             if cmp_len > 0 && final_text.as_bytes()[..cmp_len] == self.head[..cmp_len] {
                 return "";
             }
-        }
-        // Stripped leading prefix (e.g. `<think>...</think>`) followed by a long body: locate
-        // the trailing window in `final_text` and emit only what follows it.
-        if !self.tail.is_empty()
-            && let Some(pos) = final_text.rfind(&self.tail)
-        {
-            return &final_text[pos + self.tail.len()..];
         }
         unemitted_tail(&self.tail, final_text)
     }

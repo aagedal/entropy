@@ -3008,7 +3008,7 @@ impl AppState {
         } else {
             requested_sandbox
         };
-        if pending.cli_overrides.sandbox.is_some() || sandbox.is_enabled() {
+        if pending.cli_overrides.sandbox.is_some() {
             merged.sandbox = Some(sandbox.config_value().to_string());
         }
 
@@ -4054,7 +4054,7 @@ impl AppState {
         } else {
             requested_sandbox
         };
-        if self.cli_overrides.sandbox.is_some() || next_sandbox.is_enabled() {
+        if self.cli_overrides.sandbox.is_some() {
             new_config.sandbox = Some(next_sandbox.config_value().to_string());
         }
 
@@ -5472,15 +5472,14 @@ impl AppState {
             );
         } else {
             self.capabilities = self.build_capabilities;
-            let config_wants_minimal = self.minimal_context_user_override != Some(false)
-                && self
-                    .config
-                    .effective_minimal_context_for_active_profile(
-                        self.connection.profile.as_deref(),
-                    );
+            let config_wants_minimal = self
+                .config
+                .effective_minimal_context_for_active_profile(
+                    self.connection.profile.as_deref(),
+                );
             let restore_minimal = (self.was_minimal_before_plan
-                || self.cli_overrides.minimal_context
-                || config_wants_minimal)
+                || (self.minimal_context_user_override != Some(false)
+                    && (self.cli_overrides.minimal_context || config_wants_minimal)))
                 && self.capabilities.bash
                 && self.capabilities.edits;
             self.was_minimal_before_plan = false;

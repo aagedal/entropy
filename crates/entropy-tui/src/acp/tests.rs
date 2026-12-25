@@ -3317,3 +3317,76 @@ async fn acp_secondary_cwd_honors_explicit_cli_approvals_and_sandbox_overrides()
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn acp_sink_preserves_trailing_text_when_middle_tags_stripped_shorten_final_text() {
+    use entropy::{EventSink, HarnessEvent};
+
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-acp-sink-midstrip-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (closed_tx, _closed_rx) = watch::channel(false);
+    let (writer, _closed_rx2, writer_done) =
+        AsyncFrameWriter::spawn(Box::new(SharedBuffer(out_buf.clone())), 256, closed_tx);
+    let sessions = Arc::new(SessionManager::new());
+    let pending_reqs = Arc::new(Mutex::new(HashMap::new()));
+    let next_id = Arc::new(AtomicU64::new(1));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (acp_sink, flusher) = sink::AcpEventSink::new(
+        "s_mid".into(),
+        dir.clone(),
+        writer.clone(),
+        sessions,
+        pending_reqs,
+        next_id,
+        cancelled,
+    );
+
+    // Stream >64B intro, >1KB inline `<think>...</think>`, and >512B body (exceeding tail window).
+    let intro = "Introductory explanation exceeding sixty-four bytes so StreamCursor head matches.\n";
+    let stripped_middle = format!("<think>{}</think>", "reasoning ".repeat(150));
+    let body = "BodyPart-".repeat(70); // 630 bytes (> 512B tail window)
+    let streamed = format!("{intro}{stripped_middle}{body}");
+    acp_sink.emit(HarnessEvent::Delta {
+        chat: "s_mid".into(),
+        content: streamed.clone(),
+        reasoning: String::new(),
+    });
+    // Final normalized text strips `<think>...</think>` (so `final_text.len() < sent_bytes`) and
+    // includes an unemitted trailing suffix that must NOT be dropped.
+    let final_text = format!("{intro}{body}UNEMITTED_ANSWER_SUFFIX");
+    assert!(final_text.len() < streamed.len());
+    acp_sink.emit(HarnessEvent::Message {
+        chat: "s_mid".into(),
+        message: json!({
+            "role": "assistant",
+            "content": final_text
+        }),
+    });
+
+    drop(acp_sink);
+    let _ = flusher.await;
+    drop(writer);
+    let _ = writer_done.await;
+
+    let emitted = read_emitted_json(&out_buf);
+    let chunks: Vec<&str> = emitted
+        .iter()
+        .filter(|m| m.get("method").and_then(Value::as_str) == Some("session/update"))
+        .map(|m| &m["params"]["update"])
+        .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
+        .filter_map(|u| u["content"]["text"].as_str())
+        .collect();
+    assert_eq!(
+        chunks.last().copied(),
+        Some("UNEMITTED_ANSWER_SUFFIX"),
+        "expected unemitted trailing suffix to be preserved when middle tags are stripped: {chunks:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

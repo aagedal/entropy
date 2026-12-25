@@ -524,7 +524,37 @@ pub fn save_edited_skill_in(
             .zip(std::fs::canonicalize(old_dir).ok())
             .is_some_and(|(a, b)| a == b);
     if slug == old.name || same_dir {
+        if !old
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md"))
+        {
+            bail!(
+                "Refusing to overwrite non-SKILL.md path `{}`.",
+                old.path.display()
+            );
+        }
+        let project_anchor = validate_skill_base_dir(old_root, scope)?;
+        let canon_old_root = std::fs::canonicalize(old_root)
+            .with_context(|| format!("resolving {}", old_root.display()))?;
+        if let Some(canon_anchor) = project_anchor
+            && !canon_old_root.starts_with(&canon_anchor)
+        {
+            bail!(
+                "Skills directory `{}` escapes project root.",
+                old_root.display()
+            );
+        }
         reject_skill_symlink(old_dir)?;
+        let canon_old_dir = std::fs::canonicalize(old_dir)
+            .with_context(|| format!("resolving {}", old_dir.display()))?;
+        if !canon_old_dir.starts_with(&canon_old_root) {
+            bail!(
+                "Skill folder `{}` escapes skills directory.",
+                old_dir.display()
+            );
+        }
         reject_skill_symlink(&old.path)?;
         let content = render_skill_md(&slug, &desc, body);
         let seq = {
@@ -906,7 +936,7 @@ pub(crate) fn parse_yaml_frontmatter(raw: &str) -> ParsedFrontmatter {
         let mut rest_start = 0usize;
         let mut offset = 0usize;
         for line in after_open.split_inclusive('\n') {
-            if line.trim() == "---" {
+            if line.trim_end() == "---" {
                 fm_end = Some(offset);
                 rest_start = offset + line.len();
                 break;
@@ -1402,6 +1432,82 @@ mod tests {
         };
         delete_skill(&del_skill).expect("delete_skill must accept lowercase skill.md");
         assert!(!del_path.exists());
+
+        // Indented `---` inside a YAML block scalar must not prematurely close frontmatter.
+        let indented_fence_md = "\
+---
+description: >
+  Line one
+  ---
+  Line two
+name: block-fence-skill
+---
+Real skill instructions.
+";
+        let parsed = parse_yaml_frontmatter(indented_fence_md);
+        assert_eq!(parsed.name.as_deref(), Some("block-fence-skill"));
+        assert_eq!(parsed.description.as_deref(), Some("Line one --- Line two"));
+        assert_eq!(parsed.body.trim(), "Real skill instructions.");
+
+        // In-place edit must reject non-SKILL.md target paths.
+        let bogus_path = skills_dir.join("dir-slug").join("README.md");
+        std::fs::write(&bogus_path, "keep me").unwrap();
+        let bogus_skill = Skill {
+            name: "dir-slug".into(),
+            description: "Bogus".into(),
+            instructions: "Body.".into(),
+            scope: SkillScope::Project,
+            path: bogus_path.clone(),
+        };
+        assert!(
+            save_edited_skill_in(
+                Some(&bogus_skill),
+                &skills_dir,
+                SkillScope::Project,
+                "dir-slug",
+                "Updated",
+                "Overwrite attempt.",
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&bogus_path).unwrap(), "keep me");
+
+        #[cfg(unix)]
+        {
+            // In-place edit must reject symlinked ancestor directories (e.g. `.entropy -> /outside`).
+            let outside = base.join("outside-target");
+            let outside_skill_dir = outside.join("skills").join("escaped");
+            std::fs::create_dir_all(&outside_skill_dir).unwrap();
+            let outside_skill_md = outside_skill_dir.join("SKILL.md");
+            std::fs::write(&outside_skill_md, "untouched").unwrap();
+
+            let proj = base.join("symlink-proj");
+            std::fs::create_dir_all(&proj).unwrap();
+            std::os::unix::fs::symlink(&outside, proj.join(".entropy")).unwrap();
+
+            let escaped_skill = Skill {
+                name: "escaped".into(),
+                description: "Old".into(),
+                instructions: "Old".into(),
+                scope: SkillScope::Project,
+                path: proj.join(".entropy/skills/escaped/SKILL.md"),
+            };
+            assert!(
+                save_edited_skill_in(
+                    Some(&escaped_skill),
+                    &proj.join(".entropy/skills"),
+                    SkillScope::Project,
+                    "escaped",
+                    "New",
+                    "Should not write outside.",
+                )
+                .is_err()
+            );
+            assert_eq!(
+                std::fs::read_to_string(&outside_skill_md).unwrap(),
+                "untouched"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

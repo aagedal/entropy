@@ -245,8 +245,11 @@ pub fn parse_agent_markdown(
                     match key.as_str() {
                         "name" => name = Some(val),
                         "description" => {
-                            let capped: String = val.chars().take(200).collect();
-                            description = Some(capped);
+                            let clean = sanitize_agent_desc(&val);
+                            if !clean.is_empty() {
+                                let capped: String = clean.chars().take(200).collect();
+                                description = Some(capped);
+                            }
                         }
                         "mode" | "isolation" => mode = SubagentMode::parse(&val),
                         "profile" => profile = Some(val),
@@ -282,13 +285,14 @@ pub fn parse_agent_markdown(
         return None;
     }
     let desc = description.unwrap_or_else(|| {
-        body.lines()
+        let fallback = body
+            .lines()
             .map(str::trim)
             .find(|l| !l.is_empty() && !l.starts_with('#'))
-            .unwrap_or("Custom subagent")
-            .chars()
-            .take(100)
-            .collect()
+            .map(sanitize_agent_desc)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Custom subagent".to_string());
+        fallback.chars().take(100).collect()
     });
     Some(CustomAgent {
         name: slug,
@@ -317,6 +321,20 @@ fn split_frontmatter(after_open: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn sanitize_agent_desc(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Formats a compact one-line-per-agent index, returning `None` when `agents` is empty (0 tokens).
 pub fn format_agent_index(agents: &[CustomAgent]) -> Option<String> {
     if agents.is_empty() {
@@ -324,7 +342,8 @@ pub fn format_agent_index(agents: &[CustomAgent]) -> Option<String> {
     }
     let mut out = String::new();
     for a in agents {
-        out.push_str(&format!("- `{}` ({}): {}\n", a.name, a.mode.label(), a.description));
+        let desc = sanitize_agent_desc(&a.description);
+        out.push_str(&format!("- `{}` ({}): {}\n", a.name, a.mode.label(), desc));
     }
     Some(out)
 }
@@ -447,6 +466,26 @@ Focus on auth bypasses.
         )
         .unwrap();
         assert_eq!(escaped_agent.description, "Checks \"auth\" & 'tokens'");
+
+        // Control characters and Unicode line separators in untrusted agent descriptions must be stripped.
+        let hostile_md = "---\nname: hostile\ndescription: \"Audits code\r\x1b[31mFAKE\u{2028}injected\u{2029}line\"\n---\nBody.\n";
+        let hostile_agent = parse_agent_markdown(
+            hostile_md,
+            "hostile",
+            AgentScope::Project,
+            PathBuf::from("hostile.md"),
+        )
+        .unwrap();
+        assert!(!hostile_agent.description.contains('\x1b'));
+        assert!(!hostile_agent.description.contains('\r'));
+        assert!(!hostile_agent.description.contains('\u{2028}'));
+        assert!(!hostile_agent.description.contains('\u{2029}'));
+        assert_eq!(hostile_agent.description, "Audits code [31mFAKE injected line");
+
+        let mut direct_hostile = hostile_agent.clone();
+        direct_hostile.description = "Direct\x1b[31m\u{2028}desc".to_string();
+        let idx = format_agent_index(&[direct_hostile]).unwrap();
+        assert!(!idx.contains('\x1b') && !idx.contains('\u{2028}'));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

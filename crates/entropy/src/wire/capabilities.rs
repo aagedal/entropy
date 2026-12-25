@@ -133,6 +133,38 @@ fn local_slots_table() -> &'static Mutex<HashMap<String, (usize, Instant)>> {
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn local_props_probed_table() -> &'static Mutex<HashMap<String, ((), Instant)>> {
+    static TABLE: OnceLock<Mutex<HashMap<String, ((), Instant)>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn is_local_props_probed(url: &str) -> bool {
+    let Some(origin) = local_origin_key(url) else {
+        return false;
+    };
+    let mut table = local_props_probed_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    get_cached_ttl(&mut table, &origin, Instant::now(), CAPABILITY_CACHE_TTL).is_some()
+}
+
+fn mark_local_props_probed(url: &str) {
+    let Some(origin) = local_origin_key(url) else {
+        return;
+    };
+    let mut table = local_props_probed_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    insert_cached_ttl(
+        &mut table,
+        origin,
+        (),
+        Instant::now(),
+        CAPABILITY_CACHE_MAX_ENTRIES,
+        CAPABILITY_CACHE_TTL,
+    );
+}
+
 fn local_n_ctx_table() -> &'static Mutex<HashMap<String, (u64, Instant)>> {
     static TABLE: OnceLock<Mutex<HashMap<String, (u64, Instant)>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -361,8 +393,8 @@ pub async fn probe_local_total_slots(url: &str, api_key: &str) -> Option<usize> 
     if !is_local_url(url) {
         return None;
     }
-    if let Some(cached) = cached_local_total_slots(url) {
-        return Some(cached);
+    if is_local_props_probed(url) {
+        return cached_local_total_slots(url);
     }
     let origin = local_origin_key(url)?;
     let props_url = format!("{origin}/props");
@@ -375,12 +407,14 @@ pub async fn probe_local_total_slots(url: &str, api_key: &str) -> Option<usize> 
     }
     let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
-        return None;
+        mark_local_props_probed(url);
+        return cached_local_total_slots(url);
     }
     const MAX_PROPS_BYTES: usize = 256 * 1024;
     let body: Value = read_bounded_json_response(resp, MAX_PROPS_BYTES, Duration::from_millis(350))
         .await
         .ok()?;
+    mark_local_props_probed(url);
     if let Some(levels) = parse_llama_props_thinking_levels(&body) {
         record_local_thinking_levels(url, levels);
     }
@@ -391,9 +425,11 @@ pub async fn probe_local_total_slots(url: &str, api_key: &str) -> Option<usize> 
         .get("total_slots")
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
-        .filter(|&n| n > 0)?;
-    record_local_total_slots(url, slots);
-    Some(slots)
+        .filter(|&n| n > 0);
+    if let Some(s) = slots {
+        record_local_total_slots(url, s);
+    }
+    slots.or_else(|| cached_local_total_slots(url))
 }
 
 fn text_only_endpoints() -> &'static Mutex<HashMap<String, ((), Instant)>> {
@@ -456,6 +492,10 @@ pub fn clear_endpoint_capability_caches(url: &str) {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         table.remove(orig);
+        let mut probed_table = local_props_probed_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        probed_table.remove(orig);
         let mut n_ctx_table = local_n_ctx_table()
             .lock()
             .unwrap_or_else(|e| e.into_inner());

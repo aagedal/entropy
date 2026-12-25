@@ -244,7 +244,7 @@ pub trait CommandRunner: Send + Sync {
             match build_command_blocking(self, command) {
                 Ok(cmd) => {
                     let cmd_label = command.to_string();
-                    let mut cleanup_guard: Option<Box<dyn Send + 'static>> = None;
+                    let mut cleanup_guard = self.background_keepalive();
                     run_process_or_background(
                         cmd,
                         cmd_label,
@@ -276,6 +276,13 @@ pub trait CommandRunner: Send + Sync {
     /// Optional host-visible writable temporary directory permitted by this runner (used by
     /// [`PersistentShellRunner`] to persist session `cwd`/env cleanly inside OS sandboxes).
     fn writable_temp_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Optional keepalive guard moved into backgrounded child monitors so runner-owned resources
+    /// (such as a sandboxed session `$TMPDIR`) outlive the originating turn while a background
+    /// command is still running.
+    fn background_keepalive(&self) -> Option<Box<dyn Send + 'static>> {
         None
     }
 
@@ -2017,7 +2024,7 @@ impl CommandRunner for PersistentShellRunner {
                     let cmd_label = command.to_string();
                     return match cmd_res {
                         Ok(cmd) => {
-                            let mut cleanup_guard: Option<Box<dyn Send + 'static>> = None;
+                            let mut cleanup_guard = self.inner.background_keepalive();
                             run_process_or_background(
                                 cmd,
                                 cmd_label,
@@ -2045,8 +2052,9 @@ impl CommandRunner for PersistentShellRunner {
                 match cmd_res {
                     Ok(cmd) => {
                         let absorb_flag = guard.absorb_handle();
+                        let inner_keepalive = self.inner.background_keepalive();
                         let mut cleanup_guard: Option<Box<dyn Send + 'static>> =
-                            Some(Box::new(guard));
+                            Some(Box::new((guard, inner_keepalive)));
                         let res = run_process_or_background(
                             cmd,
                             cmd_label,
@@ -2097,6 +2105,10 @@ impl CommandRunner for PersistentShellRunner {
                 bg_manager,
             )
         }
+    }
+
+    fn background_keepalive(&self) -> Option<Box<dyn Send + 'static>> {
+        self.inner.background_keepalive()
     }
 
     fn build_command(&self, command: &str) -> Result<std::process::Command, String> {
@@ -2267,6 +2279,12 @@ impl BackgroundProcessManager {
             .get(id)
             .and_then(|e| e.state.lock().ok())
             .is_none_or(|g| g.exit_summary.is_some())
+    }
+
+    /// Returns a watch receiver that flips to `true` when background job `id` exits.
+    pub fn subscribe_exit(&self, id: &str) -> Option<watch::Receiver<bool>> {
+        let table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        table.entries.get(id).map(|e| e.exited_rx.clone())
     }
 
     /// Atomically reserves a slot for another concurrent background process and evicts oldest
@@ -2526,7 +2544,7 @@ impl BackgroundProcessManager {
             0,
             0,
             Instant::now(),
-            None,
+            runner.background_keepalive(),
         );
 
         tokio::time::sleep(BG_STARTUP_SETTLE).await;

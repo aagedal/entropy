@@ -1062,7 +1062,7 @@ async fn main() -> anyhow::Result<()> {
         .map(Into::into)
         .or_else(|| config.sandbox_mode())
         .unwrap_or(SandboxMode::Off);
-    if cli.sandbox.is_some() || sandbox.is_enabled() {
+    if cli.sandbox.is_some() {
         config.sandbox = Some(sandbox.config_value().to_string());
     }
 
@@ -2933,6 +2933,8 @@ fn flush_inline_messages<W: io::Write>(
             &leading_notices,
             state.show_thinking,
             state.expand_tools,
+            state.tool_visibility,
+            &state.tool_durations_ms,
             state.raw_mode,
             width,
         );

@@ -764,7 +764,10 @@ pub struct Workspace {
     background_processes: Arc<BackgroundProcessManager>,
     /// Pre-bash Git working-tree snapshots held for auto-backgrounded commands so `/undo` records
     /// their filesystem changes once the background command finishes or is stopped.
-    bg_git_snapshots: Mutex<HashMap<String, BgGitSnapshotEntry>>,
+    bg_git_snapshots: Arc<Mutex<HashMap<String, BgGitSnapshotEntry>>>,
+    /// Serializes background git snapshot flushes across exit watchers and explicit turn-end
+    /// flushes so `CheckpointRecorder::take_finish` never races an in-flight snapshot recording.
+    bg_git_flush_lock: Arc<tokio::sync::Mutex<()>>,
     /// Monotonic insertion sequence counter so `register_bg_git_snapshot` evicts the true oldest entry.
     bg_git_snapshot_seq: AtomicU64,
     /// Silent-output threshold before a foreground `bash` command without an explicit `timeout`
@@ -849,7 +852,8 @@ impl Workspace {
             lsp: None,
             read_tracker: Arc::new(FileReadTracker::new()),
             background_processes: Arc::new(BackgroundProcessManager::new()),
-            bg_git_snapshots: Mutex::new(HashMap::new()),
+            bg_git_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            bg_git_flush_lock: Arc::new(tokio::sync::Mutex::new(())),
             bg_git_snapshot_seq: AtomicU64::new(0),
             idle_background_timeout: Some(Duration::from_secs(DEFAULT_IDLE_BACKGROUND_SECS)),
             foreground_background_timeout: Some(Duration::from_secs(
@@ -4185,10 +4189,33 @@ impl Workspace {
                 current_bytes = current_bytes.saturating_sub(removed.snap.total_bytes());
             }
         }
-        map.insert(bg_id, BgGitSnapshotEntry { seq, snap, ckpt });
+        map.insert(bg_id.clone(), BgGitSnapshotEntry { seq, snap, ckpt });
+        drop(map);
+
+        if let Some(mut exit_rx) = self.background_processes.subscribe_exit(&bg_id)
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let bg_snapshots = Arc::clone(&self.bg_git_snapshots);
+            let flush_lock = Arc::clone(&self.bg_git_flush_lock);
+            let ws_root = self.main().to_path_buf();
+            tokio::spawn(async move {
+                if !*exit_rx.borrow() {
+                    let _ = exit_rx.wait_for(|&exited| exited).await;
+                }
+                let _guard = flush_lock.lock().await;
+                let entry = bg_snapshots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&bg_id);
+                if let Some(BgGitSnapshotEntry { snap, ckpt, .. }) = entry {
+                    record_git_bash_changes(&ws_root, snap, &ckpt).await;
+                }
+            });
+        }
     }
 
     async fn flush_bg_git_snapshot(&self, id: &str) {
+        let _guard = self.bg_git_flush_lock.lock().await;
         let entry = self
             .bg_git_snapshots
             .lock()
@@ -4199,7 +4226,32 @@ impl Workspace {
         }
     }
 
-    async fn flush_finished_bg_git_snapshots(&self) {
+    /// Flushes git `/undo` snapshots for any backgrounded `bash` commands that have exited,
+    /// awaiting any in-flight exit-watcher recording before returning.
+    pub async fn flush_finished_bg_git_snapshots(&self) {
+        self.bg_git_flusher().flush_finished().await;
+    }
+
+    pub(crate) fn bg_git_flusher(&self) -> BgGitSnapshotFlusher {
+        BgGitSnapshotFlusher {
+            ws_root: self.main().to_path_buf(),
+            background_processes: Arc::clone(&self.background_processes),
+            bg_git_snapshots: Arc::clone(&self.bg_git_snapshots),
+            bg_git_flush_lock: Arc::clone(&self.bg_git_flush_lock),
+        }
+    }
+}
+
+pub(crate) struct BgGitSnapshotFlusher {
+    ws_root: PathBuf,
+    background_processes: Arc<BackgroundProcessManager>,
+    bg_git_snapshots: Arc<Mutex<HashMap<String, BgGitSnapshotEntry>>>,
+    bg_git_flush_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl BgGitSnapshotFlusher {
+    pub(crate) async fn flush_finished(&self) {
+        let _guard = self.bg_git_flush_lock.lock().await;
         let ready: Vec<BgGitSnapshotEntry> = {
             let mut map = self
                 .bg_git_snapshots
@@ -4216,7 +4268,7 @@ impl Workspace {
                 .collect()
         };
         for BgGitSnapshotEntry { snap, ckpt, .. } in ready {
-            record_git_bash_changes(self.main(), snap, &ckpt).await;
+            record_git_bash_changes(&self.ws_root, snap, &ckpt).await;
         }
     }
 }
@@ -6194,6 +6246,90 @@ mod workspace_unit_tests {
         let oversized =
             read_bounded_child_stdout(spawn("printf 0123456789"), 4, Duration::from_secs(5)).await;
         assert!(oversized.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_bash_records_undo_checkpoint_on_exit_without_followup_bash_call() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-bg-ckpt-exit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&base)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        let target = base.join("tracked.txt");
+        std::fs::write(&target, "original\n").unwrap();
+        git(&["add", "tracked.txt"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let ckpt = Arc::new(CheckpointRecorder::new(0, "bg edit"));
+        let runner: Arc<dyn CommandRunner> = Arc::new(crate::LocalShellRunner::new(&base));
+        let ws = Workspace::new(
+            &[WorkspaceFolder {
+                path: base.clone(),
+                writable: true,
+            }],
+            Some(runner),
+            true,
+        )
+        .unwrap()
+        .with_checkpoint(Arc::clone(&ckpt));
+        let (_tx, rx) = watch::channel(false);
+
+        let res = ws
+            .run(
+                "bash",
+                &serde_json::json!({
+                    "command": "sleep 0.3 && printf 'mutated\\n' > tracked.txt",
+                    "background": true
+                })
+                .to_string(),
+                rx,
+            )
+            .await;
+        assert!(res.contains("bg_"), "expected background job id: {res}");
+
+        // Wait for the background job to finish WITHOUT issuing any follow-up `bash` tool call.
+        let mut exit_rx = ws
+            .background_processes
+            .subscribe_exit("bg_1")
+            .expect("bg_1 exit watch");
+        tokio::time::timeout(Duration::from_secs(5), exit_rx.wait_for(|&done| done))
+            .await
+            .expect("background job timed out")
+            .expect("exit watch closed");
+        assert!(ws.background_processes.is_finished("bg_1"));
+
+        // Flush finished background snapshots (as `run_turn` does before turn end).
+        ws.flush_finished_bg_git_snapshots().await;
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "mutated\n");
+
+        let finished = ckpt
+            .take_finish()
+            .expect("background bash edit must be recorded in checkpoint without follow-up bash call");
+        finished.restore().unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

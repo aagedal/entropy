@@ -3247,6 +3247,7 @@ pub fn render_message_for_scrollback(
     width: usize,
 ) -> Vec<Line<'static>> {
     let empty_completed = HashSet::new();
+    let empty_durations = HashMap::new();
     render_message_for_scrollback_with_completed(
         msg,
         call_meta,
@@ -3254,6 +3255,8 @@ pub fn render_message_for_scrollback(
         notices_before,
         show_thinking,
         expand_tools,
+        crate::state::ToolVisibility::ShowAll,
+        &empty_durations,
         raw_mode,
         width,
     )
@@ -3269,6 +3272,8 @@ pub fn render_message_for_scrollback_with_completed(
     notices_before: &[&NoticeEntry],
     show_thinking: bool,
     expand_tools: bool,
+    tool_visibility: crate::state::ToolVisibility,
+    tool_durations_ms: &HashMap<String, u64>,
     raw_mode: bool,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -3295,8 +3300,11 @@ pub fn render_message_for_scrollback_with_completed(
         }
     }
 
+    let effective_show_thinking =
+        show_thinking && tool_visibility != crate::state::ToolVisibility::Zen;
+
     if raw_mode {
-        push_raw_message_lines(&mut out, msg, call_meta, show_thinking, width);
+        push_raw_message_lines(&mut out, msg, call_meta, effective_show_thinking, width);
         return out;
     }
 
@@ -3329,7 +3337,7 @@ pub fn render_message_for_scrollback_with_completed(
             let reasoning = msg["reasoning"].as_str().unwrap_or("").trim();
             let content = msg["content"].as_str().unwrap_or("").trim();
             if !reasoning.is_empty() {
-                render_thinking(&mut out, reasoning, show_thinking, width, false);
+                render_thinking(&mut out, reasoning, effective_show_thinking, width, false);
             }
             if !content.is_empty() {
                 let body_w = width.saturating_sub(3).max(16);
@@ -3383,7 +3391,33 @@ pub fn render_message_for_scrollback_with_completed(
                 .map(|(n, a)| (n.as_str(), a.as_str()))
                 .unwrap_or(("tool", ""));
             let content = tool_display_text(msg);
-            render_tool_card(&mut out, name, args, &content, expand_tools, None, width);
+            match tool_visibility {
+                crate::state::ToolVisibility::HideAll | crate::state::ToolVisibility::Zen => {
+                    return out;
+                }
+                crate::state::ToolVisibility::HideSuccessful => {
+                    let t = content.trim();
+                    let is_err = t.starts_with("Error:")
+                        || t.starts_with("Not run:")
+                        || t.starts_with("The user declined")
+                        || t.starts_with("Skipped:")
+                        || (name == "bash" && is_bash_nonzero_exit(t));
+                    if !is_err {
+                        return out;
+                    }
+                }
+                crate::state::ToolVisibility::ShowAll => {}
+            }
+            let duration_ms = tool_durations_ms.get(call_id).copied();
+            render_tool_card(
+                &mut out,
+                name,
+                args,
+                &content,
+                expand_tools,
+                duration_ms,
+                width,
+            );
             out.push(Line::default());
         }
         _ => {}
