@@ -3349,11 +3349,13 @@ impl McpManager {
             return Ok(s.to_string());
         }
         let all = self.merged_resources();
-        let matches: Vec<&str> = all
+        let mut matches: Vec<&str> = all
             .iter()
             .filter(|r| r.uri == uri)
             .map(|r| r.server.as_str())
             .collect();
+        matches.sort_unstable();
+        matches.dedup();
         match matches.as_slice() {
             [only] => Ok((*only).to_string()),
             [] if self.server_configs.len() == 1 => {
@@ -3369,11 +3371,13 @@ impl McpManager {
             return Ok(s.to_string());
         }
         let all = self.merged_prompts();
-        let matches: Vec<&str> = all
+        let mut matches: Vec<&str> = all
             .iter()
             .filter(|p| p.name == name)
             .map(|p| p.server.as_str())
             .collect();
+        matches.sort_unstable();
+        matches.dedup();
         match matches.as_slice() {
             [only] => Ok((*only).to_string()),
             [] if self.server_configs.len() == 1 => {

@@ -552,8 +552,14 @@ fn split_shell_segments(cmd: &str) -> Vec<(Option<&'static str>, String)> {
                 i += 2;
             }
             b'|' => {
-                out.push((pending_op, std::mem::take(&mut cur)));
-                pending_op = Some("|");
+                // Keep POSIX noclobber overwrite (`>|`) and Zsh `>>|` attached to the current
+                // segment rather than splitting them as pipes.
+                if cur.ends_with('>') {
+                    cur.push('|');
+                } else {
+                    out.push((pending_op, std::mem::take(&mut cur)));
+                    pending_op = Some("|");
+                }
                 i += 1;
             }
             b';' | b'\n' => {
@@ -1049,6 +1055,8 @@ mod tests {
             "echo pwn >\"/etc/crontab\"",
             "echo pwn>/etc/crontab",
             "echo pwn >&/etc/crontab",
+            "echo pwn >| /etc/crontab",
+            "echo pwn >|/etc/crontab",
             "echo pwn >/etc/crontab 2>/dev/null",
         ] {
             let exp = explain_shell_command(redir);

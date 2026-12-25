@@ -203,40 +203,65 @@ pub fn parse_agent_markdown(
         .or_else(|| trimmed.strip_prefix("---\r\n"))
     {
         if let Some((fm, rest)) = split_frontmatter(after_open) {
-            for raw_line in fm.lines() {
+            let fm_lines: Vec<&str> = fm.lines().collect();
+            let mut i = 0usize;
+            while i < fm_lines.len() {
+                let raw_line = fm_lines[i];
                 if raw_line.starts_with([' ', '\t']) {
+                    i += 1;
                     continue;
                 }
                 let line = raw_line.trim();
                 if line.is_empty() || line.starts_with('#') {
+                    i += 1;
                     continue;
                 }
                 let Some((k, v)) = line.split_once(':') else {
+                    i += 1;
                     continue;
                 };
                 let key = k.trim().to_ascii_lowercase();
-                let val = strip_yaml_quotes(v.trim());
-                if val.is_empty() {
-                    continue;
-                }
-                match key.as_str() {
-                    "name" => name = Some(val.to_string()),
-                    "description" => {
-                        let capped: String = val.chars().take(200).collect();
-                        description = Some(capped);
-                    }
-                    "mode" | "isolation" => mode = SubagentMode::parse(val),
-                    "profile" => profile = Some(val.to_string()),
-                    "model" => model = Some(val.to_string()),
-                    "max_steps" | "max-steps" => {
-                        if let Ok(n) = val.parse::<usize>()
-                            && n >= 1
-                        {
-                            max_steps = Some(n.min(40));
+                let raw_val = v.trim();
+                let val = if matches!(raw_val, "|" | ">" | "|-" | ">-") {
+                    let mut block_parts = Vec::new();
+                    let mut j = i + 1;
+                    while j < fm_lines.len() {
+                        let next = fm_lines[j];
+                        if next.starts_with([' ', '\t']) {
+                            block_parts.push(next.trim());
+                            j += 1;
+                        } else if next.trim().is_empty() {
+                            j += 1;
+                        } else {
+                            break;
                         }
                     }
-                    _ => {}
+                    i = j.saturating_sub(1);
+                    block_parts.join(" ")
+                } else {
+                    crate::skills::unquote_yaml(raw_val)
+                };
+                if !val.is_empty() {
+                    match key.as_str() {
+                        "name" => name = Some(val),
+                        "description" => {
+                            let capped: String = val.chars().take(200).collect();
+                            description = Some(capped);
+                        }
+                        "mode" | "isolation" => mode = SubagentMode::parse(&val),
+                        "profile" => profile = Some(val),
+                        "model" => model = Some(val),
+                        "max_steps" | "max-steps" => {
+                            if let Ok(n) = val.parse::<usize>()
+                                && n >= 1
+                            {
+                                max_steps = Some(n.min(40));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
+                i += 1;
             }
             rest.trim()
         } else {
@@ -246,7 +271,13 @@ pub fn parse_agent_markdown(
         trimmed.trim()
     };
 
-    let slug = slugify(name.as_deref().unwrap_or(fallback_name));
+    let mut slug = slugify(fallback_name);
+    if let Some(raw_name) = name.as_deref() {
+        let s = slugify(raw_name);
+        if !s.is_empty() {
+            slug = s;
+        }
+    }
     if slug.is_empty() || body.is_empty() {
         return None;
     }
@@ -275,7 +306,7 @@ pub fn parse_agent_markdown(
 fn split_frontmatter(after_open: &str) -> Option<(&str, &str)> {
     let mut offset = 0usize;
     for line in after_open.split_inclusive('\n') {
-        let bare = line.trim_end_matches(['\r', '\n']).trim();
+        let bare = line.trim_end_matches(['\r', '\n']).trim_end();
         if bare == "---" {
             let fm = &after_open[..offset];
             let rest = &after_open[offset + line.len()..];
@@ -284,16 +315,6 @@ fn split_frontmatter(after_open: &str) -> Option<(&str, &str)> {
         offset += line.len();
     }
     None
-}
-
-fn strip_yaml_quotes(s: &str) -> &str {
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        &s[1..s.len() - 1]
-    } else {
-        s
-    }
 }
 
 /// Formats a compact one-line-per-agent index, returning `None` when `agents` is empty (0 tokens).
@@ -388,6 +409,44 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.name, "real-agent");
         assert!(parsed.model.is_none());
+
+        // Block scalars (`>` / `|`), indented `---` inside a block scalar, YAML escapes, and
+        // non-ASCII frontmatter `name` falling back to filename slug.
+        let block_md = "\
+---
+name: \"🔍\"
+description: >
+  Audits diffs and auth paths
+  ---
+  for security vulnerabilities.
+mode: \"verify\"
+---
+Focus on auth bypasses.
+";
+        let block_agent = parse_agent_markdown(
+            block_md,
+            "security-auditor",
+            AgentScope::Global,
+            PathBuf::from("security-auditor.md"),
+        )
+        .expect("block scalar agent should parse");
+        assert_eq!(block_agent.name, "security-auditor");
+        assert_eq!(
+            block_agent.description,
+            "Audits diffs and auth paths --- for security vulnerabilities."
+        );
+        assert_eq!(block_agent.mode, SubagentMode::Verify);
+        assert_eq!(block_agent.instructions, "Focus on auth bypasses.");
+
+        let escaped_md = "---\nname: esc\ndescription: \"Checks \\\"auth\\\" & 'tokens'\"\n---\nBody.\n";
+        let escaped_agent = parse_agent_markdown(
+            escaped_md,
+            "fallback",
+            AgentScope::Global,
+            PathBuf::from("fallback.md"),
+        )
+        .unwrap();
+        assert_eq!(escaped_agent.description, "Checks \"auth\" & 'tokens'");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

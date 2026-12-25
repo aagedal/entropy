@@ -3599,3 +3599,140 @@ min_p = 0.05
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn save_profile_cli_preserves_custom_wire_on_same_target_metadata_update() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-save-profile-wire-preserve-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+
+    // 1. Save an OpenAI profile with explicit `--wire openai-completions`.
+    save_profile_cli_to(
+        &cfg_path,
+        "oai-compat",
+        Some("openai"),
+        None,
+        Some(entropy::WireProtocol::OpenAiCompletions),
+        None,
+        None,
+        Some("gpt-4o"),
+        None,
+        None,
+        None,
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    let saved1 = EntropyConfig::load_file(&cfg_path).unwrap();
+    assert_eq!(
+        saved1.profiles.get("oai-compat").unwrap().wire,
+        Some(entropy::WireProtocol::OpenAiCompletions)
+    );
+
+    // 2. Updating model on the same target without re-passing `--wire` must preserve `wire`.
+    save_profile_cli_to(
+        &cfg_path,
+        "oai-compat",
+        Some("openai"),
+        None,
+        None,
+        None,
+        None,
+        Some("gpt-4o-mini"),
+        None,
+        None,
+        None,
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    let saved2 = EntropyConfig::load_file(&cfg_path).unwrap();
+    let prof2 = saved2.profiles.get("oai-compat").unwrap();
+    assert_eq!(prof2.model.as_deref(), Some("gpt-4o-mini"));
+    assert_eq!(
+        prof2.wire,
+        Some(entropy::WireProtocol::OpenAiCompletions),
+        "same-target metadata update must preserve existing custom wire override"
+    );
+
+    // 3. Changing target to a different provider without `--wire` still clears stale wire.
+    save_profile_cli_to(
+        &cfg_path,
+        "oai-compat",
+        Some("anthropic"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    let saved3 = EntropyConfig::load_file(&cfg_path).unwrap();
+    assert_eq!(saved3.profiles.get("oai-compat").unwrap().wire, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doctor_context_window_uses_connection_spec_without_leaking_top_level_local_context() {
+    let mut cfg = EntropyConfig {
+        base_url: Some("http://127.0.0.1:8080/v1".into()),
+        context_window: Some(16_384),
+        model: Some("tiny-local".into()),
+        ..Default::default()
+    };
+    cfg.profiles.insert(
+        "claude".into(),
+        entropy::ProfileConfig {
+            provider: Some("anthropic".into()),
+            model: Some("claude-sonnet-4-5".into()),
+            ..Default::default()
+        },
+    );
+
+    // Selecting `--profile claude` must not inherit top-level local `context_window = 16384`.
+    let spec_prof = ConnectionSpec::from_cli_and_config(
+        &cfg,
+        Some("claude".into()),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let ctx_prof = spec_prof
+        .context_window
+        .or_else(|| spec_prof.model.as_deref().and_then(entropy::infer_context_window))
+        .unwrap_or(connect::DEFAULT_CONTEXT_WINDOW);
+    assert_eq!(ctx_prof, 200_000);
+
+    // Selecting `--url https://api.openai.com/v1 --model gpt-5` must infer gpt-5's window.
+    let spec_url = ConnectionSpec::from_cli_and_config(
+        &cfg,
+        None,
+        None,
+        Some("https://api.openai.com/v1".into()),
+        None,
+        Some("gpt-5".into()),
+        None,
+        None,
+    );
+    let ctx_url = spec_url
+        .context_window
+        .or_else(|| spec_url.model.as_deref().and_then(entropy::infer_context_window))
+        .unwrap_or(connect::DEFAULT_CONTEXT_WINDOW);
+    assert!(
+        ctx_url >= 200_000,
+        "expected gpt-5 context window, got {ctx_url}"
+    );
+}

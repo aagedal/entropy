@@ -1020,12 +1020,17 @@ fn restore_git_tree_snapshot_with_current(
         }
     }
 
-    // If any `.gitignore` file was added, modified, or removed during the turn, remove newly added
-    // `.gitignore` files and restore pre-turn `.gitignore` entries from `tree_oid` FIRST, then
-    // exclude any remaining `to_remove` paths that were ignored under `tree_oid` so `/undo` never
-    // deletes pre-existing gitignored user files (e.g. `.env` un-ignored by a negation rule).
-    // Fail closed if removing/restoring `.gitignore` or querying `git check-ignore` fails so we
-    // never delete gitignored user files on an error/timeout.
+    // If any `.gitignore` file was added, modified, or removed during the turn:
+    // 1. Restore pre-turn `.gitignore` entries from `tree_oid` FIRST so pre-existing gitignored
+    //    directories (which may themselves contain nested `.gitignore` files) are recognized as
+    //    ignored again before removing anything.
+    // 2. Process `added_gitignores` shallowest-first, querying `git check-ignore --no-index` at
+    //    each depth so pre-existing gitignored nested `.gitignore` files are preserved while
+    //    genuinely turn-added `.gitignore` files are removed before checking deeper paths.
+    // 3. Exclude any remaining `to_remove` paths that are ignored under `tree_oid` so `/undo`
+    //    never deletes pre-existing gitignored user files.
+    // Fail closed if restoring `.gitignore`, removing a turn-added `.gitignore`, or querying
+    // `git check-ignore` fails so we never delete gitignored user files on an error/timeout.
     let mut added_gitignores: Vec<(String, PathBuf)> = Vec::new();
     let mut non_gitignore_to_remove: Vec<(String, PathBuf)> = Vec::with_capacity(to_remove.len());
     for entry in to_remove {
@@ -1037,98 +1042,131 @@ fn restore_git_tree_snapshot_with_current(
     }
     let mut to_remove = non_gitignore_to_remove;
 
-    for (_, path) in &added_gitignores {
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
-            #[cfg(windows)]
-            if meta.permissions().readonly() {
-                let mut perms = meta.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                perms.set_readonly(false);
-                let _ = std::fs::set_permissions(path, perms);
-            }
-            #[cfg(not(windows))]
-            let _ = meta;
-            if let Err(err) = std::fs::remove_file(path) {
-                if !to_remove.is_empty() {
-                    anyhow::bail!(
-                        "failed to remove added .gitignore {} before pruning new files: {err}",
-                        path.display()
-                    );
-                }
-            } else {
-                report.removed.push(path.clone());
-                let mut parent = path.parent();
-                while let Some(dir) = parent {
-                    if dir == repo_root || !dir.starts_with(repo_root) {
-                        break;
-                    }
-                    if std::fs::remove_dir(dir).is_err() {
-                        break;
-                    }
-                    parent = dir.parent();
-                }
-            }
-        }
-    }
-
     let gitignore_restore_rels: Vec<String> = to_restore_rel
         .iter()
         .filter(|rel| *rel == ".gitignore" || rel.ends_with("/.gitignore"))
         .cloned()
         .collect();
-    if !to_remove.is_empty() && (!gitignore_restore_rels.is_empty() || !added_gitignores.is_empty())
-    {
-        if !gitignore_restore_rels.is_empty() {
-            let mut gi_cmd = hardened_git_cmd_with_overrides(repo_root, &filter_args);
-            gi_cmd
-                .args([
-                    "-c",
-                    "core.autocrlf=false",
-                    "-c",
-                    "core.safecrlf=false",
-                    "checkout-index",
-                    "-f",
-                    "--stdin",
-                    "-z",
-                ])
-                .env("GIT_INDEX_FILE", tmp_index);
-            let gi_out = run_git_cmd_with_stdin_and_timeout(
-                &mut gi_cmd,
-                encode_nul_paths(&gitignore_restore_rels),
-                CHECKPOINT_GIT_TIMEOUT,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!("failed to restore .gitignore before pruning new files: {e}")
-            })?;
-            if !gi_out.status.success() {
-                anyhow::bail!(
-                    "git checkout-index (.gitignore) failed: {}",
-                    String::from_utf8_lossy(&gi_out.stderr).trim()
-                );
-            }
+    let check_ignore_rels = |rels: &[String]| -> anyhow::Result<BTreeSet<String>> {
+        if rels.is_empty() {
+            return Ok(BTreeSet::new());
         }
-
-        let rels: Vec<String> = to_remove.iter().map(|(rel, _)| rel.clone()).collect();
         let mut ci_cmd = hardened_git_cmd(repo_root);
         ci_cmd.args(["check-ignore", "--no-index", "--stdin", "-z"]);
         let ci_out = run_git_cmd_with_stdin_and_timeout(
             &mut ci_cmd,
-            encode_nul_paths(&rels),
+            encode_nul_paths(rels),
             CHECKPOINT_GIT_TIMEOUT,
         )
-        .map_err(|e| anyhow::anyhow!("failed to check ignored paths before pruning new files: {e}"))?;
+        .map_err(|e| {
+            anyhow::anyhow!("failed to check ignored paths before pruning new files: {e}")
+        })?;
         if !ci_out.status.success() && ci_out.status.code() != Some(1) {
             anyhow::bail!(
                 "git check-ignore failed during restore: {}",
                 String::from_utf8_lossy(&ci_out.stderr).trim()
             );
         }
-        let ignored_rels: BTreeSet<String> = ci_out
+        Ok(ci_out
             .stdout
             .split(|&b| b == 0)
             .filter(|s| !s.is_empty())
             .map(|s| String::from_utf8_lossy(s).replace('\\', "/"))
-            .collect();
+            .collect())
+    };
+
+    if !gitignore_restore_rels.is_empty() && (!to_remove.is_empty() || !added_gitignores.is_empty())
+    {
+        let mut gi_cmd = hardened_git_cmd_with_overrides(repo_root, &filter_args);
+        gi_cmd
+            .args([
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.safecrlf=false",
+                "checkout-index",
+                "-f",
+                "--stdin",
+                "-z",
+            ])
+            .env("GIT_INDEX_FILE", tmp_index);
+        let gi_out = run_git_cmd_with_stdin_and_timeout(
+            &mut gi_cmd,
+            encode_nul_paths(&gitignore_restore_rels),
+            CHECKPOINT_GIT_TIMEOUT,
+        )
+        .map_err(|e| {
+            anyhow::anyhow!("failed to restore .gitignore before pruning new files: {e}")
+        })?;
+        if !gi_out.status.success() {
+            anyhow::bail!(
+                "git checkout-index (.gitignore) failed: {}",
+                String::from_utf8_lossy(&gi_out.stderr).trim()
+            );
+        }
+    }
+
+    let mut removed_any_added_gitignore = false;
+    if !added_gitignores.is_empty() {
+        added_gitignores.sort_by_key(|(rel, _)| rel.matches('/').count());
+        let mut idx = 0usize;
+        while idx < added_gitignores.len() {
+            let depth = added_gitignores[idx].0.matches('/').count();
+            let mut end = idx + 1;
+            while end < added_gitignores.len()
+                && added_gitignores[end].0.matches('/').count() == depth
+            {
+                end += 1;
+            }
+            let level = &added_gitignores[idx..end];
+            let level_rels: Vec<String> = level.iter().map(|(rel, _)| rel.clone()).collect();
+            let ignored_gi = check_ignore_rels(&level_rels)?;
+            for (rel, path) in level {
+                if ignored_gi.contains(rel) {
+                    continue;
+                }
+                if let Ok(meta) = std::fs::symlink_metadata(path) {
+                    #[cfg(windows)]
+                    if meta.permissions().readonly() {
+                        let mut perms = meta.permissions();
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        perms.set_readonly(false);
+                        let _ = std::fs::set_permissions(path, perms);
+                    }
+                    #[cfg(not(windows))]
+                    let _ = meta;
+                    if let Err(err) = std::fs::remove_file(path) {
+                        if !to_remove.is_empty() || end < added_gitignores.len() {
+                            anyhow::bail!(
+                                "failed to remove added .gitignore {} before pruning new files: {err}",
+                                path.display()
+                            );
+                        }
+                    } else {
+                        removed_any_added_gitignore = true;
+                        report.removed.push(path.clone());
+                        let mut parent = path.parent();
+                        while let Some(dir) = parent {
+                            if dir == repo_root || !dir.starts_with(repo_root) {
+                                break;
+                            }
+                            if std::fs::remove_dir(dir).is_err() {
+                                break;
+                            }
+                            parent = dir.parent();
+                        }
+                    }
+                }
+            }
+            idx = end;
+        }
+    }
+
+    if !to_remove.is_empty()
+        && (!gitignore_restore_rels.is_empty() || removed_any_added_gitignore)
+    {
+        let rels: Vec<String> = to_remove.iter().map(|(rel, _)| rel.clone()).collect();
+        let ignored_rels = check_ignore_rels(&rels)?;
         if !ignored_rels.is_empty() {
             to_remove.retain(|(rel, _)| !ignored_rels.contains(rel));
         }
@@ -2738,6 +2776,28 @@ mod tests {
             std::fs::read_to_string(base.join("notes.local")).unwrap(),
             "v1\n",
             "pre-turn snapshot of edited gitignored file must survive .gitignore edits"
+        );
+
+        // Scenario 3: pre-existing gitignored directory contains a nested `.gitignore`, and a turn
+        // edits root `.gitignore` so the directory becomes un-ignored. Undo must preserve the
+        // pre-existing nested `.gitignore` even when no other files are in `to_remove`.
+        std::fs::write(base.join(".gitignore"), "*.env\n*.local\nlocal_vendor/\n").unwrap();
+        std::fs::create_dir_all(base.join("local_vendor")).unwrap();
+        std::fs::write(base.join("local_vendor/.gitignore"), "*.tmp\n").unwrap();
+        let baseline3 = capture_git_tree_snapshot(&base).expect("baseline3 tree");
+        std::fs::write(base.join(".gitignore"), "*.env\n*.local\n").unwrap();
+        let report3 = restore_git_tree_snapshot(&base, &baseline3).expect("restore3 should succeed");
+        assert_eq!(
+            std::fs::read_to_string(base.join("local_vendor/.gitignore")).unwrap(),
+            "*.tmp\n",
+            "pre-existing gitignored nested .gitignore must not be deleted on undo"
+        );
+        assert!(
+            !report3
+                .removed
+                .iter()
+                .any(|p| p.ends_with("local_vendor/.gitignore")),
+            "nested gitignored .gitignore must not be reported as removed"
         );
 
         let _ = std::fs::remove_dir_all(&base);

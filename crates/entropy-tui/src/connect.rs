@@ -131,33 +131,38 @@ impl ConnectionSpec {
                 .as_deref()
                 .map(models::normalize_base_url)
                 .is_some_and(|u| u == models::normalize_base_url(&base_url));
+            let configured_api_key_env = same_configured_host
+                .then(|| config.api_key_env.clone())
+                .flatten()
+                .filter(|s| !s.trim().is_empty());
             let preset_env = preset.and_then(|p| p.resolve_api_key_from_env());
-            let api_key_env = preset_env
-                .as_ref()
-                .map(|(env, _)| (*env).to_string())
-                .or_else(|| preset.and_then(|p| p.api_key_env.map(str::to_string)))
-                .or_else(|| {
-                    same_configured_host
-                        .then(|| config.api_key_env.clone())
-                        .flatten()
-                });
+            let api_key_env = configured_api_key_env
+                .clone()
+                .or_else(|| preset_env.as_ref().map(|(env, _)| (*env).to_string()))
+                .or_else(|| preset.and_then(|p| p.api_key_env.map(str::to_string)));
             let wire = WireProtocol::explicit_from_endpoint_url(&raw_url)
-                .or_else(|| preset.map(|p| p.wire))
-                .or_else(|| same_configured_host.then_some(config.wire).flatten());
-            let allow_openai_env = (preset.is_some_and(|p| p.id == "openai")
-                || is_openai_cloud_host(&base_url))
+                .or_else(|| same_configured_host.then_some(config.wire).flatten())
+                .or_else(|| preset.map(|p| p.wire));
+            let allow_openai_env = configured_api_key_env.is_none()
+                && (preset.is_some_and(|p| p.id == "openai")
+                    || is_openai_cloud_host(&base_url))
                 && !matches!(
                     wire,
                     Some(WireProtocol::AnthropicMessages | WireProtocol::GoogleGenAi)
                 );
             let api_key = cli_api_key
                 .filter(|s| !s.trim().is_empty())
-                .or_else(|| preset_env.map(|(_, val)| val))
                 .or_else(|| {
                     api_key_env
                         .as_deref()
                         .and_then(|env| std::env::var(env).ok())
                         .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    configured_api_key_env
+                        .is_none()
+                        .then(|| preset_env.map(|(_, val)| val))
+                        .flatten()
                 })
                 .or_else(|| {
                     same_configured_host
@@ -211,6 +216,7 @@ impl ConnectionSpec {
         let preset_from_url = url.as_deref().and_then(find_provider_by_url);
 
         let preset_env = preset_from_url.and_then(|p| p.resolve_api_key_from_env());
+        let has_resolved_api_key_env = resolved.api_key_env.is_some();
         let api_key_env = resolved
             .api_key_env
             .or_else(|| preset_env.as_ref().map(|(env, _)| (*env).to_string()))
@@ -228,7 +234,11 @@ impl ConnectionSpec {
                     .and_then(|env| std::env::var(env).ok())
                     .filter(|s| !s.trim().is_empty())
             })
-            .or_else(|| preset_env.map(|(_, val)| val))
+            .or_else(|| {
+                (!has_resolved_api_key_env)
+                    .then(|| preset_env.map(|(_, val)| val))
+                    .flatten()
+            })
             .or_else(|| {
                 // Only fall back to OPENAI_API_KEY for actual OpenAI cloud hosts so we never
                 // leak OPENAI_API_KEY to arbitrary custom URLs, LAN IPs, or local servers.
@@ -1654,5 +1664,96 @@ mod tests {
         ));
         assert!(other.cli_headers.is_empty());
         assert!(!other.request_overrides.headers.contains_key("X-Gateway-Auth"));
+    }
+
+    #[test]
+    fn custom_api_key_env_is_not_bypassed_by_preset_default_env_and_same_host_overrides_win() {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<String>,
+        }
+        impl EnvGuard {
+            fn set(key: &'static str, val: &str) -> Self {
+                let prev = std::env::var(key).ok();
+                // SAFETY: `BASETEN_API_KEY` is only touched by this test.
+                unsafe {
+                    std::env::set_var(key, val);
+                }
+                Self { key, prev }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: restores `BASETEN_API_KEY` to its prior value.
+                unsafe {
+                    if let Some(ref p) = self.prev {
+                        std::env::set_var(self.key, p);
+                    } else {
+                        std::env::remove_var(self.key);
+                    }
+                }
+            }
+        }
+
+        let _guard = EnvGuard::set("BASETEN_API_KEY", "sk-personal-baseten");
+
+        // 1. Non-`--url` profile targeting a built-in provider with a custom `api_key_env` must NOT
+        //    silently authenticate with the preset's default env var when the custom var is unset.
+        let mut cfg = EntropyConfig::default();
+        cfg.profiles.insert(
+            "work-baseten".into(),
+            entropy::ProfileConfig {
+                provider: Some("baseten".into()),
+                api_key_env: Some("ENTROPY_UNSET_WORK_BASETEN_KEY".into()),
+                ..Default::default()
+            },
+        );
+        let spec = ConnectionSpec::from_cli_and_config(
+            &cfg,
+            Some("work-baseten".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            spec.api_key_env.as_deref(),
+            Some("ENTROPY_UNSET_WORK_BASETEN_KEY")
+        );
+        assert!(
+            spec.api_key.is_none(),
+            "unset custom api_key_env must not fall back to preset default BASETEN_API_KEY: {:?}",
+            spec.api_key
+        );
+
+        // 2. `--url` matching `config.base_url` on a known provider host must prefer configured
+        //    `api_key_env` and `wire` over preset defaults and not fall back to preset env var.
+        let same_host_cfg = EntropyConfig {
+            base_url: Some("https://inference.baseten.co/v1".into()),
+            api_key_env: Some("ENTROPY_UNSET_WORK_BASETEN_KEY".into()),
+            wire: Some(WireProtocol::AnthropicMessages),
+            ..Default::default()
+        };
+        let url_spec = ConnectionSpec::from_cli_and_config(
+            &same_host_cfg,
+            None,
+            None,
+            Some("https://inference.baseten.co/v1".into()),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            url_spec.api_key_env.as_deref(),
+            Some("ENTROPY_UNSET_WORK_BASETEN_KEY")
+        );
+        assert_eq!(url_spec.wire, Some(WireProtocol::AnthropicMessages));
+        assert!(
+            url_spec.api_key.is_none(),
+            "same-host custom api_key_env must not fall back to preset default env key"
+        );
     }
 }

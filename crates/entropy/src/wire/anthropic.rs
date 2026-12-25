@@ -627,15 +627,27 @@ pub fn consume_anthropic_sse(
                         state.output_tokens = out;
                         updated = true;
                     }
-                    let base_opt = usage.get("input_tokens").and_then(Value::as_u64);
-                    let cache_read_opt = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
+                    let base_opt = usage
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .filter(|&n| n > 0);
+                    let cache_read_opt = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .filter(|&n| n > 0);
                     let cache_create_opt = usage
                         .get("cache_creation_input_tokens")
-                        .and_then(Value::as_u64);
+                        .and_then(Value::as_u64)
+                        .filter(|&n| n > 0);
                     if base_opt.is_some() || cache_read_opt.is_some() || cache_create_opt.is_some() {
-                        let base = base_opt.unwrap_or(state.base_input_tokens);
-                        let cache_read = cache_read_opt.unwrap_or(state.cached_tokens);
-                        let cache_create = cache_create_opt.unwrap_or(state.cache_write_tokens);
+                        let base = base_opt.map_or(state.base_input_tokens, |n| {
+                            n.max(state.base_input_tokens)
+                        });
+                        let cache_read = cache_read_opt
+                            .map_or(state.cached_tokens, |n| n.max(state.cached_tokens));
+                        let cache_create = cache_create_opt.map_or(state.cache_write_tokens, |n| {
+                            n.max(state.cache_write_tokens)
+                        });
                         let sum = base.saturating_add(cache_read).saturating_add(cache_create);
                         if sum > 0 {
                             state.base_input_tokens = base;

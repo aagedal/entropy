@@ -4805,3 +4805,46 @@ async fn relative_path_hint_respects_path_rules_and_tasks_empty_items_is_unsafe(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn glob_and_grep_error_on_nonexistent_path() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-tools-missing-path-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("hello.rs"), "fn main() {}\n").unwrap();
+
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        None,
+        false,
+    )
+    .unwrap();
+    let (_tx, cancel) = watch::channel(false);
+
+    let glob_out = ws
+        .run("glob", r#"{"pattern":"*.rs","path":"does_not_exist"}"#, cancel.clone())
+        .await;
+    assert!(
+        glob_out.starts_with("Error:") && glob_out.contains("does_not_exist"),
+        "expected error for nonexistent glob path, got: {glob_out}"
+    );
+
+    let grep_out = ws
+        .run("grep", r#"{"pattern":"main","path":"does_not_exist"}"#, cancel)
+        .await;
+    assert!(
+        grep_out.starts_with("Error:") && grep_out.contains("does_not_exist"),
+        "expected error for nonexistent grep path, got: {grep_out}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

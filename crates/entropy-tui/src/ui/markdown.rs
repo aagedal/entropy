@@ -823,7 +823,7 @@ pub(super) fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec
     let mut i = 0usize;
     let mut in_code = false;
     let mut in_bold = false;
-    let mut in_italic = false;
+    let mut italic_delim: Option<char> = None;
     let mut in_strike = false;
 
     let current_style = |in_code: bool, in_bold: bool, in_italic: bool, in_strike: bool| {
@@ -872,14 +872,14 @@ pub(super) fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec
             }
             if in_code {
                 if ticks == code_delim_len {
-                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
+                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, italic_delim.is_some(), in_strike));
                     in_code = false;
                     code_delim_len = 0;
                     i += ticks;
                     continue;
                 }
             } else if delim_index.has_closing_backticks(i) {
-                flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
+                flush(&mut spans, &mut buf, current_style(in_code, in_bold, italic_delim.is_some(), in_strike));
                 in_code = true;
                 code_delim_len = ticks;
                 i += ticks;
@@ -897,7 +897,7 @@ pub(super) fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec
                 && let Some((label, url, next_i)) =
                     try_parse_md_link(&chars, i, &mut no_link_paren_before)
             {
-                flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
+                flush(&mut spans, &mut buf, current_style(in_code, in_bold, italic_delim.is_some(), in_strike));
                 spans.push(Span::styled(
                     label,
                     Style::default()
@@ -913,13 +913,20 @@ pub(super) fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec
             // Bold `**...**` (require closing `**` when opening so `glob **/*.rs` stays literal).
             if ch == '*' && i + 1 < len && chars[i + 1] == '*' {
                 let start = i + 2;
-                let has_close = in_bold
-                    || (start < len
-                        && !chars[start].is_whitespace()
-                        && delim_index.segment_for(&mut seg_cursor, start).last_bold > start);
-                if has_close {
-                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
-                    in_bold = !in_bold;
+                let can_close = i > 0 && !chars[i - 1].is_whitespace();
+                if in_bold {
+                    if can_close {
+                        flush(&mut spans, &mut buf, current_style(in_code, in_bold, italic_delim.is_some(), in_strike));
+                        in_bold = false;
+                    } else {
+                        buf.push_str("**");
+                    }
+                } else if start < len
+                    && !chars[start].is_whitespace()
+                    && delim_index.segment_for(&mut seg_cursor, start).last_bold > start
+                {
+                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, italic_delim.is_some(), in_strike));
+                    in_bold = true;
                 } else {
                     buf.push_str("**");
                 }
@@ -929,33 +936,42 @@ pub(super) fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec
             // Strikethrough `~~...~~`
             if ch == '~' && i + 1 < len && chars[i + 1] == '~' {
                 let start = i + 2;
-                let has_close = in_strike
-                    || (start < len
-                        && !chars[start].is_whitespace()
-                        && delim_index.segment_for(&mut seg_cursor, start).last_strike > start);
-                if has_close {
-                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
-                    in_strike = !in_strike;
+                let can_close = i > 0 && !chars[i - 1].is_whitespace();
+                if in_strike {
+                    if can_close {
+                        flush(&mut spans, &mut buf, current_style(in_code, in_bold, italic_delim.is_some(), in_strike));
+                        in_strike = false;
+                    } else {
+                        buf.push_str("~~");
+                    }
+                } else if start < len
+                    && !chars[start].is_whitespace()
+                    && delim_index.segment_for(&mut seg_cursor, start).last_strike > start
+                {
+                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, italic_delim.is_some(), in_strike));
+                    in_strike = true;
                 } else {
                     buf.push_str("~~");
                 }
                 i += 2;
                 continue;
             }
-            // Italic `*...*` (branch on `in_italic` so the closing `*` properly closes!)
+            // Italic `*...*` (only close a matching `*` span on a non-whitespace-preceded `*`).
             if ch == '*' {
                 let start = i + 1;
-                if in_italic {
-                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
-                    in_italic = false;
+                let can_close = i > 0 && !chars[i - 1].is_whitespace();
+                if italic_delim == Some('*') && can_close {
+                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, true, in_strike));
+                    italic_delim = None;
                     i += 1;
                     continue;
-                } else if start < len
+                } else if italic_delim.is_none()
+                    && start < len
                     && !chars[start].is_whitespace()
                     && delim_index.segment_for(&mut seg_cursor, start).last_star > start
                 {
-                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
-                    in_italic = true;
+                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, false, in_strike));
+                    italic_delim = Some('*');
                     i += 1;
                     continue;
                 }
@@ -963,20 +979,21 @@ pub(super) fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec
             if ch == '_' {
                 let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
                 let next_alnum = i + 1 < len && chars[i + 1].is_alphanumeric();
+                let can_close = i > 0 && !chars[i - 1].is_whitespace();
                 let start = i + 1;
-                if in_italic && !next_alnum {
-                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
-                    in_italic = false;
+                if italic_delim == Some('_') && !next_alnum && can_close {
+                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, true, in_strike));
+                    italic_delim = None;
                     i += 1;
                     continue;
-                } else if !in_italic
+                } else if italic_delim.is_none()
                     && !prev_alnum
                     && start < len
                     && !chars[start].is_whitespace()
                     && delim_index.segment_for(&mut seg_cursor, start).last_under > start
                 {
-                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
-                    in_italic = true;
+                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, false, in_strike));
+                    italic_delim = Some('_');
                     i += 1;
                     continue;
                 }
@@ -985,7 +1002,7 @@ pub(super) fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec
         buf.push(ch);
         i += 1;
     }
-    flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
+    flush(&mut spans, &mut buf, current_style(in_code, in_bold, italic_delim.is_some(), in_strike));
     spans
 }
 

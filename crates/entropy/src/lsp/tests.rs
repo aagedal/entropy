@@ -444,6 +444,7 @@ fn lexical_normalize_and_cached_uri_keys_avoid_redundant_canonicalize() {
     let shared = LspShared {
         pending: std::sync::Mutex::new(HashMap::new()),
         diagnostics: std::sync::Mutex::new(HashMap::new()),
+        diag_revision: AtomicU64::new(0),
         diag_notify: Notify::new(),
         progress_notify: Notify::new(),
         dead_notify: Notify::new(),
@@ -1332,6 +1333,7 @@ fn diagnostics_and_uri_key_cache_are_cleanly_bounded() {
     let shared = LspShared {
         pending: std::sync::Mutex::new(HashMap::new()),
         diagnostics: std::sync::Mutex::new(HashMap::new()),
+        diag_revision: AtomicU64::new(0),
         diag_notify: Notify::new(),
         progress_notify: Notify::new(),
         dead_notify: Notify::new(),
@@ -2004,4 +2006,57 @@ async fn concurrent_dirty_buffer_guards_and_non_utf16_position_conversion_preser
     assert!(mgr.buffer_override(&canon_file).is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diagnostic_revision_stays_monotonic_across_cache_eviction() {
+    let shared = LspShared {
+        pending: std::sync::Mutex::new(HashMap::new()),
+        diagnostics: std::sync::Mutex::new(HashMap::new()),
+        diag_revision: AtomicU64::new(0),
+        diag_notify: Notify::new(),
+        progress_notify: Notify::new(),
+        dead_notify: Notify::new(),
+        alive: AtomicBool::new(true),
+        killed: AtomicBool::new(true),
+        spawned_at: std::time::Instant::now(),
+        active_progress: std::sync::Mutex::new(HashMap::new()),
+        position_encoding: AtomicU8::new(PositionEncoding::Utf16.to_u8()),
+        child: std::sync::Mutex::new(None),
+        child_pid: None,
+        canon_workspace_root: PathBuf::from("/tmp/ws"),
+        raw_workspace_root: None,
+        uri_key_cache: std::sync::Mutex::new(HashMap::new()),
+        stderr_tail: std::sync::Mutex::new(String::new()),
+    };
+
+    // Publish clean diagnostics for `target` twice so its recorded `prev_rev` is >= 2.
+    record_published_diagnostics(&shared, "/tmp/ws/target.rs".into(), vec![], vec![]);
+    record_published_diagnostics(&shared, "/tmp/ws/target.rs".into(), vec![], vec![]);
+    let prev_rev = shared
+        .diagnostics
+        .lock()
+        .unwrap()
+        .get("/tmp/ws/target.rs")
+        .unwrap()
+        .revision;
+    assert!(prev_rev >= 2);
+
+    // Trigger eviction by publishing enough other URIs (preferentially evicting empty entries).
+    for i in 0..=MAX_TRACKED_DIAGNOSTIC_URIS {
+        record_published_diagnostics(&shared, format!("/tmp/ws/other_{i}.rs"), vec![], vec![]);
+    }
+    // Now publish fresh diagnostics for `target`; its revision must be strictly greater than `prev_rev`.
+    record_published_diagnostics(&shared, "/tmp/ws/target.rs".into(), vec![], vec![]);
+    let after_rev = shared
+        .diagnostics
+        .lock()
+        .unwrap()
+        .get("/tmp/ws/target.rs")
+        .unwrap()
+        .revision;
+    assert!(
+        after_rev > prev_rev,
+        "diagnostic revision must stay strictly monotonic after cache eviction: after={after_rev}, prev={prev_rev}"
+    );
 }

@@ -277,10 +277,10 @@ pub fn build_gemini_request_for_model_and_window(
                     let sanitized = sanitize_gemini_schema(raw_params);
                     // Gemini `v1beta` `parameters` (OpenAPI 3.0 Schema) rejects any `OBJECT`
                     // schema with missing or empty `properties`, strips `oneOf`/`allOf`/`not`,
-                    // and restricts `enum` to `repeated string`. Omit `parameters` for
-                    // parameterless tools, and fall back to `parametersJsonSchema` whenever
-                    // raw or sanitized schemas need full JSON Schema semantics.
-                    if !is_empty_object_schema(&sanitized) {
+                    // and restricts `enum` to `repeated string`. Omit `parameters` only for
+                    // truly parameterless tools, and fall back to `parametersJsonSchema`
+                    // whenever raw or sanitized schemas need full JSON Schema semantics.
+                    if !is_parameterless_object_schema(raw_params) {
                         if has_empty_object_schema(&sanitized)
                             || needs_gemini_json_schema_fallback(raw_params)
                             || needs_gemini_json_schema_fallback(&sanitized)
@@ -404,6 +404,38 @@ fn push_or_merge_gemini_turn(contents: &mut Vec<Value>, role: &str, mut parts: V
         "role": role,
         "parts": parts,
     }));
+}
+
+fn is_parameterless_object_schema(schema: &Value) -> bool {
+    if !is_empty_object_schema(schema) {
+        return false;
+    }
+    let Some(map) = schema.as_object() else {
+        return false;
+    };
+    if map.contains_key("$ref") {
+        return false;
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if map
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+        {
+            return false;
+        }
+    }
+    if map
+        .get("patternProperties")
+        .and_then(Value::as_object)
+        .is_some_and(|obj| !obj.is_empty())
+    {
+        return false;
+    }
+    match map.get("additionalProperties") {
+        None | Some(Value::Bool(false)) => true,
+        Some(_) => false,
+    }
 }
 
 fn is_empty_object_schema(schema: &Value) -> bool {
@@ -665,6 +697,16 @@ fn sanitize_gemini_schema_inner<'a>(
                     k.clone(),
                     sanitize_gemini_schema_inner(v, defs, depth + 1, active_refs),
                 );
+            }
+            // Gemini `v1beta` OpenAPI Schema requires `type: "string"` whenever `enum` is present
+            // (e.g. typeless JSON Schema `{"const": "fast"}` or `{"enum": ["a", "b"]}`).
+            if !clean.contains_key("type")
+                && clean
+                    .get("enum")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Value::is_string))
+            {
+                clean.insert("type".into(), json!("string"));
             }
             Value::Object(clean)
         }

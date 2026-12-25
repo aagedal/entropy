@@ -3704,3 +3704,127 @@ fn stale_patch_applied_ignored_and_mcp_timeout_surfaces_statuses_and_notice() {
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn slash_suggest_cache_invalidates_on_same_count_profile_rename_and_reload() {
+    let mut state = test_state();
+    state.config.upsert_profile(
+        "local-a".into(),
+        entropy::ProfileConfig {
+            base_url: Some("http://127.0.0.1:8080/v1".into()),
+            ..Default::default()
+        },
+    );
+    state.config.upsert_profile(
+        "local-b".into(),
+        entropy::ProfileConfig {
+            base_url: Some("http://127.0.0.1:8081/v1".into()),
+            ..Default::default()
+        },
+    );
+
+    // Populate slash suggestion cache for `/provider `.
+    state.composer.text = "/provider ".into();
+    state.composer.cursor = state.composer.text.len();
+    let before: Vec<String> = state.with_slash_suggestions(|items| {
+        items.iter().map(|s| s.insert.clone()).collect()
+    });
+    assert!(before.iter().any(|c| c == "/provider local-b"));
+
+    // Rename `local-b` -> `local-c` in place (same profile count = 2).
+    state
+        .save_custom_endpoint_profile(
+            Some("local-b"),
+            "local-c".into(),
+            entropy::ProfileConfig {
+                base_url: Some("http://127.0.0.1:8082/v1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let after_rename: Vec<String> = state.with_slash_suggestions(|items| {
+        items.iter().map(|s| s.insert.clone()).collect()
+    });
+    assert!(
+        after_rename.iter().any(|c| c == "/provider local-c"),
+        "renamed profile must appear in /provider suggestions: {after_rename:?}"
+    );
+    assert!(
+        !after_rename.iter().any(|c| c == "/provider local-b"),
+        "old renamed profile must not remain in /provider suggestions: {after_rename:?}"
+    );
+
+    // Also verify config reload with same profile count invalidates cache.
+    let cfg_path = state.workspace_root.join("global-reload-test.toml");
+    std::fs::write(
+        &cfg_path,
+        "[profiles.local-a]\nbase_url = \"http://127.0.0.1:8080/v1\"\n\n[profiles.local-d]\nbase_url = \"http://127.0.0.1:8083/v1\"\n",
+    )
+    .unwrap();
+    state.reload_global_config_from(&cfg_path, None).unwrap();
+    let after_reload: Vec<String> = state.with_slash_suggestions(|items| {
+        items.iter().map(|s| s.insert.clone()).collect()
+    });
+    assert!(
+        after_reload.iter().any(|c| c == "/provider local-d"),
+        "reloaded profile must appear in /provider suggestions: {after_reload:?}"
+    );
+    assert!(
+        !after_reload.iter().any(|c| c == "/provider local-c"),
+        "removed profile must disappear after config reload: {after_reload:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn history_navigation_dismisses_at_suggestions_and_esc_recovery_skips_meta_parts() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut state = test_state();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // Record two history prompts where the more recent ends with an `@` mention (`@diff`).
+    state.composer.text = "first prompt".into();
+    state.composer.cursor = state.composer.text.len();
+    let _ = state.composer.take_and_record();
+    state.composer.text = "review @diff".into();
+    state.composer.cursor = state.composer.text.len();
+    let _ = state.composer.take_and_record();
+
+    // Press Up once -> recalls "review @diff" with `at_dismissed = true`.
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx);
+    assert_eq!(state.composer.text, "review @diff");
+    assert!(state.at_dismissed, "history recall must dismiss @ autosuggest");
+    assert!(
+        state.at_suggestions().is_empty(),
+        "recalled @mention prompt must not hijack Up/Down/Enter with @ suggestions"
+    );
+
+    // Pressing Up a second time continues browsing history to "first prompt".
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx);
+    assert_eq!(state.composer.text, "first prompt");
+
+    // Pressing Down returns to "review @diff" and keeps `at_dismissed = true`.
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    assert_eq!(state.composer.text, "review @diff");
+    assert!(state.at_dismissed);
+
+    // Esc-to-edit recovery must skip `entropy_meta` and `superviser_meta` text parts.
+    state.chat.messages.push(serde_json::json!({
+        "role": "user",
+        "content": [
+            { "type": "text", "text": "describe this screenshot" },
+            { "type": "text", "text": "[internal attachment metadata]", "entropy_meta": true },
+            { "type": "text", "text": "[internal superviser metadata]", "superviser_meta": true }
+        ]
+    }));
+    state.busy = true;
+    state.composer.clear();
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert_eq!(
+        state.composer.text, "describe this screenshot",
+        "Esc-to-edit recovery must not leak internal metadata parts into the composer"
+    );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

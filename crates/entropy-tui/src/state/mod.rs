@@ -3073,6 +3073,7 @@ impl AppState {
             );
         }
         self.config = merged;
+        self.slash_suggest_cache.borrow_mut().valid = false;
         let approvals_specified = pending.cli_overrides.approvals.is_some()
             || pending.project_config.approval_policy().is_some();
         self.approvals = approvals;
@@ -5234,6 +5235,7 @@ impl AppState {
             }
         }
         self.config.upsert_profile(name, profile);
+        self.slash_suggest_cache.borrow_mut().valid = false;
     }
 
     /// Removes `[profiles.<name>]` from `path` and updates `self.config`. Returns `Ok(false)` if
@@ -5252,6 +5254,7 @@ impl AppState {
             if self.connection.profile.as_deref() == Some(name) {
                 self.connection.profile = None;
             }
+            self.slash_suggest_cache.borrow_mut().valid = false;
         }
         Ok(removed)
     }
@@ -5264,8 +5267,11 @@ impl AppState {
             return self.delete_custom_endpoint_profile_from(&path, name);
         }
         let removed = self.config.remove_profile(name).is_some();
-        if removed && self.connection.profile.as_deref() == Some(name) {
-            self.connection.profile = None;
+        if removed {
+            if self.connection.profile.as_deref() == Some(name) {
+                self.connection.profile = None;
+            }
+            self.slash_suggest_cache.borrow_mut().valid = false;
         }
         Ok(removed)
     }

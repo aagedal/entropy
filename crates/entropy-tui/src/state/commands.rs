@@ -372,6 +372,7 @@ impl AppState {
             self.persistent_runner = None;
         }
         self.config = merged;
+        self.slash_suggest_cache.borrow_mut().valid = false;
         let was_trusted = self.is_workspace_trusted();
         self.pending_trust = match (&loaded.trust, loaded.project) {
             (
