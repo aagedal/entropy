@@ -279,14 +279,19 @@ fn build_transcript_segments(
     }
 
     // Build lookup of active whole-turn folds (only when the user has folded >= 1 turn),
-    // caching `foldable_turn_spans()` across 80ms ticks while `messages.len()` is unchanged.
+    // caching `foldable_turn_spans()` across 80ms ticks while its inputs are unchanged.
     let active_folds: HashMap<usize, (usize, usize, usize)> = if state.folded_turns.is_empty() {
         HashMap::new()
     } else {
-        let msg_len = state.chat.messages.len();
-        if cache.foldable_spans_msg_len != msg_len {
+        let spans_key = (
+            state.chat.messages.len(),
+            state.busy,
+            state.chat.clear_before_index,
+            state.chat.compaction.as_ref().map(|c| c.before_index),
+        );
+        if cache.foldable_spans_key != Some(spans_key) {
             cache.foldable_spans = state.foldable_turn_spans();
-            cache.foldable_spans_msg_len = msg_len;
+            cache.foldable_spans_key = Some(spans_key);
         }
         cache
             .foldable_spans

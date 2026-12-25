@@ -4202,6 +4202,23 @@ fn doctor_clear_tools_visibility_stash_sidebar_esc_to_edit_and_approval_explain(
             && !folded_screen.contains("alpha_unique_marker"),
         "expected folded turn summary preserving prompt & final reply:\n{folded_screen}"
     );
+    // Resuming the folded last turn (e.g. via `/continue`, which sets `state.busy = true` without
+    // changing `messages.len()`) must invalidate `foldable_spans` so the active turn unfolds.
+    state.busy = true;
+    term.draw(|f| draw(f, &state)).unwrap();
+    let resumed_busy_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        !resumed_busy_screen.contains("Folded 2 tool calls")
+            && resumed_busy_screen.contains("alpha_unique_marker"),
+        "expected resumed busy turn to unfold immediately without stale cache:\n{resumed_busy_screen}"
+    );
+    state.busy = false;
+    term.draw(|f| draw(f, &state)).unwrap();
+    let refolded_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        refolded_screen.contains("Folded 2 tool calls · 1 step"),
+        "expected turn to re-fold once idle again:\n{refolded_screen}"
+    );
     // Clicking the fold banner unfolds the turn again.
     let fold_row = state
         .transcript_hit_rows
