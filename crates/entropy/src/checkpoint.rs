@@ -455,9 +455,11 @@ fn hardened_git_cmd(repo_root: &Path) -> std::process::Command {
 
 const CHECKPOINT_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const GIT_FILTER_INSPECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const MAX_CHECKPOINT_GIT_STDOUT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Runs a synchronous git command with a hard wall-clock timeout, draining stdout and stderr
-/// concurrently so large outputs never deadlock and killing the child on timeout.
+/// concurrently so large outputs never deadlock, capping stdout to avoid OOM, and killing the
+/// child process group on timeout.
 fn run_git_cmd_with_timeout(
     cmd: &mut std::process::Command,
     timeout: std::time::Duration,
@@ -468,14 +470,18 @@ fn run_git_cmd_with_timeout(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
     let mut child = cmd.spawn()?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
     let out_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut s) = stdout {
-            let _ = s.read_to_end(&mut buf);
+        if let Some(s) = stdout {
+            let _ = s
+                .take(MAX_CHECKPOINT_GIT_STDOUT_BYTES + 1)
+                .read_to_end(&mut buf);
         }
         buf
     });
@@ -493,6 +499,7 @@ fn run_git_cmd_with_timeout(
             Some(status) => break status,
             None => {
                 if std::time::Instant::now() >= deadline {
+                    crate::tools::kill_process_group(Some(child.id()));
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = out_handle.join();
@@ -508,6 +515,15 @@ fn run_git_cmd_with_timeout(
     };
     let stdout_bytes = out_handle.join().unwrap_or_default();
     let stderr_bytes = err_handle.join().unwrap_or_default();
+    if (stdout_bytes.len() as u64) > MAX_CHECKPOINT_GIT_STDOUT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "git command stdout exceeded {} MiB limit",
+                MAX_CHECKPOINT_GIT_STDOUT_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
     Ok(std::process::Output {
         status,
         stdout: stdout_bytes,
@@ -516,8 +532,8 @@ fn run_git_cmd_with_timeout(
 }
 
 /// Runs a synchronous git command that consumes `stdin_bytes` with a hard wall-clock timeout,
-/// feeding stdin and draining stdout/stderr concurrently so large inputs or outputs never deadlock
-/// and killing the child on timeout.
+/// feeding stdin and draining stdout/stderr concurrently so large inputs or outputs never deadlock,
+/// capping stdout to avoid OOM, and killing the child process group on timeout.
 fn run_git_cmd_with_stdin_and_timeout(
     cmd: &mut std::process::Command,
     stdin_bytes: Vec<u8>,
@@ -529,6 +545,8 @@ fn run_git_cmd_with_stdin_and_timeout(
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
     let mut child = cmd.spawn()?;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
@@ -541,8 +559,10 @@ fn run_git_cmd_with_stdin_and_timeout(
     });
     let out_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut s) = stdout {
-            let _ = s.read_to_end(&mut buf);
+        if let Some(s) = stdout {
+            let _ = s
+                .take(MAX_CHECKPOINT_GIT_STDOUT_BYTES + 1)
+                .read_to_end(&mut buf);
         }
         buf
     });
@@ -560,6 +580,7 @@ fn run_git_cmd_with_stdin_and_timeout(
             Some(status) => break status,
             None => {
                 if std::time::Instant::now() >= deadline {
+                    crate::tools::kill_process_group(Some(child.id()));
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = in_handle.join();
@@ -577,6 +598,15 @@ fn run_git_cmd_with_stdin_and_timeout(
     let _ = in_handle.join();
     let stdout_bytes = out_handle.join().unwrap_or_default();
     let stderr_bytes = err_handle.join().unwrap_or_default();
+    if (stdout_bytes.len() as u64) > MAX_CHECKPOINT_GIT_STDOUT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "git command stdout exceeded {} MiB limit",
+                MAX_CHECKPOINT_GIT_STDOUT_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
     Ok(std::process::Output {
         status,
         stdout: stdout_bytes,

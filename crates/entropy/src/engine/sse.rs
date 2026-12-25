@@ -940,8 +940,12 @@ fn read_delta_with_state(
         {
             call.name.push_str(name);
         }
-        if let Some(arguments) = part["function"]["arguments"].as_str() {
-            call.arguments.push_str(arguments);
+        match &part["function"]["arguments"] {
+            Value::String(arguments) => call.arguments.push_str(arguments),
+            Value::Object(_) if call.arguments.trim().is_empty() => {
+                call.arguments = part["function"]["arguments"].to_string();
+            }
+            _ => {}
         }
     }
 }
@@ -1113,6 +1117,22 @@ mod tests {
             "Need to check how \"<think>\" and '<think>' are parsed."
         );
         assert_eq!(reply.content, "Fixed the parser.");
+    }
+
+    #[test]
+    fn openai_sse_tool_call_accepts_json_object_arguments() {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        let mut state = OpenAiStreamState::default();
+
+        let ev = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_obj","function":{"name":"read","arguments":{"path":"src/lib.rs"}}}]}}]}"#;
+        consume_sse_event_with_state(ev, &mut reply, &mut calls, &mut state).unwrap();
+
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_obj");
+        assert_eq!(calls[0].name, "read");
+        let parsed: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(parsed["path"], "src/lib.rs");
     }
 }
 

@@ -3189,7 +3189,7 @@ impl EntropyConfig {
     }
 
     /// Resolves the `[oracle]` advisor endpoint if configured, defaulting reasoning effort to
-    /// `High` when an oracle profile/model is specified without an explicit effort.
+    /// `High` when neither `[oracle]` nor its referenced profile specifies an explicit effort.
     pub fn resolve_oracle_endpoint(&self, parent: &ModelEndpoint) -> Option<ModelEndpoint> {
         if self.oracle.profile.is_none()
             && self.oracle.model.is_none()
@@ -3197,7 +3197,18 @@ impl EntropyConfig {
         {
             return None;
         }
-        let effort = self.oracle.reasoning_effort.or(Some(ReasoningEffort::High));
+        let profile_has_effort = self
+            .oracle
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .and_then(|n| self.profiles.get(n))
+            .is_some_and(|p| p.reasoning_effort.is_some());
+        let effort = self
+            .oracle
+            .reasoning_effort
+            .or_else(|| (!profile_has_effort).then_some(ReasoningEffort::High));
         self.resolve_profile_endpoint(
             self.oracle.profile.as_deref(),
             self.oracle.model.as_deref(),
@@ -3278,9 +3289,13 @@ fn finalize_resolved_endpoint(
                 parent.context_window
             }
         });
-    let reasoning_effort = resolved
-        .reasoning_effort
-        .unwrap_or(parent.reasoning_effort);
+    let reasoning_effort = resolved.reasoning_effort.unwrap_or_else(|| {
+        if different_endpoint {
+            ReasoningEffort::default()
+        } else {
+            parent.reasoning_effort
+        }
+    });
 
     ModelEndpoint {
         completions_url,
@@ -5420,5 +5435,50 @@ model = "qwen3"
         assert!(unknown.base_url.is_none());
         assert!(unknown.api_key.is_none());
         assert!(unknown.model.is_none());
+    }
+
+    #[test]
+    fn different_endpoint_does_not_inherit_parent_reasoning_effort_and_oracle_preserves_profile_effort() {
+        let mut parent = ModelEndpoint::new(
+            "https://api.openai.com/v1/responses",
+            "sk-openai",
+            "gpt-5.4",
+            400_000,
+        );
+        parent.reasoning_effort = ReasoningEffort::XHigh;
+
+        let cfg: EntropyConfig = toml::from_str(
+            r#"
+[profiles.fast_local]
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen3-8b"
+
+[profiles.deep_oracle]
+base_url = "https://api.openai.com/v1/responses"
+model = "gpt-5.4"
+reasoning_effort = "xhigh"
+
+[subagent]
+profile = "fast_local"
+
+[oracle]
+profile = "deep_oracle"
+"#,
+        )
+        .unwrap();
+
+        let sub = cfg.resolve_subagent_endpoint(&parent).unwrap();
+        assert_eq!(
+            sub.reasoning_effort,
+            ReasoningEffort::Auto,
+            "switching to a different endpoint must not inherit parent reasoning_effort"
+        );
+
+        let oracle = cfg.resolve_oracle_endpoint(&parent).unwrap();
+        assert_eq!(
+            oracle.reasoning_effort,
+            ReasoningEffort::XHigh,
+            "oracle must preserve explicit reasoning_effort configured on its profile"
+        );
     }
 }

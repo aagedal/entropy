@@ -2498,6 +2498,7 @@ fn provider_model_and_reasoning_changes_persist_across_sessions() {
     state.connection.base_url = "http://127.0.0.1:8787/v1".into();
     state.connection.model = "gemma-4-12b-it".into();
     state.connection.context_window = 131_072;
+    state.persist_provider_settings();
     state.persist_provider_settings_to(&cfg_path).unwrap();
     let after_preset = EntropyConfig::load_file(&cfg_path).unwrap();
     assert_eq!(after_preset.provider.as_deref(), Some("superviser"));
@@ -2517,6 +2518,7 @@ fn provider_model_and_reasoning_changes_persist_across_sessions() {
     state.connection.provider = Some("anthropic".into());
     state.connection.model = "claude-sonnet-4-6".into();
     state.connection.context_window = entropy::infer_context_window("claude-sonnet-4-6").unwrap();
+    state.persist_provider_settings();
     state.persist_provider_settings_to(&cfg_path).unwrap();
     let after_profile = EntropyConfig::load_file(&cfg_path).unwrap();
     assert_eq!(after_profile.profile.as_deref(), Some("claude"));
@@ -3958,6 +3960,29 @@ fn composer_horizontal_cursor_move_exits_history_mode_for_multiline_navigation()
         state.composer.cursor < before_up,
         "cursor should move up onto line2"
     );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn persist_model_settings_preserves_in_memory_global_credentials_during_cli_override() {
+    let mut state = test_state();
+    state.config.provider = Some("anthropic".into());
+    state.config.api_key = Some("sk-ant-saved-key".into());
+    state.config.model = Some("claude-sonnet-4-5".into());
+
+    // Simulate a one-off `--url http://localhost:11434/v1` override session switching models.
+    state.connection.base_url = "http://localhost:11434/v1".into();
+    state.connection.provider = Some("ollama".into());
+    state.connection.profile = None;
+    state.connection.model = "qwen3:8b".into();
+    state.connection.api_key.clear();
+
+    state.persist_model_settings();
+
+    assert_eq!(state.config.provider.as_deref(), Some("anthropic"));
+    assert_eq!(state.config.api_key.as_deref(), Some("sk-ant-saved-key"));
+    assert_eq!(state.config.model.as_deref(), Some("claude-sonnet-4-5"));
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

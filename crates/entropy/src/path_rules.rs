@@ -119,12 +119,11 @@ impl PathBoundaryRules {
         matching_rule_for_roots(path, roots, &self.hidden_paths).is_some()
     }
 
-    /// Returns `true` when `path` is a directory whose entire subtree is hidden by a directory-scoped
-    /// rule (trailing `/` or `/**`), so directory walkers can safely prune it without hiding
-    /// non-matching files inside a directory whose own name happens to match a file glob like `*.local`.
-    pub(crate) fn is_hidden_dir(&self, path: &Path, roots: &[PathBuf]) -> bool {
+    /// Returns the first directory-scoped `hidden_paths` rule (trailing `/` or `/**`) matching
+    /// `path` relative to any root in `roots`, ignoring file-only globs such as `*.local`.
+    pub(crate) fn matching_hidden_dir_rule(&self, path: &Path, roots: &[PathBuf]) -> Option<&str> {
         if self.hidden_paths.is_empty() {
-            return false;
+            return None;
         }
         for root in roots {
             if let Some(rel_posix) = strip_prefix_posix_fs(path, root) {
@@ -139,7 +138,7 @@ impl PathBoundaryRules {
                     let norm = norm_cow.as_ref();
                     if norm.ends_with('/') {
                         if path_matches_rule(&rel_posix, norm) {
-                            return true;
+                            return Some(rule.as_str());
                         }
                     } else if let Some(prefix) = norm.strip_suffix("/**") {
                         let rel_trimmed = rel_posix.trim_matches('/');
@@ -147,13 +146,20 @@ impl PathBoundaryRules {
                             && (glob_match_ci(prefix, rel_trimmed)
                                 || glob_match_ci(norm, rel_trimmed))
                         {
-                            return true;
+                            return Some(rule.as_str());
                         }
                     }
                 }
             }
         }
-        false
+        None
+    }
+
+    /// Returns `true` when `path` is a directory whose entire subtree is hidden by a directory-scoped
+    /// rule (trailing `/` or `/**`), so directory walkers can safely prune it without hiding
+    /// non-matching files inside a directory whose own name happens to match a file glob like `*.local`.
+    pub(crate) fn is_hidden_dir(&self, path: &Path, roots: &[PathBuf]) -> bool {
+        self.matching_hidden_dir_rule(path, roots).is_some()
     }
 }
 

@@ -1339,6 +1339,22 @@ pub(crate) fn extract_inline_command_substitutions(input: &str) -> Vec<String> {
             continue;
         }
         if in_double {
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                let start = i + 2;
+                match scan_dollar_brace_end(input, start, 0, true, Some(&mut out)) {
+                    ScanParenResult::Closed(end_j) => {
+                        i = end_j;
+                    }
+                    ScanParenResult::DepthExceeded | ScanParenResult::Unclosed => {
+                        let body = input[start..].trim();
+                        if !body.is_empty() {
+                            out.push(body.to_string());
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
             if b == b'"' {
                 in_double = false;
                 i += 1;
@@ -1348,6 +1364,22 @@ pub(crate) fn extract_inline_command_substitutions(input: &str) -> Vec<String> {
             if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
                 in_ansi_single = true;
                 i += 2;
+                continue;
+            }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                let start = i + 2;
+                match scan_dollar_brace_end(input, start, 0, false, Some(&mut out)) {
+                    ScanParenResult::Closed(end_j) => {
+                        i = end_j;
+                    }
+                    ScanParenResult::DepthExceeded | ScanParenResult::Unclosed => {
+                        let body = input[start..].trim();
+                        if !body.is_empty() {
+                            out.push(body.to_string());
+                        }
+                        break;
+                    }
+                }
                 continue;
             }
             if b == b'\'' {
@@ -2334,9 +2366,22 @@ fn segment_has_unquoted_glob(seg: &str) -> bool {
     let bytes = seg.as_bytes();
     let mut i = 0usize;
     let mut in_single = false;
+    let mut in_ansi_single = false;
+    let mut ansi_escaped = false;
     let mut in_double = false;
     while i < bytes.len() {
         let b = bytes[i];
+        if in_ansi_single {
+            if ansi_escaped {
+                ansi_escaped = false;
+            } else if b == b'\\' {
+                ansi_escaped = true;
+            } else if b == b'\'' {
+                in_ansi_single = false;
+            }
+            i += 1;
+            continue;
+        }
         if in_single {
             if b == b'\'' {
                 in_single = false;
@@ -2349,11 +2394,34 @@ fn segment_has_unquoted_glob(seg: &str) -> bool {
                 i += 2;
                 continue;
             }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                match scan_dollar_brace_end(seg, i + 2, 0, true, None) {
+                    ScanParenResult::Closed(end_j) => {
+                        i = end_j;
+                        continue;
+                    }
+                    ScanParenResult::Unclosed | ScanParenResult::DepthExceeded => return true,
+                }
+            }
             if b == b'"' {
                 in_double = false;
             }
             i += 1;
             continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            in_ansi_single = true;
+            i += 2;
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            match scan_dollar_brace_end(seg, i + 2, 0, false, None) {
+                ScanParenResult::Closed(end_j) => {
+                    i = end_j;
+                    continue;
+                }
+                ScanParenResult::Unclosed | ScanParenResult::DepthExceeded => return true,
+            }
         }
         match b {
             b'\\' if i + 1 < bytes.len() => i += 2,
@@ -2369,7 +2437,8 @@ fn segment_has_unquoted_glob(seg: &str) -> bool {
             _ => i += 1,
         }
     }
-    false
+    // Fail closed on unclosed quotes so malformed quoting cannot hide an unquoted glob.
+    in_single || in_ansi_single || in_double
 }
 
 fn contains_sql_phrase(lower: &str, phrase: &str) -> bool {
@@ -4893,10 +4962,49 @@ fn split_shell_segments_checked_for_platform(input: &str, windows_cmd: bool) -> 
     (out, depth_exceeded)
 }
 
+/// Returns `true` when the remainder of the shell token following `/` at `slash_idx` contains at
+/// least one literal non-`.`/non-`..`/non-glob path component (e.g. `${TMPDIR}/var`), rather than
+/// resolving to `/` / `/*` / `/./` when the variable is unset.
+fn has_literal_subpath_after_slash(seg: &str, slash_idx: usize, in_double: bool) -> bool {
+    let bytes = seg.as_bytes();
+    let mut k = slash_idx + 1;
+    let mut esc = false;
+    while k < bytes.len() {
+        let b = bytes[k];
+        if esc {
+            esc = false;
+            k += 1;
+            continue;
+        }
+        if b == b'\\' {
+            esc = true;
+            k += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                break;
+            }
+        } else if b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&' | b'<' | b'>') {
+            break;
+        }
+        k += 1;
+    }
+    let rest = &seg[slash_idx + 1..k];
+    rest.split('/').any(|comp| {
+        let c = comp.trim_matches(['"', '\'']);
+        !c.is_empty()
+            && c != "."
+            && c != ".."
+            && !c.starts_with(['*', '?', '['])
+            && !c.contains('$')
+    })
+}
+
 /// Returns a copy of `seg` with unquoted/double-quoted `${...}` parameter expansions excised when
 /// they do not start a path prefix like `${TMPDIR}/...`. Prevents unset parameter expansions
-/// (`r${x}m -rf /`, `su${x}do id`, `rm -${x}rf /`, `rm -rf /${x}`) from defeating hard-deny rules
-/// without flagging safe `${TMPDIR}/var` paths.
+/// (`r${x}m -rf /`, `su${x}do id`, `rm -${x}rf /`, `rm -rf /${x}`, `rm -rf ${x}/`) from defeating
+/// hard-deny rules without flagging safe `${TMPDIR}/var` paths.
 fn excise_non_path_param_expansions(seg: &str) -> Option<String> {
     if !seg.contains("${") {
         return None;
@@ -4906,6 +5014,8 @@ fn excise_non_path_param_expansions(seg: &str) -> Option<String> {
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
     let mut in_single = false;
+    let mut in_ansi_single = false;
+    let mut ansi_escaped = false;
     let mut in_double = false;
     let mut escaped = false;
     let mut changed = false;
@@ -4916,6 +5026,19 @@ fn excise_non_path_param_expansions(seg: &str) -> Option<String> {
             let ch = seg[i..].chars().next()?;
             out.push(ch);
             escaped = false;
+            i += ch.len_utf8();
+            continue;
+        }
+        if in_ansi_single {
+            let ch = seg[i..].chars().next()?;
+            out.push(ch);
+            if ansi_escaped {
+                ansi_escaped = false;
+            } else if b == b'\\' {
+                ansi_escaped = true;
+            } else if b == b'\'' {
+                in_ansi_single = false;
+            }
             i += ch.len_utf8();
             continue;
         }
@@ -4932,6 +5055,12 @@ fn excise_non_path_param_expansions(seg: &str) -> Option<String> {
             escaped = true;
             out.push('\\');
             i += 1;
+            continue;
+        }
+        if !in_double && b == b'$' && i + 1 < len && bytes[i + 1] == b'\'' {
+            in_ansi_single = true;
+            out.push_str("$'");
+            i += 2;
             continue;
         }
         if b == b'\'' && !in_double {
@@ -4958,8 +5087,10 @@ fn excise_non_path_param_expansions(seg: &str) -> Option<String> {
                     && i >= 1
                     && bytes[i - 1] == b'"'
                     && (i == 1 || bytes[i - 2].is_ascii_whitespace()));
-            let followed_by_slash = end_j < len && bytes[end_j] == b'/';
-            if !(at_token_start && followed_by_slash) {
+            let followed_by_safe_subpath = end_j < len
+                && bytes[end_j] == b'/'
+                && has_literal_subpath_after_slash(seg, end_j, in_double);
+            if !(at_token_start && followed_by_safe_subpath) {
                 changed = true;
                 i = end_j;
                 continue;
@@ -5024,7 +5155,7 @@ struct CaseFrame {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ScanParenResult {
+pub(crate) enum ScanParenResult {
     Closed(usize),
     Unclosed,
     DepthExceeded,
@@ -5281,7 +5412,7 @@ fn extract_unquoted_heredoc_substitutions(
 /// and returns the byte index immediately after the matching closing `}`. Handles nested `${...}`,
 /// `"..."`, `'...'`, `$'...'`, `$"..."`, backslash escapes, `$(...)`, and `` `...` `` so inner
 /// quotes cannot desynchronize outer double-quote tracking.
-fn scan_dollar_brace_end(
+pub(crate) fn scan_dollar_brace_end(
     input: &str,
     inner_start: usize,
     depth: usize,
@@ -7528,6 +7659,55 @@ fn xargs_command_start(orig_tokens: &[String]) -> Option<usize> {
     (idx < orig_tokens.len()).then_some(idx)
 }
 
+/// Extracts the starting path operands of a `find` command (defaulting to `["."]` when none are
+/// given before the first predicate/expression), handling GNU (`-H`, `-L`, `-P`, `-O*`, `-D <opt>`)
+/// and BSD/macOS (`-f <path>`, `-E`, `-X`, `-d`, `-s`, `-x`) leading options.
+fn find_starting_paths(orig_tokens: &[String]) -> Vec<&str> {
+    let mut paths = Vec::new();
+    let mut i = 1usize;
+    while i < orig_tokens.len() {
+        let tok = orig_tokens[i].as_str();
+        if matches!(tok, "-H" | "-L" | "-P" | "-E" | "-X" | "-d" | "-s" | "-x")
+            || tok.starts_with("-O")
+        {
+            i += 1;
+            continue;
+        }
+        if tok == "-D" {
+            i += 2;
+            continue;
+        }
+        if tok == "-f" {
+            if let Some(p) = orig_tokens.get(i + 1) {
+                paths.push(p.as_str());
+            }
+            i += 2;
+            continue;
+        }
+        if tok == "--" {
+            i += 1;
+            while i < orig_tokens.len() {
+                let p = orig_tokens[i].as_str();
+                if p.starts_with('-') || matches!(p, "(" | "!" | "," | ";") {
+                    break;
+                }
+                paths.push(p);
+                i += 1;
+            }
+            break;
+        }
+        if tok.starts_with('-') || matches!(tok, "(" | "!" | "," | ";") {
+            break;
+        }
+        paths.push(tok);
+        i += 1;
+    }
+    if paths.is_empty() {
+        paths.push(".");
+    }
+    paths
+}
+
 /// Extracts reconstructed inner command strings from `find ... -exec/-execdir/-ok/-okdir <cmd> ;/+`.
 fn find_exec_commands(orig_tokens: &[String], lower_tokens: &[String]) -> Vec<String> {
     let Some(first) = lower_tokens.first().map(String::as_str) else {
@@ -7696,9 +7876,34 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
             if tokens[1..].iter().any(|t| t == "-delete") {
                 return Some("destructive file deletion via `find -delete`");
             }
+            let find_roots = find_starting_paths(orig_tokens);
+            let find_targets_critical_or_workspace = find_roots
+                .iter()
+                .any(|p| is_critical_system_target(p) || is_workspace_wiping_rm_target(p));
             for inner in find_exec_commands(orig_tokens, &tokens) {
                 if let Some(reason) = match_builtin_dangerous_depth(&inner, depth + 1) {
                     return Some(reason);
+                }
+                if find_targets_critical_or_workspace {
+                    let inner_tokens = shell_split_unquote_for_deny(&inner);
+                    let inner_stripped = strip_env_and_wrappers(&inner_tokens);
+                    if let Some(inner_first) = inner_stripped.first() {
+                        let inner_base =
+                            normalize_cmd_basename(&inner_first.to_ascii_lowercase());
+                        if inner_base == "rm"
+                            && inner_stripped[1..].iter().any(|orig_t| {
+                                let t = orig_t.to_ascii_lowercase();
+                                (t.starts_with("--")
+                                    && t.len() >= 3
+                                    && "--recursive".starts_with(&t))
+                                    || (t.starts_with('-')
+                                        && !t.starts_with("--")
+                                        && t[1..].contains('r'))
+                            })
+                        {
+                            return Some("destructive recursive delete via `find -exec rm -r`");
+                        }
+                    }
                 }
             }
         }
@@ -11923,5 +12128,69 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ansi_c_quotes_dollar_brace_empty_root_and_find_exec_rm_cannot_bypass_guards() {
+        let rules = ApprovalRules::default();
+
+        // 1. ANSI-C `$'\''` must not desync `excise_non_path_param_expansions`.
+        for cmd in [
+            "FOO=$'\\'' su${x}do id",
+            "FOO=$'\\'' r${x}m -rf /",
+        ] {
+            assert!(
+                rules.check_denied_command(cmd).is_some(),
+                "expected hard-deny for `{cmd}`"
+            );
+        }
+
+        // 2. `${x}/`, `"${x}/*"`, and `${x}/./` must be excised and denied, while `${TMPDIR}/var` remains allowed.
+        for cmd in [
+            "rm -rf ${x}/",
+            "rm -rf \"${x}/*\"",
+            "rm -rf ${x}/./",
+        ] {
+            assert!(
+                rules.check_denied_command(cmd).is_some(),
+                "expected hard-deny for `{cmd}`"
+            );
+        }
+        assert!(
+            rules.check_denied_command("rm -rf ${TMPDIR}/build-cache").is_none(),
+            "safe `${{TMPDIR}}/build-cache` should not be hard-denied"
+        );
+
+        // 3. `segment_has_unquoted_glob` must not desync on `$'\''` or `"${x:-"'"}"`.
+        assert!(segment_has_unquoted_glob("FOO=$'\\'' cat .en*"));
+        assert!(segment_has_unquoted_glob("FOO=\"${x:-\"'\"}\" cat .en*"));
+        assert!(!segment_has_unquoted_glob("FOO=$'\\'' cat '.en*'"));
+
+        // 4. `find <critical-or-workspace> -exec rm -rf {} +` must be hard-denied, while targeted subdirs stay allowed.
+        for cmd in [
+            "find / -exec rm -rf {} +",
+            "find ~ -exec rm -rf {} \\;",
+            "find . -exec rm -rf {} +",
+            "find -exec rm -rf {} +",
+            "find -H / -exec env rm -rf {} +",
+        ] {
+            assert!(
+                rules.check_denied_command(cmd).is_some(),
+                "expected hard-deny for `{cmd}`"
+            );
+        }
+        assert!(
+            rules
+                .check_denied_command("find /tmp/my-build -name '*.o' -exec rm -rf {} +")
+                .is_none(),
+            "scoped `find /tmp/my-build ... -exec rm -rf` should not be hard-denied"
+        );
+
+        // 5. `extract_inline_command_substitutions` must not desync on double-quoted `${...}`.
+        let subs = extract_inline_command_substitutions("echo \"${x:-\"'\"}\" $(rm -rf /tmp/foo)");
+        assert!(
+            subs.iter().any(|s| s.contains("rm -rf /tmp/foo")),
+            "expected command substitution after double-quoted `${{...}}`, got {subs:?}"
+        );
     }
 }

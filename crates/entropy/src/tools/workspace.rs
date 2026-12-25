@@ -554,6 +554,14 @@ impl PathResolver {
         self.path_rules.is_hidden_for_paths(path, &roots)
     }
 
+    fn is_hidden_dir(&self, path: &Path) -> bool {
+        if self.path_rules.hidden_paths.is_empty() {
+            return false;
+        }
+        let roots = self.roots();
+        self.path_rules.is_hidden_dir(path, &roots)
+    }
+
     fn is_hidden_lsp_path(&self, path: &Path) -> bool {
         if self.path_rules.hidden_paths.is_empty() {
             return false;
@@ -566,6 +574,14 @@ impl PathResolver {
         let lexical = crate::path_rules::lexical_normalize(&full);
         if self.is_hidden(&lexical) {
             return true;
+        }
+        if !self.folders.is_empty()
+            && self
+                .folders
+                .iter()
+                .all(|f| crate::lsp::is_foreign_unc_path(&full, &f.path))
+        {
+            return false;
         }
         real_path(&full).is_some_and(|real| self.is_hidden(&real))
     }
@@ -696,11 +712,24 @@ impl PathResolver {
         if !self.path_rules.is_empty() {
             let roots = self.roots();
             let lexical = crate::path_rules::lexical_normalize(&joined);
-            if let Some(rule) = self
-                .path_rules
-                .matching_hidden_rule(&real, &roots)
-                .or_else(|| self.path_rules.matching_hidden_rule(&lexical, &roots))
-            {
+            let hidden_rule = if access == Access::Read && real.is_dir() {
+                let joined_is_symlink = std::fs::symlink_metadata(&joined)
+                    .is_ok_and(|m| m.file_type().is_symlink());
+                self.path_rules
+                    .matching_hidden_dir_rule(&real, &roots)
+                    .or_else(|| {
+                        if joined_is_symlink {
+                            self.path_rules.matching_hidden_rule(&lexical, &roots)
+                        } else {
+                            self.path_rules.matching_hidden_dir_rule(&lexical, &roots)
+                        }
+                    })
+            } else {
+                self.path_rules
+                    .matching_hidden_rule(&real, &roots)
+                    .or_else(|| self.path_rules.matching_hidden_rule(&lexical, &roots))
+            };
+            if let Some(rule) = hidden_rule {
                 return Err(format!(
                     "{} matches hidden path rule `{rule}` (no read/write)",
                     self.show(&real)
@@ -3005,6 +3034,9 @@ impl Workspace {
                     .await?
                 {
                     Some(ws_edit) => {
+                        // Drop the pre-edit host buffer override before applying edits so
+                        // post-edit diagnostics inspect the updated file rather than stale text.
+                        drop(_dirty_lsp_guard);
                         let label = format!(
                             "Renamed symbol at {shown}:{resolved_line}:{resolved_col} to `{new_name}`"
                         );
@@ -3083,6 +3115,9 @@ impl Workspace {
                         ));
                     };
                     let label = format!("Applied LSP code action `{}` at {range_label}", chosen.title);
+                    // Drop the pre-edit host buffer override before applying edits so
+                    // post-edit diagnostics inspect the updated file rather than stale text.
+                    drop(_dirty_lsp_guard);
                     self.apply_lsp_workspace_edit_for_call(
                         call_id,
                         &label,
@@ -3234,6 +3269,7 @@ impl Workspace {
         // written files in reverse order so multi-file edits don't leave torn state behind.
         let mut touched_shown: Vec<String> = Vec::with_capacity(changed.len());
         let mut written_indices: Vec<usize> = Vec::with_capacity(changed.len());
+        let mut host_written_overrides: Vec<(PathBuf, String)> = Vec::new();
         let mut total_edits = 0usize;
         for (idx, file) in changed.iter().enumerate() {
             if let Some(ckpt) = &self.checkpoint {
@@ -3242,7 +3278,7 @@ impl Workspace {
                 let _ = tokio::task::spawn_blocking(move || ckpt.record_before_write(&ckpt_path))
                     .await;
             }
-            let write_res: Result<(), String> = async {
+            let write_res: Result<bool, String> = async {
                 let wrote_via_host = if let Some(host_fs) = &self.host_fs {
                     host_fs
                         .write_text_file(&file.path, &file.after)
@@ -3263,11 +3299,13 @@ impl Workspace {
                     .await
                     .map_err(|e| format!("LSP edit write task failed: {e}"))??;
                 }
-                Ok(())
+                Ok(wrote_via_host)
             }
             .await;
 
-            if let Err(err) = write_res {
+            let wrote_via_host = match write_res {
+                Ok(v) => v,
+                Err(err) => {
                 let mut rollback_errors: Vec<String> = Vec::new();
                 for &prev_idx in written_indices.iter().rev() {
                     let prev = &changed[prev_idx];
@@ -3319,8 +3357,12 @@ impl Workspace {
                     ));
                 }
                 return Err(err);
-            }
+                }
+            };
 
+            if wrote_via_host {
+                host_written_overrides.push((file.path.clone(), file.after.clone()));
+            }
             self.read_tracker
                 .record(&file.path, file.after.as_bytes());
             written_indices.push(idx);
@@ -3379,10 +3421,18 @@ impl Workspace {
         } else {
             llm_summary
         };
-        if !defer_post_edit
-            && let Some(tail) = self.run_post_edit_check_batch(&touched_shown, cancel).await
-        {
-            crate::attachments::append_tool_result_note(&mut out, &tail);
+        if !defer_post_edit {
+            let _post_edit_lsp_guards: Vec<_> = if let Some(lsp) = &self.lsp {
+                host_written_overrides
+                    .into_iter()
+                    .map(|(path, text)| lsp.scoped_buffer_override(&path, text))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if let Some(tail) = self.run_post_edit_check_batch(&touched_shown, cancel).await {
+                crate::attachments::append_tool_result_note(&mut out, &tail);
+            }
         }
         Ok(out)
     }
@@ -3926,16 +3976,38 @@ impl Workspace {
         } else {
             raw_command.to_string()
         };
+        if *cancel.borrow() {
+            return Err("command cancelled.".into());
+        }
         let bash_git_snap = if self.checkpoint.is_some() {
-            capture_git_bash_snapshot(self.main(), self.checkpoint.clone()).await
+            let mut cancel_snap = cancel.clone();
+            tokio::select! {
+                biased;
+                _ = crate::wait_cancelled(&mut cancel_snap) => {
+                    return Err("command cancelled.".into());
+                }
+                snap = capture_git_bash_snapshot(self.main(), self.checkpoint.clone()) => snap,
+            }
         } else {
             None
         };
+        if *cancel.borrow() {
+            return Err("command cancelled.".into());
+        }
         if args.get("background").and_then(Value::as_bool).unwrap_or(false) {
-            let (bg_id, msg) = self
+            let (bg_id, msg) = match self
                 .background_processes
-                .start_with_id(runner.as_ref(), &effective_command)
-                .await?;
+                .start_with_id_cancellable(runner.as_ref(), &effective_command, cancel.clone())
+                .await
+            {
+                Ok(started) => started,
+                Err(err) => {
+                    if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
+                        record_git_bash_changes(self.main(), snap, ckpt).await;
+                    }
+                    return Err(err);
+                }
+            };
             if let (Some(snap), Some(ckpt)) = (bash_git_snap, self.checkpoint.clone()) {
                 self.register_bg_git_snapshot(bg_id.clone(), snap, ckpt);
                 if self.background_processes.is_finished(&bg_id) {
@@ -5404,16 +5476,27 @@ fn list_dir(resolver: &PathResolver, dir: &Path, byte_budget: usize) -> Result<S
         .map_err(|e| format!("{}: {e}", resolver.show(dir)))?
         .flatten()
         .filter(|e| {
+            if resolver.path_rules.hidden_paths.is_empty() {
+                return true;
+            }
             let entry_path = e.path();
+            let ft = e.file_type().ok();
+            if ft.as_ref().is_some_and(|t| t.is_dir()) {
+                return !resolver.is_hidden_dir(&entry_path);
+            }
             if resolver.is_hidden(&entry_path) {
                 return false;
             }
-            if !resolver.path_rules.hidden_paths.is_empty()
-                && e.file_type().is_ok_and(|t| t.is_symlink())
+            if ft.as_ref().is_some_and(|t| t.is_symlink())
                 && let Ok(real) = std::fs::canonicalize(&entry_path)
-                && resolver.is_hidden(&real)
             {
-                return false;
+                if real.is_dir() {
+                    if resolver.is_hidden_dir(&real) {
+                        return false;
+                    }
+                } else if resolver.is_hidden(&real) {
+                    return false;
+                }
             }
             true
         })
