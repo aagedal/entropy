@@ -364,6 +364,13 @@ pub trait ToolProvider: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
         self.run(name, arguments, cancel, on_output)
     }
+
+    /// Optional lightweight async hook invoked once at the start of a turn before building
+    /// `tool_definitions()` (e.g. to retry transiently failed HTTP MCP servers automatically on
+    /// later turns without requiring `/mcp reconnect`).
+    fn prepare_turn(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
 }
 
 /// Registry of user-defined custom command tools declared in `config.toml` (`[[tools]]`).
@@ -3935,7 +3942,7 @@ pub(super) fn format_head_tail_output(mut head: Vec<u8>, mut tail: VecDeque<u8>,
     let drop_tail = trim_utf8_continuation_prefix(tail_slice);
     let total_cut = cut + drop_head + drop_tail;
     let mut output = String::from_utf8_lossy(&head[..head.len() - drop_head]).into_owned();
-    output.push_str(&format!("\n… [{total_cut} bytes cut] …\n"));
+    output.push_str(&format!("\n… [{total_cut} bytes omitted] …\n"));
     output.push_str(&String::from_utf8_lossy(&tail_slice[drop_tail..]));
     output
 }

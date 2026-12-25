@@ -3048,6 +3048,46 @@ async fn fails_fast_on_quota_429_and_surfaces_reset_header() {
     let msg = format!("{err:#}");
     assert!(msg.contains("Monthly plan limit reached"), "{msg}");
     assert!(msg.contains("resets at 2026-12-12T04:00:00Z"), "{msg}");
+    // Rate-limit headers on the 429 must also be captured in the endpoint cache.
+    let rl = latest_endpoint_rate_limit(&endpoint.completions_url)
+        .expect("rate-limit snapshot recorded");
+    assert_eq!(rl.unified_reset.as_deref(), Some("2026-12-12T04:00:00Z"));
+}
+
+#[test]
+fn parse_rate_limit_headers_supports_openai_and_anthropic_headers() {
+    let mut oa = reqwest::header::HeaderMap::new();
+    oa.insert("x-ratelimit-limit-requests", "100".parse().unwrap());
+    oa.insert("x-ratelimit-remaining-requests", "8".parse().unwrap());
+    oa.insert("x-ratelimit-reset-requests", "12s".parse().unwrap());
+    oa.insert("x-ratelimit-limit-tokens", "200000".parse().unwrap());
+    oa.insert("x-ratelimit-remaining-tokens", "150000".parse().unwrap());
+    oa.insert("x-ratelimit-reset-tokens", "45s".parse().unwrap());
+
+    let snap = parse_rate_limit_headers(&oa).expect("openai headers parsed");
+    assert_eq!(snap.requests_limit, Some(100));
+    assert_eq!(snap.requests_remaining, Some(8));
+    assert_eq!(snap.requests_remaining_pct(), Some(8));
+    assert_eq!(snap.tokens_remaining_pct(), Some(75));
+    assert!(snap.is_low());
+    assert!(snap.summary_line().contains("RPM 8/100 (8%)"));
+    assert!(snap.summary_line().contains("TPM 150k/200k (75%)"));
+
+    let mut anth = reqwest::header::HeaderMap::new();
+    anth.insert("anthropic-ratelimit-requests-limit", "50".parse().unwrap());
+    anth.insert("anthropic-ratelimit-requests-remaining", "45".parse().unwrap());
+    anth.insert("anthropic-ratelimit-tokens-limit", "40000".parse().unwrap());
+    anth.insert("anthropic-ratelimit-tokens-remaining", "38000".parse().unwrap());
+    anth.insert("anthropic-ratelimit-unified-status", "allowed".parse().unwrap());
+
+    let snap2 = parse_rate_limit_headers(&anth).expect("anthropic headers parsed");
+    assert_eq!(snap2.requests_remaining_pct(), Some(90));
+    assert_eq!(snap2.tokens_remaining_pct(), Some(95));
+    assert!(!snap2.is_low());
+    assert!(snap2.summary_line().contains("plan: allowed"));
+
+    let empty = reqwest::header::HeaderMap::new();
+    assert!(parse_rate_limit_headers(&empty).is_none());
 }
 
 #[tokio::test]

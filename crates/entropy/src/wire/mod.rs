@@ -32,8 +32,9 @@ pub use anthropic::{
 pub(crate) use capabilities::is_local_props_probed;
 pub use capabilities::{
     cached_local_server_n_ctx, cached_local_thinking_levels, cached_local_total_slots,
-    clear_endpoint_capability_caches, parse_llama_props_n_ctx, parse_llama_props_thinking_levels,
-    probe_local_total_slots, record_local_server_n_ctx, record_local_total_slots,
+    clear_endpoint_capability_caches, latest_endpoint_rate_limit, parse_llama_props_n_ctx,
+    parse_llama_props_thinking_levels, probe_local_total_slots, record_endpoint_rate_limit,
+    record_local_server_n_ctx, record_local_total_slots,
 };
 use capabilities::{
     LocalCacheSupport, is_endpoint_text_only, is_likely_slot_or_field_error,
@@ -44,7 +45,10 @@ pub use gemini::{
     build_gemini_request, build_gemini_request_for_model_and_window,
     build_gemini_request_for_window, build_gemini_request_with_effort, consume_gemini_sse,
 };
-pub use recovery::{is_context_overflow_error, is_context_overflow_message};
+pub use recovery::{
+    RateLimitSnapshot, is_context_overflow_error, is_context_overflow_message,
+    parse_rate_limit_headers,
+};
 #[cfg(test)]
 pub(crate) use recovery::parse_strict_window_room;
 pub(crate) use recovery::{
@@ -872,6 +876,18 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
         endpoint.reasoning_summary,
         remaining_window,
     );
+    if wire == WireProtocol::OpenAiResponses
+        && endpoint.text_verbosity != crate::models::TextVerbosity::Auto
+    {
+        if let Some(obj) = body.get_mut("text").and_then(Value::as_object_mut) {
+            obj.insert(
+                "verbosity".into(),
+                json!(endpoint.text_verbosity.config_value()),
+            );
+        } else {
+            body["text"] = json!({ "verbosity": endpoint.text_verbosity.config_value() });
+        }
+    }
     if disable_tool_calls && !tools.is_empty() {
         match wire {
             WireProtocol::OpenAiCompletions | WireProtocol::OpenAiResponses => {
@@ -1975,6 +1991,9 @@ async fn send_request_with_retry_budget<'a, 'b>(
         );
         match with_optional_timeout(options.idle_timeout, req.send()).await {
             Ok(Ok(response)) if response.status().is_success() => {
+                if let Some(rl) = parse_rate_limit_headers(response.headers()) {
+                    record_endpoint_rate_limit(&endpoint.completions_url, rl);
+                }
                 // Persist any HTTP 400/422 payload repairs into `body` so subsequent mid-stream
                 // retries don't repeat the same rejected payload and 400/422 round-trips.
                 if let Cow::Owned(repaired) = outgoing {
@@ -1996,6 +2015,9 @@ async fn send_request_with_retry_budget<'a, 'b>(
             }
             Ok(Ok(response)) => {
                 let status = response.status();
+                if let Some(rl) = parse_rate_limit_headers(response.headers()) {
+                    record_endpoint_rate_limit(&endpoint.completions_url, rl);
+                }
                 let retry_after_raw_secs = parse_retry_after_raw_secs(response.headers());
                 let retry_after = parse_retry_after(response.headers());
                 let rate_limit_reset =

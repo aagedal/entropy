@@ -2101,6 +2101,10 @@ impl AppState {
                 self.open_rewind_overlay();
                 CommandAction::None
             }
+            "select" | "vim" => {
+                self.enter_transcript_copy_mode();
+                CommandAction::None
+            }
             "copy" => {
                 let arg = rest.trim().to_ascii_lowercase();
                 match arg.as_str() {

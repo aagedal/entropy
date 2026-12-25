@@ -3,6 +3,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::models::WireProtocol;
@@ -238,6 +239,212 @@ pub(super) fn format_duration_brief(secs: u64) -> String {
     } else {
         format!("{secs}s")
     }
+}
+
+/// Latest observed HTTP rate-limit & quota headers from a provider or gateway response
+/// (`x-ratelimit-*` and `anthropic-ratelimit-*`), surfaced in `/status` with zero token cost.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimitSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_remaining: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_reset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_remaining: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_reset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_reset: Option<String>,
+    /// Unix timestamp (seconds) when these headers were observed.
+    pub observed_at_unix: u64,
+}
+
+impl RateLimitSnapshot {
+    pub fn requests_remaining_pct(&self) -> Option<u64> {
+        let limit = self.requests_limit.filter(|&l| l > 0)?;
+        let rem = self.requests_remaining?;
+        Some(((rem.min(limit) as f64 / limit as f64) * 100.0).round() as u64)
+    }
+
+    pub fn tokens_remaining_pct(&self) -> Option<u64> {
+        let limit = self.tokens_limit.filter(|&l| l > 0)?;
+        let rem = self.tokens_remaining?;
+        Some(((rem.min(limit) as f64 / limit as f64) * 100.0).round() as u64)
+    }
+
+    pub fn is_low(&self) -> bool {
+        self.requests_remaining_pct().is_some_and(|p| p <= 10)
+            || self.tokens_remaining_pct().is_some_and(|p| p <= 10)
+            || self
+                .unified_status
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("rejected") || s.eq_ignore_ascii_case("allowed_warning"))
+    }
+
+    /// Formats a concise one-line summary (e.g. `RPM 48/50 (96%) · TPM 38k/40k (95%)`).
+    pub fn summary_line(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(rem) = self.requests_remaining {
+            if let Some(limit) = self.requests_limit.filter(|&l| l > 0) {
+                let pct = self.requests_remaining_pct().unwrap_or(0);
+                parts.push(format!("RPM {rem}/{limit} ({pct}%)"));
+            } else {
+                parts.push(format!("RPM {rem} left"));
+            }
+        }
+        if let Some(rem) = self.tokens_remaining {
+            if let Some(limit) = self.tokens_limit.filter(|&l| l > 0) {
+                let pct = self.tokens_remaining_pct().unwrap_or(0);
+                parts.push(format!(
+                    "TPM {}/{} ({pct}%)",
+                    format_compact_count(rem),
+                    format_compact_count(limit)
+                ));
+            } else {
+                parts.push(format!("TPM {} left", format_compact_count(rem)));
+            }
+        }
+        if let Some(ref st) = self.unified_status {
+            parts.push(format!("plan: {st}"));
+        }
+        if parts.is_empty()
+            && let Some(ref reset) = self
+                .unified_reset
+                .as_ref()
+                .or(self.requests_reset.as_ref())
+                .or(self.tokens_reset.as_ref())
+        {
+            return format!("resets {reset}");
+        }
+        parts.join(" · ")
+    }
+}
+
+fn format_compact_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{}k", (n + 500) / 1_000)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn header_u64(headers: &reqwest::header::HeaderMap, names: &[&str]) -> Option<u64> {
+    for &name in names {
+        if let Some(val) = headers
+            .get(name)
+            .and_then(|h| h.to_str().ok())
+            .map(str::trim)
+            && let Ok(n) = val.parse::<u64>()
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn header_str(headers: &reqwest::header::HeaderMap, names: &[&str]) -> Option<String> {
+    for &name in names {
+        if let Some(val) = headers
+            .get(name)
+            .and_then(|h| h.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+/// Parses OpenAI/gateway (`x-ratelimit-*`) and Anthropic (`anthropic-ratelimit-*`) response
+/// headers into a [`RateLimitSnapshot`]. Returns `None` when no rate-limit headers are present.
+pub fn parse_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Option<RateLimitSnapshot> {
+    let requests_limit = header_u64(
+        headers,
+        &[
+            "anthropic-ratelimit-requests-limit",
+            "x-ratelimit-limit-requests",
+            "x-ratelimit-limit",
+        ],
+    );
+    let requests_remaining = header_u64(
+        headers,
+        &[
+            "anthropic-ratelimit-requests-remaining",
+            "x-ratelimit-remaining-requests",
+            "x-ratelimit-remaining",
+        ],
+    );
+    let requests_reset = header_str(
+        headers,
+        &[
+            "anthropic-ratelimit-requests-reset",
+            "x-ratelimit-reset-requests",
+            "x-ratelimit-reset",
+        ],
+    );
+    let tokens_limit = header_u64(
+        headers,
+        &[
+            "anthropic-ratelimit-tokens-limit",
+            "anthropic-ratelimit-input-tokens-limit",
+            "x-ratelimit-limit-tokens",
+        ],
+    );
+    let tokens_remaining = header_u64(
+        headers,
+        &[
+            "anthropic-ratelimit-tokens-remaining",
+            "anthropic-ratelimit-input-tokens-remaining",
+            "x-ratelimit-remaining-tokens",
+        ],
+    );
+    let tokens_reset = header_str(
+        headers,
+        &[
+            "anthropic-ratelimit-tokens-reset",
+            "anthropic-ratelimit-input-tokens-reset",
+            "x-ratelimit-reset-tokens",
+        ],
+    );
+    let unified_status = header_str(headers, &["anthropic-ratelimit-unified-status"]);
+    let unified_reset = header_str(headers, &["anthropic-ratelimit-unified-reset"]);
+
+    if requests_limit.is_none()
+        && requests_remaining.is_none()
+        && tokens_limit.is_none()
+        && tokens_remaining.is_none()
+        && unified_status.is_none()
+        && unified_reset.is_none()
+    {
+        return None;
+    }
+
+    let observed_at_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+
+    Some(RateLimitSnapshot {
+        requests_limit,
+        requests_remaining,
+        requests_reset,
+        tokens_limit,
+        tokens_remaining,
+        tokens_reset,
+        unified_status,
+        unified_reset,
+        observed_at_unix,
+    })
 }
 
 /// Extracts a human-readable rate-limit/quota reset hint from response headers when available.

@@ -28,7 +28,7 @@ pub use theme_editor::{ThemeEditorOutcome, ThemeEditorState};
 #[cfg(test)]
 pub use transcript::render_message_for_scrollback;
 pub use transcript::{
-    extract_transcript_selection, format_plain_transcript,
+    extract_transcript_line, extract_transcript_selection, format_plain_transcript,
     render_message_for_scrollback_with_completed, select_transcript_line, select_transcript_word,
 };
 
@@ -2124,10 +2124,25 @@ fn style_composer_row(row: &str, is_first_row: bool) -> Line<'static> {
             while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
                 end += 1;
             }
-            spans.push(Span::styled(
-                row[cursor..end].to_string(),
-                Style::default().fg(c_branch()),
-            ));
+            let mention = &row[cursor..end];
+            if let Some(hash_idx) = mention.rfind('#')
+                && hash_idx > 1
+                && entropy::mentions::parse_file_range_mention(&mention[1..]).is_some()
+            {
+                spans.push(Span::styled(
+                    mention[..hash_idx].to_string(),
+                    Style::default().fg(c_branch()),
+                ));
+                spans.push(Span::styled(
+                    mention[hash_idx..].to_string(),
+                    Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                spans.push(Span::styled(
+                    mention.to_string(),
+                    Style::default().fg(c_branch()),
+                ));
+            }
             cursor = end;
             seg_start = cursor;
             continue;

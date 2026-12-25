@@ -73,7 +73,7 @@ async fn read_stops_at_line_boundary_with_continuation_and_inline_line_truncatio
     assert!(page1.starts_with("[presentation.html: lines 1–"), "{page1}");
     assert!(page1.contains("truncated at byte budget; use offset="), "{page1}");
     // Must NEVER middle-chop via `clip()` or offload to temp file.
-    assert!(!page1.contains("characters cut"), "{page1}");
+    assert!(!page1.contains("chars omitted"), "{page1}");
     assert!(!page1.contains("entropy-out-"), "{page1}");
     // Raw lines preserve exact HTML indentation without per-line number gutters.
     assert!(page1.contains("\n    <div class=\"row-001\">"), "{page1}");
@@ -1731,7 +1731,7 @@ fn format_head_tail_output_preserves_multibyte_utf8_boundaries() {
     let tail_cut = VecDeque::from(vec![0x94, 0x80, b'y']);
     let truncated = super::process::format_head_tail_output(head_cut, tail_cut, 100);
     assert!(!truncated.contains('\u{FFFD}'), "got: {truncated:?}");
-    assert!(truncated.starts_with("x\n… [98 bytes cut] …\ny"), "got: {truncated:?}");
+    assert!(truncated.starts_with("x\n… [98 bytes omitted] …\ny"), "got: {truncated:?}");
 }
 
 #[tokio::test]
@@ -3897,6 +3897,7 @@ async fn workspace_bash_only_mode_exposes_only_bash_and_blocks_other_tools() {
         reasoning_effort: crate::models::ReasoningEffort::Auto,
         first_step_effort: None,
         reasoning_summary: crate::models::ReasoningSummary::Auto,
+        text_verbosity: crate::models::TextVerbosity::Auto,
         stream_idle_timeout_secs: None,
         request_overrides: crate::models::RequestOverrides::default(),
     };

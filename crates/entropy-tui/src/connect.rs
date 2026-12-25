@@ -79,6 +79,16 @@ impl ConnectionSpec {
         self
     }
 
+    pub fn with_reasoning_summary_override(
+        mut self,
+        summary: Option<ReasoningSummary>,
+    ) -> Self {
+        if let Some(summary) = summary {
+            self.reasoning_summary = Some(summary);
+        }
+        self
+    }
+
     /// Applies an explicit CLI/env `--api-key-env` override (resolving it when no explicit
     /// `--api-key` was passed).
     pub fn with_api_key_env_override(
@@ -658,6 +668,7 @@ impl Connection {
             reasoning_effort: self.reasoning_effort,
             first_step_effort: self.first_step_effort,
             reasoning_summary: self.reasoning_summary,
+            text_verbosity: entropy::TextVerbosity::Auto,
             wire: Some(self.wire),
             stream_idle_timeout_secs: self.stream_idle_timeout_secs,
             request_overrides: self.request_overrides.clone(),

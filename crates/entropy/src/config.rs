@@ -157,6 +157,9 @@ pub struct ProfileConfig {
     /// Reasoning summary verbosity for OpenAI Responses API (`"auto"`, `"concise"`, `"detailed"`, `"none"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_summary: Option<ReasoningSummary>,
+    /// Output verbosity preference (`"auto"`, `"low"`, `"medium"`, `"high"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbosity: Option<crate::models::TextVerbosity>,
     /// Optional idle prompt-cache warming mode for cloud profiles (`"off"` or `"idle"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_warming: Option<CacheWarmingMode>,
@@ -380,6 +383,7 @@ impl std::fmt::Debug for ProfileConfig {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("first_step_effort", &self.first_step_effort)
             .field("reasoning_summary", &self.reasoning_summary)
+            .field("verbosity", &self.verbosity)
             .field("cache_warming", &self.cache_warming)
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
             .field("temperature", &self.temperature)
@@ -1022,6 +1026,9 @@ pub struct EntropyConfig {
     /// Reasoning summary verbosity for OpenAI Responses API (`"auto"`, `"concise"`, `"detailed"`, `"none"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_summary: Option<ReasoningSummary>,
+    /// Output verbosity preference (`"auto"`, `"low"`, `"medium"`, `"high"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbosity: Option<crate::models::TextVerbosity>,
     /// Optional idle prompt-cache warming mode for cloud profiles (`"off"` default, or `"idle"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_warming: Option<CacheWarmingMode>,
@@ -1248,6 +1255,7 @@ impl std::fmt::Debug for EntropyConfig {
             reasoning_effort,
             first_step_effort,
             reasoning_summary,
+            verbosity,
             cache_warming,
             stream_idle_timeout_secs,
             temperature,
@@ -1304,6 +1312,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("reasoning_effort", reasoning_effort)
             .field("first_step_effort", first_step_effort)
             .field("reasoning_summary", reasoning_summary)
+            .field("verbosity", verbosity)
             .field("cache_warming", cache_warming)
             .field("stream_idle_timeout_secs", stream_idle_timeout_secs)
             .field("temperature", temperature)
@@ -1759,6 +1768,7 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "reasoning_effort",
     "first_step_effort",
     "reasoning_summary",
+    "verbosity",
     "cache_warming",
     "stream_idle_timeout_secs",
     "temperature",
@@ -2178,6 +2188,9 @@ impl EntropyConfig {
                 "reasoning_summary = \"{}\"",
                 summary.config_value()
             ));
+        }
+        if let Some(verb) = self.verbosity {
+            sensitive.push(format!("verbosity = \"{}\"", verb.config_value()));
         }
 
         // Approvals, sandbox, and permission weakening checks.
@@ -2668,6 +2681,7 @@ impl EntropyConfig {
             self.reasoning_effort = None;
             self.first_step_effort = None;
             self.reasoning_summary = None;
+            self.verbosity = None;
             self.cache_warming = None;
             self.stream_idle_timeout_secs = None;
             self.temperature = None;
@@ -2710,6 +2724,9 @@ impl EntropyConfig {
         }
         if other.reasoning_summary.is_some() {
             self.reasoning_summary = other.reasoning_summary;
+        }
+        if other.verbosity.is_some() {
+            self.verbosity = other.verbosity;
         }
         if other.cache_warming.is_some() {
             self.cache_warming = other.cache_warming;
@@ -3375,6 +3392,11 @@ fn finalize_resolved_endpoint(
                 parent.reasoning_summary
             }
         }),
+        text_verbosity: if different_endpoint {
+            crate::models::TextVerbosity::default()
+        } else {
+            parent.text_verbosity
+        },
         wire: resolved_wire.or_else(|| (!switched_base).then(|| parent.wire_protocol())),
         stream_idle_timeout_secs: resolved.stream_idle_timeout_secs.or_else(|| {
             (!different_endpoint)

@@ -1058,6 +1058,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("handoff", "<next goal>", "Distill session into a fresh linked chat for the next goal", true),
     ("export", "[md|json] [path]", "Export full session transcript to Markdown or JSON", false),
     ("copy", "[bash|outputs|code|last|#]", COPY_CMD_DESC, false),
+    ("select", "", "Enter Vim transcript copy & link-open mode (Alt+V / F8)", false),
     ("commit", "[message]", "Stage all & commit (auto-drafts message if omitted)", false),
     ("push", "", "Push current branch to remote (auto-sets upstream)", false),
     ("pr", "[--draft] [title]", "Push & open a GitHub PR via `gh` (or show open PR)", false),
@@ -1195,6 +1196,11 @@ impl AppState {
             .map_or(0, |(i, s)| i + s.len());
         let token = &before[token_start..];
         let query = token.strip_prefix('@')?;
+        // Once the user starts typing a `#start-end` line-range suffix, dismiss path completion
+        // so Enter/Tab doesn't clobber the pinned range.
+        if query.contains('#') {
+            return None;
+        }
         Some((token_start, query))
     }
 

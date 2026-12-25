@@ -1,20 +1,24 @@
-//! Special `@` context mention expansion (`@diff`, `@staged`, `@problems`, `@git:<ref>`).
+//! Special `@` context mention expansion (`@diff`, `@staged`, `@problems`, `@git:<ref>`,
+//! and inline file line-range pinning `@path/to/file#start-end` / `@path/to/file#line`).
 //!
 //! Shared between the standalone Entropy TUI, ACP, RPC, headless mode, and host embedders
 //! (such as Agent Superviser) so every frontend uses identical git-ref sanitization, hardened
-//! git flags, bounded stdout reads, and LSP diagnostic formatting.
+//! git flags, workspace path containment, bounded reads, and LSP diagnostic formatting.
 
 use std::collections::HashSet;
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 use crate::lsp::LspManager;
-use crate::tools::clip;
+use crate::tools::{clip, clip_inline};
 
 const MAX_AT_MENTION_BLOCK_CHARS: usize = 10_000;
 const MAX_AT_MENTION_TOTAL_CHARS: usize = 16_000;
 const MAX_AT_MENTION_GIT_STDOUT_BYTES: u64 = 512 * 1024;
+const MAX_AT_MENTION_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_AT_MENTION_SLICE_LINES: usize = 500;
+const MAX_AT_MENTION_LINE_CHARS: usize = 1_000;
 const AT_MENTION_GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Validates a user-supplied `@git:<ref>` revision string against git option injection.
@@ -105,6 +109,150 @@ fn strip_git_mention_prefix(rest: &str) -> Option<&str> {
     }
 }
 
+/// Parses an inline file line-range pin from the text after `@`, e.g.:
+/// - `src/auth.rs#20-45` -> `("src/auth.rs", 20, Some(45))`
+/// - `src/auth.rs#L20-L45` -> `("src/auth.rs", 20, Some(45))`
+/// - `src/auth.rs#20` -> `("src/auth.rs", 20, Some(20))`
+/// - `src/auth.rs#20-` -> `("src/auth.rs", 20, None)` (from line 20 onward, bounded)
+///
+/// Rejects invalid/zero line numbers, inverted ranges (`end < start`), absolute paths,
+/// and parent-directory traversal (`..`).
+pub fn parse_file_range_mention(rest: &str) -> Option<(&str, usize, Option<usize>)> {
+    let (raw_path, raw_range) = rest.rsplit_once('#')?;
+    let path = raw_path.strip_prefix("./").unwrap_or(raw_path);
+    if path.is_empty() || path.starts_with('/') || path.starts_with('\\') || path.contains('\0') {
+        return None;
+    }
+    if Path::new(path).components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return None;
+    }
+
+    let parse_line_num = |s: &str| -> Option<usize> {
+        let digits = s
+            .strip_prefix('L')
+            .or_else(|| s.strip_prefix('l'))
+            .unwrap_or(s);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n = digits.parse::<usize>().ok()?;
+        (n >= 1).then_some(n)
+    };
+
+    if let Some((start_s, end_s)) = raw_range.split_once('-') {
+        let start = parse_line_num(start_s)?;
+        if end_s.is_empty() {
+            Some((path, start, None))
+        } else {
+            let end = parse_line_num(end_s)?;
+            if end < start {
+                return None;
+            }
+            Some((path, start, Some(end)))
+        }
+    } else {
+        let line = parse_line_num(raw_range)?;
+        Some((path, line, Some(line)))
+    }
+}
+
+fn read_bounded_file_slice(
+    workspace_root: &Path,
+    rel_path: &str,
+    start_line: usize,
+    end_line: Option<usize>,
+    path_rules: &crate::path_rules::PathBoundaryRules,
+) -> Option<(String, String)> {
+    let canon_root = std::fs::canonicalize(workspace_root).ok()?;
+    let joined = workspace_root.join(rel_path);
+
+    // Check hidden rules on both the unresolved workspace path and the canonical path so
+    // symlinks cannot bypass `hidden_paths`.
+    let roots = [canon_root.clone(), workspace_root.to_path_buf()];
+    if path_rules.is_hidden(&joined, &roots) {
+        return None;
+    }
+
+    let canon_file = std::fs::canonicalize(&joined).ok()?;
+    if !canon_file.starts_with(&canon_root) {
+        return None;
+    }
+    if path_rules.is_hidden(&canon_file, &roots) {
+        return None;
+    }
+
+    let meta = std::fs::metadata(&canon_file).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+
+    let file = std::fs::File::open(&canon_file).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_AT_MENTION_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let truncated_file = (bytes.len() as u64) > MAX_AT_MENTION_FILE_BYTES;
+    if truncated_file {
+        bytes.truncate(MAX_AT_MENTION_FILE_BYTES as usize);
+    }
+
+    // Reject binary files (NUL byte in first 8 KiB).
+    let probe_len = bytes.len().min(8_192);
+    if bytes[..probe_len].contains(&0) {
+        return None;
+    }
+
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let total_lines = lines.len();
+    if total_lines == 0 {
+        let label = format!("@{rel_path}#{start_line} (empty file)");
+        return Some((label, "(empty file)".into()));
+    }
+    if start_line > total_lines {
+        let label = format!("@{rel_path}#{start_line} (of {total_lines} lines)");
+        return Some((
+            label,
+            format!("(requested start line {start_line} exceeds file length {total_lines})"),
+        ));
+    }
+
+    let requested_end = end_line.unwrap_or(total_lines).min(total_lines);
+    let capped_end = requested_end.min(start_line.saturating_add(MAX_AT_MENTION_SLICE_LINES - 1));
+    let mut body = String::new();
+    for (idx, line) in lines[(start_line - 1)..capped_end].iter().enumerate() {
+        let line_no = start_line + idx;
+        if idx > 0 {
+            body.push('\n');
+        }
+        let content = if line.len() <= MAX_AT_MENTION_LINE_CHARS {
+            std::borrow::Cow::Borrowed(*line)
+        } else {
+            std::borrow::Cow::Owned(clip_inline(line, MAX_AT_MENTION_LINE_CHARS))
+        };
+        body.push_str(&format!("{line_no}: {content}"));
+    }
+    if capped_end < requested_end {
+        body.push_str(&format!(
+            "\n… [capped at {MAX_AT_MENTION_SLICE_LINES} lines; lines {}-{} omitted]",
+            capped_end + 1,
+            requested_end
+        ));
+    }
+
+    let range_label = if start_line == capped_end {
+        format!("@{rel_path}#{start_line} (of {total_lines} lines)")
+    } else {
+        format!("@{rel_path}#{start_line}-{capped_end} (of {total_lines} lines)")
+    };
+    Some((range_label, clip(&body, MAX_AT_MENTION_BLOCK_CHARS)))
+}
+
 pub fn has_special_at_mentions(text: &str) -> bool {
     if !text.contains('@') {
         return false;
@@ -123,6 +271,9 @@ pub fn has_special_at_mentions(text: &str) -> bool {
         {
             return true;
         }
+        if parse_file_range_mention(rest).is_some() {
+            return true;
+        }
     }
     false
 }
@@ -130,9 +281,10 @@ pub fn has_special_at_mentions(text: &str) -> bool {
 /// Maximum number of distinct special `@` mentions expanded per prompt (bounds `git` subprocesses).
 const MAX_AT_MENTIONS: usize = 8;
 
-/// Expands special `@` context mentions (`@diff`, `@staged`, `@problems`, `@git:<ref>`) in a
-/// submitted user prompt into bounded `<context source="...">` blocks. Returns `text` unchanged
-/// with zero subprocesses when no special mentions are present.
+/// Expands special `@` context mentions (`@diff`, `@staged`, `@problems`, `@git:<ref>`, and
+/// inline file line-range pins `@path#start-end` / `@path#line`) in a submitted user prompt into
+/// bounded `<context source="...">` blocks. Returns `text` unchanged with zero subprocesses when
+/// no special mentions are present.
 pub fn expand_special_at_mentions(
     text: &str,
     workspace_root: &Path,
@@ -146,8 +298,8 @@ pub fn expand_special_at_mentions(
     )
 }
 
-/// Variant of [`expand_special_at_mentions`] that strips `path_rules.hidden_paths` from `@diff`,
-/// `@staged`, `@git:<ref>`, and `@problems` output.
+/// Variant of [`expand_special_at_mentions`] that enforces `path_rules.hidden_paths` across
+/// `@diff`, `@staged`, `@git:<ref>`, `@problems`, and `@file#start-end` slices.
 pub fn expand_special_at_mentions_with_rules(
     text: &str,
     workspace_root: &Path,
@@ -161,12 +313,22 @@ pub fn expand_special_at_mentions_with_rules(
     let mut blocks: Vec<(String, String)> = Vec::new();
     let mut total_chars = 0usize;
 
-    let ws_prefix = if path_rules.hidden_paths.is_empty() {
-        None
-    } else {
-        run_bounded_git_cmd(workspace_root, &["rev-parse", "--show-toplevel"])
-            .filter(|root| root != "(empty)")
-            .and_then(|root| crate::git::workspace_repo_rel_prefix(workspace_root, Path::new(&root)))
+    // Resolve git repo-relative prefix lazily only if a git mention is actually expanded so
+    // `@file#start-end` and `@problems` incur zero git subprocesses.
+    let mut ws_prefix_loaded = false;
+    let mut ws_prefix: Option<String> = None;
+    let mut get_ws_prefix = || -> Option<String> {
+        if !ws_prefix_loaded {
+            ws_prefix_loaded = true;
+            if !path_rules.hidden_paths.is_empty() {
+                ws_prefix = run_bounded_git_cmd(workspace_root, &["rev-parse", "--show-toplevel"])
+                    .filter(|root| root != "(empty)")
+                    .and_then(|root| {
+                        crate::git::workspace_repo_rel_prefix(workspace_root, Path::new(&root))
+                    });
+            }
+        }
+        ws_prefix.clone()
     };
 
     for raw_tok in text.split_whitespace() {
@@ -185,6 +347,7 @@ pub fn expand_special_at_mentions_with_rules(
             if !seen.insert("diff".into()) {
                 continue;
             }
+            let prefix = get_ws_prefix();
             let body = run_bounded_git_cmd(
                 workspace_root,
                 &["diff", "--no-ext-diff", "--no-textconv", "--no-color"],
@@ -193,7 +356,7 @@ pub fn expand_special_at_mentions_with_rules(
                 let filtered = crate::git::filter_git_diff_hidden_paths_with_prefix(
                     &d,
                     path_rules,
-                    ws_prefix.as_deref(),
+                    prefix.as_deref(),
                 );
                 clip(&filtered, MAX_AT_MENTION_BLOCK_CHARS)
             })
@@ -203,6 +366,7 @@ pub fn expand_special_at_mentions_with_rules(
             if !seen.insert("staged".into()) {
                 continue;
             }
+            let prefix = get_ws_prefix();
             let body = run_bounded_git_cmd(
                 workspace_root,
                 &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"],
@@ -211,7 +375,7 @@ pub fn expand_special_at_mentions_with_rules(
                 let filtered = crate::git::filter_git_diff_hidden_paths_with_prefix(
                     &d,
                     path_rules,
-                    ws_prefix.as_deref(),
+                    prefix.as_deref(),
                 );
                 clip(&filtered, MAX_AT_MENTION_BLOCK_CHARS)
             })
@@ -236,6 +400,7 @@ pub fn expand_special_at_mentions_with_rules(
             if !seen.insert(key) {
                 continue;
             }
+            let prefix = get_ws_prefix();
             let commit_spec = format!("{git_ref}^{{commit}}");
             let resolved_commit = run_bounded_git_cmd(
                 workspace_root,
@@ -264,12 +429,21 @@ pub fn expand_special_at_mentions_with_rules(
                     let filtered = crate::git::filter_git_diff_hidden_paths_with_prefix(
                         &d,
                         path_rules,
-                        ws_prefix.as_deref(),
+                        prefix.as_deref(),
                     );
                     clip(&filtered, MAX_AT_MENTION_BLOCK_CHARS)
                 })
                 .unwrap_or_else(|| format!("(git show {git_ref} unavailable)"));
             Some((format!("@git:{git_ref}"), body))
+        } else if let Some((rel_path, start, end)) = parse_file_range_mention(rest) {
+            let key = format!(
+                "file:{rel_path}#{start}-{}",
+                end.map_or_else(|| "eof".to_string(), |e| e.to_string())
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            read_bounded_file_slice(workspace_root, rel_path, start, end, path_rules)
         } else {
             None
         };
@@ -487,6 +661,86 @@ mod tests {
             "deep hidden path leaked through truncated --stat in @git:HEAD:\n{show_deep}"
         );
         assert!(show_deep.contains("visible.txt"), "{show_deep}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_and_expand_file_line_range_mentions_respects_bounds_and_hidden_paths() {
+        assert_eq!(
+            parse_file_range_mention("src/auth.rs#20-45"),
+            Some(("src/auth.rs", 20, Some(45)))
+        );
+        assert_eq!(
+            parse_file_range_mention("./src/auth.rs#L10-L12"),
+            Some(("src/auth.rs", 10, Some(12)))
+        );
+        assert_eq!(
+            parse_file_range_mention("src/auth.rs#7"),
+            Some(("src/auth.rs", 7, Some(7)))
+        );
+        assert_eq!(
+            parse_file_range_mention("src/auth.rs#7-"),
+            Some(("src/auth.rs", 7, None))
+        );
+        assert_eq!(parse_file_range_mention("src/auth.rs"), None);
+        assert_eq!(parse_file_range_mention("src/auth.rs#0-5"), None);
+        assert_eq!(parse_file_range_mention("src/auth.rs#10-5"), None);
+        assert_eq!(parse_file_range_mention("../secret.rs#1-5"), None);
+        assert_eq!(parse_file_range_mention("/etc/passwd#1-5"), None);
+
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-mentions-file-range-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let body: String = (1..=10).map(|i| format!("line_{i} = {i};\n")).collect();
+        std::fs::write(dir.join("src/auth.rs"), &body).unwrap();
+        std::fs::write(dir.join(".env"), "API_KEY=top_secret\n").unwrap();
+        std::fs::write(dir.join("bin.dat"), b"abc\0def\n").unwrap();
+
+        let rules = crate::path_rules::PathBoundaryRules::new(vec![".env".into()], vec![]);
+
+        // Plain `@src/auth.rs` without line range stays untouched.
+        assert!(!has_special_at_mentions("Inspect @src/auth.rs"));
+        assert_eq!(
+            expand_special_at_mentions_with_rules("Inspect @src/auth.rs", &dir, None, &rules),
+            "Inspect @src/auth.rs"
+        );
+
+        // `@src/auth.rs#3-5` expands exact numbered slice.
+        assert!(has_special_at_mentions("Check @src/auth.rs#3-5 please"));
+        let expanded = expand_special_at_mentions_with_rules(
+            "Check @src/auth.rs#3-5 and @src/auth.rs#L9.",
+            &dir,
+            None,
+            &rules,
+        );
+        assert!(
+            expanded.contains("<context source=\"@src/auth.rs#3-5 (of 10 lines)\">"),
+            "{expanded}"
+        );
+        assert!(expanded.contains("3: line_3 = 3;\n4: line_4 = 4;\n5: line_5 = 5;"), "{expanded}");
+        assert!(!expanded.contains("2: line_2"), "{expanded}");
+        assert!(!expanded.contains("6: line_6"), "{expanded}");
+        assert!(
+            expanded.contains("<context source=\"@src/auth.rs#9 (of 10 lines)\">\n9: line_9 = 9;\n</context>"),
+            "{expanded}"
+        );
+
+        // Hidden file and binary file must NOT expand.
+        let hidden = expand_special_at_mentions_with_rules(
+            "Leak @.env#1-5 and @bin.dat#1-2",
+            &dir,
+            None,
+            &rules,
+        );
+        assert!(!hidden.contains("top_secret"), "{hidden}");
+        assert!(!hidden.contains("<context"), "{hidden}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -12,10 +12,12 @@ use serde_json::Value;
 
 use crate::models::{ReasoningEffort, is_local_url};
 
+use super::recovery::RateLimitSnapshot;
 use super::{http_client, read_bounded_json_response};
 
 const CAPABILITY_CACHE_MAX_ENTRIES: usize = 256;
 const CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const RATE_LIMIT_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 
 pub(super) fn get_cached_ttl<V: Clone>(
     map: &mut HashMap<String, (V, Instant)>,
@@ -467,6 +469,34 @@ pub(super) fn mark_endpoint_text_only(url: &str, model: &str) {
 /// Clears cached local KV-cache support, `total_slots`, and text-only vision capability flags for
 /// `url` (and for all paths sharing the same local origin when `url` is a local endpoint), so
 /// restarting `llama-server` with `-np 4` or loading `mmproj` takes effect immediately.
+fn endpoint_rate_limit_table() -> &'static Mutex<HashMap<String, (RateLimitSnapshot, Instant)>> {
+    static TABLE: OnceLock<Mutex<HashMap<String, (RateLimitSnapshot, Instant)>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Stores the latest observed HTTP rate-limit/quota headers for `completions_url`.
+pub fn record_endpoint_rate_limit(completions_url: &str, snapshot: RateLimitSnapshot) {
+    let mut table = endpoint_rate_limit_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    insert_cached_ttl(
+        &mut table,
+        completions_url.to_string(),
+        snapshot,
+        Instant::now(),
+        CAPABILITY_CACHE_MAX_ENTRIES,
+        RATE_LIMIT_CACHE_TTL,
+    );
+}
+
+/// Returns the latest non-expired HTTP rate-limit/quota snapshot observed for `completions_url`.
+pub fn latest_endpoint_rate_limit(completions_url: &str) -> Option<RateLimitSnapshot> {
+    let mut table = endpoint_rate_limit_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    get_cached_ttl(&mut table, completions_url, Instant::now(), RATE_LIMIT_CACHE_TTL)
+}
+
 pub fn clear_endpoint_capability_caches(url: &str) {
     let local = is_local_url(url);
     let origin = local.then(|| local_origin_key(url)).flatten();
@@ -513,6 +543,14 @@ pub fn clear_endpoint_capability_caches(url: &str) {
     }
     {
         let mut table = stream_options_unsupported_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        table.retain(|k, _| {
+            k != url && !(origin.is_some() && local_origin_key(k) == origin)
+        });
+    }
+    {
+        let mut table = endpoint_rate_limit_table()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         table.retain(|k, _| {

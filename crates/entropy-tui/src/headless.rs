@@ -25,13 +25,25 @@ pub(crate) fn format_headless_text(text: &str, is_tty: bool, multiline: bool) ->
     }
 }
 
-struct StdoutSink;
+struct StdoutSink {
+    verbosity: entropy::TextVerbosity,
+}
 
 impl EventSink for StdoutSink {
     fn emit(&self, event: HarnessEvent) {
         match event {
             HarnessEvent::Message { message, .. } => {
                 if message["role"].as_str() == Some("assistant") {
+                    if self.verbosity == entropy::TextVerbosity::High
+                        && let Some(reasoning) = message["reasoning_content"]
+                            .as_str()
+                            .or_else(|| message["reasoning"].as_str())
+                        && !reasoning.trim().is_empty()
+                    {
+                        let err = io::stderr();
+                        let rendered = format_headless_text(reasoning.trim(), err.is_terminal(), true);
+                        let _ = writeln!(err.lock(), "[reasoning]\n{rendered}");
+                    }
                     if let Some(text) = message["content"].as_str()
                         && !text.trim().is_empty()
                     {
@@ -39,7 +51,9 @@ impl EventSink for StdoutSink {
                         let rendered = format_headless_text(text, out.is_terminal(), true);
                         let _ = writeln!(out.lock(), "{rendered}");
                     }
-                    if let Some(calls) = message["tool_calls"].as_array() {
+                    if self.verbosity != entropy::TextVerbosity::Low
+                        && let Some(calls) = message["tool_calls"].as_array()
+                    {
                         let err = io::stderr();
                         let is_tty = err.is_terminal();
                         let mut lock = err.lock();
@@ -51,7 +65,9 @@ impl EventSink for StdoutSink {
                     }
                 }
             }
-            HarnessEvent::Notice { text, .. } => {
+            HarnessEvent::Notice { text, .. }
+                if self.verbosity != entropy::TextVerbosity::Low =>
+            {
                 let err = io::stderr();
                 let rendered = format_headless_text(&text, err.is_terminal(), false);
                 let _ = writeln!(err.lock(), "[entropy] {rendered}");
@@ -205,6 +221,8 @@ impl JsonlSink {
                 "chat": chat_id,
                 "model": connection.model,
                 "wire": connection.wire.label(),
+                "reasoning_effort": connection.reasoning_effort.config_value(),
+                "reasoning_summary": connection.reasoning_summary.config_value(),
                 "context_window": connection.context_window,
                 "steps": stats.steps,
                 "tool_calls": stats.tool_calls,
@@ -518,9 +536,10 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     };
     cfg.max_steps = max_steps;
 
+    let verbosity = config.verbosity.unwrap_or_default();
     let sink: Arc<dyn EventSink> = match &jsonl_sink {
         Some(js) => js.clone(),
-        None => Arc::new(StdoutSink),
+        None => Arc::new(StdoutSink { verbosity }),
     };
 
     let stopped_check = stopped.clone();

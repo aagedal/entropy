@@ -126,6 +126,44 @@ impl From<ThinkArg> for ReasoningEffort {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum ReasoningSummaryArg {
+    Auto,
+    Concise,
+    Detailed,
+    None,
+}
+
+impl From<ReasoningSummaryArg> for entropy::ReasoningSummary {
+    fn from(value: ReasoningSummaryArg) -> Self {
+        match value {
+            ReasoningSummaryArg::Auto => entropy::ReasoningSummary::Auto,
+            ReasoningSummaryArg::Concise => entropy::ReasoningSummary::Concise,
+            ReasoningSummaryArg::Detailed => entropy::ReasoningSummary::Detailed,
+            ReasoningSummaryArg::None => entropy::ReasoningSummary::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum VerbosityArg {
+    Auto,
+    Low,
+    Medium,
+    High,
+}
+
+impl From<VerbosityArg> for entropy::TextVerbosity {
+    fn from(value: VerbosityArg) -> Self {
+        match value {
+            VerbosityArg::Auto => entropy::TextVerbosity::Auto,
+            VerbosityArg::Low => entropy::TextVerbosity::Low,
+            VerbosityArg::Medium => entropy::TextVerbosity::Medium,
+            VerbosityArg::High => entropy::TextVerbosity::High,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum WireArg {
     #[value(name = "openai-completions", alias = "completions", alias = "chat")]
     OpenAiCompletions,
@@ -228,6 +266,14 @@ struct Cli {
     /// Reasoning / thinking budget: auto (server default), off, low, medium, high, or xhigh.
     #[arg(long, value_enum, env = "ENTROPY_THINK")]
     think: Option<ThinkArg>,
+
+    /// Reasoning summary detail for OpenAI Responses API: auto, concise, detailed, or none.
+    #[arg(long = "reasoning-summary", value_enum, env = "ENTROPY_REASONING_SUMMARY")]
+    reasoning_summary: Option<ReasoningSummaryArg>,
+
+    /// Output verbosity preference (OpenAI Responses `text.verbosity` and headless `-p` output): auto, low, medium, or high.
+    #[arg(long, value_enum, env = "ENTROPY_VERBOSITY")]
+    verbosity: Option<VerbosityArg>,
 
     /// Tool approval policy: ask before shell commands, everything, or never.
     #[arg(long, value_enum)]
@@ -1028,6 +1074,8 @@ async fn main() -> anyhow::Result<()> {
         model: cli.model.clone(),
         context: cli.context,
         think: cli.think.map(Into::into),
+        reasoning_summary: cli.reasoning_summary.map(Into::into),
+        verbosity: cli.verbosity.map(Into::into),
         stream_idle_timeout_secs: cli.stream_idle_timeout,
         approvals: cli.approvals.map(Into::into),
         sandbox: cli.sandbox.map(Into::into),
@@ -1460,7 +1508,9 @@ pub(crate) fn build_turn_config_with_host(
     prompt_cfg.foreground_background_secs = effective_fg_bg.map(|d| d.as_secs());
     prompt_cfg.resource_meter = config.resource_meter_enabled();
 
-    let endpoint = connection.endpoint();
+    let endpoint = connection
+        .endpoint()
+        .with_text_verbosity(config.verbosity.unwrap_or_default());
     let runtime_profile = entropy::RuntimeProfile::detect(&endpoint);
     let mut workspace = Workspace::new(&folders, runner.clone(), capabilities.edits)?
         .with_path_rules(config.permissions.path_boundary_rules())
@@ -2460,6 +2510,9 @@ async fn tui_event_loop<W: io::Write>(
                                 LoopEffect::CopyText { label, text } => {
                                     copy_text_to_clipboard(&mut state, &label, &text);
                                 }
+                                LoopEffect::OpenLink(target) => {
+                                    platform::open_link_target(&mut state, target);
+                                }
                                 LoopEffect::StopBackgroundProcess(bg_id) => {
                                     let bg_mgr = state.sessions.background_processes();
                                     let tx_stop = tx.clone();
@@ -2507,6 +2560,11 @@ async fn tui_event_loop<W: io::Write>(
                                 }
                                 MouseEffect::CopyText { label, text } => {
                                     copy_text_to_clipboard(&mut state, &label, &text);
+                                    dirty = true;
+                                    urgent_draw = true;
+                                }
+                                MouseEffect::OpenLink(target) => {
+                                    platform::open_link_target(&mut state, target);
                                     dirty = true;
                                     urgent_draw = true;
                                 }

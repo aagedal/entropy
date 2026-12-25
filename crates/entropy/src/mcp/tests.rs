@@ -40,6 +40,7 @@ fn fake_manager(count: usize) -> McpManager {
         cache_path: None,
         tools,
         recovered_servers: std::sync::RwLock::new(HashMap::new()),
+        last_http_retry: std::sync::Mutex::new(None),
         resources: Vec::new(),
         prompts: Vec::new(),
         statuses: vec![McpServerStatus {
@@ -655,6 +656,7 @@ fn validates_mcp_http_urls_and_bounds_definitions_and_list_outputs() {
             destructive_hint: None,
         }],
         recovered_servers: std::sync::RwLock::new(HashMap::new()),
+        last_http_retry: std::sync::Mutex::new(None),
         resources: (0..40)
             .map(|i| McpResourceInfo {
                 server: "srv".into(),
@@ -2600,6 +2602,7 @@ done
         cache_path: None,
         tools: Vec::new(),
         recovered_servers: std::sync::RwLock::new(HashMap::new()),
+        last_http_retry: std::sync::Mutex::new(None),
         resources: Vec::new(),
         prompts: Vec::new(),
         statuses: Vec::new(),
@@ -3481,6 +3484,7 @@ fn resolve_resource_and_prompt_server_deduplicates_duplicate_entries_from_single
         cache_path: None,
         tools: Vec::new(),
         recovered_servers: std::sync::RwLock::new(HashMap::new()),
+        last_http_retry: std::sync::Mutex::new(None),
         resources: vec![
             McpResourceInfo {
                 server: "alpha".into(),
@@ -3522,4 +3526,150 @@ fn resolve_resource_and_prompt_server_deduplicates_duplicate_entries_from_single
         mgr.resolve_prompt_server(None, "summarize").unwrap(),
         "alpha"
     );
+}
+
+#[tokio::test]
+async fn http_mcp_streams_notifications_progress_to_output_callback_and_sends_progress_token() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let saw_progress_token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_tok_srv = Arc::clone(&saw_progress_token);
+
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let saw_tok = Arc::clone(&saw_tok_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let msg: Value = serde_json::from_str(body.trim()).unwrap_or(Value::Null);
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg["id"].as_u64().unwrap_or(1);
+
+                let resp = match method {
+                    "initialize" => {
+                        let j = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": MCP_PROTOCOL_VERSION,
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "prog-srv" }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-p1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            j.len(),
+                            j
+                        )
+                    }
+                    "notifications/initialized" => {
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                    "tools/list" => {
+                        let j = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [{
+                                    "name": "slow_index",
+                                    "description": "Index workspace",
+                                    "inputSchema": { "type": "object" }
+                                }]
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            j.len(),
+                            j
+                        )
+                    }
+                    "tools/call" => {
+                        if msg["params"]["_meta"]["progressToken"]
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty())
+                        {
+                            saw_tok.store(true, Ordering::SeqCst);
+                        }
+                        let sse = format!(
+                            "data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"progressToken\":\"tok\",\"progress\":1,\"total\":4,\"message\":\"Scanning\"}}}}\n\n\
+                             data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"progressToken\":\"tok\",\"progress\":4,\"total\":4,\"message\":\"Done\"}}}}\n\n\
+                             data: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"indexed-ok\"}}]}}}}\n\n"
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        )
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "prog".into(),
+        McpServerConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    let mgr = McpManager::connect_all_with_cache(&servers, Path::new("."), None).await;
+    let chunks: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let chunks_cb = Arc::clone(&chunks);
+    let cb: OutputCallback = Arc::new(move |s: &str| {
+        chunks_cb.lock().unwrap().push(s.to_string());
+    });
+    let (_tx, cancel_rx) = watch::channel(false);
+    let out = mgr
+        .run("mcp__prog__slow_index", "{}", cancel_rx, Some(cb))
+        .await;
+    assert_eq!(out, "indexed-ok");
+    assert!(
+        saw_progress_token.load(Ordering::SeqCst),
+        "tools/call must send _meta.progressToken when output callback is attached"
+    );
+    let streamed = chunks.lock().unwrap().join("");
+    assert!(streamed.contains("[progress 1/4 (25%)] Scanning"), "{streamed}");
+    assert!(streamed.contains("[progress 4/4 (100%)] Done"), "{streamed}");
+    srv.abort();
+}
+
+#[test]
+fn sse_parser_forwards_notifications_progress_to_output_callback() {
+    let chunks: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let chunks_cb = Arc::clone(&chunks);
+    let cb: OutputCallback = Arc::new(move |s: &str| {
+        chunks_cb.lock().unwrap().push(s.to_string());
+    });
+
+    let mut parser = McpSseParser::new(42, false);
+    let payload = concat!(
+        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"t1\",\"progress\":2,\"total\":5,\"message\":\"Building index\"}}\n\n",
+        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"t1\",\"progress\":5,\"total\":5}}\n\n",
+        "data: {\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}\n\n",
+    );
+    let result = parser
+        .push_chunk_with_progress(payload.as_bytes(), "srv", Some(&cb))
+        .unwrap()
+        .expect("final response");
+    assert_eq!(result["content"][0]["text"], "done");
+    let streamed = chunks.lock().unwrap().join("");
+    assert!(
+        streamed.contains("[progress 2/5 (40%)] Building index\n"),
+        "{streamed}"
+    );
+    assert!(streamed.contains("[progress 5/5 (100%)]\n"), "{streamed}");
 }

@@ -535,6 +535,8 @@ pub struct ModelEndpoint {
     pub first_step_effort: Option<ReasoningEffort>,
     /// Optional reasoning summary verbosity for OpenAI Responses API (`Auto`, `Concise`, `Detailed`, `None`).
     pub reasoning_summary: ReasoningSummary,
+    /// Optional output verbosity (`Auto`, `Low`, `Medium`, `High`) for OpenAI Responses `text.verbosity`.
+    pub text_verbosity: crate::models::TextVerbosity,
     /// Optional explicit wire protocol override (prevents proxied/custom URLs from falling back
     /// to URL-heuristic misclassification, e.g. proxied `GoogleGenAi` endpoints).
     pub wire: Option<crate::models::WireProtocol>,
@@ -562,6 +564,7 @@ impl std::fmt::Debug for ModelEndpoint {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("first_step_effort", &self.first_step_effort)
             .field("reasoning_summary", &self.reasoning_summary)
+            .field("text_verbosity", &self.text_verbosity)
             .field("wire", &self.wire)
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
             .field("request_overrides", &self.request_overrides)
@@ -585,6 +588,7 @@ impl ModelEndpoint {
             reasoning_effort: ReasoningEffort::Auto,
             first_step_effort: None,
             reasoning_summary: ReasoningSummary::Auto,
+            text_verbosity: crate::models::TextVerbosity::Auto,
             wire: None,
             stream_idle_timeout_secs: None,
             request_overrides: crate::models::RequestOverrides::default(),
@@ -595,6 +599,12 @@ impl ModelEndpoint {
     pub fn wire_protocol(&self) -> crate::models::WireProtocol {
         self.wire
             .unwrap_or_else(|| crate::models::WireProtocol::from_endpoint_url(&self.completions_url))
+    }
+
+    /// Sets the output verbosity preference (`Auto`, `Low`, `Medium`, `High`).
+    pub fn with_text_verbosity(mut self, verbosity: crate::models::TextVerbosity) -> Self {
+        self.text_verbosity = verbosity;
+        self
     }
 
     /// Sets an explicit wire protocol override on this endpoint.

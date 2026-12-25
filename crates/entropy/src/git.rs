@@ -968,6 +968,105 @@ impl Drop for EphemeralWorktree {
     }
 }
 
+/// One active git worktree returned by [`list_git_worktrees`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitWorktreeEntry {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    pub head_short: Option<String>,
+    pub is_current: bool,
+    pub is_bare: bool,
+}
+
+/// Parses `git worktree list --porcelain` output into [`GitWorktreeEntry`] records.
+pub fn parse_git_worktree_porcelain(output: &str, current_root: Option<&Path>) -> Vec<GitWorktreeEntry> {
+    let canon_current = current_root.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    let mut entries = Vec::new();
+    let mut path: Option<PathBuf> = None;
+    let mut branch: Option<String> = None;
+    let mut head_short: Option<String> = None;
+    let mut is_bare = false;
+
+    let flush = |entries: &mut Vec<GitWorktreeEntry>,
+                 path: &mut Option<PathBuf>,
+                 branch: &mut Option<String>,
+                 head_short: &mut Option<String>,
+                 is_bare: &mut bool| {
+        if let Some(wt_path) = path.take() {
+            let canon_wt = std::fs::canonicalize(&wt_path).unwrap_or_else(|_| wt_path.clone());
+            let is_current = canon_current
+                .as_ref()
+                .is_some_and(|cur| cur == &canon_wt || cur.starts_with(&canon_wt));
+            entries.push(GitWorktreeEntry {
+                path: wt_path,
+                branch: branch.take(),
+                head_short: head_short.take(),
+                is_current,
+                is_bare: *is_bare,
+            });
+        }
+        *branch = None;
+        *head_short = None;
+        *is_bare = false;
+    };
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            flush(&mut entries, &mut path, &mut branch, &mut head_short, &mut is_bare);
+            continue;
+        }
+        if let Some(p) = line.strip_prefix("worktree ") {
+            if path.is_some() {
+                flush(&mut entries, &mut path, &mut branch, &mut head_short, &mut is_bare);
+            }
+            path = Some(PathBuf::from(p));
+        } else if let Some(b) = line.strip_prefix("branch ") {
+            let short = b.strip_prefix("refs/heads/").unwrap_or(b).to_string();
+            branch = Some(short);
+        } else if let Some(h) = line.strip_prefix("HEAD ") {
+            let trimmed = h.trim();
+            if !trimmed.is_empty() {
+                head_short = Some(trimmed.chars().take(7).collect());
+            }
+        } else if line == "bare" {
+            is_bare = true;
+        }
+    }
+    flush(&mut entries, &mut path, &mut branch, &mut head_short, &mut is_bare);
+    // Prefer exact match if a nested path matched multiple entries.
+    if let Some(ref cur) = canon_current
+        && entries.iter().filter(|e| e.is_current).count() > 1
+    {
+        for e in &mut entries {
+            let canon_wt = std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone());
+            e.is_current = &canon_wt == cur;
+        }
+    }
+    entries.retain(|e| !e.is_bare);
+    entries
+}
+
+/// Lists active non-bare git worktrees for the repository containing `repo_dir`.
+/// Returns an empty list if `repo_dir` is not inside a git repository or git is unavailable.
+pub fn list_git_worktrees(repo_dir: &Path) -> Vec<GitWorktreeEntry> {
+    let mut cmd = std::process::Command::new("git");
+    apply_hardened_git_config(&mut cmd);
+    cmd.args(["worktree", "list", "--porcelain"])
+        .current_dir(repo_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_git_worktree_porcelain(&text, Some(repo_dir))
+}
+
 /// Information about a persistent named git worktree created or attached via `--worktree`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionWorktreeInfo {
@@ -5469,5 +5568,33 @@ diff --git a/conflict.txt b/conflict.txt\nindex 1111111..2222222 100644\n--- a/c
 
         wt.cleanup().await;
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_git_worktree_porcelain_extracts_branches_and_marks_current() {
+        let sample = "\
+worktree /tmp/repo-main
+HEAD 1234567890abcdef
+branch refs/heads/main
+
+worktree /tmp/repo-wt-feat
+HEAD fedcba0987654321
+branch refs/heads/feat/login
+
+worktree /tmp/repo-bare
+bare
+
+worktree /tmp/repo-detached
+HEAD aabbccdd11223344
+detached
+";
+        let entries = parse_git_worktree_porcelain(sample, Some(Path::new("/tmp/repo-wt-feat")));
+        assert_eq!(entries.len(), 3, "bare entry should be filtered out: {entries:?}");
+        assert_eq!(entries[0].branch.as_deref(), Some("main"));
+        assert!(!entries[0].is_current);
+        assert_eq!(entries[1].branch.as_deref(), Some("feat/login"));
+        assert!(entries[1].is_current);
+        assert_eq!(entries[2].branch, None);
+        assert_eq!(entries[2].head_short.as_deref(), Some("aabbccd"));
     }
 }

@@ -40,6 +40,10 @@ pub use oauth::{
 };
 
 const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound for long-running `tools/call` executions that stream `notifications/progress`.
+const MCP_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(300);
+/// Minimum cooldown between automatic turn-start retries of transiently failed HTTP MCP servers.
+const HTTP_TURN_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
 const MCP_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MCP_MAX_TOOL_OUTPUT_CHARS: usize = 128_000;
 const MCP_MAX_TOOL_DESC_CHARS: usize = 1_024;
@@ -221,9 +225,62 @@ impl StdioDeadReason {
     }
 }
 
+/// Formats an incoming JSON-RPC 2.0 `notifications/progress` frame into `(progress_token, line)`.
+/// Returns `None` if `val` is not a progress notification or has no displayable progress data.
+pub(crate) fn format_mcp_progress_notification(val: &Value) -> Option<(Option<String>, String)> {
+    if val.get("method").and_then(Value::as_str) != Some("notifications/progress") {
+        return None;
+    }
+    let params = val.get("params")?;
+    let token = params.get("progressToken").and_then(|v| {
+        v.as_str()
+            .map(str::to_string)
+            .or_else(|| v.as_i64().map(|n| n.to_string()))
+            .or_else(|| v.as_u64().map(|n| n.to_string()))
+    });
+    let progress = params.get("progress").and_then(Value::as_f64);
+    let total = params
+        .get("total")
+        .and_then(Value::as_f64)
+        .filter(|&t| t > 0.0);
+    let msg = params
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if progress.is_none() && msg.is_none() {
+        return None;
+    }
+
+    let fmt_num = |n: f64| -> String {
+        if (n - n.round()).abs() < 1e-6 {
+            format!("{}", n.round() as i64)
+        } else {
+            format!("{n:.1}")
+        }
+    };
+
+    let header = match (progress, total) {
+        (Some(p), Some(t)) => {
+            let pct = ((p / t) * 100.0).clamp(0.0, 100.0).round() as u64;
+            format!("[progress {}/{} ({pct}%)]", fmt_num(p), fmt_num(t))
+        }
+        (Some(p), None) => format!("[progress {}]", fmt_num(p)),
+        (None, _) => "[progress]".to_string(),
+    };
+
+    let line = match msg {
+        Some(m) => format!("{header} {}\n", clip(m, 240)),
+        None => format!("{header}\n"),
+    };
+    Some((token, line))
+}
+
 struct StdioShared {
     server_name: String,
     pending: std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, StdioError>>>>,
+    progress_callbacks: std::sync::Mutex<HashMap<String, (OutputCallback, Arc<Notify>)>>,
     alive: AtomicBool,
     killed: AtomicBool,
     dead_notify: Notify,
@@ -336,10 +393,23 @@ impl StdioProcess {
     }
 
     async fn request(&self, id: u64, method: &str, params: Value) -> Result<Value, StdioError> {
+        self.request_with_progress(id, method, params, None, None)
+            .await
+    }
+
+    async fn request_with_progress(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+        progress_token: Option<&str>,
+        on_progress: Option<OutputCallback>,
+    ) -> Result<Value, StdioError> {
         struct PendingGuard<'a> {
             shared: &'a StdioShared,
             writer_tx: &'a mpsc::Sender<StdioWriteItem>,
             id: u64,
+            progress_token: Option<String>,
             send_cancel_on_drop: bool,
         }
         impl Drop for PendingGuard<'_> {
@@ -349,6 +419,13 @@ impl StdioProcess {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&self.id);
+                if let Some(ref tok) = self.progress_token {
+                    self.shared
+                        .progress_callbacks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(tok);
+                }
                 if self.send_cancel_on_drop && self.shared.alive.load(Ordering::Acquire) {
                     let cancel = json!({
                         "jsonrpc": "2.0",
@@ -373,10 +450,30 @@ impl StdioProcess {
             .map_err(|e| StdioError::TransportWrite(e.into()))?;
         line.push('\n');
 
-        let (tx, rx) = oneshot::channel();
+        let progress_notify = match (progress_token, on_progress) {
+            (Some(tok), Some(cb)) => {
+                let notify = Arc::new(Notify::new());
+                self.shared
+                    .progress_callbacks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(tok.to_string(), (cb, Arc::clone(&notify)));
+                Some((tok.to_string(), notify))
+            }
+            _ => None,
+        };
+
+        let (tx, mut rx) = oneshot::channel();
         {
             let mut pending = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
             if !self.shared.alive.load(Ordering::Acquire) {
+                if let Some((ref tok, _)) = progress_notify {
+                    self.shared
+                        .progress_callbacks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(tok);
+                }
                 return Err(StdioError::TransportWrite(anyhow::anyhow!(
                     "MCP server `{}` is not running",
                     self.shared.server_name
@@ -388,13 +485,14 @@ impl StdioProcess {
             shared: &self.shared,
             writer_tx: &self.writer_tx,
             id,
+            progress_token: progress_notify.as_ref().map(|(tok, _)| tok.clone()),
             send_cancel_on_drop: false,
         };
 
-        let deadline = tokio::time::Instant::now() + MCP_REQUEST_TIMEOUT;
+        let write_deadline = tokio::time::Instant::now() + MCP_REQUEST_TIMEOUT;
         let (ack_tx, ack_rx) = oneshot::channel();
         let enqueue_res = tokio::time::timeout_at(
-            deadline,
+            write_deadline,
             self.writer_tx.send(StdioWriteItem {
                 line,
                 ack: Some(ack_tx),
@@ -419,7 +517,7 @@ impl StdioProcess {
             }
         }
 
-        match tokio::time::timeout_at(deadline, ack_rx).await {
+        match tokio::time::timeout_at(write_deadline, ack_rx).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(StdioWriteAckError::Io(err)))) => {
                 guard.send_cancel_on_drop = false;
@@ -444,7 +542,47 @@ impl StdioProcess {
             }
         }
 
-        match tokio::time::timeout_at(deadline, rx).await {
+        // Long-running `tools/call` requests reset their idle deadline on each
+        // `notifications/progress` frame, bounded overall by `MCP_TOOL_CALL_TIMEOUT`.
+        if let Some((_, notify)) = progress_notify {
+            let hard_deadline = tokio::time::Instant::now() + MCP_TOOL_CALL_TIMEOUT;
+            loop {
+                let step_deadline = (tokio::time::Instant::now() + MCP_REQUEST_TIMEOUT).min(hard_deadline);
+                tokio::select! {
+                    biased;
+                    res = &mut rx => {
+                        return match res {
+                            Ok(val) => {
+                                guard.send_cancel_on_drop = false;
+                                val
+                            }
+                            Err(_) => {
+                                guard.send_cancel_on_drop = false;
+                                Err(StdioError::TransportRead(anyhow::anyhow!(
+                                    "MCP server `{}` closed stdout",
+                                    self.shared.server_name
+                                )))
+                            }
+                        };
+                    }
+                    _ = notify.notified() => {
+                        if tokio::time::Instant::now() >= hard_deadline {
+                            return Err(StdioError::Timeout(anyhow::anyhow!(
+                                "MCP request `{method}` exceeded {}s maximum duration",
+                                MCP_TOOL_CALL_TIMEOUT.as_secs()
+                            )));
+                        }
+                    }
+                    _ = tokio::time::sleep_until(step_deadline) => {
+                        return Err(StdioError::Timeout(anyhow::anyhow!(
+                            "MCP request `{method}` timed out"
+                        )));
+                    }
+                }
+            }
+        }
+
+        match tokio::time::timeout_at(write_deadline, rx).await {
             Ok(Ok(res)) => {
                 guard.send_cancel_on_drop = false;
                 res
@@ -519,6 +657,25 @@ fn handle_stdio_incoming_value(
 
     // Server-to-client request or notification.
     if let Some(req_method) = val.get("method").and_then(Value::as_str) {
+        if req_method == "notifications/progress"
+            && let Some((tok, line)) = format_mcp_progress_notification(val)
+        {
+            let target = {
+                let guard = shared
+                    .progress_callbacks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                tok.as_deref()
+                    .and_then(|t| guard.get(t))
+                    .or_else(|| (guard.len() == 1).then(|| guard.values().next()).flatten())
+                    .map(|(cb, notify)| (Arc::clone(cb), Arc::clone(notify)))
+            };
+            if let Some((cb, notify)) = target {
+                cb(&line);
+                notify.notify_one();
+            }
+            return true;
+        }
         if let Some(req_id) = val.get("id").filter(|v| !v.is_null()) {
             let reply = if req_method == "ping" {
                 json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })
@@ -699,6 +856,7 @@ impl StdioMcpClient {
         let shared = Arc::new(StdioShared {
             server_name: self.name.clone(),
             pending: std::sync::Mutex::new(HashMap::new()),
+            progress_callbacks: std::sync::Mutex::new(HashMap::new()),
             alive: AtomicBool::new(true),
             killed: AtomicBool::new(false),
             dead_notify: Notify::new(),
@@ -884,10 +1042,30 @@ impl StdioMcpClient {
     /// `tools/list`, `resources/list`, `prompts/list`) hit `TransportRead`. Side-effecting methods
     /// like `tools/call` are NEVER auto-retried on `TransportRead` or `FrameTooLarge`.
     async fn request_with_restart(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        self.request_with_restart_and_progress(method, params, None, None)
+            .await
+    }
+
+    async fn request_with_restart_and_progress(
+        &self,
+        method: &str,
+        params: Value,
+        progress_token: Option<&str>,
+        on_progress: Option<OutputCallback>,
+    ) -> anyhow::Result<Value> {
         for attempt in 0..2 {
             let session = self.get_or_spawn_session().await?;
             let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-            match session.request(id, method, params.clone()).await {
+            match session
+                .request_with_progress(
+                    id,
+                    method,
+                    params.clone(),
+                    progress_token,
+                    on_progress.clone(),
+                )
+                .await
+            {
                 Ok(val) => return Ok(val),
                 Err(StdioError::TransportWrite(err)) if attempt == 0 => {
                     tracing::debug!(
@@ -1444,6 +1622,16 @@ impl HttpMcpClient {
     }
 
     async fn request_with_reinit(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        self.request_with_reinit_and_progress(method, params, None)
+            .await
+    }
+
+    async fn request_with_reinit_and_progress(
+        &self,
+        method: &str,
+        params: Value,
+        on_progress: Option<&OutputCallback>,
+    ) -> anyhow::Result<Value> {
         let mut refreshed_auth = false;
         let mut reinitialized = false;
         let mut force_refresh_next = false;
@@ -1460,12 +1648,13 @@ impl HttpMcpClient {
             let force_refresh = std::mem::take(&mut force_refresh_next);
             let failed_tok = failed_token.take();
             match self
-                .post_jsonrpc(
+                .post_jsonrpc_with_progress(
                     method,
                     params.clone(),
                     false,
                     force_refresh,
                     failed_tok.as_deref(),
+                    on_progress,
                 )
                 .await
             {
@@ -1552,7 +1741,11 @@ impl HttpMcpClient {
         let req = self
             .http
             .post(&self.url)
-            .timeout(MCP_REQUEST_TIMEOUT)
+            .timeout(if payload.get("method").and_then(Value::as_str) == Some("tools/call") {
+                MCP_TOOL_CALL_TIMEOUT
+            } else {
+                MCP_REQUEST_TIMEOUT
+            })
             .headers(headers)
             .json(payload);
         Ok((req, sid, sent_token))
@@ -1585,6 +1778,26 @@ impl HttpMcpClient {
         is_init: bool,
         force_refresh_auth: bool,
         failed_token: Option<&str>,
+    ) -> Result<Value, HttpMcpError> {
+        self.post_jsonrpc_with_progress(
+            method,
+            params,
+            is_init,
+            force_refresh_auth,
+            failed_token,
+            None,
+        )
+        .await
+    }
+
+    async fn post_jsonrpc_with_progress(
+        &self,
+        method: &str,
+        params: Value,
+        is_init: bool,
+        force_refresh_auth: bool,
+        failed_token: Option<&str>,
+        on_progress: Option<&OutputCallback>,
     ) -> Result<Value, HttpMcpError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let payload = json!({
@@ -1685,6 +1898,7 @@ impl HttpMcpClient {
                 id,
                 &self.name,
                 is_init && !self.has_explicit_protocol,
+                on_progress,
             )
             .await?
         } else {
@@ -1918,11 +2132,12 @@ impl McpSseParser {
         }
     }
 
-    fn flush(&mut self) -> Option<Result<Value, HttpMcpError>> {
+    fn flush(&mut self, on_progress: Option<&OutputCallback>) -> Option<Result<Value, HttpMcpError>> {
         Self::flush_data_lines(
             &mut self.data_lines,
             self.expected_id,
             self.allow_stateless_fallback,
+            on_progress,
         )
     }
 
@@ -1930,6 +2145,7 @@ impl McpSseParser {
         data_lines: &mut Vec<String>,
         expected_id: u64,
         allow_stateless_fallback: bool,
+        on_progress: Option<&OutputCallback>,
     ) -> Option<Result<Value, HttpMcpError>> {
         if data_lines.is_empty() {
             return None;
@@ -1946,6 +2162,11 @@ impl McpSseParser {
             return None;
         }
         let val: Value = serde_json::from_str(trimmed).ok()?;
+        if let Some(cb) = on_progress
+            && let Some((_, line)) = format_mcp_progress_notification(&val)
+        {
+            cb(&line);
+        }
         if allow_stateless_fallback && is_jsonrpc_stateless_init_reject(&val) {
             return Some(Err(HttpMcpError::StatelessFallback));
         }
@@ -1957,10 +2178,16 @@ impl McpSseParser {
         expected_id: u64,
         allow_stateless_fallback: bool,
         raw_line: &[u8],
+        on_progress: Option<&OutputCallback>,
     ) -> Option<Result<Value, HttpMcpError>> {
         let line = String::from_utf8_lossy(raw_line);
         if line.is_empty() {
-            return Self::flush_data_lines(data_lines, expected_id, allow_stateless_fallback);
+            return Self::flush_data_lines(
+                data_lines,
+                expected_id,
+                allow_stateless_fallback,
+                on_progress,
+            );
         }
         if let Some(rest) = line.strip_prefix("data:") {
             data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
@@ -1968,19 +2195,34 @@ impl McpSseParser {
         None
     }
 
-    fn process_line(&mut self, raw_line: &[u8]) -> Option<Result<Value, HttpMcpError>> {
+    fn process_line(
+        &mut self,
+        raw_line: &[u8],
+        on_progress: Option<&OutputCallback>,
+    ) -> Option<Result<Value, HttpMcpError>> {
         Self::process_line_into(
             &mut self.data_lines,
             self.expected_id,
             self.allow_stateless_fallback,
             raw_line,
+            on_progress,
         )
     }
 
+    #[cfg(test)]
     fn push_chunk(
         &mut self,
         chunk: &[u8],
         server_name: &str,
+    ) -> Result<Option<Value>, HttpMcpError> {
+        self.push_chunk_with_progress(chunk, server_name, None)
+    }
+
+    fn push_chunk_with_progress(
+        &mut self,
+        chunk: &[u8],
+        server_name: &str,
+        on_progress: Option<&OutputCallback>,
     ) -> Result<Option<Value>, HttpMcpError> {
         self.total_bytes = self.total_bytes.saturating_add(chunk.len());
         if self.total_bytes > MCP_MAX_RESPONSE_BYTES {
@@ -2046,6 +2288,7 @@ impl McpSseParser {
                 expected_id,
                 allow_stateless_fallback,
                 &self.buf[line_start..line_end],
+                on_progress,
             ) {
                 if consumed > 0 {
                     self.buf.drain(..consumed);
@@ -2060,14 +2303,22 @@ impl McpSseParser {
         Ok(None)
     }
 
+    #[cfg(test)]
     fn finish(&mut self) -> Result<Value, HttpMcpError> {
+        self.finish_with_progress(None)
+    }
+
+    fn finish_with_progress(
+        &mut self,
+        on_progress: Option<&OutputCallback>,
+    ) -> Result<Value, HttpMcpError> {
         if !self.buf.is_empty() {
             let remaining = std::mem::take(&mut self.buf);
-            if let Some(res) = self.process_line(&remaining) {
+            if let Some(res) = self.process_line(&remaining, on_progress) {
                 return res;
             }
         }
-        if let Some(res) = self.flush() {
+        if let Some(res) = self.flush(on_progress) {
             return res;
         }
         Err(HttpMcpError::Other(anyhow::anyhow!(
@@ -2082,19 +2333,30 @@ async fn read_mcp_sse_stream(
     expected_id: u64,
     server_name: &str,
     allow_stateless_fallback: bool,
+    on_progress: Option<&OutputCallback>,
 ) -> Result<Value, HttpMcpError> {
     let mut stream = resp.bytes_stream();
     let mut parser = McpSseParser::new(expected_id, allow_stateless_fallback);
 
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let next_chunk = tokio::time::timeout(MCP_REQUEST_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| {
+                HttpMcpError::Other(anyhow::anyhow!(
+                    "MCP SSE stream from `{server_name}` timed out waiting for data"
+                ))
+            })?;
+        let Some(chunk) = next_chunk else {
+            break;
+        };
         let chunk = chunk
             .with_context(|| format!("reading MCP SSE stream from `{server_name}`"))
             .map_err(HttpMcpError::Other)?;
-        if let Some(val) = parser.push_chunk(&chunk, server_name)? {
+        if let Some(val) = parser.push_chunk_with_progress(&chunk, server_name, on_progress)? {
             return Ok(val);
         }
     }
-    parser.finish()
+    parser.finish_with_progress(on_progress)
 }
 
 fn format_jsonrpc_error(err: &Value) -> anyhow::Error {
@@ -2271,16 +2533,38 @@ impl McpTransportClient {
         Ok(out)
     }
 
-    async fn call_tool(&self, remote_name: &str, arguments: Value) -> anyhow::Result<String> {
-        let res = self
-            .request(
-                "tools/call",
-                json!({
-                    "name": remote_name,
-                    "arguments": arguments
-                }),
-            )
-            .await?;
+    async fn call_tool_with_output(
+        &self,
+        remote_name: &str,
+        arguments: Value,
+        on_output: Option<OutputCallback>,
+    ) -> anyhow::Result<String> {
+        static PROGRESS_SEQ: AtomicU64 = AtomicU64::new(1);
+        let progress_token = on_output
+            .as_ref()
+            .map(|_| format!("entropy-p{}", PROGRESS_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let mut params = json!({
+            "name": remote_name,
+            "arguments": arguments
+        });
+        if let Some(ref tok) = progress_token {
+            params["_meta"] = json!({ "progressToken": tok });
+        }
+        let res = match self {
+            Self::Stdio(c) => {
+                c.request_with_restart_and_progress(
+                    "tools/call",
+                    params,
+                    progress_token.as_deref(),
+                    on_output,
+                )
+                .await?
+            }
+            Self::Http(c) => {
+                c.request_with_reinit_and_progress("tools/call", params, on_output.as_ref())
+                    .await?
+            }
+        };
         Ok(format_mcp_result(&res))
     }
 
@@ -2710,6 +2994,8 @@ pub struct McpManager {
     /// Replaces any stale startup-cached entries for those servers and keeps `live_statuses()`,
     /// `tool_count()`, `definitions()`, `handles()`, and resource/prompt lookups accurate.
     recovered_servers: std::sync::RwLock<HashMap<String, RecoveredServerData>>,
+    /// Timestamp of the last automatic turn-start HTTP recovery attempt (cooldown gate).
+    last_http_retry: std::sync::Mutex<Option<Instant>>,
     resources: Vec<McpResourceInfo>,
     prompts: Vec<McpPromptInfo>,
     statuses: Vec<McpServerStatus>,
@@ -3065,6 +3351,7 @@ impl McpManager {
             cache_path: cache_path.map(Path::to_path_buf),
             tools,
             recovered_servers: std::sync::RwLock::new(HashMap::new()),
+            last_http_retry: std::sync::Mutex::new(None),
             resources,
             prompts,
             statuses,
@@ -3512,9 +3799,32 @@ impl McpManager {
     }
 
     /// Retries any remote HTTP MCP servers that failed transiently during initial startup,
+    /// subject to a short cooldown so multi-turn sessions recover automatically without stalling
+    /// repeated turns while a server remains down.
+    pub async fn retry_failed_http_servers_if_due(&self) {
+        if !self.has_failed_http_servers() {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut last = self
+                .last_http_retry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = *last
+                && now.saturating_duration_since(prev) < HTTP_TURN_RETRY_COOLDOWN
+            {
+                return;
+            }
+            *last = Some(now);
+        }
+        self.retry_failed_http_servers().await;
+    }
+
+    /// Retries any remote HTTP MCP servers that failed transiently during initial startup,
     /// replacing any stale startup-cached tools for recovered servers, disambiguating colliding
     /// `qualified_name`s, and refreshing the on-disk [`McpToolCache`].
-    async fn retry_failed_http_servers(&self) {
+    pub async fn retry_failed_http_servers(&self) {
         // Select any HTTP server that failed at startup and has not yet completed recovery — even
         // if a cached-tool invocation lazily connected its transport client in `self.clients` —
         // so status transitions to `connected: true` and newly added server tools are discovered.
@@ -4083,7 +4393,7 @@ impl ToolProvider for McpManager {
         name: &str,
         arguments: &str,
         mut cancel: watch::Receiver<bool>,
-        _on_output: Option<OutputCallback>,
+        on_output: Option<OutputCallback>,
     ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
         let name = name.to_string();
         let args_str = arguments.to_string();
@@ -4271,7 +4581,9 @@ impl ToolProvider for McpManager {
                         _ = wait_cancelled(&mut cancel) => "Not run: the user stopped the agent.".into(),
                         res = async {
                             let client = self.ensure_client(&info.server).await?;
-                            client.call_tool(&info.remote_name, call_args).await
+                            client
+                                .call_tool_with_output(&info.remote_name, call_args, on_output.clone())
+                                .await
                         } => match res {
                             Ok(out) => {
                                 if crate::attachments::is_encoded_tool_image(&out) {
@@ -4303,7 +4615,9 @@ impl ToolProvider for McpManager {
                 _ = wait_cancelled(&mut cancel) => "Not run: the user stopped the agent.".into(),
                 res = async {
                     let client = self.ensure_client(&info.server).await?;
-                    client.call_tool(&info.remote_name, call_args).await
+                    client
+                        .call_tool_with_output(&info.remote_name, call_args, on_output)
+                        .await
                 } => match res {
                     Ok(out) => {
                         if crate::attachments::is_encoded_tool_image(&out) {
@@ -4315,6 +4629,12 @@ impl ToolProvider for McpManager {
                     Err(e) => format!("Error: {e:#}"),
                 },
             }
+        })
+    }
+
+    fn prepare_turn(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.retry_failed_http_servers_if_due().await;
         })
     }
 }
@@ -4528,6 +4848,15 @@ impl ToolProvider for PendingMcpProvider {
                 }
             };
             mgr.run(&name, &args, cancel, on_output).await
+        })
+    }
+
+    fn prepare_turn(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let ready = self.rx.borrow().clone();
+        Box::pin(async move {
+            if let Some(mgr) = ready {
+                mgr.retry_failed_http_servers_if_due().await;
+            }
         })
     }
 }
