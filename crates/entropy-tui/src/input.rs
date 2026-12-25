@@ -982,6 +982,11 @@ fn handle_overlay_key(
                 }
                 return LoopEffect::None;
             }
+            Overlay::Sessions { .. } if state.confirm_delete_session.is_some() => {
+                state.confirm_delete_session = None;
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
             Overlay::Providers {
                 confirm_delete_profile,
                 ..
@@ -1076,6 +1081,7 @@ fn handle_overlay_key(
                 return LoopEffect::None;
             }
             _ => {
+                state.confirm_delete_session = None;
                 state.overlay_scroll = 0;
                 state.screen_selection = None;
                 return LoopEffect::None;
@@ -3268,6 +3274,7 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
             }
         }
         Overlay::Sessions { items, filter, selected } => {
+            state.confirm_delete_session = None;
             state.session_tree_cache.borrow_mut().ensure(items, filter);
             let len = state.session_tree_cache.borrow().rows.len();
             if up {
@@ -3288,11 +3295,13 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
             items,
             filter,
             selected,
+            confirm_delete_profile,
             api_key_prompt,
             endpoint_editor,
             ..
         } => {
             if api_key_prompt.is_none() && endpoint_editor.is_none() {
+                *confirm_delete_profile = None;
                 let len = filtered_providers(items, filter).len();
                 if up {
                     *selected = selected.saturating_sub(1);
@@ -3746,15 +3755,26 @@ pub(crate) fn handle_overlay_paste(
                 true
             }
         }
-        Overlay::Sessions { filter, selected, .. }
-        | Overlay::Models { filter, selected, .. }
-        | Overlay::Providers {
+        Overlay::Sessions { filter, selected, .. } => {
+            state.confirm_delete_session = None;
+            filter.push_str(&single);
+            *selected = 0;
+            true
+        }
+        Overlay::Providers {
             filter,
             selected,
+            confirm_delete_profile,
             api_key_prompt: None,
             endpoint_editor: None,
             ..
+        } => {
+            *confirm_delete_profile = None;
+            filter.push_str(&single);
+            *selected = 0;
+            true
         }
+        Overlay::Models { filter, selected, .. }
         | Overlay::Copy { filter, selected, .. } => {
             filter.push_str(&single);
             *selected = 0;

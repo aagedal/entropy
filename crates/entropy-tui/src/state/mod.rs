@@ -5016,6 +5016,7 @@ impl AppState {
     }
 
     pub fn open_sessions_overlay(&mut self) {
+        self.confirm_delete_session = None;
         let items = self.store.list(&self.project_id);
         self.session_tree_cache.borrow_mut().valid = false;
         let selected = build_session_tree(&items, "")

@@ -72,6 +72,7 @@ impl Composer {
     }
 
     pub fn push_undo_snapshot(&mut self) {
+        self.redo_stack.clear();
         if self
             .undo_stack
             .last()
@@ -87,7 +88,6 @@ impl Composer {
             cursor: self.cursor,
             pasted_blocks: self.pasted_blocks.clone(),
         });
-        self.redo_stack.clear();
     }
 
     /// Reverts the last composer edit (`Ctrl+Z`). Returns `true` if state changed.
@@ -136,6 +136,7 @@ impl Composer {
         self.snap_cursor_outside_paste_chip(false);
         let should_checkpoint = ch == '\n'
             || self.text.is_empty()
+            || !self.redo_stack.is_empty()
             || self.undo_stack.last().is_none_or(|prev| {
                 self.text.len().abs_diff(prev.text.len()) >= 16
             });
@@ -369,10 +370,11 @@ impl Composer {
             self.bump_text_gen();
             return;
         }
-        if self
-            .undo_stack
-            .last()
-            .is_none_or(|prev| self.text.len().abs_diff(prev.text.len()) >= 12)
+        if !self.redo_stack.is_empty()
+            || self
+                .undo_stack
+                .last()
+                .is_none_or(|prev| self.text.len().abs_diff(prev.text.len()) >= 12)
         {
             self.push_undo_snapshot();
         }
@@ -396,10 +398,11 @@ impl Composer {
             self.bump_text_gen();
             return;
         }
-        if self
-            .undo_stack
-            .last()
-            .is_none_or(|prev| self.text.len().abs_diff(prev.text.len()) >= 12)
+        if !self.redo_stack.is_empty()
+            || self
+                .undo_stack
+                .last()
+                .is_none_or(|prev| self.text.len().abs_diff(prev.text.len()) >= 12)
         {
             self.push_undo_snapshot();
         }
@@ -2356,5 +2359,42 @@ mod special_at_tests {
                 c.text
             );
         }
+    }
+
+    #[test]
+    fn small_edit_after_undo_clears_redo_stack_and_checkpoints_branch() {
+        let mut c = Composer::default();
+        for ch in "hello".chars() {
+            c.insert_char(ch);
+        }
+        c.insert_char('\n');
+        for ch in "world".chars() {
+            c.insert_char(ch);
+        }
+        assert_eq!(c.text, "hello\nworld");
+
+        // Undo back to "hello".
+        assert!(c.undo());
+        assert_eq!(c.text, "hello");
+
+        // A single-character edit must invalidate redo and checkpoint the branch point.
+        c.insert_char('!');
+        assert_eq!(c.text, "hello!");
+        assert!(!c.redo(), "redo after a new edit must not clobber the branch");
+        assert_eq!(c.text, "hello!");
+
+        // Undoing now reverts back to the branch point "hello" rather than skipping to "".
+        assert!(c.undo());
+        assert_eq!(c.text, "hello");
+
+        // Same invariant for single-character backspace after undo.
+        assert!(c.redo());
+        assert_eq!(c.text, "hello!");
+        assert!(c.undo());
+        assert_eq!(c.text, "hello");
+        c.backspace();
+        assert_eq!(c.text, "hell");
+        assert!(!c.redo(), "redo after backspace must not restore old branch");
+        assert_eq!(c.text, "hell");
     }
 }
