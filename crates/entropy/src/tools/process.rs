@@ -2514,6 +2514,20 @@ impl BackgroundProcessManager {
         runner: &dyn CommandRunner,
         command: &str,
     ) -> Result<(String, String), String> {
+        let (_tx, cancel) = tokio::sync::watch::channel(false);
+        self.start_with_id_cancellable(runner, command, cancel)
+            .await
+    }
+
+    pub(crate) async fn start_with_id_cancellable(
+        &self,
+        runner: &dyn CommandRunner,
+        command: &str,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(String, String), String> {
+        if *cancel.borrow() {
+            return Err("command cancelled.".into());
+        }
         let slot = self.reserve_slot()?;
 
         let mut std_cmd = build_command_blocking(runner, command)?;
@@ -2547,7 +2561,14 @@ impl BackgroundProcessManager {
             runner.background_keepalive(),
         );
 
-        tokio::time::sleep(BG_STARTUP_SETTLE).await;
+        tokio::select! {
+            biased;
+            _ = crate::wait_cancelled(&mut cancel) => {
+                let _ = self.stop(&id).await;
+                return Err("command cancelled.".into());
+            }
+            _ = tokio::time::sleep(BG_STARTUP_SETTLE) => {}
+        }
 
         let (status_line, bytes) = {
             let mut g = state.lock().unwrap_or_else(|e| e.into_inner());

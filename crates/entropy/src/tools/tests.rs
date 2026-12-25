@@ -4889,3 +4889,97 @@ async fn background_process_start_sets_noninteractive_env() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn list_dir_and_read_dir_do_not_hide_directories_for_file_only_hidden_globs() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-hidden-file-glob-dir-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("app.local/src")).unwrap();
+    std::fs::write(dir.join("app.local/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    std::fs::write(dir.join("notes.local"), "secret\n").unwrap();
+
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        None,
+        false,
+    )
+    .unwrap()
+    .with_path_rules(crate::path_rules::PathBoundaryRules {
+        hidden_paths: vec!["*.local".into()],
+        write_protected_paths: Vec::new(),
+    });
+    let (_tx, cancel) = watch::channel(false);
+
+    let root_list = ws
+        .run("read", &json!({ "path": "." }).to_string(), cancel.clone())
+        .await;
+    assert!(
+        root_list.contains("app.local/") && !root_list.contains("notes.local"),
+        "root dir listing should show `app.local/` and hide `notes.local`, got: {root_list}"
+    );
+
+    let sub_list = ws
+        .run("read", &json!({ "path": "app.local" }).to_string(), cancel.clone())
+        .await;
+    assert!(
+        !sub_list.starts_with("Error:") && sub_list.contains("src/"),
+        "reading directory `app.local` should succeed under file-only `*.local` rule, got: {sub_list}"
+    );
+
+    let hidden_file = ws
+        .run("read", &json!({ "path": "notes.local" }).to_string(), cancel)
+        .await;
+    assert!(
+        hidden_file.starts_with("Error:"),
+        "reading hidden file `notes.local` must still be blocked, got: {hidden_file}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_process_start_cancellable_aborts_before_spawn_and_stops_on_settle_cancel() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-bg-cancel-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let runner = LocalShellRunner::new(dir.clone());
+    let mgr = BackgroundProcessManager::new();
+
+    // 1. Pre-cancelled watch channel must refuse to spawn.
+    let (_tx1, cancel1) = watch::channel(true);
+    let err = mgr
+        .start_with_id_cancellable(&runner, "sleep 30", cancel1)
+        .await
+        .expect_err("pre-cancelled background start must error");
+    assert!(err.contains("cancelled"), "{err}");
+    assert!(mgr.list().contains("No background"), "unexpected bg list: {}", mgr.list());
+
+    // 2. Cancelling during startup settle must stop the spawned process cleanly.
+    let (tx2, cancel2) = watch::channel(false);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let _ = tx2.send(true);
+    });
+    let err = mgr
+        .start_with_id_cancellable(&runner, "sleep 30", cancel2)
+        .await
+        .expect_err("cancelled background start during settle must error");
+    assert!(err.contains("cancelled"), "{err}");
+    assert!(
+        !mgr.list().contains("running"),
+        "cancelled background process must not remain running: {}",
+        mgr.list()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
