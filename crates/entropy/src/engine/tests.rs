@@ -4475,3 +4475,90 @@ fn tasks_items_replacement_deduplicates_explicit_and_default_ids() {
     assert_eq!(unique.len(), 4, "task IDs must be unique: {ids:?}");
     assert_eq!(ids[0], "2");
 }
+
+#[test]
+fn unopened_closing_think_tag_splits_when_adjacent_to_backticks_or_quotes() {
+    let mut after_code = StreamReply {
+        content: "Check `foo`</think>\nFinal answer.".into(),
+        ..Default::default()
+    };
+    crate::engine::sse::normalize_inline_thinking(&mut after_code);
+    assert_eq!(after_code.reasoning, "Check `foo`");
+    assert_eq!(after_code.content, "Final answer.");
+
+    let mut after_quote = StreamReply {
+        content: "Return \"ok\"</think>\nok".into(),
+        ..Default::default()
+    };
+    crate::engine::sse::normalize_inline_thinking(&mut after_quote);
+    assert_eq!(after_quote.reasoning, "Return \"ok\"");
+    assert_eq!(after_quote.content, "ok");
+
+    let mut before_quote = StreamReply {
+        content: "reasoning\n</think>\"Quoted answer\"".into(),
+        ..Default::default()
+    };
+    crate::engine::sse::normalize_inline_thinking(&mut before_quote);
+    assert_eq!(before_quote.reasoning, "reasoning");
+    assert_eq!(before_quote.content, "\"Quoted answer\"");
+
+    // Standalone quoted tag on both sides must still be treated as literal prose.
+    let mut quoted_both = StreamReply {
+        content: "Never emit \"</think>\"\nin prose.".into(),
+        ..Default::default()
+    };
+    crate::engine::sse::normalize_inline_thinking(&mut quoted_both);
+    assert!(quoted_both.reasoning.is_empty());
+    assert!(quoted_both.content.contains("\"</think>\""));
+}
+
+#[test]
+fn sse_zero_cached_tokens_does_not_clobber_prior_or_fallback_cache_hits() {
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+
+    // Chunk 1 reports cached_tokens = 400; chunk 2 reports cached_tokens = 0 with completion_tokens.
+    let ev1 = format!(
+        "data: {}\n",
+        json!({
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 0,
+                "prompt_tokens_details": { "cached_tokens": 400 }
+            }
+        })
+    );
+    let ev2 = format!(
+        "data: {}\n",
+        json!({
+            "usage": {
+                "prompt_tokens": 0,
+                "completion_tokens": 85,
+                "prompt_tokens_details": { "cached_tokens": 0 }
+            }
+        })
+    );
+    crate::engine::sse::consume_sse_event(ev1.as_bytes(), &mut reply, &mut calls).unwrap();
+    crate::engine::sse::consume_sse_event(ev2.as_bytes(), &mut reply, &mut calls).unwrap();
+    let usage = reply.usage.expect("usage recorded");
+    assert_eq!(usage.prompt_tokens, 1200);
+    assert_eq!(usage.completion_tokens, 85);
+    assert_eq!(usage.cached_tokens, 400);
+
+    // Same chunk emitting cached_tokens: 0 alongside timings.cache_n: 1800 falls through to cache_n.
+    let mut reply2 = StreamReply::default();
+    let mut calls2 = Vec::new();
+    let ev3 = format!(
+        "data: {}\n",
+        json!({
+            "usage": {
+                "prompt_tokens": 2000,
+                "completion_tokens": 50,
+                "prompt_tokens_details": { "cached_tokens": 0 }
+            },
+            "timings": { "cache_n": 1800 }
+        })
+    );
+    crate::engine::sse::consume_sse_event(ev3.as_bytes(), &mut reply2, &mut calls2).unwrap();
+    assert_eq!(reply2.usage.expect("usage recorded").cached_tokens, 1800);
+}

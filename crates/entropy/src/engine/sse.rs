@@ -345,7 +345,7 @@ pub(crate) fn find_unopened_closing_think_tag(raw: &str) -> Option<(usize, usize
                     let prev_char = i.checked_sub(1).map(|p| bytes[p]);
                     let next_char = bytes.get(i + close.len()).copied();
                     let quoted = matches!(prev_char, Some(b'"' | b'\'' | b'`'))
-                        || matches!(next_char, Some(b'"' | b'\'' | b'`'));
+                        && matches!(next_char, Some(b'"' | b'\'' | b'`'));
                     if !quoted {
                         let preceded_by_line_start = {
                             let line_start = raw[..i].rfind('\n').map_or(0, |p| p + 1);
@@ -685,12 +685,19 @@ pub(crate) fn consume_sse_event_with_state(
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
                 .and_then(Value::as_u64)
-                .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+                .filter(|&n| n > 0)
+                .or_else(|| {
+                    usage
+                        .get("prompt_cache_hit_tokens")
+                        .and_then(Value::as_u64)
+                        .filter(|&n| n > 0)
+                })
                 .or_else(|| {
                     value
                         .get("timings")
                         .and_then(|t| t.get("cache_n"))
                         .and_then(Value::as_u64)
+                        .filter(|&n| n > 0)
                 })
                 .unwrap_or_else(|| prev.map_or(0, |u| u.cached_tokens));
             if let Some(rt) = usage

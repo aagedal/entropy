@@ -920,6 +920,8 @@ pub fn normalize_base_url(raw: &str) -> String {
     }
     if has_non_root_path(without_query) {
         without_query.to_string()
+    } else if is_native_gemini_url(without_query) {
+        format!("{without_query}/v1beta")
     } else {
         format!("{without_query}/v1")
     }
@@ -1618,7 +1620,9 @@ pub fn validate_and_normalize_endpoint_url(raw: &str) -> Result<String, String> 
     }
 
     let cleaned = expanded.trim_end_matches('/');
-    if cleaned.contains('?') || WireProtocol::explicit_from_endpoint_url(cleaned).is_some() {
+    if is_native_gemini_url(cleaned) && !has_non_root_path(cleaned) {
+        Ok(format!("{cleaned}/v1beta"))
+    } else if cleaned.contains('?') || WireProtocol::explicit_from_endpoint_url(cleaned).is_some() {
         Ok(cleaned.to_string())
     } else {
         Ok(normalize_base_url(cleaned))
@@ -2557,6 +2561,20 @@ mod tests {
             )
             .unwrap(),
             "https://my-azure.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"
+        );
+        // Bare native Gemini host must normalize to `/v1beta` rather than dropping the version path.
+        assert_eq!(
+            validate_and_normalize_endpoint_url("https://generativelanguage.googleapis.com")
+                .unwrap(),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert_eq!(
+            validate_and_normalize_endpoint_url("generativelanguage.googleapis.com").unwrap(),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert_eq!(
+            normalize_base_url("https://generativelanguage.googleapis.com"),
+            "https://generativelanguage.googleapis.com/v1beta"
         );
 
         // Invalid inputs
