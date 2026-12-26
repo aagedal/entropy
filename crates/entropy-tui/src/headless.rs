@@ -388,10 +388,12 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         bail!("{msg}");
     }
     let sandbox = config.sandbox_mode().unwrap_or(SandboxMode::Off);
+    let active_model =
+        (!connection.model.trim().is_empty()).then_some(connection.model.as_str());
+    let effective_toolset =
+        config.effective_toolset(connection.profile.as_deref(), active_model);
     let minimal_context =
-        config.effective_minimal_context_for_active_profile(connection.profile.as_deref())
-            && capabilities.bash
-            && capabilities.edits;
+        effective_toolset.is_bash_only() && capabilities.bash && capabilities.edits;
     let sessions = Arc::new(SessionManager::new());
     let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (startup_cancel_tx, mut startup_cancel_rx) = tokio::sync::watch::channel(false);
@@ -406,7 +408,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         }
     });
 
-    let mcp = if minimal_context {
+    let mcp = if minimal_context || !effective_toolset.mcp {
         None
     } else {
         let stripped_env = entropy::collect_config_secret_env_vars(&config);
@@ -438,7 +440,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         }
     };
 
-    let lsp = if minimal_context || !workspace_trusted {
+    let lsp = if minimal_context || !effective_toolset.lsp || !workspace_trusted {
         None
     } else {
         let lsp_auto = entropy::is_lsp_post_edit_mode(config.post_edit_check.as_deref());

@@ -9,9 +9,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
-};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -1573,18 +1571,15 @@ pub(super) fn draw_transcript(
     *state.transcript_hit_rows.borrow_mut() = hit_rows;
     *state.visible_plain_lines.borrow_mut() = (scroll_top, visible_plain);
 
+    let text_area = Rect {
+        width: text_width,
+        ..inner
+    };
     let paragraph = Paragraph::new(visible_lines);
-    frame.render_widget(paragraph, inner);
+    frame.render_widget(paragraph, text_area);
 
     if has_scrollbar {
-        let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
-        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .track_symbol(Some(" "))
-            .thumb_symbol("┃")
-            .thumb_style(Style::default().fg(c_border_subtle()));
-        frame.render_stateful_widget(scrollbar, inner, &mut sb_state);
+        super::render_scrollbar(frame, inner, max_scroll, scroll_top, visible);
     }
 
     // Floating Vim copy-mode status pill when keyboard-only transcript selection is active.

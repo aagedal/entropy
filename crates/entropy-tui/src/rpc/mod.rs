@@ -265,11 +265,8 @@ where
         };
     }
 
-    let initial_minimal = cfg
-        .config
-        .effective_minimal_context_for_active_profile(cfg.connection.profile.as_deref())
-        && cfg.capabilities.bash
-        && cfg.capabilities.edits;
+    let initial_ts = rpc_effective_toolset(&cfg);
+    let initial_minimal = rpc_minimal_context(&cfg);
     let mut mcp_active_configs: std::collections::BTreeMap<String, entropy::McpServerConfig> =
         std::collections::BTreeMap::new();
     let mut mcp_manager: Option<Arc<McpManager>> = None;
@@ -277,7 +274,7 @@ where
     let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
     let rpc_stripped_env = entropy::collect_config_secret_env_vars(&cfg.config);
     entropy::register_process_stripped_env_vars(&rpc_stripped_env);
-    let lsp_manager = if initial_minimal || !cfg.workspace_trusted {
+    let lsp_manager = if initial_minimal || !initial_ts.lsp || !cfg.workspace_trusted {
         None
     } else if lsp_auto || !cfg.config.lsp.is_empty() {
         let mgr = LspManager::new(&cfg.workspace_root, cfg.config.lsp.clone(), lsp_auto)
@@ -894,13 +891,7 @@ where
                     RpcCommand::State => {
                         let (_, last_metrics, session_metrics) =
                             metrics_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        let minimal_context = cfg
-                            .config
-                            .effective_minimal_context_for_active_profile(
-                                cfg.connection.profile.as_deref(),
-                            )
-                            && cfg.capabilities.bash
-                            && cfg.capabilities.edits;
+                        let minimal_context = rpc_minimal_context(&cfg);
                         write_ok(
                             &writer,
                             req_id,
@@ -944,13 +935,12 @@ where
                             &budget,
                             &chat.prune_state,
                         );
-                        let minimal_context = cfg
-                            .config
-                            .effective_minimal_context_for_active_profile(
-                                cfg.connection.profile.as_deref(),
-                            )
-                            && cfg.capabilities.bash
-                            && cfg.capabilities.edits;
+                        let eff_toolset = if plan_mode {
+                            entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly)
+                        } else {
+                            rpc_effective_toolset(&cfg)
+                        };
+                        let minimal_context = rpc_minimal_context(&cfg);
                         let discovered_skills = if minimal_context {
                             Vec::new()
                         } else {
@@ -970,7 +960,7 @@ where
                         prompt_cfg.subagents = if minimal_context {
                             false
                         } else {
-                            cfg.capabilities.subagents
+                            cfg.capabilities.subagents && eff_toolset.subagent
                         };
                         prompt_cfg.skills = if minimal_context || !cfg.config.auto_load_skills_enabled() {
                             Vec::new()
@@ -978,6 +968,7 @@ where
                             discovered_skills
                         };
                         prompt_cfg.minimal_context = minimal_context;
+                        prompt_cfg.toolset = Some(eff_toolset);
                         if minimal_context && !cfg.sandbox.is_enabled() {
                             prompt_cfg.environment_note = None;
                         }
@@ -1002,21 +993,23 @@ where
                         let system_tokens = context::estimate_value_tokens(&system_val);
                         let message_tokens: u64 =
                             active.iter().map(context::estimate_value_tokens).sum();
-                        let eff_toolset = cfg.config.effective_toolset(
-                            cfg.connection.profile.as_deref(),
-                            Some(cfg.connection.model.as_str()),
-                        );
-                        let tool_tokens: u64 = if minimal_context {
-                            90
-                        } else if eff_toolset == entropy::ToolSet::from_preset(entropy::ToolPreset::ChatOnly) {
+                        let mcp_tokens: u64 = if minimal_context || !eff_toolset.mcp {
                             0
                         } else {
-                            (if plan_mode { 360 } else { 620 })
-                                + mcp_manager.as_ref().map_or(0, |m| {
-                                    let n = m.tool_count();
-                                    if n > entropy::LAZY_MCP_THRESHOLD { 120 } else { (n as u64) * 90 }
-                                })
+                            mcp_manager.as_ref().map_or(0, |m| {
+                                let n = m.tool_count();
+                                if n > entropy::LAZY_MCP_THRESHOLD {
+                                    120
+                                } else {
+                                    (n as u64) * 90
+                                }
+                            })
                         };
+                        let tool_tokens: u64 = eff_toolset.estimated_schema_tokens(
+                            cfg.config.edit_mode.unwrap_or_default(),
+                            lsp_manager.is_some(),
+                        ) as u64
+                            + mcp_tokens;
                         let estimated_total = system_tokens + message_tokens + tool_tokens;
                         write_ok(
                             &writer,
@@ -1588,13 +1581,7 @@ where
                                     &mcp_sync_gen,
                                     &internal_tx,
                                 );
-                                let minimal_context = cfg
-                                    .config
-                                    .effective_minimal_context_for_active_profile(
-                                        cfg.connection.profile.as_deref(),
-                                    )
-                                    && cfg.capabilities.bash
-                                    && cfg.capabilities.edits;
+                                let minimal_context = rpc_minimal_context(&cfg);
                                 write_ok(
                                     &writer,
                                     req_id,
@@ -1642,6 +1629,14 @@ where
                             })
                             .or_else(|| infer_context_window(trimmed))
                             .unwrap_or(cfg.connection.context_window);
+                        sync_rpc_mcp_manager(
+                            &cfg,
+                            &mut mcp_active_configs,
+                            &mut mcp_manager,
+                            &mut mcp_pending,
+                            &mcp_sync_gen,
+                            &internal_tx,
+                        );
                         write_ok(
                             &writer,
                             req_id,
@@ -2212,11 +2207,7 @@ fn spawn_rpc_turn(
     ));
     let git_checkpoints_enabled = cfg.config.git_checkpoints_enabled();
     let workspace_root_for_ckpt = cfg.workspace_root.clone();
-    let minimal_context = cfg
-        .config
-        .effective_minimal_context_for_active_profile(cfg.connection.profile.as_deref())
-        && cfg.capabilities.bash
-        && cfg.capabilities.edits;
+    let minimal_context = rpc_minimal_context(cfg);
     let discovered_skills = if minimal_context {
         Vec::new()
     } else {
@@ -2264,11 +2255,8 @@ fn spawn_rpc_turn(
         }
     };
     turn_cfg.max_steps = cfg.max_steps.clamp(1, MAX_STEPS * 4);
-    let eff_toolset = cfg.config.effective_toolset(
-        cfg.connection.profile.as_deref(),
-        Some(cfg.connection.model.as_str()),
-    );
-    turn_cfg.ask_user = eff_toolset.ask_user;
+    let eff_toolset = rpc_effective_toolset(cfg);
+    turn_cfg.ask_user = eff_toolset.ask_user && !turn_cfg.minimal_context;
 
     let mut chat_clone = chat.clone();
     let chat_id = chat_clone.id.clone();
@@ -2335,6 +2323,30 @@ fn spawn_rpc_turn(
     Ok(())
 }
 
+fn rpc_effective_toolset(cfg: &RpcConfig) -> entropy::ToolSet {
+    let model = (!cfg.connection.model.trim().is_empty()).then_some(cfg.connection.model.as_str());
+    let mut ts = cfg
+        .config
+        .effective_toolset(cfg.connection.profile.as_deref(), model);
+    if !cfg.capabilities.edits {
+        ts.write = false;
+        ts.edit = false;
+        ts.apply_patch = false;
+    }
+    if !cfg.capabilities.bash {
+        ts.bash = false;
+    }
+    if !cfg.capabilities.subagents {
+        ts.subagent = false;
+        ts.swarm = false;
+    }
+    ts
+}
+
+fn rpc_minimal_context(cfg: &RpcConfig) -> bool {
+    cfg.capabilities.bash && cfg.capabilities.edits && rpc_effective_toolset(cfg).is_bash_only()
+}
+
 fn sync_rpc_mcp_manager(
     cfg: &RpcConfig,
     active_configs: &mut std::collections::BTreeMap<String, entropy::McpServerConfig>,
@@ -2343,12 +2355,9 @@ fn sync_rpc_mcp_manager(
     mcp_sync_gen: &Arc<AtomicU64>,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
 ) {
-    let minimal_context = cfg
-        .config
-        .effective_minimal_context_for_active_profile(cfg.connection.profile.as_deref())
-        && cfg.capabilities.bash
-        && cfg.capabilities.edits;
-    let next = if minimal_context {
+    let eff_toolset = rpc_effective_toolset(cfg);
+    let minimal_context = rpc_minimal_context(cfg);
+    let next = if minimal_context || !eff_toolset.mcp {
         std::collections::BTreeMap::new()
     } else {
         crate::filter_allowed_mcp_servers(&cfg.config.mcp, cfg.capabilities, cfg.sandbox)

@@ -546,7 +546,7 @@ impl Workspace {
 
     /// Returns `true` when file edits (`write`/`edit`/patch apply) are enabled on this workspace.
     pub fn allows_edits(&self) -> bool {
-        self.edits
+        self.edits && self.toolset().allows_edits()
     }
 
     /// Records a pre-modification snapshot of `rel_or_abs_path` into the active turn checkpoint
@@ -615,7 +615,7 @@ impl Workspace {
             }
             return tools;
         }
-        let ts = self.toolset.unwrap_or_default();
+        let ts = self.toolset();
         let mut tools = Vec::new();
         if ts.read {
             tools.push(tool(
@@ -664,7 +664,7 @@ impl Workspace {
             ));
         }
         if self.lsp.is_some() && ts.lsp {
-            if self.edits {
+            if self.allows_edits() {
                 tools.push(tool(
                     "lsp",
                     "LSP lookup/refactor (line optional with symbol).",
@@ -891,7 +891,7 @@ impl Workspace {
                 "Error: minimal context mode only exposes the `bash` tool (`{name}` is disabled)."
             );
         }
-        let ts = self.toolset.unwrap_or_default();
+        let ts = self.toolset();
         if matches!(
             name,
             "read" | "glob" | "grep" | "write" | "edit" | "apply_patch" | "bash" | "lsp"

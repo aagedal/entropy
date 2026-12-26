@@ -6436,3 +6436,26 @@ fn format_tool_for_wire_matches_each_protocol_payload() {
     let gem_list = format_tools_for_wire(WireProtocol::GoogleGenAi, &[canonical]);
     assert_eq!(gem_list[0]["functionDeclarations"][0]["name"], "read");
 }
+
+#[test]
+fn consume_gemini_sse_falls_back_to_value_on_unexpected_field_types() {
+    // Numeric `functionCall.id` fails typed `GeminiSseChunk` string deserialization, so the
+    // `Value` fallback must still capture text, tool call, and usage instead of dropping the chunk.
+    let raw = concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[",
+        "{\"text\":\"Checking \"},",
+        "{\"functionCall\":{\"id\":42,\"name\":\"read\",\"args\":{\"path\":\"src/lib.rs\"}}}",
+        "]},\"finishReason\":\"STOP\"}],",
+        "\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5}}\n\n"
+    );
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    consume_gemini_sse(raw.as_bytes(), &mut reply, &mut calls).unwrap();
+    assert_eq!(reply.content, "Checking ");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "42");
+    assert_eq!(calls[0].name, "read");
+    let usage = reply.usage.expect("expected usage metadata");
+    assert_eq!(usage.prompt_tokens, 10);
+    assert_eq!(usage.completion_tokens, 5);
+}

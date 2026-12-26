@@ -131,12 +131,13 @@ impl AppState {
     fn build_subagent_preview_handler(
         &self,
         shell_runner: Option<Arc<dyn CommandRunner>>,
+        allow_worktree: bool,
         swarm_enabled: bool,
         board_enabled: bool,
     ) -> DefaultSubagentHandler {
         let folders = vec![WorkspaceFolder {
             path: self.workspace_root.clone(),
-            writable: self.capabilities.edits,
+            writable: allow_worktree,
         }];
         DefaultSubagentHandler {
             project_name: self.project_name.clone(),
@@ -156,7 +157,7 @@ impl AppState {
                 runner: shell_runner,
                 sandbox: self.sandbox,
                 sandbox_writable_paths: Vec::new(),
-                allow_worktree: self.capabilities.edits,
+                allow_worktree,
                 rules: self.config.permissions.clone(),
                 secret_env_vars: Vec::new(),
                 direct_secrets: Vec::new(),
@@ -211,7 +212,8 @@ impl AppState {
             }
             if self.capabilities.subagents && effective_ts.subagent {
                 let sub = self.build_subagent_preview_handler(
-                    shell_runner.clone(),
+                    effective_ts.bash.then(|| shell_runner.clone()).flatten(),
+                    self.capabilities.edits && effective_ts.allows_edits(),
                     effective_ts.swarm,
                     effective_ts.board,
                 );
@@ -436,18 +438,22 @@ impl AppState {
             ToolId::AskUser => vec![entropy::ask_user_tool_definition()],
             ToolId::Subagent => {
                 let sub = self.build_subagent_preview_handler(
-                    Some(Arc::clone(&runner)),
+                    (self.capabilities.bash && draft.bash).then(|| Arc::clone(&runner)),
+                    self.capabilities.edits && draft.allows_edits(),
                     draft.swarm,
                     draft.board,
                 );
                 vec![sub.tool_definition()]
             }
             ToolId::Swarm => {
+                let sub_runner =
+                    (self.capabilities.bash && draft.bash).then(|| Arc::clone(&runner));
+                let allow_wt = self.capabilities.edits && draft.allows_edits();
                 let without = self
-                    .build_subagent_preview_handler(Some(Arc::clone(&runner)), false, draft.board)
+                    .build_subagent_preview_handler(sub_runner.clone(), allow_wt, false, draft.board)
                     .tool_definition();
                 let with = self
-                    .build_subagent_preview_handler(Some(Arc::clone(&runner)), true, draft.board)
+                    .build_subagent_preview_handler(sub_runner, allow_wt, true, draft.board)
                     .tool_definition();
                 let tok_without = format_tool_for_wire(wire, &without)
                     .as_ref()

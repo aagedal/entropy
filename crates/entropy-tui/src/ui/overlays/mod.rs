@@ -11,8 +11,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
-    ScrollbarOrientation, ScrollbarState, Wrap,
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -1534,13 +1533,7 @@ fn render_wrapped_scrollable_lines(
         .collect();
     frame.render_widget(Paragraph::new(visible), text_area);
     if max_scroll > 0 && area.width > 2 {
-        let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
-        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .thumb_symbol("┃")
-            .thumb_style(Style::default().fg(c_border_subtle()));
-        frame.render_stateful_widget(scrollbar, area, &mut sb_state);
+        super::render_scrollbar(frame, area, max_scroll, scroll_top, area.height as usize);
     }
 }
 
@@ -1573,13 +1566,7 @@ fn render_scrolled_lines_with_follow(
     let visible: Vec<Line<'static>> = lines[scroll_top..end].to_vec();
     frame.render_widget(Paragraph::new(visible), text_area);
     if has_sb {
-        let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
-        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .thumb_symbol("┃")
-            .thumb_style(Style::default().fg(c_border_subtle()));
-        frame.render_stateful_widget(scrollbar, area, &mut sb_state);
+        super::render_scrollbar(frame, area, max_scroll, scroll_top, view_h);
     }
 }
 

@@ -4,10 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Scrollbar,
-    ScrollbarOrientation, ScrollbarState,
-};
+use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph};
 
 use crate::state::{AppState, truncate_inline};
 use super::{list_highlight_style, render_scrollable_modal_lines, surface_style};
@@ -508,16 +505,7 @@ pub(super) fn draw_tool_payload_inspector(
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(1), Constraint::Length(1)])
             .split(inner);
-        let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
-            .position(clamped_scroll)
-            .viewport_content_length(visible_h);
-        frame.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .thumb_style(Style::default().fg(c_accent()))
-                .track_style(Style::default().fg(c_border_subtle())),
-            split[1],
-            &mut sb_state,
-        );
+        super::super::render_scrollbar(frame, split[1], max_scroll, clamped_scroll, visible_h);
         split[0]
     } else {
         inner

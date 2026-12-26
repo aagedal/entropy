@@ -5,8 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Scrollbar,
-    ScrollbarOrientation, ScrollbarState, Wrap,
+    Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Wrap,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -536,13 +535,7 @@ pub(super) fn draw_command_detail_overlay(
             .collect();
         frame.render_widget(Paragraph::new(visible), text_area);
         if has_sb {
-            let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
-            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None)
-                .thumb_symbol("┃")
-                .thumb_style(Style::default().fg(c_border_subtle()));
-            frame.render_stateful_widget(scrollbar, inner, &mut sb_state);
+            super::super::render_scrollbar(frame, inner, max_scroll, scroll_top, view_h);
         }
         return;
     }
@@ -1192,14 +1185,17 @@ pub(super) fn draw_agent_detail_overlay(
         }
     }
     drop(cache);
-    frame.render_widget(Paragraph::new(visible), inner);
-    if max_scroll > 0 && inner.width > 2 {
-        let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
-        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .thumb_symbol("┃")
-            .thumb_style(Style::default().fg(c_border_subtle()));
-        frame.render_stateful_widget(scrollbar, inner, &mut sb_state);
+    let has_sb = max_scroll > 0 && inner.width > 2;
+    let text_area = if has_sb {
+        Rect {
+            width: inner.width.saturating_sub(1),
+            ..inner
+        }
+    } else {
+        inner
+    };
+    frame.render_widget(Paragraph::new(visible), text_area);
+    if has_sb {
+        super::super::render_scrollbar(frame, inner, max_scroll, scroll_top, inner.height as usize);
     }
 }

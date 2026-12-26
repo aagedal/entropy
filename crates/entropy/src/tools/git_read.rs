@@ -87,6 +87,66 @@ impl GitReadProvider {
         }
     }
 
+    fn is_safe_git_rev_or_range(raw: &str) -> bool {
+        let raw = raw.trim();
+        if raw.is_empty() || raw.starts_with('-') {
+            return false;
+        }
+        if let Some((lhs, rhs)) = raw.split_once("...").or_else(|| raw.split_once("..")) {
+            if (lhs.is_empty() && rhs.is_empty()) || lhs.ends_with('.') || rhs.starts_with('.') {
+                return false;
+            }
+            let side_ok = |s: &str| s.is_empty() || crate::mentions::is_safe_git_ref(s);
+            return side_ok(lhs) && side_ok(rhs);
+        }
+        crate::mentions::is_safe_git_ref(raw)
+    }
+
+    fn extract_git_status_paths(line: &str) -> Vec<String> {
+        if line.starts_with("## ") || line.len() < 4 {
+            return Vec::new();
+        }
+        let path_part = line.get(3..).unwrap_or("");
+        if path_part.is_empty() {
+            return Vec::new();
+        }
+        let bytes = path_part.as_bytes();
+        let mut in_quotes = false;
+        let mut escaped = false;
+        let mut arrow_pos = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if in_quotes && b == b'\\' {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_quotes = !in_quotes;
+                i += 1;
+                continue;
+            }
+            if !in_quotes && path_part[i..].starts_with(" -> ") {
+                arrow_pos = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        if let Some(pos) = arrow_pos {
+            let left = crate::subagent::unescape_git_diff_path(&path_part[..pos]);
+            let right = crate::subagent::unescape_git_diff_path(&path_part[pos + 4..]);
+            vec![left, right]
+        } else {
+            vec![crate::subagent::unescape_git_diff_path(path_part)]
+        }
+    }
+
     fn filter_hidden_lines(
         workspace_root: &Path,
         path_rules: &PathBoundaryRules,
@@ -104,16 +164,10 @@ impl GitReadProvider {
             "status" => text
                 .lines()
                 .filter(|line| {
-                    let path_part = line.get(3..).unwrap_or("").trim();
-                    let target = path_part
-                        .split(" -> ")
-                        .last()
-                        .unwrap_or(path_part)
-                        .trim_matches('"');
-                    if target.is_empty() {
-                        return true;
-                    }
-                    !path_rules.is_hidden(&canon_root.join(target), &roots)
+                    let paths = Self::extract_git_status_paths(line);
+                    !paths
+                        .iter()
+                        .any(|p| !p.is_empty() && path_rules.is_hidden(&canon_root.join(p), &roots))
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
@@ -211,7 +265,7 @@ impl ToolProvider for GitReadProvider {
                 .filter(|s| !s.is_empty())
             {
                 Some(r) => {
-                    if !crate::mentions::is_safe_git_ref(r) {
+                    if !Self::is_safe_git_rev_or_range(r) {
                         return format!("Error: unsafe or invalid git ref `{r}`.");
                     }
                     Some(r.to_string())
@@ -231,11 +285,15 @@ impl ToolProvider for GitReadProvider {
             let mut git_args: Vec<String> = vec!["--no-pager".into()];
             match op.as_str() {
                 "status" => {
-                    git_args.extend(["status".into(), "--short".into(), "--branch".into()]);
-                    if let Some(p) = rel_path {
-                        git_args.push("--".into());
-                        git_args.push(p);
-                    }
+                    git_args.extend([
+                        "-c".into(),
+                        "status.relativePaths=true".into(),
+                        "status".into(),
+                        "--short".into(),
+                        "--branch".into(),
+                        "--".into(),
+                        rel_path.unwrap_or_else(|| ".".into()),
+                    ]);
                 }
                 "diff" => {
                     git_args.extend([
@@ -250,10 +308,8 @@ impl ToolProvider for GitReadProvider {
                     if let Some(r) = rev {
                         git_args.push(r);
                     }
-                    if let Some(p) = rel_path {
-                        git_args.push("--".into());
-                        git_args.push(p);
-                    }
+                    git_args.push("--".into());
+                    git_args.push(rel_path.unwrap_or_else(|| ".".into()));
                 }
                 "log" => {
                     git_args.extend([
@@ -280,10 +336,8 @@ impl ToolProvider for GitReadProvider {
                         "--patch".into(),
                     ]);
                     git_args.push(rev.unwrap_or_else(|| "HEAD".into()));
-                    if let Some(p) = rel_path {
-                        git_args.push("--".into());
-                        git_args.push(p);
-                    }
+                    git_args.push("--".into());
+                    git_args.push(rel_path.unwrap_or_else(|| ".".into()));
                 }
                 "blame" => {
                     let Some(p) = rel_path else {
@@ -355,13 +409,18 @@ impl ToolProvider for GitReadProvider {
             let out_task = tokio::spawn(async move {
                 use tokio::io::AsyncReadExt as _;
                 let mut buf = Vec::new();
+                let mut truncated = false;
                 if let Some(ref mut pipe) = stdout_pipe {
                     let _ = pipe
-                        .take(MAX_GIT_READ_STDOUT_BYTES)
+                        .take(MAX_GIT_READ_STDOUT_BYTES.saturating_add(1))
                         .read_to_end(&mut buf)
                         .await;
+                    if (buf.len() as u64) > MAX_GIT_READ_STDOUT_BYTES {
+                        buf.truncate(MAX_GIT_READ_STDOUT_BYTES as usize);
+                        truncated = true;
+                    }
                 }
-                buf
+                (buf, truncated)
             });
             let err_task = tokio::spawn(async move {
                 use tokio::io::AsyncReadExt as _;
@@ -408,11 +467,11 @@ impl ToolProvider for GitReadProvider {
                     }
                 }
             };
-            let stdout_bytes = out_task.await.unwrap_or_default();
+            let (stdout_bytes, stdout_truncated) = out_task.await.unwrap_or_default();
             let stderr_bytes = err_task.await.unwrap_or_default();
             let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
             let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
-            if !status.success() {
+            if !status.success() && !(stdout_truncated && stderr.trim().is_empty()) {
                 let err_msg = stderr.trim();
                 return format!(
                     "Error: git {} failed: {}",
@@ -507,12 +566,57 @@ mod tests {
         run_git(&["commit", "-q", "-m", "add secret"]);
         run_git(&["config", "diff.external", "false"]);
         let show_out = provider
-            .run("git_read", r#"{"op":"show","rev":"HEAD"}"#, rx, None)
+            .run("git_read", r#"{"op":"show","rev":"HEAD"}"#, rx.clone(), None)
             .await;
         assert!(!show_out.contains("SECRET=1"), "hidden diff leaked: {show_out}");
         assert!(
             !show_out.lines().any(|l| l.contains(".env") && l.contains('|')),
             "hidden --stat line leaked: {show_out}"
+        );
+
+        // Revision ranges (`HEAD~1..HEAD`) must be accepted.
+        let range_log = provider
+            .run("git_read", r#"{"op":"log","rev":"HEAD~1..HEAD"}"#, rx.clone(), None)
+            .await;
+        assert!(range_log.contains("add secret"), "{range_log}");
+        assert!(!range_log.contains("initial commit"), "{range_log}");
+
+        // Status rename filter must block lines whose SOURCE is hidden (`R  .env -> visible.txt`).
+        let status_filtered = GitReadProvider::filter_hidden_lines(
+            &dir,
+            &PathBoundaryRules::new(vec![".env".into()], vec![]),
+            "status",
+            None,
+            "## main\nR  .env -> visible.txt\n M hello.txt\n".into(),
+        );
+        assert!(!status_filtered.contains("visible.txt"), "{status_filtered}");
+        assert!(status_filtered.contains("hello.txt"), "{status_filtered}");
+
+        // Subdirectory workspace must not leak sibling directory diffs or status entries.
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join("sibling")).unwrap();
+        std::fs::write(dir.join("sub/in.txt"), "inside\n").unwrap();
+        std::fs::write(dir.join("sibling/out.txt"), "outside\n").unwrap();
+        run_git(&["add", "sub/in.txt", "sibling/out.txt"]);
+        run_git(&["commit", "-q", "-m", "add sub and sibling"]);
+        std::fs::write(dir.join("sub/in.txt"), "inside_changed\n").unwrap();
+        std::fs::write(dir.join("sibling/out.txt"), "OUTSIDE_LEAK\n").unwrap();
+        let sub_provider = GitReadProvider::new(dir.join("sub"), PathBoundaryRules::default());
+        let sub_status = sub_provider
+            .run("git_read", r#"{"op":"status"}"#, rx.clone(), None)
+            .await;
+        assert!(sub_status.contains("in.txt"), "{sub_status}");
+        assert!(
+            !sub_status.contains("sibling") && !sub_status.contains("out.txt"),
+            "sibling leaked in subdirectory git_read status: {sub_status}"
+        );
+        let sub_diff = sub_provider
+            .run("git_read", r#"{"op":"diff"}"#, rx, None)
+            .await;
+        assert!(sub_diff.contains("+inside_changed"), "{sub_diff}");
+        assert!(
+            !sub_diff.contains("OUTSIDE_LEAK"),
+            "sibling leaked in subdirectory git_read diff: {sub_diff}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

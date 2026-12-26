@@ -898,11 +898,12 @@ impl AppState {
             );
         } else {
             self.capabilities = self.build_capabilities;
+            let active_model = (!self.connection.model.trim().is_empty())
+                .then_some(self.connection.model.as_str());
             let config_wants_minimal = self
                 .config
-                .effective_minimal_context_for_active_profile(
-                    self.connection.profile.as_deref(),
-                );
+                .effective_toolset(self.connection.profile.as_deref(), active_model)
+                .is_bash_only();
             let restore_minimal = (self.was_minimal_before_plan
                 || (self.minimal_context_user_override != Some(false)
                     && (self.cli_overrides.minimal_context || config_wants_minimal)))
@@ -1593,41 +1594,45 @@ impl AppState {
         pending: entropy::ToolSet,
         save_target: ToolSaveTarget,
     ) -> bool {
+        let mut sandbox_changed = false;
         if enable_workspace_net && self.sandbox != SandboxMode::WorkspaceNet {
             if let Err(err) =
                 entropy::SandboxedShellRunner::check_available_for_mode(SandboxMode::WorkspaceNet)
             {
                 self.push_notice(
                     format!(
-                        "Cannot enable OS sandbox (`workspace-net`): {err}. Keeping current sandbox (`{}`).",
+                        "Cannot enable OS sandbox (`workspace-net`): {err}. Web tools were not enabled; keeping current sandbox (`{}`).",
                         self.sandbox.config_value()
                     ),
                     true,
                 );
-            } else {
-                self.sandbox = SandboxMode::WorkspaceNet;
-                self.persistent_runner = None;
-                self.push_notice(
-                    "OS sandbox switched to `workspace-net` (workspace+temp writes, outbound web allowed).",
-                    false,
-                );
+                self.set_warn_toast("OS sandbox unavailable; web tools not enabled");
+                return false;
             }
+            self.sandbox = SandboxMode::WorkspaceNet;
+            self.persistent_runner = None;
+            sandbox_changed = true;
+            self.push_notice(
+                "OS sandbox switched to `workspace-net` (workspace+temp writes, outbound web allowed).",
+                false,
+            );
         }
-        self.commit_toolset_with_save(pending, save_target, true)
+        let reconnect = self.commit_toolset_with_save(pending, save_target, true);
+        reconnect || (sandbox_changed && !self.config.mcp.is_empty())
     }
 
-    fn commit_toolset_with_save(
+    /// Persists `next` to the requested global/model/profile config target and emits a confirmation
+    /// notice/toast (or warning toast on error).
+    pub fn persist_toolset_save(
         &mut self,
         next: entropy::ToolSet,
         save_target: ToolSaveTarget,
-        require_minimal_confirm: bool,
     ) -> bool {
+        let label = next.preset_label();
         match save_target {
-            ToolSaveTarget::SessionOnly => self.apply_toolset(next, require_minimal_confirm),
+            ToolSaveTarget::SessionOnly => true,
             ToolSaveTarget::Global => match self.save_toolset_global(next) {
                 Ok(()) => {
-                    let label = next.preset_label();
-                    let reconnect = self.apply_toolset(next, require_minimal_confirm);
                     self.push_notice(
                         format!(
                             "Saved {label} as global default toolset in ~/.config/entropy/config.toml."
@@ -1635,7 +1640,7 @@ impl AppState {
                         false,
                     );
                     self.set_toast(format!("Saved global default: {label}"));
-                    reconnect
+                    true
                 }
                 Err(err) => {
                     self.set_warn_toast(err);
@@ -1644,8 +1649,6 @@ impl AppState {
             },
             ToolSaveTarget::Model => match self.save_toolset_for_model(next) {
                 Ok(model_name) => {
-                    let label = next.preset_label();
-                    let reconnect = self.apply_toolset(next, require_minimal_confirm);
                     self.push_notice(
                         format!(
                             "Saved {label} toolset for model `{model_name}` in ~/.config/entropy/config.toml."
@@ -1653,7 +1656,7 @@ impl AppState {
                         false,
                     );
                     self.set_toast(format!("Saved {label} for {model_name}"));
-                    reconnect
+                    true
                 }
                 Err(err) => {
                     self.set_warn_toast(err);
@@ -1662,8 +1665,6 @@ impl AppState {
             },
             ToolSaveTarget::Profile => match self.save_toolset_for_profile(next) {
                 Ok(prof_name) => {
-                    let label = next.preset_label();
-                    let reconnect = self.apply_toolset(next, require_minimal_confirm);
                     self.push_notice(
                         format!(
                             "Saved {label} toolset for profile `{prof_name}` in ~/.config/entropy/config.toml."
@@ -1671,7 +1672,7 @@ impl AppState {
                         false,
                     );
                     self.set_toast(format!("Saved {label} for profile {prof_name}"));
-                    reconnect
+                    true
                 }
                 Err(err) => {
                     self.set_warn_toast(err);
@@ -1679,6 +1680,37 @@ impl AppState {
                 }
             },
         }
+    }
+
+    fn commit_toolset_with_save(
+        &mut self,
+        next: entropy::ToolSet,
+        save_target: ToolSaveTarget,
+        require_minimal_confirm: bool,
+    ) -> bool {
+        // Validate capability bounds and defer saving Minimal mode until the user confirms
+        // `Overlay::MinimalConfirm` so cancelling never leaves Minimal persisted in `config.toml`.
+        if next.is_bash_only() {
+            if !self.build_capabilities.bash || !self.build_capabilities.edits {
+                self.push_notice(
+                    "Cannot enable Minimal (bash-only) preset when shell execution or file editing is disabled (`--no-bash` / `--no-edits`).",
+                    true,
+                );
+                return false;
+            }
+            if !self.minimal_context && require_minimal_confirm {
+                self.pending_minimal_save =
+                    (save_target != ToolSaveTarget::SessionOnly).then_some(save_target);
+                self.overlay_scroll = 0;
+                self.overlay = Some(Overlay::MinimalConfirm);
+                return false;
+            }
+        }
+        if save_target != ToolSaveTarget::SessionOnly && !self.persist_toolset_save(next, save_target)
+        {
+            return false;
+        }
+        self.apply_toolset(next, false)
     }
 
     /// Saves `ts` as the default `[toolset]` in global `~/.config/entropy/config.toml`.
@@ -1755,19 +1787,26 @@ impl AppState {
             return Err("No named profile active.".into());
         };
         let cfg_ts = ts.to_config();
-        if let Some(prof) = self.config.profiles.get_mut(&prof_name) {
-            prof.toolset = cfg_ts.clone();
-            prof.minimal_context = None;
-        }
         if !cfg!(test)
             && let Some(path) = EntropyConfig::global_path()
         {
+            let mut found = false;
             mutate_global_config_file(&path, |global| {
                 if let Some(prof) = global.profiles.get_mut(&prof_name) {
                     prof.toolset = cfg_ts.clone();
                     prof.minimal_context = None;
+                    found = true;
                 }
             })?;
+            if !found {
+                return Err(format!(
+                    "Profile `{prof_name}` is defined in .entropy/config.toml, not in ~/.config/entropy/config.toml."
+                ));
+            }
+        }
+        if let Some(prof) = self.config.profiles.get_mut(&prof_name) {
+            prof.toolset = cfg_ts;
+            prof.minimal_context = None;
         }
         Ok(prof_name)
     }

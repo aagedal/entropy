@@ -137,11 +137,9 @@ impl PathResolver {
         Some(self.show(&candidate_real))
     }
 
-    pub(super) fn resolve(&self, path: &str, access: Access) -> Result<PathBuf, String> {
-        let raw_path = path.trim();
-        if raw_path.is_empty() {
-            return Err("no path given".into());
-        }
+    /// Expands `path_mapper` and `~/` and joins relative paths against `self.main()`, matching
+    /// [`Self::resolve`] without dereferencing the leaf path.
+    fn join_unmapped(&self, raw_path: &str) -> PathBuf {
         let mapped = self
             .path_mapper
             .as_ref()
@@ -156,11 +154,35 @@ impl PathResolver {
                 },
             ),
         };
-        let joined = if path.is_absolute() {
+        if path.is_absolute() {
             path
         } else {
             self.main().join(path)
-        };
+        }
+    }
+
+    /// Rejects a raw path whose leaf resolves to a symlink (after applying `path_mapper`, `~/`,
+    /// and workspace joining), preventing patch operations from mutating/deleting through symlinks.
+    pub(super) fn reject_leaf_symlink(&self, path: &str) -> Result<(), String> {
+        let raw_path = path.trim();
+        if raw_path.is_empty() {
+            return Ok(());
+        }
+        let candidate = self.join_unmapped(raw_path);
+        if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "Error: `{path}` is a symlink; refusing to modify or delete through a symlink."
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn resolve(&self, path: &str, access: Access) -> Result<PathBuf, String> {
+        let raw_path = path.trim();
+        if raw_path.is_empty() {
+            return Err("no path given".into());
+        }
+        let joined = self.join_unmapped(raw_path);
         let real =
             real_path(&joined).ok_or_else(|| format!("{}: can't resolve it", joined.display()))?;
         let folder = self

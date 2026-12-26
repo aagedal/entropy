@@ -48,9 +48,14 @@ impl SwarmBoard {
             .unwrap_or_default()
     }
 
+    fn normalize_key(raw: &str) -> String {
+        raw.trim().chars().take(MAX_BOARD_KEY_CHARS).collect()
+    }
+
     pub fn read(&self, chat_id: &str, key: &str) -> Option<BoardEntry> {
+        let key = Self::normalize_key(key);
         let guard = self.chats.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(chat_id)?.get(key.trim()).cloned()
+        guard.get(chat_id)?.get(&key).cloned()
     }
 
     pub fn write(
@@ -60,7 +65,7 @@ impl SwarmBoard {
         raw_value: &str,
         author: &str,
     ) -> Result<BoardEntry, String> {
-        let key: String = raw_key.trim().chars().take(MAX_BOARD_KEY_CHARS).collect();
+        let key = Self::normalize_key(raw_key);
         if key.is_empty() {
             return Err("Error: `board(op=\"write\")` requires a non-empty `key`.".into());
         }
@@ -91,9 +96,11 @@ impl SwarmBoard {
         let current_total: usize = map
             .iter()
             .filter(|(k, _)| k.as_str() != key.as_str())
-            .map(|(k, e)| k.len() + e.value.len())
+            .map(|(k, e)| k.chars().count() + e.value.chars().count())
             .sum();
-        if current_total + key.len() + value.len() > MAX_BOARD_TOTAL_CHARS_PER_CHAT {
+        if current_total + key.chars().count() + value.chars().count()
+            > MAX_BOARD_TOTAL_CHARS_PER_CHAT
+        {
             return Err(format!(
                 "Error: board total size limit ({MAX_BOARD_TOTAL_CHARS_PER_CHAT} chars) exceeded."
             ));
@@ -110,10 +117,11 @@ impl SwarmBoard {
     }
 
     pub fn remove(&self, chat_id: &str, key: &str) -> bool {
+        let key = Self::normalize_key(key);
         let mut guard = self.chats.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .get_mut(chat_id)
-            .is_some_and(|m| m.remove(key.trim()).is_some())
+            .is_some_and(|m| m.remove(&key).is_some())
     }
 
     pub fn clear(&self, chat_id: &str) -> usize {
@@ -305,8 +313,16 @@ mod tests {
         assert!(isolated.contains("empty"), "{isolated}");
 
         let cleared = main_prov
-            .run("board", r#"{"op":"clear"}"#, rx, None)
+            .run("board", r#"{"op":"clear"}"#, rx.clone(), None)
             .await;
         assert!(cleared.contains("Cleared 1"), "{cleared}");
+
+        // Keys longer than MAX_BOARD_KEY_CHARS must round-trip identically across write/read/remove.
+        let long_key = "k".repeat(MAX_BOARD_KEY_CHARS + 12);
+        assert!(board.write("chat-1", &long_key, "payload", "worker").is_ok());
+        let read_back = board.read("chat-1", &long_key).expect("long key must be readable");
+        assert_eq!(read_back.value, "payload");
+        assert!(board.remove("chat-1", &long_key), "long key must be removable");
+        assert!(board.read("chat-1", &long_key).is_none());
     }
 }

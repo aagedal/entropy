@@ -51,11 +51,23 @@ pub fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
     if trimmed.is_empty() {
         return Err("Error: `patch` is empty.".into());
     }
-    let ops = if trimmed.contains("*** Begin Patch")
-        || trimmed.starts_with("*** Add File:")
-        || trimmed.starts_with("*** Update File:")
-        || trimmed.starts_with("*** Delete File:")
-    {
+    let first_non_empty = normalized.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let is_structured = first_non_empty.trim_end() == "*** Begin Patch"
+        || first_non_empty.starts_with("*** Add File:")
+        || first_non_empty.starts_with("*** Update File:")
+        || first_non_empty.starts_with("*** Delete File:")
+        || {
+            let begin_pos = normalized.lines().position(|l| l.trim_end() == "*** Begin Patch");
+            let unified_pos = normalized
+                .lines()
+                .position(|l| l.starts_with("--- ") || l.starts_with("diff --git "));
+            match (begin_pos, unified_pos) {
+                (Some(bp), Some(up)) => bp < up,
+                (Some(_), None) => true,
+                _ => false,
+            }
+        };
+    let ops = if is_structured {
         parse_structured_patch(&normalized)?
     } else if normalized.lines().any(|l| l.starts_with("--- "))
         && normalized.lines().any(|l| l.starts_with("+++ "))
@@ -82,17 +94,17 @@ pub fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
 fn parse_structured_patch(text: &str) -> Result<Vec<PatchOp>, String> {
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0usize;
-    if let Some(pos) = lines.iter().position(|l| l.trim() == "*** Begin Patch") {
+    if let Some(pos) = lines.iter().position(|l| l.trim_end() == "*** Begin Patch") {
         i = pos + 1;
     }
     let mut ops = Vec::new();
     while i < lines.len() {
         let line = lines[i];
-        let trimmed = line.trim();
-        if trimmed == "*** End Patch" {
+        let trimmed_end = line.trim_end();
+        if trimmed_end == "*** End Patch" {
             break;
         }
-        if trimmed.is_empty() {
+        if line.trim().is_empty() {
             i += 1;
             continue;
         }
@@ -198,14 +210,14 @@ fn parse_structured_patch(text: &str) -> Result<Vec<PatchOp>, String> {
                 hunks,
             });
         } else {
-            return Err(format!("Error: unexpected patch directive: {trimmed}"));
+            return Err(format!("Error: unexpected patch directive: {}", line.trim()));
         }
     }
     Ok(ops)
 }
 
 fn is_directive(line: &str) -> bool {
-    let t = line.trim();
+    let t = line.trim_end();
     t == "*** End Patch"
         || t == "*** Begin Patch"
         || line.starts_with("*** Add File:")
@@ -253,17 +265,17 @@ fn parse_unified_diff(text: &str) -> Result<Vec<PatchOp>, String> {
             i += 1;
             continue;
         }
-        let old_raw = line.trim_start_matches("--- ").trim();
+        let old_raw = line.strip_prefix("--- ").unwrap_or("").trim();
         if i + 1 >= lines.len() || !lines[i + 1].starts_with("+++ ") {
             return Err(format!("Error: missing `+++` header after `{line}`."));
         }
-        let new_raw = lines[i + 1].trim_start_matches("+++ ").trim();
+        let new_raw = lines[i + 1].strip_prefix("+++ ").unwrap_or("").trim();
         i += 2;
 
-        let is_add = old_raw == "/dev/null";
-        let is_del = new_raw == "/dev/null";
         let old_path = strip_diff_prefix(old_raw);
         let new_path = strip_diff_prefix(new_raw);
+        let is_add = old_path == "/dev/null";
+        let is_del = new_path == "/dev/null";
 
         let mut hunks = Vec::new();
         let mut cur_lines: Vec<HunkLine> = Vec::new();
@@ -437,6 +449,7 @@ pub fn apply_hunks_to_text(
             .unwrap_or(search_from);
 
         let pos = find_subsequence(&lines, &old_seq, hinted_start)
+            .or_else(|| (hinted_start != search_from).then(|| find_subsequence(&lines, &old_seq, search_from)).flatten())
             .or_else(|| find_subsequence(&lines, &old_seq, 0))
             .ok_or_else(|| {
                 let preview = old_seq
@@ -457,7 +470,7 @@ pub fn apply_hunks_to_text(
     }
 
     let mut out = lines.join(eol);
-    if (had_trailing_nl || !out.is_empty()) && !out.ends_with('\n') && !lines.is_empty() {
+    if (had_trailing_nl || original.is_empty()) && !out.ends_with('\n') && !lines.is_empty() {
         out.push_str(eol);
     }
     Ok(out)
@@ -585,5 +598,58 @@ mod tests {
             }
             other => panic!("expected Update, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn patch_handles_begin_end_markers_in_hunks_diff_u_timestamps_and_no_trailing_nl() {
+        // 1. Unified diff whose hunk text mentions `*** Begin Patch` must still parse as unified.
+        let unified_with_marker = "\
+--- a/doc.md
++++ b/doc.md
+@@ -1,2 +1,2 @@
+-old line
++Use *** Begin Patch for structured patches
+ footer
+";
+        let ops = parse_patch(unified_with_marker).unwrap();
+        assert_eq!(ops.len(), 1);
+        match &ops[0] {
+            PatchOp::Update { path, hunks, .. } => {
+                // Also verify missing trailing newline is preserved.
+                let res = apply_hunks_to_text(path, "old line\nfooter", hunks).unwrap();
+                assert_eq!(res, "Use *** Begin Patch for structured patches\nfooter");
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+
+        // 2. Context line `" *** End Patch"` inside structured patch must not truncate the hunk.
+        let structured_with_context = "\
+*** Begin Patch
+*** Update File: parser.rs
+@@
+ *** End Patch
+-old();
++new();
+*** End Patch
+";
+        let ops = parse_patch(structured_with_context).unwrap();
+        assert_eq!(ops.len(), 1);
+        match &ops[0] {
+            PatchOp::Update { path, hunks, .. } => {
+                let res = apply_hunks_to_text(path, "*** End Patch\nold();\n", hunks).unwrap();
+                assert_eq!(res, "*** End Patch\nnew();\n");
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+
+        // 3. `diff -u` headers with `\t<timestamp>` on `/dev/null` must classify as Add/Delete.
+        let diff_u_add = "\
+--- /dev/null\t1970-01-01 00:00:00 +0000
++++ b/created.txt\t2026-12-26 12:00:00 +0000
+@@ -0,0 +1 @@
++hello
+";
+        let ops = parse_patch(diff_u_add).unwrap();
+        assert!(matches!(&ops[0], PatchOp::Add { path, content } if path == "created.txt" && content == "hello\n"));
     }
 }

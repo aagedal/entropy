@@ -1025,6 +1025,7 @@ async fn handle_client_message(
                             return;
                         }
                         apply_session_model(sess, value);
+                        refresh_acp_mcp(sess, internal_tx);
                     }
                     "thought_level" | "reasoning_effort" => {
                         let Some(effort) = ReasoningEffort::parse(value) else {
@@ -1121,6 +1122,7 @@ async fn handle_client_message(
                 return;
             };
             apply_session_model(sess, model_id);
+            refresh_acp_mcp(sess, internal_tx);
             emit_config_options_update(writer, session_id, sess).await;
             write_rpc_result(writer, req_id, json!({})).await;
         }
@@ -1511,9 +1513,13 @@ pub(super) async fn spawn_acp_turn(
         workspace_trusted: sess.workspace_trusted,
         goal: sess.chat.goal.clone(),
         pending_mcp: sess.mcp_pending.clone(),
-        minimal_context: sess
-            .config
-            .effective_minimal_context_for_active_profile(sess.connection.profile.as_deref())
+        minimal_context: acp_effective_toolset(
+            &sess.config,
+            &sess.connection,
+            sess.capabilities,
+            sess.mode == "plan",
+        )
+        .is_bash_only()
             && sess.capabilities.bash
             && sess.capabilities.edits,
         toolset: None,
@@ -1696,18 +1702,41 @@ fn next_acp_mcp_seq() -> u64 {
     ACP_MCP_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
+pub(super) fn acp_effective_toolset(
+    config: &EntropyConfig,
+    connection: &Connection,
+    caps: WorkspaceCapabilities,
+    in_plan: bool,
+) -> entropy::ToolSet {
+    if in_plan {
+        return entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly);
+    }
+    let model = (!connection.model.trim().is_empty()).then_some(connection.model.as_str());
+    let mut ts = config.effective_toolset(connection.profile.as_deref(), model);
+    if !caps.edits {
+        ts.write = false;
+        ts.edit = false;
+        ts.apply_patch = false;
+    }
+    if !caps.bash {
+        ts.bash = false;
+    }
+    if !caps.subagents {
+        ts.subagent = false;
+        ts.swarm = false;
+    }
+    ts
+}
+
 pub(super) fn refresh_acp_mcp(
     sess: &mut AcpSession,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
 ) {
     let in_plan = sess.mode == "plan";
-    let minimal_context = !in_plan
-        && sess.capabilities.bash
-        && sess.capabilities.edits
-        && sess
-            .config
-            .effective_minimal_context_for_active_profile(sess.connection.profile.as_deref());
-    let next_allowed: BTreeMap<String, McpServerConfig> = if minimal_context {
+    let eff_ts = acp_effective_toolset(&sess.config, &sess.connection, sess.capabilities, in_plan);
+    let minimal_context =
+        !in_plan && sess.capabilities.bash && sess.capabilities.edits && eff_ts.is_bash_only();
+    let next_allowed: BTreeMap<String, McpServerConfig> = if minimal_context || !eff_ts.mcp {
         BTreeMap::new()
     } else {
         sess.mcp_candidates
@@ -1807,9 +1836,12 @@ fn build_acp_session(
             EntropyConfig::load_with_trust(Some(&cwd), trust_store_path.as_deref(), false);
         let mut eff_cfg = loaded.config;
         cfg.cli_overrides.apply(&mut eff_cfg);
+        let eff_model = (!cfg.connection.model.trim().is_empty())
+            .then_some(cfg.connection.model.as_str());
         let eff_minimal = cfg.cli_overrides.minimal_context
             || eff_cfg
-                .effective_minimal_context_for_active_profile(cfg.connection.profile.as_deref());
+                .effective_toolset(cfg.connection.profile.as_deref(), eff_model)
+                .is_bash_only();
         let eff_approvals = if let Some(cli_pol) = cfg.cli_overrides.approvals {
             cli_pol
         } else if eff_minimal {
@@ -1894,12 +1926,9 @@ fn build_acp_session(
             }
         }
     }
-    let initial_minimal = !in_plan
-        && active_caps.bash
-        && active_caps.edits
-        && session_config
-            .effective_minimal_context_for_active_profile(connection.profile.as_deref());
-    let mcp_configs: BTreeMap<String, McpServerConfig> = if initial_minimal {
+    let initial_ts = acp_effective_toolset(&session_config, &connection, active_caps, in_plan);
+    let initial_minimal = !in_plan && active_caps.bash && active_caps.edits && initial_ts.is_bash_only();
+    let mcp_configs: BTreeMap<String, McpServerConfig> = if initial_minimal || !initial_ts.mcp {
         BTreeMap::new()
     } else {
         mcp_candidates

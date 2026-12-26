@@ -4815,3 +4815,39 @@ async fn session_stop_and_delete_cancels_background_subagents_and_preserves_ask_
         .unwrap();
     assert_eq!(result, r#"{"cancelled":true}"#);
 }
+
+#[test]
+fn session_manager_cancels_background_subagents_retains_nested_cancels_and_clears_board() {
+    let sessions = SessionManager::new();
+    let bg = sessions.background_subagents();
+    let (bg_id, _steer_rx, bg_cancel) = bg.register("chat-bg", "worker", "read_only");
+    let nested_rx = sessions.register_subagent_cancel_for_chat("chat-bg", &format!("{bg_id}::call_1"));
+    let fg_rx = sessions.register_subagent_cancel_for_chat("chat-bg", "fg_call_1");
+
+    // `end_turn` must retain cancel handles for still-running background sub-agents' nested children
+    // while pruning finished foreground sub-agent handles.
+    sessions.end_turn("chat-bg");
+    assert!(
+        sessions.cancel_subagent_for_chat("chat-bg", &format!("{bg_id}::call_1")),
+        "nested child of running bg sub-agent must stay cancellable after end_turn"
+    );
+    assert!(*nested_rx.borrow());
+    assert!(
+        !sessions.cancel_subagent_for_chat("chat-bg", "fg_call_1"),
+        "foreground sub-agent handle should be pruned on end_turn"
+    );
+    assert!(!*fg_rx.borrow());
+
+    // `cancel_subagent_for_chat` must cancel the background sub-agent itself.
+    assert!(sessions.cancel_subagent_for_chat("chat-bg", &bg_id));
+    assert!(*bg_cancel.borrow());
+
+    // `stop_and_delete` must clear the chat's SwarmBoard entries.
+    sessions
+        .swarm_board()
+        .write("chat-bg", "slice", "claimed", "worker")
+        .unwrap();
+    assert_eq!(sessions.swarm_board().list("chat-bg").len(), 1);
+    sessions.stop_and_delete("chat-bg");
+    assert!(sessions.swarm_board().list("chat-bg").is_empty());
+}

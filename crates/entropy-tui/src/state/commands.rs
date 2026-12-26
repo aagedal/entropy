@@ -345,11 +345,18 @@ impl AppState {
             false,
         );
 
+        let active_model =
+            (!self.connection.model.trim().is_empty()).then_some(self.connection.model.as_str());
         let prev_config_minimal = self
             .config
-            .effective_minimal_context_for_active_profile(self.connection.profile.as_deref());
-        let new_config_minimal =
-            merged.effective_minimal_context_for_active_profile(self.connection.profile.as_deref());
+            .effective_toolset(self.connection.profile.as_deref(), active_model)
+            .is_bash_only();
+        let next_toolset = if let Some(cli_ts) = self.cli_overrides.toolset {
+            cli_ts
+        } else {
+            merged.effective_toolset(self.connection.profile.as_deref(), active_model)
+        };
+        let new_config_minimal = next_toolset.is_bash_only();
         if new_config_minimal != prev_config_minimal {
             self.minimal_context_user_override = None;
             self.was_minimal_before_plan = false;
@@ -388,13 +395,6 @@ impl AppState {
         if sandbox_changed {
             self.persistent_runner = None;
         }
-        let active_model =
-            (!self.connection.model.trim().is_empty()).then_some(self.connection.model.as_str());
-        let next_toolset = if let Some(cli_ts) = self.cli_overrides.toolset {
-            cli_ts
-        } else {
-            merged.effective_toolset(self.connection.profile.as_deref(), active_model)
-        };
         if !self.toolset_user_override {
             self.toolset = next_toolset;
         }
@@ -678,8 +678,10 @@ impl AppState {
             model: self.connection.model.clone(),
             wire: self.connection.wire,
             minimal_context: self.minimal_context,
+            toolset: self.effective_toolset(),
             capabilities_bash: self.capabilities.bash,
             capabilities_edits: self.capabilities.edits,
+            capabilities_subagents: self.capabilities.subagents,
             plan_mode: self.plan_mode,
             sandbox: self.sandbox,
             goal: self.chat.goal.clone(),

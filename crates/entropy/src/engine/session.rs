@@ -148,12 +148,52 @@ impl BackgroundSubagentManager {
         Ok(format!("Cancelled background sub-agent `{id}`."))
     }
 
+    /// Cancels a running background sub-agent scoped to `chat_id`, returning `true` when a live
+    /// running worker was signalled.
+    pub fn cancel_running_for_chat(&self, chat_id: &str, id: &str) -> bool {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get(&Self::key(chat_id, id)) else {
+            return false;
+        };
+        entry.status == BackgroundSubagentStatus::Running
+            && !*entry.cancel_tx.borrow()
+            && entry.cancel_tx.send(true).is_ok()
+    }
+
+    /// Cancels a running background sub-agent by bare ID when unambiguously unique across chats.
+    pub fn cancel_by_id(&self, id: &str) -> bool {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut matches = guard.values().filter(|entry| {
+            entry.id == id
+                && entry.status == BackgroundSubagentStatus::Running
+                && !*entry.cancel_tx.borrow()
+        });
+        let Some(first) = matches.next() else {
+            return false;
+        };
+        if matches.next().is_some() {
+            return false;
+        }
+        first.cancel_tx.send(true).is_ok()
+    }
+
+    /// Returns the IDs of all still-running background sub-agents belonging to `chat_id`.
+    pub fn running_ids_for_chat(&self, chat_id: &str) -> Vec<String> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .filter(|e| e.chat_id == chat_id && e.status == BackgroundSubagentStatus::Running)
+            .map(|e| e.id.clone())
+            .collect()
+    }
+
     pub fn cancel_for_chat(&self, chat_id: &str) -> usize {
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 0usize;
         for entry in guard.values() {
             if entry.chat_id == chat_id
                 && entry.status == BackgroundSubagentStatus::Running
+                && !*entry.cancel_tx.borrow()
                 && entry.cancel_tx.send(true).is_ok()
             {
                 count += 1;
@@ -520,10 +560,24 @@ impl SessionManager {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, entry| entry.request.chat != chat_id);
         let sub_prefix = format!("{chat_id}:");
+        let live_bg_ids = self.background_subagents.running_ids_for_chat(chat_id);
         self.subagent_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|k, _| !k.starts_with(&sub_prefix));
+            .retain(|k, _| {
+                let Some(sub_id) = k.strip_prefix(&sub_prefix) else {
+                    return true;
+                };
+                // Retain cancel handles belonging to still-running background sub-agents (and
+                // their `::`-namespaced nested children) so they remain individually cancellable
+                // after the parent turn finishes.
+                live_bg_ids.iter().any(|bg_id| {
+                    sub_id == bg_id
+                        || sub_id
+                            .strip_prefix(bg_id.as_str())
+                            .is_some_and(|rest| rest.starts_with("::"))
+                })
+            });
         self.background_subagents.prune_delivered_if_idle(chat_id);
     }
 
@@ -592,13 +646,14 @@ impl SessionManager {
             .iter()
             .filter(|(key, _)| key.split_once(':').is_some_and(|(_, id)| id == subagent_id))
             .map(|(_, tx)| tx);
-        let Some(first) = matches.next() else {
-            return false;
-        };
-        if matches.next().is_some() {
-            return false;
+        if let Some(first) = matches.next() {
+            if matches.next().is_some() {
+                return false;
+            }
+            return first.send(true).is_ok();
         }
-        first.send(true).is_ok()
+        drop(guard);
+        self.background_subagents.cancel_by_id(subagent_id)
     }
 
     /// Cancels an individual running sub-agent scoped to `chat_id`.
@@ -610,10 +665,10 @@ impl SessionManager {
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
         {
-            tx.send(true).is_ok()
-        } else {
-            false
+            return tx.send(true).is_ok();
         }
+        self.background_subagents
+            .cancel_running_for_chat(chat_id, subagent_id)
     }
 
     /// Cancels every active sub-agent registered under `chat_id` without stopping the parent turn.
@@ -627,7 +682,8 @@ impl SessionManager {
                 cancelled += 1;
             }
         }
-        cancelled
+        drop(guard);
+        cancelled + self.background_subagents.cancel_for_chat(chat_id)
     }
 
     /// Cancels every currently active sub-agent across all sessions. Returns the count signalled.
@@ -639,7 +695,8 @@ impl SessionManager {
                 cancelled += 1;
             }
         }
-        cancelled
+        drop(guard);
+        cancelled + self.background_subagents.cancel_all()
     }
 
     /// Unregisters a completed/cancelled sub-agent cancel token.
@@ -691,6 +748,7 @@ impl SessionManager {
             .retain(|_, entry| entry.request.chat != chat);
         self.cancel_all_subagents_for_chat(chat);
         self.background_subagents.cancel_and_prune_for_chat(chat);
+        self.swarm_board.clear(chat);
     }
 
     pub fn stop_project(&self, project: &str) {
@@ -722,6 +780,7 @@ impl SessionManager {
             for chat in &removed_chats {
                 self.cancel_all_subagents_for_chat(chat);
                 self.background_subagents.cancel_and_prune_for_chat(chat);
+                self.swarm_board.clear(chat);
             }
         }
     }

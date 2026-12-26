@@ -1282,8 +1282,9 @@ impl EntropyConfig {
                             if !split.has_sensitive() {
                                 // Always merge the vetted `split.safe` subset so empty/whitespace
                                 // security/endpoint fields or disabled-MCP overrides cannot
-                                // silently clobber global defaults without trust.
-                                merged.merge(split.safe);
+                                // silently clobber global defaults without trust, and narrow
+                                // toolsets without ever widening restrictive global presets.
+                                merged.merge_untrusted_safe(split.safe);
                                 if force_trust
                                     || store.is_trusted(root, WORKSPACE_GENERAL_TRUST_DIGEST)
                                 {
@@ -1303,7 +1304,7 @@ impl EntropyConfig {
                                         config_sha256: sha,
                                     };
                                 } else {
-                                    merged.merge(split.safe);
+                                    merged.merge_untrusted_safe(split.safe);
                                     let changed_since_trusted = store.has_workspace_entry(root);
                                     trust = WorkspaceTrustStatus::Untrusted {
                                         config_path: proj_path,
@@ -1379,6 +1380,38 @@ impl EntropyConfig {
     }
 
     /// Merges `other` (higher precedence, e.g. project config) into `self`.
+    /// Merges the safe subset of an untrusted project config onto `self`, ensuring `[toolset]`
+    /// and `[model_tools]` overrides can only narrow (never widen) restrictive global toolsets.
+    fn merge_untrusted_safe(&mut self, mut safe: Self) {
+        let proj_toolset = std::mem::take(&mut safe.toolset);
+        let proj_model_tools = std::mem::take(&mut safe.model_tools);
+        self.merge(safe);
+        let base_ts = self.effective_toolset(None, None);
+        if !proj_toolset.is_empty() {
+            self.toolset.merge_restrictive_over(base_ts, proj_toolset);
+        }
+        let post_base_ts = self.effective_toolset(None, None);
+        for (model, ts) in proj_model_tools {
+            if ts.is_empty() {
+                continue;
+            }
+            if let Some(existing_key) = self
+                .model_tools
+                .keys()
+                .find(|k| k.trim().eq_ignore_ascii_case(model.trim()))
+                .cloned()
+            {
+                if let Some(existing) = self.model_tools.get_mut(&existing_key) {
+                    existing.merge_restrictive_over(post_base_ts, ts);
+                }
+            } else {
+                let mut narrowed = crate::tools::ToolSetConfig::default();
+                narrowed.merge_restrictive_over(post_base_ts, ts);
+                self.model_tools.insert(model, narrowed);
+            }
+        }
+    }
+
     pub fn merge(&mut self, other: Self) {
         let non_empty = |opt: Option<String>| -> Option<String> {
             opt.filter(|s| !s.trim().is_empty())
@@ -1530,10 +1563,21 @@ impl EntropyConfig {
             self.model_pricing.insert(model, pricing);
         }
         if !other.toolset.is_empty() {
-            self.toolset = other.toolset;
+            self.toolset.merge_over(other.toolset);
         }
         for (model, ts) in other.model_tools {
-            self.model_tools.insert(model, ts);
+            if let Some(existing_key) = self
+                .model_tools
+                .keys()
+                .find(|k| k.trim().eq_ignore_ascii_case(model.trim()))
+                .cloned()
+            {
+                if let Some(existing) = self.model_tools.get_mut(&existing_key) {
+                    existing.merge_over(ts);
+                }
+            } else {
+                self.model_tools.insert(model, ts);
+            }
         }
         if other.macos_option_shortcuts.is_some() {
             self.macos_option_shortcuts = other.macos_option_shortcuts;
@@ -1607,13 +1651,16 @@ impl EntropyConfig {
     }
 
     /// Resolves whether minimal context (bash-only) mode is enabled for the active profile.
-    /// Per-profile `minimal_context` takes precedence over top-level `minimal_context`.
+    /// Per-model `[model_tools]`, per-profile `[profiles.<name>.toolset]` / `minimal_context`,
+    /// and top-level `[toolset]` / `minimal_context` are all honored via [`Self::effective_toolset`].
     pub fn effective_minimal_context(
         &self,
         cli_profile: Option<&str>,
         cli_provider: Option<&str>,
     ) -> bool {
-        self.resolve_endpoint(cli_profile, cli_provider).minimal_context == Some(true)
+        let ep = self.resolve_endpoint(cli_profile, cli_provider);
+        self.effective_toolset(ep.profile.as_deref(), ep.model.as_deref())
+            .is_bash_only()
     }
 
     /// Resolves whether minimal context (bash-only) mode is enabled for an already-resolved active
@@ -1621,28 +1668,10 @@ impl EntropyConfig {
     /// or `None` when connected via a raw URL / provider preset / auto-detect).
     ///
     /// Unlike [`Self::effective_minimal_context`], passing `None` checks only top-level
-    /// `self.minimal_context` and never falls back to `self.profile`, preventing unrelated default
-    /// profile settings from bleeding into non-profile connections.
+    /// `self.minimal_context` / `[toolset]` and never falls back to `self.profile`, preventing
+    /// unrelated default profile settings from bleeding into non-profile connections.
     pub fn effective_minimal_context_for_active_profile(&self, active_profile: Option<&str>) -> bool {
-        let profile = active_profile
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|name| self.profiles.get(name));
-        if let Some(p) = profile {
-            if !p.toolset.is_empty() {
-                return p.toolset.resolve_over(crate::tools::ToolSet::default()).is_bash_only();
-            }
-            if let Some(mc) = p.minimal_context {
-                return mc;
-            }
-        }
-        if !self.toolset.is_empty() {
-            return self
-                .toolset
-                .resolve_over(crate::tools::ToolSet::default())
-                .is_bash_only();
-        }
-        self.minimal_context == Some(true)
+        self.effective_toolset(active_profile, None).is_bash_only()
     }
 
     /// Looks up a saved per-model toolset override in `[model_tools."<model>"]` (case-insensitive).
@@ -1672,21 +1701,27 @@ impl EntropyConfig {
         active_profile: Option<&str>,
         active_model: Option<&str>,
     ) -> crate::tools::ToolSet {
-        let mut set = crate::tools::ToolSet::default();
+        let mut non_minimal_base = crate::tools::ToolSet::default();
         if self.ask_user == Some(false) {
-            set.ask_user = false;
+            non_minimal_base.ask_user = false;
         }
         if self.web_fetch == Some(true) {
-            set.web_fetch = true;
+            non_minimal_base.web_fetch = true;
         }
         if self.web_search.is_enabled() {
-            set.web_search = true;
+            non_minimal_base.web_search = true;
         }
-        if self.minimal_context == Some(true) {
-            set = crate::tools::ToolSet::from_preset(crate::tools::ToolPreset::Minimal);
-        }
+        let mut set = if self.minimal_context == Some(true) {
+            crate::tools::ToolSet::from_preset(crate::tools::ToolPreset::Minimal)
+        } else {
+            non_minimal_base
+        };
         if !self.toolset.is_empty() {
             set = self.toolset.resolve_over(set);
+            let layered_non_minimal = self.toolset.resolve_over(non_minimal_base);
+            if !layered_non_minimal.is_bash_only() {
+                non_minimal_base = layered_non_minimal;
+            }
         }
         if let Some(prof) = active_profile
             .map(str::trim)
@@ -1697,7 +1732,7 @@ impl EntropyConfig {
                 if mc {
                     set = crate::tools::ToolSet::from_preset(crate::tools::ToolPreset::Minimal);
                 } else if set.is_bash_only() {
-                    set = crate::tools::ToolSet::default();
+                    set = non_minimal_base;
                 }
             }
             if !prof.toolset.is_empty() {

@@ -340,6 +340,9 @@ pub struct AppState {
     pub update_in_progress: bool,
     /// Live phase & byte progress for an in-flight `/update` operation (rendered as an inline bar).
     pub update_progress: Option<UpdateProgressState>,
+    /// Deferred `/tools` save target carried across `Overlay::MinimalConfirm` so Minimal mode
+    /// is never persisted to disk until the user explicitly confirms.
+    pub pending_minimal_save: Option<ToolSaveTarget>,
 }
 
 impl AppState {
@@ -373,11 +376,8 @@ impl AppState {
             connection.profile.as_deref(),
             (!connection.model.is_empty()).then_some(connection.model.as_str()),
         );
-        let minimal_context = (initial_toolset.is_bash_only()
-            || config.effective_minimal_context_for_active_profile(connection.profile.as_deref()))
-            && capabilities.bash
-            && capabilities.edits
-            && !plan_mode;
+        let minimal_context =
+            initial_toolset.is_bash_only() && capabilities.bash && capabilities.edits && !plan_mode;
         let toolset = if minimal_context {
             entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal)
         } else if plan_mode {
@@ -500,6 +500,7 @@ impl AppState {
             at_selected: 0,
             at_dismissed: false,
             overlay: None,
+            pending_minimal_save: None,
             show_thinking,
             expand_tools,
             tool_visibility: ToolVisibility::ShowAll,
@@ -1068,8 +1069,7 @@ impl AppState {
             merged.effective_toolset(effective_profile, effective_model)
         };
         let next_minimal_context = (pending.cli_overrides.minimal_context
-            || next_toolset.is_bash_only()
-            || merged.effective_minimal_context_for_active_profile(effective_profile))
+            || next_toolset.is_bash_only())
             && self.capabilities.bash
             && self.capabilities.edits
             && !self.plan_mode;
@@ -2226,10 +2226,18 @@ impl AppState {
 
         let next_profile = connect
             .as_ref()
-            .map(|s| s.profile.as_deref())
-            .unwrap_or(self.connection.profile.as_deref());
-        let next_minimal = (self.cli_overrides.minimal_context
-            || new_config.effective_minimal_context_for_active_profile(next_profile))
+            .and_then(|s| s.profile.as_deref())
+            .or(self.connection.profile.as_deref());
+        let next_model = connect
+            .as_ref()
+            .and_then(|s| s.model.as_deref())
+            .or((!self.connection.model.trim().is_empty()).then_some(self.connection.model.as_str()));
+        let next_toolset = if let Some(cli_ts) = self.cli_overrides.toolset {
+            cli_ts
+        } else {
+            new_config.effective_toolset(next_profile, next_model)
+        };
+        let next_minimal = (self.cli_overrides.minimal_context || next_toolset.is_bash_only())
             && self.build_capabilities.bash
             && self.build_capabilities.edits
             && !self.plan_mode;
@@ -2325,19 +2333,6 @@ impl AppState {
         }
 
         let reconnect_mcp = !new_config.mcp.is_empty();
-        let next_profile = connect
-            .as_ref()
-            .and_then(|s| s.profile.as_deref())
-            .or(self.connection.profile.as_deref());
-        let next_model = connect
-            .as_ref()
-            .and_then(|s| s.model.as_deref())
-            .or((!self.connection.model.trim().is_empty()).then_some(self.connection.model.as_str()));
-        let next_toolset = if let Some(cli_ts) = self.cli_overrides.toolset {
-            cli_ts
-        } else {
-            new_config.effective_toolset(next_profile, next_model)
-        };
         self.config = new_config;
         self.workspace_trust = loaded.trust;
         self.pending_trust = new_pending_trust;
