@@ -494,6 +494,7 @@ pub struct SessionManager {
     session_allow_tools: Mutex<Vec<String>>,
     session_auto_allow: Mutex<bool>,
     file_tracker: Arc<FileReadTracker>,
+    chat_file_trackers: Mutex<HashMap<String, Arc<FileReadTracker>>>,
     background_processes: Arc<BackgroundProcessManager>,
     swarm_board: Arc<SwarmBoard>,
     background_subagents: Arc<BackgroundSubagentManager>,
@@ -788,6 +789,7 @@ impl SessionManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(chat);
+        self.clear_file_tracker_for_chat(chat);
         self.pending_questions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -819,6 +821,9 @@ impl SessionManager {
                 approvals.remove(chat);
             }
             drop(approvals);
+            for chat in &removed_chats {
+                self.clear_file_tracker_for_chat(chat);
+            }
             self.pending_questions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1229,9 +1234,68 @@ impl SessionManager {
         *self.session_auto_allow.lock().unwrap_or_else(|e| e.into_inner()) = false;
     }
 
-    /// Returns the shared session [`FileReadTracker`] for cross-turn stale-file detection.
+    /// Returns the shared unscoped [`FileReadTracker`] for single-session callers.
+    ///
+    /// Multi-thread frontends should prefer [`Self::file_tracker_for_chat`] so stale-edit stamps,
+    /// read-range deduplication, and lazily-loaded instructions stay isolated per chat.
     pub fn file_tracker(&self) -> Arc<FileReadTracker> {
         self.file_tracker.clone()
+    }
+
+    /// Returns (creating lazily if absent) the chat-scoped [`FileReadTracker`] for `chat_id`.
+    pub fn file_tracker_for_chat(&self, chat_id: &str) -> Arc<FileReadTracker> {
+        let mut guard = self
+            .chat_file_trackers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(chat_id.to_string())
+            .or_insert_with(|| Arc::new(FileReadTracker::new()))
+            .clone()
+    }
+
+    /// Clears and removes the chat-scoped [`FileReadTracker`] for `chat_id` without affecting
+    /// other chats.
+    pub fn clear_file_tracker_for_chat(&self, chat_id: &str) {
+        let removed = self
+            .chat_file_trackers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(chat_id);
+        if let Some(tracker) = removed {
+            tracker.clear();
+        }
+    }
+
+    /// Clears cached read ranges and lazily-loaded subdirectory instructions for `chat_id` while
+    /// preserving content freshness stamps (call after compaction).
+    pub fn clear_file_tracker_caches_for_chat(&self, chat_id: &str) {
+        let tracker = self
+            .chat_file_trackers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(chat_id)
+            .cloned();
+        if let Some(tracker) = tracker {
+            tracker.clear_read_ranges();
+            tracker.clear_loaded_instructions();
+        }
+    }
+
+    /// Clears the unscoped [`FileReadTracker`] and removes/clears every per-chat tracker
+    /// (e.g. on workspace switch).
+    pub fn clear_all_file_trackers(&self) {
+        self.file_tracker.clear();
+        let drained: Vec<Arc<FileReadTracker>> = self
+            .chat_file_trackers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, t)| t)
+            .collect();
+        for tracker in drained {
+            tracker.clear();
+        }
     }
 
     /// Returns the session-scoped [`BackgroundProcessManager`] shared across turns.
@@ -1395,6 +1459,45 @@ mod tests {
 
         let all_out = bg.wait("c1", Some("all"), Duration::from_secs(1), rx).await;
         assert!(all_out.contains("Stopped by user."), "{all_out}");
+    }
+
+    #[test]
+    fn file_trackers_are_isolated_per_chat_and_cleaned_up() {
+        let mgr = SessionManager::new();
+        let file = std::path::Path::new("/tmp/entropy-session-isolation-sample.rs");
+        let tracker_a = mgr.file_tracker_for_chat("chat-a");
+        let tracker_b = mgr.file_tracker_for_chat("chat-b");
+
+        assert!(!Arc::ptr_eq(&tracker_a, &tracker_b));
+        assert!(Arc::ptr_eq(&tracker_a, &mgr.file_tracker_for_chat("chat-a")));
+
+        tracker_a.record(file, b"v1");
+        tracker_b.record(file, b"v1");
+        assert!(!tracker_a.is_fresh(file, b"v2"));
+        assert!(!tracker_b.is_fresh(file, b"v2"));
+
+        // Clearing caches for chat-a preserves freshness stamps on both chats.
+        mgr.clear_file_tracker_caches_for_chat("chat-a");
+        assert!(!tracker_a.is_fresh(file, b"v2"));
+        assert!(!tracker_b.is_fresh(file, b"v2"));
+
+        // Clearing chat-a clears its tracker and removes it without affecting chat-b.
+        mgr.clear_file_tracker_for_chat("chat-a");
+        assert!(tracker_a.is_empty());
+        assert!(!tracker_b.is_empty());
+        assert!(!tracker_b.is_fresh(file, b"v2"));
+
+        // `stop_and_delete` drops and clears chat-b's tracker too.
+        mgr.stop_and_delete("chat-b");
+        assert!(tracker_b.is_empty());
+
+        // `clear_all_file_trackers` clears both legacy unscoped and all per-chat trackers.
+        mgr.file_tracker().record(file, b"legacy");
+        let tracker_c = mgr.file_tracker_for_chat("chat-c");
+        tracker_c.record(file, b"v3");
+        mgr.clear_all_file_trackers();
+        assert!(mgr.file_tracker().is_empty());
+        assert!(tracker_c.is_empty());
     }
 }
 

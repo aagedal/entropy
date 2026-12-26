@@ -4201,3 +4201,272 @@ fn pending_question_card_handles_single_multi_custom_and_approval_priority_over_
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn background_thread_flushes_queued_compact_then_prompt_and_handles_stop_and_external_harness()
+{
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-bg-queued-flush-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    let ready_conn = Connection {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        api_key: String::new(),
+        model: "qwen3-coder".into(),
+        context_window: 65_536,
+        available_models: vec![entropy::ModelInfo::new("qwen3-coder", Some(65_536))],
+        source_label: "Local".into(),
+        profile: None,
+        provider: Some("llama-server".into()),
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: ReasoningEffort::Auto,
+        first_step_effort: None,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        auto_detected: false,
+        startup_warning: None,
+        external_harness: None,
+    };
+
+    let mut chat_a = Chat::new("pbgq");
+    chat_a.title = "Thread A".into();
+    chat_a.messages = vec![
+        serde_json::json!({"role": "user", "content": "initial"}),
+        serde_json::json!({"role": "assistant", "content": "done"}),
+    ];
+    let id_a = chat_a.id.clone();
+
+    let mut state = AppState::new(
+        dir.clone(),
+        store,
+        ready_conn.clone(),
+        EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat_a,
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    // 1. Thread A is busy with BOTH queued_compact and queued_prompt, then parked.
+    let turn_a = state.allocate_turn_id();
+    state.busy = true;
+    state.queued_compact = Some(Some("keep tests".into()));
+    state.queued_prompt = Some(QueuedPrompt {
+        text: "follow up after compact".into(),
+        images: Vec::new(),
+    });
+    state.open_new_thread(true);
+    let fg_id = state.chat.id.clone();
+    let fg_turn_before = state.active_turn_id;
+    let fg_compact_before = state.compact_seq;
+
+    // Activity detail on parked Thread A shows queued compact indicator while busy.
+    assert!(
+        state
+            .background_threads
+            .get(&id_a)
+            .unwrap()
+            .activity_detail()
+            .contains("+compact")
+    );
+
+    // TurnFinished on parked Thread A transitions it idle; flush_queued_work launches compact FIRST.
+    state.apply_event(TuiEvent::TurnFinished {
+        project_id: state.project_id.clone(),
+        chat_id: id_a.clone(),
+        turn_id: turn_a,
+        error: None,
+        checkpoint: None,
+        chat: None,
+    });
+    flush_queued_work(&mut state, &tx);
+
+    let compact_seq_a = {
+        let bg = state.background_threads.get(&id_a).expect("Thread A parked");
+        assert!(bg.busy, "queued /compact should auto-launch on parked Thread A");
+        assert_eq!(bg.busy_label.as_deref(), Some("compacting…"));
+        assert!(bg.queued_compact.is_none());
+        assert!(
+            bg.queued_prompt.is_some(),
+            "queued_prompt must wait until queued /compact finishes"
+        );
+        assert_ne!(bg.compact_seq, 0);
+        bg.compact_seq
+    };
+    assert_eq!(state.compact_seq, fg_compact_before, "foreground compact_seq untouched");
+    assert_eq!(state.active_turn_id, fg_turn_before, "foreground active_turn_id untouched");
+    assert!(
+        state
+            .active_toast()
+            .is_some_and(|(m, _)| m.contains("queued `/compact`")),
+        "toast should announce queued compaction launch, got {:?}",
+        state.active_toast()
+    );
+
+    // Stop the spawned background compact task cleanly and apply CompactFinished.
+    state.sessions.stop(&id_a);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(ev) = rx.recv().await {
+            if let TuiEvent::CompactFinished { chat_id, seq, .. } = &ev
+                && chat_id == &id_a
+                && *seq == compact_seq_a
+            {
+                state.apply_event(ev);
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        !state.background_threads.get(&id_a).unwrap().busy,
+        "CompactFinished should clear bg.busy"
+    );
+
+    // Now flush_queued_work launches the waiting queued_prompt on parked Thread A.
+    flush_queued_work(&mut state, &tx);
+    {
+        let bg = state.background_threads.get(&id_a).expect("Thread A parked");
+        assert!(bg.busy, "queued_prompt should auto-launch after compaction finishes");
+        assert!(bg.queued_prompt.is_none());
+        assert_ne!(bg.active_turn_id, turn_a);
+        assert_eq!(
+            bg.chat.messages.last().and_then(|m| m["content"].as_str()),
+            Some("follow up after compact")
+        );
+    }
+    assert_eq!(state.active_turn_id, fg_turn_before, "foreground turn ID untouched");
+    // Cancel the spawned turn on Thread A and drain its end.
+    state.sessions.stop(&id_a);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(ev) = rx.recv().await {
+            if let TuiEvent::TurnFinished { chat_id, .. } = &ev
+                && chat_id == &id_a
+            {
+                state.apply_event(ev);
+                break;
+            }
+        }
+    })
+    .await;
+
+    // 2. Empty thread with a queued_prompt (submitted while connecting) is preserved when opening
+    //    another thread, and if backend finishes connecting unready, restores draft cleanly.
+    state.connection.connecting = true;
+    state.queued_prompt = Some(QueuedPrompt {
+        text: "startup prompt".into(),
+        images: Vec::new(),
+    });
+    let id_unready = state.chat.id.clone();
+    assert_eq!(id_unready, fg_id);
+    state.open_new_thread(false);
+    assert!(
+        state.background_threads.contains_key(&id_unready),
+        "empty thread with queued_prompt must be parked instead of discarded"
+    );
+    assert!(
+        state
+            .background_threads
+            .get(&id_unready)
+            .unwrap()
+            .activity_detail()
+            .contains("queued prompt")
+    );
+    let mut offline_conn = ready_conn.clone();
+    offline_conn.reachable = false;
+    offline_conn.model.clear();
+    offline_conn.base_url.clear();
+    state.apply_event(TuiEvent::Connected {
+        seq: state.connect_seq,
+        connection: offline_conn,
+    });
+    flush_queued_work(&mut state, &tx);
+    {
+        let bg = state.background_threads.get(&id_unready).unwrap();
+        assert!(!bg.busy);
+        assert!(bg.queued_prompt.is_none());
+        assert_eq!(bg.composer_draft, "startup prompt");
+        assert!(bg.unread);
+    }
+
+    // 3. `stop_thread` on a busy parked thread cancels queued_compact and restores queued_prompt
+    //    to composer_draft so TurnFinished does not immediately auto-launch queued work.
+    {
+        let bg = state.background_threads.get_mut(&id_a).unwrap();
+        bg.busy = true;
+        bg.active_turn_id = 42;
+        bg.queued_compact = Some(None);
+        bg.queued_prompt = Some(QueuedPrompt {
+            text: "do not run after stop".into(),
+            images: Vec::new(),
+        });
+    }
+    assert!(state.stop_thread(&id_a));
+    {
+        let bg = state.background_threads.get(&id_a).unwrap();
+        assert!(bg.queued_compact.is_none());
+        assert!(bg.queued_prompt.is_none());
+        assert!(bg.composer_draft.contains("do not run after stop"));
+    }
+
+    // 4. External-harness background thread routes ExternalCompactFinished strictly to that thread
+    //    (never leaking a notice into foreground) and then clears bg.busy.
+    let mut ext_conn = ready_conn.clone();
+    ext_conn.external_harness = Some(Box::new(entropy::ExternalHarnessSpec {
+        kind: entropy::ExternalHarnessKind::ClaudeCode,
+        command: "claude".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    }));
+    {
+        let bg = state.background_threads.get_mut(&id_a).unwrap();
+        bg.busy = false;
+        bg.connection = ext_conn;
+        bg.queued_compact = Some(None);
+        bg.notices.clear();
+    }
+    let fg_notices_before = state.notices.len();
+    flush_queued_work(&mut state, &tx);
+    let ext_seq = state.background_threads.get(&id_a).unwrap().compact_seq;
+    assert!(state.background_threads.get(&id_a).unwrap().busy);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(ev) = rx.recv().await {
+            if let TuiEvent::ExternalCompactFinished { chat_id, seq, .. } = &ev
+                && chat_id == &id_a
+                && *seq == ext_seq
+            {
+                state.apply_event(ev);
+                break;
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        state.notices.len(),
+        fg_notices_before,
+        "external-harness background compaction notice must not leak into foreground thread"
+    );
+    let bg = state.background_threads.get(&id_a).unwrap();
+    assert!(!bg.busy);
+    assert!(
+        bg.notices
+            .iter()
+            .any(|n| n.is_error && n.text.contains("Claude Code CLI")),
+        "expected Claude Code compaction error notice on background thread, got: {:?}",
+        bg.notices
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

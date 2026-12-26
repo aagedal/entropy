@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use entropy::{
-    Chat, HarnessEvent, ImageAttachment, SubagentEvent, TokenUsage, TurnCheckpoint, TurnMetrics,
+    Chat, HarnessEvent, ImageAttachment, SandboxMode, SubagentEvent, TokenUsage, TurnCheckpoint,
+    TurnMetrics,
 };
 
 use crate::connect::Connection;
@@ -96,6 +97,7 @@ pub struct BackgroundThread {
     pub session_turns: usize,
     pub subagent_usage: TokenUsage,
     pub subagent_cost_usd: Option<f64>,
+    pub persistent_runner: Option<(SandboxMode, Arc<entropy::PersistentShellRunner>)>,
     pub folded_turns: HashSet<usize>,
     pub expanded_tool_calls: HashSet<String>,
     pub pending_images: Vec<ImageAttachment>,
@@ -135,25 +137,42 @@ impl BackgroundThread {
             .filter(|s| s.is_running())
             .count();
         if self.busy {
+            let queued_suffix = if self.queued_compact.is_some() {
+                " · +compact"
+            } else if self.queued_prompt.is_some() {
+                " · +queued"
+            } else {
+                ""
+            };
             if !self.streaming_content.is_empty() {
-                return "writing…".into();
+                return format!("writing…{queued_suffix}");
             }
             if !self.streaming_reasoning.is_empty() {
-                return "thinking…".into();
+                return format!("thinking…{queued_suffix}");
             }
             if running_subs > 0 {
                 return format!(
-                    "running ({running_subs} sub-agent{})",
+                    "running ({running_subs} sub-agent{}){queued_suffix}",
                     if running_subs == 1 { "" } else { "s" }
                 );
             }
-            return "working…".into();
+            return format!("working…{queued_suffix}");
         }
         if running_subs > 0 {
             return format!(
                 "running ({running_subs} sub-agent{})",
                 if running_subs == 1 { "" } else { "s" }
             );
+        }
+        if self.queued_compact.is_some() {
+            return "queued /compact".into();
+        }
+        if self.queued_prompt.is_some() {
+            return if self.connection.connecting {
+                "queued prompt (connecting…)".into()
+            } else {
+                "queued prompt".into()
+            };
         }
         if let Some(err) = &self.last_error {
             return format!("error: {}", truncate_inline(err, 36));
@@ -252,24 +271,38 @@ fn format_connection_harness_label(conn: &Connection) -> String {
 }
 
 impl AppState {
+    /// Allocates a globally unique turn ID without modifying the foreground thread's
+    /// `active_turn_id` (used when launching turns on parked background threads).
+    pub fn next_unique_turn_id(&mut self) -> u64 {
+        self.next_turn_id = self.next_turn_id.wrapping_add(1).max(1);
+        self.next_turn_id
+    }
+
     /// Allocates a globally unique turn ID for the foreground thread so concurrent background
     /// threads never collide on `turn_id`.
     pub fn allocate_turn_id(&mut self) -> u64 {
-        self.next_turn_id = self.next_turn_id.wrapping_add(1).max(1);
-        self.active_turn_id = self.next_turn_id;
-        self.active_turn_id
+        let id = self.next_unique_turn_id();
+        self.active_turn_id = id;
+        id
     }
 
-    /// Allocates a globally unique compaction/handoff sequence number for the foreground thread
-    /// so concurrent background threads never collide on `compact_seq`.
-    pub fn allocate_compact_seq(&mut self) -> u64 {
+    /// Allocates a globally unique compaction/handoff sequence number without modifying the
+    /// foreground thread's `compact_seq` (used when launching compactions on parked threads).
+    pub fn next_unique_compact_seq(&mut self) -> u64 {
         self.next_compact_seq = self
             .next_compact_seq
             .max(self.compact_seq)
             .wrapping_add(1)
             .max(1);
-        self.compact_seq = self.next_compact_seq;
-        self.compact_seq
+        self.next_compact_seq
+    }
+
+    /// Allocates a globally unique compaction/handoff sequence number for the foreground thread
+    /// so concurrent background threads never collide on `compact_seq`.
+    pub fn allocate_compact_seq(&mut self) -> u64 {
+        let seq = self.next_unique_compact_seq();
+        self.compact_seq = seq;
+        seq
     }
 
     /// Ensures `self.chat.id` is present in `self.open_thread_order` and not duplicated in
@@ -409,6 +442,8 @@ impl AppState {
             || self.busy
             || self.pending_approval.is_some()
             || self.pending_question.is_some()
+            || self.queued_prompt.is_some()
+            || self.queued_compact.is_some()
             || !self.composer.text.trim().is_empty()
             || !self.pending_images.is_empty()
             || self.active_subagents.values().any(ActiveSubagent::is_running)
@@ -468,6 +503,7 @@ impl AppState {
             session_turns: std::mem::take(&mut self.session_turns),
             subagent_usage: std::mem::take(&mut self.subagent_usage),
             subagent_cost_usd: self.subagent_cost_usd.take(),
+            persistent_runner: self.persistent_runner.take(),
             folded_turns: std::mem::take(&mut self.folded_turns),
             expanded_tool_calls: std::mem::take(&mut self.expanded_tool_calls),
             pending_images: std::mem::take(&mut self.pending_images),
@@ -526,6 +562,7 @@ impl AppState {
         self.session_turns = bg.session_turns;
         self.subagent_usage = bg.subagent_usage;
         self.subagent_cost_usd = bg.subagent_cost_usd;
+        self.persistent_runner = bg.persistent_runner;
         self.folded_turns = bg.folded_turns;
         self.expanded_tool_calls = bg.expanded_tool_calls;
         self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
@@ -604,6 +641,7 @@ impl AppState {
             // Current thread is completely empty & idle: replace in place so we don't leave a
             // zombie empty thread behind on `/new`.
             let old_id = self.chat.id.clone();
+            self.clear_chat_runtime_state(&old_id);
             self.chat = Chat::new(&self.project_id);
             self.open_thread_order.retain(|id| id != &old_id);
             self.reset_transient_session_state(true, true);
@@ -649,13 +687,15 @@ impl AppState {
                     self.park_active_thread();
                 } else {
                     let old_id = self.chat.id.clone();
+                    self.clear_chat_runtime_state(&old_id);
                     self.open_thread_order.retain(|tid| tid != &old_id);
                 }
                 self.chat = loaded;
                 self.active_turn_id = 0;
                 self.compact_seq = 0;
                 if keep_old {
-                    // Fresh foreground state without wiping global session approvals of parked threads.
+                    let loaded_id = self.chat.id.clone();
+                    self.clear_chat_runtime_state(&loaded_id);
                     self.busy = false;
                     self.usage_size = self.connection.context_window;
                     self.clear_foreground_ephemeral_ui();
@@ -676,13 +716,48 @@ impl AppState {
     }
 
     /// Stops a running turn or active sub-agents on thread `id` (foreground or background)
-    /// without closing the thread.
+    /// without closing the thread. Cancels any queued compaction and restores any queued prompt
+    /// back into that thread's composer draft so stopping does not immediately launch queued work.
     pub fn stop_thread(&mut self, id: &str) -> bool {
         if !self
             .open_thread_status(id)
             .is_some_and(|status| status != ThreadStatus::Idle)
         {
             return false;
+        }
+        if id == self.chat.id {
+            self.queued_compact = None;
+            if let Some(queued) = self.queued_prompt.take() {
+                if !queued.text.is_empty() {
+                    if self.composer.text.is_empty() {
+                        self.composer.insert_str(&queued.text);
+                    } else {
+                        let existing = self.composer.expanded_text();
+                        let merged = format!("{}\n{}", queued.text, existing);
+                        self.composer.clear();
+                        self.composer.insert_str(&merged);
+                    }
+                    self.on_composer_edited();
+                }
+                if !queued.images.is_empty() {
+                    let mut merged_images = queued.images;
+                    merged_images.append(&mut self.pending_images);
+                    self.pending_images = merged_images;
+                }
+                self.push_notice(
+                    "Stopping current turn and restored queued prompt to composer…",
+                    false,
+                );
+            }
+        } else if let Some(bg) = self.background_threads.get_mut(id) {
+            bg.queued_compact = None;
+            if let Some(queued) = bg.queued_prompt.take() {
+                restore_queued_prompt_to_bg_draft(bg, queued);
+                bg.push_notice(
+                    "Stopped turn and restored queued prompt to composer.".into(),
+                    false,
+                );
+            }
         }
         self.sessions.stop(id);
         self.sessions.cancel_all_subagents_for_chat(id);
@@ -711,6 +786,7 @@ impl AppState {
         self.sessions.stop(id);
         self.sessions.cancel_all_subagents_for_chat(id);
         self.invalidate_external_harness_for_chat(id);
+        self.clear_chat_runtime_state(id);
 
         if id != self.chat.id {
             let title = self
@@ -1167,15 +1243,13 @@ impl AppState {
         error: Option<String>,
         checkpoint: Option<TurnCheckpoint>,
         finished_chat: Option<Box<Chat>>,
-    ) -> bool {
+    ) -> Option<bool> {
         if turn_project_id != self.project_id {
-            return false;
+            return None;
         }
-        let Some(bg) = self.background_threads.get_mut(chat_id) else {
-            return false;
-        };
+        let bg = self.background_threads.get_mut(chat_id)?;
         if turn_id != 0 && turn_id != bg.active_turn_id {
-            return false;
+            return None;
         }
         bg.busy = false;
         bg.busy_label = None;
@@ -1198,7 +1272,8 @@ impl AppState {
         bg.pending_approval = None;
         bg.approval_feedback = None;
         bg.pending_question = None;
-        bg.last_turn_may_have_mutated_files = std::mem::take(&mut bg.turn_may_have_mutated_files);
+        let mutated = std::mem::take(&mut bg.turn_may_have_mutated_files);
+        bg.last_turn_may_have_mutated_files = mutated;
         bg.turn_used_subagent = false;
 
         if let Some(ckpt) = checkpoint {
@@ -1278,7 +1353,7 @@ impl AppState {
                 crate::ui::ALT_T_LABEL
             ));
         }
-        true
+        Some(mutated)
     }
 
     pub(crate) fn apply_background_compact_finished(
@@ -1309,8 +1384,7 @@ impl AppState {
                 bg.usage_cache_write = 0;
                 bg.last_error = None;
                 bg.push_notice("Compacted earlier turns into a summary checkpoint.".into(), false);
-                self.sessions.file_tracker().clear_read_ranges();
-                self.sessions.file_tracker().clear_loaded_instructions();
+                self.sessions.clear_file_tracker_caches_for_chat(chat_id);
                 self.set_info_toast(format!(
                     "Thread \"{title}\" compacted · press {} to switch",
                     crate::ui::ALT_T_LABEL
@@ -1324,6 +1398,44 @@ impl AppState {
                 let msg = format!("Compaction failed: {e}");
                 bg.last_error = Some(msg.clone());
                 bg.push_notice(msg, true);
+                self.set_warn_toast(format!(
+                    "Thread \"{title}\" compaction failed · press {} to view",
+                    crate::ui::ALT_T_LABEL
+                ));
+            }
+        }
+    }
+
+    pub(crate) fn apply_background_external_compact_finished(
+        &mut self,
+        seq: u64,
+        chat_id: &str,
+        result: Result<String, String>,
+    ) {
+        let Some(bg) = self.background_threads.get_mut(chat_id) else {
+            return;
+        };
+        if seq != bg.compact_seq {
+            return;
+        }
+        bg.busy = false;
+        bg.busy_label = None;
+        bg.turn_started_at = None;
+        bg.step_started_at = None;
+        bg.unread = true;
+        let title = truncate_inline(&bg.chat.title, 28);
+        match result {
+            Ok(msg) => {
+                bg.last_error = None;
+                bg.push_notice(msg, false);
+                self.set_info_toast(format!(
+                    "Thread \"{title}\" compacted · press {} to switch",
+                    crate::ui::ALT_T_LABEL
+                ));
+            }
+            Err(e) => {
+                bg.last_error = Some(e.clone());
+                bg.push_notice(e, true);
                 self.set_warn_toast(format!(
                     "Thread \"{title}\" compaction failed · press {} to view",
                     crate::ui::ALT_T_LABEL
@@ -1353,9 +1465,11 @@ impl AppState {
         bg.unread = true;
         match result {
             Ok(handoff) => {
+                self.clear_chat_runtime_state(source_chat_id);
                 let new_id = handoff.chat.id.clone();
                 let title = truncate_inline(&handoff.chat.title, 28);
                 bg.chat = handoff.chat;
+                bg.persistent_runner = None;
                 bg.active_turn_id = 0;
                 bg.compact_seq = 0;
                 bg.turn_may_have_mutated_files = false;
@@ -1676,16 +1790,39 @@ impl AppState {
 
     /// Ensures the active chat's title is synced when a first user message is submitted so
     /// background threads show a descriptive title right away in `/threads` even before `save_async` finishes.
+    /// Derives a concise chat title from the first prompt when the chat still has the default title.
     pub fn ensure_chat_title_from_prompt(&mut self, prompt: &str) {
-        if self.chat.title == "New chat" {
-            let trimmed = prompt.trim();
-            if !trimmed.is_empty() {
-                let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
-                let derived: String = first_line.chars().take(60).collect();
-                if !derived.is_empty() {
-                    self.chat.title = derived;
-                }
+        ensure_title_from_prompt(&mut self.chat, prompt);
+    }
+}
+
+/// Derives a concise chat title from the first prompt when `chat` still has the default title.
+pub(crate) fn ensure_title_from_prompt(chat: &mut Chat, prompt: &str) {
+    if chat.title == "New chat" {
+        let trimmed = prompt.trim();
+        if !trimmed.is_empty() {
+            let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
+            let derived: String = first_line.chars().take(60).collect();
+            if !derived.is_empty() {
+                chat.title = derived;
             }
         }
+    }
+}
+
+/// Prepends a cancelled/unsendable queued prompt back into a parked thread's composer draft and
+/// pending images without losing anything the user already typed.
+pub(crate) fn restore_queued_prompt_to_bg_draft(bg: &mut BackgroundThread, queued: QueuedPrompt) {
+    if !queued.text.is_empty() {
+        if bg.composer_draft.is_empty() {
+            bg.composer_draft = queued.text;
+        } else {
+            bg.composer_draft = format!("{}\n\n{}", queued.text, bg.composer_draft);
+        }
+    }
+    if !queued.images.is_empty() {
+        let mut merged = queued.images;
+        merged.append(&mut bg.pending_images);
+        bg.pending_images = merged;
     }
 }

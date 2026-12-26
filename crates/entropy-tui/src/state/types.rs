@@ -531,6 +531,11 @@ pub enum TuiEvent {
         chat_id: String,
         result: Result<Option<String>, String>,
     },
+    ExternalCompactFinished {
+        seq: u64,
+        chat_id: String,
+        result: Result<String, String>,
+    },
     HandoffFinished {
         seq: u64,
         source_chat_id: String,
@@ -594,6 +599,15 @@ pub enum TuiEvent {
         /// to synchronously re-read and deserialize the full chat JSON from disk on turn completion.
         chat: Option<Box<Chat>>,
     },
+}
+
+/// Outcome returned by [`super::AppState::apply_event_with_outcome`] so the event loop only reacts
+/// to events that were actually accepted for their target thread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ApplyEventOutcome {
+    /// `true` when an accepted `TuiEvent::TurnFinished` completed a turn whose tool calls may have
+    /// mutated workspace files (matching both `project_id` and `turn_id`).
+    pub accepted_turn_mutated_files: bool,
 }
 
 /// Coalesces rapid cumulative `HarnessEvent::Delta` snapshots into a single shared slot so at

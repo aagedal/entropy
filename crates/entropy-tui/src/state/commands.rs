@@ -395,7 +395,7 @@ impl AppState {
         self.sandbox = sandbox_applied;
         self.persistent_shell = next_persistent_shell;
         if sandbox_changed {
-            self.persistent_runner = None;
+            self.clear_all_persistent_runners();
         }
         if !self.toolset_user_override {
             self.toolset = next_toolset;
@@ -2458,12 +2458,7 @@ impl AppState {
                 }
                 self.transcript_selection = None;
                 self.queued_compact = None;
-                if self.background_threads.is_empty() {
-                    self.sessions.file_tracker().clear();
-                } else {
-                    self.sessions.file_tracker().clear_read_ranges();
-                    self.sessions.file_tracker().clear_loaded_instructions();
-                }
+                self.sessions.clear_file_tracker_for_chat(&self.chat.id);
                 self.usage_used = 0;
                 self.usage_cached = 0;
                 self.usage_cache_write = 0;
@@ -2484,6 +2479,8 @@ impl AppState {
                 let mut forked = self.chat.fork(count);
                 match self.store.save(&mut forked) {
                     Ok(()) => {
+                        let old_id = self.chat.id.clone();
+                        self.clear_chat_runtime_state(&old_id);
                         self.chat = forked;
                         self.sync_active_thread_registration();
                         self.reset_transient_session_state(true, true);
@@ -2835,7 +2832,11 @@ impl AppState {
                         );
                     }
                     "reset" | "clear" => {
-                        self.sessions.clear_session_approvals();
+                        self.sessions
+                            .clear_session_approvals_for_chat(&self.chat.id);
+                        if self.background_threads.is_empty() {
+                            self.sessions.clear_session_approvals();
+                        }
                         self.push_notice(
                             "Cleared session-allowed command prefixes and tool overrides.",
                             false,
