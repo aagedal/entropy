@@ -213,6 +213,7 @@ async fn readonly_batch_executes_concurrently_in_deterministic_order() {
         compaction: crate::config::CompactionConfig::default(),
         minimal_context: false,
         resource_meter: false,
+        ask_user: false,
         max_steps: 10,
     };
 
@@ -323,6 +324,7 @@ async fn mid_batch_steer_skips_remaining_calls_and_followup_waits_for_empty_call
         compaction: crate::config::CompactionConfig::default(),
         minimal_context: false,
         resource_meter: false,
+        ask_user: false,
         max_steps: 10,
     };
 
@@ -512,6 +514,7 @@ async fn recovers_from_server_context_overflow_and_persists_prune_state() {
         compaction: crate::config::CompactionConfig::default(),
         minimal_context: false,
         resource_meter: false,
+        ask_user: false,
         max_steps: 5,
     };
 
@@ -582,6 +585,7 @@ async fn headless_mode_auto_allows_safe_commands_declines_prompted_and_blocks_da
         compaction: crate::config::CompactionConfig::default(),
         minimal_context: false,
         resource_meter: false,
+        ask_user: false,
         max_steps: 5,
     };
 
@@ -693,6 +697,7 @@ async fn batches_post_edit_check_across_contiguous_edits_and_runs_lifecycle_hook
         compaction: crate::config::CompactionConfig::default(),
         minimal_context: false,
         resource_meter: false,
+        ask_user: false,
         max_steps: 5,
     };
 
@@ -860,6 +865,7 @@ async fn auto_compaction_resets_stale_reported_tokens_and_tracks_files() {
         compaction: crate::config::CompactionConfig::default(),
         minimal_context: false,
         resource_meter: false,
+        ask_user: false,
         max_steps: 5,
     };
 
@@ -1076,6 +1082,7 @@ async fn recovers_from_truncated_tool_call_across_all_three_wire_formats() {
             compaction: crate::config::CompactionConfig::default(),
         minimal_context: false,
         resource_meter: false,
+            ask_user: false,
             max_steps: 6,
         };
 
@@ -1206,6 +1213,7 @@ async fn recovers_from_truncated_mid_text_once_across_wire_formats_and_prunes_ne
             compaction: crate::config::CompactionConfig::default(),
         minimal_context: false,
         resource_meter: false,
+            ask_user: false,
             max_steps: 6,
         };
 
@@ -1276,6 +1284,7 @@ async fn recovers_from_truncated_mid_text_once_across_wire_formats_and_prunes_ne
         compaction: crate::config::CompactionConfig::default(),
         minimal_context: false,
         resource_meter: false,
+        ask_user: false,
         max_steps: 5,
     };
 
@@ -1363,6 +1372,7 @@ async fn run_turn_replays_safe_tail_calls_and_marks_unsafe_calls_interrupted() {
         compaction: crate::config::CompactionConfig::default(),
         minimal_context: false,
         resource_meter: false,
+        ask_user: false,
         max_steps: 4,
     };
 
@@ -1442,6 +1452,7 @@ async fn run_turn_reconciles_historical_dangling_calls_before_new_user_prompt() 
         compaction: crate::config::CompactionConfig::default(),
         minimal_context: false,
         resource_meter: false,
+        ask_user: false,
         max_steps: 4,
     };
 
@@ -1578,6 +1589,7 @@ async fn parallel_worktree_subagents_execute_concurrently_and_preserve_order() {
         compaction: crate::config::CompactionConfig::default(),
         minimal_context: false,
         resource_meter: false,
+        ask_user: false,
         max_steps: 4,
     };
 
@@ -1693,6 +1705,7 @@ async fn queued_follow_up_on_final_step_completes_without_max_steps_bail() {
         compaction: crate::config::CompactionConfig::default(),
         minimal_context: false,
         resource_meter: false,
+        ask_user: false,
         max_steps: 1,
     };
 
@@ -3035,6 +3048,7 @@ async fn main_turn_injects_soft_and_final_step_budget_nudges_and_finishes_cleanl
         compaction: crate::config::CompactionConfig::default(),
         minimal_context: false,
         resource_meter: false,
+        ask_user: false,
         max_steps: 6,
     };
 
@@ -4561,4 +4575,175 @@ fn sse_zero_cached_tokens_does_not_clobber_prior_or_fallback_cache_hits() {
     );
     crate::engine::sse::consume_sse_event(ev3.as_bytes(), &mut reply2, &mut calls2).unwrap();
     assert_eq!(reply2.usage.expect("usage recorded").cached_tokens, 1800);
+}
+
+#[tokio::test]
+async fn ask_user_tool_emits_question_waits_for_answer_and_respects_gating() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-ask-user-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify TurnConfig::tool_definitions gating for `ask_user`.
+    let store = ChatStore::at(dir.join("chats"));
+    let mk_ws = || {
+        Workspace::new(
+            &[crate::tools::WorkspaceFolder {
+                path: dir.clone(),
+                writable: true,
+            }],
+            None,
+            true,
+        )
+        .unwrap()
+    };
+    let base_ep = ModelEndpoint::new("http://127.0.0.1:1/v1/chat/completions", "", "m", 32_768);
+    let has_ask = |cfg: &TurnConfig| {
+        cfg.tool_definitions()
+            .iter()
+            .any(|t| t["function"]["name"] == "ask_user")
+    };
+    assert!(!has_ask(&TurnConfig::new(store.clone(), base_ep.clone(), "sys", mk_ws())));
+    assert!(has_ask(
+        &TurnConfig::new(store.clone(), base_ep.clone(), "sys", mk_ws()).with_ask_user(true)
+    ));
+    assert!(!has_ask(
+        &TurnConfig::new(store.clone(), base_ep.clone(), "sys", mk_ws())
+            .with_ask_user(true)
+            .with_non_interactive(true)
+    ));
+    assert!(!has_ask(
+        &TurnConfig::new(store.clone(), base_ep.clone(), "sys", mk_ws())
+            .with_ask_user(true)
+            .with_minimal_context(true)
+    ));
+
+    // 2. End-to-end turn: model invokes `ask_user`, host answers via SessionManager, model finishes.
+    let step1 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_ask_1\",\"function\":{\"name\":\"ask_user\",\"arguments\":\"{\\\"questions\\\":[{\\\"question\\\":\\\"Choose DB?\\\",\\\"options\\\":[\\\"(Recommended) SQLite\\\",\\\"Postgres\\\"]}]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let step2 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Using SQLite as chosen.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let url = spawn_engine_mock_sse(vec![step1, step2]).await;
+
+    let mut chat = Chat::new("proj");
+    chat.messages
+        .push(crate::attachments::build_user_message("Build storage", &[], None));
+    store.save(&mut chat).unwrap();
+
+    let sessions = Arc::new(SessionManager::new());
+    let events = Arc::new(std::sync::Mutex::new(Vec::<HarnessEvent>::new()));
+    struct RecordSink {
+        events: Arc<std::sync::Mutex<Vec<HarnessEvent>>>,
+        sessions: Arc<SessionManager>,
+    }
+    impl EventSink for RecordSink {
+        fn emit(&self, event: HarnessEvent) {
+            if let HarnessEvent::UserQuestion {
+                ref request_id,
+                ref questions,
+                ..
+            } = event
+            {
+                assert_eq!(questions.len(), 1);
+                assert_eq!(questions[0].question, "Choose DB?");
+                let rid = request_id.clone();
+                let sessions = self.sessions.clone();
+                tokio::spawn(async move {
+                    sessions.answer_user_question(
+                        &rid,
+                        r#"{"answers":[{"question":"Choose DB?","selected":["(Recommended) SQLite"]}]}"#
+                            .to_string(),
+                    );
+                });
+            }
+            self.events.lock().unwrap().push(event);
+        }
+    }
+    let sink: Arc<dyn EventSink> = Arc::new(RecordSink {
+        events: events.clone(),
+        sessions: sessions.clone(),
+    });
+
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url, "", "mock", 32_768),
+        "sys",
+        mk_ws(),
+    )
+    .with_ask_user(true);
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "proj").unwrap();
+    run_turn(
+        &sessions,
+        sink,
+        cfg,
+        &mut chat,
+        stopped,
+        steer_rx,
+        follow_up_rx,
+    )
+    .await
+    .unwrap();
+    sessions.end_turn(&chat.id);
+
+    {
+        let recorded = events.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::UserQuestion { .. }))
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::UserQuestionResolved { .. }))
+        );
+    }
+    let tool_msg = chat
+        .messages
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("ask_user tool result");
+    assert!(
+        tool_msg["content"]
+            .as_str()
+            .unwrap()
+            .contains("(Recommended) SQLite")
+    );
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("Using SQLite as chosen.")
+    );
+    assert!(sessions.all_pending_user_questions().is_empty());
+
+    // 3. Pre-cancelled `wait_approval` must NOT emit a spurious `HarnessEvent::Approval`.
+    let pre_cancel_events = Arc::new(std::sync::Mutex::new(Vec::<HarnessEvent>::new()));
+    struct CollectSink(Arc<std::sync::Mutex<Vec<HarnessEvent>>>);
+    impl EventSink for CollectSink {
+        fn emit(&self, event: HarnessEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+    let (_tx, mut already_stopped) = tokio::sync::watch::channel(true);
+    let allowed = sessions
+        .wait_approval(
+            &CollectSink(pre_cancel_events.clone()),
+            "c1",
+            &ToolCall {
+                id: "call_cancelled".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"ls"}"#.into(),
+            },
+            &mut already_stopped,
+        )
+        .await;
+    assert!(!allowed);
+    assert!(
+        pre_cancel_events.lock().unwrap().is_empty(),
+        "pre-cancelled wait_approval must not emit HarnessEvent::Approval"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -164,6 +164,33 @@ impl TurnMetrics {
     }
 }
 
+/// A single structured multiple-choice clarification question emitted by the built-in `ask_user` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserQuestionItem {
+    pub question: String,
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
+/// User's structured answer to one [`UserQuestionItem`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserQuestionAnswer {
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<String>,
+}
+
+/// A pending `ask_user` interactive clarification request currently awaiting user input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingUserQuestion {
+    pub chat: String,
+    pub request_id: String,
+    pub questions: Vec<UserQuestionItem>,
+}
+
 /// Events emitted by the harness during a turn.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -176,6 +203,14 @@ pub enum HarnessEvent {
     ToolOutput { chat: String, call: String, chunk: String },
     /// A tool call waits for user approval.
     Approval { chat: String, call: String, name: String, arguments: String },
+    /// The agent paused to ask the user 1–4 structured multiple-choice clarification questions.
+    UserQuestion {
+        chat: String,
+        request_id: String,
+        questions: Vec<UserQuestionItem>,
+    },
+    /// A pending `ask_user` question was answered, skipped, or cancelled (keeps multi-view UIs in sync).
+    UserQuestionResolved { chat: String, request_id: String },
     /// Current context usage for the chat (real server tokens when available, else estimate).
     Usage {
         chat: String,
@@ -200,6 +235,116 @@ pub enum HarnessEvent {
     Tasks { chat: String, tasks: Vec<crate::chat::TaskItem> },
     /// Turn started or ended.
     State { chat: String, busy: bool, error: Option<String> },
+}
+
+/// Built-in schema for the interactive `ask_user` structured clarification tool (~95 tokens).
+pub fn ask_user_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "ask_user",
+            "description": "Ask the user 1–4 crisp multiple-choice questions when a missing product or architecture decision would materially change the result. Put the recommended option first prefixed with `(Recommended) `.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "questions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": { "type": "string" },
+                                "options": {
+                                    "type": "array",
+                                    "minItems": 2,
+                                    "maxItems": 6,
+                                    "items": { "type": "string" }
+                                },
+                                "multi_select": { "type": "boolean" }
+                            },
+                            "required": ["question", "options"]
+                        }
+                    }
+                },
+                "required": ["questions"]
+            }
+        }
+    })
+}
+
+/// Parses and validates `ask_user` tool JSON arguments (applying deterministic argument repair).
+pub(crate) fn parse_ask_user_questions(arguments: &str) -> Result<Vec<UserQuestionItem>, String> {
+    const MAX_QUESTIONS: usize = 4;
+    const MAX_OPTIONS: usize = 6;
+    const MAX_QUESTION_CHARS: usize = 320;
+    const MAX_OPTION_CHARS: usize = 160;
+
+    let repaired = crate::wire::repair_tool_arguments(arguments);
+    let parsed: Value = serde_json::from_str(&repaired)
+        .map_err(|e| format!("Error: invalid `ask_user` JSON arguments: {e}"))?;
+    let Some(raw_questions) = parsed.get("questions").and_then(Value::as_array) else {
+        return Err(
+            "Error: `ask_user` requires a `questions` array with 1–4 items, each having `question` and `options`."
+                .into(),
+        );
+    };
+
+    let mut out = Vec::with_capacity(raw_questions.len().min(MAX_QUESTIONS));
+    for item in raw_questions.iter().take(MAX_QUESTIONS) {
+        let Some(raw_q) = item.get("question").and_then(Value::as_str) else {
+            continue;
+        };
+        let question: String = raw_q
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(MAX_QUESTION_CHARS)
+            .collect();
+        if question.is_empty() {
+            continue;
+        }
+        let Some(raw_opts) = item.get("options").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut options = Vec::with_capacity(raw_opts.len().min(MAX_OPTIONS));
+        for opt in raw_opts.iter().take(MAX_OPTIONS) {
+            let Some(raw_o) = opt.as_str() else {
+                continue;
+            };
+            let clean: String = raw_o
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(MAX_OPTION_CHARS)
+                .collect();
+            if !clean.is_empty() && !options.contains(&clean) {
+                options.push(clean);
+            }
+        }
+        if options.is_empty() {
+            continue;
+        }
+        let multi_select = item
+            .get("multi_select")
+            .or_else(|| item.get("is_multi_select"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        out.push(UserQuestionItem {
+            question,
+            options,
+            multi_select,
+        });
+    }
+
+    if out.is_empty() {
+        return Err(
+            "Error: `ask_user` requires at least one non-empty question with options.".into(),
+        );
+    }
+    Ok(out)
 }
 
 /// Built-in schema for the lightweight `tasks` checklist tool (~105 tokens).
@@ -696,6 +841,10 @@ pub struct TurnConfig {
     /// Append a compact one-line `[ctx: ...]` resource meter to the final tool result of each step
     /// (`true` by default; zero KV-cache penalty because prior messages are never mutated).
     pub resource_meter: bool,
+    /// Enable the built-in interactive `ask_user` structured clarification tool (`false` by
+    /// default for zero schema overhead when a host does not render interactive question cards;
+    /// automatically suppressed in `minimal_context` and `non_interactive` turns).
+    pub ask_user: bool,
     pub max_steps: usize,
 }
 
@@ -723,12 +872,18 @@ impl TurnConfig {
             compaction: CompactionConfig::default(),
             minimal_context: false,
             resource_meter: true,
+            ask_user: false,
             max_steps: MAX_STEPS,
         }
     }
 
     pub fn with_resource_meter(mut self, enabled: bool) -> Self {
         self.resource_meter = enabled;
+        self
+    }
+
+    pub fn with_ask_user(mut self, enabled: bool) -> Self {
+        self.ask_user = enabled;
         self
     }
 
@@ -795,6 +950,9 @@ impl TurnConfig {
         }
         if !self.non_interactive {
             tools.push(tasks_tool_definition());
+            if self.ask_user {
+                tools.push(ask_user_tool_definition());
+            }
         }
         if let Some(sub) = &self.subagents {
             tools.push(sub.tool_definition());

@@ -47,6 +47,55 @@ impl ReconcileReport {
     pub fn is_empty(&self) -> bool {
         self.repaired_calls == 0 && self.orphaned_subagents == 0
     }
+
+    /// Subset of `repaired_calls` whose tool had [`ReplayPolicy::Safe`].
+    pub fn interrupted_safe_calls(&self) -> usize {
+        self.repaired_calls
+            .saturating_sub(self.interrupted_unsafe_calls)
+    }
+
+    /// Formats a concise user-facing recovery summary when an interrupted turn was reconciled,
+    /// including a `/continue` hint when an active `/goal` was interrupted.
+    pub fn summary(&self, has_active_goal: bool) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if self.repaired_calls > 0 {
+            let noun = if self.repaired_calls == 1 {
+                "tool call"
+            } else {
+                "tool calls"
+            };
+            if self.interrupted_unsafe_calls > 0 {
+                parts.push(format!(
+                    "{} interrupted {noun} settled ({} side-effecting)",
+                    self.repaired_calls, self.interrupted_unsafe_calls
+                ));
+            } else {
+                parts.push(format!("{} interrupted {noun} settled", self.repaired_calls));
+            }
+        }
+        if self.orphaned_subagents > 0 {
+            let noun = if self.orphaned_subagents == 1 {
+                "sub-agent"
+            } else {
+                "sub-agents"
+            };
+            parts.push(format!("{} orphaned {noun} marked interrupted", self.orphaned_subagents));
+        }
+        if has_active_goal {
+            Some(format!(
+                "Recovered interrupted /goal run ({}) — run /continue to resume.",
+                parts.join(", ")
+            ))
+        } else {
+            Some(format!(
+                "Recovered interrupted run ({}) — run /continue to resume.",
+                parts.join(", ")
+            ))
+        }
+    }
 }
 
 /// Formats the model-facing interrupted receipt for a dangling tool call based on its [`ReplayPolicy`].

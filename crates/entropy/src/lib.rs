@@ -65,8 +65,8 @@ pub use chat::{
     interrupted_tool_receipt, project_id_for_path, user_message_title_source,
 };
 pub use checkpoint::{
-    CheckpointRecorder, RestoreReport, TurnCheckpoint, capture_git_tree_snapshot, diff_git_trees,
-    restore_git_tree_snapshot,
+    CheckpointRecorder, RestoreReport, TurnCheckpoint, TurnDiff, capture_git_tree_snapshot,
+    diff_git_trees, diff_turn_at, restore_git_tree_snapshot,
 };
 pub use config::{
     CompactionConfig, CustomModelPricing, CustomToolConfig, DEFAULT_MAX_CONVERSATION_WIDTH,
@@ -90,8 +90,9 @@ pub use edit::{
 };
 pub use engine::{
     ApprovalPolicy, DoomLoopGuard, EventSink, GOAL_MAX_STEPS, HandoffResult, HarnessEvent,
-    MAX_STEPS, ModelEndpoint, SessionManager, StopReason, StreamReply, SubagentHandler, TokenUsage,
-    ToolCall, TurnConfig, TurnMetrics, compact_chat, compact_chat_with_config,
+    MAX_STEPS, ModelEndpoint, PendingUserQuestion, SessionManager, StopReason, StreamReply,
+    SubagentHandler, TokenUsage, ToolCall, TurnConfig, TurnMetrics, UserQuestionAnswer,
+    UserQuestionItem, ask_user_tool_definition, compact_chat, compact_chat_with_config,
     compact_chat_with_focus, contains_unparsed_tool_call, handoff_chat,
     is_short_intent_without_action, normalize_inline_thinking, normalize_side_chat_history,
     run_turn, side_chat_reply, side_chat_reply_with_masker,
@@ -102,7 +103,7 @@ pub use git::{
     CommitResult, EphemeralWorktree, GitSummary, GitWorktreeEntry, PrDraft, PullRequestInfo,
     PushResult, ReviewDiff, ReviewTarget, SessionWorktreeInfo, WorktreeChanges,
     create_or_attach_session_worktree, create_or_attach_session_worktree_with_rules,
-    list_git_worktrees, parse_git_worktree_porcelain,
+    list_git_worktrees, parse_git_worktree_porcelain, run_worktree_setup_command,
 };
 pub use hooks::{
     HookConfig, HookEvent, HookRunner, PreToolHookOutcome, StopHookOutcome, UserPromptHookOutcome,
