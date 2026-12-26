@@ -207,7 +207,7 @@ impl TurnCheckpoint {
                     .as_deref()
                     .and_then(|r| std::fs::canonicalize(r).ok())
                     .is_some_and(|r| r == canon_repo);
-                same_repo.then(|| n.git_tree_before.as_deref()).flatten()
+                same_repo.then_some(n.git_tree_before.as_deref()).flatten()
             });
             let raw_diff = diff_git_trees(&canon_repo, from_tree, next_tree)?;
             let ws_prefix = crate::git::workspace_repo_rel_prefix(&canon_ws, &canon_repo);

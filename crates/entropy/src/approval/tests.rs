@@ -4223,8 +4223,10 @@ fn hardens_script_wrapper_bundled_short_flags_and_git_config_allowlist() {
 
 #[test]
 fn piped_and_process_substituted_echo_printf_into_shell_are_inspected() {
-    let mut rules = ApprovalRules::default();
-    rules.hidden_paths = vec![".env".into()];
+    let rules = ApprovalRules {
+        hidden_paths: vec![".env".into()],
+        ..Default::default()
+    };
     for cmd in [
         "echo 'rm -rf /' | sh",
         "printf 'sudo id\\n' | bash",
@@ -4243,8 +4245,10 @@ fn piped_and_process_substituted_echo_printf_into_shell_are_inspected() {
 
     // Non-/tmp recursive rm and destructive infra commands piped to shell must require approval
     // even under ApprovalPolicy::Never with ask_on_recursive_rm.
-    let mut minimal_rules = ApprovalRules::default();
-    minimal_rules.ask_on_recursive_rm = true;
+    let minimal_rules = ApprovalRules {
+        ask_on_recursive_rm: true,
+        ..Default::default()
+    };
     for cmd in [
         "echo 'rm -rf src' | sh",
         "sh <(echo 'rm -rf src')",
