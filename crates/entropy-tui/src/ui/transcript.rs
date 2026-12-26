@@ -1047,6 +1047,7 @@ pub(super) fn draw_transcript(
 
     // Jump directly to the first visible segment via binary search and clone ONLY `scroll_top..end`.
     let mut visible_lines: Vec<Line<'static>> = Vec::with_capacity(end.saturating_sub(scroll_top));
+    let mut visible_plain: Vec<String> = Vec::with_capacity(end.saturating_sub(scroll_top));
     let mut hit_rows: Vec<(u16, crate::state::TranscriptRowAction)> = Vec::new();
     let mut vis_msg_min = usize::MAX;
     let mut vis_msg_max = 0usize;
@@ -1095,6 +1096,7 @@ pub(super) fn draw_transcript(
                     }
                 }
                 let mut line = raw_line.clone();
+                visible_plain.push(line_content_text(raw_line));
                 if let Some(ref needle) = search_needle
                     && cache.search.match_lines.binary_search(&abs_line).is_ok()
                 {
@@ -1121,8 +1123,7 @@ pub(super) fn draw_transcript(
                 } else if let Some((cursor_pt, _)) = copy_cursor
                     && abs_line == cursor_pt.line
                 {
-                    let c_end = cursor_pt.col.saturating_add(1);
-                    line = highlight_selection_in_line(line, cursor_pt.col, c_end);
+                    line = highlight_cursor_in_line(line, cursor_pt.col);
                 }
                 visible_lines.push(line);
             }
@@ -1133,6 +1134,7 @@ pub(super) fn draw_transcript(
     }
     drop(cache);
     *state.transcript_hit_rows.borrow_mut() = hit_rows;
+    *state.visible_plain_lines.borrow_mut() = (scroll_top, visible_plain);
 
     let paragraph = Paragraph::new(visible_lines);
     frame.render_widget(paragraph, inner);
@@ -1185,7 +1187,13 @@ pub(super) fn draw_transcript(
     }
 
     // Floating scroll-to-bottom pill when scrolled up so users immediately see unread output.
-    if !state.auto_follow && lines_below > 0 && inner.width >= 26 && inner.height >= 4 {
+    // Suppressed while Vim copy mode is active so the two bottom-row pills never overlap.
+    if !state.auto_follow
+        && state.transcript_copy_mode.is_none()
+        && lines_below > 0
+        && inner.width >= 26
+        && inner.height >= 4
+    {
         let pill = format!(" ↓ +{lines_below} lines · End ");
         let pill_w = (pill.width() as u16).min(inner.width.saturating_sub(2));
         let pill_area = Rect {
@@ -1455,8 +1463,49 @@ pub(super) fn highlight_selection_in_line(
     Line::from(out_spans)
 }
 
+/// Highlights a single Vim copy-mode cursor cell at `cursor_col`, appending a visible reversed
+/// space on blank or shorter lines so the cursor never vanishes.
+fn highlight_cursor_in_line(line: Line<'static>, cursor_col: usize) -> Line<'static> {
+    let mut content_width = 0usize;
+    let mut content_span_end = line.spans.len();
+    while content_span_end > 0 && is_fill_padding_span(&line.spans[content_span_end - 1]) {
+        content_span_end -= 1;
+    }
+    for span in &line.spans[..content_span_end] {
+        content_width += span.content.width();
+    }
+    if cursor_col < content_width {
+        highlight_selection_in_line(line, cursor_col, cursor_col.saturating_add(1))
+    } else {
+        let mut out_spans = line.spans;
+        let pad = cursor_col.saturating_sub(content_width);
+        let cursor_span = Span::styled(
+            " ",
+            Style::default()
+                .fg(c_text_fg())
+                .add_modifier(Modifier::REVERSED),
+        );
+        if pad > 0 {
+            out_spans.insert(content_span_end, Span::raw(" ".repeat(pad)));
+            out_spans.insert(content_span_end + 1, cursor_span);
+        } else {
+            out_spans.insert(content_span_end, cursor_span);
+        }
+        Line::from(out_spans)
+    }
+}
+
 /// Extracts the plain rendered text of a single absolute transcript line `abs_line`.
 pub fn extract_transcript_line(state: &AppState, abs_line: usize) -> Option<String> {
+    {
+        let vis = state.visible_plain_lines.borrow();
+        if !vis.1.is_empty()
+            && abs_line >= vis.0
+            && let Some(cached) = vis.1.get(abs_line - vis.0)
+        {
+            return Some(cached.clone());
+        }
+    }
     let width = state.transcript_render_width.get().max(16);
     let theme_gen = super::theme_generation();
     let mut cache = state.transcript_cache.borrow_mut();

@@ -265,7 +265,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 cancelled: cancelled.clone(),
                 cancel_tx,
             });
-            let endpoint = sess.connection.endpoint();
+            let endpoint = sess.connection.endpoint_for_config(&sess.config);
             let masker = crate::build_secret_masker(&sess.config, &endpoint);
             let chat_snapshot = sess.chat.clone();
             let writer_side = writer.clone();
@@ -657,7 +657,18 @@ pub(super) async fn try_handle_acp_slash_command(
             let project_name = sess.project_name.clone();
             let project_id = sess.project_id.clone();
             let mut chat_clone = sess.chat.clone();
-            let endpoint = sess.connection.endpoint();
+            let (review_target_args, effort_override, summary_override, verbosity_override) =
+                crate::input::parse_review_overrides(rest);
+            let mut endpoint = sess.connection.endpoint_for_config(&sess.config);
+            if let Some(eff) = effort_override {
+                endpoint.reasoning_effort = eff;
+            }
+            if let Some(sum) = summary_override {
+                endpoint.reasoning_summary = sum;
+            }
+            if let Some(verb) = verbosity_override {
+                endpoint.text_verbosity = verb;
+            }
             let store = cfg.store.clone();
             let lsp = if sess.capabilities.bash && !sess.sandbox.is_enabled() {
                 sess.lsp_manager.clone()
@@ -672,7 +683,7 @@ pub(super) async fn try_handle_acp_slash_command(
                         sess.config.subagent.max_tokens,
                         sess.config.subagent.max_duration_secs,
                     );
-            let args = rest.to_string();
+            let args = review_target_args;
             let path_rules = sess.config.permissions.path_boundary_rules();
             let sub_caps = entropy::SubagentCapabilities {
                 rules: sess.config.permissions.clone(),

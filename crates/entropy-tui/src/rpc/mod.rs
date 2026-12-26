@@ -85,6 +85,13 @@ enum RpcCommand {
         #[serde(default)]
         auto_allow_session: bool,
     },
+    AnswerQuestion {
+        request_id: String,
+        #[serde(default)]
+        answers: Option<Value>,
+        #[serde(default)]
+        skipped: bool,
+    },
     Stop {
         #[serde(default)]
         subagent: Option<String>,
@@ -830,6 +837,28 @@ where
                         write_ok(&writer, req_id, json!({"answered": answered, "call": call, "allow": allow})).await;
                     }
 
+                    RpcCommand::AnswerQuestion {
+                        request_id,
+                        answers,
+                        skipped,
+                    } => {
+                        let answered = if skipped {
+                            sessions.skip_user_question(&request_id)
+                        } else {
+                            let payload = match answers {
+                                Some(v) => json!({ "answers": v }).to_string(),
+                                None => r#"{"skipped":true}"#.to_string(),
+                            };
+                            sessions.answer_user_question(&request_id, payload)
+                        };
+                        write_ok(
+                            &writer,
+                            req_id,
+                            json!({"answered": answered, "request_id": request_id, "skipped": skipped}),
+                        )
+                        .await;
+                    }
+
                     RpcCommand::Stop { subagent } => {
                         if let Some(sub_id) = subagent {
                             let cancelled = sessions.cancel_subagent(&sub_id);
@@ -1110,7 +1139,7 @@ where
                             continue;
                         }
                         pending_async_ops += 1;
-                        let endpoint = cfg.connection.endpoint();
+                        let endpoint = cfg.connection.endpoint_for_config(&cfg.config);
                         let masker = crate::build_secret_masker(&cfg.config, &endpoint);
                         let chat_snapshot = chat.clone();
                         let writer_side = writer.clone();
@@ -2219,6 +2248,7 @@ fn spawn_rpc_turn(
         }
     };
     turn_cfg.max_steps = cfg.max_steps.clamp(1, MAX_STEPS * 4);
+    turn_cfg.ask_user = cfg.config.ask_user.unwrap_or(true);
 
     let mut chat_clone = chat.clone();
     let chat_id = chat_clone.id.clone();

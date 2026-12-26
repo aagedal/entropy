@@ -1340,6 +1340,13 @@ pub enum TuiEvent {
         call: String,
         diff_preview: Vec<String>,
     },
+    WorktreesLoaded {
+        seq: u64,
+        worktrees: Vec<WorktreeSessionEntry>,
+    },
+    StatsLoaded {
+        summary: Box<entropy::UsageStatsSummary>,
+    },
     TurnFinished {
         project_id: String,
         chat_id: String,
@@ -2344,6 +2351,93 @@ pub enum Overlay {
 }
 
 
+/// Interactive state for a pending `ask_user` structured clarification card shown above the composer.
+#[derive(Debug, Clone)]
+pub struct PendingQuestionState {
+    pub chat: String,
+    pub request_id: String,
+    pub questions: Vec<entropy::UserQuestionItem>,
+    pub current_q: usize,
+    pub option_cursor: usize,
+    /// Per-question selected option indices (`0..options.len()`).
+    pub selections: Vec<Vec<usize>>,
+    /// Per-question optional custom freeform "Other…" text answer.
+    pub custom_answers: Vec<String>,
+    /// True while typing a custom freeform answer for `current_q`.
+    pub editing_custom: bool,
+}
+
+impl PendingQuestionState {
+    pub fn new(
+        chat: String,
+        request_id: String,
+        questions: Vec<entropy::UserQuestionItem>,
+    ) -> Self {
+        let count = questions.len();
+        Self {
+            chat,
+            request_id,
+            questions,
+            current_q: 0,
+            option_cursor: 0,
+            selections: vec![Vec::new(); count],
+            custom_answers: vec![String::new(); count],
+            editing_custom: false,
+        }
+    }
+
+    pub fn active_question(&self) -> Option<&entropy::UserQuestionItem> {
+        self.questions.get(self.current_q)
+    }
+
+    pub fn option_count_with_other(&self) -> usize {
+        self.active_question().map_or(0, |q| q.options.len() + 1)
+    }
+
+    pub fn is_on_other(&self) -> bool {
+        self.active_question()
+            .is_some_and(|q| self.option_cursor >= q.options.len())
+    }
+
+    pub fn question_has_answer(&self, idx: usize) -> bool {
+        self.selections.get(idx).is_some_and(|s| !s.is_empty())
+            || self
+                .custom_answers
+                .get(idx)
+                .is_some_and(|c| !c.trim().is_empty())
+    }
+
+    /// Serializes the user's selections and custom answers into the JSON receipt returned to the model.
+    pub fn build_response_json(&self) -> String {
+        let answers: Vec<entropy::UserQuestionAnswer> = self
+            .questions
+            .iter()
+            .enumerate()
+            .map(|(idx, q)| {
+                let selected: Vec<String> = self
+                    .selections
+                    .get(idx)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|&opt_idx| q.options.get(opt_idx).cloned())
+                    .collect();
+                let custom = self
+                    .custom_answers
+                    .get(idx)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                entropy::UserQuestionAnswer {
+                    question: q.question.clone(),
+                    selected,
+                    custom,
+                }
+            })
+            .collect();
+        serde_json::json!({ "answers": answers }).to_string()
+    }
+}
+
 /// Capabilities enabled for the current workspace session.
 #[derive(Debug, Clone, Copy)]
 pub struct WorkspaceCapabilities {
@@ -2388,6 +2482,11 @@ pub enum CommandAction {
     GitDiff {
         args: Vec<String>,
     },
+    TurnDiff {
+        index: usize,
+    },
+    LoadWorktrees,
+    LoadStats,
     Review {
         args: String,
     },
@@ -2565,6 +2664,8 @@ pub struct AppState {
     pub pending_approval: Option<PendingApproval>,
     /// Inline denial-feedback draft entered via `[f]` while `pending_approval` remains paused.
     pub approval_feedback: Option<String>,
+    /// Interactive `ask_user` structured clarification card currently awaiting user input.
+    pub pending_question: Option<PendingQuestionState>,
     /// Session ID armed for two-step `Ctrl+D` delete confirmation in `Overlay::Sessions`.
     pub confirm_delete_session: Option<String>,
     /// Optional explicit busy phase label (e.g. `"compacting…"`) shown instead of generic `"thinking…"`.
@@ -2607,6 +2708,9 @@ pub struct AppState {
     pub fold_state_gen: u64,
     /// Clickable transcript screen rows populated each frame by `draw_transcript`.
     pub transcript_hit_rows: RefCell<Vec<(u16, TranscriptRowAction)>>,
+    /// Plain-text snapshot of the currently visible transcript lines `(scroll_top, lines)`
+    /// populated by `draw_transcript` so Vim copy mode & Ctrl+click avoid rebuilding segments.
+    pub visible_plain_lines: RefCell<(usize, Vec<String>)>,
     /// When true, collapses the right-hand docked Sub-agents / Commands sidebars on wide terminals
     /// (falling back to compact status pills until toggled back with `F7` or `/sidebar`).
     pub sidebar_hidden: bool,
@@ -2818,6 +2922,7 @@ impl AppState {
             warm_seq: 0,
             pending_approval: None,
             approval_feedback: None,
+            pending_question: None,
             confirm_delete_session: None,
             busy_label: None,
             toast: None,
@@ -2847,6 +2952,7 @@ impl AppState {
             expanded_tool_calls: HashSet::new(),
             fold_state_gen: 0,
             transcript_hit_rows: RefCell::new(Vec::new()),
+            visible_plain_lines: RefCell::new((0, Vec::new())),
             sidebar_hidden: false,
             prompt_stash: None,
             inline_mode: false,
@@ -2947,7 +3053,24 @@ impl AppState {
     pub fn toast_remaining(&self) -> Option<std::time::Duration> {
         let (_, _, at) = self.toast.as_ref()?;
         let ttl = std::time::Duration::from_millis(3_500);
-        Some(ttl.saturating_sub(at.elapsed()))
+        // Add a 5ms buffer past the exact deadline so Tokio's 1ms timer wheel never wakes slightly
+        // early while `active_toast()` is still `Some` and triggers tight re-sleeps.
+        Some(ttl.saturating_sub(at.elapsed()).saturating_add(std::time::Duration::from_millis(5)))
+    }
+
+    /// Submits the active `ask_user` clarification card answers to the waiting turn.
+    pub fn submit_pending_question(&mut self) {
+        if let Some(q) = self.pending_question.take() {
+            let payload = q.build_response_json();
+            self.sessions.answer_user_question(&q.request_id, payload);
+        }
+    }
+
+    /// Skips/dismisses the active `ask_user` clarification card.
+    pub fn skip_pending_question(&mut self) {
+        if let Some(q) = self.pending_question.take() {
+            self.sessions.skip_user_question(&q.request_id);
+        }
     }
 
     pub fn with_cli_launch_flags(
@@ -3067,6 +3190,7 @@ impl AppState {
     /// Invalidates cached finalized transcript lines and incrementally indexed tool metadata.
     pub fn invalidate_transcript_cache(&self) {
         self.transcript_cache.borrow_mut().invalidate();
+        self.visible_plain_lines.borrow_mut().1.clear();
     }
 
     /// Loads persisted per-model usage stats (backfilling historical chats once if needed) and
@@ -3078,14 +3202,24 @@ impl AppState {
     }
 
     /// Opens the interactive `/stats` split-pane token usage & cost overlay.
-    pub fn open_stats_overlay(&mut self) {
-        let summary = self.build_usage_stats_summary();
+    /// Returns `true` when cold backfill is needed (so callers in the async event loop can offload
+    /// `load_or_backfill` onto `spawn_blocking` instead of scanning all historical chats on the UI thread).
+    pub fn open_stats_overlay(&mut self) -> bool {
+        let usage_store = entropy::UsageStore::for_chat_store(&self.store);
+        let needs_async_backfill = !usage_store.path().exists();
+        let summary = if needs_async_backfill {
+            entropy::UsageStatsSummary::default()
+        } else {
+            let ledger = usage_store.load().unwrap_or_default();
+            entropy::UsageStatsSummary::build(&ledger, &self.config.model_pricing)
+        };
         self.overlay_scroll = 0;
         self.overlay = Some(Overlay::Stats {
             summary: Box::new(summary),
             selected: 0,
             cost_prompt: None,
         });
+        needs_async_backfill
     }
 
     /// Sets or clears an optional custom $/1M token rate for `model` and persists it to global
@@ -4189,6 +4323,7 @@ impl AppState {
         self.turn_used_subagent = false;
         self.pending_approval = None;
         self.approval_feedback = None;
+        self.pending_question = None;
         self.queued_prompt = None;
         self.queued_compact = None;
         self.queued_turn_items.clear();
@@ -4907,12 +5042,18 @@ impl AppState {
 
     /// Returns only actively executing foreground & background `bash` commands (for the docked
     /// sidebar panel and narrow-screen pill) without cloning completed command buffers.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn ongoing_command_items(&self) -> Vec<CommandViewItem> {
-        const MAX_SIDEBAR_TAIL_BYTES: usize = 8 * 1024;
+        self.ongoing_command_items_with_tail(8 * 1024)
+    }
+
+    /// Like [`Self::ongoing_command_items`], capping cloned output tail bytes per command
+    /// (pass `0` when only the compact narrow-screen pill is rendered so zero output bytes are cloned).
+    pub fn ongoing_command_items_with_tail(&self, max_tail_bytes: usize) -> Vec<CommandViewItem> {
         let bg_snaps = self
             .sessions
             .background_processes()
-            .running_snapshots(MAX_SIDEBAR_TAIL_BYTES);
+            .running_snapshots(max_tail_bytes);
         let pending_call = self.pending_approval_tracked_call_id();
         let mut items = Vec::new();
         let base_bg_seq = self.bash_command_seq.saturating_add(1);
@@ -4929,7 +5070,11 @@ impl AppState {
                 status: BashCommandStatus::Running,
                 awaiting_approval: false,
                 elapsed_ms: snap.elapsed_ms,
-                output: snap.output_tail.clone(),
+                output: if max_tail_bytes == 0 {
+                    String::new()
+                } else {
+                    snap.output_tail.clone()
+                },
                 exit_summary: snap.exit_summary.clone(),
                 sort_seq: base_bg_seq.saturating_add(idx as u64),
             });
@@ -4941,8 +5086,10 @@ impl AppState {
             if cmd.status != BashCommandStatus::Running || pending_call == Some(cmd.id.as_str()) {
                 continue;
             }
-            let tail = if cmd.output.len() > MAX_SIDEBAR_TAIL_BYTES {
-                let mut start = cmd.output.len() - MAX_SIDEBAR_TAIL_BYTES;
+            let tail = if max_tail_bytes == 0 {
+                String::new()
+            } else if cmd.output.len() > max_tail_bytes {
+                let mut start = cmd.output.len() - max_tail_bytes;
                 while start < cmd.output.len() && !cmd.output.is_char_boundary(start) {
                     start += 1;
                 }
@@ -5393,28 +5540,13 @@ impl AppState {
             .iter()
             .position(|row| row.summary.id == self.chat.id)
             .unwrap_or(0);
-        let worktrees = entropy::list_git_worktrees(&self.workspace_root)
-            .into_iter()
-            .map(|wt| {
-                let wt_pid = entropy::project_id_for_path(&wt.path);
-                let wt_sessions = self.store.list(&wt_pid);
-                let session_count = wt_sessions.len();
-                let latest_session = wt_sessions.into_iter().next();
-                WorktreeSessionEntry {
-                    path: wt.path,
-                    branch: wt.branch,
-                    head_short: wt.head_short,
-                    is_current: wt.is_current,
-                    session_count,
-                    latest_session,
-                }
-            })
-            .collect();
+        // Worktrees are populated asynchronously on `spawn_blocking` via `TuiEvent::WorktreesLoaded`
+        // so opening `/sessions` never blocks the UI thread on a `git worktree list` subprocess.
         self.overlay = Some(Overlay::Sessions {
             items,
             filter: String::new(),
             selected,
-            worktrees,
+            worktrees: Vec::new(),
             show_worktrees: false,
         });
     }

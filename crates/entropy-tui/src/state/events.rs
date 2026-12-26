@@ -271,6 +271,7 @@ impl AppState {
                     }
                 }
                 HarnessEvent::Approval { chat, call, name, arguments } if chat == self.chat.id => {
+                    self.exit_transcript_copy_mode();
                     let path_rules = self.config.permissions.path_boundary_rules();
                     let diff_preview = compute_approval_diff_preview_with_rules(
                         &self.workspace_root,
@@ -285,6 +286,24 @@ impl AppState {
                         arguments,
                         diff_preview,
                     ));
+                }
+                HarnessEvent::UserQuestion {
+                    chat,
+                    request_id,
+                    questions,
+                } if chat == self.chat.id => {
+                    self.exit_transcript_copy_mode();
+                    self.pending_question =
+                        Some(super::PendingQuestionState::new(chat, request_id, questions));
+                }
+                HarnessEvent::UserQuestionResolved { chat, request_id } if chat == self.chat.id => {
+                    if self
+                        .pending_question
+                        .as_ref()
+                        .is_some_and(|q| q.chat == chat && q.request_id == request_id)
+                    {
+                        self.pending_question = None;
+                    }
                 }
                 HarnessEvent::Usage { chat, used, size, cached, cache_write, estimated, .. }
                     if chat == self.chat.id =>
@@ -323,6 +342,7 @@ impl AppState {
                         self.clear_streaming();
                         self.pending_approval = None;
                         self.approval_feedback = None;
+                        self.pending_question = None;
                     }
                     if let Some(err) = error {
                         self.push_notice(err, true);
@@ -1180,7 +1200,7 @@ impl AppState {
                     Ok(Some(_)) => {
                         if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
                             self.chat = reloaded;
-                            self.transcript_selection = None;
+                            self.exit_transcript_copy_mode();
                             self.invalidate_transcript_cache();
                         }
                         self.sessions.file_tracker().clear_read_ranges();
@@ -1399,6 +1419,7 @@ impl AppState {
                 arguments,
             } => {
                 if (turn_id == 0 || turn_id == self.active_turn_id) && chat == self.chat.id {
+                    self.exit_transcript_copy_mode();
                     self.pending_approval = Some(PendingApproval::new(
                         chat,
                         call,
@@ -1406,6 +1427,26 @@ impl AppState {
                         arguments,
                         Vec::new(),
                     ));
+                }
+            }
+            TuiEvent::WorktreesLoaded { seq, worktrees } => {
+                if seq == self.workspace_seq
+                    && let Some(Overlay::Sessions {
+                        worktrees: slot, ..
+                    }) = &mut self.overlay
+                {
+                    *slot = worktrees;
+                }
+            }
+            TuiEvent::StatsLoaded { summary } => {
+                if let Some(Overlay::Stats {
+                    summary: slot,
+                    selected,
+                    ..
+                }) = &mut self.overlay
+                {
+                    *slot = summary;
+                    *selected = (*selected).min(slot.models.len().saturating_sub(1));
                 }
             }
             TuiEvent::ApprovalDiffReady {
@@ -1454,6 +1495,7 @@ impl AppState {
                     self.queued_turn_items.clear();
                     self.pending_approval = None;
                     self.approval_feedback = None;
+                    self.pending_question = None;
                     let used_subagent = std::mem::take(&mut self.turn_used_subagent);
                     self.last_turn_may_have_mutated_files =
                         std::mem::take(&mut self.turn_may_have_mutated_files);

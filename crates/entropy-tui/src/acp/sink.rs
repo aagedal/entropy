@@ -666,7 +666,10 @@ impl EventSink for AcpEventSink {
             HarnessEvent::Tasks { tasks, .. } => {
                 self.enqueue_durable(build_plan_update(&tasks));
             }
-            HarnessEvent::Notice { .. } | HarnessEvent::State { .. } => {}
+            HarnessEvent::UserQuestion { .. }
+            | HarnessEvent::UserQuestionResolved { .. }
+            | HarnessEvent::Notice { .. }
+            | HarnessEvent::State { .. } => {}
         }
     }
 }
