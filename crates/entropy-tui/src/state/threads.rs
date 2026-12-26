@@ -7,7 +7,6 @@ use std::time::Instant;
 use entropy::{
     Chat, HarnessEvent, ImageAttachment, SubagentEvent, TokenUsage, TurnCheckpoint, TurnMetrics,
 };
-use serde_json::json;
 
 use crate::connect::Connection;
 
@@ -16,7 +15,7 @@ use super::events::{
     push_capped_utf8_tail,
 };
 use super::{
-    ActiveSubagent, AppState, BashCommandStatus, MAX_PERSISTED_CHECKPOINTS,
+    ActiveSubagent, AppState, BashCommandStatus, MAX_NOTICES, MAX_PERSISTED_CHECKPOINTS,
     MAX_SUBAGENT_STEP_OUTPUT_BYTES, NoticeEntry, Overlay, PendingApproval, PendingQuestionState,
     QueuedPrompt, SubagentStep, TrackedBashCommand, compute_approval_diff_preview_with_rules,
     truncate_inline,
@@ -61,6 +60,7 @@ pub struct BackgroundThread {
     pub chat: Chat,
     pub connection: Connection,
     pub active_turn_id: u64,
+    pub compact_seq: u64,
     pub busy: bool,
     pub busy_label: Option<String>,
     pub turn_started_at: Option<Instant>,
@@ -129,6 +129,11 @@ impl BackgroundThread {
         if let Some(label) = &self.busy_label {
             return label.clone();
         }
+        let running_subs = self
+            .active_subagents
+            .values()
+            .filter(|s| s.is_running())
+            .count();
         if self.busy {
             if !self.streaming_content.is_empty() {
                 return "writing…".into();
@@ -136,11 +141,6 @@ impl BackgroundThread {
             if !self.streaming_reasoning.is_empty() {
                 return "thinking…".into();
             }
-            let running_subs = self
-                .active_subagents
-                .values()
-                .filter(|s| s.is_running())
-                .count();
             if running_subs > 0 {
                 return format!(
                     "running ({running_subs} sub-agent{})",
@@ -149,6 +149,12 @@ impl BackgroundThread {
             }
             return "working…".into();
         }
+        if running_subs > 0 {
+            return format!(
+                "running ({running_subs} sub-agent{})",
+                if running_subs == 1 { "" } else { "s" }
+            );
+        }
         if let Some(err) = &self.last_error {
             return format!("error: {}", truncate_inline(err, 36));
         }
@@ -156,6 +162,26 @@ impl BackgroundThread {
             "empty thread".into()
         } else {
             format!("{} msgs", self.chat.messages.len())
+        }
+    }
+    pub fn total_session_cost_usd(&self) -> Option<f64> {
+        match (self.session_metrics.estimated_cost_usd, self.subagent_cost_usd) {
+            (Some(a), Some(b)) => Some(a + b),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    pub fn push_notice(&mut self, text: String, is_error: bool) {
+        self.notices.push(NoticeEntry {
+            after_message: self.chat.messages.len(),
+            is_error,
+            text,
+        });
+        if self.notices.len() > MAX_NOTICES {
+            let excess = self.notices.len() - MAX_NOTICES;
+            self.notices.drain(..excess);
         }
     }
 }
@@ -194,6 +220,18 @@ impl AppState {
         self.next_turn_id = self.next_turn_id.wrapping_add(1).max(1);
         self.active_turn_id = self.next_turn_id;
         self.active_turn_id
+    }
+
+    /// Allocates a globally unique compaction/handoff sequence number for the foreground thread
+    /// so concurrent background threads never collide on `compact_seq`.
+    pub fn allocate_compact_seq(&mut self) -> u64 {
+        self.next_compact_seq = self
+            .next_compact_seq
+            .max(self.compact_seq)
+            .wrapping_add(1)
+            .max(1);
+        self.compact_seq = self.next_compact_seq;
+        self.compact_seq
     }
 
     /// Ensures `self.chat.id` is present in `self.open_thread_order` and not duplicated in
@@ -354,6 +392,7 @@ impl AppState {
             chat: parked_chat,
             connection: self.connection.clone(),
             active_turn_id: self.active_turn_id,
+            compact_seq: self.compact_seq,
             busy: self.busy,
             busy_label: self.busy_label.take(),
             turn_started_at: self.turn_started_at.take(),
@@ -407,6 +446,7 @@ impl AppState {
         self.chat = bg.chat;
         self.connection = bg.connection;
         self.active_turn_id = bg.active_turn_id;
+        self.compact_seq = bg.compact_seq;
         self.busy = bg.busy;
         self.busy_label = bg.busy_label;
         self.turn_started_at = bg.turn_started_at;
@@ -484,6 +524,14 @@ impl AppState {
 
     /// Clears non-thread-owned ephemeral UI caches when swapping the foreground thread.
     fn clear_foreground_ephemeral_ui(&mut self) {
+        self.exit_transcript_copy_mode();
+        self.streaming_content_gen = self.streaming_content_gen.wrapping_add(1);
+        self.streaming_content_epoch = self.streaming_content_epoch.wrapping_add(1);
+        self.streaming_reasoning_gen = self.streaming_reasoning_gen.wrapping_add(1);
+        self.streaming_reasoning_epoch = self.streaming_reasoning_epoch.wrapping_add(1);
+        self.live_tool_output_gen = self.live_tool_output_gen.wrapping_add(1);
+        self.notices_gen = self.notices_gen.wrapping_add(1);
+        self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
         self.diff_cache.borrow_mut().clear();
         self.agent_detail_cache.borrow_mut().clear();
         self.command_detail_cache.borrow_mut().clear();
@@ -492,6 +540,8 @@ impl AppState {
         self.close_transcript_search();
         self.clear_selection();
         self.transcript_hit_rows.borrow_mut().clear();
+        self.last_llm_activity = None;
+        self.idle_warm_count = 0;
         self.cache_warm_in_flight = false;
         self.warm_seq = self.warm_seq.wrapping_add(1);
         self.welcome_anim_remaining = 0;
@@ -508,6 +558,7 @@ impl AppState {
             self.park_active_thread();
             self.chat = Chat::new(&self.project_id);
             self.active_turn_id = 0;
+            self.compact_seq = 0;
             self.busy = false;
             self.usage_size = self.connection.context_window;
             self.sync_active_thread_registration();
@@ -519,7 +570,7 @@ impl AppState {
             self.open_thread_order.retain(|id| id != &old_id);
             self.reset_transient_session_state(true, true);
             self.emitted_message_count = 0;
-            self.compact_seq = self.compact_seq.wrapping_add(1);
+            self.compact_seq = 0;
             self.active_turn_id = 0;
             self.busy = false;
             self.sync_active_thread_registration();
@@ -564,7 +615,7 @@ impl AppState {
                 }
                 self.chat = loaded;
                 self.active_turn_id = 0;
-                self.compact_seq = self.compact_seq.wrapping_add(1);
+                self.compact_seq = 0;
                 if keep_old {
                     // Fresh foreground state without wiping global session approvals of parked threads.
                     self.busy = false;
@@ -586,14 +637,13 @@ impl AppState {
         }
     }
 
-    /// Stops a running turn on thread `id` (foreground or background) without closing the thread.
+    /// Stops a running turn or active sub-agents on thread `id` (foreground or background)
+    /// without closing the thread.
     pub fn stop_thread(&mut self, id: &str) -> bool {
-        let is_running = if id == self.chat.id {
-            self.busy
-        } else {
-            self.background_threads.get(id).is_some_and(|bg| bg.busy)
-        };
-        if !is_running {
+        if !self
+            .open_thread_status(id)
+            .is_some_and(|status| status != ThreadStatus::Idle)
+        {
             return false;
         }
         self.sessions.stop(id);
@@ -659,7 +709,8 @@ impl AppState {
     }
 
     /// Archives open thread `id` (`archived = true` persisted to disk) and closes it from open threads.
-    /// Returns `Err("running")` if the thread is busy/asking for input and `!force`.
+    /// Returns `Err("running")` if the thread is busy/asking for input and `!force`, or `Err("empty")`
+    /// if the thread has no messages and is not yet persisted on disk.
     pub fn archive_thread(&mut self, id: &str, force: bool) -> Result<String, &'static str> {
         let Some(status) = self.open_thread_status(id) else {
             return Err("not_found");
@@ -668,31 +719,50 @@ impl AppState {
             return Err("running");
         }
 
-        // Persist `archived = true` on disk before removing from open threads.
+        let has_messages = if id == self.chat.id {
+            !self.chat.messages.is_empty()
+        } else {
+            self.background_threads
+                .get(id)
+                .is_some_and(|bg| !bg.chat.messages.is_empty())
+        };
+        if !has_messages && self.store.load(&self.project_id, id).is_err() {
+            return Err("empty");
+        }
+
+        // Stop any running turn/sub-agents before persisting `archived = true` so the turn task
+        // cannot race ahead, and arm `ChatStore::set_archived` so any in-flight `save_async`
+        // preserves `archived = true`.
+        self.sessions.stop(id);
+        self.sessions.cancel_all_subagents_for_chat(id);
+
         if id == self.chat.id {
             self.chat.archived = true;
-            if !self.chat.messages.is_empty() {
+            if has_messages {
                 let _ = self.store.save(&mut self.chat);
-            } else {
-                let _ = self.store.set_archived(&self.project_id, id, true);
             }
+            let _ = self.store.set_archived(&self.project_id, id, true);
         } else if let Some(bg) = self.background_threads.get_mut(id) {
             bg.chat.archived = true;
-            if !bg.chat.messages.is_empty() {
+            if has_messages {
                 let _ = self.store.save(&mut bg.chat);
-            } else {
-                let _ = self.store.set_archived(&self.project_id, id, true);
             }
+            let _ = self.store.set_archived(&self.project_id, id, true);
         }
 
         self.close_thread(id, true)
     }
 
-    /// Unarchives a persisted thread on disk and opens/switches to it.
-    pub fn unarchive_and_open_thread(&mut self, id: &str) {
+    /// Unarchives a persisted thread on disk and opens/switches to it. Returns `true` on success.
+    pub fn unarchive_and_open_thread(&mut self, id: &str) -> bool {
         let _ = self.store.set_archived(&self.project_id, id, false);
         self.switch_to_thread_or_session(id);
-        self.chat.archived = false;
+        if self.chat.id == id {
+            self.chat.archived = false;
+            true
+        } else {
+            false
+        }
     }
 
     /// Lists archived persisted sessions for the active project.
@@ -965,11 +1035,7 @@ impl AppState {
                 bg.chat.session_completion_tokens = bg.session_metrics.completion_tokens;
             }
             HarnessEvent::Notice { text, .. } => {
-                bg.notices.push(NoticeEntry {
-                    after_message: bg.chat.messages.len(),
-                    is_error: false,
-                    text,
-                });
+                bg.push_notice(text, false);
             }
             HarnessEvent::Tasks { tasks, .. } => {
                 bg.chat.tasks = tasks;
@@ -985,11 +1051,7 @@ impl AppState {
                 }
                 if let Some(err) = error {
                     bg.last_error = Some(err.clone());
-                    bg.notices.push(NoticeEntry {
-                        after_message: bg.chat.messages.len(),
-                        is_error: true,
-                        text: err,
-                    });
+                    bg.push_notice(err, true);
                 }
             }
         }
@@ -1108,18 +1170,53 @@ impl AppState {
                 let _ = store.save_checkpoints(&proj, &cid, &ckpts);
             }
         }
-        if let Some(reloaded) = finished_chat.map(|b| *b) {
+        let reloaded_opt = finished_chat
+            .map(|b| *b)
+            .or_else(|| self.store.load(&self.project_id, chat_id).ok());
+        if let Some(mut reloaded) = reloaded_opt {
+            let cost = bg
+                .total_session_cost_usd()
+                .unwrap_or(reloaded.session_cost_usd);
+            let need_save = reloaded.session_prompt_tokens != bg.session_metrics.prompt_tokens
+                || reloaded.session_completion_tokens != bg.session_metrics.completion_tokens
+                || (reloaded.session_cost_usd - cost).abs() > f64::EPSILON;
+            reloaded.session_prompt_tokens = bg.session_metrics.prompt_tokens;
+            reloaded.session_completion_tokens = bg.session_metrics.completion_tokens;
+            reloaded.session_cost_usd = cost;
+            if need_save {
+                let project_id = reloaded.project.clone();
+                let chat_id_for_save = reloaded.id.clone();
+                let prompt_tokens = reloaded.session_prompt_tokens;
+                let completion_tokens = reloaded.session_completion_tokens;
+                let cost_usd = reloaded.session_cost_usd;
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let store = self.store.clone();
+                    handle.spawn_blocking(move || {
+                        let _ = store.update_session_metrics(
+                            &project_id,
+                            &chat_id_for_save,
+                            prompt_tokens,
+                            completion_tokens,
+                            cost_usd,
+                        );
+                    });
+                } else {
+                    let _ = self.store.update_session_metrics(
+                        &project_id,
+                        &chat_id_for_save,
+                        prompt_tokens,
+                        completion_tokens,
+                        cost_usd,
+                    );
+                }
+            }
             bg.chat = reloaded;
         }
         let title = truncate_inline(&bg.chat.title, 28);
         bg.unread = true;
         if let Some(err) = error {
             bg.last_error = Some(err.clone());
-            bg.notices.push(NoticeEntry {
-                after_message: bg.chat.messages.len(),
-                is_error: true,
-                text: err,
-            });
+            bg.push_notice(err, true);
             self.set_warn_toast(format!(
                 "Thread \"{title}\" finished with error · press {} to view",
                 crate::ui::ALT_T_LABEL
@@ -1132,6 +1229,151 @@ impl AppState {
             ));
         }
         true
+    }
+
+    pub(crate) fn apply_background_compact_finished(
+        &mut self,
+        seq: u64,
+        chat_id: &str,
+        result: Result<Option<String>, String>,
+    ) {
+        let Some(bg) = self.background_threads.get_mut(chat_id) else {
+            return;
+        };
+        if seq != bg.compact_seq {
+            return;
+        }
+        bg.busy = false;
+        bg.busy_label = None;
+        bg.turn_started_at = None;
+        bg.step_started_at = None;
+        bg.unread = true;
+        let title = truncate_inline(&bg.chat.title, 28);
+        match result {
+            Ok(Some(_)) => {
+                if let Ok(reloaded) = self.store.load(&self.project_id, chat_id) {
+                    bg.chat = reloaded;
+                }
+                bg.usage_used = 0;
+                bg.usage_cached = 0;
+                bg.usage_cache_write = 0;
+                bg.last_error = None;
+                bg.push_notice("Compacted earlier turns into a summary checkpoint.".into(), false);
+                self.set_info_toast(format!(
+                    "Thread \"{title}\" compacted · press {} to switch",
+                    crate::ui::ALT_T_LABEL
+                ));
+            }
+            Ok(None) => {
+                bg.last_error = None;
+                bg.push_notice("Conversation is already compact enough.".into(), false);
+            }
+            Err(e) => {
+                let msg = format!("Compaction failed: {e}");
+                bg.last_error = Some(msg.clone());
+                bg.push_notice(msg, true);
+                self.set_warn_toast(format!(
+                    "Thread \"{title}\" compaction failed · press {} to view",
+                    crate::ui::ALT_T_LABEL
+                ));
+            }
+        }
+    }
+
+    pub(crate) fn apply_background_handoff_finished(
+        &mut self,
+        seq: u64,
+        source_chat_id: &str,
+        result: Result<Box<entropy::HandoffResult>, String>,
+    ) {
+        let Some(mut bg) = self.background_threads.remove(source_chat_id) else {
+            return;
+        };
+        if seq != bg.compact_seq {
+            self.background_threads
+                .insert(source_chat_id.to_string(), bg);
+            return;
+        }
+        bg.busy = false;
+        bg.busy_label = None;
+        bg.turn_started_at = None;
+        bg.step_started_at = None;
+        bg.unread = true;
+        match result {
+            Ok(handoff) => {
+                let new_id = handoff.chat.id.clone();
+                let title = truncate_inline(&handoff.chat.title, 28);
+                bg.chat = handoff.chat;
+                bg.active_turn_id = 0;
+                bg.compact_seq = 0;
+                bg.streaming_content.clear();
+                bg.streaming_reasoning.clear();
+                bg.live_tool_outputs.clear();
+                bg.tool_started_at.clear();
+                bg.tool_durations_ms.clear();
+                bg.pending_approval = None;
+                bg.approval_feedback = None;
+                bg.pending_question = None;
+                bg.queued_prompt = None;
+                bg.queued_compact = None;
+                bg.queued_turn_items.clear();
+                bg.notices.clear();
+                bg.active_subagents.clear();
+                bg.subagent_order.clear();
+                bg.bash_commands.clear();
+                bg.bash_command_order.clear();
+                bg.bash_command_seq = 0;
+                bg.checkpoints.clear();
+                bg.redo_checkpoints.clear();
+                bg.usage_used = 0;
+                bg.usage_cached = 0;
+                bg.usage_cache_write = 0;
+                bg.last_turn_metrics = None;
+                bg.session_metrics = TurnMetrics::default();
+                bg.session_turns = 0;
+                bg.subagent_usage = TokenUsage::default();
+                bg.subagent_cost_usd = None;
+                bg.folded_turns.clear();
+                bg.expanded_tool_calls.clear();
+                bg.last_error = None;
+                if !handoff.next_goal.is_empty() && bg.composer_draft.trim().is_empty() {
+                    bg.composer_draft = handoff.next_goal;
+                }
+                let mode_note = if handoff.used_fallback {
+                    " (extractive fallback)"
+                } else {
+                    ""
+                };
+                bg.push_notice(
+                    format!(
+                        "Handed off to a clean linked session{mode_note}. Press Enter to start the next goal."
+                    ),
+                    false,
+                );
+                for slot in &mut self.open_thread_order {
+                    if slot == source_chat_id {
+                        *slot = new_id.clone();
+                    }
+                }
+                self.background_threads.insert(new_id, bg);
+                self.set_info_toast(format!(
+                    "Thread \"{title}\" handoff ready · press {} to switch",
+                    crate::ui::ALT_T_LABEL
+                ));
+            }
+            Err(e) => {
+                let title = truncate_inline(&bg.chat.title, 28);
+                let msg = format!("Handoff failed: {e}");
+                bg.last_error = Some(msg.clone());
+                bg.push_notice(msg, true);
+                self.background_threads
+                    .insert(source_chat_id.to_string(), bg);
+                self.set_warn_toast(format!(
+                    "Thread \"{title}\" handoff failed · press {} to view",
+                    crate::ui::ALT_T_LABEL
+                ));
+            }
+        }
     }
 
     pub(crate) fn apply_background_subagent_event(&mut self, se: SubagentEvent) {
@@ -1197,24 +1439,28 @@ impl AppState {
             } => {
                 for bg in self.background_threads.values_mut() {
                     if let Some(sub) = bg.active_subagents.get_mut(&id)
-                        && let Some(step) = sub
+                        && let Some(idx) = sub
                             .steps
-                            .iter_mut()
-                            .rev()
-                            .find(|s| s.step_id == step_id)
+                            .iter()
+                            .rposition(|s| s.step_id == step_id && s.status == "running")
+                            .or_else(|| sub.steps.iter().rposition(|s| s.step_id == step_id))
                     {
+                        let step = &mut sub.steps[idx];
                         step.status = if failed { "failed" } else { "done" }.into();
                         step.output = entropy::clip(&full_output, MAX_SUBAGENT_STEP_OUTPUT_BYTES);
                         break;
                     }
                 }
             }
+            SubagentEvent::Usage { id, usage } => {
+                self.record_background_subagent_usage(&id, usage);
+            }
             SubagentEvent::Completed {
                 id,
                 result,
+                usage,
                 child_chat,
                 patch_path,
-                ..
             } => {
                 for bg in self.background_threads.values_mut() {
                     if let Some(sub) = bg.active_subagents.get_mut(&id) {
@@ -1231,12 +1477,15 @@ impl AppState {
                         break;
                     }
                 }
+                if let Some(u) = usage {
+                    self.record_background_subagent_usage(&id, u);
+                }
             }
             SubagentEvent::Cancelled {
                 id,
                 reason,
+                usage,
                 child_chat,
-                ..
             } => {
                 for bg in self.background_threads.values_mut() {
                     if let Some(sub) = bg.active_subagents.get_mut(&id) {
@@ -1250,18 +1499,21 @@ impl AppState {
                         break;
                     }
                 }
+                if let Some(u) = usage {
+                    self.record_background_subagent_usage(&id, u);
+                }
             }
             SubagentEvent::Failed {
                 id,
                 error,
+                usage,
                 child_chat,
-                ..
             } => {
                 for bg in self.background_threads.values_mut() {
                     if let Some(sub) = bg.active_subagents.get_mut(&id) {
                         sub.elapsed_ms = sub.elapsed_ms_now();
                         sub.started_at = None;
-                        sub.status = "failed".into();
+                        sub.status = format!("failed: {error}");
                         sub.result = Some(error);
                         if child_chat.is_some() {
                             sub.child_chat_id = child_chat;
@@ -1269,8 +1521,59 @@ impl AppState {
                         break;
                     }
                 }
+                if let Some(u) = usage {
+                    self.record_background_subagent_usage(&id, u);
+                }
             }
             _ => {}
+        }
+    }
+
+    fn record_background_subagent_usage(&mut self, id: &str, usage: TokenUsage) {
+        let config = &self.config;
+        for bg in self.background_threads.values_mut() {
+            let Some(sub) = bg.active_subagents.get_mut(id) else {
+                continue;
+            };
+            let prev = sub.last_usage;
+            let dp = usage.prompt_tokens.saturating_sub(prev.prompt_tokens);
+            let dc = usage.completion_tokens.saturating_sub(prev.completion_tokens);
+            let dt = usage.total_tokens.saturating_sub(prev.total_tokens);
+            let dcached = usage.cached_tokens.saturating_sub(prev.cached_tokens);
+            let dcw = usage
+                .cache_write_tokens
+                .saturating_sub(prev.cache_write_tokens);
+            sub.last_usage = usage;
+            sub.tokens = usage.total_tokens;
+            if dp == 0 && dc == 0 && dt == 0 {
+                break;
+            }
+            bg.subagent_usage.prompt_tokens = bg.subagent_usage.prompt_tokens.saturating_add(dp);
+            bg.subagent_usage.completion_tokens =
+                bg.subagent_usage.completion_tokens.saturating_add(dc);
+            bg.subagent_usage.total_tokens = bg.subagent_usage.total_tokens.saturating_add(dt);
+            bg.subagent_usage.cached_tokens = bg.subagent_usage.cached_tokens.saturating_add(dcached);
+            bg.subagent_usage.cache_write_tokens =
+                bg.subagent_usage.cache_write_tokens.saturating_add(dcw);
+            let parent_ep = bg.connection.endpoint();
+            let sub_ep = if !sub.model.is_empty() && sub.model == parent_ep.model {
+                parent_ep
+            } else {
+                config
+                    .resolve_subagent_endpoint(&parent_ep)
+                    .unwrap_or(parent_ep)
+            };
+            if let Some(delta_usd) = entropy::estimate_cost_usd(
+                &sub_ep.model,
+                &sub_ep.completions_url,
+                dp,
+                dc,
+                dcached,
+                dcw,
+            ) {
+                bg.subagent_cost_usd = Some(bg.subagent_cost_usd.unwrap_or(0.0) + delta_usd);
+            }
+            break;
         }
     }
 
@@ -1287,6 +1590,5 @@ impl AppState {
                 }
             }
         }
-        let _ = json!(null);
     }
 }

@@ -6051,3 +6051,200 @@ fn multi_thread_status_bar_and_threads_overview_switch_close_and_archive() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn multi_thread_drag_guard_session_delete_bg_compact_and_subagent_usage() {
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use entropy::{SubagentEvent, TokenUsage};
+
+    let _theme_guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!(
+        "entropy-ui-multi-thread-regressions-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+
+    let mut chat1 = Chat::new("pmtr");
+    chat1.title = "Primary thread".into();
+    chat1.messages.push(json!({ "role": "user", "content": "Hello primary" }));
+    store.save(&mut chat1).unwrap();
+    let id1 = chat1.id.clone();
+
+    let mut archived_chat = Chat::new("pmtr");
+    archived_chat.title = "Old archived thread".into();
+    archived_chat.archived = true;
+    archived_chat.messages.push(json!({ "role": "user", "content": "Old" }));
+    store.save(&mut archived_chat).unwrap();
+
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        Connection {
+            base_url: "http://127.0.0.1:8787/v1".into(),
+            api_key: String::new(),
+            model: "qwen3-coder".into(),
+            context_window: 65_536,
+            available_models: vec![ModelInfo::new("qwen3-coder", Some(65_536))],
+            source_label: "Local".into(),
+            profile: None,
+            provider: Some("llama-server".into()),
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: entropy::ReasoningEffort::Auto,
+            first_step_effort: None,
+            reasoning_summary: entropy::ReasoningSummary::Auto,
+            cache_warming: entropy::CacheWarmingMode::Off,
+            stream_idle_timeout_secs: None,
+            request_overrides: entropy::RequestOverrides::default(),
+            cli_headers: Default::default(),
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            auto_detected: false,
+            startup_warning: None,
+            external_harness: None,
+        },
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat1,
+    );
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. Start a compaction on Thread 1, then open Thread 2 (empty) -> Thread 1 is parked.
+    state.busy = true;
+    state.busy_label = Some("compacting…".into());
+    let cseq = state.allocate_compact_seq();
+    state.open_new_thread(true);
+    let id2 = state.chat.id.clone();
+    assert_eq!(state.open_thread_count(), 2);
+
+    // Archiving an empty unsaved thread must return Err("empty") instead of claiming success.
+    assert_eq!(state.archive_thread(&id2, false), Err("empty"));
+
+    // CompactFinished for parked Thread 1 must clear its busy state.
+    state.apply_event(crate::state::TuiEvent::CompactFinished {
+        seq: cseq,
+        chat_id: id1.clone(),
+        result: Ok(None),
+    });
+    assert_eq!(
+        state.open_thread_status(&id1),
+        Some(crate::state::ThreadStatus::Idle),
+        "background CompactFinished should transition parked thread back to Idle"
+    );
+
+    // 2. Background sub-agent usage accumulates and `stop_thread` stops sub-agent-only threads.
+    state.apply_event(crate::state::TuiEvent::Subagent(SubagentEvent::Started {
+        id: "sub_bg".into(),
+        parent_chat: id1.clone(),
+        child_chat: None,
+        role: "explorer".into(),
+        title: "Explore".into(),
+        prompt: "Inspect files".into(),
+        model_label: "qwen3-coder".into(),
+    }));
+    state.apply_event(crate::state::TuiEvent::Subagent(SubagentEvent::Usage {
+        id: "sub_bg".into(),
+        usage: TokenUsage {
+            prompt_tokens: 120,
+            completion_tokens: 45,
+            total_tokens: 165,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+        },
+    }));
+    let bg1 = state.background_threads.get(&id1).expect("bg1 parked");
+    assert_eq!(bg1.subagent_usage.total_tokens, 165);
+    assert_eq!(bg1.status(), crate::state::ThreadStatus::Working);
+    assert!(
+        bg1.activity_detail().contains("sub-agent"),
+        "running sub-agent detail should show even when !busy, got: {}",
+        bg1.activity_detail()
+    );
+    assert!(
+        state.stop_thread(&id1),
+        "stop_thread should stop a thread with running sub-agents"
+    );
+
+    // 3. Dragging a transcript selection across the multi-thread bar must NOT open /threads,
+    //    whereas a left click on the bar DOES open /threads.
+    let mut term = Terminal::new(TestBackend::new(110, 28)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let strip = state.threads_strip_rect.get();
+    assert!(strip.width > 0);
+    state.transcript_selection = Some(crate::state::TranscriptSelection {
+        anchor: crate::state::SelectionPoint { line: 0, col: 0 },
+        head: crate::state::SelectionPoint { line: 0, col: 1 },
+        dragging: true,
+        mode: crate::state::SelectionMode::Char,
+    });
+    crate::input::handle_mouse_event(
+        &mut state,
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: strip.x + 2,
+            row: strip.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    assert!(
+        state.overlay.is_none(),
+        "mouse drag over threads strip must not open Threads overlay"
+    );
+    crate::input::handle_mouse_event(
+        &mut state,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: strip.x + 2,
+            row: strip.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    assert!(matches!(state.overlay, Some(Overlay::Threads { .. })));
+    state.overlay = None;
+
+    // 4. Deleting an open session from `/sessions` must remove it from open threads and keep
+    //    archived sessions hidden from the refreshed `/sessions` list.
+    state.switch_to_thread_or_session(&id1);
+    assert_eq!(state.chat.id, id1);
+    state.open_sessions_overlay();
+    if let Some(Overlay::Sessions { items, .. }) = &state.overlay {
+        assert_eq!(items.len(), 1, "archived session must stay excluded from /sessions");
+        assert_eq!(items[0].id, id1);
+    } else {
+        panic!("expected Sessions overlay");
+    }
+    // Press Ctrl+D twice to confirm deletion of the currently active session `id1`.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    assert!(
+        state.open_thread_status(&id1).is_none(),
+        "deleted session must not remain parked as a background thread"
+    );
+    if let Some(Overlay::Sessions { items, .. }) = &state.overlay {
+        assert!(
+            items.is_empty(),
+            "archived sessions must not reappear in /sessions after deletion: {items:?}"
+        );
+    } else {
+        panic!("expected Sessions overlay to remain open");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

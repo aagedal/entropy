@@ -2746,6 +2746,12 @@ pub(super) fn handle_overlay_key(
                                     *confirm_action =
                                         Some(crate::state::ThreadConfirmAction::Archive(id));
                                 }
+                                Err("empty") => {
+                                    *confirm_action = None;
+                                    state.set_info_toast(
+                                        "Empty unsaved thread has nothing to archive — press c to close it.",
+                                    );
+                                }
                                 Err(_) => {}
                             }
                         }
@@ -2756,8 +2762,9 @@ pub(super) fn handle_overlay_key(
                             .get((*selected).min(archived.len().saturating_sub(1)))
                             .cloned()
                         {
-                            state.unarchive_and_open_thread(&item.id);
-                            state.set_toast(format!("Restored thread `{}`.", item.title));
+                            if state.unarchive_and_open_thread(&item.id) {
+                                state.set_toast(format!("Restored thread `{}`.", item.title));
+                            }
                             return LoopEffect::None;
                         }
                     }
@@ -2896,10 +2903,15 @@ pub(super) fn handle_overlay_key(
                                     state.confirm_delete_session = None;
                                     state.sessions.stop_and_delete(&item.id);
                                     let _ = state.store.delete(&state.project_id, &item.id);
-                                    if item.id == state.chat.id {
-                                        state.start_new_chat();
+                                    if state.open_thread_status(&item.id).is_some() {
+                                        let _ = state.close_thread(&item.id, true);
                                     }
-                                    *items = state.store.list(&state.project_id);
+                                    *items = state
+                                        .store
+                                        .list(&state.project_id)
+                                        .into_iter()
+                                        .filter(|c| !c.archived)
+                                        .collect();
                                     state.session_tree_cache.borrow_mut().valid = false;
                                     state.session_tree_cache.borrow_mut().ensure(items, filter);
                                     let new_len = state.session_tree_cache.borrow().rows.len();

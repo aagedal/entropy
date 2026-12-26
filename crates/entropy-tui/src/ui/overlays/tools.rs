@@ -5,6 +5,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph};
+use unicode_width::UnicodeWidthStr;
 
 use crate::state::{AppState, truncate_inline};
 use super::{list_highlight_style, render_scrollable_modal_lines, surface_style};
@@ -791,8 +792,8 @@ pub(super) fn draw_external_tools_overlay(
         let clean_name = sanitize_terminal_text(&entry.info.name);
         let name_col_w = 30usize.min(inner_w / 3).max(12);
         let shown_name = truncate_display(&clean_name, name_col_w);
-        let pad = name_col_w.saturating_sub(shown_name.chars().count());
-        let prefix_len = 2 + src_badge.len() + 1 + name_col_w + 2 + tags.len();
+        let pad = name_col_w.saturating_sub(shown_name.width());
+        let prefix_len = 2 + src_badge.width() + 1 + name_col_w + 2 + tags.width();
         let avail_desc = inner_w.saturating_sub(prefix_len);
         let desc = truncate_inline(&sanitize_terminal_text(&entry.info.summary), avail_desc);
 

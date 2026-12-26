@@ -2922,7 +2922,10 @@ async fn tui_event_loop<W: io::Write>(
                     TuiEvent::PatchApplied { workspace_seq, .. }
                         if *workspace_seq == state.workspace_seq
                 );
-                let is_turn_finished = matches!(&ev, TuiEvent::TurnFinished { .. });
+                let finished_turn_chat = match &ev {
+                    TuiEvent::TurnFinished { chat_id, .. } => Some(chat_id.clone()),
+                    _ => None,
+                };
                 if matches!(&ev, TuiEvent::FilesIndexed { seq, .. } if *seq == state.workspace_seq) {
                     ws_refresh_in_flight = false;
                     if ws_refresh_dirty {
@@ -2944,8 +2947,18 @@ async fn tui_event_loop<W: io::Write>(
                     TuiEvent::McpAuthSucceeded { seq } if *seq == state.workspace_seq
                 );
                 state.apply_event(ev);
-                if is_turn_finished && state.last_turn_may_have_mutated_files {
-                    refresh_git = true;
+                if let Some(cid) = finished_turn_chat {
+                    let mutated = if cid == state.chat.id {
+                        state.last_turn_may_have_mutated_files
+                    } else {
+                        state
+                            .background_threads
+                            .get(&cid)
+                            .is_some_and(|bg| bg.last_turn_may_have_mutated_files)
+                    };
+                    if mutated {
+                        refresh_git = true;
+                    }
                 }
                 // Cap per-tick draining so high-volume ToolOutput/Delta bursts never starve
                 // user input (Esc / Ctrl+C) or terminal redraws.
@@ -2973,7 +2986,10 @@ async fn tui_event_loop<W: io::Write>(
                     ) {
                         refresh_git = true;
                     }
-                    let next_turn_finished = matches!(&next, TuiEvent::TurnFinished { .. });
+                    let next_turn_chat = match &next {
+                        TuiEvent::TurnFinished { chat_id, .. } => Some(chat_id.clone()),
+                        _ => None,
+                    };
                     if matches!(
                         &next,
                         TuiEvent::FilesIndexed { seq, .. } if *seq == state.workspace_seq
@@ -2994,8 +3010,18 @@ async fn tui_event_loop<W: io::Write>(
                         check_queued = true;
                     }
                     state.apply_event(next);
-                    if next_turn_finished && state.last_turn_may_have_mutated_files {
-                        refresh_git = true;
+                    if let Some(cid) = next_turn_chat {
+                        let mutated = if cid == state.chat.id {
+                            state.last_turn_may_have_mutated_files
+                        } else {
+                            state
+                                .background_threads
+                                .get(&cid)
+                                .is_some_and(|bg| bg.last_turn_may_have_mutated_files)
+                        };
+                        if mutated {
+                            refresh_git = true;
+                        }
                     }
                 }
                 if state.minimal_context != was_minimal && !state.config.mcp.is_empty() {

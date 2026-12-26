@@ -173,13 +173,10 @@ impl ExternalHarnessRuntime {
             .iter()
             .any(|t| t.source == ExternalToolSource::Live);
         let entry = guard.entry(key).or_default();
-        if has_live_incoming
-            && spec.kind == ExternalHarnessKind::ClaudeCode
-            && incoming
-                .iter()
-                .any(|t| t.category == "Built-in" && t.source == ExternalToolSource::Live)
-        {
-            entry.retain(|t| t.source == ExternalToolSource::Live);
+        if has_live_incoming {
+            // Once live discovery arrives from the harness, drop static reference catalog
+            // placeholders (e.g. ACP `acp-agent-tools` or baseline Claude built-ins).
+            entry.retain(|t| t.source != ExternalToolSource::Catalog);
         }
         for tool in incoming {
             if let Some(existing) = entry

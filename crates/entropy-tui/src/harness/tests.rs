@@ -970,3 +970,62 @@ fn external_harness_tools_overlay_renders_read_only_and_inspects_instructions() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn external_tools_record_evicts_catalog_placeholders_and_claude_ignores_null_schema() {
+    use super::{ExternalHarnessRuntime, ExternalToolInfo, ExternalToolSource, claude};
+
+    let rt = ExternalHarnessRuntime::new();
+    let acp_spec = ExternalHarnessSpec {
+        kind: ExternalHarnessKind::Acp,
+        command: "mock-acp".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    // Seed static fallback catalog entry (simulating a timed-out or offline initial probe).
+    rt.record_tools(&acp_spec, super::default_catalog_tools(&acp_spec));
+    assert!(
+        rt.tools_for(&acp_spec)
+            .iter()
+            .any(|t| t.name == "acp-agent-tools" && t.source == ExternalToolSource::Catalog)
+    );
+    // Once live tools arrive, the static catalog placeholder must be evicted.
+    rt.record_tools(
+        &acp_spec,
+        vec![ExternalToolInfo {
+            name: "agentCapabilities".into(),
+            category: "Capabilities".into(),
+            source: ExternalToolSource::Live,
+            summary: "Advertised by Mock (ACP v1)".into(),
+            instructions: Some("Live capabilities".into()),
+            instructions_from_harness: true,
+            input_schema: None,
+        }],
+    );
+    let after = rt.tools_for(&acp_spec);
+    assert!(
+        !after.iter().any(|t| t.source == ExternalToolSource::Catalog),
+        "live discovery must evict static catalog placeholders: {after:?}"
+    );
+    assert!(after.iter().any(|t| t.name == "agentCapabilities"));
+
+    // Claude tool objects with `"input_schema": null` must not record `Some(Value::Null)`.
+    let ev = json!({
+        "type": "system",
+        "subtype": "init",
+        "tools": [{
+            "name": "NullSchemaTool",
+            "description": "Tool with explicit null schema",
+            "input_schema": null
+        }]
+    });
+    let parsed = claude::parse_claude_init_tools(&ev);
+    let tool = parsed
+        .iter()
+        .find(|t| t.name == "NullSchemaTool")
+        .expect("NullSchemaTool");
+    assert!(
+        tool.input_schema.is_none(),
+        "JSON null input_schema should be treated as None"
+    );
+}
