@@ -523,6 +523,8 @@ pub(crate) async fn run_headless_with_jsonl_sink(
             goal: chat.goal.clone(),
             pending_mcp: None,
             minimal_context,
+            toolset: None,
+            chat_id: Some(chat.id.clone()),
         },
     ) {
         Ok(c) => c,

@@ -4984,3 +4984,172 @@ async fn background_process_start_cancellable_aborts_before_spawn_and_stops_on_s
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn workspace_toolset_filters_schemas_refuses_disabled_tools_and_aligns_prompt() {
+    let (root, _) = workspace("toolset-filter");
+    std::fs::write(root.join("hello.txt"), "hello\n").unwrap();
+    let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&root));
+
+    let full_ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: root.clone(),
+            writable: true,
+        }],
+        Some(Arc::clone(&runner)),
+        true,
+    )
+    .unwrap();
+    let full_defs = full_ws.definitions();
+    let full_bytes: usize = full_defs
+        .iter()
+        .map(|d| serde_json::to_string(d).unwrap().len())
+        .sum();
+
+    let lean_ts = crate::tools::ToolSet::from_preset(crate::tools::ToolPreset::Lean);
+    let lean_ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: root.clone(),
+            writable: true,
+        }],
+        Some(Arc::clone(&runner)),
+        true,
+    )
+    .unwrap()
+    .with_toolset(lean_ts);
+
+    let lean_defs = lean_ws.definitions();
+    let lean_names: Vec<&str> = lean_defs
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str())
+        .collect();
+    assert_eq!(lean_names, vec!["read", "write", "edit", "bash"]);
+
+    let lean_bytes: usize = lean_defs
+        .iter()
+        .map(|d| serde_json::to_string(d).unwrap().len())
+        .sum();
+    assert!(
+        lean_bytes < full_bytes,
+        "lean schema ({lean_bytes}B) should be smaller than full ({full_bytes}B)"
+    );
+
+    // Disabled workspace tools are rejected at runtime.
+    let glob_out = run(&lean_ws, "glob", json!({"pattern": "*.txt"})).await;
+    assert!(glob_out.contains("disabled in the active toolset"), "{glob_out}");
+    let read_out = run(&lean_ws, "read", json!({"path": "hello.txt"})).await;
+    assert!(read_out.contains("hello"), "{read_out}");
+
+    // Prompt hints adapt to the active ToolSet (omitting disabled `subagent`).
+    let mut pcfg = crate::prompt::PromptConfig::local("demo", root.clone(), "bash");
+    pcfg.toolset = Some(lean_ts);
+    let prompt = crate::prompt::build(&pcfg);
+    assert!(prompt.contains("`read(paths: [...])`"), "{prompt}");
+    assert!(prompt.contains("`bash`"), "{prompt}");
+    assert!(!prompt.contains("subagent"), "lean prompt should omit disabled subagent: {prompt}");
+
+    // ChatOnly preset exposes 0 workspace tools and uses the chat-only prompt.
+    let chat_ts = crate::tools::ToolSet::from_preset(crate::tools::ToolPreset::ChatOnly);
+    let chat_ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: root.clone(),
+            writable: true,
+        }],
+        Some(Arc::clone(&runner)),
+        true,
+    )
+    .unwrap()
+    .with_toolset(chat_ts);
+    assert!(chat_ws.definitions().is_empty());
+    let mut chat_pcfg = crate::prompt::PromptConfig::local("demo", root.clone(), "bash");
+    chat_pcfg.toolset = Some(chat_ts);
+    let chat_prompt = crate::prompt::build(&chat_pcfg);
+    assert!(chat_prompt.contains("chat-only mode"), "{chat_prompt}");
+    assert!(!chat_prompt.contains("Plan mode"), "{chat_prompt}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn workspace_apply_patch_is_atomic_supports_dry_run_and_enforces_path_rules() {
+    let (root, _) = workspace("apply-patch-atomic");
+    std::fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    std::fs::write(root.join("old.txt"), "delete me\n").unwrap();
+    std::fs::write(root.join("protected.txt"), "keep\n").unwrap();
+
+    let rules = crate::path_rules::PathBoundaryRules::new(vec![], vec!["protected.txt".into()]);
+    let ts = crate::tools::ToolSet {
+        apply_patch: true,
+        ..Default::default()
+    };
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: root.clone(),
+            writable: true,
+        }],
+        None,
+        true,
+    )
+    .unwrap()
+    .with_path_rules(rules)
+    .with_toolset(ts);
+
+    let patch = "\
+*** Begin Patch
+*** Add File: created.txt
++hello
++world
+*** Update File: a.txt
+@@
+ one
+-two
++TWO
+ three
+*** Delete File: old.txt
+*** End Patch";
+
+    // 1. Dry run validates without mutating disk.
+    let dry = run(&ws, "apply_patch", json!({"patch": patch, "dry_run": true})).await;
+    assert!(dry.contains("Dry run OK (3 file(s))"), "{dry}");
+    assert!(!root.join("created.txt").exists());
+    assert!(root.join("old.txt").exists());
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\ntwo\nthree\n");
+
+    // 2. Real apply executes all 3 operations cleanly.
+    let applied = run(&ws, "apply_patch", json!({"patch": patch})).await;
+    assert!(applied.contains("Applied patch to 3 file(s)"), "{applied}");
+    assert_eq!(std::fs::read_to_string(root.join("created.txt")).unwrap(), "hello\nworld\n");
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\nTWO\nthree\n");
+    assert!(!root.join("old.txt").exists());
+
+    // 3. Failing second hunk aborts atomically without writing first file.
+    let bad_patch = "\
+*** Begin Patch
+*** Add File: should_not_exist.txt
++nope
+*** Update File: a.txt
+@@
+-NONEXISTENT_LINE
++CHANGED
+*** End Patch";
+    let err = run(&ws, "apply_patch", json!({"patch": bad_patch})).await;
+    assert!(err.contains("did not match"), "{err}");
+    assert!(
+        !root.join("should_not_exist.txt").exists(),
+        "failed patch must be atomic"
+    );
+
+    // 4. Write-protected paths are rejected.
+    let prot_patch = "\
+*** Begin Patch
+*** Update File: protected.txt
+@@
+-keep
++hacked
+*** End Patch";
+    let prot_err = run(&ws, "apply_patch", json!({"patch": prot_patch})).await;
+    assert!(prot_err.contains("write-protected"), "{prot_err}");
+    assert_eq!(std::fs::read_to_string(root.join("protected.txt")).unwrap(), "keep\n");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

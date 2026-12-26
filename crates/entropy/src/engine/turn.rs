@@ -1049,9 +1049,9 @@ async fn run_turn_inner(
             for item in dangling {
                 let policy = replay_policy_for_tool_call(&item.call, &cfg);
                 let tool_disabled = cfg.minimal_context
-                    || (cfg.workspace.is_bash_only()
-                        && matches!(item.call.name.as_str(), "read" | "glob" | "grep" | "lsp"))
-                    || (item.call.name == "tasks" && cfg.non_interactive);
+                    || (matches!(item.call.name.as_str(), "read" | "glob" | "grep" | "lsp")
+                        && !cfg.workspace.is_tool_enabled(&item.call.name))
+                    || (item.call.name == "tasks" && (cfg.non_interactive || !cfg.tasks_enabled));
                 let can_replay = policy == ReplayPolicy::Safe
                     && !tool_disabled
                     && !*stopped.borrow()
@@ -1083,7 +1083,7 @@ async fn run_turn_inner(
                         }
                         PreToolHookOutcome::Allow => {
                             if item.call.name == "tasks" {
-                                if cfg.minimal_context || cfg.non_interactive {
+                                if cfg.minimal_context || cfg.non_interactive || !cfg.tasks_enabled {
                                     interrupted_other += 1;
                                     interrupted_tool_receipt(&item.call.name, policy)
                                 } else {
@@ -2230,7 +2230,8 @@ async fn run_turn_inner(
                 && !reply.is_refusal()
             {
                 let goal_status = detect_goal_marker(&reply.content);
-                let tasks_available = !cfg.minimal_context && !cfg.non_interactive;
+                let tasks_available =
+                    !cfg.minimal_context && !cfg.non_interactive && cfg.tasks_enabled;
                 let open_tasks: Vec<String> = if tasks_available {
                     chat.tasks
                         .iter()
@@ -2755,7 +2756,11 @@ async fn run_turn_inner(
                 }
             {
                 hook_short_circuit
-            } else if call.name == "tasks" && !cfg.minimal_context && !cfg.non_interactive {
+            } else if call.name == "tasks"
+                && !cfg.minimal_context
+                && !cfg.non_interactive
+                && cfg.tasks_enabled
+            {
                 executed = true;
                 super::run_tasks_tool(chat, &call.arguments, sink.as_ref())
             } else if call.name == "ask_user"
@@ -2776,7 +2781,20 @@ async fn run_turn_inner(
                 && cfg.subagents.is_some()
                 && let Some(raw_patch) = extract_subagent_apply_patch_path(&call.arguments)
             {
-                if !cfg.workspace.allows_edits() {
+                let dry_run = crate::wire::parse_tool_args_object(&call.arguments)
+                    .and_then(|v| v.get("dry_run").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                if dry_run {
+                    executed = true;
+                    let (returned_cfg, out) = check_subagent_worktree_patch(
+                        cfg,
+                        chat,
+                        &raw_patch,
+                    )
+                    .await?;
+                    cfg = returned_cfg;
+                    out
+                } else if !cfg.workspace.allows_edits() {
                     "Error: applying worktree patches is disabled in read-only / Plan mode.".into()
                 } else {
                     let needs_approval = cfg.approvals == ApprovalPolicy::Everything;
@@ -3705,6 +3723,54 @@ async fn drain_messages(
         append_batch_and_save(sessions, sink, store, chat, batch).await?;
     }
     Ok(count)
+}
+
+async fn check_subagent_worktree_patch(
+    cfg: TurnConfig,
+    chat: &Chat,
+    raw_patch: &str,
+) -> anyhow::Result<(TurnConfig, String)> {
+    let candidate = std::path::PathBuf::from(raw_patch);
+    let ws_main = cfg.workspace.main().to_path_buf();
+    let store = cfg.store.clone();
+    let project = chat.project.clone();
+    let chat_id = chat.id.clone();
+    let (canon, is_session_patch) = tokio::task::spawn_blocking(move || {
+        let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        let is_session_patch = crate::subagent::is_worktree_patch_file(&canon)
+            && (crate::tools::is_offloaded_output_file_for_workspace(&canon, &ws_main)
+                || crate::subagent::list_worktree_patches(&store, &project, &chat_id)
+                    .iter()
+                    .any(|p| {
+                        std::fs::canonicalize(&p.patch_path)
+                            .unwrap_or_else(|_| p.patch_path.clone())
+                            == canon
+                    }));
+        (canon, is_session_patch)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("worktree patch verification task failed: {e}"))?;
+    if !is_session_patch {
+        return Ok((
+            cfg,
+            format!("Error: `{raw_patch}` is not a verified worktree patch from this session."),
+        ));
+    }
+    let prepared = match crate::git::prepare_patch_file(
+        cfg.workspace.main(),
+        &canon,
+        Some(cfg.workspace.path_rules()),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => return Ok((cfg, format!("Error: {e:#}"))),
+    };
+    let out = match crate::git::check_prepared_patch(cfg.workspace.main(), &prepared, true).await {
+        Ok(msg) => msg,
+        Err(e) => format!("Error: {e:#}"),
+    };
+    Ok((cfg, out))
 }
 
 async fn apply_subagent_worktree_patch(

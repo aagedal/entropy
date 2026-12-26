@@ -1060,6 +1060,7 @@ pub struct CliConfigOverrides {
     pub web_search: bool,
     pub persistent_shell: bool,
     pub minimal_context: bool,
+    pub toolset: Option<entropy::ToolSet>,
     pub auto_load_skills: bool,
     pub edit_mode: Option<entropy::EditMode>,
     pub image_max_dimension: Option<u32>,
@@ -1114,9 +1115,19 @@ impl CliConfigOverrides {
         }
         if self.minimal_context {
             cfg.minimal_context = Some(true);
+            cfg.toolset = entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal).to_config();
             for prof in cfg.profiles.values_mut() {
                 prof.minimal_context = None;
+                prof.toolset = entropy::ToolSetConfig::default();
             }
+        } else if let Some(ts) = self.toolset {
+            cfg.toolset = ts.to_config();
+            cfg.minimal_context = ts.is_bash_only().then_some(true);
+            for prof in cfg.profiles.values_mut() {
+                prof.minimal_context = None;
+                prof.toolset = entropy::ToolSetConfig::default();
+            }
+            cfg.model_tools.clear();
         }
         if self.auto_load_skills {
             cfg.auto_load_skills = Some(true);
@@ -1160,6 +1171,7 @@ impl std::fmt::Debug for CliConfigOverrides {
             .field("web_search", &self.web_search)
             .field("persistent_shell", &self.persistent_shell)
             .field("minimal_context", &self.minimal_context)
+            .field("toolset", &self.toolset)
             .field("edit_mode", &self.edit_mode)
             .field("image_max_dimension", &self.image_max_dimension)
             .field("no_image_resize", &self.no_image_resize)
@@ -2244,6 +2256,15 @@ pub struct WorktreeSessionEntry {
     pub latest_session: Option<ChatSummary>,
 }
 
+/// Persistence destination when applying a toolset from `Overlay::Tools` / `Overlay::WebToolsConfirm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolSaveTarget {
+    SessionOnly,
+    Global,
+    Model,
+    Profile,
+}
+
 /// Interactive modal overlays triggered by slash commands or hotkeys.
 #[derive(Debug, Clone)]
 pub enum Overlay {
@@ -2335,6 +2356,15 @@ pub enum Overlay {
         selected: usize,
     },
     Mcp,
+    Tools {
+        draft: entropy::ToolSet,
+        selected: usize,
+    },
+    WebToolsConfirm {
+        pending_toolset: entropy::ToolSet,
+        save_target: ToolSaveTarget,
+        offline_sandbox: bool,
+    },
     TrustWorkspace,
     MinimalConfirm,
     Shortcuts {
@@ -2584,6 +2614,13 @@ pub struct AppState {
     /// Tracks whether `minimal_context` was active before entering Plan mode so exiting Plan mode
     /// cleanly restores it.
     pub was_minimal_before_plan: bool,
+    /// Active granular tool selection (`ToolSet`), synced with presets, per-profile/per-model
+    /// config overrides, and the interactive `/tools` overlay.
+    pub toolset: entropy::ToolSet,
+    /// True once the user explicitly applies a toolset in this session via `/tools` or `/minimal`.
+    pub toolset_user_override: bool,
+    /// Prior non-minimal toolset restored when leaving `Minimal` mode.
+    pub saved_toolset_before_minimal: Option<entropy::ToolSet>,
     /// Approval policy active before entering minimal context mode, restored when exiting it.
     pub saved_approvals_before_minimal: Option<ApprovalPolicy>,
     pub approvals: ApprovalPolicy,
@@ -2828,11 +2865,22 @@ impl AppState {
         let sandbox = config.sandbox_mode().unwrap_or(SandboxMode::Off);
         let persistent_shell = config.persistent_shell.unwrap_or(false);
         let plan_mode = !capabilities.edits && !capabilities.bash;
-        let minimal_context = config
-            .effective_minimal_context_for_active_profile(connection.profile.as_deref())
+        let initial_toolset = config.effective_toolset(
+            connection.profile.as_deref(),
+            (!connection.model.is_empty()).then_some(connection.model.as_str()),
+        );
+        let minimal_context = (initial_toolset.is_bash_only()
+            || config.effective_minimal_context_for_active_profile(connection.profile.as_deref()))
             && capabilities.bash
             && capabilities.edits
             && !plan_mode;
+        let toolset = if minimal_context {
+            entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal)
+        } else if plan_mode {
+            entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly)
+        } else {
+            initial_toolset
+        };
 
         let mut notices = Vec::new();
         if let Some(warn) = &connection.startup_warning {
@@ -2869,6 +2917,9 @@ impl AppState {
             minimal_context,
             minimal_context_user_override: None,
             was_minimal_before_plan: false,
+            toolset,
+            toolset_user_override: false,
+            saved_toolset_before_minimal: None,
             saved_approvals_before_minimal: None,
             approvals,
             sandbox,
@@ -6099,9 +6150,14 @@ impl AppState {
         }
         if !self.minimal_context {
             self.saved_approvals_before_minimal = Some(self.approvals);
+            if !self.toolset.is_bash_only() {
+                self.saved_toolset_before_minimal = Some(self.toolset);
+            }
         }
         self.minimal_context = true;
         self.minimal_context_user_override = Some(true);
+        self.toolset = entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal);
+        self.toolset_user_override = true;
         self.was_minimal_before_plan = false;
         self.approvals = ApprovalPolicy::Never;
         let sb_note = if self.sandbox.is_enabled() {
@@ -6126,6 +6182,12 @@ impl AppState {
         }
         self.minimal_context = false;
         self.minimal_context_user_override = Some(false);
+        self.toolset = self
+            .saved_toolset_before_minimal
+            .take()
+            .filter(|t| !t.is_bash_only())
+            .unwrap_or_default();
+        self.toolset_user_override = true;
         let restored = self
             .saved_approvals_before_minimal
             .take()
@@ -6148,34 +6210,375 @@ impl AppState {
         self.set_toast("Minimal context OFF");
     }
 
-    /// Synchronizes `minimal_context` (and approval policy) when the active profile changes.
+    /// Returns the effective [`entropy::ToolSet`] after enforcing Plan mode and hard capability bounds.
+    pub fn effective_toolset(&self) -> entropy::ToolSet {
+        let mut ts = if self.plan_mode {
+            entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly)
+        } else if self.minimal_context && self.capabilities.bash && self.capabilities.edits {
+            entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal)
+        } else {
+            self.toolset
+        };
+        if !self.capabilities.edits {
+            ts.write = false;
+            ts.edit = false;
+            ts.apply_patch = false;
+        }
+        if !self.capabilities.bash {
+            ts.bash = false;
+        }
+        if !self.capabilities.subagents {
+            ts.subagent = false;
+            ts.swarm = false;
+        }
+        ts
+    }
+
+    /// Opens the interactive `/tools` overlay pre-populated with the active toolset.
+    pub fn open_tools_overlay(&mut self) {
+        self.transcript_selection = None;
+        self.overlay_scroll = 0;
+        self.overlay = Some(Overlay::Tools {
+            draft: self.effective_toolset(),
+            selected: 0,
+        });
+    }
+
+    /// Applies a chosen [`entropy::ToolSet`] for the current session.
+    ///
+    /// When switching into `Minimal` (bash-only) mode interactively with `require_minimal_confirm`,
+    /// opens `Overlay::MinimalConfirm` so the user explicitly confirms automatic approvals.
+    /// Returns `true` if MCP servers should be reconnected (e.g. MCP was just enabled/re-enabled).
+    pub fn apply_toolset(
+        &mut self,
+        mut next: entropy::ToolSet,
+        require_minimal_confirm: bool,
+    ) -> bool {
+        if !self.build_capabilities.edits {
+            next.write = false;
+            next.edit = false;
+            next.apply_patch = false;
+        }
+        if !self.build_capabilities.bash {
+            next.bash = false;
+        }
+        if !self.build_capabilities.subagents {
+            next.subagent = false;
+            next.swarm = false;
+        }
+
+        let prev_mcp = !self.minimal_context && self.toolset.mcp;
+        if next.is_bash_only() {
+            if !self.build_capabilities.bash || !self.build_capabilities.edits {
+                self.push_notice(
+                    "Cannot enable Minimal (bash-only) preset when shell execution or file editing is disabled (`--no-bash` / `--no-edits`).",
+                    true,
+                );
+                return false;
+            }
+            if !self.minimal_context && require_minimal_confirm {
+                self.overlay_scroll = 0;
+                self.overlay = Some(Overlay::MinimalConfirm);
+                return false;
+            }
+            if !self.minimal_context {
+                self.enable_minimal_context(false);
+            }
+            return false;
+        }
+
+        // Switching to a non-minimal toolset.
+        let was_minimal = self.minimal_context;
+        if was_minimal {
+            self.minimal_context = false;
+            self.minimal_context_user_override = Some(false);
+            if self.cli_overrides.approvals.is_none()
+                && let Some(prev) = self.saved_approvals_before_minimal.take()
+            {
+                self.approvals = prev;
+                if prev != ApprovalPolicy::Never {
+                    self.sessions.set_auto_allow_session(false);
+                }
+            }
+        }
+        if self.plan_mode && !next.is_read_only() {
+            self.plan_mode = false;
+            self.capabilities = self.build_capabilities;
+        }
+        self.toolset = next;
+        self.toolset_user_override = true;
+        self.saved_toolset_before_minimal = None;
+
+        let lsp_avail = self.lsp_manager.is_some();
+        let est_tok = next.estimated_schema_tokens(
+            self.config.edit_mode.unwrap_or_default(),
+            lsp_avail,
+        );
+        let label = next.preset_label();
+        let count = next.enabled_count();
+        self.push_notice(
+            format!("Toolset set to {label} ({count} enabled · ~{est_tok} schema tok)."),
+            false,
+        );
+        self.set_toast(format!("Tools: {label} (~{est_tok} tok)"));
+
+        !self.config.mcp.is_empty() && (!prev_mcp && next.mcp)
+    }
+
+    /// Applies a toolset (and optionally saves it to global/model/profile config), prompting with
+    /// [`Overlay::WebToolsConfirm`] when enabling `web_search` / `web_fetch` while the OS sandbox
+    /// is either `off` (untrusted web prompt-injection warning) or `workspace` (offline).
+    pub fn apply_toolset_with_confirm(
+        &mut self,
+        next: entropy::ToolSet,
+        save_target: ToolSaveTarget,
+    ) -> bool {
+        let enabling_web = next.has_web_tools()
+            && (!self.effective_toolset().has_web_tools()
+                || self.sandbox == SandboxMode::Workspace);
+        if enabling_web && self.sandbox != SandboxMode::WorkspaceNet {
+            self.overlay_scroll = 0;
+            self.overlay = Some(Overlay::WebToolsConfirm {
+                pending_toolset: next,
+                save_target,
+                offline_sandbox: self.sandbox == SandboxMode::Workspace,
+            });
+            return false;
+        }
+        self.commit_toolset_with_save(next, save_target, true)
+    }
+
+    /// Completes [`Overlay::WebToolsConfirm`], optionally switching the OS sandbox to
+    /// `workspace-net` before applying and saving `pending`.
+    pub fn confirm_web_tools(
+        &mut self,
+        enable_workspace_net: bool,
+        pending: entropy::ToolSet,
+        save_target: ToolSaveTarget,
+    ) -> bool {
+        if enable_workspace_net && self.sandbox != SandboxMode::WorkspaceNet {
+            if let Err(err) =
+                entropy::SandboxedShellRunner::check_available_for_mode(SandboxMode::WorkspaceNet)
+            {
+                self.push_notice(
+                    format!(
+                        "Cannot enable OS sandbox (`workspace-net`): {err}. Keeping current sandbox (`{}`).",
+                        self.sandbox.config_value()
+                    ),
+                    true,
+                );
+            } else {
+                self.sandbox = SandboxMode::WorkspaceNet;
+                self.persistent_runner = None;
+                self.push_notice(
+                    "OS sandbox switched to `workspace-net` (workspace+temp writes, outbound web allowed).",
+                    false,
+                );
+            }
+        }
+        self.commit_toolset_with_save(pending, save_target, true)
+    }
+
+    fn commit_toolset_with_save(
+        &mut self,
+        next: entropy::ToolSet,
+        save_target: ToolSaveTarget,
+        require_minimal_confirm: bool,
+    ) -> bool {
+        match save_target {
+            ToolSaveTarget::SessionOnly => self.apply_toolset(next, require_minimal_confirm),
+            ToolSaveTarget::Global => match self.save_toolset_global(next) {
+                Ok(()) => {
+                    let label = next.preset_label();
+                    let reconnect = self.apply_toolset(next, require_minimal_confirm);
+                    self.push_notice(
+                        format!(
+                            "Saved {label} as global default toolset in ~/.config/entropy/config.toml."
+                        ),
+                        false,
+                    );
+                    self.set_toast(format!("Saved global default: {label}"));
+                    reconnect
+                }
+                Err(err) => {
+                    self.set_warn_toast(err);
+                    false
+                }
+            },
+            ToolSaveTarget::Model => match self.save_toolset_for_model(next) {
+                Ok(model_name) => {
+                    let label = next.preset_label();
+                    let reconnect = self.apply_toolset(next, require_minimal_confirm);
+                    self.push_notice(
+                        format!(
+                            "Saved {label} toolset for model `{model_name}` in ~/.config/entropy/config.toml."
+                        ),
+                        false,
+                    );
+                    self.set_toast(format!("Saved {label} for {model_name}"));
+                    reconnect
+                }
+                Err(err) => {
+                    self.set_warn_toast(err);
+                    false
+                }
+            },
+            ToolSaveTarget::Profile => match self.save_toolset_for_profile(next) {
+                Ok(prof_name) => {
+                    let label = next.preset_label();
+                    let reconnect = self.apply_toolset(next, require_minimal_confirm);
+                    self.push_notice(
+                        format!(
+                            "Saved {label} toolset for profile `{prof_name}` in ~/.config/entropy/config.toml."
+                        ),
+                        false,
+                    );
+                    self.set_toast(format!("Saved {label} for profile {prof_name}"));
+                    reconnect
+                }
+                Err(err) => {
+                    self.set_warn_toast(err);
+                    false
+                }
+            },
+        }
+    }
+
+    /// Saves `ts` as the default `[toolset]` in global `~/.config/entropy/config.toml`.
+    pub fn save_toolset_global(&mut self, ts: entropy::ToolSet) -> Result<(), String> {
+        let cfg_ts = ts.to_config();
+        self.config.toolset = cfg_ts.clone();
+        if ts.is_bash_only() {
+            self.config.minimal_context = Some(true);
+        } else if self.config.minimal_context == Some(true) {
+            self.config.minimal_context = None;
+        }
+        if !cfg!(test)
+            && let Some(path) = EntropyConfig::global_path()
+        {
+            mutate_global_config_file(&path, |global| {
+                global.toolset = cfg_ts.clone();
+                if ts.is_bash_only() {
+                    global.minimal_context = Some(true);
+                } else if global.minimal_context == Some(true) {
+                    global.minimal_context = None;
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Saves `ts` for the active model under `[model_tools."<model>"]` in global `config.toml`.
+    pub fn save_toolset_for_model(&mut self, ts: entropy::ToolSet) -> Result<String, String> {
+        let key = self.connection.model.trim().to_string();
+        if key.is_empty() {
+            return Err("No active model selected.".into());
+        }
+        let cfg_ts = ts.to_config();
+        let stale: Vec<String> = self
+            .config
+            .model_tools
+            .keys()
+            .filter(|k| k.trim().eq_ignore_ascii_case(&key))
+            .cloned()
+            .collect();
+        for k in stale {
+            self.config.model_tools.remove(&k);
+        }
+        self.config.model_tools.insert(key.clone(), cfg_ts.clone());
+        if !cfg!(test)
+            && let Some(path) = EntropyConfig::global_path()
+        {
+            mutate_global_config_file(&path, |global| {
+                let stale: Vec<String> = global
+                    .model_tools
+                    .keys()
+                    .filter(|k| k.trim().eq_ignore_ascii_case(&key))
+                    .cloned()
+                    .collect();
+                for k in stale {
+                    global.model_tools.remove(&k);
+                }
+                global.model_tools.insert(key.clone(), cfg_ts.clone());
+            })?;
+        }
+        Ok(key)
+    }
+
+    /// Saves `ts` for the active named profile under `[profiles.<name>.toolset]` in global `config.toml`.
+    pub fn save_toolset_for_profile(&mut self, ts: entropy::ToolSet) -> Result<String, String> {
+        let Some(prof_name) = self
+            .connection
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return Err("No named profile active.".into());
+        };
+        let cfg_ts = ts.to_config();
+        if let Some(prof) = self.config.profiles.get_mut(&prof_name) {
+            prof.toolset = cfg_ts.clone();
+            prof.minimal_context = None;
+        }
+        if !cfg!(test)
+            && let Some(path) = EntropyConfig::global_path()
+        {
+            mutate_global_config_file(&path, |global| {
+                if let Some(prof) = global.profiles.get_mut(&prof_name) {
+                    prof.toolset = cfg_ts.clone();
+                    prof.minimal_context = None;
+                }
+            })?;
+        }
+        Ok(prof_name)
+    }
+
+    /// Synchronizes `toolset` and `minimal_context` (plus approval policy) when the active profile
+    /// or model changes.
     pub(crate) fn sync_minimal_context_for_active_profile(&mut self) {
-        if self.cli_overrides.minimal_context || self.plan_mode {
+        if self.cli_overrides.minimal_context || self.cli_overrides.toolset.is_some() || self.plan_mode {
             return;
         }
         if !self.capabilities.bash || !self.capabilities.edits {
             return;
         }
+        let active_model = (!self.connection.model.trim().is_empty())
+            .then_some(self.connection.model.as_str());
+        let model_explicit = active_model
+            .and_then(|m| self.config.lookup_model_toolset(m))
+            .is_some_and(|t| !t.is_empty());
         let profile_explicit = self
             .connection
             .profile
             .as_deref()
             .and_then(|name| self.config.profiles.get(name))
-            .and_then(|p| p.minimal_context);
-        if self.minimal_context_user_override.is_some() && profile_explicit.is_none() {
+            .is_some_and(|p| p.minimal_context.is_some() || !p.toolset.is_empty());
+        if (self.minimal_context_user_override.is_some() || self.toolset_user_override)
+            && !profile_explicit
+            && !model_explicit
+        {
             return;
         }
-        let target = self
+        let resolved = self
             .config
-            .effective_minimal_context_for_active_profile(self.connection.profile.as_deref());
-        let profile_label = self
-            .connection
-            .profile
-            .as_deref()
-            .map(|p| format!("profile `{p}`"))
-            .unwrap_or_else(|| "config".to_string());
+            .effective_toolset(self.connection.profile.as_deref(), active_model);
+        let target = resolved.is_bash_only();
+        let source_label = if model_explicit {
+            format!("model `{}`", active_model.unwrap_or(""))
+        } else if let Some(p) = self.connection.profile.as_deref() {
+            format!("profile `{p}`")
+        } else {
+            "config".to_string()
+        };
+        let prev_toolset = self.toolset;
+        self.toolset = resolved;
         if target && !self.minimal_context {
             self.saved_approvals_before_minimal = Some(self.approvals);
+            if !prev_toolset.is_bash_only() {
+                self.saved_toolset_before_minimal = Some(prev_toolset);
+            }
             self.minimal_context = true;
             if self.cli_overrides.approvals.is_none() {
                 self.approvals = ApprovalPolicy::Never;
@@ -6187,7 +6590,7 @@ impl AppState {
             };
             self.push_notice(
                 format!(
-                    "Minimal context mode ON via {profile_label} (bash-only, {approvals_note}; catastrophic commands & non-/tmp `rm -rf` remain guarded). Use `/minimal off` to restore full tools."
+                    "Minimal context mode ON via {source_label} (bash-only, {approvals_note}; catastrophic commands & non-/tmp `rm -rf` remain guarded). Use `/minimal off` or `/tools` to restore full tools."
                 ),
                 true,
             );
@@ -6209,11 +6612,22 @@ impl AppState {
             };
             self.push_notice(
                 format!(
-                    "Minimal context mode OFF via {profile_label} — restored full toolset and approvals (`{policy_label}`)."
+                    "Minimal context mode OFF via {source_label} — restored {} toolset and approvals (`{policy_label}`).",
+                    resolved.preset_label()
                 ),
                 false,
             );
-            self.set_toast("Minimal context OFF");
+            self.set_toast(format!("Tools: {}", resolved.preset_label()));
+        } else if resolved != prev_toolset && (model_explicit || profile_explicit) {
+            self.push_notice(
+                format!(
+                    "Loaded {} toolset via {source_label} ({} tools).",
+                    resolved.preset_label(),
+                    resolved.enabled_count()
+                ),
+                false,
+            );
+            self.set_toast(format!("Tools: {}", resolved.preset_label()));
         }
     }
 
@@ -6540,6 +6954,7 @@ impl AppState {
             self.persist_model_settings();
         }
         self.push_notice(format!("Switched model to `{}`.", model.id), false);
+        self.sync_minimal_context_for_active_profile();
     }
 
     /// Sets or resets a session context window override (`None` restores the backend-detected

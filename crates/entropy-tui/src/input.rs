@@ -1240,6 +1240,224 @@ fn handle_overlay_key(
                 }
             }
         }
+        Overlay::Tools { draft, selected } => {
+            use entropy::{ToolId, ToolPreset};
+            let total = ToolId::ALL.len();
+            if no_ctrl_alt {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *selected = if *selected == 0 {
+                            total.saturating_sub(1)
+                        } else {
+                            *selected - 1
+                        };
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *selected = if *selected + 1 >= total {
+                            0
+                        } else {
+                            *selected + 1
+                        };
+                    }
+                    KeyCode::Char(' ') => {
+                        if let Some(&id) = ToolId::ALL.get(*selected) {
+                            let hard_locked = match id {
+                                ToolId::Write | ToolId::Edit | ToolId::ApplyPatch => {
+                                    !state.build_capabilities.edits
+                                }
+                                ToolId::Bash => !state.build_capabilities.bash,
+                                ToolId::Subagent | ToolId::Swarm => {
+                                    !state.build_capabilities.subagents
+                                }
+                                _ => false,
+                            };
+                            if hard_locked {
+                                state.set_warn_toast(format!(
+                                    "`{}` is disabled by CLI capability flags.",
+                                    id.as_str()
+                                ));
+                            } else {
+                                let now_on = draft.toggle(id);
+                                if id == ToolId::Swarm && now_on && !draft.subagent {
+                                    draft.subagent = true;
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char('1') => {
+                        *draft = entropy::ToolSet::from_preset(ToolPreset::Default);
+                    }
+                    KeyCode::Char('2') => {
+                        *draft = entropy::ToolSet::from_preset(ToolPreset::Lean);
+                    }
+                    KeyCode::Char('3') => {
+                        *draft = entropy::ToolSet::from_preset(ToolPreset::Minimal);
+                    }
+                    KeyCode::Char('4') => {
+                        *draft = entropy::ToolSet::from_preset(ToolPreset::ReadOnly);
+                    }
+                    KeyCode::Char('5') => {
+                        *draft = entropy::ToolSet::from_preset(ToolPreset::ChatOnly);
+                    }
+                    KeyCode::Char('6') => {
+                        *draft = entropy::ToolSet::from_preset(ToolPreset::All);
+                    }
+                    KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                        let next_preset = match draft.matching_preset() {
+                            Some(ToolPreset::Default) => ToolPreset::Lean,
+                            Some(ToolPreset::Lean) => ToolPreset::Minimal,
+                            Some(ToolPreset::Minimal) => ToolPreset::ReadOnly,
+                            Some(ToolPreset::ReadOnly) => ToolPreset::ChatOnly,
+                            Some(ToolPreset::ChatOnly) => ToolPreset::All,
+                            Some(ToolPreset::All) | None => ToolPreset::Default,
+                        };
+                        *draft = entropy::ToolSet::from_preset(next_preset);
+                    }
+                    KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                        let prev_preset = match draft.matching_preset() {
+                            Some(ToolPreset::Default) | None => ToolPreset::All,
+                            Some(ToolPreset::Lean) => ToolPreset::Default,
+                            Some(ToolPreset::Minimal) => ToolPreset::Lean,
+                            Some(ToolPreset::ReadOnly) => ToolPreset::Minimal,
+                            Some(ToolPreset::ChatOnly) => ToolPreset::ReadOnly,
+                            Some(ToolPreset::All) => ToolPreset::ChatOnly,
+                        };
+                        *draft = entropy::ToolSet::from_preset(prev_preset);
+                    }
+                    KeyCode::Enter => {
+                        let next = *draft;
+                        let reconnect = state.apply_toolset_with_confirm(
+                            next,
+                            crate::state::ToolSaveTarget::SessionOnly,
+                        );
+                        if reconnect {
+                            crate::spawn_mcp_connect_with_pending(state, tx);
+                        }
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('m') | KeyCode::Char('M') => {
+                        if state.connection.model.trim().is_empty() {
+                            state.set_warn_toast("No active model selected.");
+                        } else {
+                            let next = *draft;
+                            let reconnect = state.apply_toolset_with_confirm(
+                                next,
+                                crate::state::ToolSaveTarget::Model,
+                            );
+                            if reconnect {
+                                crate::spawn_mcp_connect_with_pending(state, tx);
+                            }
+                            return LoopEffect::None;
+                        }
+                    }
+                    KeyCode::Char('s') | KeyCode::Char('S') => {
+                        let next = *draft;
+                        let reconnect = state.apply_toolset_with_confirm(
+                            next,
+                            crate::state::ToolSaveTarget::Global,
+                        );
+                        if reconnect {
+                            crate::spawn_mcp_connect_with_pending(state, tx);
+                        }
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('p') | KeyCode::Char('P') => {
+                        if state
+                            .connection
+                            .profile
+                            .as_deref()
+                            .is_none_or(|s| s.trim().is_empty())
+                        {
+                            state.set_warn_toast("No named profile active.");
+                        } else {
+                            let next = *draft;
+                            let reconnect = state.apply_toolset_with_confirm(
+                                next,
+                                crate::state::ToolSaveTarget::Profile,
+                            );
+                            if reconnect {
+                                crate::spawn_mcp_connect_with_pending(state, tx);
+                            }
+                            return LoopEffect::None;
+                        }
+                    }
+                    KeyCode::Char('q') => {
+                        return LoopEffect::None;
+                    }
+                    _ => {}
+                }
+            } else if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
+            {
+                let next = *draft;
+                let reconnect = state
+                    .apply_toolset_with_confirm(next, crate::state::ToolSaveTarget::Global);
+                if reconnect {
+                    crate::spawn_mcp_connect_with_pending(state, tx);
+                }
+                return LoopEffect::None;
+            }
+        }
+        Overlay::WebToolsConfirm {
+            pending_toolset,
+            save_target,
+            offline_sandbox,
+        } => {
+            let max_scroll = state.overlay_max_scroll.get();
+            if no_ctrl_alt {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') if !*offline_sandbox => {
+                        state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(1);
+                    }
+                    KeyCode::Up => {
+                        state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        state.overlay_scroll = state.overlay_scroll.saturating_add(1).min(max_scroll);
+                    }
+                    KeyCode::Char('s') | KeyCode::Char('S') if !*offline_sandbox => {
+                        state.overlay_scroll = 0;
+                        let reconnect = state.confirm_web_tools(true, *pending_toolset, *save_target);
+                        if reconnect {
+                            crate::spawn_mcp_connect_with_pending(state, tx);
+                        }
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') if *offline_sandbox => {
+                        state.overlay_scroll = 0;
+                        let reconnect = state.confirm_web_tools(true, *pending_toolset, *save_target);
+                        if reconnect {
+                            crate::spawn_mcp_connect_with_pending(state, tx);
+                        }
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('y') | KeyCode::Char('Y') if !*offline_sandbox => {
+                        state.overlay_scroll = 0;
+                        let reconnect =
+                            state.confirm_web_tools(false, *pending_toolset, *save_target);
+                        if reconnect {
+                            crate::spawn_mcp_connect_with_pending(state, tx);
+                        }
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('k') | KeyCode::Char('K') if *offline_sandbox => {
+                        state.overlay_scroll = 0;
+                        let reconnect =
+                            state.confirm_web_tools(false, *pending_toolset, *save_target);
+                        if reconnect {
+                            crate::spawn_mcp_connect_with_pending(state, tx);
+                        }
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('q') => {
+                        state.overlay_scroll = 0;
+                        state.push_notice("Cancelled web tool change.", false);
+                        return LoopEffect::None;
+                    }
+                    _ => {}
+                }
+            }
+        }
         Overlay::MinimalConfirm => {
             let max_scroll = state.overlay_max_scroll.get();
             if no_ctrl_alt {
@@ -3497,11 +3715,23 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
     state.screen_selection = None;
     let step = 3usize;
     match overlay {
-        Overlay::Help | Overlay::Mcp | Overlay::TrustWorkspace | Overlay::MinimalConfirm => {
+        Overlay::Help
+        | Overlay::Mcp
+        | Overlay::TrustWorkspace
+        | Overlay::MinimalConfirm
+        | Overlay::WebToolsConfirm { .. } => {
             if up {
                 state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(step);
             } else {
                 state.overlay_scroll = state.overlay_scroll.saturating_add(step).min(max_scroll);
+            }
+        }
+        Overlay::Tools { selected, .. } => {
+            let len = entropy::ToolId::ALL.len();
+            if up {
+                *selected = selected.saturating_sub(1);
+            } else if len > 0 {
+                *selected = (*selected + 1).min(len - 1);
             }
         }
         Overlay::Entropy { .. } => {}

@@ -3911,6 +3911,51 @@ async fn apply_patch_file_with_limit(
     apply_prepared_patch(root, &prepared, allow_three_way).await
 }
 
+/// Checks whether an already-validated [`PreparedPatch`] applies cleanly (or via `--3way`
+/// fallback when `allow_three_way` is `true`) without modifying the working tree.
+pub async fn check_prepared_patch(
+    root: &Path,
+    prepared: &PreparedPatch,
+    allow_three_way: bool,
+) -> anyhow::Result<String> {
+    let check = run_cmd_with_stdin(
+        "git",
+        &["apply", "--check", "-"],
+        root,
+        Duration::from_secs(15),
+        &prepared.patch_bytes,
+    )
+    .await?;
+    let files = if prepared.validated_repo_rels.is_empty() {
+        "0 files".to_string()
+    } else {
+        prepared.validated_repo_rels.join(", ")
+    };
+    if check.status.success() {
+        return Ok(format!(
+            "Dry run OK: patch applies cleanly ({} file(s): {files}).",
+            prepared.validated_repo_rels.len()
+        ));
+    }
+    let stderr = String::from_utf8_lossy(&check.stderr).trim().to_string();
+    if allow_three_way {
+        return Ok(format!(
+            "Dry run: strict `git apply --check` reported conflicts on {} file(s) ({files}); 3-way merge will be attempted on apply.\nDetails: {}",
+            prepared.validated_repo_rels.len(),
+            if stderr.is_empty() { "hunk mismatch" } else { &stderr }
+        ));
+    }
+    bail!(
+        "Dry run FAILED ({} file(s): {files}): {}",
+        prepared.validated_repo_rels.len(),
+        if stderr.is_empty() {
+            "git apply --check failed"
+        } else {
+            &stderr
+        }
+    );
+}
+
 /// Applies an already-validated [`PreparedPatch`] directly from its in-memory bytes via stdin,
 /// closing TOCTOU gaps between validation, checkpoint recording, and `git apply`.
 pub async fn apply_prepared_patch(

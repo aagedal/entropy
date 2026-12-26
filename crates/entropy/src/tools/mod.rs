@@ -5,14 +5,25 @@
 //! behind [`CommandRunner`] so macOS Seatbelt, Linux VM (`container`), or test runners plug in
 //! cleanly with zero platform coupling inside the harness.
 
+mod apply_patch;
+mod board;
 mod compact_output;
+mod git_read;
+mod memory_tool;
 mod outline;
 mod process;
+mod toolset;
 mod web;
 mod web_search;
 mod workspace;
 #[cfg(test)]
 mod tests;
+
+pub use apply_patch::{HunkLine, PatchHunk, PatchOp, apply_hunks_to_text, parse_patch};
+pub use board::{BoardEntry, BoardToolProvider, SwarmBoard};
+pub use git_read::GitReadProvider;
+pub use memory_tool::MemoryToolProvider;
+pub use toolset::{ToolCategory, ToolId, ToolPreset, ToolSet, ToolSetConfig};
 
 pub use compact_output::{clean_ansi_and_cr, compact_command_output};
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
@@ -64,17 +75,33 @@ pub enum Kind {
 
 pub fn kind(name: &str) -> Kind {
     match name {
-        "write" | "edit" => Kind::Changes,
+        "write" | "edit" | "apply_patch" => Kind::Changes,
         "bash" => Kind::Runs,
         _ => Kind::Reads,
     }
 }
 
 /// Argument-aware variant of [`kind`] that classifies mutating `lsp` calls (`rename` and
-/// `code_action` with `apply`) as [`Kind::Changes`].
+/// `code_action` with `apply`) and `memory` writes as [`Kind::Changes`], while treating
+/// `apply_patch(dry_run: true)` as [`Kind::Reads`].
 pub fn kind_for_args(name: &str, raw_args: &str) -> Kind {
     if name == "lsp" && crate::lsp::is_lsp_mutating_args(raw_args) {
         return Kind::Changes;
+    }
+    if name == "apply_patch"
+        && crate::wire::parse_tool_args_object(raw_args)
+            .and_then(|v| v.get("dry_run").and_then(serde_json::Value::as_bool))
+            == Some(true)
+    {
+        return Kind::Reads;
+    }
+    if name == "memory" {
+        let op = crate::wire::parse_tool_args_object(raw_args)
+            .and_then(|v| v.get("op").and_then(serde_json::Value::as_str).map(str::to_ascii_lowercase));
+        if matches!(op.as_deref(), Some("add" | "remove")) {
+            return Kind::Changes;
+        }
+        return Kind::Reads;
     }
     kind(name)
 }
@@ -101,7 +128,7 @@ pub enum ReplayPolicy {
 /// `SubagentMode::from_args(args).is_readonly()` to allow replaying `read_only` sub-agents.
 pub fn replay_policy(name: &str) -> ReplayPolicy {
     match name {
-        "read" | "glob" | "grep" | "lsp" | "tasks" | "web_fetch" | "web_search"
+        "read" | "glob" | "grep" | "git_read" | "lsp" | "tasks" | "web_fetch" | "web_search"
         | "mcp_discover" | "mcp_resource" | "mcp_prompt" => {
             ReplayPolicy::Safe
         }
@@ -128,8 +155,30 @@ pub fn replay_policy_for_args(name: &str, raw_args: &str) -> ReplayPolicy {
             Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
             Some(_) => true,
         };
+        let is_dry_run = obj
+            .get("dry_run")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
         if is_apply_patch {
+            return if is_dry_run {
+                ReplayPolicy::Safe
+            } else {
+                ReplayPolicy::Unsafe
+            };
+        }
+        if obj
+            .get("background")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
             return ReplayPolicy::Unsafe;
+        }
+        if let Some(action) = obj.get("action").and_then(serde_json::Value::as_str) {
+            return if matches!(action.trim().to_ascii_lowercase().as_str(), "status" | "wait") {
+                ReplayPolicy::Safe
+            } else {
+                ReplayPolicy::Unsafe
+            };
         }
         let mode = match obj.get("mode") {
             None | Some(serde_json::Value::Null) => crate::subagent::SubagentMode::ReadOnly,
@@ -175,6 +224,40 @@ pub fn replay_policy_for_args(name: &str, raw_args: &str) -> ReplayPolicy {
             ReplayPolicy::Unsafe
         } else {
             ReplayPolicy::Safe
+        };
+    }
+    if name == "apply_patch" {
+        let is_dry_run = crate::wire::parse_tool_args_object(raw_args)
+            .and_then(|v| v.get("dry_run").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
+        return if is_dry_run {
+            ReplayPolicy::Safe
+        } else {
+            ReplayPolicy::Unsafe
+        };
+    }
+    if name == "memory" {
+        let op = crate::wire::parse_tool_args_object(raw_args).and_then(|v| {
+            v.get("op")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+        });
+        return if matches!(op.as_deref(), Some("read" | "list")) {
+            ReplayPolicy::Safe
+        } else {
+            ReplayPolicy::Unsafe
+        };
+    }
+    if name == "board" {
+        let op = crate::wire::parse_tool_args_object(raw_args).and_then(|v| {
+            v.get("op")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+        });
+        return if matches!(op.as_deref(), Some("list" | "read")) {
+            ReplayPolicy::Safe
+        } else {
+            ReplayPolicy::Unsafe
         };
     }
     replay_policy(name)

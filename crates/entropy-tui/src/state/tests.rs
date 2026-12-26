@@ -4280,3 +4280,181 @@ fn stats_overlay_navigates_models_edits_local_cost_and_exports_csv_json() {
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn tools_overlay_slash_presets_space_toggle_and_per_model_switching() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let root = std::env::temp_dir().join(format!(
+        "entropy-state-tools-overlay-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = entropy::ChatStore::at(root.join("chats"));
+    let chat = entropy::Chat::new("ptools");
+    let mut conn = crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    conn.model = "qwen3.5-9b".into();
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        entropy::ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. Bare `/tools` opens Overlay::Tools with Default preset.
+    state.handle_slash_command("/tools");
+    assert!(matches!(state.overlay, Some(Overlay::Tools { .. })));
+
+    // 2. Press `2` (Lean), then Space on row 0 (`read`) to toggle it off -> Custom.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        &tx,
+    );
+    if let Some(Overlay::Tools { draft, .. }) = &state.overlay {
+        assert_eq!(draft.matching_preset(), Some(entropy::ToolPreset::Lean));
+    } else {
+        panic!("expected Overlay::Tools");
+    }
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        &tx,
+    );
+    if let Some(Overlay::Tools { draft, .. }) = &state.overlay {
+        assert!(!draft.read);
+        assert_eq!(draft.matching_preset(), None);
+    } else {
+        panic!("expected Overlay::Tools");
+    }
+
+    // 3. Re-toggle `read` back on, then press `m` to save Lean for `qwen3.5-9b` and apply.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        &tx,
+    );
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(state.overlay.is_none());
+    assert_eq!(
+        state.effective_toolset(),
+        entropy::ToolSet::from_preset(entropy::ToolPreset::Lean)
+    );
+    assert_eq!(
+        state
+            .config
+            .lookup_model_toolset("qwen3.5-9b")
+            .and_then(|c| c.preset),
+        Some(entropy::ToolPreset::Lean)
+    );
+
+    // 4. Save Minimal for `qwen4-35b-a3b` and verify switching models automatically updates toolset.
+    state.config.model_tools.insert(
+        "qwen4-35b-a3b".into(),
+        entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal).to_config(),
+    );
+    state.select_model(entropy::ModelInfo {
+        id: "qwen4-35b-a3b".into(),
+        context_window: Some(262_144),
+        max_context_window: None,
+        load_status: None,
+        label: None,
+        rank: None,
+    });
+    assert!(state.minimal_context);
+    assert!(state.effective_toolset().is_bash_only());
+
+    // Switching back to `qwen3.5-9b` restores Lean and turns off minimal_context.
+    state.select_model(entropy::ModelInfo {
+        id: "qwen3.5-9b".into(),
+        context_window: Some(131_072),
+        max_context_window: None,
+        load_status: None,
+        label: None,
+        rank: None,
+    });
+    assert!(!state.minimal_context);
+    assert_eq!(
+        state.effective_toolset(),
+        entropy::ToolSet::from_preset(entropy::ToolPreset::Lean)
+    );
+
+    // 5. `/tools read-only` and `/tools chat-only` switch presets directly; `/tools errors` preserves visibility subcommand.
+    state.handle_slash_command("/tools read-only");
+    assert_eq!(
+        state.effective_toolset(),
+        entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly)
+    );
+    state.handle_slash_command("/tools chat-only");
+    assert_eq!(
+        state.effective_toolset(),
+        entropy::ToolSet::from_preset(entropy::ToolPreset::ChatOnly)
+    );
+    assert!(state.effective_toolset().is_empty());
+    assert_eq!(state.compute_context_breakdown().tool_count, 0);
+    state.handle_slash_command("/tools errors");
+    assert_eq!(state.tool_visibility, ToolVisibility::HideSuccessful);
+
+    // 6. Selecting `[6] All Tools` with sandbox Off opens WebToolsConfirm; pressing `y` applies All.
+    state.sandbox = entropy::SandboxMode::Off;
+    state.open_tools_overlay();
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('6'), KeyModifiers::NONE),
+        &tx,
+    );
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::WebToolsConfirm {
+            offline_sandbox: false,
+            ..
+        })
+    ));
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(state.overlay.is_none());
+    assert_eq!(
+        state.effective_toolset(),
+        entropy::ToolSet::from_preset(entropy::ToolPreset::All)
+    );
+
+    // 7. Enabling web tools under offline sandbox (`workspace`) opens offline WebToolsConfirm.
+    state.sandbox = entropy::SandboxMode::Workspace;
+    state.handle_slash_command("/tools all-tools");
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::WebToolsConfirm {
+            offline_sandbox: true,
+            ..
+        })
+    ));
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(state.overlay.is_none());
+    assert_eq!(state.sandbox, entropy::SandboxMode::Workspace);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

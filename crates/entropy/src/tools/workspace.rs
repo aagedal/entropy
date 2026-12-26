@@ -179,6 +179,14 @@ impl FileReadTracker {
         self.dedup_window.store(window, Ordering::Relaxed);
     }
 
+    /// Removes any cached read state for `canonical_path` (e.g. after deleting or moving a file).
+    pub(crate) fn remove(&self, canonical_path: &Path) {
+        self.files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(canonical_path);
+    }
+
     /// Records the latest observed content fingerprint and invalidates cached read ranges for
     /// `canonical_path` (used after `edit` or empty-file reads).
     pub fn record(&self, canonical_path: &Path, bytes: &[u8]) {
@@ -820,6 +828,9 @@ pub struct Workspace {
     /// When `true`, exposes only the `bash` tool (minimal context mode) and refuses other
     /// built-in workspace tools even if invoked directly.
     bash_only: bool,
+    /// Optional explicit [`ToolSet`] controlling which workspace tools (`read`, `glob`, `grep`,
+    /// `write`, `edit`, `bash`, `lsp`) are exposed and permitted at runtime.
+    toolset: Option<super::ToolSet>,
     /// When `true` alongside `bash_only`, omits the optional `description` parameter from the
     /// `bash` tool schema (e.g. headless/non-interactive minimal runs where nothing renders it).
     omit_bash_description: bool,
@@ -895,6 +906,7 @@ impl Workspace {
             fallback_secret_masker: OnceLock::new(),
             edits,
             bash_only: false,
+            toolset: None,
             omit_bash_description: false,
             max_bash_timeout: MAX_TIMEOUT,
             image_max_dimension: Some(crate::attachments::DEFAULT_IMAGE_MAX_DIMENSION),
@@ -911,6 +923,44 @@ impl Workspace {
         self.bash_only = bash_only;
         self.cached_defs = OnceLock::new();
         self
+    }
+
+    /// Configures a granular [`super::ToolSet`] controlling which built-in workspace tools
+    /// (`read`, `glob`, `grep`, `write`, `edit`, `bash`, `lsp`) are exposed and executable.
+    pub fn with_toolset(mut self, toolset: super::ToolSet) -> Self {
+        self.toolset = Some(toolset);
+        self.cached_defs = OnceLock::new();
+        self
+    }
+
+    /// Returns the active [`super::ToolSet`] for this workspace, falling back to `Minimal` when
+    /// `bash_only` is set or `Default` otherwise.
+    pub fn toolset(&self) -> super::ToolSet {
+        if self.bash_only {
+            super::ToolSet::from_preset(super::ToolPreset::Minimal)
+        } else {
+            self.toolset.unwrap_or_default()
+        }
+    }
+
+    /// Returns `true` when workspace tool `name` is permitted by both hard capabilities and the
+    /// active [`super::ToolSet`].
+    pub fn is_tool_enabled(&self, name: &str) -> bool {
+        if self.is_bash_only() {
+            return name == "bash" && self.runner.is_some();
+        }
+        let ts = self.toolset.unwrap_or_default();
+        match name {
+            "read" => ts.read,
+            "glob" => ts.glob,
+            "grep" => ts.grep,
+            "write" => self.edits && ts.write,
+            "edit" => self.edits && ts.edit,
+            "apply_patch" => self.edits && ts.apply_patch,
+            "bash" => self.runner.is_some() && ts.bash,
+            "lsp" => self.lsp.is_some() && ts.lsp,
+            _ => false,
+        }
     }
 
     /// Omits the optional `description` parameter from the `bash` schema in `bash_only` mode
@@ -937,7 +987,7 @@ impl Workspace {
 
     /// Returns `true` when this workspace is restricted to the `bash` tool only.
     pub fn is_bash_only(&self) -> bool {
-        self.bash_only
+        self.bash_only || self.toolset.is_some_and(|t| t.is_bash_only())
     }
 
     /// Configures the `BlockAnchor` fuzzy similarity threshold used by `edit`
@@ -1230,7 +1280,8 @@ impl Workspace {
     /// Returns `true` when this workspace enables mutating or command-execution tools
     /// (`edit`/`write` or `bash`), and `false` in strictly read-only / Plan mode.
     pub fn allows_actions(&self) -> bool {
-        self.edits || self.runner.is_some()
+        let ts = self.toolset();
+        (self.edits && ts.allows_edits()) || (self.runner.is_some() && ts.bash)
     }
 
     /// The tools to offer the model, in OpenAI function-calling format (lazily cached per workspace).
@@ -1258,7 +1309,7 @@ impl Workspace {
             })
         };
         let timeout_desc = format!("Secs (1..{})", self.max_bash_timeout);
-        if self.bash_only {
+        if self.is_bash_only() {
             let mut tools = Vec::new();
             if let Some(runner) = &self.runner {
                 let desc = if runner.is_sandboxed() {
@@ -1274,7 +1325,7 @@ impl Workspace {
                 } else {
                     json!({
                         "command": { "type": "string" },
-                        "description": { "type": "string", "description": "Short summary" },
+                        "description": { "type": "string", "description": "Summary" },
                         "timeout": { "type": "integer", "description": timeout_desc }
                     })
                 };
@@ -1282,14 +1333,16 @@ impl Workspace {
             }
             return tools;
         }
-        let mut tools = vec![
-            tool(
+        let ts = self.toolset.unwrap_or_default();
+        let mut tools = Vec::new();
+        if ts.read {
+            tools.push(tool(
                 "read",
-                "Read file/dir, batch (`paths`), or symbol outline (`outline: true`).",
+                "Read file/dir, batch (paths), or outline.",
                 json!({
                     "path": { "type": "string" },
                     "paths": { "type": "array", "items": { "type": "string" } },
-                    "offset": { "type": "integer", "description": "1-based line" },
+                    "offset": { "type": "integer", "description": "1-based" },
                     "limit": { "type": "integer" },
                     "outline": { "type": "boolean" },
                     "line_numbers": { "type": "boolean" },
@@ -1297,19 +1350,23 @@ impl Workspace {
                     "force": { "type": "boolean" }
                 }),
                 &[],
-            ),
-            tool(
+            ));
+        }
+        if ts.glob {
+            tools.push(tool(
                 "glob",
-                "Find files by glob (`**/*.rs`). Respects .gitignore.",
+                "Find files by glob (.gitignore-aware).",
                 json!({
                     "pattern": { "type": "string" },
                     "path": { "type": "string" }
                 }),
                 &["pattern"],
-            ),
-            tool(
+            ));
+        }
+        if ts.grep {
+            tools.push(tool(
                 "grep",
-                "Search files (`file:line: text`). Respects .gitignore.",
+                "Search files (file:line: text).",
                 json!({
                     "pattern": { "type": "string" },
                     "path": { "type": "string" },
@@ -1322,45 +1379,45 @@ impl Workspace {
                     "offset": { "type": "integer" }
                 }),
                 &["pattern"],
-            ),
-        ];
-        if self.lsp.is_some() {
+            ));
+        }
+        if self.lsp.is_some() && ts.lsp {
             if self.edits {
                 tools.push(tool(
                     "lsp",
-                    "Semantic LSP lookup/refactor (`line` optional when `symbol` given).",
+                    "LSP lookup/refactor (line optional with symbol).",
                     json!({
                         "op": { "type": "string", "enum": ["definition", "references", "hover", "symbols", "workspace_symbol", "diagnostics", "rename", "code_action"] },
                         "path": { "type": "string" },
                         "line": { "type": "integer", "description": "1-based" },
                         "end_line": { "type": "integer" },
                         "col": { "type": "integer", "description": "1-based" },
-                        "symbol": { "type": "string", "description": "Name or query" },
-                        "new_name": { "type": "string", "description": "For rename" },
+                        "symbol": { "type": "string", "description": "Symbol/query" },
+                        "new_name": { "type": "string", "description": "Rename target" },
                         "kind": { "type": "string", "description": "Action kind" },
-                        "apply": { "type": "string", "description": "Index, preferred, or title" }
+                        "apply": { "type": "string", "description": "Index/preferred/title" }
                     }),
                     &["op"],
                 ));
             } else {
                 tools.push(tool(
                     "lsp",
-                    "Semantic LSP lookup (`line` optional when `symbol` given).",
+                    "LSP lookup (line optional with symbol).",
                     json!({
                         "op": { "type": "string", "enum": ["definition", "references", "hover", "symbols", "workspace_symbol", "diagnostics"] },
                         "path": { "type": "string" },
                         "line": { "type": "integer", "description": "1-based" },
                         "col": { "type": "integer", "description": "1-based" },
-                        "symbol": { "type": "string", "description": "Name or query" }
+                        "symbol": { "type": "string", "description": "Symbol/query" }
                     }),
                     &["op"],
                 ));
             }
         }
-        if self.edits {
+        if self.edits && ts.write {
             tools.push(tool(
                 "write",
-                "Create or overwrite a file (or pass `append: true` to append chunks). Prefer `edit` for existing files.",
+                "Create/overwrite file (`append: true` for chunks). Prefer `edit` for existing files.",
                 json!({
                     "path": { "type": "string" },
                     "content": { "type": "string" },
@@ -1368,15 +1425,17 @@ impl Workspace {
                 }),
                 &["path", "content"],
             ));
+        }
+        if self.edits && ts.edit {
             if self.edit_mode == EditMode::Hashline {
                 tools.push(tool(
                     "edit",
-                    "Edit lines by `line:hash` anchors from `read` (`start_ref` e.g. `12:km`; ALWAYS set `end_ref` when replacing >1 line; `after: true` inserts after `start_ref`; raw code in `new_string` without prefixes; or atomic `edits` list). Read first.",
+                    "Edit lines by `line:hash` anchors from `read` (set `end_ref` for >1 line; `after: true` inserts after `start_ref`; raw code in `new_string`; or `edits` list). Read first.",
                     json!({
                         "path": { "type": "string" },
-                        "start_ref": { "type": "string", "description": "Line anchor e.g. 12:km" },
-                        "end_ref": { "type": "string", "description": "Inclusive end anchor (required for multi-line replace)" },
-                        "new_string": { "type": "string", "description": "Raw replacement text (no line:hash| prefix)" },
+                        "start_ref": { "type": "string", "description": "e.g. 12:km" },
+                        "end_ref": { "type": "string", "description": "Inclusive end" },
+                        "new_string": { "type": "string", "description": "Raw text (no prefix)" },
                         "after": { "type": "boolean", "description": "Insert after start_ref" },
                         "edits": {
                             "type": "array",
@@ -1397,7 +1456,7 @@ impl Workspace {
             } else {
                 tools.push(tool(
                     "edit",
-                    "Replace text in a file (`old_string`/`new_string`, or atomic `edits` list). Read first.",
+                    "Replace text in a file (`old_string`/`new_string`, or `edits` list). Read first.",
                     json!({
                         "path": { "type": "string" },
                         "old_string": { "type": "string" },
@@ -1420,22 +1479,35 @@ impl Workspace {
                 ));
             }
         }
-        if let Some(runner) = &self.runner {
+        if self.edits && ts.apply_patch {
+            tools.push(tool(
+                "apply_patch",
+                "Apply a multi-file patch (`*** Begin Patch` with Add/Update/Delete File or unified diff) atomically.",
+                json!({
+                    "patch": { "type": "string", "description": "Patch text" },
+                    "dry_run": { "type": "boolean", "description": "Validate and preview without writing" }
+                }),
+                &["patch"],
+            ));
+        }
+        if let Some(runner) = &self.runner
+            && ts.bash
+        {
             let desc = if runner.is_sandboxed() {
-                format!("Run a sandboxed {} command from the main folder.", runner.shell_description())
+                format!("Run a sandboxed {} command.", runner.shell_description())
             } else {
-                format!("Run a {} command in the main folder.", runner.shell_description())
+                format!("Run a {} command.", runner.shell_description())
             };
             tools.push(tool(
                 "bash",
                 &desc,
                 json!({
                     "command": { "type": "string" },
-                    "description": { "type": "string", "description": "Short summary" },
+                    "description": { "type": "string", "description": "Summary" },
                     "cwd": { "type": "string" },
                     "timeout": { "type": "integer", "description": timeout_desc },
-                    "background": { "type": "boolean", "description": "Run asynchronously & return bg_id immediately (for servers, long jobs, or parallel commands)" },
-                    "bg": { "type": "string", "description": "`list|output:<id>|wait:<id>|stop:<id>`" }
+                    "background": { "type": "boolean", "description": "Run in background; returns bg_id" },
+                    "bg": { "type": "string", "description": "list|output:<id>|wait:<id>|stop:<id>" }
                 }),
                 &[],
             ));
@@ -1532,30 +1604,50 @@ impl Workspace {
             Ok(Value::Object(map)) => Value::Object(map),
             _ => return format!("Error: the arguments aren't a JSON object: {}", clip(arguments, 200)),
         };
-        if self.bash_only && name != "bash" {
+        if self.is_bash_only() && name != "bash" {
             return format!(
                 "Error: minimal context mode only exposes the `bash` tool (`{name}` is disabled)."
             );
         }
+        let ts = self.toolset.unwrap_or_default();
+        if matches!(
+            name,
+            "read" | "glob" | "grep" | "write" | "edit" | "apply_patch" | "bash" | "lsp"
+        )
+            && !match name {
+                "read" => ts.read,
+                "glob" => ts.glob,
+                "grep" => ts.grep,
+                "write" => ts.write,
+                "edit" => ts.edit,
+                "apply_patch" => ts.apply_patch,
+                "bash" => ts.bash,
+                "lsp" => ts.lsp,
+                _ => true,
+            }
+        {
+            return format!("Error: tool `{name}` is disabled in the active toolset.");
+        }
         let read_budget = max_inline_chars.unwrap_or(MAX_RESULT);
         let mut read_processed_paths: Option<Vec<String>> = None;
         let result = match name {
-            "read" => match self.read(&args, read_budget, cancel.clone()).await {
+            "read" if ts.read => match self.read(&args, read_budget, cancel.clone()).await {
                 Ok((text, processed)) => {
                     read_processed_paths = Some(processed);
                     Ok(text)
                 }
                 Err(err) => Err(err),
             },
-            "glob" => self.glob(&args, cancel.clone()).await,
-            "grep" => self.grep(&args, cancel.clone()).await,
-            "lsp" if self.lsp.is_some() => {
+            "glob" if ts.glob => self.glob(&args, cancel.clone()).await,
+            "grep" if ts.grep => self.grep(&args, cancel.clone()).await,
+            "lsp" if self.lsp.is_some() && ts.lsp => {
                 self.lsp_query(call_id, &args, read_budget, defer_post_edit, cancel.clone())
                     .await
             }
-            "write" if self.edits => self.write(&args).await,
-            "edit" if self.edits => self.edit(&args).await,
-            "bash" if self.runner.is_some() => {
+            "write" if self.edits && ts.write => self.write(&args).await,
+            "edit" if self.edits && ts.edit => self.edit(&args).await,
+            "apply_patch" if self.edits && ts.apply_patch => self.apply_patch(&args).await,
+            "bash" if self.runner.is_some() && ts.bash => {
                 self.bash_for_call(call_id, &args, cancel.clone(), on_output)
                     .await
             }
@@ -3613,6 +3705,281 @@ impl Workspace {
             format!("Created {shown} ({final_lines} lines).")
         };
         Ok(msg)
+    }
+
+    async fn apply_patch(&self, args: &Value) -> Result<String, String> {
+        use super::apply_patch::{PatchOp, apply_hunks_to_text, parse_patch};
+
+        let raw_patch = args
+            .get("patch")
+            .and_then(Value::as_str)
+            .ok_or("Error: `apply_patch` requires a `patch` string.")?;
+        let dry_run = args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ops = parse_patch(raw_patch)?;
+
+        let resolver = Arc::clone(&self.resolver);
+        let ckpt = self.checkpoint.clone();
+        let tracker = Arc::clone(&self.read_tracker);
+        let outcome = tokio::task::spawn_blocking(move || {
+            enum PlannedOp {
+                Write {
+                    root: PathBuf,
+                    path: PathBuf,
+                    shown: String,
+                    before: Option<String>,
+                    after: String,
+                    is_new: bool,
+                },
+                Move {
+                    src_path: PathBuf,
+                    src_shown: String,
+                    dst_root: PathBuf,
+                    dst_path: PathBuf,
+                    dst_shown: String,
+                    before: String,
+                    after: String,
+                },
+                Delete {
+                    path: PathBuf,
+                    shown: String,
+                    before: String,
+                },
+            }
+
+            // Stage 1: Validate every path and compute all new file contents strictly in memory.
+            let mut planned: Vec<PlannedOp> = Vec::with_capacity(ops.len());
+            let mut virtual_files: HashMap<PathBuf, Option<String>> = HashMap::new();
+
+            for op in ops {
+                match op {
+                    PatchOp::Add { path, content } => {
+                        let (root, real, shown) = resolver.resolve_writable(&path)?;
+                        let exists = match virtual_files.get(&real) {
+                            Some(opt) => opt.is_some(),
+                            None => std::fs::symlink_metadata(&real).is_ok(),
+                        };
+                        if exists {
+                            return Err(format!(
+                                "Error: `*** Add File: {shown}` target already exists; use `*** Update File:` instead."
+                            ));
+                        }
+                        virtual_files.insert(real.clone(), Some(content.clone()));
+                        planned.push(PlannedOp::Write {
+                            root,
+                            path: real,
+                            shown,
+                            before: None,
+                            after: content,
+                            is_new: true,
+                        });
+                    }
+                    PatchOp::Delete { path } => {
+                        let (_root, real, shown) = resolver.resolve_writable(&path)?;
+                        let before = match virtual_files.get(&real) {
+                            Some(Some(s)) => s.clone(),
+                            Some(None) => {
+                                return Err(format!(
+                                    "Error: `*** Delete File: {shown}` file already deleted in patch."
+                                ));
+                            }
+                            None => crate::fs_util::read_bounded_utf8(
+                                &real,
+                                MAX_READ_FILE as usize,
+                                true,
+                            )
+                            .map_err(|e| format!("Error: cannot read `{shown}` for delete: {e}"))?,
+                        };
+                        virtual_files.insert(real.clone(), None);
+                        planned.push(PlannedOp::Delete {
+                            path: real,
+                            shown,
+                            before,
+                        });
+                    }
+                    PatchOp::Update {
+                        path,
+                        move_to,
+                        hunks,
+                    } => {
+                        let (src_root, src_real, src_shown) = resolver.resolve_writable(&path)?;
+                        let before = match virtual_files.get(&src_real) {
+                            Some(Some(s)) => s.clone(),
+                            Some(None) => {
+                                return Err(format!(
+                                    "Error: `*** Update File: {src_shown}` was deleted earlier in patch."
+                                ));
+                            }
+                            None => crate::fs_util::read_bounded_utf8(
+                                &src_real,
+                                MAX_READ_FILE as usize,
+                                true,
+                            )
+                            .map_err(|e| format!("Error: cannot read `{src_shown}`: {e}"))?,
+                        };
+                        let after = if hunks.is_empty() {
+                            before.clone()
+                        } else {
+                            apply_hunks_to_text(&src_shown, &before, &hunks)?
+                        };
+                        if let Some(dest) = move_to {
+                            let (dst_root, dst_real, dst_shown) = resolver.resolve_writable(&dest)?;
+                            virtual_files.insert(src_real.clone(), None);
+                            virtual_files.insert(dst_real.clone(), Some(after.clone()));
+                            planned.push(PlannedOp::Move {
+                                src_path: src_real,
+                                src_shown,
+                                dst_root,
+                                dst_path: dst_real,
+                                dst_shown,
+                                before,
+                                after,
+                            });
+                        } else {
+                            virtual_files.insert(src_real.clone(), Some(after.clone()));
+                            planned.push(PlannedOp::Write {
+                                root: src_root,
+                                path: src_real,
+                                shown: src_shown,
+                                before: Some(before),
+                                after,
+                                is_new: false,
+                            });
+                        }
+                    }
+                }
+            }
+
+            let mut summary_lines: Vec<String> = Vec::with_capacity(planned.len());
+            let mut diffs: Vec<String> = Vec::with_capacity(planned.len());
+            for p in &planned {
+                match p {
+                    PlannedOp::Write {
+                        shown,
+                        before,
+                        after,
+                        is_new,
+                        ..
+                    } => {
+                        let tag = if *is_new { "A" } else { "M" };
+                        summary_lines.push(format!("{tag} {shown}"));
+                        diffs.push(edit::unified_diff(
+                            shown,
+                            before.as_deref().unwrap_or(""),
+                            after,
+                            3,
+                            120,
+                        ));
+                    }
+                    PlannedOp::Move {
+                        src_shown,
+                        dst_shown,
+                        before,
+                        after,
+                        ..
+                    } => {
+                        summary_lines.push(format!("R {src_shown} -> {dst_shown}"));
+                        diffs.push(edit::unified_diff(dst_shown, before, after, 3, 120));
+                    }
+                    PlannedOp::Delete { shown, before, .. } => {
+                        summary_lines.push(format!("D {shown}"));
+                        diffs.push(edit::unified_diff(shown, before, "", 3, 120));
+                    }
+                }
+            }
+
+            if dry_run {
+                let mut preview = format!(
+                    "Dry run OK ({} file(s)):\n{}",
+                    summary_lines.len(),
+                    summary_lines.join("\n")
+                );
+                let combined_diff = diffs.join("\n");
+                if !combined_diff.trim().is_empty() {
+                    preview.push_str("\n\n");
+                    preview.push_str(&clip(&combined_diff, 4_000));
+                }
+                return Ok::<_, String>((preview, None));
+            }
+
+            // Stage 2: Commit all validated operations with checkpoints & read_tracker updates.
+            for p in planned {
+                match p {
+                    PlannedOp::Write {
+                        root,
+                        path,
+                        shown,
+                        after,
+                        is_new,
+                        ..
+                    } => {
+                        if let Some(c) = &ckpt {
+                            c.record_before_write(&path);
+                        }
+                        write_file_contained(&root, &path, after.as_bytes(), true)
+                            .map_err(|e| format!("Error writing `{shown}`: {e}"))?;
+                        if is_new {
+                            tracker.record_write(&path, after.as_bytes());
+                        } else {
+                            tracker.record(&path, after.as_bytes());
+                        }
+                    }
+                    PlannedOp::Move {
+                        src_path,
+                        src_shown,
+                        dst_root,
+                        dst_path,
+                        dst_shown,
+                        after,
+                        ..
+                    } => {
+                        if let Some(c) = &ckpt {
+                            c.record_before_write(&src_path);
+                            c.record_before_write(&dst_path);
+                        }
+                        write_file_contained(&dst_root, &dst_path, after.as_bytes(), true)
+                            .map_err(|e| format!("Error writing `{dst_shown}`: {e}"))?;
+                        if src_path != dst_path {
+                            std::fs::remove_file(&src_path).map_err(|e| {
+                                format!("Error removing moved source `{src_shown}`: {e}")
+                            })?;
+                            tracker.remove(&src_path);
+                        }
+                        tracker.record(&dst_path, after.as_bytes());
+                    }
+                    PlannedOp::Delete { path, shown, .. } => {
+                        if let Some(c) = &ckpt {
+                            c.record_before_write(&path);
+                        }
+                        std::fs::remove_file(&path)
+                            .map_err(|e| format!("Error deleting `{shown}`: {e}"))?;
+                        tracker.remove(&path);
+                    }
+                }
+            }
+
+            let msg = format!(
+                "Applied patch to {} file(s):\n{}",
+                summary_lines.len(),
+                summary_lines.join("\n")
+            );
+            let combined_diff = diffs.join("\n");
+            Ok((
+                msg,
+                (!combined_diff.trim().is_empty()).then_some(combined_diff),
+            ))
+        })
+        .await
+        .map_err(|e| format!("apply_patch task failed: {e}"))??;
+
+        let (msg, diff_opt) = outcome;
+        if let Some(diff) = diff_opt {
+            Ok(crate::attachments::encode_tool_with_display(&msg, &diff))
+        } else {
+            Ok(msg)
+        }
     }
 
     async fn edit(&self, args: &Value) -> Result<String, String> {

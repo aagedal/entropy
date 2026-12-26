@@ -3050,6 +3050,8 @@ mod tests {
             max_duration_secs: None,
             lsp: None,
             capabilities: Default::default(),
+            swarm_enabled: false,
+            board: None,
         };
         tools.push(crate::engine::SubagentHandler::tool_definition(&sub));
 

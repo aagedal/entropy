@@ -203,6 +203,12 @@ impl AppState {
         if !self.config.model_pricing.is_empty() {
             to_save.model_pricing = self.config.model_pricing.clone();
         }
+        if !self.config.toolset.is_empty() {
+            to_save.toolset = self.config.toolset.clone();
+        }
+        if !self.config.model_tools.is_empty() {
+            to_save.model_tools = self.config.model_tools.clone();
+        }
         if self.config.macos_option_shortcuts.is_some() {
             to_save.macos_option_shortcuts = self.config.macos_option_shortcuts;
         }
@@ -703,7 +709,8 @@ impl AppState {
         )
         .with_compaction_config(&self.config.compaction);
 
-        let minimal = self.minimal_context && self.capabilities.bash && self.capabilities.edits;
+        let effective_ts = self.effective_toolset();
+        let minimal = effective_ts.is_bash_only() && self.capabilities.bash && self.capabilities.edits;
         let mut prompt_cfg = entropy::PromptConfig::local(
             &self.project_name,
             self.workspace_root.clone(),
@@ -720,7 +727,7 @@ impl AppState {
         }
         prompt_cfg.edits = self.capabilities.edits;
         prompt_cfg.commands = self.capabilities.bash;
-        prompt_cfg.subagents = self.capabilities.subagents && !minimal;
+        prompt_cfg.subagents = self.capabilities.subagents && effective_ts.subagent && !minimal;
         prompt_cfg.trust_project_prompts = self.is_workspace_trusted();
         prompt_cfg.path_rules = self.config.permissions.path_boundary_rules();
         prompt_cfg.skills = if minimal || !self.config.auto_load_skills_enabled() {
@@ -732,6 +739,7 @@ impl AppState {
         prompt_cfg.model =
             (!self.connection.model.is_empty()).then(|| self.connection.model.clone());
         prompt_cfg.minimal_context = minimal;
+        prompt_cfg.toolset = Some(effective_ts);
         prompt_cfg.idle_background_secs = self
             .config
             .effective_idle_background_timeout_for_mode(minimal)
@@ -768,8 +776,10 @@ impl AppState {
                     ws = ws
                         .with_edit_mode(self.config.edit_mode.unwrap_or_default())
                         .with_max_bash_timeout(self.config.effective_max_bash_timeout_secs())
+                        .with_toolset(effective_ts)
                         .with_bash_only(minimal);
                     if !minimal
+                        && effective_ts.lsp
                         && self.capabilities.bash
                         && !self.sandbox.is_enabled()
                         && let Some(lsp) = &self.lsp_manager
@@ -781,8 +791,13 @@ impl AppState {
                 .unwrap_or_default();
         let mut mcp_tool_count = 0usize;
         if !minimal {
-            tool_defs.push(entropy::engine::tasks_tool_definition());
-            if self.capabilities.subagents {
+            if effective_ts.tasks {
+                tool_defs.push(entropy::engine::tasks_tool_definition());
+            }
+            if effective_ts.ask_user {
+                tool_defs.push(entropy::ask_user_tool_definition());
+            }
+            if self.capabilities.subagents && effective_ts.subagent {
                 let sub = DefaultSubagentHandler {
                     project_name: self.project_name.clone(),
                     folders,
@@ -807,29 +822,62 @@ impl AppState {
                         direct_secrets: Vec::new(),
                         max_depth: self.config.subagent.max_depth.unwrap_or(1),
                     },
+                    swarm_enabled: effective_ts.swarm,
+                    board: effective_ts.board.then(|| self.sessions.swarm_board()),
                 };
                 tool_defs.push(sub.tool_definition());
             }
-            if self.config.web_fetch == Some(true) && self.sandbox.allows_network() {
+            if effective_ts.git_read {
+                tool_defs.extend(
+                    entropy::GitReadProvider::new(
+                        self.workspace_root.clone(),
+                        self.config.permissions.path_boundary_rules(),
+                    )
+                    .definitions(),
+                );
+            }
+            if effective_ts.memory {
+                tool_defs.extend(
+                    entropy::MemoryToolProvider::new(
+                        self.workspace_root.clone(),
+                        self.config.permissions.path_boundary_rules(),
+                        self.capabilities.edits,
+                    )
+                    .definitions(),
+                );
+            }
+            if effective_ts.board {
+                tool_defs.extend(
+                    entropy::BoardToolProvider::new(
+                        self.sessions.swarm_board(),
+                        self.chat.id.clone(),
+                        "coordinator",
+                    )
+                    .definitions(),
+                );
+            }
+            if effective_ts.web_fetch && self.sandbox.allows_network() {
                 let cap = entropy::inline_output_cap(budget.context_window)
                     .min(DEFAULT_WEB_FETCH_MAX_CHARS);
                 tool_defs.extend(WebFetchProvider::new(cap).definitions());
             }
-            if self.config.web_search.is_enabled() && self.sandbox.allows_network() {
+            if effective_ts.web_search && self.sandbox.allows_network() {
                 let cap = entropy::inline_output_cap(budget.context_window)
                     .min(DEFAULT_WEB_SEARCH_MAX_CHARS);
                 tool_defs.extend(
                     WebSearchProvider::from_config(&self.config.web_search, cap).definitions(),
                 );
             }
-            if !self.config.tools.is_empty()
+            if effective_ts.custom
+                && !self.config.tools.is_empty()
                 && let Some(runner) = shell_runner
             {
                 tool_defs.extend(
                     CustomToolRegistry::new(self.config.tools.clone(), runner).definitions(),
                 );
             }
-            let allow_mcp = (self.capabilities.edits || self.capabilities.bash)
+            let allow_mcp = effective_ts.mcp
+                && (self.capabilities.edits || self.capabilities.bash)
                 && self.sandbox.allows_network();
             if allow_mcp && let Some(mcp) = &self.mcp_manager {
                 let defs = mcp.definitions();
@@ -2313,6 +2361,7 @@ impl AppState {
                         } else {
                             self.config.web_search.enabled = Some(true);
                         }
+                        self.toolset.web_search = true;
                         let prov = self.config.web_search.effective_provider();
                         if prov == entropy::WebSearchProviderKind::DuckDuckGo {
                             self.push_notice(
@@ -2331,6 +2380,7 @@ impl AppState {
                     }
                     "off" | "disable" => {
                         self.config.web_search.enabled = Some(false);
+                        self.toolset.web_search = false;
                         self.push_notice(
                             "Web search disabled (0 tool schema tokens).",
                             false,
@@ -3009,39 +3059,54 @@ impl AppState {
             "tools" => {
                 let arg = rest.trim();
                 if arg.is_empty() {
-                    self.expand_tools = !self.expand_tools;
-                    self.transcript_selection = None;
-                    self.push_notice(
-                        if self.expand_tools {
-                            format!(
-                                "Tool output cards: expanded (visibility: {}). Use `/tools all|errors|none|zen` to filter.",
-                                self.tool_visibility.label()
-                            )
-                        } else {
-                            format!(
-                                "Tool output cards: compact (visibility: {}). Use `/tools all|errors|none|zen` to filter.",
-                                self.tool_visibility.label()
-                            )
-                        },
-                        false,
-                    );
-                } else if let Some(vis) = super::ToolVisibility::parse(arg) {
+                    self.open_tools_overlay();
+                    return CommandAction::None;
+                }
+                if let Some(vis) = super::ToolVisibility::parse(arg) {
                     self.tool_visibility = vis;
                     self.transcript_selection = None;
                     self.set_toast(format!("Tool visibility: {}", vis.label()));
-                } else if let Some(call_id) = arg.strip_prefix("expand ").map(str::trim).filter(|s| !s.is_empty()) {
+                    return CommandAction::None;
+                }
+                if arg.eq_ignore_ascii_case("compact") || arg.eq_ignore_ascii_case("expand") {
+                    self.expand_tools = arg.eq_ignore_ascii_case("expand");
+                    self.transcript_selection = None;
+                    self.set_toast(if self.expand_tools {
+                        "Tool output cards: expanded"
+                    } else {
+                        "Tool output cards: compact"
+                    });
+                    return CommandAction::None;
+                }
+                if let Some(call_id) = arg
+                    .strip_prefix("expand ")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     let expanded = self.toggle_tool_call_expanded(call_id);
                     self.set_toast(if expanded {
                         format!("Expanded tool `{call_id}`.")
                     } else {
                         format!("Collapsed tool `{call_id}`.")
                     });
-                } else {
-                    self.push_notice(
-                        "Usage: `/tools [all | errors | none | zen | expand <call_id>]` (no arg toggles compact/expanded).",
-                        true,
-                    );
+                    return CommandAction::None;
                 }
+                let preset_arg = arg.strip_prefix("preset ").map(str::trim).unwrap_or(arg);
+                if let Some(preset) = entropy::ToolPreset::parse(preset_arg) {
+                    let reconnect = self.apply_toolset_with_confirm(
+                        entropy::ToolSet::from_preset(preset),
+                        super::ToolSaveTarget::SessionOnly,
+                    );
+                    return if reconnect {
+                        CommandAction::McpReconnect
+                    } else {
+                        CommandAction::None
+                    };
+                }
+                self.push_notice(
+                    "Usage: `/tools` (open tools & presets overlay), `/tools <default|lean|minimal|read-only|chat-only|all-tools>`, or `/tools <all|errors|none|zen|compact|expand [id]>`.",
+                    true,
+                );
                 CommandAction::None
             }
             "fold" => {

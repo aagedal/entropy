@@ -875,6 +875,8 @@ pub struct PromptConfig {
     /// Minimal context (bash-only) mode: uses an ultra-lean bash-only prompt and omits the
     /// `<available_skills>` index to minimize Step-0 token overhead.
     pub minimal_context: bool,
+    /// Optional active [`crate::tools::ToolSet`] so system prompt hints only reference enabled tools.
+    pub toolset: Option<crate::tools::ToolSet>,
     /// Configured silent-output auto-background timeout in seconds (`None` when disabled).
     /// Used in minimal mode so the system prompt reports the active runtime behavior accurately.
     pub idle_background_secs: Option<u64>,
@@ -917,6 +919,7 @@ impl PromptConfig {
             goal: None,
             model: None,
             minimal_context: false,
+            toolset: None,
             idle_background_secs: Some(crate::tools::HEADLESS_IDLE_BACKGROUND_SECS),
             foreground_background_secs: None,
             resource_meter: true,
@@ -982,12 +985,15 @@ impl PromptBreakdown {
 /// can report exact per-category token counts with zero double-counting.
 pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
     let mut out = PromptBreakdown::default();
+    let effective_minimal = cfg.minimal_context || cfg.toolset.is_some_and(|t| t.is_bash_only());
+    let chat_only = !effective_minimal && cfg.toolset.is_some_and(|t| t.is_empty());
+    let tasks_active = !effective_minimal && !chat_only && cfg.toolset.is_none_or(|t| t.tasks);
     let goal_section = cfg
         .goal
         .as_deref()
         .map(str::trim)
         .filter(|g| !g.is_empty())
-        .map(|g| format_goal_section(g, !cfg.minimal_context))
+        .map(|g| format_goal_section(g, tasks_active))
         .unwrap_or_default();
 
     // Pi-style full system prompt override if explicitly trusted and defined by the project.
@@ -1018,7 +1024,7 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
         }
     }
 
-    let mut prompt = if cfg.minimal_context {
+    let mut prompt = if effective_minimal {
         let mut hints = String::from("Oversized outputs offload to a temp file path");
         match (cfg.idle_background_secs, cfg.foreground_background_secs) {
             (Some(idle), Some(fg)) => hints.push_str(&format!(
@@ -1040,6 +1046,14 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
             "You are Entropy, a coding agent working on \"{name}\" in minimal context (bash-only) mode. \
              Use `bash` to inspect, search, edit, and verify files directly. Combine related shell operations when practical, make focused changes, and verify edge cases. \
              {hints} Keep replies concise.\n\n\
+             Main folder: {main}\n",
+            name = cfg.project_name,
+            main = cfg.display_main,
+        )
+    } else if chat_only {
+        format!(
+            "You are Entropy, a helpful coding assistant for \"{name}\" in chat-only mode (no tools enabled). \
+             Answer directly and concisely without attempting to call tools.\n\n\
              Main folder: {main}\n",
             name = cfg.project_name,
             main = cfg.display_main,
@@ -1075,34 +1089,46 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
         }
     }
 
-    if !cfg.minimal_context {
-        prompt.push('\n');
-        let mut caps: Vec<&str> = vec![
-            "batch independent tool calls in parallel",
-            "read multiple files via `read(paths: [...])`",
-        ];
-        if cfg.edits {
+    if !effective_minimal && !chat_only {
+        let ts = cfg.toolset.unwrap_or_default();
+        let mut caps: Vec<&str> = vec!["batch independent tool calls in parallel"];
+        if ts.read {
+            caps.push("read multiple files via `read(paths: [...])`");
+        }
+        if cfg.edits && ts.edit {
             caps.push("apply multiple hunks in one `edit` (`edits` array)");
         }
-        if cfg.commands {
+        if cfg.commands && ts.bash {
             caps.push("run scripts or edge-case checks via `bash`");
         }
-        if cfg.subagents {
+        if cfg.subagents && ts.subagent {
             caps.push("delegate broad read-only surveys to `subagent`");
         }
-        let last = caps.pop().unwrap();
-        prompt.push_str(&format!("You can {}, and {last}.\n", caps.join(", ")));
+        if caps.len() >= 2 {
+            prompt.push('\n');
+            let last = caps.pop().unwrap();
+            prompt.push_str(&format!("You can {}, and {last}.\n", caps.join(", ")));
+        } else if let Some(only) = caps.first() {
+            prompt.push('\n');
+            prompt.push_str(&format!("You can {only}.\n"));
+        }
     }
 
-    if !cfg.edits && !cfg.commands {
-        prompt.push_str("This session is read-only (Plan mode): file edits and shell commands are disabled; suggest changes instead.\n");
-    } else if !cfg.edits {
-        prompt.push_str("This project is read-only: suggest changes instead of editing files.\n");
+    let eff_edits = cfg.edits && cfg.toolset.is_none_or(|t| t.allows_edits());
+    let eff_commands = cfg.commands && cfg.toolset.is_none_or(|t| t.bash);
+    if !chat_only {
+        if !eff_edits && !eff_commands {
+            prompt.push_str("This session is read-only (Plan mode): file edits and shell commands are disabled; suggest changes instead.\n");
+        } else if !eff_edits && !effective_minimal {
+            prompt.push_str("This project is read-only: suggest changes instead of editing files.\n");
+        }
     }
 
-    if let Some(note) = &cfg.environment_note {
+    if chat_only {
+        // Chat-only mode has no tools, so omit shell/file environment boilerplate.
+    } else if let Some(note) = &cfg.environment_note {
         prompt.push_str(&format!("\n{note}\n"));
-    } else if cfg.minimal_context {
+    } else if effective_minimal {
         prompt.push_str(&format!(
             "\nEnvironment: {env}; catastrophic commands blocked.\n",
             env = cfg.environment,
@@ -1151,7 +1177,7 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
         &mut out.memory,
     );
 
-    if !cfg.minimal_context && !cfg.skills.is_empty() {
+    if !effective_minimal && !chat_only && !cfg.skills.is_empty() {
         let filtered: Vec<_>;
         let skills_slice: &[crate::skills::Skill] = if cfg.trust_project_prompts {
             &cfg.skills

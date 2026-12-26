@@ -183,6 +183,9 @@ pub struct ProfileConfig {
     /// Overrides top-level `minimal_context` when this profile is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimal_context: Option<bool>,
+    /// Optional per-profile toolset preset and per-tool overrides (`[profiles.<name>.toolset]`).
+    #[serde(default, skip_serializing_if = "crate::tools::ToolSetConfig::is_empty")]
+    pub toolset: crate::tools::ToolSetConfig,
 }
 
 impl ProfileConfig {
@@ -391,6 +394,7 @@ impl std::fmt::Debug for ProfileConfig {
             .field("extra_body", &self.extra_body)
             .field("header_keys", &self.headers.keys().collect::<Vec<_>>())
             .field("minimal_context", &self.minimal_context)
+            .field("toolset", &self.toolset)
             .finish()
     }
 }
@@ -1049,6 +1053,12 @@ pub struct EntropyConfig {
     /// Security-sensitive in project `.entropy/config.toml` (requires workspace trust).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimal_context: Option<bool>,
+    /// Optional default toolset preset and per-tool enable/disable overrides (`[toolset]`).
+    #[serde(default, skip_serializing_if = "crate::tools::ToolSetConfig::is_empty")]
+    pub toolset: crate::tools::ToolSetConfig,
+    /// Optional per-model toolset overrides (`[model_tools."<model>"]`), matched case-insensitively.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_tools: BTreeMap<String, crate::tools::ToolSetConfig>,
     /// Append a compact one-line `[ctx: ...]` resource meter to the final tool result of each step
     /// (`true` by default; zero KV-cache penalty because prior messages are never mutated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1274,6 +1284,8 @@ impl std::fmt::Debug for EntropyConfig {
             top_p,
             persistent_shell,
             minimal_context,
+            toolset,
+            model_tools,
             resource_meter,
             max_bash_timeout_secs,
             idle_background_secs,
@@ -1334,6 +1346,8 @@ impl std::fmt::Debug for EntropyConfig {
             .field("top_p", top_p)
             .field("persistent_shell", persistent_shell)
             .field("minimal_context", minimal_context)
+            .field("toolset", toolset)
+            .field("model_tools", model_tools)
             .field("resource_meter", resource_meter)
             .field("max_bash_timeout_secs", max_bash_timeout_secs)
             .field("idle_background_secs", idle_background_secs)
@@ -1793,6 +1807,8 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "top_p",
     "persistent_shell",
     "minimal_context",
+    "toolset",
+    "model_tools",
     "resource_meter",
     "max_bash_timeout_secs",
     "idle_background_secs",
@@ -1849,6 +1865,25 @@ fn validate_config_warnings(
                     "Unknown config key `{key}` in {source_label} (ignored)."
                 ));
             }
+        }
+    }
+    for bad in cfg.toolset.unknown_tool_names() {
+        warnings.push(format!(
+            "Unknown tool `{bad}` in `[toolset]` in {source_label} (ignored)."
+        ));
+    }
+    for (model_name, ts) in &cfg.model_tools {
+        for bad in ts.unknown_tool_names() {
+            warnings.push(format!(
+                "Unknown tool `{bad}` in `[model_tools.\"{model_name}\"]` in {source_label} (ignored)."
+            ));
+        }
+    }
+    for (prof_name, prof) in &cfg.profiles {
+        for bad in prof.toolset.unknown_tool_names() {
+            warnings.push(format!(
+                "Unknown tool `{bad}` in `[profiles.{prof_name}.toolset]` in {source_label} (ignored)."
+            ));
         }
     }
     if let Some(raw) = cfg.approvals.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -2075,6 +2110,24 @@ impl EntropyConfig {
             }
             Some(false) => safe.minimal_context = Some(false),
             None => {}
+        }
+        if !self.toolset.is_empty() {
+            if self.toolset.has_sensitive_project_settings() {
+                sensitive.push(
+                    "[toolset] (enables minimal bash-only mode or network/external tools)".into(),
+                );
+            } else {
+                safe.toolset = self.toolset.clone();
+            }
+        }
+        for (model_name, ts) in &self.model_tools {
+            if ts.has_sensitive_project_settings() {
+                sensitive.push(format!(
+                    "[model_tools.\"{model_name}\"] (enables minimal mode or network/external tools)"
+                ));
+            } else if !ts.is_empty() {
+                safe.model_tools.insert(model_name.clone(), ts.clone());
+            }
         }
         // `resource_meter` only formats an append-only status line on tool results.
         safe.resource_meter = self.resource_meter;
@@ -2856,6 +2909,12 @@ impl EntropyConfig {
         for (model, pricing) in other.model_pricing {
             self.model_pricing.insert(model, pricing);
         }
+        if !other.toolset.is_empty() {
+            self.toolset = other.toolset;
+        }
+        for (model, ts) in other.model_tools {
+            self.model_tools.insert(model, ts);
+        }
         if other.macos_option_shortcuts.is_some() {
             self.macos_option_shortcuts = other.macos_option_shortcuts;
         }
@@ -3062,12 +3121,93 @@ impl EntropyConfig {
     /// `self.minimal_context` and never falls back to `self.profile`, preventing unrelated default
     /// profile settings from bleeding into non-profile connections.
     pub fn effective_minimal_context_for_active_profile(&self, active_profile: Option<&str>) -> bool {
-        let from_profile = active_profile
+        let profile = active_profile
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|name| self.profiles.get(name));
+        if let Some(p) = profile {
+            if !p.toolset.is_empty() {
+                return p.toolset.resolve_over(crate::tools::ToolSet::default()).is_bash_only();
+            }
+            if let Some(mc) = p.minimal_context {
+                return mc;
+            }
+        }
+        if !self.toolset.is_empty() {
+            return self
+                .toolset
+                .resolve_over(crate::tools::ToolSet::default())
+                .is_bash_only();
+        }
+        self.minimal_context == Some(true)
+    }
+
+    /// Looks up a saved per-model toolset override in `[model_tools."<model>"]` (case-insensitive).
+    pub fn lookup_model_toolset(&self, model: &str) -> Option<&crate::tools::ToolSetConfig> {
+        let needle = model.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.model_tools.get(needle).or_else(|| {
+            self.model_tools
+                .iter()
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case(needle))
+                .map(|(_, v)| v)
+        })
+    }
+
+    /// Resolves the effective [`crate::tools::ToolSet`] for the given active profile and model.
+    ///
+    /// Precedence (highest wins):
+    /// 1. Per-model `[model_tools."<model>"]`
+    /// 2. Active profile `[profiles.<name>.toolset]` (or legacy `profile.minimal_context`)
+    /// 3. Top-level `[toolset]`
+    /// 4. Legacy top-level flags (`minimal_context`, `ask_user`, `web_fetch`, `web_search`)
+    /// 5. [`crate::tools::ToolPreset::Default`]
+    pub fn effective_toolset(
+        &self,
+        active_profile: Option<&str>,
+        active_model: Option<&str>,
+    ) -> crate::tools::ToolSet {
+        let mut set = crate::tools::ToolSet::default();
+        if self.ask_user == Some(false) {
+            set.ask_user = false;
+        }
+        if self.web_fetch == Some(true) {
+            set.web_fetch = true;
+        }
+        if self.web_search.is_enabled() {
+            set.web_search = true;
+        }
+        if self.minimal_context == Some(true) {
+            set = crate::tools::ToolSet::from_preset(crate::tools::ToolPreset::Minimal);
+        }
+        if !self.toolset.is_empty() {
+            set = self.toolset.resolve_over(set);
+        }
+        if let Some(prof) = active_profile
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .and_then(|name| self.profiles.get(name))
-            .and_then(|p| p.minimal_context);
-        from_profile.or(self.minimal_context) == Some(true)
+        {
+            if let Some(mc) = prof.minimal_context {
+                if mc {
+                    set = crate::tools::ToolSet::from_preset(crate::tools::ToolPreset::Minimal);
+                } else if set.is_bash_only() {
+                    set = crate::tools::ToolSet::default();
+                }
+            }
+            if !prof.toolset.is_empty() {
+                set = prof.toolset.resolve_over(set);
+            }
+        }
+        if let Some(model) = active_model.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(model_ts) = self.lookup_model_toolset(model)
+            && !model_ts.is_empty()
+        {
+            set = model_ts.resolve_over(set);
+        }
+        set
     }
 
     /// Effective `bash` tool timeout cap in seconds (`600` default, clamped `1..=3600`).
@@ -5658,5 +5798,78 @@ worktree_setup_timeout_secs = 90
             "expected sensitive description for worktree_setup_command: {:?}",
             split.sensitive_items
         );
+    }
+
+    #[test]
+    fn toolset_config_precedence_per_model_and_workspace_trust_gating() {
+        let cfg: EntropyConfig = toml::from_str(
+            r#"
+[toolset]
+preset = "default"
+disabled = ["tasks"]
+
+[profiles.frontier.toolset]
+preset = "lean"
+enabled = ["subagent"]
+
+[model_tools."qwen4-35b-a3b"]
+preset = "minimal"
+
+[model_tools."qwen3.5-9b"]
+preset = "default"
+"#,
+        )
+        .unwrap();
+
+        // Top-level default minus tasks
+        let top = cfg.effective_toolset(None, Some("unknown-model"));
+        assert!(top.read && top.glob && top.grep && top.edit && top.bash);
+        assert!(!top.tasks);
+
+        // Active profile overrides top-level
+        let prof = cfg.effective_toolset(Some("frontier"), Some("unknown-model"));
+        assert!(prof.read && prof.write && prof.edit && prof.bash && prof.subagent);
+        assert!(!prof.glob && !prof.grep && !prof.tasks);
+
+        // Per-model override wins over active profile (case-insensitive)
+        let large = cfg.effective_toolset(Some("frontier"), Some("Qwen4-35B-A3B"));
+        assert!(large.is_bash_only());
+
+        let small = cfg.effective_toolset(Some("frontier"), Some("qwen3.5-9b"));
+        assert_eq!(
+            small,
+            crate::tools::ToolSet::from_preset(crate::tools::ToolPreset::Default)
+        );
+
+        // Workspace trust: restrictive project presets (lean / read-only) are safe; minimal / web_search are sensitive
+        let safe_proj: EntropyConfig = toml::from_str(
+            r#"
+[toolset]
+preset = "lean"
+
+[model_tools."small-local"]
+preset = "read-only"
+"#,
+        )
+        .unwrap();
+        let safe_split = safe_proj.split_safe_and_sensitive();
+        assert_eq!(safe_split.safe.toolset.preset, Some(crate::tools::ToolPreset::Lean));
+        assert!(safe_split.safe.model_tools.contains_key("small-local"));
+        assert!(safe_split.sensitive_items.is_empty());
+
+        let sens_proj: EntropyConfig = toml::from_str(
+            r#"
+[toolset]
+preset = "minimal"
+
+[model_tools."m1"]
+enabled = ["web_search"]
+"#,
+        )
+        .unwrap();
+        let sens_split = sens_proj.split_safe_and_sensitive();
+        assert!(sens_split.safe.toolset.is_empty());
+        assert!(!sens_split.safe.model_tools.contains_key("m1"));
+        assert!(sens_split.sensitive_items.len() >= 2);
     }
 }

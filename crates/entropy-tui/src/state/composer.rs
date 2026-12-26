@@ -1067,7 +1067,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("sandbox", "<mode>", "Set OS shell sandbox: workspace | workspace-net | off", true),
     ("attach", "<path>", "Attach a PNG/JPEG/WebP/GIF image to next message", true),
     ("detach", "", "Clear pending image attachments", false),
-    ("tools", "[all|errors|none|zen]", "Toggle expanded tool output or set visibility mode (Ctrl+E)", false),
+    ("tools", "[preset|all|errors|none|zen]", "Open tools & presets overlay, switch preset, or filter tool cards", false),
     ("sidebar", "[show|hide]", "Toggle docked right-hand Sub-agents / Commands sidebars (F7)", false),
     ("fold", "[all|none|N]", "Fold or expand completed multi-step turns", false),
     ("stash", "[pop]", "Stash or restore the current composer draft", false),
@@ -1586,21 +1586,27 @@ impl AppState {
                         .collect();
                 }
                 "tools" => {
-                    const TOOLS_OPTS: &[(&str, &str)] = &[
-                        ("all", "Show all tool calls in transcript"),
-                        ("errors", "Hide successful tool calls; show only failures"),
-                        ("none", "Hide all completed tool cards"),
-                        ("zen", "Zen mode: hide tool cards and thinking blocks"),
+                    const TOOLS_OPTS: &[(&str, &str, &str)] = &[
+                        ("default", "Preset", "Balanced core + workflow tools (works well with small local models)"),
+                        ("lean", "Preset", "Core 4 primitives (read, write, edit, bash) for low token overhead"),
+                        ("minimal", "Preset", "Bash-only mode for maximum context efficiency"),
+                        ("read-only", "Preset", "Read-only inspection and search (no edits or shell execution)"),
+                        ("chat-only", "Preset", "No tools enabled (0 schema tokens; pure chat and Q&A)"),
+                        ("all-tools", "Preset", "Every built-in, swarm, memory, git & web tool enabled"),
+                        ("all", "View", "Show all tool calls in transcript"),
+                        ("errors", "View", "Hide successful tool calls; show only failures"),
+                        ("none", "View", "Hide all completed tool cards"),
+                        ("zen", "View", "Zen mode: hide tool cards and thinking blocks"),
                     ];
                     return TOOLS_OPTS
                         .iter()
-                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
-                        .map(|(opt, desc)| SlashSuggestion {
+                        .filter(|(opt, _, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, badge, desc)| SlashSuggestion {
                             insert: format!("/tools {opt}"),
                             label: format!("/tools {opt}"),
                             arg_hint: String::new(),
                             description: (*desc).to_string(),
-                            badge: Some("View".into()),
+                            badge: Some((*badge).to_string()),
                             needs_more_input: false,
                         })
                         .collect();

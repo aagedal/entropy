@@ -5010,3 +5010,72 @@ fn stats_overlay_renders_overview_model_list_detail_and_cost_prompt() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn tools_overlay_renders_presets_checkboxes_and_live_token_budget() {
+    let root = std::env::temp_dir().join(format!("entropy-ui-tools-overlay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new("ptools");
+    let mut conn = Connection::pending(&crate::connect::ConnectionSpec::default());
+    conn.model = "qwen3.5-9b".into();
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+
+    state.open_tools_overlay();
+    let mut term = Terminal::new(TestBackend::new(112, 32)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let screen = render_buf_text(term.backend().buffer());
+    assert!(
+        screen.contains("Tools & Presets")
+            && screen.contains("[1] Default")
+            && screen.contains("[2] Lean")
+            && screen.contains("[3] Minimal")
+            && screen.contains("[4] Read-Only")
+            && screen.contains("[5] Chat Only")
+            && screen.contains("[6] All Tools")
+            && screen.contains("Core")
+            && screen.contains("Workflow")
+            && screen.contains("Optional & External")
+            && screen.contains("[x] read")
+            && screen.contains("qwen3.5-9b")
+            && screen.contains("Space toggle")
+            && screen.contains("m model")
+            && screen.contains("s global"),
+        "unexpected /tools overlay render:\n{screen}"
+    );
+    assert!(
+        !screen.to_ascii_lowercase().contains("localix")
+            && !screen.contains("Pi-style"),
+        "preset names must remain Entropy-native:\n{screen}"
+    );
+
+    // Web tools sandbox warning overlay renders clearly for both Off and Offline sandboxes.
+    state.sandbox = entropy::SandboxMode::Off;
+    state.apply_toolset_with_confirm(
+        entropy::ToolSet::from_preset(entropy::ToolPreset::All),
+        crate::state::ToolSaveTarget::SessionOnly,
+    );
+    term.draw(|f| draw(f, &state)).unwrap();
+    let web_warn = render_buf_text(term.backend().buffer());
+    assert!(
+        web_warn.contains("Web Tools Security & Sandbox Notice")
+            && web_warn.contains("workspace-net")
+            && web_warn.contains("prompt-injection"),
+        "expected WebToolsConfirm modal:\n{web_warn}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

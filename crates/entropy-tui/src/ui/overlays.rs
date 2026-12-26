@@ -74,6 +74,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         | Overlay::Status { .. }
         | Overlay::Context { .. }
         | Overlay::Stats { .. }
+        | Overlay::Tools { .. }
         | Overlay::Skills { detail_scroll: Some(_), .. } => centered_rect(88, 82, area),
         Overlay::Providers {
             endpoint_editor: Some(_),
@@ -1277,6 +1278,16 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .border_style(Style::default().fg(c_warn()))
                 .style(surface_style());
             render_scrollable_modal_lines(frame, popup, state, block, lines);
+        }
+        Overlay::Tools { draft, selected } => {
+            draw_tools_overlay(frame, popup, state, *draft, *selected);
+        }
+        Overlay::WebToolsConfirm {
+            pending_toolset,
+            offline_sandbox,
+            ..
+        } => {
+            draw_web_tools_confirm_overlay(frame, popup, state, *pending_toolset, *offline_sandbox);
         }
         Overlay::MinimalConfirm => {
             let bullet = |label: &'static str, body: &'static str, color: Color| -> Line<'static> {
@@ -3953,6 +3964,393 @@ fn draw_diff_overlay(
     }
 }
 
+fn draw_tools_overlay(
+    frame: &mut Frame,
+    popup: Rect,
+    state: &AppState,
+    draft: entropy::ToolSet,
+    selected: usize,
+) {
+    use entropy::{ToolCategory, ToolId, ToolPreset};
+
+    let edit_mode = state.config.edit_mode.unwrap_or_default();
+    let lsp_available = state.lsp_manager.is_some();
+    let est_tokens = draft.estimated_schema_tokens(edit_mode, lsp_available);
+    let enabled_count = draft.enabled_count();
+    let total_count = ToolId::ALL.len();
+    let preset_label = draft.preset_label();
+    let active_model = (!state.connection.model.trim().is_empty())
+        .then_some(state.connection.model.trim());
+    let active_profile = state
+        .connection
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_profile_save = active_profile
+        .is_some_and(|p| state.config.profiles.contains_key(p));
+
+    let title = format!(
+        " Tools & Presets — {preset_label} ({enabled_count}/{total_count} · ~{est_tokens} tok) "
+    );
+    let bottom_hint = if popup.width >= 104 {
+        if has_profile_save {
+            " Space toggle · 1-6/Tab preset · Enter apply · m save model · p save profile · s save global · Esc close "
+        } else {
+            " Space toggle · 1-6/Tab preset · Enter apply · m save model · s save global · Esc close "
+        }
+    } else if popup.width >= 76 {
+        " Space toggle · 1-6 preset · Enter apply · m model · s global · Esc close "
+    } else {
+        " Space · 1-6 · Enter · m/s · Esc "
+    };
+
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(bottom_hint, Style::default().fg(c_muted())))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_border_focus()))
+        .style(surface_style());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(4), Constraint::Min(1)])
+        .split(inner);
+
+    // Header Row 0: Preset bar
+    let matched = draft.matching_preset();
+    let mut preset_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    for (idx, preset) in ToolPreset::ALL.iter().enumerate() {
+        if idx > 0 {
+            preset_spans.push(Span::raw(" "));
+        }
+        let is_active = matched == Some(*preset);
+        let style = if is_active {
+            if c_sel_bg() == Color::Reset {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(c_user_fg())
+                    .bg(c_sel_bg())
+                    .add_modifier(Modifier::BOLD)
+            }
+        } else {
+            Style::default().fg(c_muted())
+        };
+        preset_spans.push(Span::styled(
+            format!(" [{}] {} ", idx + 1, preset.label()),
+            style,
+        ));
+    }
+    if matched.is_none() {
+        preset_spans.push(Span::raw(" "));
+        preset_spans.push(Span::styled(
+            " Custom ",
+            Style::default()
+                .fg(c_accent_alt())
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    // Header Row 1: Preset description + saved scope badge
+    let desc_text = matched
+        .map(ToolPreset::description)
+        .unwrap_or("Custom tool selection (press 1-6 or Tab to jump to a preset)");
+    let mut desc_spans: Vec<Span<'static>> = vec![
+        Span::raw("  "),
+        Span::styled(desc_text, Style::default().fg(c_surface_fg())),
+    ];
+    if let Some(m) = active_model {
+        let has_saved = state
+            .config
+            .lookup_model_toolset(m)
+            .is_some_and(|t| !t.is_empty());
+        let suffix = if has_saved {
+            format!("  · model `{}` (saved)", sanitize_terminal_text(m))
+        } else {
+            format!("  · model `{}`", sanitize_terminal_text(m))
+        };
+        desc_spans.push(Span::styled(
+            suffix,
+            Style::default().fg(if has_saved { c_ok() } else { c_muted() }),
+        ));
+    }
+
+    // Header Row 2: Pending delta / KV-cache note
+    let current_ts = state.effective_toolset();
+    let changed = draft != current_ts;
+    let status_line = if changed {
+        let note = if state.chat.messages.is_empty() {
+            "  Pending changes — press Enter to apply for this session, or m/s to save."
+        } else {
+            "  Pending changes — press Enter to apply (changing tools resets prompt/KV cache on next turn)."
+        };
+        Line::from(Span::styled(note, Style::default().fg(c_warn())))
+    } else if state.plan_mode {
+        Line::from(Span::styled(
+            "  Plan mode active (read-only). Applying edits/bash will switch back to Build mode.",
+            Style::default().fg(c_muted()),
+        ))
+    } else {
+        Line::from(Span::styled(
+            "  Space toggles a tool · 1-6 / Tab switches preset · m saves per model · s saves globally.",
+            Style::default().fg(c_muted()),
+        ))
+    };
+
+    let header_lines = vec![
+        Line::from(preset_spans),
+        Line::from(desc_spans),
+        status_line,
+        Line::from(Span::styled(
+            "─".repeat(chunks[0].width as usize),
+            Style::default().fg(c_border_subtle()),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(header_lines), chunks[0]);
+
+    // Body: Grouped tool list with non-selectable category headers
+    let bash_only = draft.is_bash_only();
+    let inner_w = chunks[1].width.saturating_sub(4) as usize;
+    let mut items: Vec<ListItem<'static>> = Vec::new();
+    let mut tool_row_indices: Vec<usize> = Vec::with_capacity(ToolId::ALL.len());
+
+    for cat in ToolCategory::ALL {
+        items.push(ListItem::new(Line::from(Span::styled(
+            format!("  {}", cat.label()),
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ))));
+        for id in ToolId::ALL.into_iter().filter(|id| id.category() == cat) {
+            tool_row_indices.push(items.len());
+            let enabled = draft.is_enabled(id);
+            let lock_reason: Option<&'static str> = match id {
+                ToolId::Write | ToolId::Edit | ToolId::ApplyPatch
+                    if !state.build_capabilities.edits =>
+                {
+                    Some("locked: --no-edits")
+                }
+                ToolId::Bash if !state.build_capabilities.bash => Some("locked: --no-bash"),
+                ToolId::Subagent | ToolId::Swarm if !state.build_capabilities.subagents => {
+                    Some("locked: --no-subagents")
+                }
+                ToolId::Swarm if !draft.subagent => Some("requires subagent"),
+                ToolId::WebFetch | ToolId::WebSearch if !state.sandbox.allows_network() => {
+                    Some("offline sandbox")
+                }
+                ToolId::Lsp if !lsp_available => Some("inactive"),
+                ToolId::Mcp if state.config.mcp.is_empty() => Some("none configured"),
+                ToolId::Custom if state.config.tools.is_empty() => Some("none configured"),
+                _ => None,
+            };
+            let is_hard_locked = matches!(
+                lock_reason,
+                Some("locked: --no-edits" | "locked: --no-bash" | "locked: --no-subagents")
+            );
+            let effective_on = enabled && !is_hard_locked;
+            let check = if effective_on { "[x]" } else { "[ ]" };
+            let check_col = if is_hard_locked {
+                c_muted()
+            } else if effective_on {
+                c_ok()
+            } else {
+                c_muted()
+            };
+            let name_style = if effective_on {
+                Style::default()
+                    .fg(c_surface_fg())
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(c_muted())
+            };
+            let tok_est = if effective_on && !(id == ToolId::Lsp && !lsp_available) {
+                id.estimated_schema_tokens(edit_mode, bash_only)
+            } else {
+                0
+            };
+            let tok_label = if tok_est > 0 {
+                format!("~{:>3} tok", tok_est)
+            } else if matches!(id, ToolId::Mcp | ToolId::Custom) && effective_on {
+                "   dyn  ".to_string()
+            } else {
+                "   0 tok".to_string()
+            };
+            let tok_col = if tok_est > 0 { c_accent_alt() } else { c_muted() };
+
+            let prefix_len = 2 + 4 + 12 + 9 + 2; // indent + check + name + tok + gaps
+            let note_str = lock_reason.map(|r| format!(" ({r})")).unwrap_or_default();
+            let avail_desc = inner_w.saturating_sub(prefix_len + note_str.len());
+            let desc = truncate_inline(id.summary(), avail_desc);
+
+            let mut spans = vec![
+                Span::raw("  "),
+                Span::styled(check, Style::default().fg(check_col)),
+                Span::raw(" "),
+                Span::styled(format!("{:<11}", id.as_str()), name_style),
+                Span::raw(" "),
+                Span::styled(tok_label, Style::default().fg(tok_col)),
+                Span::raw("  "),
+                Span::styled(
+                    desc,
+                    Style::default().fg(if effective_on { c_surface_fg() } else { c_muted() }),
+                ),
+            ];
+            if !note_str.is_empty() {
+                spans.push(Span::styled(
+                    note_str,
+                    Style::default().fg(if is_hard_locked { c_warn() } else { c_muted() }),
+                ));
+            }
+            items.push(ListItem::new(Line::from(spans)));
+        }
+    }
+
+    let sel_idx = selected.min(ToolId::ALL.len().saturating_sub(1));
+    let visual_row = tool_row_indices.get(sel_idx).copied().unwrap_or(1);
+    let list = List::new(items)
+        .highlight_style(list_highlight_style())
+        .highlight_symbol("▸ ")
+        .scroll_padding(chunks[1].height as usize / 3);
+    let mut list_state = ListState::default();
+    list_state.select(Some(visual_row));
+    frame.render_stateful_widget(list, chunks[1], &mut list_state);
+}
+
+fn draw_web_tools_confirm_overlay(
+    frame: &mut Frame,
+    popup: Rect,
+    state: &AppState,
+    pending: entropy::ToolSet,
+    offline_sandbox: bool,
+) {
+    let bullet = |label: &'static str, body: String, color: Color| -> Line<'static> {
+        Line::from(vec![
+            Span::styled("  • ", Style::default().fg(color)),
+            Span::styled(
+                label,
+                Style::default()
+                    .fg(c_surface_fg())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(body, Style::default().fg(c_surface_fg())),
+        ])
+    };
+    let mut enabled_web = Vec::new();
+    if pending.web_search {
+        enabled_web.push("web_search");
+    }
+    if pending.web_fetch {
+        enabled_web.push("web_fetch");
+    }
+    let web_list = enabled_web.join(" & ");
+
+    let (heading, lines, bottom_hint) = if offline_sandbox {
+        (
+            " Web Tools Blocked by Offline Sandbox ",
+            vec![
+                Line::from(Span::styled(
+                    format!("⚠ Enabling {web_list} while offline OS sandbox (`workspace`) is active"),
+                    Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+                )),
+                Line::default(),
+                bullet(
+                    "Current sandbox (`workspace`): ",
+                    "Blocks all outbound network access — web_search and web_fetch will stay inactive until network access is enabled.".into(),
+                    c_warn(),
+                ),
+                bullet(
+                    "Recommended (`workspace-net`): ",
+                    "Keeps filesystem writes confined to workspace + temp and blocks credentials, while permitting outbound web requests.".into(),
+                    c_ok(),
+                ),
+                bullet(
+                    "Prompt-injection caution: ",
+                    "Web content is untrusted external data wrapped in <untrusted_web_results> / <untrusted_web_content>; keep approvals enabled when combining web access with shell commands.".into(),
+                    c_accent(),
+                ),
+                Line::default(),
+                Line::from(vec![
+                    Span::styled("  [n] ", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
+                    Span::styled("Switch OS sandbox to `workspace-net` and enable web tools (Recommended)", Style::default().fg(c_surface_fg())),
+                ]),
+                Line::from(vec![
+                    Span::styled("  [k] ", Style::default().fg(c_warn()).add_modifier(Modifier::BOLD)),
+                    Span::styled("Keep offline sandbox (apply toolset, keep web tools blocked)", Style::default().fg(c_surface_fg())),
+                ]),
+                Line::from(vec![
+                    Span::styled("  [Esc] ", Style::default().fg(c_muted()).add_modifier(Modifier::BOLD)),
+                    Span::styled("Cancel and return to session", Style::default().fg(c_muted())),
+                ]),
+            ],
+            " n workspace-net + enable · k keep offline · Esc cancel ",
+        )
+    } else {
+        (
+            " Web Tools Security & Sandbox Notice ",
+            vec![
+                Line::from(Span::styled(
+                    format!("⚠ Enabling {web_list} without an active OS sandbox"),
+                    Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+                )),
+                Line::default(),
+                bullet(
+                    "Untrusted external input: ",
+                    "Search snippets and fetched pages may contain prompt-injection attempts. Entropy enforces SSRF IP blocking and untrusted-content tags, but OS sandboxing adds defense-in-depth.".into(),
+                    c_warn(),
+                ),
+                bullet(
+                    "Current sandbox (`off`): ",
+                    format!(
+                        "Shell commands run directly on the host (approvals: {}).",
+                        match state.effective_approvals() {
+                            entropy::ApprovalPolicy::Commands => "commands",
+                            entropy::ApprovalPolicy::Everything => "everything",
+                            entropy::ApprovalPolicy::Never => "never",
+                        }
+                    ),
+                    c_err(),
+                ),
+                bullet(
+                    "Recommended (`workspace-net`): ",
+                    "Confines filesystem writes to workspace + temp and isolates credentials while allowing outbound web search/fetch.".into(),
+                    c_ok(),
+                ),
+                Line::default(),
+                Line::from(vec![
+                    Span::styled("  [s] ", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
+                    Span::styled("Enable `workspace-net` OS sandbox + web tools (Recommended)", Style::default().fg(c_surface_fg())),
+                ]),
+                Line::from(vec![
+                    Span::styled("  [y] ", Style::default().fg(c_warn()).add_modifier(Modifier::BOLD)),
+                    Span::styled("Enable web tools without OS sandbox", Style::default().fg(c_surface_fg())),
+                ]),
+                Line::from(vec![
+                    Span::styled("  [Esc] ", Style::default().fg(c_muted()).add_modifier(Modifier::BOLD)),
+                    Span::styled("Cancel", Style::default().fg(c_muted())),
+                ]),
+            ],
+            " s enable + workspace-net · y enable without sandbox · Esc cancel ",
+        )
+    };
+
+    let block = Block::default()
+        .title(Span::styled(
+            heading,
+            Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(bottom_hint, Style::default().fg(c_muted())))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_warn()))
+        .style(surface_style());
+    render_scrollable_modal_lines(frame, popup, state, block, lines);
+}
+
 fn draw_status_overlay(
     frame: &mut Frame,
     popup: Rect,
@@ -4487,39 +4885,47 @@ fn draw_status_overlay(
             }
         }
         _ => {
+            let active_ts = state.effective_toolset();
             let minimal_active =
-                state.minimal_context && state.capabilities.bash && state.capabilities.edits;
+                active_ts.is_bash_only() && state.capabilities.bash && state.capabilities.edits;
             lines.push(section_hdr("Built-in Capabilities & Extensions"));
             let active_tools_str = if minimal_active {
                 "bash (minimal context mode)".to_string()
+            } else if active_ts.is_empty() {
+                "none (Chat Only — 0 schema tok)".to_string()
             } else {
-                let mut caps = vec!["read", "glob", "grep"];
-                if state.capabilities.edits {
-                    caps.extend(["write", "edit"]);
+                let mut caps: Vec<&str> = Vec::new();
+                if active_ts.read { caps.push("read"); }
+                if active_ts.glob { caps.push("glob"); }
+                if active_ts.grep { caps.push("grep"); }
+                if state.capabilities.edits && active_ts.write { caps.push("write"); }
+                if state.capabilities.edits && active_ts.edit { caps.push("edit"); }
+                if state.capabilities.edits && active_ts.apply_patch { caps.push("apply_patch"); }
+                if state.capabilities.bash && active_ts.bash { caps.push("bash"); }
+                if state.capabilities.subagents && active_ts.subagent { caps.push("subagent"); }
+                if state.capabilities.subagents && active_ts.subagent && active_ts.swarm { caps.push("swarm"); }
+                if active_ts.board { caps.push("board"); }
+                if active_ts.tasks { caps.push("tasks"); }
+                if active_ts.ask_user { caps.push("ask_user"); }
+                if active_ts.memory { caps.push("memory"); }
+                if active_ts.git_read { caps.push("git_read"); }
+                if active_ts.web_fetch && state.sandbox.allows_network() { caps.push("web_fetch"); }
+                if active_ts.web_search && state.sandbox.allows_network() { caps.push("web_search"); }
+                if caps.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    format!("{} ({})", caps.join(", "), active_ts.preset_label())
                 }
-                if state.capabilities.bash {
-                    caps.push("bash");
-                }
-                if state.capabilities.subagents {
-                    caps.push("subagent");
-                }
-                if state.config.web_fetch.unwrap_or(false) && state.sandbox.allows_network() {
-                    caps.push("web_fetch");
-                }
-                if state.config.web_search.is_enabled() && state.sandbox.allows_network() {
-                    caps.push("web_search");
-                }
-                caps.join(", ")
             };
             lines.push(kv_hint(
                 "Active tools",
                 active_tools_str,
                 c_surface_fg(),
-                "Shift+Tab (Plan/Build) · /minimal · --no-edits · --no-bash · --no-subagents",
+                "/tools · Shift+Tab (Plan/Build) · /minimal · --tools",
             ));
             let web_search_val = if minimal_active {
-                "disabled (minimal context mode)".into()
-            } else if !state.config.web_search.is_enabled() {
+                "disabled (Minimal preset)".into()
+            } else if !active_ts.web_search {
                 "off".into()
             } else if !state.sandbox.allows_network() {
                 format!("blocked by sandbox ({})", state.config.web_search.effective_provider().as_str())
@@ -4530,18 +4936,18 @@ fn draw_status_overlay(
                 "Web search",
                 web_search_val,
                 if !minimal_active
-                    && state.config.web_search.is_enabled()
+                    && active_ts.web_search
                     && state.sandbox.allows_network()
                 {
                     c_ok()
                 } else {
                     c_muted()
                 },
-                "/web-search on|off · config.toml: [web_search] ([e])",
+                "/tools · /web-search on|off · config.toml: [web_search] ([e])",
             ));
             let web_fetch_val = if minimal_active {
-                "disabled (minimal context mode)".into()
-            } else if !state.config.web_fetch.unwrap_or(false) {
+                "disabled (Minimal preset)".into()
+            } else if !active_ts.web_fetch {
                 "off".into()
             } else if !state.sandbox.allows_network() {
                 "blocked by offline sandbox".into()
@@ -4552,14 +4958,14 @@ fn draw_status_overlay(
                 "Web fetch",
                 web_fetch_val,
                 if !minimal_active
-                    && state.config.web_fetch.unwrap_or(false)
+                    && active_ts.web_fetch
                     && state.sandbox.allows_network()
                 {
                     c_ok()
                 } else {
                     c_muted()
                 },
-                "--web-fetch · config.toml: web_fetch = true ([e])",
+                "/tools · --web-fetch · config.toml: web_fetch = true ([e])",
             ));
             lines.push(kv_hint(
                 "Post-edit check",
