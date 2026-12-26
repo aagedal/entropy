@@ -3214,7 +3214,7 @@ impl AppState {
             }
             "mcp" => {
                 if rest.is_empty() {
-                    self.overlay = Some(Overlay::Mcp);
+                    self.open_mcp_overlay();
                     CommandAction::None
                 } else {
                     let (sub, arg) = match rest.split_once(char::is_whitespace) {

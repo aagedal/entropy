@@ -957,7 +957,7 @@ impl AppState {
                     return;
                 }
                 let timed_out = timed_out_statuses.is_some();
-                self.mcp_statuses = timed_out_statuses.unwrap_or_else(|| mgr.statuses().to_vec());
+                self.mcp_statuses = timed_out_statuses.unwrap_or_else(|| mgr.live_statuses());
                 let connected = self.mcp_statuses.iter().filter(|s| s.connected).count();
                 let tool_count = mgr.tool_count();
                 let prompt_count = mgr.prompts().len();
@@ -981,7 +981,11 @@ impl AppState {
                         ),
                         false,
                     );
-                } else if !self.mcp_statuses.is_empty() {
+                } else if self
+                    .mcp_statuses
+                    .iter()
+                    .any(|s| !s.connected && s.error.as_deref() != Some("disabled"))
+                {
                     self.push_notice(
                         "Some configured MCP servers failed to connect. Run `/mcp` for details.",
                         true,

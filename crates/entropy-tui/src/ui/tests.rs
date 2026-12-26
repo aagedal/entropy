@@ -1073,7 +1073,7 @@ fn inline_viewport_popups_shortcuts_scroll_skills_sanitization_and_cjk_approval_
         protocol: None,
         error: Some("err\x1b]0;pwn\x07boom".into()),
     }];
-    state.overlay = Some(Overlay::Mcp);
+    state.open_mcp_overlay();
     let mcp_frame = render(&state, 90, 24);
     assert!(
         !mcp_frame.contains('\x1b') && !mcp_frame.contains('\x07') && !mcp_frame.contains('\t'),
@@ -5076,6 +5076,725 @@ fn tools_overlay_renders_presets_checkboxes_and_live_token_budget() {
             && web_warn.contains("prompt-injection"),
         "expected WebToolsConfirm modal:\n{web_warn}"
     );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn long_thread_prefix_cache_reuses_segments_and_jumps_user_messages() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_json::json;
+
+    let _theme_guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!(
+        "entropy-ui-long-thread-jump-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let mut chat = Chat::new("plong");
+    // Build a 300-message thread (100 turns × user + assistant + tool) with Markdown & code.
+    for i in 0..100 {
+        chat.messages.push(json!({
+            "role": "user",
+            "content": format!("User question #{i}: inspect `module_{i}` and check foo_bar_baz")
+        }));
+        chat.messages.push(json!({
+            "role": "assistant",
+            "content": format!(
+                "### Step {i}\nChecking `my_func_{i}` in **bold** and _italic_.\n```rust\nfn step_{i}(x: usize) -> usize {{ x + {i} }}\n```"
+            ),
+            "tool_calls": [{
+                "id": format!("call_{i}"),
+                "type": "function",
+                "function": {
+                    "name": "read",
+                    "arguments": format!("{{\"path\":\"src/mod_{i}.rs\",\"offset\":1,\"limit\":40}}")
+                }
+            }]
+        }));
+        chat.messages.push(json!({
+            "role": "tool",
+            "tool_call_id": format!("call_{i}"),
+            "content": format!("[src/mod_{i}.rs: lines 1–40 of 200]\nline 1\nline 2")
+        }));
+    }
+
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        Connection::pending(&crate::connect::ConnectionSpec::default()),
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+
+    let theme_gen_before = super::theme_generation();
+    let mut term = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+
+    let (prefix_end, prefix_gen, user_lines) = {
+        let cache = state.transcript_cache.borrow();
+        (
+            cache.prefix_msg_end,
+            cache.prefix_gen,
+            state.transcript_user_message_lines.borrow().clone(),
+        )
+    };
+    assert_eq!(prefix_end, 300, "all finalized messages must populate prefix cache");
+    assert_eq!(user_lines.len(), 100, "all 100 user message lines must be indexed");
+    assert!(user_lines.windows(2).all(|w| w[0] < w[1]), "user lines must be strictly ascending");
+
+    // Subsequent ticks and scroll operations must reuse the finalized prefix in O(1) without rebuilding.
+    let t0 = std::time::Instant::now();
+    for step in 0..40 {
+        state.tick = state.tick.wrapping_add(1);
+        if step % 2 == 0 {
+            state.scroll_up(5);
+        } else {
+            state.scroll_down(3);
+        }
+        term.draw(|f| draw(f, &state)).unwrap();
+    }
+    let elapsed = t0.elapsed();
+    if super::theme_generation() == theme_gen_before {
+        assert_eq!(
+            state.transcript_cache.borrow().prefix_gen,
+            prefix_gen,
+            "scrolling and ticks must not rebuild prefix_segments"
+        );
+    }
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "40 steady-state draws on a 300-message thread should be fast, took {elapsed:?}"
+    );
+
+    // Jump shortcuts: Ctrl+Up / Ctrl+Down / Alt+Up / Alt+Down / Shift+PgUp / Shift+PgDn.
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    state.scroll_to_bottom();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let bottom_top = state.current_transcript_scroll_top();
+
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL),
+        &tx,
+    );
+    let after_ctrl_up = state.current_transcript_scroll_top();
+    assert!(
+        after_ctrl_up < bottom_top && user_lines.contains(&after_ctrl_up),
+        "Ctrl+Up should land on a previous user message line (got {after_ctrl_up}, bottom={bottom_top})"
+    );
+
+    // Alt+Up with no queued prompt jumps to the next earlier user message.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Up, KeyModifiers::ALT),
+        &tx,
+    );
+    let after_alt_up = state.current_transcript_scroll_top();
+    assert!(
+        after_alt_up < after_ctrl_up && user_lines.contains(&after_alt_up),
+        "Alt+Up (when no queued prompt) should jump to earlier user message"
+    );
+
+    // Shift+PageDown jumps forward back to `after_ctrl_up`.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::SHIFT),
+        &tx,
+    );
+    assert_eq!(
+        state.current_transcript_scroll_top(),
+        after_ctrl_up,
+        "Shift+PageDown should jump to next user message"
+    );
+
+    // Vim copy mode `{` and `}` jump cursor across user messages.
+    state.enter_transcript_copy_mode();
+    let start_cursor = state.transcript_copy_mode.unwrap().cursor.line;
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('{'), KeyModifiers::NONE),
+        &tx,
+    );
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('{'), KeyModifiers::NONE),
+        &tx,
+    );
+    let prev_cursor = state.transcript_copy_mode.unwrap().cursor.line;
+    assert!(
+        prev_cursor < start_cursor && user_lines.contains(&prev_cursor),
+        "Vim copy mode `{{` should jump cursor to previous user message"
+    );
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('}'), KeyModifiers::NONE),
+        &tx,
+    );
+    let next_cursor = state.transcript_copy_mode.unwrap().cursor.line;
+    assert!(
+        next_cursor > prev_cursor && user_lines.contains(&next_cursor),
+        "Vim copy mode `}}` should jump cursor to next user message"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn markdown_byte_inline_parser_handles_utf8_snake_case_and_wrapping() {
+    let base = Style::default();
+    // 1. Snake_case and array indexing hit zero-alloc fast path (single plain span).
+    let plain = super::transcript::parse_inline_spans_with_base(
+        "Check my_var_name and items[0] in C:\\tmp\\file",
+        base,
+    );
+    assert_eq!(plain.len(), 1);
+    assert_eq!(plain[0].content, "Check my_var_name and items[0] in C:\\tmp\\file");
+    assert_eq!(plain[0].style, base);
+
+    // 2. UTF-8 adjacent to emphasis/code/links works identically with byte offsets.
+    let utf8 = super::transcript::parse_inline_spans_with_base(
+        "café_latte _italics_ **bold 🎉** `code_x` [docs](https://example.com) \\*lit\\*",
+        base,
+    );
+    let joined: String = utf8.iter().map(|s| s.content.as_ref()).collect();
+    assert!(joined.contains("café_latte"));
+    assert!(joined.contains("italics"));
+    assert!(joined.contains("bold 🎉"));
+    assert!(joined.contains("code_x"));
+    assert!(joined.contains("docs (https://example.com)"));
+    assert!(joined.contains("*lit*"));
+    assert!(
+        utf8.iter()
+            .any(|s| s.content == "italics" && s.style.add_modifier.contains(Modifier::ITALIC))
+    );
+    assert!(
+        utf8.iter()
+            .any(|s| s.content == "bold 🎉" && s.style.add_modifier.contains(Modifier::BOLD))
+    );
+
+    // 3. Large `summarize_tool_args` payload skips huge body fields & handles type fallback.
+    let huge_write = format!(
+        r#"{{"path":"src/big.rs","content":"{}"}}"#,
+        "x".repeat(128 * 1024)
+    );
+    assert_eq!(
+        super::format::summarize_tool_args("write", &huge_write),
+        "src/big.rs"
+    );
+    assert_eq!(
+        super::format::summarize_tool_args("read", r#"{"path":"a.rs","limit":"bad_type"}"#),
+        "a.rs"
+    );
+    assert_eq!(
+        super::format::summarize_tool_args("mcp_custom", r#"not json at all"#),
+        "not json at all"
+    );
+}
+
+#[tokio::test]
+async fn mcp_overlay_renders_controls_toggles_add_form_delete_confirm_and_tabs() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let root = std::env::temp_dir().join(format!(
+        "entropy-ui-mcp-overlay-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new("pmcp");
+
+    let mut cfg = entropy::EntropyConfig::default();
+    cfg.mcp.insert(
+        "github".into(),
+        entropy::McpServerConfig {
+            url: Some("https://api.githubcopilot.com/mcp".into()),
+            bearer_token_env: Some("GITHUB_TOKEN".into()),
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    cfg.mcp.insert(
+        "local-fs".into(),
+        entropy::McpServerConfig {
+            command: "npx".into(),
+            args: vec!["-y".into(), "@modelcontextprotocol/server-filesystem".into(), ".".into()],
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    cfg.tools.push(entropy::CustomToolConfig {
+        name: "lint".into(),
+        description: "Run project linter".into(),
+        command: "cargo clippy".into(),
+        parameters: None,
+        read_only: true,
+    });
+
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        Connection::pending(&crate::connect::ConnectionSpec::default()),
+        cfg,
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    state.mcp_statuses = vec![
+        entropy::McpServerStatus {
+            name: "github".into(),
+            command: "https://api.githubcopilot.com/mcp".into(),
+            connected: true,
+            tools: vec!["search_issues".into(), "get_pr".into()],
+            resources: 1,
+            prompts: 1,
+            protocol: Some("2025-03-26".into()),
+            error: None,
+        },
+        entropy::McpServerStatus {
+            name: "local-fs".into(),
+            command: "npx".into(),
+            connected: false,
+            tools: Vec::new(),
+            resources: 0,
+            prompts: 0,
+            protocol: None,
+            error: Some("disabled".into()),
+        },
+    ];
+
+    // 1. `/mcp` opens the interactive MCP Manager overlay.
+    state.handle_slash_command("/mcp");
+    assert!(matches!(state.overlay, Some(Overlay::Mcp(_))));
+
+    let mut term = Terminal::new(TestBackend::new(112, 30)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let screen = render_buf_text(term.backend().buffer());
+    assert!(
+        screen.contains("MCP Manager")
+            && screen.contains("[1] MCP Servers (2)")
+            && screen.contains("[2] Custom Tools (1)")
+            && screen.contains("github")
+            && screen.contains("HTTP")
+            && screen.contains("local-fs")
+            && screen.contains("stdio")
+            && screen.contains("search_issues"),
+        "unexpected /mcp overlay render:\n{screen}"
+    );
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 2. Space toggles enabled state in draft and marks pending changes.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        &tx,
+    );
+    if let Some(Overlay::Mcp(mcp)) = &state.overlay {
+        assert_eq!(mcp.draft_enabled.get("github"), Some(&false));
+        assert!(state.mcp_draft_has_changes(mcp));
+    } else {
+        panic!("expected Overlay::Mcp");
+    }
+
+    // 3. `t` toggles `trust_readonly_hints` in draft.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+        &tx,
+    );
+    if let Some(Overlay::Mcp(mcp)) = &state.overlay {
+        assert_eq!(mcp.draft_trust_ro.get("github"), Some(&true));
+    }
+
+    // 4. Tab switches to Custom Tools tab and shows `[[tools]]` entries.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        &tx,
+    );
+    term.draw(|f| draw(f, &state)).unwrap();
+    let tools_tab = render_buf_text(term.backend().buffer());
+    assert!(
+        tools_tab.contains("lint") && tools_tab.contains("cargo clippy"),
+        "expected Custom Tools tab content:\n{tools_tab}"
+    );
+    // Switch back to Tab 0.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+        &tx,
+    );
+
+    // 5. `a` opens inline Add MCP Server form, validates input, and adds a stdio server.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        &tx,
+    );
+    term.draw(|f| draw(f, &state)).unwrap();
+    let add_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        add_screen.contains("Add MCP Server") && add_screen.contains("Streamable HTTP"),
+        "expected inline Add MCP Server form:\n{add_screen}"
+    );
+    // Type name `docs`, switch to stdio transport, enter command, submit with Ctrl+S (session).
+    for ch in "docs".chars() {
+        crate::input::handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &tx,
+        );
+    }
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        &tx,
+    );
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    for ch in r#"uvx mcp-docs --dir "my docs""#.chars() {
+        crate::input::handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &tx,
+        );
+    }
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    let added = state.config.mcp.get("docs").expect("docs MCP server should be added");
+    assert_eq!(added.command, "uvx");
+    assert_eq!(added.args, vec!["mcp-docs", "--dir", "my docs"]);
+    assert!(added.enabled);
+
+    // 6. Two-press `x` removes the selected `docs` server (`Esc` cancels first press).
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(state.config.mcp.contains_key("docs"));
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(
+        matches!(state.overlay, Some(Overlay::Mcp(_))),
+        "Esc should cancel delete confirm without closing overlay"
+    );
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        &tx,
+    );
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(!state.config.mcp.contains_key("docs"), "second x should delete server");
+
+    // 7. Enter applies pending draft toggles (`github` disabled, `trust_readonly_hints` true) and closes.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(state.overlay.is_none());
+    assert!(!state.config.mcp["github"].enabled);
+    assert!(state.config.mcp["github"].trust_readonly_hints);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mcp_overlay_server_detail_view_inspects_tools_resources_prompts_and_toggles_per_tool_access() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let root = std::env::temp_dir().join(format!(
+        "entropy-tui-mcp-detail-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let mut cfg = entropy::EntropyConfig::default();
+    cfg.mcp.insert(
+        "github".into(),
+        entropy::McpServerConfig {
+            url: Some("https://api.githubcopilot.com/mcp".into()),
+            enabled: true,
+            trust_readonly_hints: true,
+            disabled_tools: vec!["delete_repo".into()],
+            ..Default::default()
+        },
+    );
+
+    let mut mgr_cfgs = std::collections::HashMap::new();
+    mgr_cfgs.insert("github".into(), cfg.mcp["github"].clone());
+    let tools = vec![
+        entropy::McpToolInfo {
+            qualified_name: "mcp__github__search_issues".into(),
+            server: "github".into(),
+            remote_name: "search_issues".into(),
+            description: "Search GitHub issues by query".into(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"}
+                }
+            }),
+            read_only_hint: Some(true),
+            destructive_hint: Some(false),
+        },
+        entropy::McpToolInfo {
+            qualified_name: "mcp__github__create_comment".into(),
+            server: "github".into(),
+            remote_name: "create_comment".into(),
+            description: "Post a comment on an issue".into(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["issue", "body"],
+                "properties": {
+                    "issue": {"type": "integer"},
+                    "body": {"type": "string"}
+                }
+            }),
+            read_only_hint: Some(false),
+            destructive_hint: Some(false),
+        },
+        entropy::McpToolInfo {
+            qualified_name: "mcp__github__delete_repo".into(),
+            server: "github".into(),
+            remote_name: "delete_repo".into(),
+            description: "Permanently delete a repository".into(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["repo"],
+                "properties": {"repo": {"type": "string"}}
+            }),
+            read_only_hint: Some(false),
+            destructive_hint: Some(true),
+        },
+    ];
+    let resources = vec![entropy::McpResourceInfo {
+        server: "github".into(),
+        uri: "github://repos/demo/README.md".into(),
+        name: "README".into(),
+        description: "Repository readme".into(),
+        mime_type: Some("text/markdown".into()),
+    }];
+    let prompts = vec![entropy::McpPromptInfo {
+        server: "github".into(),
+        name: "review_pr".into(),
+        description: "Review a pull request".into(),
+        arguments: vec![entropy::mcp::McpPromptArgument {
+            name: "pr_number".into(),
+            description: "PR ID".into(),
+            required: true,
+        }],
+    }];
+    let statuses = vec![entropy::McpServerStatus {
+        name: "github".into(),
+        command: "https://api.githubcopilot.com/mcp".into(),
+        connected: true,
+        tools: vec![
+            "mcp__github__search_issues".into(),
+            "mcp__github__create_comment".into(),
+        ],
+        resources: 1,
+        prompts: 1,
+        protocol: Some("2025-03-26".into()),
+        error: None,
+    }];
+    let mgr = std::sync::Arc::new(entropy::McpManager::from_static_catalog(
+        mgr_cfgs, tools, resources, prompts, statuses,
+    ));
+
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        Connection::pending(&crate::connect::ConnectionSpec::default()),
+        cfg,
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new("mcp-detail"),
+    );
+    state.mcp_statuses = mgr.live_statuses();
+    state.mcp_manager = Some(std::sync::Arc::clone(&mgr));
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    state.handle_slash_command("/mcp");
+
+    // 1. Server list shows `2/3 tools` badge for partially disabled server.
+    let mut term = Terminal::new(TestBackend::new(116, 32)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let list_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        list_screen.contains("2/3 tools"),
+        "expected partial tool count badge on server list:\n{list_screen}"
+    );
+
+    // 2. Pressing Enter with no pending changes opens the Server Detail view.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+    );
+    term.draw(|f| draw(f, &state)).unwrap();
+    let detail_screen = render_buf_text(term.backend().buffer());
+    for needle in [
+        "MCP Server: github",
+        "[1] Tools (2/3)",
+        "[2] Resources (1)",
+        "[3] Prompts (1)",
+        "search_issues",
+        "create_comment",
+        "delete_repo",
+        "[RO]",
+        "[!]",
+        "body* (string)",
+        "issue* (integer)",
+    ] {
+        assert!(
+            detail_screen.contains(needle),
+            "expected `{needle}` in MCP server detail view:\n{detail_screen}"
+        );
+    }
+
+    // Move selection to `search_issues` (index 2 alphabetically) and verify inspector updates.
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    term.draw(|f| draw(f, &state)).unwrap();
+    let search_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        search_screen.contains("query* (string)") && search_screen.contains("limit (integer)"),
+        "expected selected tool schema inspector to update:\n{search_screen}"
+    );
+
+    // 3. Switching to [2] Resources and [3] Prompts displays server resources & prompts.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        &tx,
+    );
+    term.draw(|f| draw(f, &state)).unwrap();
+    let res_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        res_screen.contains("github://repos/demo/README.md") && res_screen.contains("text/markdown"),
+        "expected resource details:\n{res_screen}"
+    );
+
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+        &tx,
+    );
+    term.draw(|f| draw(f, &state)).unwrap();
+    let prompt_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        prompt_screen.contains("review_pr") && prompt_screen.contains("pr_number*"),
+        "expected prompt details:\n{prompt_screen}"
+    );
+
+    // 4. Back to Tools: filter with `/comment`, disable `create_comment` with Space,
+    //    and apply live with Enter (no reconnect needed!).
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+        &tx,
+    );
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+        &tx,
+    );
+    for ch in "comment".chars() {
+        crate::input::handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &tx,
+        );
+    }
+    // Exit filter input mode (Enter confirms filter, keeping it active).
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+    );
+    // Toggle the single filtered tool (`create_comment`) off.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        &tx,
+    );
+    // Apply session-only (live!) and return to server list.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+    );
+
+    // Overlay remains open on server list, config and live McpManager are updated immediately,
+    // and NO reconnect was triggered (`mcp_pending` is still None).
+    assert!(
+        matches!(state.overlay, Some(Overlay::Mcp(ref m)) if m.detail.is_none()),
+        "Enter inside detail view should return to server list"
+    );
+    assert!(
+        state.mcp_pending.is_none(),
+        "per-tool disabling should apply live without triggering MCP reconnect"
+    );
+    assert_eq!(
+        state.config.mcp["github"].disabled_tools,
+        vec!["create_comment", "delete_repo"]
+    );
+    assert_eq!(mgr.tool_count(), 1);
+    assert_eq!(mgr.live_tools()[0].remote_name, "search_issues");
+    assert_eq!(state.mcp_statuses[0].tools, vec!["mcp__github__search_issues"]);
+
+    // 5. Re-enter detail view and press `a` to enable all tools live.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+        &tx,
+    );
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        &tx,
+    );
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(state.config.mcp["github"].disabled_tools.is_empty());
+    assert_eq!(mgr.tool_count(), 3);
+    assert_eq!(state.mcp_statuses[0].tools.len(), 3);
 
     let _ = std::fs::remove_dir_all(&root);
 }

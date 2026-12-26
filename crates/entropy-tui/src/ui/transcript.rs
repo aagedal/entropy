@@ -17,8 +17,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::state::{
-    AppState, NoticeEntry, SelectionPoint, StreamingRenderCache, StreamingThinkingCache,
-    TranscriptLayoutKey, TranscriptSelection,
+    AppState, MAX_CACHED_TRANSCRIPT_LINES, MAX_CACHED_TRANSCRIPT_MESSAGES, NoticeEntry,
+    PrefixSegment, SelectionPoint, StreamingRenderCache, StreamingThinkingCache,
+    TranscriptLayoutKey, TranscriptPrefixKey, TranscriptSelection,
 };
 use super::{
     ALT_M_LABEL, ALT_P_LABEL, BRAND_PULSE, SPINNER, blend_color, c_accent, c_accent_alt,
@@ -28,8 +29,9 @@ use super::{
     c_user_border, c_user_fg, c_warn,
 };
 use super::format::{
-    extract_image_names, extract_text, sanitize_terminal_multiline, sanitize_terminal_text,
-    sanitize_terminal_text_cow, summarize_tool_args, truncate_display, wrap_plain,
+    clean_ascii_width, extract_image_names, extract_text, sanitize_terminal_multiline,
+    sanitize_terminal_text, sanitize_terminal_text_cow, summarize_tool_args, truncate_display,
+    wrap_plain,
 };
 #[cfg(test)]
 pub(super) use super::markdown::parse_inline_spans_with_base;
@@ -153,13 +155,92 @@ fn assistant_has_pending_tool_calls(msg: &Value, completed_calls: &HashSet<Strin
     })
 }
 
-fn build_transcript_segments(
+/// Fast SIMD-friendly newline counter matching `str::lines().count()` without UTF-8 decoding.
+#[inline]
+fn count_lines_fast(s: &str) -> usize {
+    if s.is_empty() {
+        return 0;
+    }
+    let bytes = s.as_bytes();
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    newlines + usize::from(bytes[bytes.len() - 1] != b'\n')
+}
+
+/// Active tail segments built per frame on top of `cache.prefix_segments` (typically 0–6 entries).
+struct TranscriptTail {
+    segments: Vec<TranscriptSegment>,
+    /// Absolute starting line index for each segment in `segments` (>= `cache.prefix_total_lines`).
+    seg_starts: Vec<usize>,
+    total_lines: usize,
+    layout_key: TranscriptLayoutKey,
+    tail_user_lines: Vec<usize>,
+}
+
+#[inline]
+fn prefix_seg_len(seg: &PrefixSegment, cache: &crate::state::TranscriptCache) -> usize {
+    match seg {
+        PrefixSegment::Message(idx) => cache
+            .rendered_messages
+            .get(*idx)
+            .and_then(|o| o.as_deref())
+            .map(<[_]>::len)
+            .or_else(|| cache.cached_line_counts.get(*idx).copied().flatten())
+            .unwrap_or(0),
+        PrefixSegment::Notice(slot) => cache
+            .rendered_notices
+            .get(*slot)
+            .map_or(0, |(_, lines)| lines.len()),
+        PrefixSegment::FoldBanner { lines, .. } | PrefixSegment::Owned(lines) => lines.len(),
+    }
+}
+
+#[inline]
+fn prefix_seg_slice<'a>(
+    seg: &'a PrefixSegment,
+    cache: &'a crate::state::TranscriptCache,
+) -> &'a [Line<'static>] {
+    match seg {
+        PrefixSegment::Message(idx) => cache.rendered_messages[*idx].as_deref().unwrap_or(&[]),
+        PrefixSegment::Notice(slot) => cache
+            .rendered_notices
+            .get(*slot)
+            .map_or(&[], |(_, lines)| lines.as_slice()),
+        PrefixSegment::FoldBanner { lines, .. } | PrefixSegment::Owned(lines) => lines.as_slice(),
+    }
+}
+
+fn ensure_prefix_msg_materialized(
+    msg_idx: usize,
+    state: &AppState,
+    cache: &mut crate::state::TranscriptCache,
+    width: usize,
+) {
+    if cache.rendered_messages[msg_idx].is_none() {
+        let msg = &state.chat.messages[msg_idx];
+        let (msg_lines, _, has_dangling) = render_message_lines(
+            msg_idx,
+            msg,
+            state,
+            &cache.call_meta,
+            &cache.completed_calls,
+            width,
+        );
+        cache.store_rendered_message(msg_idx, msg_lines);
+        if has_dangling && !cache.dangling_cached_indices.contains(&msg_idx) {
+            cache.dangling_cached_indices.push(msg_idx);
+        }
+    }
+}
+
+/// Ensures `cache.prefix_segments` covers the finalized prefix of `state.chat.messages` in O(1)
+/// steady state (or O(delta) when new messages arrive), and builds only the tiny live tail.
+fn build_transcript_layout(
     state: &AppState,
     cache: &mut crate::state::TranscriptCache,
     width: usize,
     theme_gen: u64,
     main_activity: Option<&crate::state::MainAgentActivity>,
-) -> (Vec<TranscriptSegment>, Vec<usize>, usize, TranscriptLayoutKey) {
+) -> TranscriptTail {
     let layout_key = TranscriptLayoutKey {
         width,
         show_thinking: state.show_thinking && state.tool_visibility != crate::state::ToolVisibility::Zen,
@@ -208,6 +289,7 @@ fn build_transcript_segments(
         cache.notices_theme_gen = theme_gen;
         cache.notices_gen = state.notices_gen;
         cache.notices_count = state.notices.len();
+        cache.clear_prefix_segments();
     }
 
     let start_idx = if state.inline_mode {
@@ -215,10 +297,217 @@ fn build_transcript_segments(
     } else {
         0
     };
+    let empty_welcome = state.chat.messages.is_empty()
+        && state.streaming_content.is_empty()
+        && state.streaming_reasoning.is_empty();
 
+    let prefix_key = TranscriptPrefixKey {
+        layout_key,
+        start_idx,
+        fold_state_gen: state.fold_state_gen,
+        clear_before_index: state.chat.clear_before_index,
+        notices_gen: state.notices_gen,
+        notices_count: state.notices.len(),
+        busy: state.busy,
+        empty_welcome,
+    };
+
+    let notice_bucket_count = cache.rendered_notices.len();
+
+    if cache.prefix_key != Some(prefix_key) || cache.prefix_msg_end > state.chat.messages.len() {
+        cache.clear_prefix_segments();
+        cache.prefix_key = Some(prefix_key);
+        // Leading spacer row.
+        cache.prefix_seg_starts.push(0);
+        cache.prefix_total_lines = 1;
+        cache
+            .prefix_segments
+            .push(PrefixSegment::Owned(vec![Line::default()]));
+        let mut notice_cursor = 0usize;
+        while notice_cursor < notice_bucket_count
+            && cache.rendered_notices[notice_cursor].0 < start_idx
+        {
+            notice_cursor += 1;
+        }
+        while notice_cursor < notice_bucket_count
+            && cache.rendered_notices[notice_cursor].0 == start_idx
+        {
+            let len = cache.rendered_notices[notice_cursor].1.len();
+            if len > 0 {
+                cache.prefix_seg_starts.push(cache.prefix_total_lines);
+                cache.prefix_total_lines += len;
+                cache
+                    .prefix_segments
+                    .push(PrefixSegment::Notice(notice_cursor));
+            }
+            notice_cursor += 1;
+        }
+        cache.prefix_msg_end = start_idx;
+        cache.prefix_notice_cursor = notice_cursor;
+        cache.prefix_gen = cache.prefix_gen.wrapping_add(1);
+    }
+
+    // Build lookup of active whole-turn folds only when needed (and only if extending prefix/tail).
+    let needs_msg_walk = cache.prefix_msg_end < state.chat.messages.len();
+    let active_folds: HashMap<usize, (usize, usize, usize)> =
+        if !needs_msg_walk || state.folded_turns.is_empty() {
+            HashMap::new()
+        } else {
+            let spans_key = (
+                state.chat.messages.len(),
+                state.busy,
+                state.chat.clear_before_index,
+                state.chat.compaction.as_ref().map(|c| c.before_index),
+            );
+            if cache.foldable_spans_key != Some(spans_key) {
+                cache.foldable_spans = state.foldable_turn_spans();
+                cache.foldable_spans_key = Some(spans_key);
+            }
+            cache
+                .foldable_spans
+                .iter()
+                .copied()
+                .filter(|(start, _, _, _)| state.folded_turns.contains(start))
+                .map(|(start, final_asst, tools, steps)| (start, (final_asst, tools, steps)))
+                .collect()
+        };
+
+    // Incrementally extend the cached finalized prefix over any newly added finalized messages.
+    let mut first_unfinalized_render: Option<(usize, Vec<Line<'static>>)> = None;
+    let mut idx = cache.prefix_msg_end;
+    let mut notice_cursor = cache.prefix_notice_cursor;
+    while idx < state.chat.messages.len() {
+        let msg = &state.chat.messages[idx];
+        let seg_len_opt = if let Some(cached) = cache.rendered_messages[idx].as_ref() {
+            Some(cached.len())
+        } else if let Some(line_count) = cache.cached_line_counts[idx] {
+            Some(line_count)
+        } else if !state.raw_mode
+            && state.busy
+            && msg["role"].as_str() == Some("assistant")
+            && assistant_has_pending_tool_calls(msg, &cache.completed_calls)
+        {
+            None
+        } else {
+            let (msg_lines, is_finalized, has_dangling) = render_message_lines(
+                idx,
+                msg,
+                state,
+                &cache.call_meta,
+                &cache.completed_calls,
+                width,
+            );
+            if is_finalized {
+                let len = msg_lines.len();
+                cache.store_rendered_message(idx, msg_lines);
+                if has_dangling && !cache.dangling_cached_indices.contains(&idx) {
+                    cache.dangling_cached_indices.push(idx);
+                }
+                // Keep memory bounded during cold loads / resizes of multi-thousand-message threads.
+                if cache.cached_message_count > MAX_CACHED_TRANSCRIPT_MESSAGES
+                    || cache.cached_total_lines > MAX_CACHED_TRANSCRIPT_LINES
+                {
+                    cache.evict_offscreen_if_needed(idx, idx);
+                }
+                Some(len)
+            } else {
+                first_unfinalized_render = Some((idx, msg_lines));
+                None
+            }
+        };
+
+        let Some(msg_len) = seg_len_opt else {
+            break;
+        };
+
+        if msg_len > 0 {
+            if msg["role"].as_str() == Some("user") {
+                cache.prefix_user_lines.push(cache.prefix_total_lines);
+            }
+            cache.prefix_seg_starts.push(cache.prefix_total_lines);
+            cache.prefix_total_lines += msg_len;
+            cache.prefix_segments.push(PrefixSegment::Message(idx));
+        }
+
+        if state.chat.clear_before_index == Some(idx + 1) {
+            let mut div = Vec::with_capacity(2);
+            push_centered_divider(
+                &mut div,
+                "context cleared · fresh model context below",
+                width,
+                c_muted(),
+            );
+            div.push(Line::default());
+            cache.prefix_seg_starts.push(cache.prefix_total_lines);
+            cache.prefix_total_lines += div.len();
+            cache.prefix_segments.push(PrefixSegment::Owned(div));
+        }
+
+        if let Some(&(final_asst, tool_count, step_count)) = active_folds.get(&idx) {
+            let tool_lbl = if tool_count == 1 { "tool call" } else { "tool calls" };
+            let step_lbl = if step_count == 1 { "step" } else { "steps" };
+            let banner_lines = vec![
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        "▸ ",
+                        Style::default().fg(c_tool_accent()).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("Folded {tool_count} {tool_lbl} · {step_count} {step_lbl}"),
+                        Style::default().fg(c_muted()).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "  (click or /fold to expand)",
+                        Style::default().fg(c_muted()),
+                    ),
+                ]),
+                Line::default(),
+            ];
+            let len = banner_lines.len();
+            cache.prefix_seg_starts.push(cache.prefix_total_lines);
+            cache.prefix_total_lines += len;
+            cache.prefix_segments.push(PrefixSegment::FoldBanner {
+                turn_idx: idx,
+                lines: banner_lines,
+            });
+            while notice_cursor < notice_bucket_count
+                && cache.rendered_notices[notice_cursor].0 <= final_asst
+            {
+                notice_cursor += 1;
+            }
+            idx = final_asst;
+            cache.prefix_msg_end = idx;
+            cache.prefix_notice_cursor = notice_cursor;
+            cache.prefix_gen = cache.prefix_gen.wrapping_add(1);
+            continue;
+        }
+
+        while notice_cursor < notice_bucket_count
+            && cache.rendered_notices[notice_cursor].0 == idx + 1
+        {
+            let len = cache.rendered_notices[notice_cursor].1.len();
+            if len > 0 {
+                cache.prefix_seg_starts.push(cache.prefix_total_lines);
+                cache.prefix_total_lines += len;
+                cache
+                    .prefix_segments
+                    .push(PrefixSegment::Notice(notice_cursor));
+            }
+            notice_cursor += 1;
+        }
+        idx += 1;
+        cache.prefix_msg_end = idx;
+        cache.prefix_notice_cursor = notice_cursor;
+        cache.prefix_gen = cache.prefix_gen.wrapping_add(1);
+    }
+
+    // Build only the small active tail (welcome animation, unfinalized messages, trailing notices,
+    // and live streaming thinking/content).
     let mut segments: Vec<TranscriptSegment> = Vec::new();
     let mut seg_starts: Vec<usize> = Vec::new();
-    let mut total_lines: usize = 0;
+    let mut total_lines: usize = cache.prefix_total_lines;
+    let mut tail_user_lines: Vec<usize> = Vec::new();
 
     fn push_seg(
         segments: &mut Vec<TranscriptSegment>,
@@ -248,66 +537,18 @@ fn build_transcript_segments(
         }
     }
 
-    push_owned(&mut segments, &mut seg_starts, &mut total_lines, vec![Line::default()]);
-
-    if state.chat.messages.is_empty()
-        && state.streaming_content.is_empty()
-        && state.streaming_reasoning.is_empty()
-    {
+    if empty_welcome {
         let mut welcome = Vec::new();
         render_welcome_card(&mut welcome, state, width);
         push_owned(&mut segments, &mut seg_starts, &mut total_lines, welcome);
     }
 
-    let notice_bucket_count = cache.rendered_notices.len();
-    let mut notice_cursor = 0usize;
-    while notice_cursor < notice_bucket_count && cache.rendered_notices[notice_cursor].0 < start_idx
-    {
-        notice_cursor += 1;
-    }
-    while notice_cursor < notice_bucket_count && cache.rendered_notices[notice_cursor].0 == start_idx
-    {
-        let len = cache.rendered_notices[notice_cursor].1.len();
-        push_seg(
-            &mut segments,
-            &mut seg_starts,
-            &mut total_lines,
-            TranscriptSegment::CachedNotice(notice_cursor),
-            len,
-        );
-        notice_cursor += 1;
-    }
-
-    // Build lookup of active whole-turn folds (only when the user has folded >= 1 turn),
-    // caching `foldable_turn_spans()` across 80ms ticks while its inputs are unchanged.
-    let active_folds: HashMap<usize, (usize, usize, usize)> = if state.folded_turns.is_empty() {
-        HashMap::new()
-    } else {
-        let spans_key = (
-            state.chat.messages.len(),
-            state.busy,
-            state.chat.clear_before_index,
-            state.chat.compaction.as_ref().map(|c| c.before_index),
-        );
-        if cache.foldable_spans_key != Some(spans_key) {
-            cache.foldable_spans = state.foldable_turn_spans();
-            cache.foldable_spans_key = Some(spans_key);
-        }
-        cache
-            .foldable_spans
-            .iter()
-            .copied()
-            .filter(|(start, _, _, _)| state.folded_turns.contains(start))
-            .map(|(start, final_asst, tools, steps)| (start, (final_asst, tools, steps)))
-            .collect()
-    };
     let mut skip_until_idx: Option<usize> = None;
-
-    for (idx, msg) in state.chat.messages.iter().enumerate().skip(start_idx) {
+    for (t_idx, msg) in state.chat.messages.iter().enumerate().skip(cache.prefix_msg_end) {
         if let Some(until) = skip_until_idx {
-            if idx < until {
+            if t_idx < until {
                 while notice_cursor < notice_bucket_count
-                    && cache.rendered_notices[notice_cursor].0 <= idx + 1
+                    && cache.rendered_notices[notice_cursor].0 <= t_idx + 1
                 {
                     notice_cursor += 1;
                 }
@@ -315,22 +556,35 @@ fn build_transcript_segments(
             }
             skip_until_idx = None;
         }
-        if let Some(cached) = cache.rendered_messages[idx].as_ref() {
+        if let Some((pre_idx, pre_lines)) = first_unfinalized_render.take()
+            && pre_idx == t_idx
+        {
+            if !pre_lines.is_empty() && msg["role"].as_str() == Some("user") {
+                tail_user_lines.push(total_lines);
+            }
+            push_owned(&mut segments, &mut seg_starts, &mut total_lines, pre_lines);
+        } else if let Some(cached) = cache.rendered_messages[t_idx].as_ref() {
             let len = cached.len();
+            if len > 0 && msg["role"].as_str() == Some("user") {
+                tail_user_lines.push(total_lines);
+            }
             push_seg(
                 &mut segments,
                 &mut seg_starts,
                 &mut total_lines,
-                TranscriptSegment::Cached(idx),
+                TranscriptSegment::Cached(t_idx),
                 len,
             );
-        } else if let Some(line_count) = cache.cached_line_counts[idx] {
+        } else if let Some(line_count) = cache.cached_line_counts[t_idx] {
+            if line_count > 0 && msg["role"].as_str() == Some("user") {
+                tail_user_lines.push(total_lines);
+            }
             push_seg(
                 &mut segments,
                 &mut seg_starts,
                 &mut total_lines,
                 TranscriptSegment::Evicted {
-                    msg_idx: idx,
+                    msg_idx: t_idx,
                     line_count,
                 },
                 line_count,
@@ -340,10 +594,8 @@ fn build_transcript_segments(
             && msg["role"].as_str() == Some("assistant")
             && assistant_has_pending_tool_calls(msg, &cache.completed_calls)
         {
-            // Cache the immutable thinking + Markdown prefix independently of pending tool calls,
-            // and cache rendered live tool body lines so 80ms spinner ticks only build header rows.
             if let Some(comp) = &state.chat.compaction
-                && comp.before_index == idx
+                && comp.before_index == t_idx
             {
                 let mut div = Vec::with_capacity(2);
                 push_centered_divider(
@@ -357,7 +609,7 @@ fn build_transcript_segments(
             }
             let prefix_len = cache
                 .assistant_prefix_cache
-                .entry(idx)
+                .entry(t_idx)
                 .or_insert_with(|| render_assistant_prefix_lines(msg, layout_key.show_thinking, width))
                 .len();
             if prefix_len > 0 {
@@ -365,7 +617,7 @@ fn build_transcript_segments(
                     &mut segments,
                     &mut seg_starts,
                     &mut total_lines,
-                    TranscriptSegment::AssistantPrefix(idx),
+                    TranscriptSegment::AssistantPrefix(t_idx),
                     prefix_len,
                 );
             }
@@ -439,31 +691,34 @@ fn build_transcript_segments(
             }
         } else {
             let (msg_lines, is_finalized, has_dangling) = render_message_lines(
-                idx,
+                t_idx,
                 msg,
                 state,
                 &cache.call_meta,
                 &cache.completed_calls,
                 width,
             );
+            if !msg_lines.is_empty() && msg["role"].as_str() == Some("user") {
+                tail_user_lines.push(total_lines);
+            }
             if is_finalized {
                 let len = msg_lines.len();
-                cache.store_rendered_message(idx, msg_lines);
-                if has_dangling && !cache.dangling_cached_indices.contains(&idx) {
-                    cache.dangling_cached_indices.push(idx);
+                cache.store_rendered_message(t_idx, msg_lines);
+                if has_dangling && !cache.dangling_cached_indices.contains(&t_idx) {
+                    cache.dangling_cached_indices.push(t_idx);
                 }
                 push_seg(
                     &mut segments,
                     &mut seg_starts,
                     &mut total_lines,
-                    TranscriptSegment::Cached(idx),
+                    TranscriptSegment::Cached(t_idx),
                     len,
                 );
             } else {
                 push_owned(&mut segments, &mut seg_starts, &mut total_lines, msg_lines);
             }
         }
-        if state.chat.clear_before_index == Some(idx + 1) {
+        if state.chat.clear_before_index == Some(t_idx + 1) {
             let mut div = Vec::with_capacity(2);
             push_centered_divider(
                 &mut div,
@@ -474,7 +729,7 @@ fn build_transcript_segments(
             div.push(Line::default());
             push_owned(&mut segments, &mut seg_starts, &mut total_lines, div);
         }
-        if let Some(&(final_asst, tool_count, step_count)) = active_folds.get(&idx) {
+        if let Some(&(final_asst, tool_count, step_count)) = active_folds.get(&t_idx) {
             let tool_lbl = if tool_count == 1 { "tool call" } else { "tool calls" };
             let step_lbl = if step_count == 1 { "step" } else { "steps" };
             let banner_lines = vec![
@@ -501,7 +756,7 @@ fn build_transcript_segments(
                 &mut seg_starts,
                 &mut total_lines,
                 TranscriptSegment::FoldBanner {
-                    turn_idx: idx,
+                    turn_idx: t_idx,
                     lines: banner_lines,
                 },
                 len,
@@ -509,7 +764,7 @@ fn build_transcript_segments(
             skip_until_idx = Some(final_asst);
         }
         while notice_cursor < notice_bucket_count
-            && cache.rendered_notices[notice_cursor].0 == idx + 1
+            && cache.rendered_notices[notice_cursor].0 == t_idx + 1
         {
             let len = cache.rendered_notices[notice_cursor].1.len();
             push_seg(
@@ -609,7 +864,6 @@ fn build_transcript_segments(
             };
             let cursor_span = Span::styled(cursor_glyph, Style::default().fg(c_accent()));
 
-            // Header row (` ⠋ Entropy`).
             push_owned(
                 &mut segments,
                 &mut seg_starts,
@@ -623,8 +877,6 @@ fn build_transcript_segments(
                 ])],
             );
 
-            // Borrow cached prefix/tail slices directly; clone ONLY the very last line to append
-            // the pulsing cursor glyph.
             let prefix_len = cache.streaming.prefix_lines.len();
             let tail_len = cache.streaming.tail_lines.len();
             if tail_len > 0 {
@@ -716,7 +968,133 @@ fn build_transcript_segments(
         }
     }
 
-    (segments, seg_starts, total_lines, layout_key)
+    TranscriptTail {
+        segments,
+        seg_starts,
+        total_lines,
+        layout_key,
+        tail_user_lines,
+    }
+}
+
+#[inline]
+fn find_first_global_seg(
+    cache: &crate::state::TranscriptCache,
+    tail: &TranscriptTail,
+    target_line: usize,
+) -> usize {
+    let prefix_len = cache.prefix_segments.len();
+    if target_line < cache.prefix_total_lines {
+        cache
+            .prefix_seg_starts
+            .partition_point(|&s| s <= target_line)
+            .saturating_sub(1)
+    } else {
+        prefix_len
+            + tail
+                .seg_starts
+                .partition_point(|&s| s <= target_line)
+                .saturating_sub(1)
+    }
+}
+
+#[inline]
+fn global_seg_start(
+    cache: &crate::state::TranscriptCache,
+    tail: &TranscriptTail,
+    global_idx: usize,
+) -> usize {
+    let prefix_len = cache.prefix_segments.len();
+    if global_idx < prefix_len {
+        cache.prefix_seg_starts[global_idx]
+    } else {
+        tail.seg_starts[global_idx - prefix_len]
+    }
+}
+
+#[inline]
+fn global_seg_len(
+    cache: &crate::state::TranscriptCache,
+    tail: &TranscriptTail,
+    global_idx: usize,
+) -> usize {
+    let prefix_len = cache.prefix_segments.len();
+    if global_idx < prefix_len {
+        prefix_seg_len(&cache.prefix_segments[global_idx], cache)
+    } else {
+        seg_len(&tail.segments[global_idx - prefix_len], cache)
+    }
+}
+
+fn ensure_global_seg_materialized(
+    global_idx: usize,
+    state: &AppState,
+    cache: &mut crate::state::TranscriptCache,
+    tail: &mut TranscriptTail,
+    width: usize,
+) -> Option<usize> {
+    let prefix_len = cache.prefix_segments.len();
+    if global_idx < prefix_len {
+        if let PrefixSegment::Message(msg_idx) = cache.prefix_segments[global_idx] {
+            ensure_prefix_msg_materialized(msg_idx, state, cache, width);
+            return Some(msg_idx);
+        }
+        None
+    } else {
+        let local = global_idx - prefix_len;
+        ensure_segment_materialized(&mut tail.segments[local], state, cache, width);
+        if let TranscriptSegment::Cached(msg_idx) = tail.segments[local] {
+            Some(msg_idx)
+        } else {
+            None
+        }
+    }
+}
+
+fn global_seg_slice<'a>(
+    cache: &'a crate::state::TranscriptCache,
+    tail: &'a TranscriptTail,
+    global_idx: usize,
+) -> &'a [Line<'static>] {
+    let prefix_len = cache.prefix_segments.len();
+    if global_idx < prefix_len {
+        prefix_seg_slice(&cache.prefix_segments[global_idx], cache)
+    } else {
+        seg_slice(&tail.segments[global_idx - prefix_len], cache)
+    }
+}
+
+fn global_seg_action(
+    state: &AppState,
+    cache: &crate::state::TranscriptCache,
+    tail: &TranscriptTail,
+    global_idx: usize,
+) -> Option<crate::state::TranscriptRowAction> {
+    let prefix_len = cache.prefix_segments.len();
+    let (fold_turn, msg_idx_opt) = if global_idx < prefix_len {
+        match &cache.prefix_segments[global_idx] {
+            PrefixSegment::FoldBanner { turn_idx, .. } => (Some(*turn_idx), None),
+            PrefixSegment::Message(msg_idx) => (None, Some(*msg_idx)),
+            _ => (None, None),
+        }
+    } else {
+        match &tail.segments[global_idx - prefix_len] {
+            TranscriptSegment::FoldBanner { turn_idx, .. } => (Some(*turn_idx), None),
+            TranscriptSegment::Cached(msg_idx) => (None, Some(*msg_idx)),
+            _ => (None, None),
+        }
+    };
+    if let Some(turn_idx) = fold_turn {
+        return Some(crate::state::TranscriptRowAction::ToggleTurnFold(turn_idx));
+    }
+    msg_idx_opt.and_then(|msg_idx| {
+        state.chat.messages.get(msg_idx).and_then(|m| {
+            (m["role"].as_str() == Some("tool"))
+                .then(|| m["tool_call_id"].as_str().unwrap_or(""))
+                .filter(|id| !id.is_empty())
+                .map(|id| crate::state::TranscriptRowAction::ToggleToolExpand(id.to_string()))
+        })
+    })
 }
 
 pub(super) fn draw_transcript(
@@ -734,11 +1112,28 @@ pub(super) fn draw_transcript(
     let width = inner.width.saturating_sub(1).max(16) as usize;
     let visible = inner.height as usize;
 
-    // Sync metadata & populate cache for finalized messages without cloning the entire chat per frame.
+    // Sync metadata & extend finalized prefix in O(1) steady state without walking history.
     let theme_gen = super::theme_generation();
     let mut cache = state.transcript_cache.borrow_mut();
-    let (mut segments, seg_starts, total_lines, layout_key) =
-        build_transcript_segments(state, &mut cache, width, theme_gen, main_activity);
+    let mut tail = build_transcript_layout(state, &mut cache, width, theme_gen, main_activity);
+    let total_lines = tail.total_lines;
+    let layout_key = tail.layout_key;
+
+    // Sync user-message line index for O(log U) next/previous user-message jumps only when changed.
+    if !tail.tail_user_lines.is_empty() {
+        let mut ul = state.transcript_user_message_lines.borrow_mut();
+        ul.clear();
+        ul.extend_from_slice(&cache.prefix_user_lines);
+        ul.extend_from_slice(&tail.tail_user_lines);
+        state.transcript_user_lines_gen.set(0);
+    } else if state.transcript_user_lines_gen.get() != cache.prefix_gen
+        || state.transcript_user_message_lines.borrow().len() != cache.prefix_user_lines.len()
+    {
+        let mut ul = state.transcript_user_message_lines.borrow_mut();
+        ul.clear();
+        ul.extend_from_slice(&cache.prefix_user_lines);
+        state.transcript_user_lines_gen.set(cache.prefix_gen);
+    }
 
     let max_scroll = total_lines.saturating_sub(visible);
     state.max_scroll.set(max_scroll);
@@ -821,8 +1216,67 @@ pub(super) fn draw_transcript(
             };
 
             let cache_ref = &mut *cache;
-            for (seg_idx, seg) in segments.iter().enumerate() {
-                let line_base = seg_starts[seg_idx];
+            let prefix_len = cache_ref.prefix_segments.len();
+            for p_idx in 0..prefix_len {
+                let line_base = cache_ref.prefix_seg_starts[p_idx];
+                match &cache_ref.prefix_segments[p_idx] {
+                    PrefixSegment::Message(msg_idx) => {
+                        let msg_idx = *msg_idx;
+                        if cache_ref.search.per_message_matches[msg_idx].is_none() {
+                            let rel = if let Some(slice) =
+                                cache_ref.rendered_messages[msg_idx].as_deref()
+                            {
+                                scan_slice(slice, needle.as_str(), &mut scratch)
+                            } else {
+                                // Render into a temporary buffer rather than pinning far-offscreen
+                                // evicted messages back into `rendered_messages` RAM.
+                                let msg = &state.chat.messages[msg_idx];
+                                let (tmp_lines, _, _) = render_message_lines(
+                                    msg_idx,
+                                    msg,
+                                    state,
+                                    &cache_ref.call_meta,
+                                    &cache_ref.completed_calls,
+                                    width,
+                                );
+                                scan_slice(&tmp_lines, needle.as_str(), &mut scratch)
+                            };
+                            cache_ref.search.per_message_matches[msg_idx] = Some(rel);
+                        }
+                        if let Some(rel) = cache_ref.search.per_message_matches[msg_idx].as_ref() {
+                            match_lines.extend(rel.iter().map(|&r| line_base + r));
+                        }
+                    }
+                    PrefixSegment::Notice(slot) => {
+                        let slot = *slot;
+                        if cache_ref.search.per_notice_matches[slot].is_none() {
+                            let slice = cache_ref
+                                .rendered_notices
+                                .get(slot)
+                                .map_or(&[][..], |(_, lines)| lines.as_slice());
+                            let rel = scan_slice(slice, needle.as_str(), &mut scratch);
+                            cache_ref.search.per_notice_matches[slot] = Some(rel);
+                        }
+                        if let Some(rel) = cache_ref.search.per_notice_matches[slot].as_ref() {
+                            match_lines.extend(rel.iter().map(|&r| line_base + r));
+                        }
+                    }
+                    PrefixSegment::FoldBanner { lines, .. } | PrefixSegment::Owned(lines) => {
+                        for (off, line) in lines.iter().enumerate() {
+                            scratch.clear();
+                            for s in &line.spans {
+                                scratch.push_str(s.content.as_ref());
+                            }
+                            scratch.make_ascii_lowercase();
+                            if scratch.contains(needle.as_str()) {
+                                match_lines.push(line_base + off);
+                            }
+                        }
+                    }
+                }
+            }
+            for (seg_idx, seg) in tail.segments.iter().enumerate() {
+                let line_base = tail.seg_starts[seg_idx];
                 match *seg {
                     TranscriptSegment::Cached(msg_idx) => {
                         if cache_ref.search.per_message_matches[msg_idx].is_none() {
@@ -836,8 +1290,6 @@ pub(super) fn draw_transcript(
                     }
                     TranscriptSegment::Evicted { msg_idx, .. } => {
                         if cache_ref.search.per_message_matches[msg_idx].is_none() {
-                            // Render into a temporary buffer rather than pinning far-offscreen
-                            // evicted messages back into `rendered_messages` RAM.
                             let msg = &state.chat.messages[msg_idx];
                             let (tmp_lines, _, _) = render_message_lines(
                                 msg_idx,
@@ -1051,39 +1503,24 @@ pub(super) fn draw_transcript(
     let mut hit_rows: Vec<(u16, crate::state::TranscriptRowAction)> = Vec::new();
     let mut vis_msg_min = usize::MAX;
     let mut vis_msg_max = 0usize;
-    let first_seg = seg_starts
-        .partition_point(|&s| s <= scroll_top)
-        .saturating_sub(1);
-    for seg_idx in first_seg..segments.len() {
-        let cursor = seg_starts[seg_idx];
+    let total_segs = cache.prefix_segments.len() + tail.segments.len();
+    let first_seg = find_first_global_seg(&cache, &tail, scroll_top);
+    for seg_idx in first_seg..total_segs {
+        let cursor = global_seg_start(&cache, &tail, seg_idx);
         if cursor >= end {
             break;
         }
-        let slen = seg_len(&segments[seg_idx], &cache);
+        let slen = global_seg_len(&cache, &tail, seg_idx);
         let seg_end = cursor + slen;
         if seg_end > scroll_top {
-            ensure_segment_materialized(&mut segments[seg_idx], state, &mut cache, width);
-            if let TranscriptSegment::Cached(msg_idx) = segments[seg_idx] {
+            if let Some(msg_idx) =
+                ensure_global_seg_materialized(seg_idx, state, &mut cache, &mut tail, width)
+            {
                 vis_msg_min = vis_msg_min.min(msg_idx);
                 vis_msg_max = vis_msg_max.max(msg_idx);
             }
-            let seg_action: Option<crate::state::TranscriptRowAction> = match &segments[seg_idx] {
-                TranscriptSegment::FoldBanner { turn_idx, .. } => {
-                    Some(crate::state::TranscriptRowAction::ToggleTurnFold(*turn_idx))
-                }
-                TranscriptSegment::Cached(msg_idx) => {
-                    state.chat.messages.get(*msg_idx).and_then(|m| {
-                        (m["role"].as_str() == Some("tool"))
-                            .then(|| m["tool_call_id"].as_str().unwrap_or(""))
-                            .filter(|id| !id.is_empty())
-                            .map(|id| {
-                                crate::state::TranscriptRowAction::ToggleToolExpand(id.to_string())
-                            })
-                    })
-                }
-                _ => None,
-            };
-            let slice = seg_slice(&segments[seg_idx], &cache);
+            let seg_action = global_seg_action(state, &cache, &tail, seg_idx);
+            let slice = global_seg_slice(&cache, &tail, seg_idx);
             let local_end = end.min(seg_end).saturating_sub(cursor).min(slice.len());
             let local_start = scroll_top.saturating_sub(cursor).min(local_end);
             for (off, raw_line) in slice[local_start..local_end].iter().enumerate() {
@@ -1509,22 +1946,20 @@ pub fn extract_transcript_line(state: &AppState, abs_line: usize) -> Option<Stri
     let width = state.transcript_render_width.get().max(16);
     let theme_gen = super::theme_generation();
     let mut cache = state.transcript_cache.borrow_mut();
-    let (mut segments, seg_starts, total_lines, _) = build_transcript_segments(
+    let mut tail = build_transcript_layout(
         state,
         &mut cache,
         width,
         theme_gen,
         state.main_agent_activity().as_ref(),
     );
-    if abs_line >= total_lines {
+    if abs_line >= tail.total_lines {
         return None;
     }
-    let seg_idx = seg_starts
-        .partition_point(|&s| s <= abs_line)
-        .saturating_sub(1);
-    let cursor = seg_starts[seg_idx];
-    ensure_segment_materialized(&mut segments[seg_idx], state, &mut cache, width);
-    let slice = seg_slice(&segments[seg_idx], &cache);
+    let seg_idx = find_first_global_seg(&cache, &tail, abs_line);
+    let cursor = global_seg_start(&cache, &tail, seg_idx);
+    ensure_global_seg_materialized(seg_idx, state, &mut cache, &mut tail, width);
+    let slice = global_seg_slice(&cache, &tail, seg_idx);
     let line = slice.get(abs_line.saturating_sub(cursor))?;
     Some(line_content_text(line))
 }
@@ -1543,30 +1978,34 @@ pub fn extract_transcript_selection(
     let width = state.transcript_render_width.get().max(16);
     let theme_gen = super::theme_generation();
     let mut cache = state.transcript_cache.borrow_mut();
-    let (mut segments, seg_starts, total_lines, _) =
-        build_transcript_segments(state, &mut cache, width, theme_gen, state.main_agent_activity().as_ref());
-    if total_lines == 0 || start.line >= total_lines {
+    let mut tail = build_transcript_layout(
+        state,
+        &mut cache,
+        width,
+        theme_gen,
+        state.main_agent_activity().as_ref(),
+    );
+    if tail.total_lines == 0 || start.line >= tail.total_lines {
         return None;
     }
-    let last_line = end.line.min(total_lines - 1);
+    let last_line = end.line.min(tail.total_lines - 1);
     let multi_line = start.line < last_line;
 
     let mut out = String::new();
     let mut first_emitted = false;
-    let first_seg = seg_starts
-        .partition_point(|&s| s <= start.line)
-        .saturating_sub(1);
+    let total_segs = cache.prefix_segments.len() + tail.segments.len();
+    let first_seg = find_first_global_seg(&cache, &tail, start.line);
 
-    for seg_idx in first_seg..segments.len() {
-        let cursor = seg_starts[seg_idx];
+    for seg_idx in first_seg..total_segs {
+        let cursor = global_seg_start(&cache, &tail, seg_idx);
         if cursor > last_line {
             break;
         }
-        let slen = seg_len(&segments[seg_idx], &cache);
+        let slen = global_seg_len(&cache, &tail, seg_idx);
         let seg_end = cursor + slen;
         if seg_end > start.line {
-            ensure_segment_materialized(&mut segments[seg_idx], state, &mut cache, width);
-            let slice = seg_slice(&segments[seg_idx], &cache);
+            ensure_global_seg_materialized(seg_idx, state, &mut cache, &mut tail, width);
+            let slice = global_seg_slice(&cache, &tail, seg_idx);
             let local_end = (last_line + 1).min(seg_end).saturating_sub(cursor).min(slice.len());
             let local_start = start.line.saturating_sub(cursor).min(local_end);
             for (off, line) in slice[local_start..local_end].iter().enumerate() {
@@ -1632,25 +2071,23 @@ fn classify_word_char(ch: char) -> WordCharClass {
 
 /// Binary-searches segment prefix sums to read `target_line` in O(log S) time.
 fn transcript_line_plain_at(
-    segments: &mut [TranscriptSegment],
-    seg_starts: &[usize],
+    tail: &mut TranscriptTail,
     state: &AppState,
     cache: &mut crate::state::TranscriptCache,
     width: usize,
     target_line: usize,
 ) -> Option<String> {
-    let idx = seg_starts.partition_point(|&start| start <= target_line);
-    if idx == 0 {
+    if target_line >= tail.total_lines {
         return None;
     }
-    let seg_i = idx - 1;
-    let cursor = seg_starts[seg_i];
-    let slen = seg_len(&segments[seg_i], cache);
+    let seg_i = find_first_global_seg(cache, tail, target_line);
+    let cursor = global_seg_start(cache, tail, seg_i);
+    let slen = global_seg_len(cache, tail, seg_i);
     if target_line >= cursor + slen {
         return None;
     }
-    ensure_segment_materialized(&mut segments[seg_i], state, cache, width);
-    let slice = seg_slice(&segments[seg_i], cache);
+    ensure_global_seg_materialized(seg_i, state, cache, tail, width);
+    let slice = global_seg_slice(cache, tail, seg_i);
     slice.get(target_line - cursor).map(line_content_text)
 }
 
@@ -1662,13 +2099,12 @@ pub fn select_transcript_word(
     let width = state.transcript_render_width.get().max(16);
     let theme_gen = super::theme_generation();
     let mut cache = state.transcript_cache.borrow_mut();
-    let (mut segments, seg_starts, total_lines, _) =
-        build_transcript_segments(state, &mut cache, width, theme_gen, state.main_agent_activity().as_ref());
-    if pt.line >= total_lines {
+    let mut tail =
+        build_transcript_layout(state, &mut cache, width, theme_gen, state.main_agent_activity().as_ref());
+    if pt.line >= tail.total_lines {
         return None;
     }
-    let plain =
-        transcript_line_plain_at(&mut segments, &seg_starts, state, &mut cache, width, pt.line)?;
+    let plain = transcript_line_plain_at(&mut tail, state, &mut cache, width, pt.line)?;
     let mut spans: Vec<(usize, usize, WordCharClass)> = Vec::new();
     let mut col = 0usize;
     for g in plain.graphemes(true) {
@@ -1719,8 +2155,9 @@ pub fn select_transcript_line(
     let width = state.transcript_render_width.get().max(16);
     let theme_gen = super::theme_generation();
     let mut cache = state.transcript_cache.borrow_mut();
-    let (mut segments, seg_starts, total_lines, _) =
-        build_transcript_segments(state, &mut cache, width, theme_gen, state.main_agent_activity().as_ref());
+    let mut tail =
+        build_transcript_layout(state, &mut cache, width, theme_gen, state.main_agent_activity().as_ref());
+    let total_lines = tail.total_lines;
     if line_idx >= total_lines {
         return None;
     }
@@ -1728,14 +2165,9 @@ pub fn select_transcript_line(
     // Walk backward if clicked on a soft-wrapped continuation (`  ↳ `).
     let mut start_line = line_idx;
     while start_line > 0 {
-        let Some(cur_plain) = transcript_line_plain_at(
-            &mut segments,
-            &seg_starts,
-            state,
-            &mut cache,
-            width,
-            start_line,
-        ) else {
+        let Some(cur_plain) =
+            transcript_line_plain_at(&mut tail, state, &mut cache, width, start_line)
+        else {
             break;
         };
         if matches!(decorative_gutter_cols(&cur_plain), Some((_, true))) {
@@ -1748,14 +2180,9 @@ pub fn select_transcript_line(
     // Walk forward across any immediately following soft-wrapped continuations (`  ↳ `).
     let mut end_line = line_idx;
     while end_line + 1 < total_lines {
-        let Some(next_plain) = transcript_line_plain_at(
-            &mut segments,
-            &seg_starts,
-            state,
-            &mut cache,
-            width,
-            end_line + 1,
-        ) else {
+        let Some(next_plain) =
+            transcript_line_plain_at(&mut tail, state, &mut cache, width, end_line + 1)
+        else {
             break;
         };
         if matches!(decorative_gutter_cols(&next_plain), Some((_, true))) {
@@ -1765,22 +2192,10 @@ pub fn select_transcript_line(
         }
     }
 
-    let first_plain = transcript_line_plain_at(
-        &mut segments,
-        &seg_starts,
-        state,
-        &mut cache,
-        width,
-        start_line,
-    )?;
-    let last_plain = transcript_line_plain_at(
-        &mut segments,
-        &seg_starts,
-        state,
-        &mut cache,
-        width,
-        end_line,
-    )?;
+    let first_plain =
+        transcript_line_plain_at(&mut tail, state, &mut cache, width, start_line)?;
+    let last_plain =
+        transcript_line_plain_at(&mut tail, state, &mut cache, width, end_line)?;
     let start_col = match decorative_gutter_cols(&first_plain) {
         Some((gutter_cols, _)) => gutter_cols,
         None if first_plain.starts_with("  ") => 2,
@@ -2305,11 +2720,22 @@ fn format_assistant_body_row(row: Vec<Span<'static>>, max_body_w: usize) -> Line
     line_spans.push(Span::raw("  "));
     let mut used_w = 0usize;
     for span in row {
-        let clean = sanitize_terminal_text_cow(&span.content);
-        let sw = clean.width();
         if used_w >= max_body_w {
             break;
         }
+        if let Some(sw) = clean_ascii_width(&span.content) {
+            if used_w + sw <= max_body_w {
+                line_spans.push(span);
+                used_w += sw;
+            } else {
+                let cut = truncate_display(&span.content, max_body_w.saturating_sub(used_w));
+                line_spans.push(Span::styled(cut, span.style));
+                break;
+            }
+            continue;
+        }
+        let clean = sanitize_terminal_text_cow(&span.content);
+        let sw = clean.width();
         if used_w + sw <= max_body_w {
             line_spans.push(Span::styled(clean.into_owned(), span.style));
             used_w += sw;
@@ -3729,7 +4155,7 @@ fn build_live_tool_body_lines(
     };
     let raw_trimmed = live_output.trim_end();
     let max_lines = if expand_tools { 120 } else { 10 };
-    let total_lines = raw_trimmed.lines().count();
+    let total_lines = count_lines_fast(raw_trimmed);
     let start = total_lines.saturating_sub(max_lines);
     let body_fg = if tool_bg.is_some() {
         c_surface_fg()
@@ -3852,7 +4278,7 @@ fn compact_readonly_tool_note(tool_name: &str, trimmed: &str) -> String {
                 }
                 return first_line[1..first_line.len() - 1].to_string();
             }
-            let n = trimmed.lines().count();
+            let n = count_lines_fast(trimmed);
             format!("{n} line{}", if n == 1 { "" } else { "s" })
         }
         "glob" => {
@@ -3872,7 +4298,7 @@ fn compact_readonly_tool_note(tool_name: &str, trimmed: &str) -> String {
             }
         }
         _ => {
-            let n = trimmed.lines().count();
+            let n = count_lines_fast(trimmed);
             format!("{n} line{}", if n == 1 { "" } else { "s" })
         }
     }
@@ -4088,7 +4514,7 @@ fn render_tool_card(
     // Render unified diffs from `edit`, `write`, or `lsp` with soft-wrapping and full-width tinted rows.
     if has_diff {
         let max_lines = if expand_tools { 250 } else { 22 };
-        let total_lines = trimmed.lines().count();
+        let total_lines = count_lines_fast(trimmed);
         for line in trimmed.lines().take(max_lines) {
             let style = if line.starts_with('+') && !line.starts_with("+++") {
                 Style::default().fg(c_ok()).bg(c_diff_add_bg())
@@ -4137,7 +4563,7 @@ fn render_tool_card(
     } else {
         6
     };
-    let total_lines = trimmed.lines().count();
+    let total_lines = count_lines_fast(trimmed);
     let style = if is_error {
         Style::default().fg(c_err())
     } else {

@@ -614,6 +614,14 @@ pub(crate) fn handle_key_event(
                 state.composer.move_word_right();
                 return LoopEffect::None;
             }
+            KeyCode::Up => {
+                state.jump_prev_user_message();
+                return LoopEffect::None;
+            }
+            KeyCode::Down => {
+                state.jump_next_user_message();
+                return LoopEffect::None;
+            }
             KeyCode::Char('p') => {
                 if state.move_slash_selection(-1) {
                     state.slash_navigated = true;
@@ -738,8 +746,20 @@ pub(crate) fn handle_key_event(
             let action = state.toggle_plan_mode();
             return dispatch_action(state, action, tx);
         }
-        KeyCode::PageUp => state.scroll_up(10),
-        KeyCode::PageDown => state.scroll_down(10),
+        KeyCode::PageUp => {
+            if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) {
+                state.jump_prev_user_message();
+            } else {
+                state.scroll_up(10);
+            }
+        }
+        KeyCode::PageDown => {
+            if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) {
+                state.jump_next_user_message();
+            } else {
+                state.scroll_down(10);
+            }
+        }
         KeyCode::Home if is_ctrl_shortcut(key.modifiers) || state.composer.text.is_empty() => {
             state.scroll_to_top();
         }
@@ -884,8 +904,10 @@ pub(crate) fn handle_key_event(
                 }
             } else if has_at_suggestions {
                 state.move_at_selection(-1);
-            } else if key.modifiers.contains(KeyModifiers::ALT) && state.pop_queued_into_composer() {
-                // Popped queued prompt into composer for editing.
+            } else if key.modifiers.contains(KeyModifiers::ALT) {
+                if !state.pop_queued_into_composer() {
+                    state.jump_prev_user_message();
+                }
             } else if key.modifiers.contains(KeyModifiers::SHIFT) {
                 state.scroll_up(3);
             } else if state.composer.history_idx.is_some()
@@ -903,6 +925,8 @@ pub(crate) fn handle_key_event(
                 }
             } else if has_at_suggestions {
                 state.move_at_selection(1);
+            } else if key.modifiers.contains(KeyModifiers::ALT) {
+                state.jump_next_user_message();
             } else if key.modifiers.contains(KeyModifiers::SHIFT) {
                 state.scroll_down(3);
             } else if state.composer.history_idx.is_some()
@@ -1012,6 +1036,30 @@ fn handle_overlay_key(
             }
             Overlay::Sessions { .. } if state.confirm_delete_session.is_some() => {
                 state.confirm_delete_session = None;
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
+            Overlay::Mcp(mcp) if mcp.add_form.is_some() => {
+                mcp.add_form = None;
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
+            Overlay::Mcp(mcp) if mcp.detail.is_some() => {
+                if let Some(detail) = mcp.detail.as_mut() {
+                    if detail.filtering {
+                        detail.filtering = false;
+                    } else if !detail.filter.is_empty() {
+                        detail.filter.clear();
+                        detail.selected_tool = 0;
+                    } else {
+                        mcp.detail = None;
+                    }
+                }
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
+            Overlay::Mcp(mcp) if mcp.confirm_delete.is_some() => {
+                mcp.confirm_delete = None;
                 state.overlay = Some(overlay);
                 return LoopEffect::None;
             }
@@ -1171,38 +1219,656 @@ fn handle_overlay_key(
                 _ => {}
             }
         }
-        Overlay::Mcp => {
-            let max_scroll = state.overlay_max_scroll.get();
-            match key.code {
-                KeyCode::Up => {
-                    state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(1);
-                }
-                KeyCode::Char('k') if no_ctrl_alt => {
-                    state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(1);
-                }
-                KeyCode::Down => {
-                    state.overlay_scroll = state.overlay_scroll.saturating_add(1).min(max_scroll);
-                }
-                KeyCode::Char('j') if no_ctrl_alt => {
-                    state.overlay_scroll = state.overlay_scroll.saturating_add(1).min(max_scroll);
-                }
-                KeyCode::PageUp => {
-                    state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(10);
-                }
-                KeyCode::PageDown => {
-                    state.overlay_scroll = state.overlay_scroll.saturating_add(10).min(max_scroll);
-                }
-                KeyCode::Char('g') if no_ctrl_alt => state.overlay_scroll = 0,
-                KeyCode::Char('G') if no_ctrl_alt => state.overlay_scroll = max_scroll,
-                KeyCode::Enter => {
-                    state.overlay_scroll = 0;
+        Overlay::Mcp(mcp) => {
+            if let Some(form) = mcp.add_form.as_mut() {
+                // Inline "Add MCP Server" form.
+                if is_ctrl_shortcut(key.modifiers) && key.code == KeyCode::Char('s') {
+                    let form_clone = form.clone();
+                    match state.add_mcp_server_from_form(&form_clone, false) {
+                        Ok(added_name) => {
+                            mcp.draft_enabled.insert(added_name.clone(), true);
+                            mcp.draft_trust_ro.insert(added_name.clone(), false);
+                            mcp.draft_disabled_tools.entry(added_name.clone()).or_default();
+                            let names = state.mcp_overlay_server_names();
+                            if let Some(pos) = names.iter().position(|n| n == &added_name) {
+                                mcp.selected = pos;
+                            }
+                            mcp.add_form = None;
+                            crate::spawn_mcp_connect_with_pending(state, tx);
+                        }
+                        Err(err) => {
+                            form.error = Some(err);
+                        }
+                    }
+                    state.overlay = Some(overlay);
                     return LoopEffect::None;
                 }
-                KeyCode::Char('q') if no_ctrl_alt => {
-                    state.overlay_scroll = 0;
+                match key.code {
+                    KeyCode::Tab | KeyCode::Down => {
+                        form.field = (form.field + 1) % form.field_count();
+                        form.error = None;
+                    }
+                    KeyCode::BackTab | KeyCode::Up => {
+                        let n = form.field_count();
+                        form.field = if form.field == 0 { n - 1 } else { form.field - 1 };
+                        form.error = None;
+                    }
+                    KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right if form.field == 1 => {
+                        form.is_http = !form.is_http;
+                        if form.field >= form.field_count() {
+                            form.field = 0;
+                        }
+                        form.error = None;
+                    }
+                    KeyCode::Char('h' | 'l') if form.field == 1 && no_ctrl_alt => {
+                        form.is_http = !form.is_http;
+                        form.error = None;
+                    }
+                    KeyCode::Enter => {
+                        let form_clone = form.clone();
+                        match state.add_mcp_server_from_form(&form_clone, true) {
+                            Ok(added_name) => {
+                                mcp.draft_enabled.insert(added_name.clone(), true);
+                                mcp.draft_trust_ro.insert(added_name.clone(), false);
+                                mcp.draft_disabled_tools.entry(added_name.clone()).or_default();
+                                let names = state.mcp_overlay_server_names();
+                                if let Some(pos) = names.iter().position(|n| n == &added_name) {
+                                    mcp.selected = pos;
+                                }
+                                mcp.add_form = None;
+                                crate::spawn_mcp_connect_with_pending(state, tx);
+                            }
+                            Err(err) => {
+                                form.error = Some(err);
+                            }
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        let target_buf = match form.field {
+                            0 => Some(&mut form.name),
+                            2 => Some(&mut form.target),
+                            3 if form.is_http => Some(&mut form.bearer_token_env),
+                            _ => None,
+                        };
+                        if let Some(buf) = target_buf {
+                            pop_grapheme(buf);
+                            form.error = None;
+                        }
+                    }
+                    KeyCode::Char('u') if is_ctrl_shortcut(key.modifiers) => {
+                        let target_buf = match form.field {
+                            0 => Some(&mut form.name),
+                            2 => Some(&mut form.target),
+                            3 if form.is_http => Some(&mut form.bearer_token_env),
+                            _ => None,
+                        };
+                        if let Some(buf) = target_buf {
+                            buf.clear();
+                            form.error = None;
+                        }
+                    }
+                    KeyCode::Char('w') if is_ctrl_shortcut(key.modifiers) => {
+                        let target_buf = match form.field {
+                            0 => Some(&mut form.name),
+                            2 => Some(&mut form.target),
+                            3 if form.is_http => Some(&mut form.bearer_token_env),
+                            _ => None,
+                        };
+                        if let Some(buf) = target_buf {
+                            pop_filter_word(buf);
+                            form.error = None;
+                        }
+                    }
+                    KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
+                        let target_buf = match form.field {
+                            0 => Some(&mut form.name),
+                            2 => Some(&mut form.target),
+                            3 if form.is_http => Some(&mut form.bearer_token_env),
+                            _ => None,
+                        };
+                        if let Some(buf) = target_buf {
+                            buf.push(ch);
+                            form.error = None;
+                        }
+                    }
+                    _ => {}
+                }
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
+
+            // Server detail & per-tool inspector view inside `/mcp`.
+            if mcp.detail.is_some() {
+                let server_name = mcp.detail.as_ref().unwrap().server_name.clone();
+                let is_filtering = mcp.detail.as_ref().unwrap().filtering;
+                if is_filtering {
+                    if let Some(detail) = mcp.detail.as_mut() {
+                        match key.code {
+                            KeyCode::Enter | KeyCode::Down | KeyCode::Up => {
+                                detail.filtering = false;
+                            }
+                            KeyCode::Backspace => {
+                                pop_grapheme(&mut detail.filter);
+                                detail.selected_tool = 0;
+                            }
+                            KeyCode::Char('u') if is_ctrl_shortcut(key.modifiers) => {
+                                detail.filter.clear();
+                                detail.selected_tool = 0;
+                            }
+                            KeyCode::Char('w') if is_ctrl_shortcut(key.modifiers) => {
+                                pop_filter_word(&mut detail.filter);
+                                detail.selected_tool = 0;
+                            }
+                            KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
+                                detail.filter.push(ch);
+                                detail.selected_tool = 0;
+                            }
+                            _ => {}
+                        }
+                    }
+                    state.overlay = Some(overlay);
                     return LoopEffect::None;
                 }
-                _ => {}
+
+                let cur_sub_tab = mcp.detail.as_ref().unwrap().sub_tab;
+                let cur_filter = mcp.detail.as_ref().unwrap().filter.clone();
+                let filtered_tools = if cur_sub_tab == 0 {
+                    state.mcp_filtered_server_tools(&server_name, &cur_filter)
+                } else {
+                    Vec::new()
+                };
+                let tool_total = filtered_tools.len();
+                if let Some(detail) = mcp.detail.as_mut()
+                    && detail.selected_tool >= tool_total
+                    && tool_total > 0
+                {
+                    detail.selected_tool = tool_total - 1;
+                }
+
+                if no_ctrl_alt {
+                    match key.code {
+                        KeyCode::Char('q' | 'Q') | KeyCode::Backspace => {
+                            mcp.detail = None;
+                        }
+                        KeyCode::Char('1') => {
+                            if let Some(d) = mcp.detail.as_mut() {
+                                d.sub_tab = 0;
+                                d.scroll = 0;
+                            }
+                        }
+                        KeyCode::Char('2') => {
+                            if let Some(d) = mcp.detail.as_mut() {
+                                d.sub_tab = 1;
+                                d.scroll = 0;
+                            }
+                        }
+                        KeyCode::Char('3') => {
+                            if let Some(d) = mcp.detail.as_mut() {
+                                d.sub_tab = 2;
+                                d.scroll = 0;
+                            }
+                        }
+                        KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                            if let Some(d) = mcp.detail.as_mut() {
+                                d.sub_tab = (d.sub_tab + 1) % 3;
+                                d.scroll = 0;
+                            }
+                        }
+                        KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                            if let Some(d) = mcp.detail.as_mut() {
+                                d.sub_tab = if d.sub_tab == 0 { 2 } else { d.sub_tab - 1 };
+                                d.scroll = 0;
+                            }
+                        }
+                        KeyCode::Char('/') if cur_sub_tab == 0 => {
+                            if let Some(d) = mcp.detail.as_mut() {
+                                d.filtering = true;
+                            }
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            if let Some(d) = mcp.detail.as_mut() {
+                                if d.sub_tab == 0 {
+                                    if tool_total > 0 {
+                                        d.selected_tool = if d.selected_tool == 0 {
+                                            tool_total - 1
+                                        } else {
+                                            d.selected_tool - 1
+                                        };
+                                    }
+                                } else {
+                                    let max_scroll = state.overlay_max_scroll.get();
+                                    d.scroll = d.scroll.min(max_scroll).saturating_sub(1);
+                                }
+                            }
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if let Some(d) = mcp.detail.as_mut() {
+                                if d.sub_tab == 0 {
+                                    if tool_total > 0 {
+                                        d.selected_tool = if d.selected_tool + 1 >= tool_total {
+                                            0
+                                        } else {
+                                            d.selected_tool + 1
+                                        };
+                                    }
+                                } else {
+                                    let max_scroll = state.overlay_max_scroll.get();
+                                    d.scroll = d.scroll.saturating_add(1).min(max_scroll);
+                                }
+                            }
+                        }
+                        KeyCode::PageUp if cur_sub_tab != 0 => {
+                            if let Some(d) = mcp.detail.as_mut() {
+                                let max_scroll = state.overlay_max_scroll.get();
+                                d.scroll = d.scroll.min(max_scroll).saturating_sub(10);
+                            }
+                        }
+                        KeyCode::PageDown if cur_sub_tab != 0 => {
+                            if let Some(d) = mcp.detail.as_mut() {
+                                let max_scroll = state.overlay_max_scroll.get();
+                                d.scroll = d.scroll.saturating_add(10).min(max_scroll);
+                            }
+                        }
+                        KeyCode::Char(' ') if cur_sub_tab == 0 => {
+                            if let Some(d) = mcp.detail.as_ref()
+                                && let Some(tool) = filtered_tools.get(d.selected_tool)
+                            {
+                                if !state.config.mcp.contains_key(&server_name) {
+                                    state.set_warn_toast("Server is not editable in active config.");
+                                } else {
+                                    let set = mcp
+                                        .draft_disabled_tools
+                                        .entry(server_name.clone())
+                                        .or_default();
+                                    let already_disabled = set.remove(&tool.remote_name)
+                                        | set.remove(&tool.qualified_name);
+                                    if !already_disabled {
+                                        set.insert(tool.remote_name.clone());
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::Char('a' | 'A') if cur_sub_tab == 0 => {
+                            if !state.config.mcp.contains_key(&server_name) {
+                                state.set_warn_toast("Server is not editable in active config.");
+                            } else if !filtered_tools.is_empty() {
+                                let set = mcp
+                                    .draft_disabled_tools
+                                    .entry(server_name.clone())
+                                    .or_default();
+                                for tool in &filtered_tools {
+                                    set.remove(&tool.remote_name);
+                                    set.remove(&tool.qualified_name);
+                                }
+                                state.set_info_toast(format!(
+                                    "Enabled {} tool(s) on `{server_name}` (Enter to apply · s to save).",
+                                    filtered_tools.len()
+                                ));
+                            }
+                        }
+                        KeyCode::Char('n' | 'N') if cur_sub_tab == 0 => {
+                            if !state.config.mcp.contains_key(&server_name) {
+                                state.set_warn_toast("Server is not editable in active config.");
+                            } else if !filtered_tools.is_empty() {
+                                let set = mcp
+                                    .draft_disabled_tools
+                                    .entry(server_name.clone())
+                                    .or_default();
+                                for tool in &filtered_tools {
+                                    set.insert(tool.remote_name.clone());
+                                }
+                                state.set_info_toast(format!(
+                                    "Disabled {} tool(s) on `{server_name}` (Enter to apply · s to save).",
+                                    filtered_tools.len()
+                                ));
+                            }
+                        }
+                        KeyCode::Char('t' | 'T') => {
+                            if let Some(cfg) = state.config.mcp.get(&server_name) {
+                                let cur = mcp
+                                    .draft_trust_ro
+                                    .get(&server_name)
+                                    .copied()
+                                    .unwrap_or(cfg.trust_readonly_hints);
+                                mcp.draft_trust_ro.insert(server_name.clone(), !cur);
+                            }
+                        }
+                        KeyCode::Char('r' | 'R') => {
+                            if state.mcp_draft_has_changes(mcp) {
+                                let _ = state.apply_mcp_draft(
+                                    &mcp.draft_enabled,
+                                    &mcp.draft_trust_ro,
+                                    &mcp.draft_disabled_tools,
+                                    false,
+                                );
+                            }
+                            crate::spawn_mcp_connect_with_pending(state, tx);
+                            state.set_info_toast("Reconnecting MCP servers…");
+                        }
+                        KeyCode::Char('o' | 'O') => {
+                            if state.config.mcp.get(&server_name).is_some_and(|c| c.is_http()) {
+                                state.overlay_scroll = 0;
+                                state.push_notice(
+                                    format!(
+                                        "Starting OAuth 2.0 PKCE login for MCP server `{server_name}`…"
+                                    ),
+                                    false,
+                                );
+                                return dispatch_action(
+                                    state,
+                                    CommandAction::McpAuth {
+                                        server: server_name,
+                                    },
+                                    tx,
+                                );
+                            } else {
+                                state.set_warn_toast(format!(
+                                    "`{server_name}` is a stdio server (OAuth applies to HTTP servers only)."
+                                ));
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if state.mcp_draft_has_changes(mcp) {
+                                let reconnect = state.apply_mcp_draft(
+                                    &mcp.draft_enabled,
+                                    &mcp.draft_trust_ro,
+                                    &mcp.draft_disabled_tools,
+                                    false,
+                                );
+                                if reconnect {
+                                    crate::spawn_mcp_connect_with_pending(state, tx);
+                                }
+                            }
+                            mcp.detail = None;
+                        }
+                        KeyCode::Char('s' | 'S') => {
+                            if state.mcp_draft_has_changes(mcp) {
+                                let reconnect = state.apply_mcp_draft(
+                                    &mcp.draft_enabled,
+                                    &mcp.draft_trust_ro,
+                                    &mcp.draft_disabled_tools,
+                                    true,
+                                );
+                                if reconnect {
+                                    crate::spawn_mcp_connect_with_pending(state, tx);
+                                }
+                                mcp.detail = None;
+                            } else {
+                                state.set_info_toast("No pending MCP changes to save.");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
+
+            let server_names = state.mcp_overlay_server_names();
+            let total = server_names.len();
+            if mcp.selected >= total && total > 0 {
+                mcp.selected = total - 1;
+            }
+            let selected_name = server_names.get(mcp.selected).cloned();
+
+            // `Ctrl+D` deletes the selected server (two-press confirm, matching `/provider`).
+            if is_ctrl_shortcut(key.modifiers) && key.code == KeyCode::Char('d') && mcp.tab == 0 {
+                if let Some(name) = selected_name.as_deref() {
+                    if !state.config.mcp.contains_key(name) {
+                        state.set_warn_toast(format!("`{name}` is not editable in config."));
+                    } else if mcp.confirm_delete.as_deref() == Some(name) {
+                        mcp.confirm_delete = None;
+                        match state.remove_mcp_server(name) {
+                            Ok(()) => {
+                                mcp.draft_enabled.remove(name);
+                                mcp.draft_trust_ro.remove(name);
+                                mcp.draft_disabled_tools.remove(name);
+                                let new_len = state.mcp_overlay_server_names().len();
+                                if mcp.selected >= new_len && new_len > 0 {
+                                    mcp.selected = new_len - 1;
+                                }
+                                crate::spawn_mcp_connect_with_pending(state, tx);
+                            }
+                            Err(err) => state.set_warn_toast(err),
+                        }
+                    } else {
+                        mcp.confirm_delete = Some(name.to_string());
+                        state.set_warn_toast(format!(
+                            "Press x or Ctrl+D again to remove MCP server `{name}` (Esc cancels)."
+                        ));
+                    }
+                }
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
+
+            if no_ctrl_alt {
+                match key.code {
+                    KeyCode::Char('1') => {
+                        mcp.tab = 0;
+                        mcp.confirm_delete = None;
+                        state.overlay_scroll = 0;
+                    }
+                    KeyCode::Char('2') => {
+                        mcp.tab = 1;
+                        mcp.confirm_delete = None;
+                        state.overlay_scroll = 0;
+                    }
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        mcp.tab = if mcp.tab == 0 { 1 } else { 0 };
+                        mcp.confirm_delete = None;
+                        state.overlay_scroll = 0;
+                    }
+                    KeyCode::Left | KeyCode::Char('h') => {
+                        if mcp.tab != 0 {
+                            mcp.tab = 0;
+                            mcp.confirm_delete = None;
+                            state.overlay_scroll = 0;
+                        }
+                    }
+                    KeyCode::Right | KeyCode::Char('l' | 'd' | 'D' | 'i' | 'I') if mcp.tab == 0 => {
+                        mcp.confirm_delete = None;
+                        if let Some(name) = selected_name {
+                            mcp.detail = Some(crate::state::McpServerDetailView {
+                                server_name: name,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    KeyCode::Char('e' | 'E') => {
+                        state.overlay_scroll = 0;
+                        return LoopEffect::EditConfig;
+                    }
+                    KeyCode::Char('q' | 'Q') => {
+                        state.overlay_scroll = 0;
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('a' | 'A') if mcp.tab == 0 => {
+                        mcp.confirm_delete = None;
+                        mcp.add_form = Some(crate::state::McpAddForm::new());
+                    }
+                    KeyCode::Char('m' | 'M') if mcp.tab == 0 => {
+                        if state.enable_global_mcp_tool() {
+                            crate::spawn_mcp_connect_with_pending(state, tx);
+                        }
+                    }
+                    KeyCode::Char('r' | 'R') if mcp.tab == 0 => {
+                        mcp.confirm_delete = None;
+                        if state.mcp_draft_has_changes(mcp) {
+                            let _ = state.apply_mcp_draft(
+                                &mcp.draft_enabled,
+                                &mcp.draft_trust_ro,
+                                &mcp.draft_disabled_tools,
+                                false,
+                            );
+                        }
+                        crate::spawn_mcp_connect_with_pending(state, tx);
+                        state.set_info_toast("Reconnecting MCP servers…");
+                    }
+                    KeyCode::Char('o' | 'O') if mcp.tab == 0 => {
+                        mcp.confirm_delete = None;
+                        if let Some(name) = selected_name {
+                            if state.config.mcp.get(&name).is_some_and(|c| c.is_http()) {
+                                state.overlay_scroll = 0;
+                                state.push_notice(
+                                    format!("Starting OAuth 2.0 PKCE login for MCP server `{name}`…"),
+                                    false,
+                                );
+                                return dispatch_action(
+                                    state,
+                                    CommandAction::McpAuth { server: name },
+                                    tx,
+                                );
+                            } else {
+                                state.set_warn_toast(format!(
+                                    "`{name}` is a stdio server (OAuth applies to HTTP servers only)."
+                                ));
+                            }
+                        }
+                    }
+                    KeyCode::Char('x' | 'X') | KeyCode::Delete if mcp.tab == 0 => {
+                        if let Some(name) = selected_name.as_deref() {
+                            if !state.config.mcp.contains_key(name) {
+                                state.set_warn_toast(format!("`{name}` is not editable in config."));
+                            } else if mcp.confirm_delete.as_deref() == Some(name) {
+                                mcp.confirm_delete = None;
+                                match state.remove_mcp_server(name) {
+                                    Ok(()) => {
+                                        mcp.draft_enabled.remove(name);
+                                        mcp.draft_trust_ro.remove(name);
+                                        mcp.draft_disabled_tools.remove(name);
+                                        let new_len = state.mcp_overlay_server_names().len();
+                                        if mcp.selected >= new_len && new_len > 0 {
+                                            mcp.selected = new_len - 1;
+                                        }
+                                        crate::spawn_mcp_connect_with_pending(state, tx);
+                                    }
+                                    Err(err) => state.set_warn_toast(err),
+                                }
+                            } else {
+                                mcp.confirm_delete = Some(name.to_string());
+                                state.set_warn_toast(format!(
+                                    "Press x again to remove MCP server `{name}` (Esc cancels)."
+                                ));
+                            }
+                        }
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        mcp.confirm_delete = None;
+                        if mcp.tab == 0 {
+                            if total > 0 {
+                                mcp.selected = if mcp.selected == 0 {
+                                    total - 1
+                                } else {
+                                    mcp.selected - 1
+                                };
+                            }
+                        } else {
+                            let max_scroll = state.overlay_max_scroll.get();
+                            state.overlay_scroll =
+                                state.overlay_scroll.min(max_scroll).saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        mcp.confirm_delete = None;
+                        if mcp.tab == 0 {
+                            if total > 0 {
+                                mcp.selected = if mcp.selected + 1 >= total {
+                                    0
+                                } else {
+                                    mcp.selected + 1
+                                };
+                            }
+                        } else {
+                            let max_scroll = state.overlay_max_scroll.get();
+                            state.overlay_scroll =
+                                state.overlay_scroll.saturating_add(1).min(max_scroll);
+                        }
+                    }
+                    KeyCode::PageUp if mcp.tab == 1 => {
+                        let max_scroll = state.overlay_max_scroll.get();
+                        state.overlay_scroll =
+                            state.overlay_scroll.min(max_scroll).saturating_sub(10);
+                    }
+                    KeyCode::PageDown if mcp.tab == 1 => {
+                        let max_scroll = state.overlay_max_scroll.get();
+                        state.overlay_scroll =
+                            state.overlay_scroll.saturating_add(10).min(max_scroll);
+                    }
+                    KeyCode::Char(' ') if mcp.tab == 0 => {
+                        mcp.confirm_delete = None;
+                        if let Some(name) = selected_name {
+                            if let Some(cfg) = state.config.mcp.get(&name) {
+                                let cur = mcp
+                                    .draft_enabled
+                                    .get(&name)
+                                    .copied()
+                                    .unwrap_or(cfg.enabled);
+                                mcp.draft_enabled.insert(name, !cur);
+                            } else {
+                                state.set_warn_toast("Server is not in active config.");
+                            }
+                        }
+                    }
+                    KeyCode::Char('t' | 'T') if mcp.tab == 0 => {
+                        mcp.confirm_delete = None;
+                        if let Some(name) = selected_name
+                            && let Some(cfg) = state.config.mcp.get(&name)
+                        {
+                            let cur = mcp
+                                .draft_trust_ro
+                                .get(&name)
+                                .copied()
+                                .unwrap_or(cfg.trust_readonly_hints);
+                            mcp.draft_trust_ro.insert(name, !cur);
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if mcp.tab == 0 {
+                            if state.mcp_draft_has_changes(mcp) {
+                                let reconnect = state.apply_mcp_draft(
+                                    &mcp.draft_enabled,
+                                    &mcp.draft_trust_ro,
+                                    &mcp.draft_disabled_tools,
+                                    false,
+                                );
+                                if reconnect {
+                                    crate::spawn_mcp_connect_with_pending(state, tx);
+                                }
+                                state.overlay_scroll = 0;
+                                return LoopEffect::None;
+                            }
+                            if let Some(name) = selected_name {
+                                mcp.detail = Some(crate::state::McpServerDetailView {
+                                    server_name: name,
+                                    ..Default::default()
+                                });
+                                state.overlay = Some(overlay);
+                                return LoopEffect::None;
+                            }
+                        }
+                        state.overlay_scroll = 0;
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('s' | 'S') if mcp.tab == 0 => {
+                        if state.mcp_draft_has_changes(mcp) {
+                            let reconnect = state.apply_mcp_draft(
+                                &mcp.draft_enabled,
+                                &mcp.draft_trust_ro,
+                                &mcp.draft_disabled_tools,
+                                true,
+                            );
+                            if reconnect {
+                                crate::spawn_mcp_connect_with_pending(state, tx);
+                            }
+                            state.overlay_scroll = 0;
+                            return LoopEffect::None;
+                        } else {
+                            state.set_info_toast("No pending MCP changes to save.");
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         Overlay::TrustWorkspace => {
@@ -3709,6 +4375,21 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
     } else {
         0
     };
+    let mcp_total = if matches!(state.overlay, Some(Overlay::Mcp(_))) {
+        state.mcp_overlay_server_names().len()
+    } else {
+        0
+    };
+    let mcp_detail_tool_total = if let Some(Overlay::Mcp(mcp)) = &state.overlay
+        && let Some(detail) = &mcp.detail
+        && detail.sub_tab == 0
+    {
+        state
+            .mcp_filtered_server_tools(&detail.server_name, &detail.filter)
+            .len()
+    } else {
+        0
+    };
     let Some(overlay) = state.overlay.as_mut() else {
         return;
     };
@@ -3716,11 +4397,40 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
     let step = 3usize;
     match overlay {
         Overlay::Help
-        | Overlay::Mcp
         | Overlay::TrustWorkspace
         | Overlay::MinimalConfirm
         | Overlay::WebToolsConfirm { .. } => {
             if up {
+                state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(step);
+            } else {
+                state.overlay_scroll = state.overlay_scroll.saturating_add(step).min(max_scroll);
+            }
+        }
+        Overlay::Mcp(mcp) => {
+            if mcp.add_form.is_some() {
+                return;
+            }
+            if let Some(detail) = mcp.detail.as_mut() {
+                if detail.sub_tab == 0 {
+                    if up {
+                        detail.selected_tool = detail.selected_tool.saturating_sub(1);
+                    } else if mcp_detail_tool_total > 0 {
+                        detail.selected_tool = (detail.selected_tool + 1).min(mcp_detail_tool_total - 1);
+                    }
+                } else if up {
+                    detail.scroll = detail.scroll.min(max_scroll).saturating_sub(step);
+                } else {
+                    detail.scroll = detail.scroll.saturating_add(step).min(max_scroll);
+                }
+                return;
+            }
+            if mcp.tab == 0 {
+                if up {
+                    mcp.selected = mcp.selected.saturating_sub(1);
+                } else if mcp_total > 0 {
+                    mcp.selected = (mcp.selected + 1).min(mcp_total - 1);
+                }
+            } else if up {
                 state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(step);
             } else {
                 state.overlay_scroll = state.overlay_scroll.saturating_add(step).min(max_scroll);
@@ -6001,6 +6711,14 @@ fn handle_vim_copy_mode_key(state: &mut AppState, key: KeyEvent) -> LoopEffect {
         KeyCode::Char('G') => {
             mode.cursor.line = max_line;
             mode.cursor.col = 0;
+        }
+        KeyCode::Char('{' | '[') => {
+            state.copy_mode_jump_user_message(false);
+            return LoopEffect::None;
+        }
+        KeyCode::Char('}' | ']') => {
+            state.copy_mode_jump_user_message(true);
+            return LoopEffect::None;
         }
         KeyCode::PageDown => {
             mode.cursor.line = mode

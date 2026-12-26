@@ -744,6 +744,37 @@ pub struct AtSuggestCache {
     pub items: Vec<String>,
 }
 
+/// Key identifying when the cached finalized transcript prefix segment index can be reused
+/// across frames in O(1) without re-iterating `chat.messages`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptPrefixKey {
+    pub layout_key: TranscriptLayoutKey,
+    pub start_idx: usize,
+    pub fold_state_gen: u64,
+    pub clear_before_index: Option<usize>,
+    pub notices_gen: u64,
+    pub notices_count: usize,
+    pub busy: bool,
+    pub empty_welcome: bool,
+}
+
+/// One segment stored in the cached finalized prefix of `TranscriptCache`.
+#[derive(Debug, Clone)]
+pub enum PrefixSegment {
+    /// Finalized chat message at `chat.messages[msg_idx]` (resident in `rendered_messages[msg_idx]`
+    /// or evicted with exact height in `cached_line_counts[msg_idx]`).
+    Message(usize),
+    /// Cached rendered inline notice bucket at `rendered_notices[slot]`.
+    Notice(usize),
+    /// Clickable collapsed-turn summary banner for a folded multi-step turn.
+    FoldBanner {
+        turn_idx: usize,
+        lines: Vec<Line<'static>>,
+    },
+    /// Static owned lines (leading spacer, context-cleared divider, etc.).
+    Owned(Vec<Line<'static>>),
+}
+
 /// Per-message finalized transcript line cache + incrementally maintained tool-call metadata.
 #[derive(Debug, Default)]
 pub struct TranscriptCache {
@@ -783,6 +814,17 @@ pub struct TranscriptCache {
     pub rendered_notices: Vec<(usize, Vec<Line<'static>>)>,
     /// Number of messages already reflected in `call_meta` and `completed_calls`.
     pub indexed_messages: usize,
+    /// Cached finalized prefix segment index so 80ms ticks, scrolling, streaming, and mouse
+    /// interaction on multi-thousand-message threads are O(log M + visible_height) instead of O(M).
+    pub prefix_key: Option<TranscriptPrefixKey>,
+    pub prefix_segments: Vec<PrefixSegment>,
+    pub prefix_seg_starts: Vec<usize>,
+    pub prefix_total_lines: usize,
+    pub prefix_msg_end: usize,
+    pub prefix_notice_cursor: usize,
+    /// Sorted 0-based rendered line start of every `"user"` message in the finalized prefix.
+    pub prefix_user_lines: Vec<usize>,
+    pub prefix_gen: u64,
     /// Incremental cached lines for the active streaming assistant reply.
     pub streaming: StreamingRenderCache,
     /// Incremental cached lines for active streaming reasoning tokens.
@@ -797,7 +839,19 @@ pub struct TranscriptCache {
 }
 
 impl TranscriptCache {
+    pub fn clear_prefix_segments(&mut self) {
+        self.prefix_key = None;
+        self.prefix_segments.clear();
+        self.prefix_seg_starts.clear();
+        self.prefix_total_lines = 0;
+        self.prefix_msg_end = 0;
+        self.prefix_notice_cursor = 0;
+        self.prefix_user_lines.clear();
+        self.prefix_gen = self.prefix_gen.wrapping_add(1);
+    }
+
     pub fn invalidate(&mut self) {
+        self.clear_prefix_segments();
         self.key = None;
         self.rendered_messages.clear();
         self.cached_line_counts.clear();
@@ -841,6 +895,9 @@ impl TranscriptCache {
 
     /// Drops a message's cached lines AND its known line count (forcing a full re-render).
     pub fn invalidate_message_slot(&mut self, idx: usize) {
+        if idx < self.prefix_msg_end {
+            self.clear_prefix_segments();
+        }
         if let Some(slot) = self.rendered_messages.get_mut(idx)
             && let Some(prev) = slot.take()
         {
@@ -929,6 +986,9 @@ impl TranscriptCache {
             self.cached_line_counts.truncate(keep);
             self.dangling_cached_indices.retain(|&idx| idx < keep);
             self.assistant_prefix_cache.retain(|&idx, _| idx < keep);
+            if keep < self.prefix_msg_end {
+                self.clear_prefix_segments();
+            }
             self.sync_metadata(new_messages);
         }
         self.streaming.clear();
@@ -987,6 +1047,7 @@ impl TranscriptCache {
                     && prev.compaction_before == key.compaction_before
             });
             self.key = Some(key);
+            self.clear_prefix_segments();
             self.rendered_messages.clear();
             self.cached_total_lines = 0;
             self.cached_message_count = 0;
@@ -999,6 +1060,7 @@ impl TranscriptCache {
             }
         }
         if self.rendered_messages.len() > message_count {
+            self.clear_prefix_segments();
             for lines in self.rendered_messages[message_count..].iter().flatten() {
                 self.cached_total_lines = self.cached_total_lines.saturating_sub(lines.len());
                 self.cached_message_count = self.cached_message_count.saturating_sub(1);
@@ -2265,6 +2327,77 @@ pub enum ToolSaveTarget {
     Profile,
 }
 
+/// Inline form for adding a new stdio or Streamable HTTP MCP server from `/mcp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpAddForm {
+    pub name: String,
+    /// `false` = local stdio (`command` + `args`), `true` = remote Streamable HTTP (`url`).
+    pub is_http: bool,
+    /// Endpoint URL (when `is_http`) or shell command line (when `!is_http`).
+    pub target: String,
+    /// Optional env var holding a bearer token (HTTP only, e.g. `GITHUB_TOKEN`).
+    pub bearer_token_env: String,
+    /// Active field: `0` = name, `1` = transport, `2` = target, `3` = bearer_token_env (HTTP only).
+    pub field: usize,
+    pub error: Option<String>,
+}
+
+impl McpAddForm {
+    pub fn new() -> Self {
+        Self {
+            name: String::new(),
+            is_http: true,
+            target: String::new(),
+            bearer_token_env: String::new(),
+            field: 0,
+            error: None,
+        }
+    }
+
+    pub fn field_count(&self) -> usize {
+        if self.is_http { 4 } else { 3 }
+    }
+}
+
+/// Detailed view inside `Overlay::Mcp` inspecting one server's metadata, discovered tools
+/// (with per-tool enable/disable checkboxes), resources, and prompts.
+#[derive(Debug, Clone, Default)]
+pub struct McpServerDetailView {
+    pub server_name: String,
+    /// Sub-tab inside the server detail view: `0` = Tools, `1` = Resources, `2` = Prompts.
+    pub sub_tab: usize,
+    /// Selected tool index within the filtered tool list on sub-tab `0`.
+    pub selected_tool: usize,
+    /// Scroll offset for Resources (`sub_tab == 1`) and Prompts (`sub_tab == 2`).
+    pub scroll: usize,
+    /// Live case-insensitive filter query for tools on sub-tab `0`.
+    pub filter: String,
+    /// `true` while typing into the tool filter bar (`/`).
+    pub filtering: bool,
+}
+
+/// Interactive MCP management overlay state (opened by `/mcp`).
+#[derive(Debug, Clone, Default)]
+pub struct McpOverlayState {
+    /// Draft enabled/disabled map (`server_name -> enabled`), initialized from `state.config.mcp`.
+    pub draft_enabled: std::collections::BTreeMap<String, bool>,
+    /// Draft `trust_readonly_hints` map (`server_name -> trusted`).
+    pub draft_trust_ro: std::collections::BTreeMap<String, bool>,
+    /// Draft per-server disabled tool names (`server_name -> set of remote_name`).
+    pub draft_disabled_tools:
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Currently selected server index on Tab 0.
+    pub selected: usize,
+    /// Two-press confirmation target for removing a configured server (`x` / `Delete`).
+    pub confirm_delete: Option<String>,
+    /// Optional inline form for adding a new MCP server (`a`).
+    pub add_form: Option<McpAddForm>,
+    /// Optional drill-down detail view inspecting one server's tools, resources, and prompts.
+    pub detail: Option<McpServerDetailView>,
+    /// Active tab: `0` = MCP Servers, `1` = Custom Tools (`[[tools]]`).
+    pub tab: usize,
+}
+
 /// Interactive modal overlays triggered by slash commands or hotkeys.
 #[derive(Debug, Clone)]
 pub enum Overlay {
@@ -2355,7 +2488,7 @@ pub enum Overlay {
         filter: String,
         selected: usize,
     },
-    Mcp,
+    Mcp(McpOverlayState),
     Tools {
         draft: entropy::ToolSet,
         selected: usize,
@@ -2811,6 +2944,11 @@ pub struct AppState {
     pub transcript_scroll_top: Cell<usize>,
     /// Total rendered transcript lines on the last transcript draw.
     pub transcript_total_lines: Cell<usize>,
+    /// Sorted 0-based rendered starting lines of every `"user"` message in the current transcript,
+    /// populated by `draw_transcript` for O(log U) next/previous user-message jumps.
+    pub transcript_user_message_lines: RefCell<Vec<usize>>,
+    /// Generation tracker so `draw_transcript` only syncs `transcript_user_message_lines` when changed.
+    pub transcript_user_lines_gen: Cell<u64>,
     /// Active mouse text selection inside the transcript (when no modal overlay is active).
     pub transcript_selection: Option<TranscriptSelection>,
     /// Active keyboard-only Vim transcript navigation / visual-selection copy mode (`Alt+V` / `F8` / `/select`).
@@ -3048,6 +3186,8 @@ impl AppState {
             transcript_render_width: Cell::new(0),
             transcript_scroll_top: Cell::new(0),
             transcript_total_lines: Cell::new(0),
+            transcript_user_message_lines: RefCell::new(Vec::new()),
+            transcript_user_lines_gen: Cell::new(0),
             transcript_selection: None,
             transcript_copy_mode: None,
             screen_selection: None,
@@ -3242,6 +3382,8 @@ impl AppState {
     pub fn invalidate_transcript_cache(&self) {
         self.transcript_cache.borrow_mut().invalidate();
         self.visible_plain_lines.borrow_mut().1.clear();
+        self.transcript_user_message_lines.borrow_mut().clear();
+        self.transcript_user_lines_gen.set(0);
     }
 
     /// Loads persisted per-model usage stats (backfilling historical chats once if needed) and
@@ -3959,6 +4101,119 @@ impl AppState {
         self.scroll_from_bottom = 0;
         self.scroll_top_anchor.set(None);
         self.auto_follow = true;
+    }
+
+    /// Jumps the transcript viewport to the previous user message strictly above the current
+    /// scroll top. Returns `true` when the viewport moved.
+    pub fn jump_prev_user_message(&mut self) -> bool {
+        let user_lines = self.transcript_user_message_lines.borrow().clone();
+        if user_lines.is_empty() {
+            self.set_info_toast("No user messages in this transcript.");
+            return false;
+        }
+        let max = self.max_scroll.get();
+        if max == 0 {
+            self.set_info_toast("Transcript fits on screen.");
+            return false;
+        }
+        let cur_top = self.current_transcript_scroll_top();
+        let idx = user_lines.partition_point(|&l| l < cur_top);
+        if idx == 0 {
+            if cur_top > 0 {
+                self.scroll_to_top();
+                self.set_info_toast(format!("User message 1/{}", user_lines.len()));
+                return true;
+            }
+            self.set_info_toast(format!("Already at first user message (1/{})", user_lines.len()));
+            return false;
+        }
+        let target_idx = idx - 1;
+        let target_top = user_lines[target_idx].min(max);
+        self.scroll_from_bottom = max.saturating_sub(target_top);
+        self.transcript_scroll_top.set(target_top);
+        if self.scroll_from_bottom == 0 {
+            self.scroll_top_anchor.set(None);
+            self.auto_follow = true;
+        } else {
+            self.scroll_top_anchor.set(Some(target_top));
+            self.auto_follow = false;
+        }
+        self.set_info_toast(format!(
+            "User message {}/{}",
+            target_idx + 1,
+            user_lines.len()
+        ));
+        true
+    }
+
+    /// Jumps the transcript viewport to the next user message strictly below the current
+    /// scroll top (or to the bottom if already past the last user message). Returns `true` when
+    /// the viewport moved.
+    pub fn jump_next_user_message(&mut self) -> bool {
+        let user_lines = self.transcript_user_message_lines.borrow().clone();
+        if user_lines.is_empty() {
+            self.set_info_toast("No user messages in this transcript.");
+            return false;
+        }
+        let max = self.max_scroll.get();
+        if max == 0 || self.auto_follow {
+            self.set_info_toast("Already at latest message.");
+            return false;
+        }
+        let cur_top = self.current_transcript_scroll_top();
+        let idx = user_lines.partition_point(|&l| l <= cur_top);
+        if let Some(&target_line) = user_lines.get(idx) {
+            let target_top = target_line.min(max);
+            if target_top >= max {
+                self.scroll_to_bottom();
+                self.set_info_toast(format!(
+                    "User message {}/{} (bottom)",
+                    idx + 1,
+                    user_lines.len()
+                ));
+            } else {
+                self.scroll_from_bottom = max.saturating_sub(target_top);
+                self.transcript_scroll_top.set(target_top);
+                self.scroll_top_anchor.set(Some(target_top));
+                self.auto_follow = false;
+                self.set_info_toast(format!("User message {}/{}", idx + 1, user_lines.len()));
+            }
+            true
+        } else {
+            self.scroll_to_bottom();
+            self.set_info_toast("Jumped to bottom.");
+            true
+        }
+    }
+
+    /// Moves the Vim copy-mode cursor to the previous (`forward = false`) or next (`forward = true`)
+    /// user message line.
+    pub fn copy_mode_jump_user_message(&mut self, forward: bool) -> bool {
+        let Some(mut mode) = self.transcript_copy_mode else {
+            return false;
+        };
+        let user_lines = self.transcript_user_message_lines.borrow().clone();
+        if user_lines.is_empty() {
+            return false;
+        }
+        let cur = mode.cursor.line;
+        let target = if forward {
+            let idx = user_lines.partition_point(|&l| l <= cur);
+            user_lines.get(idx).copied()
+        } else {
+            let idx = user_lines.partition_point(|&l| l < cur);
+            idx.checked_sub(1).map(|i| user_lines[i])
+        };
+        if let Some(line) = target {
+            let max_line = self.transcript_total_lines.get().saturating_sub(1);
+            mode.cursor.line = line.min(max_line);
+            mode.cursor.col = 0;
+            self.transcript_copy_mode = Some(mode);
+            self.sync_copy_mode_selection();
+            true
+        } else {
+            false
+        }
     }
 
     /// Computes the current top-visible transcript line index, matching `draw_transcript`.
@@ -6244,6 +6499,389 @@ impl AppState {
         });
     }
 
+    /// Opens the interactive `/mcp` management overlay pre-populated with configured MCP servers.
+    pub fn open_mcp_overlay(&mut self) {
+        self.transcript_selection = None;
+        self.overlay_scroll = 0;
+        let mut draft_enabled = std::collections::BTreeMap::new();
+        let mut draft_trust_ro = std::collections::BTreeMap::new();
+        let mut draft_disabled_tools = std::collections::BTreeMap::new();
+        for (name, cfg) in &self.config.mcp {
+            draft_enabled.insert(name.clone(), cfg.enabled);
+            draft_trust_ro.insert(name.clone(), cfg.trust_readonly_hints);
+            let disabled_set: std::collections::BTreeSet<String> =
+                cfg.disabled_tools.iter().cloned().collect();
+            draft_disabled_tools.insert(name.clone(), disabled_set);
+        }
+        self.overlay = Some(Overlay::Mcp(McpOverlayState {
+            draft_enabled,
+            draft_trust_ro,
+            draft_disabled_tools,
+            selected: 0,
+            confirm_delete: None,
+            add_form: None,
+            detail: None,
+            tab: 0,
+        }));
+    }
+
+    /// Returns ALL discovered tools (enabled and disabled) for `server_name`, falling back to
+    /// `self.mcp_statuses` when `self.mcp_manager` is absent (e.g., offline or unit tests).
+    pub fn mcp_server_all_tools(&self, server_name: &str) -> Vec<entropy::McpToolInfo> {
+        if let Some(mgr) = &self.mcp_manager {
+            let mut tools: Vec<entropy::McpToolInfo> = mgr
+                .all_live_tools()
+                .into_iter()
+                .filter(|t| t.server == server_name)
+                .collect();
+            tools.sort_by(|a, b| a.remote_name.cmp(&b.remote_name));
+            return tools;
+        }
+        let Some(st) = self.mcp_statuses.iter().find(|s| s.name == server_name) else {
+            return Vec::new();
+        };
+        let prefix = format!("mcp__{server_name}__");
+        let mut tools: Vec<entropy::McpToolInfo> = st
+            .tools
+            .iter()
+            .map(|raw| {
+                let remote = raw.strip_prefix(&prefix).unwrap_or(raw).to_string();
+                let qualified = if raw.starts_with("mcp__") {
+                    raw.clone()
+                } else {
+                    format!("{prefix}{raw}")
+                };
+                entropy::McpToolInfo {
+                    qualified_name: qualified,
+                    server: server_name.to_string(),
+                    remote_name: remote,
+                    description: String::new(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    read_only_hint: None,
+                    destructive_hint: None,
+                }
+            })
+            .collect();
+        tools.sort_by(|a, b| a.remote_name.cmp(&b.remote_name));
+        tools
+    }
+
+    /// Filters `mcp_server_all_tools(server_name)` case-insensitively by `filter`.
+    pub fn mcp_filtered_server_tools(
+        &self,
+        server_name: &str,
+        filter: &str,
+    ) -> Vec<entropy::McpToolInfo> {
+        let tools = self.mcp_server_all_tools(server_name);
+        let q = filter.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return tools;
+        }
+        tools
+            .into_iter()
+            .filter(|t| {
+                t.remote_name.to_ascii_lowercase().contains(&q)
+                    || t.qualified_name.to_ascii_lowercase().contains(&q)
+                    || t.description.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    /// Returns live discovered resources for `server_name`.
+    pub fn mcp_server_resources(&self, server_name: &str) -> Vec<entropy::McpResourceInfo> {
+        let Some(mgr) = &self.mcp_manager else {
+            return Vec::new();
+        };
+        let mut res: Vec<entropy::McpResourceInfo> = mgr
+            .live_resources()
+            .into_iter()
+            .filter(|r| r.server == server_name)
+            .collect();
+        res.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.uri.cmp(&b.uri)));
+        res
+    }
+
+    /// Returns live discovered prompts for `server_name`.
+    pub fn mcp_server_prompts(&self, server_name: &str) -> Vec<entropy::McpPromptInfo> {
+        let Some(mgr) = &self.mcp_manager else {
+            return Vec::new();
+        };
+        let mut prm: Vec<entropy::McpPromptInfo> = mgr
+            .live_prompts()
+            .into_iter()
+            .filter(|p| p.server == server_name)
+            .collect();
+        prm.sort_by(|a, b| a.name.cmp(&b.name));
+        prm
+    }
+
+    /// Returns the sorted list of MCP server names displayed in `Overlay::Mcp` (union of
+    /// configured servers in `self.config.mcp` and any live/test statuses).
+    pub fn mcp_overlay_server_names(&self) -> Vec<String> {
+        let mut names: std::collections::BTreeSet<String> =
+            self.config.mcp.keys().cloned().collect();
+        if let Some(mgr) = &self.mcp_manager {
+            for st in mgr.live_statuses() {
+                names.insert(st.name);
+            }
+        } else {
+            for st in &self.mcp_statuses {
+                names.insert(st.name.clone());
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    /// Returns `true` when `mcp_state`'s draft toggles differ from `self.config.mcp`.
+    pub fn mcp_draft_has_changes(&self, mcp_state: &McpOverlayState) -> bool {
+        self.config.mcp.iter().any(|(name, cfg)| {
+            let cur_disabled: std::collections::BTreeSet<&str> =
+                cfg.disabled_tools.iter().map(String::as_str).collect();
+            let draft_disabled_differs = mcp_state.draft_disabled_tools.get(name).is_some_and(|set| {
+                set.len() != cur_disabled.len()
+                    || set.iter().any(|item| !cur_disabled.contains(item.as_str()))
+            });
+            mcp_state
+                .draft_enabled
+                .get(name)
+                .is_some_and(|&en| en != cfg.enabled)
+                || mcp_state
+                    .draft_trust_ro
+                    .get(name)
+                    .is_some_and(|&tr| tr != cfg.trust_readonly_hints)
+                || draft_disabled_differs
+        })
+    }
+
+    /// Applies draft MCP server toggles (`enabled`, `trust_readonly_hints`, and per-server
+    /// `disabled_tools`) to the current session and optionally saves them to
+    /// `~/.config/entropy/config.toml`.
+    ///
+    /// Per-tool `disabled_tools` changes take effect immediately on the live `McpManager` without
+    /// reconnecting; returns `true` only when server-level `enabled` or `trust_readonly_hints`
+    /// changed and requires a reconnect.
+    pub fn apply_mcp_draft(
+        &mut self,
+        draft_enabled: &std::collections::BTreeMap<String, bool>,
+        draft_trust_ro: &std::collections::BTreeMap<String, bool>,
+        draft_disabled_tools: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+        save_global: bool,
+    ) -> bool {
+        let mut changed_servers: Vec<(String, entropy::McpServerConfig)> = Vec::new();
+        let mut needs_reconnect = false;
+        for (name, cfg) in &mut self.config.mcp {
+            let next_en = draft_enabled.get(name).copied().unwrap_or(cfg.enabled);
+            let next_ro = draft_trust_ro
+                .get(name)
+                .copied()
+                .unwrap_or(cfg.trust_readonly_hints);
+            let next_disabled: Vec<String> = draft_disabled_tools
+                .get(name)
+                .map(|set| set.iter().cloned().collect())
+                .unwrap_or_else(|| cfg.disabled_tools.clone());
+            let mut cur_sorted = cfg.disabled_tools.clone();
+            cur_sorted.sort();
+            cur_sorted.dedup();
+            let server_level_changed =
+                next_en != cfg.enabled || next_ro != cfg.trust_readonly_hints;
+            let tools_changed = next_disabled != cur_sorted;
+            if server_level_changed || tools_changed {
+                cfg.enabled = next_en;
+                cfg.trust_readonly_hints = next_ro;
+                cfg.disabled_tools = next_disabled;
+                changed_servers.push((name.clone(), cfg.clone()));
+                if server_level_changed {
+                    needs_reconnect = true;
+                }
+            }
+        }
+
+        // Push per-tool disabled sets immediately into the live McpManager (no reconnect needed,
+        // and even when a reconnect is triggered this hides newly disabled tools immediately).
+        if !changed_servers.is_empty()
+            && let Some(mgr) = &self.mcp_manager
+        {
+            let live_map: HashMap<String, HashSet<String>> = self
+                .config
+                .mcp
+                .iter()
+                .filter(|(_, c)| !c.disabled_tools.is_empty())
+                .map(|(k, c)| (k.clone(), c.disabled_tools.iter().cloned().collect()))
+                .collect();
+            mgr.set_disabled_tools(live_map);
+            self.mcp_statuses = mgr.live_statuses();
+            self.slash_suggest_cache.borrow_mut().valid = false;
+        }
+
+        if save_global
+            && !changed_servers.is_empty()
+            && !cfg!(test)
+            && let Some(path) = EntropyConfig::global_path()
+            && let Err(err) = mutate_global_config_file(&path, |global| {
+                for (name, updated) in &changed_servers {
+                    if let Some(existing) = global.mcp.get_mut(name) {
+                        existing.enabled = updated.enabled;
+                        existing.trust_readonly_hints = updated.trust_readonly_hints;
+                        existing.disabled_tools = updated.disabled_tools.clone();
+                    } else {
+                        global.mcp.insert(name.clone(), updated.clone());
+                    }
+                }
+            })
+        {
+            self.set_warn_toast(format!("Applied to session, but couldn't save config: {err}"));
+            return needs_reconnect;
+        }
+
+        if changed_servers.is_empty() {
+            return false;
+        }
+        let enabled_count = self.config.mcp.values().filter(|c| c.enabled).count();
+        let total = self.config.mcp.len();
+        let disabled_tool_total: usize = self
+            .config
+            .mcp
+            .values()
+            .map(|c| c.disabled_tools.len())
+            .sum();
+        let tool_note = if disabled_tool_total > 0 {
+            format!(
+                ", {disabled_tool_total} tool{} disabled",
+                if disabled_tool_total == 1 { "" } else { "s" }
+            )
+        } else {
+            String::new()
+        };
+        let reconn_suffix = if needs_reconnect {
+            " Reconnecting…"
+        } else {
+            " Applied live."
+        };
+        if save_global {
+            self.push_notice(
+                format!(
+                    "Saved MCP settings to ~/.config/entropy/config.toml ({enabled_count}/{total} enabled{tool_note}).{reconn_suffix}"
+                ),
+                false,
+            );
+            self.set_toast(format!("Saved MCP ({enabled_count}/{total} enabled{tool_note})"));
+        } else {
+            self.push_notice(
+                format!(
+                    "Updated MCP settings for this session ({enabled_count}/{total} enabled{tool_note}).{reconn_suffix}"
+                ),
+                false,
+            );
+            self.set_toast(format!("MCP: {enabled_count}/{total} enabled{tool_note}"));
+        }
+        needs_reconnect
+    }
+
+    /// Validates and adds (or updates) a configured MCP server from `McpAddForm`.
+    pub fn add_mcp_server_from_form(
+        &mut self,
+        form: &McpAddForm,
+        save_global: bool,
+    ) -> Result<String, String> {
+        let name = form.name.trim().to_string();
+        if name.is_empty() {
+            return Err("Server name is required (e.g. `github` or `filesystem`).".into());
+        }
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err("Name may only contain letters, digits, `-`, `_`, and `.`.".into());
+        }
+        let target = form.target.trim();
+        let cfg = if form.is_http {
+            if !(target.starts_with("http://") || target.starts_with("https://")) {
+                return Err("HTTP endpoint URL must start with `http://` or `https://`.".into());
+            }
+            let bearer_env = form.bearer_token_env.trim();
+            if !bearer_env.is_empty()
+                && !bearer_env
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err(
+                    "Bearer token env var must be an identifier (e.g. `GITHUB_TOKEN`).".into(),
+                );
+            }
+            entropy::McpServerConfig {
+                url: Some(target.to_string()),
+                bearer_token_env: (!bearer_env.is_empty()).then(|| bearer_env.to_string()),
+                enabled: true,
+                ..Default::default()
+            }
+        } else {
+            let Some((command, args)) = parse_mcp_command_line(target) else {
+                return Err("Command is required (e.g. `npx -y @modelcontextprotocol/server-filesystem .`).".into());
+            };
+            entropy::McpServerConfig {
+                command,
+                args,
+                enabled: true,
+                ..Default::default()
+            }
+        };
+
+        if save_global && !cfg!(test)
+            && let Some(path) = EntropyConfig::global_path()
+        {
+            mutate_global_config_file(&path, |global| {
+                global.mcp.insert(name.clone(), cfg.clone());
+            })?;
+        }
+        self.config.mcp.insert(name.clone(), cfg);
+        let scope = if save_global {
+            "~/.config/entropy/config.toml"
+        } else {
+            "this session"
+        };
+        self.push_notice(
+            format!("Added MCP server `{name}` ({scope}). Reconnecting…"),
+            false,
+        );
+        self.set_toast(format!("Added MCP `{name}`"));
+        Ok(name)
+    }
+
+    /// Removes a configured MCP server from the active session and (when not in test) from
+    /// global `~/.config/entropy/config.toml`.
+    pub fn remove_mcp_server(&mut self, name: &str) -> Result<(), String> {
+        if self.config.mcp.remove(name).is_none() {
+            return Err(format!("MCP server `{name}` is not in config."));
+        }
+        if !cfg!(test)
+            && let Some(path) = EntropyConfig::global_path()
+        {
+            mutate_global_config_file(&path, |global| {
+                global.mcp.remove(name);
+            })?;
+        }
+        self.push_notice(format!("Removed MCP server `{name}`. Reconnecting…"), false);
+        self.set_toast(format!("Removed MCP `{name}`"));
+        Ok(())
+    }
+
+    /// Enables the global `mcp` tool category in `self.toolset` (when not in Minimal mode).
+    /// Returns `true` if MCP servers should reconnect.
+    pub fn enable_global_mcp_tool(&mut self) -> bool {
+        if self.minimal_context {
+            self.set_warn_toast("MCP is suppressed in Minimal mode (run `/minimal off`).");
+            return false;
+        }
+        if self.toolset.mcp {
+            return false;
+        }
+        self.toolset.mcp = true;
+        self.toolset_user_override = true;
+        self.push_notice("Enabled MCP tools in active toolset. Reconnecting…", false);
+        self.set_toast("MCP tools enabled");
+        true
+    }
+
     /// Applies a chosen [`entropy::ToolSet`] for the current session.
     ///
     /// When switching into `Minimal` (bash-only) mode interactively with `require_minimal_confirm`,
@@ -7257,6 +7895,45 @@ fn rewrite_profile_references(cfg: &mut EntropyConfig, old_name: &str, new_name:
     if cfg.oracle.profile.as_deref() == Some(old_name) {
         cfg.oracle.profile = Some(new_name.to_string());
     }
+}
+
+/// Splits a stdio MCP command line into `(command, args)`, respecting single/double quotes.
+pub(crate) fn parse_mcp_command_line(raw: &str) -> Option<(String, Vec<String>)> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in raw.trim().chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if escaped {
+        cur.push('\\');
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    let mut iter = parts.into_iter();
+    let cmd = iter.next()?;
+    Some((cmd, iter.collect()))
 }
 
 pub fn truncate_inline(s: &str, max_cols: usize) -> String {
