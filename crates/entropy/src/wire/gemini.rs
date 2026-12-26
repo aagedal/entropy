@@ -876,6 +876,136 @@ struct GeminiUsageMetadata {
     cached_content_token_count: Option<u64>,
 }
 
+fn consume_gemini_sse_value(
+    v: &Value,
+    reply: &mut StreamReply,
+    calls: &mut Vec<ToolCall>,
+) -> anyhow::Result<bool> {
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+        let code = err["code"].as_u64();
+        let status = err["status"].as_str().unwrap_or("");
+        let msg = err["message"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| err.to_string());
+        match (code, status.is_empty()) {
+            (Some(c), false) => bail!("Gemini stream error (status {c} {status}): {msg}"),
+            (Some(c), true) => bail!("Gemini stream error (status {c}): {msg}"),
+            (None, false) => bail!("Gemini stream error ({status}): {msg}"),
+            (None, true) => bail!("Gemini stream error: {msg}"),
+        }
+    }
+
+    let candidates = v.get("candidates").and_then(Value::as_array);
+    if candidates.is_none_or(Vec::is_empty)
+        && let Some(block_reason) = v
+            .pointer("/promptFeedback/blockReason")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        bail!("Gemini blocked prompt: {block_reason}");
+    }
+
+    if let Some(candidate) = candidates.and_then(|c| c.first()) {
+        if let Some(parts) = candidate
+            .pointer("/content/parts")
+            .and_then(Value::as_array)
+        {
+            for part in parts {
+                let fc = part.get("functionCall").filter(|f| f.is_object());
+                if let Some(sig) = part
+                    .get("thoughtSignature")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    && (calls.is_empty() || (fc.is_some() && reply.reasoning_signature.is_none()))
+                {
+                    reply.reasoning_signature = Some(sig.to_string());
+                }
+                if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                    if let Some(t) = part.get("text").and_then(Value::as_str) {
+                        reply.reasoning.push_str(t);
+                    }
+                } else if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    reply.content.push_str(t);
+                }
+                if let Some(fc) = fc
+                    && calls.len() < super::MAX_STREAM_TOOL_CALLS
+                {
+                    let name = fc
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if !name.is_empty() {
+                        let id = fc
+                            .get("id")
+                            .and_then(|id_v| {
+                                id_v.as_str()
+                                    .map(str::to_string)
+                                    .or_else(|| id_v.as_i64().map(|n| n.to_string()))
+                                    .or_else(|| id_v.as_u64().map(|n| n.to_string()))
+                            })
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| super::next_synthetic_call_id("gemini_call"));
+                        let arguments = fc
+                            .get("args")
+                            .filter(|a| !a.is_null())
+                            .map(Value::to_string)
+                            .unwrap_or_else(|| "{}".to_string());
+                        calls.push(ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(reason) = candidate
+            .get("finishReason")
+            .and_then(Value::as_str)
+            .filter(|r| !r.is_empty())
+        {
+            reply.stop_reason = Some(match reason {
+                "STOP" => {
+                    if !calls.is_empty() {
+                        StopReason::ToolCalls
+                    } else {
+                        StopReason::Stop
+                    }
+                }
+                "MAX_TOKENS" => StopReason::Length,
+                other => StopReason::Other(other.to_ascii_lowercase()),
+            });
+        }
+    }
+
+    if let Some(usage) = v.get("usageMetadata").filter(|u| u.is_object()) {
+        let u64_field = |k: &str| {
+            usage.get(k).and_then(|val| {
+                val.as_u64()
+                    .or_else(|| val.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+            })
+        };
+        let prompt = u64_field("promptTokenCount").unwrap_or(0);
+        let candidates_tok = u64_field("candidatesTokenCount").unwrap_or(0);
+        let thoughts = u64_field("thoughtsTokenCount").unwrap_or(0);
+        let total = u64_field("totalTokenCount").unwrap_or(0);
+        let completion_sum = candidates_tok.saturating_add(thoughts);
+        let completion = if completion_sum > 0 {
+            completion_sum
+        } else {
+            total.saturating_sub(prompt)
+        };
+        let cached = u64_field("cachedContentTokenCount").unwrap_or(0);
+        if thoughts > 0 {
+            reply.reasoning_tokens = thoughts;
+        }
+        update_usage_with_cache(reply, prompt, completion, cached, 0);
+    }
+    Ok(true)
+}
+
 /// Consumes one SSE event block emitted by Google Gemini `:streamGenerateContent?alt=sse`.
 pub fn consume_gemini_sse(
     raw: &[u8],
@@ -884,7 +1014,10 @@ pub fn consume_gemini_sse(
 ) -> anyhow::Result<()> {
     super::for_each_sse_json_payload(raw, |payload| {
         let Ok(chunk) = serde_json::from_str::<GeminiSseChunk<'_>>(payload) else {
-            return Ok(false);
+            let Ok(v) = serde_json::from_str::<Value>(payload) else {
+                return Ok(false);
+            };
+            return consume_gemini_sse_value(&v, reply, calls);
         };
         if let Some(err) = chunk.error.as_ref().filter(|v| !v.is_null()) {
             let code = err["code"].as_u64();

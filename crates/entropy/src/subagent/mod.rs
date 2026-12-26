@@ -1788,7 +1788,40 @@ async fn run_subagent_loop_with_capabilities_body(
                         .await;
                         continue;
                     }
-                    let base = if trimmed.is_empty() {
+                    // Before completing, drain any mid-flight coordinator steers that arrived while
+                // the final step was streaming so acknowledged steers are never silently dropped.
+                if step + 1 < max_steps
+                    && let Some(rx) = steer_rx.as_mut()
+                {
+                    let mut late_steers = Vec::new();
+                    while let Ok(msg) = rx.try_recv() {
+                        let s = msg.trim();
+                        if !s.is_empty() {
+                            late_steers.push(s.to_string());
+                        }
+                    }
+                    if !late_steers.is_empty() {
+                        let combined = format!("[Coordinator steer]\n{}", late_steers.join("\n"));
+                        let steer_msg = json!({ "role": "user", "content": combined });
+                        messages.push(steer_msg.clone());
+                        save_child_message(
+                            persistence,
+                            &mut child_chat,
+                            steer_msg,
+                            "running",
+                            combine_persisted_usage(
+                                prior_usage,
+                                has_prior_usage,
+                                run_usage,
+                                has_run_usage,
+                            ),
+                            started_at,
+                        )
+                        .await;
+                        continue;
+                    }
+                }
+                let base = if trimmed.is_empty() {
                         format!(
                             "Sub-agent stopped early after a degenerate repetition loop ({}).",
                             abort.summary()
@@ -1964,6 +1997,39 @@ async fn run_subagent_loop_with_capabilities_body(
                     )
                     .await;
                     continue;
+                }
+                // Before completing, drain any mid-flight coordinator steers that arrived while
+                // the final step was streaming so acknowledged steers are never silently dropped.
+                if step + 1 < max_steps
+                    && let Some(rx) = steer_rx.as_mut()
+                {
+                    let mut late_steers = Vec::new();
+                    while let Ok(msg) = rx.try_recv() {
+                        let s = msg.trim();
+                        if !s.is_empty() {
+                            late_steers.push(s.to_string());
+                        }
+                    }
+                    if !late_steers.is_empty() {
+                        let combined = format!("[Coordinator steer]\n{}", late_steers.join("\n"));
+                        let steer_msg = json!({ "role": "user", "content": combined });
+                        messages.push(steer_msg.clone());
+                        save_child_message(
+                            persistence,
+                            &mut child_chat,
+                            steer_msg,
+                            "running",
+                            combine_persisted_usage(
+                                prior_usage,
+                                has_prior_usage,
+                                run_usage,
+                                has_run_usage,
+                            ),
+                            started_at,
+                        )
+                        .await;
+                        continue;
+                    }
                 }
                 let base = if trimmed.is_empty() {
                     if reply.is_thinking_only_stop() {
@@ -2744,6 +2810,34 @@ async fn run_subagent_loop_with_capabilities_body(
         }
         if *subagent_cancel.borrow() {
             return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
+        }
+        if let Some(rx) = steer_rx.as_mut() {
+            let mut late_steers = Vec::new();
+            while let Ok(msg) = rx.try_recv() {
+                let s = msg.trim();
+                if !s.is_empty() {
+                    late_steers.push(s.to_string());
+                }
+            }
+            if !late_steers.is_empty() {
+                let combined = format!("[Coordinator steer]\n{}", late_steers.join("\n"));
+                let steer_msg = json!({ "role": "user", "content": combined });
+                messages.push(steer_msg.clone());
+                save_child_message(
+                    persistence,
+                    &mut child_chat,
+                    steer_msg,
+                    "running",
+                    combine_persisted_usage(
+                        prior_usage,
+                        has_prior_usage,
+                        run_usage,
+                        has_run_usage,
+                    ),
+                    started_at,
+                )
+                .await;
+            }
         }
         let limit_label = stop_reason.synthesis_limit_label();
         let synthesis_prompt = json!({
@@ -3813,12 +3907,19 @@ impl SubagentHandler for DefaultSubagentHandler {
                 if !self.swarm_enabled {
                     return "Error: `subagent(background: true)` requires the `swarm` tool to be enabled in `/tools`.".into();
                 }
+                if *cancel.borrow() {
+                    return NOT_RUN.to_string();
+                }
                 let Some(sessions) = self.sessions.clone() else {
                     return "Error: background sub-agents require an active session manager.".into();
                 };
                 let bg = sessions.background_subagents();
                 let (bg_id, steer_rx, own_cancel) =
                     bg.register(&chat_id, &req.role, req.mode.label());
+                if *cancel.borrow() {
+                    bg.finish(&chat_id, &bg_id, NOT_RUN.to_string(), true);
+                    return NOT_RUN.to_string();
+                }
                 req.id = bg_id.clone();
 
                 let project_name = self.project_name.clone();

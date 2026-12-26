@@ -3321,13 +3321,22 @@ pub async fn run_process_streaming(
                     break;
                 }
             }
-            res = stdout.read(&mut out_buf), if !out_done => match res {
-                Ok(0) | Err(_) => out_done = true,
-                Ok(n) => capture.push_stream(OutputStream::Stdout, &out_buf[..n], &on_output),
-            },
-            res = stderr.read(&mut err_buf), if !err_done => match res {
-                Ok(0) | Err(_) => err_done = true,
-                Ok(n) => capture.push_stream(OutputStream::Stderr, &err_buf[..n], &on_output),
+            pipe_read = read_either_pipe(
+                &mut stdout,
+                &mut stderr,
+                &mut out_buf,
+                &mut err_buf,
+                out_done,
+                err_done,
+            ) => match pipe_read {
+                PipeRead::Stdout(Ok(0)) | PipeRead::Stdout(Err(_)) => out_done = true,
+                PipeRead::Stdout(Ok(n)) => {
+                    capture.push_stream(OutputStream::Stdout, &out_buf[..n], &on_output)
+                }
+                PipeRead::Stderr(Ok(0)) | PipeRead::Stderr(Err(_)) => err_done = true,
+                PipeRead::Stderr(Ok(n)) => {
+                    capture.push_stream(OutputStream::Stderr, &err_buf[..n], &on_output)
+                }
             },
         }
     }
@@ -3380,6 +3389,28 @@ pub async fn run_process_streaming(
 /// chunk. If the command produces zero output for `idle_timeout` while still running (and
 /// `bg_manager` has capacity), hands ownership of the live child process and pipes to `bg_manager`
 /// and returns [`ForegroundOutcome::AutoBackgrounded`] with all partial output captured so far.
+enum PipeRead {
+    Stdout(std::io::Result<usize>),
+    Stderr(std::io::Result<usize>),
+}
+
+/// Reads whichever of `stdout`/`stderr` is ready using a fair (non-biased) inner `select!` so a
+/// continuous `stdout` stream can never starve `stderr` (or deadlock an OS pipe buffer) while the
+/// outer `select!` keeps `biased;` priority for cancellation, timeouts, and exit polling.
+async fn read_either_pipe(
+    stdout: &mut tokio::process::ChildStdout,
+    stderr: &mut tokio::process::ChildStderr,
+    out_buf: &mut [u8],
+    err_buf: &mut [u8],
+    out_done: bool,
+    err_done: bool,
+) -> PipeRead {
+    tokio::select! {
+        res = stdout.read(out_buf), if !out_done => PipeRead::Stdout(res),
+        res = stderr.read(err_buf), if !err_done => PipeRead::Stderr(res),
+    }
+}
+
 /// Drains any remaining buffered bytes from an already-exited direct child's pipes for up to
 /// 50ms, kills any orphaned grandchildren keeping stdout/stderr open, and reaps the zombie.
 #[allow(clippy::too_many_arguments)]
@@ -3409,18 +3440,23 @@ async fn drain_and_reap_exited_child(
             biased;
             _ = wait_cancelled(cancel) => break,
             _ = &mut drain_deadline => break,
-            res = stdout.read(out_buf), if !*out_done => match res {
-                Ok(0) | Err(_) => *out_done = true,
-                Ok(n) => {
+            pipe_read = read_either_pipe(
+                stdout,
+                stderr,
+                out_buf,
+                err_buf,
+                *out_done,
+                *err_done,
+            ) => match pipe_read {
+                PipeRead::Stdout(Ok(0)) | PipeRead::Stdout(Err(_)) => *out_done = true,
+                PipeRead::Stdout(Ok(n)) => {
                     capture.push_stream(OutputStream::Stdout, &out_buf[..n], on_output);
                     let next = (tokio::time::Instant::now() + Duration::from_millis(50))
                         .min(max_total_deadline);
                     drain_deadline.as_mut().reset(next);
                 }
-            },
-            res = stderr.read(err_buf), if !*err_done => match res {
-                Ok(0) | Err(_) => *err_done = true,
-                Ok(n) => {
+                PipeRead::Stderr(Ok(0)) | PipeRead::Stderr(Err(_)) => *err_done = true,
+                PipeRead::Stderr(Ok(n)) => {
                     capture.push_stream(OutputStream::Stderr, &err_buf[..n], on_output);
                     let next = (tokio::time::Instant::now() + Duration::from_millis(50))
                         .min(max_total_deadline);
@@ -3726,18 +3762,23 @@ async fn run_process_or_background(
                     break;
                 }
             }
-            res = stdout.read(&mut out_buf), if !out_done => match res {
-                Ok(0) | Err(_) => out_done = true,
-                Ok(n) => {
+            pipe_read = read_either_pipe(
+                &mut stdout,
+                &mut stderr,
+                &mut out_buf,
+                &mut err_buf,
+                out_done,
+                err_done,
+            ) => match pipe_read {
+                PipeRead::Stdout(Ok(0)) | PipeRead::Stdout(Err(_)) => out_done = true,
+                PipeRead::Stdout(Ok(n)) => {
                     if idle_armed {
                         idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                     }
                     capture.push_stream(OutputStream::Stdout, &out_buf[..n], &on_output);
                 }
-            },
-            res = stderr.read(&mut err_buf), if !err_done => match res {
-                Ok(0) | Err(_) => err_done = true,
-                Ok(n) => {
+                PipeRead::Stderr(Ok(0)) | PipeRead::Stderr(Err(_)) => err_done = true,
+                PipeRead::Stderr(Ok(n)) => {
                     if idle_armed {
                         idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                     }

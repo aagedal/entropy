@@ -221,6 +221,21 @@ async fn flush_pending_post_edit(
     diags
 }
 
+fn is_swarm_control_or_bg_subagent(arguments: &str) -> bool {
+    let Some(obj) = crate::wire::parse_tool_args_object(arguments) else {
+        return false;
+    };
+    let has_action = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let is_bg = obj
+        .get("background")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    has_action || is_bg
+}
+
 /// Returns true when a tool call is purely read-only and never requires interactive approval,
 /// making it safe to execute concurrently alongside other read-only calls in the same batch.
 fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
@@ -232,6 +247,7 @@ fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
     }
     if call.name == "subagent" {
         return extract_subagent_apply_patch_path(&call.arguments).is_none()
+            && !is_swarm_control_or_bg_subagent(&call.arguments)
             && cfg
                 .subagents
                 .as_ref()
@@ -263,6 +279,7 @@ fn is_parallel_isolated_subagent_call(call: &ToolCall, cfg: &TurnConfig) -> bool
     }
     call.name == "subagent"
         && extract_subagent_apply_patch_path(&call.arguments).is_none()
+        && !is_swarm_control_or_bg_subagent(&call.arguments)
         && cfg
             .subagents
             .as_ref()
@@ -1100,6 +1117,18 @@ async fn run_turn_inner(
                                         sink.as_ref(),
                                     )
                                 }
+                            } else if item.call.name == "subagent"
+                                && cfg.subagents.is_some()
+                                && let Some(raw_patch) =
+                                    extract_subagent_apply_patch_path(&item.call.arguments)
+                            {
+                                replayed += 1;
+                                let t0 = Instant::now();
+                                let (returned_cfg, out) =
+                                    check_subagent_worktree_patch(cfg, chat, &raw_patch).await?;
+                                cfg = returned_cfg;
+                                metrics_guard.tool_ms += t0.elapsed().as_millis() as u64;
+                                out
                             } else {
                                 replayed += 1;
                                 let t0 = Instant::now();
@@ -3029,12 +3058,16 @@ async fn run_turn_inner(
             }
 
             if executed && !result.starts_with("Error:") {
+                let is_subagent_apply_patch_mutating = call.name == "subagent"
+                    && extract_subagent_apply_patch_path(&call.arguments).is_some()
+                    && !crate::wire::parse_tool_args_object(&call.arguments)
+                        .and_then(|v| v.get("dry_run").and_then(Value::as_bool))
+                        .unwrap_or(false);
                 let is_mutating_builtin = is_edit_call
                     || is_lsp_mutating
                     || is_apply_patch_mutating
                     || call.name == "bash"
-                    || (call.name == "subagent"
-                        && extract_subagent_apply_patch_path(&call.arguments).is_some());
+                    || is_subagent_apply_patch_mutating;
                 if is_mutating_builtin || is_extra_tool_mutating {
                     executed_mutating_tools.insert(call.name.clone());
                 }
