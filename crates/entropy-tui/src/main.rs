@@ -210,6 +210,8 @@ enum ToolPresetArg {
     ReadOnly,
     #[value(name = "chat-only", alias = "chat", alias = "none")]
     ChatOnly,
+    #[value(name = "all", alias = "all-tools")]
+    All,
 }
 
 impl From<ToolPresetArg> for entropy::ToolPreset {
@@ -220,6 +222,7 @@ impl From<ToolPresetArg> for entropy::ToolPreset {
             ToolPresetArg::Minimal => entropy::ToolPreset::Minimal,
             ToolPresetArg::ReadOnly => entropy::ToolPreset::ReadOnly,
             ToolPresetArg::ChatOnly => entropy::ToolPreset::ChatOnly,
+            ToolPresetArg::All => entropy::ToolPreset::All,
         }
     }
 }
@@ -411,7 +414,7 @@ struct Cli {
     #[arg(long, alias = "minimal-context", conflicts_with_all = ["no_bash", "no_edits"])]
     minimal: bool,
 
-    /// Select a built-in toolset preset (`default`, `lean`, `minimal`, `read-only`, or `chat-only`).
+    /// Select a built-in toolset preset (`default`, `lean`, `minimal`, `read-only`, `chat-only`, or `all`).
     #[arg(long = "tool-preset", value_enum, conflicts_with = "minimal")]
     tool_preset: Option<ToolPresetArg>,
 
@@ -1435,6 +1438,7 @@ pub(crate) struct TurnHostOverrides {
     pub pending_mcp: Option<Arc<entropy::PendingMcpProvider>>,
     pub minimal_context: bool,
     pub toolset: Option<entropy::ToolSet>,
+    pub chat_id: Option<String>,
 }
 
 /// Constructs a session-scoped [`entropy::PersistentShellRunner`] that applies OS sandboxing (if
@@ -1572,12 +1576,14 @@ pub(crate) fn build_turn_config_with_host(
     if !capabilities.edits {
         effective_toolset.write = false;
         effective_toolset.edit = false;
+        effective_toolset.apply_patch = false;
     }
     if !capabilities.bash {
         effective_toolset.bash = false;
     }
     if !capabilities.subagents {
         effective_toolset.subagent = false;
+        effective_toolset.swarm = false;
     }
     let minimal_context =
         (host.minimal_context || effective_toolset.is_bash_only()) && capabilities.bash && capabilities.edits;
@@ -1682,6 +1688,12 @@ pub(crate) fn build_turn_config_with_host(
         effective_rules.ask_on_recursive_rm = true;
     }
 
+    let shared_board = effective_toolset.board.then(|| {
+        sessions
+            .as_ref()
+            .map(|s| s.swarm_board())
+            .unwrap_or_else(|| Arc::new(entropy::SwarmBoard::new()))
+    });
     let subagent_endpoint = config
         .resolve_subagent_endpoint(&endpoint)
         .unwrap_or_else(|| endpoint.clone());
@@ -1698,7 +1710,7 @@ pub(crate) fn build_turn_config_with_host(
                 store: store.clone(),
                 project_id: project_id.to_string(),
             }),
-            sessions,
+            sessions: sessions.clone(),
             max_steps: config.subagent.max_steps,
             max_tokens: config.subagent.max_tokens,
             max_duration_secs: config.subagent.max_duration_secs,
@@ -1713,6 +1725,8 @@ pub(crate) fn build_turn_config_with_host(
                 direct_secrets: config_direct_secrets.clone(),
                 max_depth: config.subagent.max_depth.unwrap_or(1),
             },
+            swarm_enabled: effective_toolset.swarm,
+            board: shared_board.clone(),
         }) as Arc<dyn SubagentHandler>
     });
 
@@ -1756,6 +1770,30 @@ pub(crate) fn build_turn_config_with_host(
 
     let mut extra_tools: Vec<Arc<dyn ToolProvider>> = Vec::new();
     if !minimal_context {
+    if effective_toolset.git_read {
+        extra_tools.push(Arc::new(entropy::GitReadProvider::new(
+            workspace_root.clone(),
+            config.permissions.path_boundary_rules(),
+        )));
+    }
+    if effective_toolset.memory {
+        extra_tools.push(Arc::new(entropy::MemoryToolProvider::new(
+            workspace_root.clone(),
+            config.permissions.path_boundary_rules(),
+            capabilities.edits,
+        )));
+    }
+    if let Some(board) = shared_board {
+        let board_chat = host
+            .chat_id
+            .clone()
+            .unwrap_or_else(|| project_id.to_string());
+        extra_tools.push(Arc::new(entropy::BoardToolProvider::new(
+            board,
+            board_chat,
+            "coordinator",
+        )));
+    }
     if effective_toolset.web_fetch && sandbox.allows_network() {
         let cap = entropy::inline_output_cap(endpoint.context_window)
             .min(DEFAULT_WEB_FETCH_MAX_CHARS);
@@ -2997,6 +3035,7 @@ async fn tui_event_loop<W: io::Write>(
                         pending_mcp: state.mcp_pending.clone(),
                         minimal_context: state.minimal_context,
                         toolset: Some(state.effective_toolset()),
+                        chat_id: Some(state.chat.id.clone()),
                     };
                     if let Ok(mut turn_cfg) = build_turn_config_with_host(
                         &state.project_name,
@@ -3697,6 +3736,7 @@ fn launch_turn_task(
         pending_mcp: state.mcp_pending.clone(),
         minimal_context: state.minimal_context,
         toolset: Some(state.effective_toolset()),
+        chat_id: Some(state.chat.id.clone()),
     };
     let mut cfg = match build_turn_config_with_host(
         &state.project_name,

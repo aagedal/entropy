@@ -5045,6 +5045,7 @@ fn tools_overlay_renders_presets_checkboxes_and_live_token_budget() {
             && screen.contains("[3] Minimal")
             && screen.contains("[4] Read-Only")
             && screen.contains("[5] Chat Only")
+            && screen.contains("[6] All Tools")
             && screen.contains("Core")
             && screen.contains("Workflow")
             && screen.contains("Optional & External")
@@ -5059,6 +5060,21 @@ fn tools_overlay_renders_presets_checkboxes_and_live_token_budget() {
         !screen.to_ascii_lowercase().contains("localix")
             && !screen.contains("Pi-style"),
         "preset names must remain Entropy-native:\n{screen}"
+    );
+
+    // Web tools sandbox warning overlay renders clearly for both Off and Offline sandboxes.
+    state.sandbox = entropy::SandboxMode::Off;
+    state.apply_toolset_with_confirm(
+        entropy::ToolSet::from_preset(entropy::ToolPreset::All),
+        crate::state::ToolSaveTarget::SessionOnly,
+    );
+    term.draw(|f| draw(f, &state)).unwrap();
+    let web_warn = render_buf_text(term.backend().buffer());
+    assert!(
+        web_warn.contains("Web Tools Security & Sandbox Notice")
+            && web_warn.contains("workspace-net")
+            && web_warn.contains("prompt-injection"),
+        "expected WebToolsConfirm modal:\n{web_warn}"
     );
 
     let _ = std::fs::remove_dir_all(&root);

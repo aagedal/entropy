@@ -2221,6 +2221,7 @@ fn spawn_rpc_turn(
         pending_mcp,
         minimal_context,
         toolset: None,
+        chat_id: Some(chat.id.clone()),
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(
         project_name,

@@ -822,8 +822,39 @@ impl AppState {
                         direct_secrets: Vec::new(),
                         max_depth: self.config.subagent.max_depth.unwrap_or(1),
                     },
+                    swarm_enabled: effective_ts.swarm,
+                    board: effective_ts.board.then(|| self.sessions.swarm_board()),
                 };
                 tool_defs.push(sub.tool_definition());
+            }
+            if effective_ts.git_read {
+                tool_defs.extend(
+                    entropy::GitReadProvider::new(
+                        self.workspace_root.clone(),
+                        self.config.permissions.path_boundary_rules(),
+                    )
+                    .definitions(),
+                );
+            }
+            if effective_ts.memory {
+                tool_defs.extend(
+                    entropy::MemoryToolProvider::new(
+                        self.workspace_root.clone(),
+                        self.config.permissions.path_boundary_rules(),
+                        self.capabilities.edits,
+                    )
+                    .definitions(),
+                );
+            }
+            if effective_ts.board {
+                tool_defs.extend(
+                    entropy::BoardToolProvider::new(
+                        self.sessions.swarm_board(),
+                        self.chat.id.clone(),
+                        "coordinator",
+                    )
+                    .definitions(),
+                );
             }
             if effective_ts.web_fetch && self.sandbox.allows_network() {
                 let cap = entropy::inline_output_cap(budget.context_window)
@@ -3062,8 +3093,10 @@ impl AppState {
                 }
                 let preset_arg = arg.strip_prefix("preset ").map(str::trim).unwrap_or(arg);
                 if let Some(preset) = entropy::ToolPreset::parse(preset_arg) {
-                    let reconnect =
-                        self.apply_toolset(entropy::ToolSet::from_preset(preset), true);
+                    let reconnect = self.apply_toolset_with_confirm(
+                        entropy::ToolSet::from_preset(preset),
+                        super::ToolSaveTarget::SessionOnly,
+                    );
                     return if reconnect {
                         CommandAction::McpReconnect
                     } else {
@@ -3071,7 +3104,7 @@ impl AppState {
                     };
                 }
                 self.push_notice(
-                    "Usage: `/tools` (open tools & presets overlay), `/tools <default|lean|minimal|read-only|chat-only>`, or `/tools <all|errors|none|zen|compact|expand [id]>`.",
+                    "Usage: `/tools` (open tools & presets overlay), `/tools <default|lean|minimal|read-only|chat-only|all-tools>`, or `/tools <all|errors|none|zen|compact|expand [id]>`.",
                     true,
                 );
                 CommandAction::None

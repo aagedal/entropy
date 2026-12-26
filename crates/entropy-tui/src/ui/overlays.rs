@@ -1282,6 +1282,13 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         Overlay::Tools { draft, selected } => {
             draw_tools_overlay(frame, popup, state, *draft, *selected);
         }
+        Overlay::WebToolsConfirm {
+            pending_toolset,
+            offline_sandbox,
+            ..
+        } => {
+            draw_web_tools_confirm_overlay(frame, popup, state, *pending_toolset, *offline_sandbox);
+        }
         Overlay::MinimalConfirm => {
             let bullet = |label: &'static str, body: &'static str, color: Color| -> Line<'static> {
                 Line::from(vec![
@@ -3988,14 +3995,14 @@ fn draw_tools_overlay(
     );
     let bottom_hint = if popup.width >= 104 {
         if has_profile_save {
-            " Space toggle · 1-5/Tab preset · Enter apply · m save model · p save profile · s save global · Esc close "
+            " Space toggle · 1-6/Tab preset · Enter apply · m save model · p save profile · s save global · Esc close "
         } else {
-            " Space toggle · 1-5/Tab preset · Enter apply · m save model · s save global · Esc close "
+            " Space toggle · 1-6/Tab preset · Enter apply · m save model · s save global · Esc close "
         }
     } else if popup.width >= 76 {
-        " Space toggle · 1-5 preset · Enter apply · m model · s global · Esc close "
+        " Space toggle · 1-6 preset · Enter apply · m model · s global · Esc close "
     } else {
-        " Space · 1-5 · Enter · m/s · Esc "
+        " Space · 1-6 · Enter · m/s · Esc "
     };
 
     let block = Block::default()
@@ -4054,7 +4061,7 @@ fn draw_tools_overlay(
     // Header Row 1: Preset description + saved scope badge
     let desc_text = matched
         .map(ToolPreset::description)
-        .unwrap_or("Custom tool selection (press 1-5 or Tab to jump to a preset)");
+        .unwrap_or("Custom tool selection (press 1-6 or Tab to jump to a preset)");
     let mut desc_spans: Vec<Span<'static>> = vec![
         Span::raw("  "),
         Span::styled(desc_text, Style::default().fg(c_surface_fg())),
@@ -4092,7 +4099,7 @@ fn draw_tools_overlay(
         ))
     } else {
         Line::from(Span::styled(
-            "  Space toggles a tool · 1-5 / Tab switches preset · m saves per model · s saves globally.",
+            "  Space toggles a tool · 1-6 / Tab switches preset · m saves per model · s saves globally.",
             Style::default().fg(c_muted()),
         ))
     };
@@ -4123,13 +4130,16 @@ fn draw_tools_overlay(
             tool_row_indices.push(items.len());
             let enabled = draft.is_enabled(id);
             let lock_reason: Option<&'static str> = match id {
-                ToolId::Write | ToolId::Edit if !state.build_capabilities.edits => {
+                ToolId::Write | ToolId::Edit | ToolId::ApplyPatch
+                    if !state.build_capabilities.edits =>
+                {
                     Some("locked: --no-edits")
                 }
                 ToolId::Bash if !state.build_capabilities.bash => Some("locked: --no-bash"),
-                ToolId::Subagent if !state.build_capabilities.subagents => {
+                ToolId::Subagent | ToolId::Swarm if !state.build_capabilities.subagents => {
                     Some("locked: --no-subagents")
                 }
+                ToolId::Swarm if !draft.subagent => Some("requires subagent"),
                 ToolId::WebFetch | ToolId::WebSearch if !state.sandbox.allows_network() => {
                     Some("offline sandbox")
                 }
@@ -4209,6 +4219,136 @@ fn draw_tools_overlay(
     let mut list_state = ListState::default();
     list_state.select(Some(visual_row));
     frame.render_stateful_widget(list, chunks[1], &mut list_state);
+}
+
+fn draw_web_tools_confirm_overlay(
+    frame: &mut Frame,
+    popup: Rect,
+    state: &AppState,
+    pending: entropy::ToolSet,
+    offline_sandbox: bool,
+) {
+    let bullet = |label: &'static str, body: String, color: Color| -> Line<'static> {
+        Line::from(vec![
+            Span::styled("  • ", Style::default().fg(color)),
+            Span::styled(
+                label,
+                Style::default()
+                    .fg(c_surface_fg())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(body, Style::default().fg(c_surface_fg())),
+        ])
+    };
+    let mut enabled_web = Vec::new();
+    if pending.web_search {
+        enabled_web.push("web_search");
+    }
+    if pending.web_fetch {
+        enabled_web.push("web_fetch");
+    }
+    let web_list = enabled_web.join(" & ");
+
+    let (heading, lines, bottom_hint) = if offline_sandbox {
+        (
+            " Web Tools Blocked by Offline Sandbox ",
+            vec![
+                Line::from(Span::styled(
+                    format!("⚠ Enabling {web_list} while offline OS sandbox (`workspace`) is active"),
+                    Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+                )),
+                Line::default(),
+                bullet(
+                    "Current sandbox (`workspace`): ",
+                    "Blocks all outbound network access — web_search and web_fetch will stay inactive until network access is enabled.".into(),
+                    c_warn(),
+                ),
+                bullet(
+                    "Recommended (`workspace-net`): ",
+                    "Keeps filesystem writes confined to workspace + temp and blocks credentials, while permitting outbound web requests.".into(),
+                    c_ok(),
+                ),
+                bullet(
+                    "Prompt-injection caution: ",
+                    "Web content is untrusted external data wrapped in <untrusted_web_results> / <untrusted_web_content>; keep approvals enabled when combining web access with shell commands.".into(),
+                    c_accent(),
+                ),
+                Line::default(),
+                Line::from(vec![
+                    Span::styled("  [n] ", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
+                    Span::styled("Switch OS sandbox to `workspace-net` and enable web tools (Recommended)", Style::default().fg(c_surface_fg())),
+                ]),
+                Line::from(vec![
+                    Span::styled("  [k] ", Style::default().fg(c_warn()).add_modifier(Modifier::BOLD)),
+                    Span::styled("Keep offline sandbox (apply toolset, keep web tools blocked)", Style::default().fg(c_surface_fg())),
+                ]),
+                Line::from(vec![
+                    Span::styled("  [Esc] ", Style::default().fg(c_muted()).add_modifier(Modifier::BOLD)),
+                    Span::styled("Cancel and return to session", Style::default().fg(c_muted())),
+                ]),
+            ],
+            " n workspace-net + enable · k keep offline · Esc cancel ",
+        )
+    } else {
+        (
+            " Web Tools Security & Sandbox Notice ",
+            vec![
+                Line::from(Span::styled(
+                    format!("⚠ Enabling {web_list} without an active OS sandbox"),
+                    Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+                )),
+                Line::default(),
+                bullet(
+                    "Untrusted external input: ",
+                    "Search snippets and fetched pages may contain prompt-injection attempts. Entropy enforces SSRF IP blocking and untrusted-content tags, but OS sandboxing adds defense-in-depth.".into(),
+                    c_warn(),
+                ),
+                bullet(
+                    "Current sandbox (`off`): ",
+                    format!(
+                        "Shell commands run directly on the host (approvals: {}).",
+                        match state.effective_approvals() {
+                            entropy::ApprovalPolicy::Commands => "commands",
+                            entropy::ApprovalPolicy::Everything => "everything",
+                            entropy::ApprovalPolicy::Never => "never",
+                        }
+                    ),
+                    c_err(),
+                ),
+                bullet(
+                    "Recommended (`workspace-net`): ",
+                    "Confines filesystem writes to workspace + temp and isolates credentials while allowing outbound web search/fetch.".into(),
+                    c_ok(),
+                ),
+                Line::default(),
+                Line::from(vec![
+                    Span::styled("  [s] ", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
+                    Span::styled("Enable `workspace-net` OS sandbox + web tools (Recommended)", Style::default().fg(c_surface_fg())),
+                ]),
+                Line::from(vec![
+                    Span::styled("  [y] ", Style::default().fg(c_warn()).add_modifier(Modifier::BOLD)),
+                    Span::styled("Enable web tools without OS sandbox", Style::default().fg(c_surface_fg())),
+                ]),
+                Line::from(vec![
+                    Span::styled("  [Esc] ", Style::default().fg(c_muted()).add_modifier(Modifier::BOLD)),
+                    Span::styled("Cancel", Style::default().fg(c_muted())),
+                ]),
+            ],
+            " s enable + workspace-net · y enable without sandbox · Esc cancel ",
+        )
+    };
+
+    let block = Block::default()
+        .title(Span::styled(
+            heading,
+            Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(bottom_hint, Style::default().fg(c_muted())))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_warn()))
+        .style(surface_style());
+    render_scrollable_modal_lines(frame, popup, state, block, lines);
 }
 
 fn draw_status_overlay(
@@ -4760,10 +4900,15 @@ fn draw_status_overlay(
                 if active_ts.grep { caps.push("grep"); }
                 if state.capabilities.edits && active_ts.write { caps.push("write"); }
                 if state.capabilities.edits && active_ts.edit { caps.push("edit"); }
+                if state.capabilities.edits && active_ts.apply_patch { caps.push("apply_patch"); }
                 if state.capabilities.bash && active_ts.bash { caps.push("bash"); }
                 if state.capabilities.subagents && active_ts.subagent { caps.push("subagent"); }
+                if state.capabilities.subagents && active_ts.subagent && active_ts.swarm { caps.push("swarm"); }
+                if active_ts.board { caps.push("board"); }
                 if active_ts.tasks { caps.push("tasks"); }
                 if active_ts.ask_user { caps.push("ask_user"); }
+                if active_ts.memory { caps.push("memory"); }
+                if active_ts.git_read { caps.push("git_read"); }
                 if active_ts.web_fetch && state.sandbox.allows_network() { caps.push("web_fetch"); }
                 if active_ts.web_search && state.sandbox.allows_network() { caps.push("web_search"); }
                 if caps.is_empty() {

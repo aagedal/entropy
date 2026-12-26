@@ -1592,6 +1592,7 @@ impl AppState {
                         ("minimal", "Preset", "Bash-only mode for maximum context efficiency"),
                         ("read-only", "Preset", "Read-only inspection and search (no edits or shell execution)"),
                         ("chat-only", "Preset", "No tools enabled (0 schema tokens; pure chat and Q&A)"),
+                        ("all-tools", "Preset", "Every built-in, swarm, memory, git & web tool enabled"),
                         ("all", "View", "Show all tool calls in transcript"),
                         ("errors", "View", "Hide successful tool calls; show only failures"),
                         ("none", "View", "Hide all completed tool cards"),

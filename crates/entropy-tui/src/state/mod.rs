@@ -2256,6 +2256,15 @@ pub struct WorktreeSessionEntry {
     pub latest_session: Option<ChatSummary>,
 }
 
+/// Persistence destination when applying a toolset from `Overlay::Tools` / `Overlay::WebToolsConfirm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolSaveTarget {
+    SessionOnly,
+    Global,
+    Model,
+    Profile,
+}
+
 /// Interactive modal overlays triggered by slash commands or hotkeys.
 #[derive(Debug, Clone)]
 pub enum Overlay {
@@ -2350,6 +2359,11 @@ pub enum Overlay {
     Tools {
         draft: entropy::ToolSet,
         selected: usize,
+    },
+    WebToolsConfirm {
+        pending_toolset: entropy::ToolSet,
+        save_target: ToolSaveTarget,
+        offline_sandbox: bool,
     },
     TrustWorkspace,
     MinimalConfirm,
@@ -6208,12 +6222,14 @@ impl AppState {
         if !self.capabilities.edits {
             ts.write = false;
             ts.edit = false;
+            ts.apply_patch = false;
         }
         if !self.capabilities.bash {
             ts.bash = false;
         }
         if !self.capabilities.subagents {
             ts.subagent = false;
+            ts.swarm = false;
         }
         ts
     }
@@ -6241,12 +6257,14 @@ impl AppState {
         if !self.build_capabilities.edits {
             next.write = false;
             next.edit = false;
+            next.apply_patch = false;
         }
         if !self.build_capabilities.bash {
             next.bash = false;
         }
         if !self.build_capabilities.subagents {
             next.subagent = false;
+            next.swarm = false;
         }
 
         let prev_mcp = !self.minimal_context && self.toolset.mcp;
@@ -6305,6 +6323,125 @@ impl AppState {
         self.set_toast(format!("Tools: {label} (~{est_tok} tok)"));
 
         !self.config.mcp.is_empty() && (!prev_mcp && next.mcp)
+    }
+
+    /// Applies a toolset (and optionally saves it to global/model/profile config), prompting with
+    /// [`Overlay::WebToolsConfirm`] when enabling `web_search` / `web_fetch` while the OS sandbox
+    /// is either `off` (untrusted web prompt-injection warning) or `workspace` (offline).
+    pub fn apply_toolset_with_confirm(
+        &mut self,
+        next: entropy::ToolSet,
+        save_target: ToolSaveTarget,
+    ) -> bool {
+        let enabling_web = next.has_web_tools()
+            && (!self.effective_toolset().has_web_tools()
+                || self.sandbox == SandboxMode::Workspace);
+        if enabling_web && self.sandbox != SandboxMode::WorkspaceNet {
+            self.overlay_scroll = 0;
+            self.overlay = Some(Overlay::WebToolsConfirm {
+                pending_toolset: next,
+                save_target,
+                offline_sandbox: self.sandbox == SandboxMode::Workspace,
+            });
+            return false;
+        }
+        self.commit_toolset_with_save(next, save_target, true)
+    }
+
+    /// Completes [`Overlay::WebToolsConfirm`], optionally switching the OS sandbox to
+    /// `workspace-net` before applying and saving `pending`.
+    pub fn confirm_web_tools(
+        &mut self,
+        enable_workspace_net: bool,
+        pending: entropy::ToolSet,
+        save_target: ToolSaveTarget,
+    ) -> bool {
+        if enable_workspace_net && self.sandbox != SandboxMode::WorkspaceNet {
+            if let Err(err) =
+                entropy::SandboxedShellRunner::check_available_for_mode(SandboxMode::WorkspaceNet)
+            {
+                self.push_notice(
+                    format!(
+                        "Cannot enable OS sandbox (`workspace-net`): {err}. Keeping current sandbox (`{}`).",
+                        self.sandbox.config_value()
+                    ),
+                    true,
+                );
+            } else {
+                self.sandbox = SandboxMode::WorkspaceNet;
+                self.persistent_runner = None;
+                self.push_notice(
+                    "OS sandbox switched to `workspace-net` (workspace+temp writes, outbound web allowed).",
+                    false,
+                );
+            }
+        }
+        self.commit_toolset_with_save(pending, save_target, true)
+    }
+
+    fn commit_toolset_with_save(
+        &mut self,
+        next: entropy::ToolSet,
+        save_target: ToolSaveTarget,
+        require_minimal_confirm: bool,
+    ) -> bool {
+        match save_target {
+            ToolSaveTarget::SessionOnly => self.apply_toolset(next, require_minimal_confirm),
+            ToolSaveTarget::Global => match self.save_toolset_global(next) {
+                Ok(()) => {
+                    let label = next.preset_label();
+                    let reconnect = self.apply_toolset(next, require_minimal_confirm);
+                    self.push_notice(
+                        format!(
+                            "Saved {label} as global default toolset in ~/.config/entropy/config.toml."
+                        ),
+                        false,
+                    );
+                    self.set_toast(format!("Saved global default: {label}"));
+                    reconnect
+                }
+                Err(err) => {
+                    self.set_warn_toast(err);
+                    false
+                }
+            },
+            ToolSaveTarget::Model => match self.save_toolset_for_model(next) {
+                Ok(model_name) => {
+                    let label = next.preset_label();
+                    let reconnect = self.apply_toolset(next, require_minimal_confirm);
+                    self.push_notice(
+                        format!(
+                            "Saved {label} toolset for model `{model_name}` in ~/.config/entropy/config.toml."
+                        ),
+                        false,
+                    );
+                    self.set_toast(format!("Saved {label} for {model_name}"));
+                    reconnect
+                }
+                Err(err) => {
+                    self.set_warn_toast(err);
+                    false
+                }
+            },
+            ToolSaveTarget::Profile => match self.save_toolset_for_profile(next) {
+                Ok(prof_name) => {
+                    let label = next.preset_label();
+                    let reconnect = self.apply_toolset(next, require_minimal_confirm);
+                    self.push_notice(
+                        format!(
+                            "Saved {label} toolset for profile `{prof_name}` in ~/.config/entropy/config.toml."
+                        ),
+                        false,
+                    );
+                    self.set_toast(format!("Saved {label} for profile {prof_name}"));
+                    reconnect
+                }
+                Err(err) => {
+                    self.set_warn_toast(err);
+                    false
+                }
+            },
+        }
     }
 
     /// Saves `ts` as the default `[toolset]` in global `~/.config/entropy/config.toml`.

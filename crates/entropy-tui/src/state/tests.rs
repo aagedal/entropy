@@ -4407,5 +4407,54 @@ fn tools_overlay_slash_presets_space_toggle_and_per_model_switching() {
     state.handle_slash_command("/tools errors");
     assert_eq!(state.tool_visibility, ToolVisibility::HideSuccessful);
 
+    // 6. Selecting `[6] All Tools` with sandbox Off opens WebToolsConfirm; pressing `y` applies All.
+    state.sandbox = entropy::SandboxMode::Off;
+    state.open_tools_overlay();
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('6'), KeyModifiers::NONE),
+        &tx,
+    );
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::WebToolsConfirm {
+            offline_sandbox: false,
+            ..
+        })
+    ));
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(state.overlay.is_none());
+    assert_eq!(
+        state.effective_toolset(),
+        entropy::ToolSet::from_preset(entropy::ToolPreset::All)
+    );
+
+    // 7. Enabling web tools under offline sandbox (`workspace`) opens offline WebToolsConfirm.
+    state.sandbox = entropy::SandboxMode::Workspace;
+    state.handle_slash_command("/tools all-tools");
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::WebToolsConfirm {
+            offline_sandbox: true,
+            ..
+        })
+    ));
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(state.overlay.is_none());
+    assert_eq!(state.sandbox, entropy::SandboxMode::Workspace);
+
     let _ = std::fs::remove_dir_all(&root);
 }

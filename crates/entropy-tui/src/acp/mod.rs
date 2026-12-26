@@ -1511,6 +1511,7 @@ pub(super) async fn spawn_acp_turn(
             && sess.capabilities.bash
             && sess.capabilities.edits,
         toolset: None,
+        chat_id: Some(sess.chat.id.clone()),
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(
         &sess.project_name,
