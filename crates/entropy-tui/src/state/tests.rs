@@ -4744,3 +4744,102 @@ fn ask_user_out_of_order_tab_advances_to_unanswered_before_submitting() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn tools_minimal_save_waits_for_confirm_and_model_tools_override_stays_in_sync() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut state = test_state();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. Requesting `Minimal` with `ToolSaveTarget::Global` must open `MinimalConfirm` WITHOUT
+    //    mutating `config.toolset` / `config.minimal_context` yet.
+    let minimal = entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal);
+    state.apply_toolset_with_confirm(minimal, ToolSaveTarget::Global);
+    assert!(matches!(state.overlay, Some(Overlay::MinimalConfirm)));
+    assert_eq!(state.pending_minimal_save, Some(ToolSaveTarget::Global));
+    assert!(
+        !state.config.toolset.resolve_over(entropy::ToolSet::default()).is_bash_only(),
+        "Minimal must not be persisted before confirmation"
+    );
+    assert_ne!(state.config.minimal_context, Some(true));
+
+    // Cancelling with 'n' clears `pending_minimal_save` and leaves config untouched.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(state.overlay.is_none());
+    assert!(state.pending_minimal_save.is_none());
+    assert!(!state.minimal_context);
+    assert_ne!(state.config.minimal_context, Some(true));
+
+    // Confirming with 'y' enables Minimal AND persists the deferred save target.
+    state.apply_toolset_with_confirm(minimal, ToolSaveTarget::Global);
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(state.minimal_context);
+    assert!(state.pending_minimal_save.is_none());
+    assert_eq!(state.config.minimal_context, Some(true));
+
+    // 2. Per-model `[model_tools]` override (`Default` over global `Minimal`) must NOT be
+    //    clobbered back to Minimal in `AppState::new` or `StatusBreakdownKey`.
+    let mut cfg = EntropyConfig {
+        minimal_context: Some(true),
+        ..Default::default()
+    };
+    cfg.model_tools.insert(
+        "small-model".into(),
+        entropy::ToolSetConfig {
+            preset: Some(entropy::ToolPreset::Default),
+            ..Default::default()
+        },
+    );
+    let mut conn = state.connection.clone();
+    conn.model = "small-model".into();
+    let root = std::env::temp_dir().join(format!(
+        "entropy-model-tools-sync-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new("p1");
+    let mut model_state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        cfg,
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    assert!(
+        !model_state.minimal_context,
+        "per-model Default override must not be clobbered to Minimal at startup"
+    );
+    let bd_default = model_state.cached_context_breakdown();
+    model_state.apply_toolset(
+        entropy::ToolSet::from_preset(entropy::ToolPreset::ChatOnly),
+        false,
+    );
+    let bd_chat_only = model_state.cached_context_breakdown();
+    assert_eq!(
+        bd_chat_only.tool_count, 0,
+        "StatusBreakdownKey must invalidate when toolset changes"
+    );
+    assert!(bd_default.tool_count > 0);
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

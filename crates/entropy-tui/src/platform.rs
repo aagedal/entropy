@@ -1163,20 +1163,28 @@ pub(crate) fn open_link_target(state: &mut AppState, target: OpenLinkTarget) {
             line,
         } => {
             let editor = std::env::var("VISUAL")
-                .or_else(|_| std::env::var("EDITOR"))
                 .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("EDITOR")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                })
                 .unwrap_or_default();
-            let editor_parts = split_editor_args(&editor, cfg!(windows));
-            let editor_bin = editor_parts
-                .first()
-                .map(String::as_str)
-                .unwrap_or("")
+            let (editor_program, editor_args) = if editor.trim().is_empty() {
+                (String::new(), Vec::new())
+            } else {
+                resolve_editor_command(&editor)
+            };
+            let editor_bin = editor_program
                 .rsplit(['/', '\\'])
                 .next()
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let editor_stem = editor_bin
                 .strip_suffix(".exe")
+                .or_else(|| editor_bin.strip_suffix(".cmd"))
+                .or_else(|| editor_bin.strip_suffix(".bat"))
                 .unwrap_or(&editor_bin)
                 .to_string();
             let has_gui_editor = matches!(
@@ -1198,14 +1206,14 @@ pub(crate) fn open_link_target(state: &mut AppState, target: OpenLinkTarget) {
                             Some(l) => format!("{}:{l}", path.display()),
                             None => path.display().to_string(),
                         };
-                        let mut cmd = std::process::Command::new(&editor_parts[0]);
-                        if editor_parts.len() > 1 {
-                            cmd.args(&editor_parts[1..]);
+                        let mut cmd = std::process::Command::new(&editor_program);
+                        if !editor_args.is_empty() {
+                            cmd.args(&editor_args);
                         }
                         if matches!(
                             editor_stem.as_str(),
                             "code" | "code-insiders" | "cursor" | "windsurf"
-                        ) && !editor_parts.iter().any(|a| a == "--goto" || a == "-g")
+                        ) && !editor_args.iter().any(|a| a == "--goto" || a == "-g")
                         {
                             cmd.arg("--goto");
                         }

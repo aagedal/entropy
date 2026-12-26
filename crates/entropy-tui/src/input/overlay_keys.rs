@@ -219,6 +219,7 @@ pub(super) fn handle_overlay_key(
             }
             _ => {
                 state.confirm_delete_session = None;
+                state.pending_minimal_save = None;
                 state.overlay_scroll = 0;
                 state.screen_selection = None;
                 return LoopEffect::None;
@@ -1314,26 +1315,41 @@ pub(super) fn handle_overlay_key(
                     }
                     KeyCode::Char('y') | KeyCode::Char('Y') => {
                         state.overlay_scroll = 0;
+                        let pending_save = state.pending_minimal_save.take();
                         state.enable_minimal_context(false);
-                        if state.minimal_context
-                            && (state.mcp_manager.is_some() || state.mcp_pending.is_some())
-                        {
-                            crate::spawn_mcp_connect_with_pending(state, tx);
+                        if state.minimal_context {
+                            if let Some(target) = pending_save {
+                                state.persist_toolset_save(
+                                    entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal),
+                                    target,
+                                );
+                            }
+                            if state.mcp_manager.is_some() || state.mcp_pending.is_some() {
+                                crate::spawn_mcp_connect_with_pending(state, tx);
+                            }
                         }
                         return LoopEffect::None;
                     }
                     KeyCode::Char('s') | KeyCode::Char('S') => {
                         state.overlay_scroll = 0;
+                        let pending_save = state.pending_minimal_save.take();
                         state.enable_minimal_context(true);
-                        if state.minimal_context
-                            && (state.mcp_manager.is_some() || state.mcp_pending.is_some())
-                        {
-                            crate::spawn_mcp_connect_with_pending(state, tx);
+                        if state.minimal_context {
+                            if let Some(target) = pending_save {
+                                state.persist_toolset_save(
+                                    entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal),
+                                    target,
+                                );
+                            }
+                            if state.mcp_manager.is_some() || state.mcp_pending.is_some() {
+                                crate::spawn_mcp_connect_with_pending(state, tx);
+                            }
                         }
                         return LoopEffect::None;
                     }
                     KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
                         state.overlay_scroll = 0;
+                        state.pending_minimal_save = None;
                         state.push_notice("Cancelled — staying in standard mode.", false);
                         return LoopEffect::None;
                     }

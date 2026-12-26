@@ -24,8 +24,10 @@ pub struct StatusBreakdownKey {
     pub model: String,
     pub wire: entropy::WireProtocol,
     pub minimal_context: bool,
+    pub toolset: entropy::ToolSet,
     pub capabilities_bash: bool,
     pub capabilities_edits: bool,
+    pub capabilities_subagents: bool,
     pub plan_mode: bool,
     pub sandbox: SandboxMode,
     pub goal: Option<String>,
@@ -683,6 +685,7 @@ impl TranscriptCache {
         if common == 0 || common < self.indexed_messages {
             // Earlier history changed (e.g. compaction or rewind): `completed_calls` and
             // `next_is_compact_ro` may have changed for earlier messages, so clear all cached renders.
+            self.clear_prefix_segments();
             self.rendered_messages.clear();
             self.cached_line_counts.clear();
             self.cached_total_lines = 0;

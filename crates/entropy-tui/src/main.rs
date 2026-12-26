@@ -895,7 +895,9 @@ async fn main() -> anyhow::Result<()> {
             cli.think.map(Into::into),
         );
         let minimal_active = (cli.minimal
-            || config.effective_minimal_context_for_active_profile(spec.profile.as_deref()))
+            || config
+                .effective_toolset(spec.profile.as_deref(), spec.model.as_deref())
+                .is_bash_only())
             && !cli.plan
             && !cli.no_bash
             && !cli.no_edits;
@@ -1101,7 +1103,20 @@ async fn main() -> anyhow::Result<()> {
     let cli_toolset: Option<entropy::ToolSet> = if let Some(preset) = cli.tool_preset {
         Some(entropy::ToolSet::from_preset(preset.into()))
     } else if let Some(ref raw_tools) = cli.tools {
-        let base = config.effective_toolset(cli.profile.as_deref(), cli.model.as_deref());
+        let base_spec = ConnectionSpec::from_cli_and_config(
+            &config,
+            cli.profile.clone(),
+            cli.provider.clone(),
+            cli.url.clone(),
+            cli.api_key.clone(),
+            cli.model.clone(),
+            cli.context,
+            cli.think.map(Into::into),
+        );
+        let base = config.effective_toolset(
+            base_spec.profile.as_deref(),
+            base_spec.model.as_deref(),
+        );
         Some(
             entropy::ToolSet::parse_cli_spec(raw_tools, base)
                 .map_err(|e| anyhow::anyhow!("{e}"))?,
@@ -1143,9 +1158,7 @@ async fn main() -> anyhow::Result<()> {
         spec.profile.as_deref(),
         spec.model.as_deref(),
     );
-    let minimal_active = (cli.minimal
-        || resolved_startup_ts.is_bash_only()
-        || config.effective_minimal_context_for_active_profile(spec.profile.as_deref()))
+    let minimal_active = (cli.minimal || resolved_startup_ts.is_bash_only())
         && !cli.plan
         && !cli.no_bash
         && !cli.no_edits;
@@ -1791,10 +1804,10 @@ pub(crate) fn build_turn_config_with_host(
             max_duration_secs: config.subagent.max_duration_secs,
             lsp: effective_lsp,
             capabilities: entropy::SubagentCapabilities {
-                runner,
+                runner: runner.filter(|_| effective_toolset.bash),
                 sandbox,
                 sandbox_writable_paths: extra_sandbox_paths,
-                allow_worktree: capabilities.edits,
+                allow_worktree: capabilities.edits && effective_toolset.allows_edits(),
                 rules: effective_rules.clone(),
                 secret_env_vars: config_secret_env_vars.clone(),
                 direct_secrets: config_direct_secrets.clone(),
@@ -3454,7 +3467,7 @@ pub(crate) fn spawn_mcp_connect_with_pending(
     state.mcp_manager = None;
     state.mcp_pending = None;
     state.mcp_statuses.clear();
-    if state.minimal_context {
+    if state.minimal_context || !state.effective_toolset().mcp {
         return;
     }
     let allowed_mcp =

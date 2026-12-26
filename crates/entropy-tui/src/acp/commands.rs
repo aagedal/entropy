@@ -980,11 +980,14 @@ fn format_acp_context_breakdown(sess: &AcpSession) -> String {
     .with_compaction_config(&sess.config.compaction);
     let mut active = context::active_messages(&sess.chat);
     context::reapply_existing_pruning_stubs(&mut active, &budget, &sess.chat.prune_state);
-    let minimal_context = sess
-        .config
-        .effective_minimal_context_for_active_profile(sess.connection.profile.as_deref())
-        && sess.capabilities.bash
-        && sess.capabilities.edits;
+    let eff_toolset = super::acp_effective_toolset(
+        &sess.config,
+        &sess.connection,
+        sess.capabilities,
+        sess.mode == "plan",
+    );
+    let minimal_context =
+        eff_toolset.is_bash_only() && sess.capabilities.bash && sess.capabilities.edits;
     let mut prompt_cfg = entropy::PromptConfig::local(
         &sess.project_name,
         sess.cwd.clone(),
@@ -996,7 +999,7 @@ fn format_acp_context_breakdown(sess: &AcpSession) -> String {
     prompt_cfg.subagents = if minimal_context {
         false
     } else {
-        sess.capabilities.subagents
+        sess.capabilities.subagents && eff_toolset.subagent
     };
     prompt_cfg.skills = if minimal_context || !sess.config.auto_load_skills_enabled() {
         Vec::new()
@@ -1004,6 +1007,7 @@ fn format_acp_context_breakdown(sess: &AcpSession) -> String {
         sess.skills.clone()
     };
     prompt_cfg.minimal_context = minimal_context;
+    prompt_cfg.toolset = Some(eff_toolset);
     if minimal_context && !sess.sandbox.is_enabled() {
         prompt_cfg.environment_note = None;
     }
@@ -1025,19 +1029,23 @@ fn format_acp_context_breakdown(sess: &AcpSession) -> String {
     });
     let system_tokens = context::estimate_value_tokens(&system_val);
     let message_tokens: u64 = active.iter().map(context::estimate_value_tokens).sum();
-    let tool_tokens: u64 = if minimal_context {
-        90
+    let mcp_tokens: u64 = if minimal_context || !eff_toolset.mcp {
+        0
     } else {
-        (if sess.mode == "plan" { 360 } else { 620 })
-            + sess.mcp_manager.as_ref().map_or(0, |m| {
-                let n = m.tool_count();
-                if n > entropy::LAZY_MCP_THRESHOLD {
-                    120
-                } else {
-                    (n as u64) * 90
-                }
-            })
+        sess.mcp_manager.as_ref().map_or(0, |m| {
+            let n = m.tool_count();
+            if n > entropy::LAZY_MCP_THRESHOLD {
+                120
+            } else {
+                (n as u64) * 90
+            }
+        })
     };
+    let tool_tokens: u64 = eff_toolset.estimated_schema_tokens(
+        sess.config.edit_mode.unwrap_or_default(),
+        sess.lsp_manager.is_some(),
+    ) as u64
+        + mcp_tokens;
     let mode_label = if minimal_context {
         "minimal"
     } else {

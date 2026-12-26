@@ -36,7 +36,10 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Wrap,
+};
 use unicode_width::UnicodeWidthStr;
 
 use crate::state::{
@@ -2747,5 +2750,30 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState, has_ongoing_comm
     }
 
     frame.render_widget(Paragraph::new(Line::from(combined)), area);
+}
+
+/// Renders a consistent vertical scrollbar across the transcript and all scrollable overlays,
+/// matching the Tool Inspector design (accent thumb over a subtle border track with proportional
+/// viewport sizing).
+pub(crate) fn render_scrollbar(
+    frame: &mut Frame,
+    area: Rect,
+    max_scroll: usize,
+    scroll_pos: usize,
+    viewport_len: usize,
+) {
+    if max_scroll == 0 || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let mut sb_state = ScrollbarState::new(max_scroll.saturating_add(1))
+        .position(scroll_pos.min(max_scroll))
+        .viewport_content_length(viewport_len.max(1));
+    frame.render_stateful_widget(
+        Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .thumb_style(Style::default().fg(c_accent()))
+            .track_style(Style::default().fg(c_border_subtle())),
+        area,
+        &mut sb_state,
+    );
 }
 
