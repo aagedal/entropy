@@ -277,6 +277,144 @@ fn is_non_tmp_recursive_rm_segment(tokens: &[String]) -> bool {
     targets.is_empty() || targets.into_iter().any(|t| !is_safe_tmp_rm_target(t))
 }
 
+/// Decodes common `echo -e` / `printf` backslash escapes (`\n`, `\r`, `\t`, `\\`) into their
+/// literal characters so piped command payloads split cleanly into shell segments.
+fn decode_echo_printf_escapes(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn format_printf_payload(fmt: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        return decode_echo_printf_escapes(fmt);
+    }
+    let mut out = String::new();
+    let mut arg_idx = 0usize;
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match chars.peek().copied() {
+                Some('%') => {
+                    chars.next();
+                    out.push('%');
+                }
+                Some('s' | 'b') => {
+                    let spec = chars.next();
+                    if let Some(arg) = args.get(arg_idx) {
+                        arg_idx += 1;
+                        if spec == Some('b') {
+                            out.push_str(&decode_echo_printf_escapes(arg));
+                        } else {
+                            out.push_str(arg);
+                        }
+                    }
+                }
+                _ => out.push('%'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    if arg_idx < args.len() {
+        for extra in &args[arg_idx..] {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(extra);
+        }
+    }
+    decode_echo_printf_escapes(&out)
+}
+
+/// When `raw` pipes or process-substitutes into a shell sink (`|`, `<(`, `=(`), extracts command
+/// payloads produced by `echo`/`printf` segments so inputs like `echo 'rm -rf /' | sh`,
+/// `printf 'sudo id\n' | bash`, or `bash <(echo 'terraform destroy')` are inspected recursively.
+pub(super) fn extract_piped_echo_printf_commands(
+    raw: &str,
+    segment_slices: &[&[String]],
+) -> Vec<String> {
+    if !(raw.contains('|') || raw.contains("<(") || raw.contains("=(")) {
+        return Vec::new();
+    }
+    if !segment_slices.iter().any(|s| tokens_invoke_shell(s)) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for tokens in segment_slices {
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        let base = normalize_cmd_basename(&first.to_ascii_lowercase());
+        if base == "echo" {
+            let mut idx = 1usize;
+            while idx < tokens.len() {
+                let tok = tokens[idx].as_str();
+                if tok == "--" {
+                    idx += 1;
+                    break;
+                }
+                if tok.starts_with('-')
+                    && tok.len() > 1
+                    && tok[1..].bytes().all(|b| matches!(b, b'n' | b'e' | b'E'))
+                {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            if idx < tokens.len() {
+                let joined = tokens[idx..].join(" ");
+                let decoded = decode_echo_printf_escapes(&joined);
+                if !decoded.trim().is_empty() {
+                    out.push(decoded);
+                }
+            }
+        } else if base == "printf" {
+            let mut idx = 1usize;
+            while idx < tokens.len() {
+                let tok = tokens[idx].as_str();
+                if tok == "--" {
+                    idx += 1;
+                    break;
+                }
+                if tok == "-v" {
+                    idx = (idx + 2).min(tokens.len());
+                    continue;
+                }
+                break;
+            }
+            if let Some(fmt) = tokens.get(idx) {
+                let payload = format_printf_payload(fmt, &tokens[idx + 1..]);
+                if !payload.trim().is_empty() {
+                    out.push(payload);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Recursively inspects shell segments, subshells, wrappers, and `-c` payloads for any recursive
 /// `rm -r`/`rm -rf` targeting non-`/tmp` paths.
 pub(crate) fn contains_non_tmp_recursive_rm(raw: &str) -> bool {
@@ -291,15 +429,25 @@ fn contains_non_tmp_recursive_rm_depth(raw: &str, depth: usize) -> bool {
     if seg_depth_exceeded {
         return true;
     }
+    let mut parsed: Vec<(Vec<String>, Vec<String>, usize)> = Vec::with_capacity(segments.len());
     for seg in &segments {
         let (raw_tokens, herestrings) = shell_split_unquote_for_deny_with_herestrings(seg);
         let stripped_start = raw_tokens.len() - strip_env_and_wrappers(&raw_tokens).len();
-        let orig_tokens = &raw_tokens[stripped_start..];
+        parsed.push((raw_tokens, herestrings, stripped_start));
+    }
+    let slices: Vec<&[String]> = parsed.iter().map(|(rt, _, s)| &rt[*s..]).collect();
+    for piped in extract_piped_echo_printf_commands(raw, &slices) {
+        if contains_non_tmp_recursive_rm_depth(&piped, depth + 1) {
+            return true;
+        }
+    }
+    for (raw_tokens, herestrings, stripped_start) in &parsed {
+        let orig_tokens = &raw_tokens[*stripped_start..];
         let tokens: Vec<String> = orig_tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
         if is_non_tmp_recursive_rm_segment(orig_tokens) {
             return true;
         }
-        for embedded in extract_embedded_shell_commands(orig_tokens, &herestrings) {
+        for embedded in extract_embedded_shell_commands(orig_tokens, herestrings) {
             if contains_non_tmp_recursive_rm_depth(&embedded, depth + 1) {
                 return true;
             }
@@ -1127,10 +1275,26 @@ pub(super) fn collect_unquoted_segments_recursive(
     if seg_depth_exceeded {
         *depth_exceeded = true;
     }
+    let mut parsed_for_collect: Vec<(Vec<String>, Vec<String>, usize)> =
+        Vec::with_capacity(segments.len());
     for seg in segments {
         let (raw_tokens, herestrings) = shell_split_unquote_for_deny_with_herestrings(&seg);
-        let lower_tokens: Vec<String> = raw_tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
         let stripped_start = raw_tokens.len() - strip_env_and_wrappers(&raw_tokens).len();
+        parsed_for_collect.push((raw_tokens, herestrings, stripped_start));
+    }
+    let collect_slices: Vec<&[String]> = parsed_for_collect
+        .iter()
+        .map(|(rt, _, s)| &rt[*s..])
+        .collect();
+    for piped in extract_piped_echo_printf_commands(raw, &collect_slices) {
+        let embedded_norm = normalize_whitespace(&piped.to_ascii_lowercase());
+        if !embedded_norm.is_empty() {
+            out.push(embedded_norm);
+        }
+        collect_unquoted_segments_recursive(&piped, depth + 1, out, depth_exceeded);
+    }
+    for (raw_tokens, herestrings, stripped_start) in parsed_for_collect {
+        let lower_tokens: Vec<String> = raw_tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
         let orig_tokens = &raw_tokens[stripped_start..];
         let tokens = &lower_tokens[stripped_start..];
         let joined = tokens.join(" ");
@@ -1203,6 +1367,18 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
             }
         }
         parsed_segments.push((raw_tokens, herestrings, stripped_start));
+    }
+
+    if has_shell_sink {
+        let slices: Vec<&[String]> = parsed_segments
+            .iter()
+            .map(|(rt, _, s)| &rt[*s..])
+            .collect();
+        for piped in extract_piped_echo_printf_commands(raw, &slices) {
+            if let Some(reason) = match_builtin_dangerous_depth(&piped, depth + 1) {
+                return Some(reason);
+            }
+        }
     }
 
     for (raw_tokens, herestrings, stripped_start) in parsed_segments {

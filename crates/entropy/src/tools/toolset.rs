@@ -755,16 +755,29 @@ impl ToolSetConfig {
             .collect()
     }
 
-    /// Returns `true` when this config requests Minimal (bash-only) mode or enables network/external
-    /// tools (`web_fetch`, `web_search`, `mcp`, `custom`, `All`) beyond safe restrictive overrides.
+    /// Returns `true` when this config requests Minimal (bash-only) mode or enables
+    /// write/execution/network/external tools beyond safe restrictive overrides.
     pub fn has_sensitive_project_settings(&self) -> bool {
-        if matches!(self.preset, Some(ToolPreset::Minimal | ToolPreset::All)) {
+        if matches!(
+            self.preset,
+            Some(ToolPreset::Minimal | ToolPreset::All | ToolPreset::Default)
+        ) {
             return true;
         }
         if self.enabled.iter().any(|name| {
             matches!(
                 ToolId::parse(name),
-                Some(ToolId::WebFetch | ToolId::WebSearch | ToolId::Mcp | ToolId::Custom)
+                Some(
+                    ToolId::Bash
+                        | ToolId::Write
+                        | ToolId::Edit
+                        | ToolId::ApplyPatch
+                        | ToolId::Subagent
+                        | ToolId::WebFetch
+                        | ToolId::WebSearch
+                        | ToolId::Mcp
+                        | ToolId::Custom
+                )
             )
         }) {
             return true;

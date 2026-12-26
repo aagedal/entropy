@@ -2,8 +2,8 @@
 //! decomposition, external/traversal path checks, and destructive infra/SQL command detection.
 
 use super::dangerous::{
-    extract_embedded_shell_commands, find_exec_commands, reconstruct_shell_command,
-    xargs_command_start,
+    extract_embedded_shell_commands, extract_piped_echo_printf_commands, find_exec_commands,
+    reconstruct_shell_command, xargs_command_start,
 };
 use super::shell_parse::{
     extract_inline_command_substitutions, has_shell_metacharacters_for_platform,
@@ -467,6 +467,36 @@ fn is_destructive_infra_or_sql_inner(command: &str, depth: usize) -> Option<&'st
     }
 
     let (segments, _) = split_shell_segments_checked(trimmed);
+    let mut parsed_for_pipes: Vec<Vec<String>> = Vec::with_capacity(segments.len());
+    for seg in &segments {
+        let (tokens, _) = shell_split_unquote_for_deny_with_herestrings(seg);
+        let cleaned: Vec<String> = tokens
+            .iter()
+            .map(|t| {
+                t.trim_start_matches(['(', '{', '!'])
+                    .trim_end_matches([')', '}'])
+                    .to_string()
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        let mut slice: &[String] = &cleaned;
+        loop {
+            let next = strip_env_and_wrappers(slice);
+            let after_priv = strip_sudo_or_doas(next);
+            if after_priv.len() == slice.len() {
+                slice = after_priv;
+                break;
+            }
+            slice = after_priv;
+        }
+        parsed_for_pipes.push(slice.to_vec());
+    }
+    let pipe_slices: Vec<&[String]> = parsed_for_pipes.iter().map(Vec::as_slice).collect();
+    for piped in extract_piped_echo_printf_commands(trimmed, &pipe_slices) {
+        if let Some(reason) = is_destructive_infra_or_sql_inner(&piped, depth + 1) {
+            return Some(reason);
+        }
+    }
     for seg in segments {
         let (tokens, herestrings) = shell_split_unquote_for_deny_with_herestrings(&seg);
         if !tokens.is_empty() {

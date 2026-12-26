@@ -5,7 +5,8 @@ use serde_json::Value;
 
 use super::dangerous::{
     expand_brace_candidates, extract_cd_or_pushd_target, extract_embedded_shell_commands,
-    extract_env_chdir_dirs, find_exec_commands, reconstruct_shell_command, xargs_command_start,
+    extract_env_chdir_dirs, extract_piped_echo_printf_commands, find_exec_commands,
+    reconstruct_shell_command, xargs_command_start,
 };
 use super::safety::{
     has_dangerous_builtin_exec_flags, is_builtin_safe_command, is_safe_relative_cd_segment,
@@ -490,6 +491,18 @@ fn bash_command_has_unquoted_glob_depth(command: &str, depth: usize) -> bool {
     if seg_depth_exceeded {
         return true;
     }
+    let mut pipe_tokens: Vec<Vec<String>> = Vec::with_capacity(segments.len());
+    for seg in &segments {
+        let (raw_tokens, _) = shell_split_unquote_for_deny_with_herestrings(seg);
+        let stripped_start = raw_tokens.len() - strip_env_and_wrappers(&raw_tokens).len();
+        pipe_tokens.push(raw_tokens[stripped_start..].to_vec());
+    }
+    let pipe_slices: Vec<&[String]> = pipe_tokens.iter().map(Vec::as_slice).collect();
+    for piped in extract_piped_echo_printf_commands(command, &pipe_slices) {
+        if bash_command_has_unquoted_glob_depth(&piped, depth + 1) {
+            return true;
+        }
+    }
     for seg in segments {
         if segment_has_unquoted_glob(&seg) {
             return true;
@@ -653,6 +666,19 @@ fn bash_command_touches_path_rules_depth(
     let (segments, seg_depth_exceeded) = split_shell_segments_checked(command);
     if seg_depth_exceeded {
         return true;
+    }
+    let mut pipe_tokens: Vec<Vec<String>> = Vec::with_capacity(segments.len());
+    for seg in &segments {
+        let (raw_tokens, _) = shell_split_unquote_for_deny_with_herestrings(seg);
+        let stripped_start = raw_tokens.len() - strip_env_and_wrappers(&raw_tokens).len();
+        pipe_tokens.push(raw_tokens[stripped_start..].to_vec());
+    }
+    let pipe_slices: Vec<&[String]> = pipe_tokens.iter().map(Vec::as_slice).collect();
+    for piped in extract_piped_echo_printf_commands(command, &pipe_slices) {
+        if bash_command_touches_path_rules_depth(rules, &piped, effective_cwd.as_deref(), depth + 1)
+        {
+            return true;
+        }
     }
     for seg in segments {
         let mut herestrings = Vec::new();

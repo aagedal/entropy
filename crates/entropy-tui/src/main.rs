@@ -1072,6 +1072,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    let raw_workspace_root_for_trust = raw_workspace_root.clone();
     let workspace_root = worktree_info
         .as_ref()
         .map(|wt| wt.workspace_path.clone())
@@ -1088,35 +1089,6 @@ async fn main() -> anyhow::Result<()> {
         config_warnings.push(notice);
     }
     let mut config = loaded.config;
-    // Run trust-gated `worktree_setup_command` once when `--worktree` freshly created a worktree.
-    if let Some(ref wt) = worktree_info
-        && !wt.reused
-        && let Some(setup_cmd) = config
-            .worktree_setup_command
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        let secret_env_vars = entropy::collect_config_secret_env_vars(&config);
-        match entropy::run_worktree_setup_command(
-            &wt.workspace_path,
-            setup_cmd,
-            config.effective_worktree_setup_timeout(),
-            &secret_env_vars,
-        )
-        .await
-        {
-            Ok(_) => {
-                config_warnings.push(format!(
-                    "Ran worktree_setup_command in new worktree `{}`.",
-                    wt.branch
-                ));
-            }
-            Err(err) => {
-                config_warnings.push(format!("worktree_setup_command failed: {err:#}"));
-            }
-        }
-    }
     // Load any custom themes from `~/.config/entropy/themes/` and apply persisted theme choice
     // unless overridden by `ENTROPY_THEME` or `NO_COLOR`.
     crate::ui::reload_custom_themes();
@@ -1177,12 +1149,18 @@ async fn main() -> anyhow::Result<()> {
         && !cli.plan
         && !cli.no_bash
         && !cli.no_edits;
+    let workspace_trusted =
+        cli.trust_workspace || matches!(loaded.trust, WorkspaceTrustStatus::Trusted { .. });
+    let untrusted_pending = matches!(loaded.trust, WorkspaceTrustStatus::Untrusted { .. });
     let base_approvals: ApprovalPolicy = cli
         .approvals
         .map(Into::into)
         .or_else(|| config.approval_policy())
         .unwrap_or(ApprovalPolicy::Commands);
-    let approvals: ApprovalPolicy = if minimal_active && cli.approvals.is_none() {
+    let approvals: ApprovalPolicy = if minimal_active
+        && cli.approvals.is_none()
+        && (cli.minimal || !untrusted_pending)
+    {
         ApprovalPolicy::Never
     } else {
         base_approvals
@@ -1194,6 +1172,106 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(SandboxMode::Off);
     if cli.sandbox.is_some() {
         config.sandbox = Some(sandbox.config_value().to_string());
+    }
+
+    // Run `worktree_setup_command` once when `--worktree` freshly created a worktree — only after
+    // CLI overrides and sandbox resolution, gated on workspace trust (even when configured
+    // globally), checked against `ApprovalRules`, routed through `SandboxedShellRunner` when
+    // sandboxing is enabled, and with output scrubbed through `SecretMasker`.
+    if let Some(ref wt) = worktree_info
+        && !wt.reused
+        && let Some(setup_cmd) = config
+            .worktree_setup_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let origin_trusted = workspace_trusted
+            || matches!(
+                EntropyConfig::load_with_trust(
+                    Some(&raw_workspace_root_for_trust),
+                    trust_store_path.as_deref(),
+                    cli.trust_workspace,
+                )
+                .trust,
+                WorkspaceTrustStatus::Trusted { .. }
+            );
+        if !origin_trusted {
+            config_warnings.push(
+                "Skipped worktree_setup_command because workspace is not trusted yet (pass `--trust-workspace` or run `/trust`)."
+                    .into(),
+            );
+        } else {
+            let setup_masker = build_config_secret_masker(&config, None);
+            if let Some(reason) = config.permissions.check_denied_command(setup_cmd) {
+                config_warnings.push(format!(
+                    "Skipped worktree_setup_command blocked by approval rules: {reason}"
+                ));
+            } else if sandbox.is_enabled() {
+                let extra_sandbox_paths: Vec<PathBuf> = config
+                    .sandbox_writable_paths
+                    .iter()
+                    .filter_map(|raw| entropy::expand_sandbox_path(raw, &wt.workspace_path))
+                    .collect();
+                let runner = SandboxedShellRunner::new(&wt.workspace_path, sandbox)
+                    .with_extra_writable_paths(extra_sandbox_paths)
+                    .with_stripped_env(entropy::collect_config_secret_env_vars(&config))
+                    .with_path_rules(config.permissions.path_boundary_rules());
+                let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                match entropy::CommandRunner::run(
+                    &runner,
+                    setup_cmd,
+                    config.effective_worktree_setup_timeout(),
+                    cancel_rx,
+                )
+                .await
+                {
+                    Ok(out) if out.exit_summary == "exit code 0" => {
+                        config_warnings.push(format!(
+                            "Ran worktree_setup_command (sandboxed) in new worktree `{}`.",
+                            wt.branch
+                        ));
+                    }
+                    Ok(out) => {
+                        let detail = setup_masker.mask(out.output.trim());
+                        config_warnings.push(format!(
+                            "worktree_setup_command failed ({}): {}",
+                            out.exit_summary,
+                            entropy::clip(&detail, 1_500)
+                        ));
+                    }
+                    Err(err) => {
+                        config_warnings.push(format!(
+                            "worktree_setup_command failed: {}",
+                            setup_masker.mask(&err)
+                        ));
+                    }
+                }
+            } else {
+                let secret_env_vars = entropy::collect_config_secret_env_vars(&config);
+                match entropy::run_worktree_setup_command(
+                    &wt.workspace_path,
+                    setup_cmd,
+                    config.effective_worktree_setup_timeout(),
+                    &secret_env_vars,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        config_warnings.push(format!(
+                            "Ran worktree_setup_command in new worktree `{}`.",
+                            wt.branch
+                        ));
+                    }
+                    Err(err) => {
+                        config_warnings.push(format!(
+                            "worktree_setup_command failed: {}",
+                            setup_masker.mask(&format!("{err:#}"))
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     let base_capabilities = WorkspaceCapabilities {
@@ -1258,9 +1336,6 @@ async fn main() -> anyhow::Result<()> {
             );
         }
     };
-
-    let workspace_trusted =
-        cli.trust_workspace || matches!(loaded.trust, WorkspaceTrustStatus::Trusted { .. });
 
     if cli.acp {
         warn_untrusted_non_interactive(&loaded.trust);
@@ -3120,15 +3195,16 @@ async fn tui_event_loop<W: io::Write>(
 }
 
 /// Builds a [`entropy::SecretMasker`] covering provider env vars, config secret env vars,
-/// direct config secrets, and the active endpoint's API key (for one-shot helpers like `/commit`
-/// and `/pr`).
-pub(crate) fn build_secret_masker(
+/// direct config secrets, and an optional active endpoint's API key.
+pub(crate) fn build_config_secret_masker(
     config: &EntropyConfig,
-    endpoint: &entropy::ModelEndpoint,
+    endpoint: Option<&entropy::ModelEndpoint>,
 ) -> entropy::SecretMasker {
     let extra_env = entropy::collect_config_secret_env_vars(config);
     let direct_owned = entropy::collect_config_direct_secrets(config);
-    let endpoint_owned = entropy::collect_endpoint_direct_secrets(endpoint);
+    let endpoint_owned = endpoint
+        .map(entropy::collect_endpoint_direct_secrets)
+        .unwrap_or_default();
     let mut direct_refs: Vec<(&str, &str)> = direct_owned
         .iter()
         .map(|s| ("CONFIG_SECRET", s.as_str()))
@@ -3137,6 +3213,16 @@ pub(crate) fn build_secret_masker(
         direct_refs.push(("ENDPOINT_SECRET", s.as_str()));
     }
     entropy::SecretMasker::from_provider_env(&extra_env, &direct_refs)
+}
+
+/// Builds a [`entropy::SecretMasker`] covering provider env vars, config secret env vars,
+/// direct config secrets, and the active endpoint's API key (for one-shot helpers like `/commit`
+/// and `/pr`).
+pub(crate) fn build_secret_masker(
+    config: &EntropyConfig,
+    endpoint: &entropy::ModelEndpoint,
+) -> entropy::SecretMasker {
+    build_config_secret_masker(config, Some(endpoint))
 }
 
 /// Computes the exclusive upper message index safe to flush to native scrollback in `--inline`
@@ -3784,6 +3870,7 @@ fn launch_turn_task(
     let workspace_root = state.workspace_root.clone();
     let git_checkpoints_enabled = state.config.git_checkpoints_enabled();
     let lsp_for_at_expand = state.lsp_manager.clone();
+    let at_expand_masker = build_config_secret_masker(&state.config, Some(&cfg.endpoint));
     let mut chat_clone = state.chat.clone();
     let project_id = state.project_id.clone();
     let chat_id = chat_clone.id.clone();
@@ -3836,12 +3923,14 @@ fn launch_turn_task(
                     let ws_root = workspace_root.clone();
                     let lsp_opt = lsp_for_at_expand.clone();
                     let path_rules = cfg.workspace.path_rules().clone();
+                    let masker = at_expand_masker.clone();
                     tokio::task::spawn_blocking(move || {
-                        entropy::expand_special_at_mentions_with_rules(
+                        entropy::expand_special_at_mentions_with_rules_and_masker(
                             &raw_text,
                             &ws_root,
                             lsp_opt.as_deref(),
                             &path_rules,
+                            Some(&masker),
                         )
                     })
                     .await

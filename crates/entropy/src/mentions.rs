@@ -305,6 +305,19 @@ pub fn expand_special_at_mentions_with_rules(
     lsp: Option<&LspManager>,
     path_rules: &crate::path_rules::PathBoundaryRules,
 ) -> String {
+    expand_special_at_mentions_with_rules_and_masker(text, workspace_root, lsp, path_rules, None)
+}
+
+/// Variant of [`expand_special_at_mentions_with_rules`] that also scrubs expanded `<context>`
+/// blocks through `masker` so configured provider keys and secret env values are never injected
+/// unmasked into persisted transcripts or upstream requests.
+pub fn expand_special_at_mentions_with_rules_and_masker(
+    text: &str,
+    workspace_root: &Path,
+    lsp: Option<&LspManager>,
+    path_rules: &crate::path_rules::PathBoundaryRules,
+    masker: Option<&crate::secrets::SecretMasker>,
+) -> String {
     if !has_special_at_mentions(text) {
         return text.to_string();
     }
@@ -448,11 +461,15 @@ pub fn expand_special_at_mentions_with_rules(
         };
 
         if let Some((label, body)) = entry {
+            let masked_body: std::borrow::Cow<'_, str> = match masker {
+                Some(m) if !m.is_empty() => m.mask(&body),
+                _ => std::borrow::Cow::Borrowed(body.as_str()),
+            };
             let rem = MAX_AT_MENTION_TOTAL_CHARS.saturating_sub(total_chars);
             if rem < 128 {
                 break;
             }
-            let clipped = clip(&body, rem);
+            let clipped = clip(&masked_body, rem);
             total_chars = total_chars.saturating_add(clipped.chars().count());
             blocks.push((label, clipped));
         }
@@ -740,6 +757,27 @@ mod tests {
         );
         assert!(!hidden.contains("top_secret"), "{hidden}");
         assert!(!hidden.contains("<context"), "{hidden}");
+
+        // Configured secrets inside non-hidden expanded slices must be masked when a SecretMasker
+        // is provided.
+        std::fs::write(
+            dir.join("src/cfg.rs"),
+            "const KEY: &str = \"sk-supersecretvalue1234567890\";\n",
+        )
+        .unwrap();
+        let masker = crate::secrets::SecretMasker::from_provider_env(
+            &[],
+            &[("OPENAI_API_KEY", "sk-supersecretvalue1234567890")],
+        );
+        let masked = expand_special_at_mentions_with_rules_and_masker(
+            "Inspect @src/cfg.rs#1-2",
+            &dir,
+            None,
+            &rules,
+            Some(&masker),
+        );
+        assert!(!masked.contains("sk-supersecretvalue1234567890"), "{masked}");
+        assert!(masked.contains("REDACTED:"), "{masked}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

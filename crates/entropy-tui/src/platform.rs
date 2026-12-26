@@ -993,7 +993,7 @@ pub(crate) fn extract_link_from_line(
             && canon.is_file()
             && canon_root
                 .as_ref()
-                .is_none_or(|root| canon.starts_with(root))
+                .is_some_and(|root| canon.starts_with(root))
         {
             let display = match line_no {
                 Some(l) => format!("{rel}:{l}"),
@@ -1059,6 +1059,65 @@ fn split_path_and_line(raw: &str) -> (&str, Option<usize>) {
     (raw, None)
 }
 
+/// Extensions that OS default openers (`open`, `xdg-open`, `rundll32 ... FileProtocolHandler`)
+/// can execute as programs, scripts, or launchers instead of opening in a text editor.
+pub(crate) fn is_unsafe_os_open_target(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if matches!(
+        ext.as_deref(),
+        Some(
+            "command"
+                | "terminal"
+                | "tool"
+                | "app"
+                | "workflow"
+                | "scpt"
+                | "scptd"
+                | "applescript"
+                | "webloc"
+                | "inetloc"
+                | "desktop"
+                | "bat"
+                | "cmd"
+                | "exe"
+                | "com"
+                | "vbs"
+                | "vbe"
+                | "js"
+                | "jse"
+                | "wsf"
+                | "wsh"
+                | "ps1"
+                | "psm1"
+                | "lnk"
+                | "url"
+                | "msi"
+                | "scr"
+                | "pif"
+                | "reg"
+                | "hta"
+                | "jar"
+                | "pkg"
+                | "dmg"
+        )
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = std::fs::metadata(path)
+            && (meta.permissions().mode() & 0o111) != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Opens a validated URL or workspace file path in the user's browser, GUI editor, or OS default
 /// application on a detached thread so the TUI event loop never blocks.
 pub(crate) fn open_link_target(state: &mut AppState, target: OpenLinkTarget) {
@@ -1109,24 +1168,34 @@ pub(crate) fn open_link_target(state: &mut AppState, target: OpenLinkTarget) {
                 .or_else(|_| std::env::var("EDITOR"))
                 .ok()
                 .unwrap_or_default();
+            let editor_parts = split_editor_args(&editor, cfg!(windows));
+            let editor_bin = editor_parts
+                .first()
+                .map(String::as_str)
+                .unwrap_or("")
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let editor_stem = editor_bin
+                .strip_suffix(".exe")
+                .unwrap_or(&editor_bin)
+                .to_string();
+            let has_gui_editor = matches!(
+                editor_stem.as_str(),
+                "code" | "code-insiders" | "cursor" | "zed" | "subl" | "windsurf"
+            );
+            if !has_gui_editor && is_unsafe_os_open_target(&path) {
+                state.set_warn_toast(format!(
+                    "Refused to open executable/launcher `{display}` via OS default opener; set $VISUAL/$EDITOR"
+                ));
+                return;
+            }
             let _ = std::thread::Builder::new()
                 .name("entropy-open-file".into())
                 .spawn(move || {
-                    let editor_parts = split_editor_args(&editor, cfg!(windows));
-                    let editor_bin = editor_parts
-                        .first()
-                        .map(String::as_str)
-                        .unwrap_or("")
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let editor_stem = editor_bin.strip_suffix(".exe").unwrap_or(&editor_bin);
                     // Prefer GUI editors with direct `:line` jump support when configured.
-                    if matches!(
-                        editor_stem,
-                        "code" | "code-insiders" | "cursor" | "zed" | "subl" | "windsurf"
-                    ) {
+                    if has_gui_editor {
                         let target_arg = match line {
                             Some(l) => format!("{}:{l}", path.display()),
                             None => path.display().to_string(),
@@ -1135,8 +1204,10 @@ pub(crate) fn open_link_target(state: &mut AppState, target: OpenLinkTarget) {
                         if editor_parts.len() > 1 {
                             cmd.args(&editor_parts[1..]);
                         }
-                        if matches!(editor_stem, "code" | "code-insiders" | "cursor" | "windsurf")
-                            && !editor_parts.iter().any(|a| a == "--goto" || a == "-g")
+                        if matches!(
+                            editor_stem.as_str(),
+                            "code" | "code-insiders" | "cursor" | "windsurf"
+                        ) && !editor_parts.iter().any(|a| a == "--goto" || a == "-g")
                         {
                             cmd.arg("--goto");
                         }
@@ -1151,9 +1222,15 @@ pub(crate) fn open_link_target(state: &mut AppState, target: OpenLinkTarget) {
                             return;
                         }
                     }
+                    if is_unsafe_os_open_target(&path) {
+                        return;
+                    }
                     #[cfg(target_os = "macos")]
                     {
+                        // `-t` forces opening in the default text editor rather than executing
+                        // LaunchServices handlers.
                         let _ = std::process::Command::new("open")
+                            .args(["-t"])
                             .arg(&path)
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::null())
@@ -1181,6 +1258,43 @@ pub(crate) fn open_link_target(state: &mut AppState, target: OpenLinkTarget) {
                 });
             state.set_info_toast(format!("Opened {display}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod link_opener_tests {
+    use super::*;
+
+    #[test]
+    fn blocks_executable_and_launcher_extensions_for_os_open() {
+        for name in [
+            "helper.command",
+            "setup.bat",
+            "run.cmd",
+            "install.ps1",
+            "evil.vbs",
+            "launch.desktop",
+            "bookmark.webloc",
+            "shortcut.url",
+            "app.exe",
+        ] {
+            assert!(
+                is_unsafe_os_open_target(Path::new(name)),
+                "expected `{name}` to be blocked"
+            );
+        }
+        assert!(!is_unsafe_os_open_target(Path::new("src/main.rs")));
+        assert!(!is_unsafe_os_open_target(Path::new("README.md")));
+    }
+
+    #[test]
+    fn extract_link_fails_closed_when_workspace_root_missing() {
+        let missing_root = Path::new("/nonexistent/entropy-test-workspace-root-xyz");
+        let line = "[etc](/etc/hosts)";
+        assert!(
+            extract_link_from_line(line, None, missing_root, true).is_none(),
+            "missing workspace root must fail closed and not open arbitrary host paths"
+        );
     }
 }
 

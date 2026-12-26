@@ -731,16 +731,19 @@ impl EntropyConfig {
         if !self.toolset.is_empty() {
             if self.toolset.has_sensitive_project_settings() {
                 sensitive.push(
-                    "[toolset] (enables minimal bash-only mode or network/external tools)".into(),
+                    "[toolset] (enables minimal bash-only mode or write/exec/network tools)".into(),
                 );
             } else {
                 safe.toolset = self.toolset.clone();
             }
         }
+        let safe_base_toolset = safe.toolset.resolve_over(crate::tools::ToolSet::default());
         for (model_name, ts) in &self.model_tools {
-            if ts.has_sensitive_project_settings() {
+            if ts.has_sensitive_project_settings()
+                || ts.resolve_over(safe_base_toolset).is_bash_only()
+            {
                 sensitive.push(format!(
-                    "[model_tools.\"{model_name}\"] (enables minimal mode or network/external tools)"
+                    "[model_tools.\"{model_name}\"] (enables minimal mode or write/exec/network tools)"
                 ));
             } else if !ts.is_empty() {
                 safe.model_tools.insert(model_name.clone(), ts.clone());

@@ -670,12 +670,19 @@ where
                             let ws_root = cfg.workspace_root.clone();
                             let lsp_opt = lsp_manager.clone();
                             let path_rules = cfg.config.permissions.path_boundary_rules();
+                            let ep_opt = cfg
+                                .connection
+                                .is_ready()
+                                .then(|| cfg.connection.endpoint_for_config(&cfg.config));
+                            let masker =
+                                crate::build_config_secret_masker(&cfg.config, ep_opt.as_ref());
                             tokio::task::spawn_blocking(move || {
-                                entropy::expand_special_at_mentions_with_rules(
+                                entropy::expand_special_at_mentions_with_rules_and_masker(
                                     &raw,
                                     &ws_root,
                                     lsp_opt.as_deref(),
                                     &path_rules,
+                                    Some(&masker),
                                 )
                             })
                             .await

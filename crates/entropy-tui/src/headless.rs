@@ -441,13 +441,16 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         let ws_root = workspace_root.clone();
         let lsp_opt = lsp.clone();
         let path_rules = config.permissions.path_boundary_rules();
+        let ep_opt = connection.is_ready().then(|| connection.endpoint_for_config(&config));
+        let masker = crate::build_config_secret_masker(&config, ep_opt.as_ref());
         tokio::select! {
             res = tokio::task::spawn_blocking(move || {
-                entropy::expand_special_at_mentions_with_rules(
+                entropy::expand_special_at_mentions_with_rules_and_masker(
                     &raw,
                     &ws_root,
                     lsp_opt.as_deref(),
                     &path_rules,
+                    Some(&masker),
                 )
             }) => {
                 if let Ok(expanded) = res {

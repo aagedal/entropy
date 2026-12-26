@@ -3,7 +3,7 @@
 
 mod edit_bash_tools;
 mod fs_tools;
-mod git_snapshot;
+pub(crate) mod git_snapshot;
 mod path_resolver;
 mod read_tracker;
 #[cfg(test)]
