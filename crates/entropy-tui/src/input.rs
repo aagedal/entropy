@@ -1289,21 +1289,26 @@ fn handle_overlay_key(
                     KeyCode::Char('4') => {
                         *draft = entropy::ToolSet::from_preset(ToolPreset::ReadOnly);
                     }
+                    KeyCode::Char('5') => {
+                        *draft = entropy::ToolSet::from_preset(ToolPreset::ChatOnly);
+                    }
                     KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
                         let next_preset = match draft.matching_preset() {
                             Some(ToolPreset::Default) => ToolPreset::Lean,
                             Some(ToolPreset::Lean) => ToolPreset::Minimal,
                             Some(ToolPreset::Minimal) => ToolPreset::ReadOnly,
-                            Some(ToolPreset::ReadOnly) | None => ToolPreset::Default,
+                            Some(ToolPreset::ReadOnly) => ToolPreset::ChatOnly,
+                            Some(ToolPreset::ChatOnly) | None => ToolPreset::Default,
                         };
                         *draft = entropy::ToolSet::from_preset(next_preset);
                     }
                     KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
                         let prev_preset = match draft.matching_preset() {
-                            Some(ToolPreset::Default) | None => ToolPreset::ReadOnly,
+                            Some(ToolPreset::Default) | None => ToolPreset::ChatOnly,
                             Some(ToolPreset::Lean) => ToolPreset::Default,
                             Some(ToolPreset::Minimal) => ToolPreset::Lean,
                             Some(ToolPreset::ReadOnly) => ToolPreset::Minimal,
+                            Some(ToolPreset::ChatOnly) => ToolPreset::ReadOnly,
                         };
                         *draft = entropy::ToolSet::from_preset(prev_preset);
                     }

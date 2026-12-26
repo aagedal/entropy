@@ -1591,6 +1591,7 @@ impl AppState {
                         ("lean", "Preset", "Core 4 primitives (read, write, edit, bash) for low token overhead"),
                         ("minimal", "Preset", "Bash-only mode for maximum context efficiency"),
                         ("read-only", "Preset", "Read-only inspection and search (no edits or shell execution)"),
+                        ("chat-only", "Preset", "No tools enabled (0 schema tokens; pure chat and Q&A)"),
                         ("all", "View", "Show all tool calls in transcript"),
                         ("errors", "View", "Hide successful tool calls; show only failures"),
                         ("none", "View", "Hide all completed tool cards"),

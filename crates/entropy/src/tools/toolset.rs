@@ -179,10 +179,18 @@ pub enum ToolPreset {
     Minimal,
     /// Safe read-only exploration (`read`, `glob`, `grep`, plus read-only `lsp` and `subagent`).
     ReadOnly,
+    /// Pure chat mode with all tools disabled (0 schema tokens).
+    ChatOnly,
 }
 
 impl ToolPreset {
-    pub const ALL: [Self; 4] = [Self::Default, Self::Lean, Self::Minimal, Self::ReadOnly];
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::Lean,
+        Self::Minimal,
+        Self::ReadOnly,
+        Self::ChatOnly,
+    ];
 
     pub const fn config_value(self) -> &'static str {
         match self {
@@ -190,6 +198,7 @@ impl ToolPreset {
             Self::Lean => "lean",
             Self::Minimal => "minimal",
             Self::ReadOnly => "read-only",
+            Self::ChatOnly => "chat-only",
         }
     }
 
@@ -199,6 +208,7 @@ impl ToolPreset {
             Self::Lean => "Lean",
             Self::Minimal => "Minimal",
             Self::ReadOnly => "Read-Only",
+            Self::ChatOnly => "Chat Only",
         }
     }
 
@@ -208,6 +218,7 @@ impl ToolPreset {
             Self::Lean => "Core 4 primitives (read, write, edit, bash) for low token overhead",
             Self::Minimal => "Bash-only mode for maximum context efficiency (best for large models)",
             Self::ReadOnly => "Read-only code exploration and search (no edits or shell execution)",
+            Self::ChatOnly => "No tools enabled (0 schema tokens; pure chat and Q&A)",
         }
     }
 
@@ -217,6 +228,7 @@ impl ToolPreset {
             "lean" | "core" | "core4" | "compact" => Some(Self::Lean),
             "minimal" | "min" | "bash-only" | "bash" => Some(Self::Minimal),
             "read-only" | "readonly" | "ro" | "explore" | "review" | "plan" => Some(Self::ReadOnly),
+            "chat-only" | "chatonly" | "chat" | "none" | "no-tools" => Some(Self::ChatOnly),
             _ => None,
         }
     }
@@ -335,6 +347,7 @@ impl ToolSet {
                 mcp: false,
                 custom: false,
             },
+            ToolPreset::ChatOnly => Self::empty(),
         }
     }
 
@@ -390,6 +403,24 @@ impl ToolSet {
             && !self.grep
             && !self.write
             && !self.edit
+            && !self.subagent
+            && !self.tasks
+            && !self.ask_user
+            && !self.web_fetch
+            && !self.web_search
+            && !self.lsp
+            && !self.mcp
+            && !self.custom
+    }
+
+    /// Returns `true` when all tools are disabled (`ChatOnly` / pure chat mode).
+    pub const fn is_empty(&self) -> bool {
+        !self.read
+            && !self.glob
+            && !self.grep
+            && !self.write
+            && !self.edit
+            && !self.bash
             && !self.subagent
             && !self.tasks
             && !self.ask_user
@@ -648,6 +679,14 @@ mod tests {
         assert!(ro.is_read_only());
         assert!(ro.read && ro.glob && ro.grep && ro.lsp && ro.subagent);
         assert_eq!(ro.matching_preset(), Some(ToolPreset::ReadOnly));
+
+        let chat = ToolSet::from_preset(ToolPreset::ChatOnly);
+        assert!(chat.is_empty() && chat.is_read_only());
+        assert_eq!(chat.enabled_count(), 0);
+        assert_eq!(chat.estimated_schema_tokens(EditMode::Replace, true), 0);
+        assert_eq!(chat.matching_preset(), Some(ToolPreset::ChatOnly));
+        assert_eq!(ToolPreset::parse("none"), Some(ToolPreset::ChatOnly));
+        assert_eq!(ToolPreset::parse("chat-only"), Some(ToolPreset::ChatOnly));
 
         for preset in ToolPreset::ALL {
             let set = ToolSet::from_preset(preset);

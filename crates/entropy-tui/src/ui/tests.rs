@@ -5044,6 +5044,7 @@ fn tools_overlay_renders_presets_checkboxes_and_live_token_budget() {
             && screen.contains("[2] Lean")
             && screen.contains("[3] Minimal")
             && screen.contains("[4] Read-Only")
+            && screen.contains("[5] Chat Only")
             && screen.contains("Core")
             && screen.contains("Workflow")
             && screen.contains("Optional & External")

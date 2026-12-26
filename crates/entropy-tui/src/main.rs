@@ -208,6 +208,8 @@ enum ToolPresetArg {
     Minimal,
     #[value(name = "read-only")]
     ReadOnly,
+    #[value(name = "chat-only", alias = "chat", alias = "none")]
+    ChatOnly,
 }
 
 impl From<ToolPresetArg> for entropy::ToolPreset {
@@ -217,6 +219,7 @@ impl From<ToolPresetArg> for entropy::ToolPreset {
             ToolPresetArg::Lean => entropy::ToolPreset::Lean,
             ToolPresetArg::Minimal => entropy::ToolPreset::Minimal,
             ToolPresetArg::ReadOnly => entropy::ToolPreset::ReadOnly,
+            ToolPresetArg::ChatOnly => entropy::ToolPreset::ChatOnly,
         }
     }
 }
@@ -408,7 +411,7 @@ struct Cli {
     #[arg(long, alias = "minimal-context", conflicts_with_all = ["no_bash", "no_edits"])]
     minimal: bool,
 
-    /// Select a built-in toolset preset (`default`, `lean`, `minimal`, or `read-only`).
+    /// Select a built-in toolset preset (`default`, `lean`, `minimal`, `read-only`, or `chat-only`).
     #[arg(long = "tool-preset", value_enum, conflicts_with = "minimal")]
     tool_preset: Option<ToolPresetArg>,
 

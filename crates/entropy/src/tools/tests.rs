@@ -5048,5 +5048,24 @@ async fn workspace_toolset_filters_schemas_refuses_disabled_tools_and_aligns_pro
     assert!(prompt.contains("`bash`"), "{prompt}");
     assert!(!prompt.contains("subagent"), "lean prompt should omit disabled subagent: {prompt}");
 
+    // ChatOnly preset exposes 0 workspace tools and uses the chat-only prompt.
+    let chat_ts = crate::tools::ToolSet::from_preset(crate::tools::ToolPreset::ChatOnly);
+    let chat_ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: root.clone(),
+            writable: true,
+        }],
+        Some(Arc::clone(&runner)),
+        true,
+    )
+    .unwrap()
+    .with_toolset(chat_ts);
+    assert!(chat_ws.definitions().is_empty());
+    let mut chat_pcfg = crate::prompt::PromptConfig::local("demo", root.clone(), "bash");
+    chat_pcfg.toolset = Some(chat_ts);
+    let chat_prompt = crate::prompt::build(&chat_pcfg);
+    assert!(chat_prompt.contains("chat-only mode"), "{chat_prompt}");
+    assert!(!chat_prompt.contains("Plan mode"), "{chat_prompt}");
+
     let _ = std::fs::remove_dir_all(&root);
 }

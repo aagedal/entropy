@@ -3988,14 +3988,14 @@ fn draw_tools_overlay(
     );
     let bottom_hint = if popup.width >= 104 {
         if has_profile_save {
-            " Space toggle · 1-4/Tab preset · Enter apply · m save model · p save profile · s save global · Esc close "
+            " Space toggle · 1-5/Tab preset · Enter apply · m save model · p save profile · s save global · Esc close "
         } else {
-            " Space toggle · 1-4/Tab preset · Enter apply · m save model · s save global · Esc close "
+            " Space toggle · 1-5/Tab preset · Enter apply · m save model · s save global · Esc close "
         }
     } else if popup.width >= 76 {
-        " Space toggle · 1-4 preset · Enter apply · m model · s global · Esc close "
+        " Space toggle · 1-5 preset · Enter apply · m model · s global · Esc close "
     } else {
-        " Space · 1-4 · Enter · m/s · Esc "
+        " Space · 1-5 · Enter · m/s · Esc "
     };
 
     let block = Block::default()
@@ -4054,7 +4054,7 @@ fn draw_tools_overlay(
     // Header Row 1: Preset description + saved scope badge
     let desc_text = matched
         .map(ToolPreset::description)
-        .unwrap_or("Custom tool selection (press 1-4 or Tab to jump to a preset)");
+        .unwrap_or("Custom tool selection (press 1-5 or Tab to jump to a preset)");
     let mut desc_spans: Vec<Span<'static>> = vec![
         Span::raw("  "),
         Span::styled(desc_text, Style::default().fg(c_surface_fg())),
@@ -4092,7 +4092,7 @@ fn draw_tools_overlay(
         ))
     } else {
         Line::from(Span::styled(
-            "  Space toggles a tool · 1-4 / Tab switches preset · m saves per model · s saves globally.",
+            "  Space toggles a tool · 1-5 / Tab switches preset · m saves per model · s saves globally.",
             Style::default().fg(c_muted()),
         ))
     };
@@ -4751,6 +4751,8 @@ fn draw_status_overlay(
             lines.push(section_hdr("Built-in Capabilities & Extensions"));
             let active_tools_str = if minimal_active {
                 "bash (minimal context mode)".to_string()
+            } else if active_ts.is_empty() {
+                "none (Chat Only — 0 schema tok)".to_string()
             } else {
                 let mut caps: Vec<&str> = Vec::new();
                 if active_ts.read { caps.push("read"); }

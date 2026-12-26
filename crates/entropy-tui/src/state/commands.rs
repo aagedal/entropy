@@ -3071,7 +3071,7 @@ impl AppState {
                     };
                 }
                 self.push_notice(
-                    "Usage: `/tools` (open tools & presets overlay), `/tools <default|lean|minimal|read-only>`, or `/tools <all|errors|none|zen|compact|expand [id]>`.",
+                    "Usage: `/tools` (open tools & presets overlay), `/tools <default|lean|minimal|read-only|chat-only>`, or `/tools <all|errors|none|zen|compact|expand [id]>`.",
                     true,
                 );
                 CommandAction::None

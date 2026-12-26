@@ -4391,12 +4391,19 @@ fn tools_overlay_slash_presets_space_toggle_and_per_model_switching() {
         entropy::ToolSet::from_preset(entropy::ToolPreset::Lean)
     );
 
-    // 5. `/tools read-only` switches preset directly; `/tools errors` preserves visibility subcommand.
+    // 5. `/tools read-only` and `/tools chat-only` switch presets directly; `/tools errors` preserves visibility subcommand.
     state.handle_slash_command("/tools read-only");
     assert_eq!(
         state.effective_toolset(),
         entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly)
     );
+    state.handle_slash_command("/tools chat-only");
+    assert_eq!(
+        state.effective_toolset(),
+        entropy::ToolSet::from_preset(entropy::ToolPreset::ChatOnly)
+    );
+    assert!(state.effective_toolset().is_empty());
+    assert_eq!(state.compute_context_breakdown().tool_count, 0);
     state.handle_slash_command("/tools errors");
     assert_eq!(state.tool_visibility, ToolVisibility::HideSuccessful);
 
