@@ -547,6 +547,7 @@ pub(super) fn build_bg_compaction_chat(
         compaction: bg_compaction,
         clear_before_index: None,
         prune_state: chat.prune_state.clone(),
+        archived: false,
     };
     let bg_plan = context::CompactionPlan {
         split_index: plan.split_index.saturating_sub(start),

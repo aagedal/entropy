@@ -382,6 +382,13 @@ pub struct Chat {
     /// Persistent Stage 1 pruning epoch state so KV-cache prefixes stay stable across turns.
     #[serde(default, skip_serializing_if = "PruneState::is_empty")]
     pub prune_state: PruneState,
+    /// Whether the user archived this thread from the multi-thread overview.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub archived: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 fn is_zero_f64(v: &f64) -> bool {
@@ -403,6 +410,8 @@ pub struct ChatSummary {
     pub forked_at: Option<usize>,
     #[serde(default)]
     pub message_count: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub archived: bool,
 }
 
 /// One ranked full-text search hit across a project's persisted sessions.
@@ -621,6 +630,31 @@ impl ChatStore {
         Ok(())
     }
 
+    /// Atomically updates the `archived` flag on a persisted chat file without clobbering
+    /// concurrent saves or metrics flushes.
+    pub fn set_archived(&self, project: &str, id: &str, archived: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(valid_id(id), "bad chat id");
+        let path = self.folder(project)?.join(format!("{id}.json"));
+        let gate = chat_write_gate(&path);
+        let guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.deleted {
+            return Ok(());
+        }
+        let raw = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(anyhow::anyhow!("{}: {e}", path.display())),
+        };
+        let mut on_disk: Chat = serde_json::from_slice(&raw)?;
+        if on_disk.archived == archived {
+            return Ok(());
+        }
+        on_disk.archived = archived;
+        on_disk.updated = now();
+        write_private_json(&path, &on_disk)?;
+        Ok(())
+    }
+
     /// A project's top-level chats (excluding sub-agent child transcripts), most recently updated first.
     ///
     /// Uses a lightweight header deserializer that aborts immediately on sub-agent files (before
@@ -684,6 +718,7 @@ impl ChatStore {
                     parent_id: c.parent_id,
                     forked_at: c.forked_at,
                     message_count: c.messages,
+                    archived: c.archived,
                 });
             }
         }
@@ -1202,6 +1237,7 @@ impl Chat {
             session_cost_usd: 0.0,
             session_prompt_tokens: 0,
             session_completion_tokens: 0,
+            archived: false,
         }
     }
 
@@ -2015,6 +2051,8 @@ struct ChatListHeader {
     _subagent: (),
     #[serde(default, deserialize_with = "deserialize_array_len")]
     messages: usize,
+    #[serde(default)]
+    archived: bool,
 }
 
 fn reject_non_null_subagent<'de, D>(deserializer: D) -> Result<(), D::Error>

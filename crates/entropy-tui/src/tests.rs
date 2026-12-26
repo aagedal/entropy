@@ -144,6 +144,22 @@ fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
         Some(AltShortcut::CopyPicker)
     );
     assert_eq!(
+        match_alt_shortcut(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT)),
+        Some(AltShortcut::Threads)
+    );
+    assert_eq!(
+        match_alt_shortcut_with(KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE), false),
+        Some(AltShortcut::Threads)
+    );
+    assert_eq!(
+        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('†'), KeyModifiers::NONE), true),
+        Some(AltShortcut::Threads)
+    );
+    assert_eq!(
+        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('†'), KeyModifiers::NONE), false),
+        None
+    );
+    assert_eq!(
         match_alt_shortcut(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT)),
         Some(AltShortcut::WordLeft)
     );

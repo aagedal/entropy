@@ -19,11 +19,229 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    DEFAULT_EXTERNAL_CONTEXT_WINDOW, ExternalTurnRequest, build_harness_command,
-    emit_assistant_text, emit_assistant_tool_call, emit_tool_result, emit_turn_metrics,
-    format_stderr_tail, normalize_external_tool_call, persist_external_chat, read_bounded_line,
-    request_external_approval, spawn_stderr_collector,
+    DEFAULT_EXTERNAL_CONTEXT_WINDOW, ExternalHarnessRuntime, ExternalToolInfo, ExternalToolSource,
+    ExternalTurnRequest, build_harness_command, emit_assistant_text, emit_assistant_tool_call,
+    emit_tool_result, emit_turn_metrics, format_stderr_tail, normalize_external_tool_call,
+    persist_external_chat, read_bounded_line, request_external_approval, spawn_stderr_collector,
 };
+
+fn claude_builtin_summary(name: &str) -> (&'static str, &'static str) {
+    match name {
+        "Bash" => (
+            "Execute shell commands in the workspace",
+            "Runs shell commands in the Claude Code CLI's shell environment (governed by Claude's permission mode and host approval bridge).",
+        ),
+        "Read" => (
+            "Read file contents from disk",
+            "Reads workspace files (with optional line offset/limit) so Claude Code can inspect source code and configs.",
+        ),
+        "Edit" => (
+            "Exact string replacement edits in files",
+            "Performs targeted text replacements in existing files without rewriting the entire file.",
+        ),
+        "MultiEdit" => (
+            "Batch multiple edits to a single file",
+            "Applies multiple non-overlapping string replacements to a single file atomically.",
+        ),
+        "Write" => (
+            "Create or overwrite files",
+            "Writes full file contents to create new files or replace existing ones.",
+        ),
+        "Glob" => (
+            "Fast glob-pattern file discovery",
+            "Finds files matching glob patterns across the repository.",
+        ),
+        "Grep" => (
+            "Regex content search (ripgrep)",
+            "Searches file contents using regular expressions and file-type filters.",
+        ),
+        "WebFetch" => (
+            "Fetch and summarize web URLs",
+            "Retrieves content from a URL and processes it for the model.",
+        ),
+        "WebSearch" => (
+            "Search the web for up-to-date information",
+            "Executes web search queries and returns snippets/links.",
+        ),
+        "Agent" | "Task" => (
+            "Spawn autonomous Claude Code sub-agents",
+            "Launches specialized Claude Code sub-agents with isolated context for exploration, planning, or parallel subtasks.",
+        ),
+        "NotebookEdit" => (
+            "Edit Jupyter notebook cells",
+            "Replaces, inserts, or deletes cells inside `.ipynb` notebooks.",
+        ),
+        "TodoWrite" => (
+            "Manage session task checklist",
+            "Updates Claude Code's structured task list for tracking multi-step work.",
+        ),
+        "AskUserQuestion" => (
+            "Ask structured clarifying questions",
+            "Prompts the user with structured options when requirements are ambiguous.",
+        ),
+        "Skill" => (
+            "Invoke Claude Code skills",
+            "Loads and executes configured Claude Code skills.",
+        ),
+        _ => (
+            "Claude Code CLI tool",
+            "Tool advertised by the Claude Code CLI.",
+        ),
+    }
+}
+
+/// Baseline reference catalog of standard Claude Code CLI built-in tools before `system/init` arrives.
+pub(crate) fn catalog_claude_tools() -> Vec<ExternalToolInfo> {
+    const STANDARD: &[&str] = &[
+        "Bash",
+        "Read",
+        "Edit",
+        "Write",
+        "Glob",
+        "Grep",
+        "WebFetch",
+        "WebSearch",
+        "Agent",
+        "NotebookEdit",
+        "TodoWrite",
+        "AskUserQuestion",
+    ];
+    STANDARD
+        .iter()
+        .map(|&name| {
+            let (summary, desc) = claude_builtin_summary(name);
+            ExternalToolInfo {
+                name: name.to_string(),
+                category: "Built-in".to_string(),
+                source: ExternalToolSource::Catalog,
+                summary: summary.to_string(),
+                instructions: Some(format!(
+                    "{desc}\n\nNote: Claude Code CLI publishes its exact active tool & MCP list on the first turn (`system/init`), but does not transmit verbatim internal model tool prompts over `stream-json`."
+                )),
+                instructions_from_harness: false,
+                input_schema: None,
+            }
+        })
+        .collect()
+}
+
+/// Parses live tools, MCP servers, and slash commands from Claude Code CLI's `system` (`subtype: "init"`) event.
+pub(crate) fn parse_claude_init_tools(ev: &Value) -> Vec<ExternalToolInfo> {
+    let mut out = Vec::new();
+    if let Some(arr) = ev["tools"].as_array() {
+        for item in arr {
+            if let Some(raw_name) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let (category, summary, instructions) =
+                    if let Some(rest) = raw_name.strip_prefix("mcp__") {
+                        let server = rest.split("__").next().unwrap_or("mcp");
+                        let tool = rest.split_once("__").map_or(rest, |(_, t)| t);
+                        (
+                            format!("MCP ({server})"),
+                            format!("MCP tool `{tool}` from server `{server}`"),
+                            format!(
+                                "External MCP tool `{tool}` provided by server `{server}` via Claude Code CLI.\n\nNote: Claude Code CLI's `system/init` event reports active tool names, but does not include verbatim MCP tool schemas over `stream-json`."
+                            ),
+                        )
+                    } else {
+                        let (sum, desc) = claude_builtin_summary(raw_name);
+                        (
+                            "Built-in".to_string(),
+                            sum.to_string(),
+                            format!(
+                                "{desc}\n\nConfirmed active in Claude Code CLI (`system/init`). Claude Code CLI does not expose raw internal system tool-prompt text over `stream-json`."
+                            ),
+                        )
+                    };
+                out.push(ExternalToolInfo {
+                    name: raw_name.to_string(),
+                    category,
+                    source: ExternalToolSource::Live,
+                    summary,
+                    instructions: Some(instructions),
+                    instructions_from_harness: false,
+                    input_schema: None,
+                });
+            } else if let Some(obj) = item.as_object()
+                && let Some(raw_name) = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let desc = obj
+                    .get("description")
+                    .or_else(|| obj.get("instructions"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let schema = obj
+                    .get("input_schema")
+                    .or_else(|| obj.get("inputSchema"))
+                    .or_else(|| obj.get("parameters"))
+                    .cloned();
+                let category = if let Some(rest) = raw_name.strip_prefix("mcp__") {
+                    format!("MCP ({})", rest.split("__").next().unwrap_or("mcp"))
+                } else {
+                    "Built-in".to_string()
+                };
+                let summary = desc
+                    .and_then(|d| d.lines().next())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| claude_builtin_summary(raw_name).0.to_string());
+                out.push(ExternalToolInfo {
+                    name: raw_name.to_string(),
+                    category,
+                    source: ExternalToolSource::Live,
+                    summary,
+                    instructions: desc.map(str::to_string),
+                    instructions_from_harness: desc.is_some(),
+                    input_schema: schema,
+                });
+            }
+        }
+    }
+    if let Some(cmds) = ev["slash_commands"].as_array() {
+        for c in cmds {
+            if let Some(name) = c.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let display = if name.starts_with('/') {
+                    name.to_string()
+                } else {
+                    format!("/{name}")
+                };
+                out.push(ExternalToolInfo {
+                    name: display,
+                    category: "Slash Commands".to_string(),
+                    source: ExternalToolSource::Live,
+                    summary: "Claude Code CLI slash command".to_string(),
+                    instructions: Some(
+                        "Slash command advertised by Claude Code CLI in `system/init`.".to_string(),
+                    ),
+                    instructions_from_harness: false,
+                    input_schema: None,
+                });
+            }
+        }
+    }
+    if let Some(servers) = ev["mcp_servers"].as_array() {
+        for s in servers {
+            if let Some(name) = s["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let status = s["status"].as_str().unwrap_or("configured");
+                out.push(ExternalToolInfo {
+                    name: format!("mcp:{name}"),
+                    category: "MCP Servers".to_string(),
+                    source: ExternalToolSource::Live,
+                    summary: format!("MCP server ({status})"),
+                    instructions: Some(format!(
+                        "MCP server `{name}` reported by Claude Code CLI (`system/init`) with status `{status}`."
+                    )),
+                    instructions_from_harness: true,
+                    input_schema: None,
+                });
+            }
+        }
+    }
+    out
+}
 
 /// Built-in model aliases selectable in Entropy's `/model` picker for Claude Code CLI.
 pub(crate) fn builtin_claude_models() -> Vec<ModelInfo> {
@@ -88,6 +306,7 @@ fn claude_effort_arg(effort: ReasoningEffort) -> Option<&'static str> {
 /// Runs a single user turn through the native Claude Code CLI in bidirectional `stream-json` mode.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_claude_turn(
+    runtime: &ExternalHarnessRuntime,
     sessions: &SessionManager,
     sink: &Arc<dyn EventSink>,
     req: ExternalTurnRequest,
@@ -250,11 +469,16 @@ pub(crate) async fn run_claude_turn(
 
         match ev["type"].as_str().unwrap_or("") {
             "system" => {
-                if ev["subtype"].as_str() == Some("init")
-                    && let Some(model) = ev["model"].as_str()
-                    && let Some(ctx) = entropy::infer_context_window(model)
-                {
-                    context_window = ctx;
+                if ev["subtype"].as_str() == Some("init") {
+                    if let Some(model) = ev["model"].as_str()
+                        && let Some(ctx) = entropy::infer_context_window(model)
+                    {
+                        context_window = ctx;
+                    }
+                    let discovered = parse_claude_init_tools(&ev);
+                    if !discovered.is_empty() {
+                        runtime.record_tools(&req.spec, discovered);
+                    }
                 }
             }
             "stream_event" => {

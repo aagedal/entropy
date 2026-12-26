@@ -35,12 +35,59 @@ pub(crate) const MAX_HARNESS_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// Default context window hint when an external harness does not report its context size yet.
 pub(crate) const DEFAULT_EXTERNAL_CONTEXT_WINDOW: u64 = 200_000;
 
-/// Result of probing an external CLI harness binary (and optionally discovering its models).
+/// Provenance of a tool or capability surfaced in the read-only external-harness `/tools` overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ExternalToolSource {
+    /// Advertised live by the external harness via protocol probe, init event, or RPC.
+    Live,
+    /// Observed as an actual tool call in the active thread's transcript.
+    Observed,
+    /// Reference capability catalog for this harness (when the CLI protocol does not list tools upfront).
+    Catalog,
+}
+
+impl ExternalToolSource {
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Observed => "seen",
+            Self::Catalog => "info",
+        }
+    }
+
+    pub const fn detail_label(self) -> &'static str {
+        match self {
+            Self::Live => "LIVE FROM HARNESS",
+            Self::Observed => "OBSERVED IN THREAD",
+            Self::Catalog => "HARNESS REFERENCE",
+        }
+    }
+}
+
+/// Read-only metadata for a tool or capability provided by an external CLI harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalToolInfo {
+    pub name: String,
+    /// Display group in `/tools` (e.g. `"Built-in"`, `"MCP (github)"`, `"Agent Commands"`, `"Capabilities"`, `"Observed"`).
+    pub category: String,
+    pub source: ExternalToolSource,
+    /// Concise one-line description shown in the `/tools` list row.
+    pub summary: String,
+    /// Detailed tool instructions / description (verbatim from harness when `instructions_from_harness` is true).
+    pub instructions: Option<String>,
+    /// True when `instructions` was published verbatim by the external harness protocol.
+    pub instructions_from_harness: bool,
+    /// Optional JSON input schema reported by the external harness (e.g. Codex MCP tools or ACP `_meta`).
+    pub input_schema: Option<Value>,
+}
+
+/// Result of probing an external CLI harness binary (and optionally discovering its models & tools).
 #[derive(Debug, Clone)]
 pub struct ExternalProbeResult {
     pub installed: bool,
     pub models: Vec<ModelInfo>,
     pub default_model: Option<String>,
+    pub tools: Vec<ExternalToolInfo>,
     pub warning: Option<String>,
 }
 
@@ -60,11 +107,29 @@ pub struct ExternalTurnRequest {
 }
 
 /// Persistent process manager for warm external CLI harness sessions (ACP & Codex app-server),
-/// keyed by `(chat_id, spec, workspace_root)`.
+/// keyed by `(chat_id, spec, workspace_root)`, plus live-discovered tool catalogs per harness spec.
 #[derive(Default)]
 pub struct ExternalHarnessRuntime {
     acp_sessions: Mutex<HashMap<SessionKey, Arc<Mutex<acp_client::AcpClientProcess>>>>,
     codex_sessions: Mutex<HashMap<SessionKey, Arc<Mutex<codex::CodexClientProcess>>>>,
+    discovered_tools: std::sync::Mutex<HashMap<HarnessToolsKey, Vec<ExternalToolInfo>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct HarnessToolsKey {
+    kind: ExternalHarnessKind,
+    command: String,
+    args: Vec<String>,
+}
+
+impl HarnessToolsKey {
+    fn from_spec(spec: &ExternalHarnessSpec) -> Self {
+        Self {
+            kind: spec.kind,
+            command: spec.command.clone(),
+            args: spec.args.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -91,6 +156,85 @@ impl SessionKey {
 impl ExternalHarnessRuntime {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Records or merges live-discovered tools for `spec` so the read-only `/tools` overlay can
+    /// immediately show them across all threads sharing that harness.
+    pub fn record_tools(&self, spec: &ExternalHarnessSpec, incoming: Vec<ExternalToolInfo>) {
+        if incoming.is_empty() {
+            return;
+        }
+        let key = HarnessToolsKey::from_spec(spec);
+        let mut guard = self
+            .discovered_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let has_live_incoming = incoming
+            .iter()
+            .any(|t| t.source == ExternalToolSource::Live);
+        let entry = guard.entry(key).or_default();
+        if has_live_incoming
+            && spec.kind == ExternalHarnessKind::ClaudeCode
+            && incoming
+                .iter()
+                .any(|t| t.category == "Built-in" && t.source == ExternalToolSource::Live)
+        {
+            entry.retain(|t| t.source == ExternalToolSource::Live);
+        }
+        for tool in incoming {
+            if let Some(existing) = entry
+                .iter_mut()
+                .find(|t| t.name.eq_ignore_ascii_case(&tool.name) && t.category == tool.category)
+            {
+                if tool.source <= existing.source {
+                    existing.source = tool.source;
+                }
+                if !tool.summary.is_empty()
+                    && (existing.summary.is_empty() || tool.instructions_from_harness)
+                {
+                    existing.summary = tool.summary;
+                }
+                if tool.instructions.is_some()
+                    && (tool.instructions_from_harness || !existing.instructions_from_harness)
+                {
+                    existing.instructions = tool.instructions;
+                    existing.instructions_from_harness = tool.instructions_from_harness;
+                }
+                if tool.input_schema.is_some() {
+                    existing.input_schema = tool.input_schema;
+                }
+            } else {
+                entry.push(tool);
+            }
+        }
+    }
+
+    /// Returns the discovered tools currently cached for `spec` (falling back to the harness's
+    /// default reference catalog when no live probe or init event has arrived yet).
+    pub fn tools_for(&self, spec: &ExternalHarnessSpec) -> Vec<ExternalToolInfo> {
+        let key = HarnessToolsKey::from_spec(spec);
+        let guard = self
+            .discovered_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = guard.get(&key)
+            && !list.is_empty()
+        {
+            return list.clone();
+        }
+        default_catalog_tools(spec)
+    }
+
+    /// Returns `true` if live tools (beyond the static reference catalog) have been recorded for `spec`.
+    pub fn has_live_tools(&self, spec: &ExternalHarnessSpec) -> bool {
+        let key = HarnessToolsKey::from_spec(spec);
+        let guard = self
+            .discovered_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&key)
+            .is_some_and(|list| list.iter().any(|t| t.source == ExternalToolSource::Live))
     }
 
     /// Tears down any warm external harness subprocesses associated with `chat_id`.
@@ -137,8 +281,17 @@ impl ExternalHarnessRuntime {
                     .await
             }
             ExternalHarnessKind::ClaudeCode => {
-                claude::run_claude_turn(sessions, &sink, req, chat, stopped, steer_rx, follow_up_rx)
-                    .await
+                claude::run_claude_turn(
+                    self,
+                    sessions,
+                    &sink,
+                    req,
+                    chat,
+                    stopped,
+                    steer_rx,
+                    follow_up_rx,
+                )
+                .await
             }
             ExternalHarnessKind::Codex => {
                 self.run_codex_turn(sessions, &sink, req, chat, stopped, steer_rx, follow_up_rx)
@@ -226,9 +379,14 @@ impl ExternalHarnessRuntime {
             .await?;
         let res = {
             let mut guard = proc.lock().await;
-            guard
+            let turn_res = guard
                 .run_turn(sessions, sink, &req, chat, stopped, steer_rx, follow_up_rx)
-                .await
+                .await;
+            let discovered = guard.discovered_tools();
+            if !discovered.is_empty() {
+                self.record_tools(&req.spec, discovered);
+            }
+            turn_res
         };
         if res.is_err() {
             let mut guard = proc.lock().await;
@@ -280,9 +438,16 @@ impl ExternalHarnessRuntime {
             .await?;
         let res = {
             let mut guard = proc.lock().await;
-            guard
+            let turn_res = guard
                 .run_turn(sessions, sink, &req, chat, stopped, steer_rx, follow_up_rx)
-                .await
+                .await;
+            if !self.has_live_tools(&req.spec) {
+                let tools = guard.list_tools().await;
+                if !tools.is_empty() {
+                    self.record_tools(&req.spec, tools);
+                }
+            }
+            turn_res
         };
         if res.is_err() {
             let mut guard = proc.lock().await;
@@ -303,7 +468,16 @@ fn chat_store_best_effort(chat_id: &str, result: &anyhow::Result<()>, sink: &Arc
     });
 }
 
-/// Probes whether an external harness binary is installed and discovers its available models.
+/// Returns a baseline capability catalog for `spec` before a live probe or turn init arrives.
+pub fn default_catalog_tools(spec: &ExternalHarnessSpec) -> Vec<ExternalToolInfo> {
+    match spec.kind {
+        ExternalHarnessKind::ClaudeCode => claude::catalog_claude_tools(),
+        ExternalHarnessKind::Codex => codex::catalog_codex_tools(ExternalToolSource::Catalog),
+        ExternalHarnessKind::Acp => acp_client::catalog_acp_tools(spec),
+    }
+}
+
+/// Probes whether an external harness binary is installed and discovers its available models and tools.
 pub async fn probe_external_harness(
     spec: &ExternalHarnessSpec,
     workspace_root: Option<&Path>,
@@ -314,6 +488,7 @@ pub async fn probe_external_harness(
             installed: false,
             models: Vec::new(),
             default_model: None,
+            tools: default_catalog_tools(spec),
             warning: Some(format!(
                 "External harness binary `{}` was not found on PATH. Install it and sign in before sending prompts.",
                 spec.command
@@ -328,6 +503,7 @@ pub async fn probe_external_harness(
                 installed: true,
                 models,
                 default_model: Some("default".to_string()),
+                tools: claude::catalog_claude_tools(),
                 warning: None,
             }
         }
@@ -338,26 +514,29 @@ pub async fn probe_external_harness(
                 .unwrap_or_else(|| PathBuf::from("."));
             match tokio::time::timeout(
                 Duration::from_secs(6),
-                codex::probe_codex_models(spec, &cwd),
+                codex::probe_codex(spec, &cwd),
             )
             .await
             {
-                Ok(Ok((models, default_model))) if !models.is_empty() => ExternalProbeResult {
+                Ok(Ok((models, default_model, tools))) if !models.is_empty() => ExternalProbeResult {
                     installed: true,
                     models,
                     default_model,
+                    tools,
                     warning: None,
                 },
-                Ok(Ok(_)) => ExternalProbeResult {
+                Ok(Ok((_, _, tools))) => ExternalProbeResult {
                     installed: true,
                     models: codex::fallback_codex_models(),
                     default_model: Some("default".to_string()),
+                    tools,
                     warning: None,
                 },
                 Ok(Err(err)) => ExternalProbeResult {
                     installed: true,
                     models: codex::fallback_codex_models(),
                     default_model: Some("default".to_string()),
+                    tools: codex::catalog_codex_tools(ExternalToolSource::Catalog),
                     warning: Some(format!(
                         "Codex CLI found, but model probe failed ({err:#}); using CLI default."
                     )),
@@ -366,6 +545,7 @@ pub async fn probe_external_harness(
                     installed: true,
                     models: codex::fallback_codex_models(),
                     default_model: Some("default".to_string()),
+                    tools: codex::catalog_codex_tools(ExternalToolSource::Catalog),
                     warning: None,
                 },
             }
@@ -387,20 +567,34 @@ pub async fn probe_external_harness(
             };
             match tokio::time::timeout(
                 Duration::from_secs(6),
-                acp_client::probe_acp_models(spec, &cwd),
+                acp_client::probe_acp(spec, &cwd),
             )
             .await
             {
-                Ok(Ok((models, default_model))) if !models.is_empty() => ExternalProbeResult {
-                    installed: true,
-                    models,
-                    default_model,
-                    warning: None,
-                },
+                Ok(Ok((models, default_model, tools))) => {
+                    let final_models = if models.is_empty() {
+                        fallback_models()
+                    } else {
+                        models
+                    };
+                    let final_default = default_model.or_else(|| Some("default".to_string()));
+                    ExternalProbeResult {
+                        installed: true,
+                        models: final_models,
+                        default_model: final_default,
+                        tools: if tools.is_empty() {
+                            acp_client::catalog_acp_tools(spec)
+                        } else {
+                            tools
+                        },
+                        warning: None,
+                    }
+                }
                 _ => ExternalProbeResult {
                     installed: true,
                     models: fallback_models(),
                     default_model: Some("default".to_string()),
+                    tools: acp_client::catalog_acp_tools(spec),
                     warning: None,
                 },
             }

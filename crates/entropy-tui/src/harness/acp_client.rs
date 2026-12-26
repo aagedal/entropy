@@ -20,19 +20,210 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, mpsc, watch};
 
 use super::{
-    DEFAULT_EXTERNAL_CONTEXT_WINDOW, ExternalTurnRequest, build_harness_command,
-    emit_assistant_text, emit_assistant_tool_call, emit_tool_result, emit_turn_metrics,
-    format_stderr_tail, normalize_external_tool_call, persist_external_chat, read_bounded_line,
-    request_external_approval, spawn_stderr_collector,
+    DEFAULT_EXTERNAL_CONTEXT_WINDOW, ExternalToolInfo, ExternalToolSource, ExternalTurnRequest,
+    build_harness_command, emit_assistant_text, emit_assistant_tool_call, emit_tool_result,
+    emit_turn_metrics, format_stderr_tail, normalize_external_tool_call, persist_external_chat,
+    read_bounded_line, request_external_approval, spawn_stderr_collector,
 };
 
 const ACP_PROTOCOL_VERSION: u32 = 1;
 
-/// Probes an ACP v1 agent's advertised model list via `initialize` + `session/new`.
-pub(crate) async fn probe_acp_models(
+/// Fallback catalog shown for an ACP v1 harness before `initialize` / `session/new` completes.
+pub(crate) fn catalog_acp_tools(spec: &ExternalHarnessSpec) -> Vec<ExternalToolInfo> {
+    vec![ExternalToolInfo {
+        name: "acp-agent-tools".to_string(),
+        category: "Capabilities".to_string(),
+        source: ExternalToolSource::Catalog,
+        summary: format!("Managed remotely by `{}` (ACP v1)", spec.command_display()),
+        instructions: Some(format!(
+            "ACP v1 (`{}`) delegates tool execution to the external agent process and does not define a standard `tools/list` RPC.\n\nPress `r` to probe live agent capabilities & advertised commands, or send a prompt to inspect every tool invoked during the session.",
+            spec.command_display()
+        )),
+        instructions_from_harness: false,
+        input_schema: None,
+    }]
+}
+
+/// Extracts advertised tools (if provided via extension/`_meta`), agent slash commands, and
+/// protocol capabilities from ACP `initialize` + `session/new` + `available_commands_update`.
+pub(crate) fn parse_acp_discovered_tools(
+    init_res: &Value,
+    session_res: &Value,
+    commands: &[Value],
+) -> Vec<ExternalToolInfo> {
+    let mut out = Vec::new();
+
+    // 1. Explicit tool declarations if an ACP agent exposes them in `tools` or `_meta.tools`.
+    let tool_arrays = [
+        session_res.get("tools").and_then(Value::as_array),
+        session_res
+            .get("_meta")
+            .and_then(|m| m.get("tools"))
+            .and_then(Value::as_array),
+        init_res.get("tools").and_then(Value::as_array),
+        init_res
+            .get("_meta")
+            .and_then(|m| m.get("tools"))
+            .and_then(Value::as_array),
+    ];
+    for arr in tool_arrays.into_iter().flatten() {
+        for item in arr {
+            let Some(name) = item["name"]
+                .as_str()
+                .or_else(|| item.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let desc = item["description"]
+                .as_str()
+                .or_else(|| item["instructions"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let schema = item
+                .get("inputSchema")
+                .or_else(|| item.get("input_schema"))
+                .or_else(|| item.get("parameters"))
+                .filter(|v| !v.is_null())
+                .cloned();
+            let summary = desc
+                .and_then(|d| d.lines().next())
+                .map(str::to_string)
+                .unwrap_or_else(|| "ACP agent tool".to_string());
+            out.push(ExternalToolInfo {
+                name: name.to_string(),
+                category: "Agent Tools".to_string(),
+                source: ExternalToolSource::Live,
+                summary,
+                instructions: desc.map(str::to_string),
+                instructions_from_harness: desc.is_some(),
+                input_schema: schema,
+            });
+        }
+    }
+
+    // 2. Live advertised agent commands (`available_commands_update`).
+    for cmd in commands {
+        let Some(raw_name) = cmd["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let display = if raw_name.starts_with('/') {
+            raw_name.to_string()
+        } else {
+            format!("/{raw_name}")
+        };
+        let desc = cmd["description"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let hint = cmd["input"]["hint"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let instructions = match (desc, hint) {
+            (Some(d), Some(h)) => Some(format!("{d}\n\nInput hint: {h}")),
+            (Some(d), None) => Some(d.to_string()),
+            (None, Some(h)) => Some(format!("Input hint: {h}")),
+            (None, None) => None,
+        };
+        let summary = desc
+            .and_then(|d| d.lines().next())
+            .map(str::to_string)
+            .unwrap_or_else(|| "ACP agent command".to_string());
+        out.push(ExternalToolInfo {
+            name: display,
+            category: "Agent Commands".to_string(),
+            source: ExternalToolSource::Live,
+            summary,
+            instructions,
+            instructions_from_harness: desc.is_some() || hint.is_some(),
+            input_schema: None,
+        });
+    }
+
+    // 3. Advertised ACP `agentCapabilities` + `modes`.
+    let caps = &init_res["agentCapabilities"];
+    if caps.is_object() {
+        let agent_title = init_res["agentInfo"]["title"]
+            .as_str()
+            .or_else(|| init_res["agentInfo"]["name"].as_str())
+            .unwrap_or("ACP Agent");
+        let agent_ver = init_res["agentInfo"]["version"].as_str().unwrap_or("");
+        let mut cap_bullets = Vec::new();
+        if caps["loadSession"].as_bool().unwrap_or(false) {
+            cap_bullets.push("• session/load: supported".to_string());
+        }
+        if caps["sessionCapabilities"]["resume"].is_object()
+            || caps["sessionCapabilities"]["resume"].as_bool().unwrap_or(false)
+        {
+            cap_bullets.push("• session/resume: supported".to_string());
+        }
+        if let Some(pc) = caps["promptCapabilities"].as_object() {
+            let flags: Vec<&str> = pc
+                .iter()
+                .filter_map(|(k, v)| v.as_bool().filter(|&b| b).map(|_| k.as_str()))
+                .collect();
+            if !flags.is_empty() {
+                cap_bullets.push(format!("• promptCapabilities: {}", flags.join(", ")));
+            }
+        }
+        if let Some(mc) = caps["mcpCapabilities"].as_object() {
+            let flags: Vec<&str> = mc
+                .iter()
+                .filter_map(|(k, v)| v.as_bool().filter(|&b| b).map(|_| k.as_str()))
+                .collect();
+            if !flags.is_empty() {
+                cap_bullets.push(format!("• mcpCapabilities: {}", flags.join(", ")));
+            }
+        }
+        if let Some(modes) = session_res["modes"]["availableModes"].as_array() {
+            let names: Vec<&str> = modes
+                .iter()
+                .filter_map(|m| m["name"].as_str().or_else(|| m["id"].as_str()))
+                .collect();
+            if !names.is_empty() {
+                cap_bullets.push(format!("• modes: {}", names.join(", ")));
+            }
+        }
+        let header = if agent_ver.is_empty() {
+            format!("Advertised by {agent_title} (ACP v1)")
+        } else {
+            format!("Advertised by {agent_title} v{agent_ver} (ACP v1)")
+        };
+        let body = if cap_bullets.is_empty() {
+            format!(
+                "{header}.\n\nACP v1 does not define a standard `tools/list` RPC; tools invoked during turns will also appear below under Observed."
+            )
+        } else {
+            format!(
+                "{header}:\n{}\n\nACP v1 does not define a standard `tools/list` RPC; tools invoked during turns will also appear below under Observed.",
+                cap_bullets.join("\n")
+            )
+        };
+        out.push(ExternalToolInfo {
+            name: "agentCapabilities".to_string(),
+            category: "Capabilities".to_string(),
+            source: ExternalToolSource::Live,
+            summary: header,
+            instructions: Some(body),
+            instructions_from_harness: true,
+            input_schema: Some(caps.clone()),
+        });
+    }
+
+    out
+}
+
+/// Probes an ACP v1 agent's advertised model list and capabilities/commands via `initialize` + `session/new`.
+pub(crate) async fn probe_acp(
     spec: &ExternalHarnessSpec,
     workspace_root: &Path,
-) -> anyhow::Result<(Vec<ModelInfo>, Option<String>)> {
+) -> anyhow::Result<(Vec<ModelInfo>, Option<String>, Vec<ExternalToolInfo>)> {
     let mut proc = AcpClientProcess::spawn(spec, workspace_root).await?;
     let cwd = workspace_root.to_string_lossy().to_string();
     let res = proc
@@ -44,7 +235,20 @@ pub(crate) async fn probe_acp_models(
             }),
         )
         .await?;
-    Ok(parse_acp_session_models(&res))
+    proc.session_result = res.clone();
+    let (models, default_model) = parse_acp_session_models(&res);
+    let tools = proc.discovered_tools();
+    Ok((models, default_model, tools))
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) async fn probe_acp_models(
+    spec: &ExternalHarnessSpec,
+    workspace_root: &Path,
+) -> anyhow::Result<(Vec<ModelInfo>, Option<String>)> {
+    let (models, default_model, _) = probe_acp(spec, workspace_root).await?;
+    Ok((models, default_model))
 }
 
 pub(crate) fn parse_acp_session_models(res: &Value) -> (Vec<ModelInfo>, Option<String>) {
@@ -134,6 +338,9 @@ pub(crate) struct AcpClientProcess {
     applied_mode: Option<String>,
     supports_load_session: bool,
     supports_resume_session: bool,
+    init_result: Value,
+    session_result: Value,
+    advertised_commands: Vec<Value>,
     line_buf: Vec<u8>,
 }
 
@@ -180,10 +387,17 @@ impl AcpClientProcess {
             applied_mode: None,
             supports_load_session: false,
             supports_resume_session: false,
+            init_result: Value::Null,
+            session_result: Value::Null,
+            advertised_commands: Vec::new(),
             line_buf: Vec::with_capacity(8192),
         };
         proc.initialize().await?;
         Ok(proc)
+    }
+
+    pub(crate) fn discovered_tools(&self) -> Vec<ExternalToolInfo> {
+        parse_acp_discovered_tools(&self.init_result, &self.session_result, &self.advertised_commands)
     }
 
     pub(crate) fn is_alive(&mut self) -> bool {
@@ -234,6 +448,15 @@ impl AcpClientProcess {
                 }
                 return Ok(val.get("result").cloned().unwrap_or(Value::Null));
             }
+            // Capture `available_commands_update` notifications emitted during session setup.
+            if val["method"].as_str() == Some("session/update") {
+                let upd = &val["params"]["update"];
+                if upd["sessionUpdate"].as_str() == Some("available_commands_update")
+                    && let Some(cmds) = upd["availableCommands"].as_array()
+                {
+                    self.advertised_commands = cmds.clone();
+                }
+            }
             // Reject unexpected reverse requests during setup cleanly.
             if let Some(req_id) = val.get("id").cloned()
                 && val.get("method").is_some()
@@ -268,6 +491,7 @@ impl AcpClientProcess {
         self.supports_load_session = caps["loadSession"].as_bool().unwrap_or(false);
         self.supports_resume_session = caps["sessionCapabilities"]["resume"].is_object()
             || caps["sessionCapabilities"]["resume"].as_bool().unwrap_or(false);
+        self.init_result = res;
         Ok(())
     }
 
@@ -330,6 +554,7 @@ impl AcpClientProcess {
                 }),
             )
             .await?;
+        self.session_result = res.clone();
         let sid = res["sessionId"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -665,6 +890,11 @@ impl AcpClientProcess {
                                 chat: chat.id.clone(),
                                 tasks,
                             });
+                        }
+                    }
+                    "available_commands_update" => {
+                        if let Some(cmds) = update["availableCommands"].as_array() {
+                            self.advertised_commands = cmds.clone();
                         }
                     }
                     "usage_update" => {

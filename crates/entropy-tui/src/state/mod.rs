@@ -7,6 +7,7 @@ mod composer;
 mod copy;
 mod events;
 mod helpers;
+mod threads;
 mod tools_inspect;
 mod tree;
 mod types;
@@ -32,7 +33,10 @@ pub use helpers::{approval_label, fmt_duration_ms, parse_context_window_arg, tru
 pub(crate) use helpers::{
     canonicalize_workspace_path, mutate_global_config_file, parse_mcp_command_line,
 };
-pub use tools_inspect::ToolInspectState;
+pub use threads::{BackgroundThread, ThreadStatus};
+pub use tools_inspect::{
+    ParsedToolInstructions, ToolInspectState, extract_schema_params, extract_tool_instructions,
+};
 pub use tree::{build_session_tree, filtered_models, filtered_providers};
 pub use types::{
     ActiveSubagent, AgentDetailView, BashCommandStatus, CliConfigOverrides, CommandAction,
@@ -40,7 +44,7 @@ pub use types::{
     McpServerDetailView, NoticeEntry, Overlay, PendingApproval, PendingQuestionState,
     PendingWorkspaceTrust, ProviderApiKeyPrompt, ProviderOption, ProviderTarget, QueuedPrompt,
     RewindTurn, ScreenSelection, SelectionMode, SelectionPoint, SlashSuggestion, StatsCostPrompt,
-    SubagentStep, ToastKind, ToolSaveTarget, ToolVisibility, TrackedBashCommand,
+    SubagentStep, ThreadConfirmAction, ToastKind, ToolSaveTarget, ToolVisibility, TrackedBashCommand,
     TranscriptCopyMode, TranscriptRowAction, TranscriptSearch, TranscriptSelection, TuiEvent,
     TuiEventSink, TuiSubagentObserver, UpdateProgressState, VimVisualKind, WorkspaceCapabilities,
     WorktreeSessionEntry, compute_approval_diff_preview_with_rules,
@@ -137,6 +141,12 @@ pub struct AppState {
     pub mcp_statuses: Vec<McpServerStatus>,
 
     pub chat: Chat,
+    /// Ordered IDs of all open threads in this workspace (always includes `self.chat.id`).
+    pub open_thread_order: Vec<String>,
+    /// Parked live state of open background threads (keyed by `chat.id`, excluding active `self.chat.id`).
+    pub background_threads: HashMap<String, BackgroundThread>,
+    /// Monotonic global turn ID counter shared across all open threads.
+    pub next_turn_id: u64,
     pub notices: Vec<NoticeEntry>,
     /// Monotonic generation bumped whenever `notices` is pushed, cleared, or modified.
     pub notices_gen: u64,
@@ -304,6 +314,8 @@ pub struct AppState {
     pub command_sidebar_rows: RefCell<Vec<(u16, u16, String)>>,
     /// Last rendered narrow-screen compact ongoing-commands pill rect.
     pub command_pill_rect: Cell<Rect>,
+    /// Last rendered multi-thread status bar rect right above the prompt input (empty when single thread).
+    pub threads_strip_rect: Cell<Rect>,
     /// Usable display columns inside `transcript_viewport` (excluding right scrollbar column if active).
     pub transcript_text_width: Cell<u16>,
     /// Layout width passed to `TranscriptLayoutKey` on the last transcript draw.
@@ -398,6 +410,7 @@ impl AppState {
         }
 
         let has_existing_messages = !initial_chat.messages.is_empty();
+        let initial_chat_id = initial_chat.id.clone();
         // Workspace starts untrusted (`NoProjectConfig`, `cli_trust_workspace = false`);
         // `rebuild_lsp_manager()` enables LSP once workspace trust is applied via
         // `with_workspace_trust`, `with_cli_launch_flags`, or `/trust`.
@@ -439,6 +452,9 @@ impl AppState {
             mcp_pending: None,
             mcp_statuses: Vec::new(),
             chat: initial_chat,
+            open_thread_order: vec![initial_chat_id],
+            background_threads: HashMap::new(),
+            next_turn_id: 0,
             notices,
             notices_gen: 0,
             busy: false,
@@ -552,6 +568,7 @@ impl AppState {
             command_sidebar_rect: Cell::new(Rect::default()),
             command_sidebar_rows: RefCell::new(Vec::new()),
             command_pill_rect: Cell::new(Rect::default()),
+            threads_strip_rect: Cell::new(Rect::default()),
             transcript_text_width: Cell::new(0),
             transcript_render_width: Cell::new(0),
             transcript_scroll_top: Cell::new(0),
@@ -2064,17 +2081,7 @@ impl AppState {
     }
 
     pub fn start_new_chat(&mut self) {
-        if self.busy {
-            self.sessions.stop(&self.chat.id);
-        }
-        self.sessions.cancel_all_subagents_for_chat(&self.chat.id);
-        self.chat = Chat::new(&self.project_id);
-        self.reset_transient_session_state(true, true);
-        self.emitted_message_count = 0;
-        self.compact_seq = self.compact_seq.wrapping_add(1);
-        self.busy = false;
-        self.scroll_to_bottom();
-        self.set_info_toast("Started a fresh session.");
+        self.open_new_thread(false);
     }
 
     /// Switches the active TUI workspace to `raw_arg` (supports `~`, relative paths, and `-` for
@@ -2115,9 +2122,10 @@ impl AppState {
         if self.busy
             || self.pending_approval.is_some()
             || self.active_subagents.values().any(|s| s.is_running())
+            || self.has_active_background_threads()
         {
             self.push_notice(
-                "Cannot switch workspace while a turn, approval prompt, or sub-agent is active. Press Esc to stop first.",
+                "Cannot switch workspace while a thread, approval prompt, or sub-agent is active. Stop active threads first.",
                 true,
             );
             return CommandAction::None;
@@ -2357,7 +2365,9 @@ impl AppState {
         self.sessions.set_auto_allow_session(false);
 
         // Start a fresh session for the new project and discard all state from the old workspace.
+        self.background_threads.clear();
         self.chat = Chat::new(&self.project_id);
+        self.open_thread_order = vec![self.chat.id.clone()];
         self.reset_transient_session_state(true, true);
         self.emitted_message_count = 0;
         self.pending_images.clear();

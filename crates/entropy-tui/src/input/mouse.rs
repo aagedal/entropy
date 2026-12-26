@@ -32,6 +32,23 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
     } else {
         0
     };
+    let ext_tools_total = if matches!(
+        state.overlay,
+        Some(Overlay::Tools {
+            read_only: true,
+            inspect: None,
+            ..
+        })
+    ) {
+        state.external_tools_snapshot().len()
+    } else {
+        0
+    };
+    let open_threads_total = if matches!(state.overlay, Some(Overlay::Threads { tab: 0, .. })) {
+        state.open_thread_count()
+    } else {
+        0
+    };
     let Some(overlay) = state.overlay.as_mut() else {
         return;
     };
@@ -81,6 +98,7 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
         Overlay::Tools {
             selected,
             inspect,
+            read_only,
             ..
         } => {
             if let Some(view) = inspect.as_mut() {
@@ -90,7 +108,11 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                     view.scroll = view.scroll.saturating_add(step).min(max_scroll);
                 }
             } else {
-                let len = entropy::ToolId::ALL.len();
+                let len = if *read_only {
+                    ext_tools_total
+                } else {
+                    entropy::ToolId::ALL.len()
+                };
                 if up {
                     *selected = selected.saturating_sub(1);
                 } else if len > 0 {
@@ -204,6 +226,26 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 if let Some(entry) = entries.get(*selected) {
                     crate::ui::apply_live_theme(entry.name.clone(), entry.palette);
                 }
+            }
+        }
+        Overlay::Threads {
+            selected,
+            tab,
+            archived,
+            confirm_action,
+        } => {
+            *confirm_action = None;
+            let len = if *tab == 0 {
+                open_threads_total
+            } else {
+                archived.len()
+            };
+            if len == 0 {
+                *selected = 0;
+            } else if up {
+                *selected = (*selected).min(len - 1).saturating_sub(1);
+            } else {
+                *selected = (*selected + 1).min(len - 1);
             }
         }
         Overlay::Sessions {
@@ -512,6 +554,19 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                 state.open_commands_overlay();
                 return MouseEffect::Redraw;
             }
+            // Clicking the multi-thread status bar above the prompt opens `/threads`.
+            let threads_strip = state.threads_strip_rect.get();
+            if threads_strip.width > 0
+                && threads_strip.height > 0
+                && mouse.column >= threads_strip.x
+                && mouse.column < threads_strip.x.saturating_add(threads_strip.width)
+                && mouse.row >= threads_strip.y
+                && mouse.row < threads_strip.y.saturating_add(threads_strip.height)
+            {
+                state.exit_transcript_copy_mode();
+                state.open_threads_overlay();
+                return MouseEffect::Redraw;
+            }
             let vp = state.transcript_viewport.get();
             let inside_transcript = mouse.column >= vp.x
                 && mouse.column < vp.x.saturating_add(state.transcript_text_width.get())
@@ -610,6 +665,19 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
             };
             if !sel.dragging {
                 return MouseEffect::None;
+            }
+            // Clicking the multi-thread status bar above the prompt opens `/threads`.
+            let threads_strip = state.threads_strip_rect.get();
+            if threads_strip.width > 0
+                && threads_strip.height > 0
+                && mouse.column >= threads_strip.x
+                && mouse.column < threads_strip.x.saturating_add(threads_strip.width)
+                && mouse.row >= threads_strip.y
+                && mouse.row < threads_strip.y.saturating_add(threads_strip.height)
+            {
+                state.exit_transcript_copy_mode();
+                state.open_threads_overlay();
+                return MouseEffect::Redraw;
             }
             let vp = state.transcript_viewport.get();
             if vp.height > 0 {

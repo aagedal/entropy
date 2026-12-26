@@ -2205,6 +2205,10 @@ impl AppState {
                 self.open_sessions_overlay();
                 CommandAction::LoadWorktrees
             }
+            "threads" | "thread" => {
+                self.open_threads_overlay();
+                CommandAction::None
+            }
             "search" | "find" => self.open_search_overlay(rest),
             "tasks" | "todo" => {
                 if matches!(rest.trim().to_ascii_lowercase().as_str(), "clear" | "reset") {
@@ -2967,17 +2971,12 @@ impl AppState {
             "tools" => {
                 let arg = rest.trim();
                 if arg.is_empty() {
-                    if self.connection.is_external_harness() {
-                        self.push_notice(
-                            format!(
-                                "Tool selection is managed by external CLI harness `{}` (Entropy's `/tools` presets do not apply). Visual display toggles still work: `/tools compact|expand|all|errors|none|zen`.",
-                                self.connection.source_label
-                            ),
-                            false,
-                        );
-                        return CommandAction::None;
-                    }
                     self.open_tools_overlay();
+                    if let Some(ext) = self.connection.external_harness.as_deref()
+                        && !self.external_harness.has_live_tools(ext)
+                    {
+                        return CommandAction::RefreshExternalTools;
+                    }
                     return CommandAction::None;
                 }
                 if let Some(vis) = super::ToolVisibility::parse(arg) {
@@ -3011,6 +3010,16 @@ impl AppState {
                 }
                 let preset_arg = arg.strip_prefix("preset ").map(str::trim).unwrap_or(arg);
                 if let Some(preset) = entropy::ToolPreset::parse(preset_arg) {
+                    if self.connection.is_external_harness() {
+                        self.push_notice(
+                            format!(
+                                "Tool presets do not apply to external CLI harness `{}` (run `/tools` to inspect harness tools in read-only mode).",
+                                self.connection.source_label
+                            ),
+                            false,
+                        );
+                        return CommandAction::None;
+                    }
                     let reconnect = self.apply_toolset_with_confirm(
                         entropy::ToolSet::from_preset(preset),
                         super::ToolSaveTarget::SessionOnly,

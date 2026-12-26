@@ -423,6 +423,11 @@ pub enum TuiEvent {
         seq: u64,
         result: Result<Vec<ModelInfo>, String>,
     },
+    ExternalToolsLoaded {
+        spec: entropy::ExternalHarnessSpec,
+        tools: Vec<crate::harness::ExternalToolInfo>,
+        notify: bool,
+    },
     EndpointProbed {
         seq: u64,
         result: Result<(Vec<String>, Option<u64>), String>,
@@ -1477,6 +1482,14 @@ pub struct WorktreeSessionEntry {
     pub latest_session: Option<ChatSummary>,
 }
 
+/// Pending two-press confirmation target inside `Overlay::Threads`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadConfirmAction {
+    Close(String),
+    Archive(String),
+    DeleteArchived(String),
+}
+
 /// Persistence destination when applying a toolset from `Overlay::Tools` / `Overlay::WebToolsConfirm`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolSaveTarget {
@@ -1567,6 +1580,13 @@ pub enum Overlay {
         worktrees: Vec<WorktreeSessionEntry>,
         show_worktrees: bool,
     },
+    Threads {
+        selected: usize,
+        /// `0` = Open threads, `1` = Archived threads.
+        tab: usize,
+        archived: Vec<ChatSummary>,
+        confirm_action: Option<ThreadConfirmAction>,
+    },
     Search {
         query: String,
         hits: Vec<ChatSearchHit>,
@@ -1652,6 +1672,7 @@ pub enum Overlay {
         draft: entropy::ToolSet,
         selected: usize,
         inspect: Option<ToolInspectState>,
+        read_only: bool,
     },
     WebToolsConfirm {
         pending_toolset: entropy::ToolSet,
@@ -1795,6 +1816,7 @@ pub enum CommandAction {
     SendPrompt(String),
     ContinueTurn,
     RefreshModels,
+    RefreshExternalTools,
     ProbeEndpoint {
         seq: u64,
         request: crate::ui::EndpointProbeRequest,

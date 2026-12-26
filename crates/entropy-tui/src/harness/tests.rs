@@ -669,14 +669,21 @@ fn tui_renders_external_harness_badge_banner_welcome_and_guards_native_commands(
         "expected /minimal guard notice"
     );
 
+    // `/tools` opens in read-only inspection mode for external harnesses (while presets still notify).
     state.handle_slash_command("/tools");
-    assert!(state.overlay.is_none(), "/tools selector should not open in external mode");
+    assert!(
+        matches!(state.overlay, Some(crate::state::Overlay::Tools { read_only: true, .. })),
+        "/tools should open in read-only mode for external harnesses, got: {:?}",
+        state.overlay
+    );
+    state.overlay = None;
+    state.handle_slash_command("/tools lean");
     assert!(
         state
             .notices
             .last()
-            .is_some_and(|n| n.text.contains("Tool selection is managed by external CLI harness")),
-        "expected /tools guard notice"
+            .is_some_and(|n| n.text.contains("Tool presets do not apply to external CLI harness")),
+        "expected /tools preset guard notice"
     );
 
     // Visual display toggles under `/tools` must still work!
@@ -691,6 +698,275 @@ fn tui_renders_external_harness_badge_banner_welcome_and_guards_native_commands(
             .is_some_and(|n| n.text.contains("unavailable with external CLI harness")),
         "expected /btw guard notice"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn external_tool_parsers_extract_live_tools_instructions_and_schemas() {
+    use super::{ExternalToolSource, acp_client, claude, codex};
+
+    // 1. Claude Code `system/init` event with built-in names, MCP names, rich object defs, and commands.
+    let claude_init = json!({
+        "type": "system",
+        "subtype": "init",
+        "tools": [
+            "Bash",
+            "mcp__github__list_issues",
+            {
+                "name": "CustomTool",
+                "description": "Inspect custom project state.\nSupports dry-run checks.",
+                "input_schema": {
+                    "type": "object",
+                    "required": ["target"],
+                    "properties": {
+                        "target": { "type": "string", "description": "Target path to inspect" }
+                    }
+                }
+            }
+        ],
+        "slash_commands": ["compact", "/review"],
+        "mcp_servers": [{ "name": "github", "status": "connected" }]
+    });
+    let claude_tools = claude::parse_claude_init_tools(&claude_init);
+    assert!(claude_tools.iter().any(|t| t.name == "Bash" && t.source == ExternalToolSource::Live));
+    assert!(
+        claude_tools
+            .iter()
+            .any(|t| t.name == "mcp__github__list_issues" && t.category == "MCP (github)")
+    );
+    let custom = claude_tools
+        .iter()
+        .find(|t| t.name == "CustomTool")
+        .expect("custom tool");
+    assert!(custom.instructions_from_harness);
+    assert!(custom.instructions.as_deref().unwrap().contains("dry-run checks"));
+    assert!(custom.input_schema.is_some());
+    assert!(claude_tools.iter().any(|t| t.name == "/compact" && t.category == "Slash Commands"));
+
+    // 2. Codex `mcpServerStatus/list` response with verbatim MCP instructions & inputSchema.
+    let codex_mcp = json!({
+        "data": [{
+            "name": "linear",
+            "tools": {
+                "create_issue": {
+                    "name": "create_issue",
+                    "description": "Create a Linear issue in the specified team.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["title"],
+                        "properties": {
+                            "title": { "type": "string", "description": "Issue title" }
+                        }
+                    }
+                }
+            }
+        }]
+    });
+    let codex_tools = codex::parse_codex_mcp_status_tools(&codex_mcp);
+    assert_eq!(codex_tools.len(), 1);
+    assert_eq!(codex_tools[0].name, "mcp__linear__create_issue");
+    assert_eq!(codex_tools[0].category, "MCP (linear)");
+    assert!(codex_tools[0].instructions_from_harness);
+    assert!(
+        codex_tools[0]
+            .instructions
+            .as_deref()
+            .unwrap()
+            .contains("Create a Linear issue")
+    );
+    assert!(codex_tools[0].input_schema.is_some());
+
+    // 3. ACP `initialize` + `session/new` + `available_commands_update`.
+    let acp_init = json!({
+        "agentInfo": { "name": "agy", "title": "Antigravity", "version": "1.2.3" },
+        "agentCapabilities": {
+            "loadSession": true,
+            "promptCapabilities": { "image": true }
+        }
+    });
+    let acp_sess = json!({
+        "modes": { "availableModes": [{ "id": "build", "name": "Build" }] },
+        "_meta": {
+            "tools": [{
+                "name": "run_tests",
+                "description": "Execute project test suite with JSON output.",
+                "inputSchema": { "type": "object", "properties": { "filter": { "type": "string" } } }
+            }]
+        }
+    });
+    let acp_cmds = vec![json!({
+        "name": "fix",
+        "description": "Fix failing diagnostics automatically",
+        "input": { "hint": "optional file path" }
+    })];
+    let acp_tools = acp_client::parse_acp_discovered_tools(&acp_init, &acp_sess, &acp_cmds);
+    assert!(acp_tools.iter().any(|t| t.name == "run_tests" && t.instructions_from_harness));
+    assert!(acp_tools.iter().any(|t| t.name == "/fix" && t.category == "Agent Commands"));
+    assert!(acp_tools.iter().any(|t| t.name == "agentCapabilities" && t.category == "Capabilities"));
+}
+
+#[test]
+fn external_harness_tools_overlay_renders_read_only_and_inspects_instructions() {
+    use super::{ExternalToolInfo, ExternalToolSource};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-ext-tools-overlay-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("pext-tools");
+    chat.messages.push(json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "c1",
+            "type": "function",
+            "function": {
+                "name": "mcp__linear__create_issue",
+                "arguments": "{\"title\":\"Add multi-thread bar\"}"
+            }
+        }]
+    }));
+    let preset = find_harness_preset("codex").unwrap();
+    let spec = preset.to_spec();
+    let mut conn = Connection::pending(&ConnectionSpec::from_provider_target(
+        &EntropyConfig::default(),
+        &ProviderTarget::Harness(preset.id),
+    ));
+    conn.connecting = false;
+    conn.reachable = true;
+
+    let mut state = AppState::new(
+        dir.clone(),
+        store,
+        conn,
+        EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    state.external_harness.record_tools(
+        &spec,
+        vec![ExternalToolInfo {
+            name: "mcp__linear__create_issue".into(),
+            category: "MCP (linear)".into(),
+            source: ExternalToolSource::Live,
+            summary: "Create a Linear issue".into(),
+            instructions: Some(
+                "Creates a new Linear issue.\nRequires a concise title and optional team ID."
+                    .into(),
+            ),
+            instructions_from_harness: true,
+            input_schema: Some(json!({
+                "type": "object",
+                "required": ["title"],
+                "properties": {
+                    "title": { "type": "string", "description": "Short issue summary" }
+                }
+            })),
+        }],
+    );
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    state.open_tools_overlay();
+    let initial_toolset = state.toolset;
+
+    let render = |st: &AppState| -> String {
+        let mut term = Terminal::new(TestBackend::new(112, 32)).unwrap();
+        term.draw(|f| crate::ui::draw(f, st)).unwrap();
+        let buf = term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..32 {
+            for x in 0..112 {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    };
+
+    let list_screen = render(&state);
+    assert!(
+        list_screen.contains("Tools [READ-ONLY]")
+            && list_screen.contains("READ-ONLY")
+            && list_screen.contains("mcp__linear__create_issue")
+            && list_screen.contains("(1x)")
+            && list_screen.contains("[schema]"),
+        "expected read-only external tools list:\n{list_screen}"
+    );
+
+    // Mutating keys must be read-only no-ops.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(state.toolset, initial_toolset);
+    assert!(
+        state
+            .active_toast()
+            .is_some_and(|(m, _)| m.contains("Read-only mode")),
+        "expected read-only toast on Space"
+    );
+
+    // Pressing Enter opens the read-only Tool Instructions Inspector showing verbatim instructions + schema + observed args.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+    );
+    let inspect_screen = render(&state);
+    assert!(
+        inspect_screen.contains("Tool Instructions [READ-ONLY]")
+            && inspect_screen.contains("Verbatim from External Harness")
+            && inspect_screen.contains("Creates a new Linear issue.")
+            && inspect_screen.contains("Short issue summary")
+            && inspect_screen.contains("Input Schema / Protocol Metadata JSON"),
+        "expected external tool instructions inspector:\n{inspect_screen}"
+    );
+    // Scrolling down (`G`) reveals the Latest Observed Arguments section.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE),
+        &tx,
+    );
+    let scrolled_screen = render(&state);
+    assert!(
+        scrolled_screen.contains("Latest Observed Arguments")
+            && scrolled_screen.contains("Add multi-thread bar"),
+        "expected observed arguments after scrolling:\n{scrolled_screen}"
+    );
+
+    // Esc returns to list; second Esc closes overlay.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(crate::state::Overlay::Tools {
+            inspect: None,
+            read_only: true,
+            ..
+        })
+    ));
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(state.overlay.is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

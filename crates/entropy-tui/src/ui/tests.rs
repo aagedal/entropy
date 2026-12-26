@@ -5833,3 +5833,221 @@ fn mcp_overlay_server_detail_view_inspects_tools_resources_prompts_and_toggles_p
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn multi_thread_status_bar_and_threads_overview_switch_close_and_archive() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use entropy::HarnessEvent;
+
+    let _theme_guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!(
+        "entropy-ui-multi-threads-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let mut chat1 = Chat::new("pmt");
+    chat1.title = "Refactor auth".into();
+    chat1.messages.push(json!({ "role": "user", "content": "Refactor auth" }));
+    store.save(&mut chat1).unwrap();
+    let id1 = chat1.id.clone();
+
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        Connection {
+            base_url: "http://127.0.0.1:8787/v1".into(),
+            api_key: String::new(),
+            model: "qwen3-coder".into(),
+            context_window: 65_536,
+            available_models: vec![ModelInfo::new("qwen3-coder", Some(65_536))],
+            source_label: "Local".into(),
+            profile: None,
+            provider: Some("llama-server".into()),
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: entropy::ReasoningEffort::Auto,
+            first_step_effort: None,
+            reasoning_summary: entropy::ReasoningSummary::Auto,
+            cache_warming: entropy::CacheWarmingMode::Off,
+            stream_idle_timeout_secs: None,
+            request_overrides: entropy::RequestOverrides::default(),
+            cli_headers: Default::default(),
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            auto_detected: false,
+            startup_warning: None,
+            external_harness: None,
+        },
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat1,
+    );
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut term = Terminal::new(TestBackend::new(116, 30)).unwrap();
+
+    // With 1 open thread, the multi-thread bar above the prompt is hidden.
+    term.draw(|f| draw(f, &state)).unwrap();
+    assert_eq!(state.threads_strip_rect.get().width, 0);
+
+    // Simulate 4 open threads: 2 working, 1 asking for input, 1 idle.
+    state.busy = true;
+    state.allocate_turn_id();
+
+    // Thread 2 (working)
+    state.open_new_thread(true);
+    let id2 = state.chat.id.clone();
+    state.chat.title = "Build parser".into();
+    state.chat.messages.push(json!({ "role": "user", "content": "Build parser" }));
+    state.busy = true;
+    let t2 = state.allocate_turn_id();
+
+    // Thread 3 (asking for input via background ApprovalPending)
+    state.open_new_thread(true);
+    let id3 = state.chat.id.clone();
+    state.chat.title = "Run migrations".into();
+    state.chat.messages.push(json!({ "role": "user", "content": "Run migrations" }));
+    state.busy = true;
+    let t3 = state.allocate_turn_id();
+
+    // Thread 4 (idle, currently focused)
+    state.open_new_thread(true);
+    let id4 = state.chat.id.clone();
+    state.chat.title = "Write release notes".into();
+    state.chat.messages.push(json!({ "role": "user", "content": "Write release notes" }));
+    state.store.save(&mut state.chat).unwrap();
+
+    // Route live events to background threads 2 and 3 without disturbing foreground thread 4.
+    state.apply_event(crate::state::TuiEvent::Harness {
+        turn_id: t2,
+        event: HarnessEvent::Delta {
+            chat: id2.clone(),
+            content: "Implementing lexer...".into(),
+            reasoning: String::new(),
+        },
+    });
+    state.apply_event(crate::state::TuiEvent::ApprovalPending {
+        turn_id: t3,
+        chat: id3.clone(),
+        call: "call_mig".into(),
+        name: "bash".into(),
+        arguments: r#"{"command":"sqlx migrate run"}"#.into(),
+    });
+
+    let counts = state.thread_counts();
+    assert_eq!((counts.total, counts.working, counts.asking, counts.idle), (4, 2, 1, 1));
+
+    // Render main TUI and verify the status line right above the prompt input!
+    term.draw(|f| draw(f, &state)).unwrap();
+    let main_screen = render_buf_text(term.backend().buffer());
+    assert!(state.threads_strip_rect.get().width > 0);
+    assert!(
+        main_screen.contains("4 threads open.")
+            && main_screen.contains("2 working.")
+            && main_screen.contains("1 asking for input.")
+            && main_screen.contains("1 idle.")
+            && main_screen.contains(ALT_T_LABEL)
+            && main_screen.contains("to show threads"),
+        "expected multi-thread status bar above prompt:\n{main_screen}"
+    );
+
+    // Press Alt+T to open the Threads overview; it should auto-focus the asking thread (`id3`)!
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Threads { selected: 2, tab: 0, .. })
+    ));
+    term.draw(|f| draw(f, &state)).unwrap();
+    let threads_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        threads_screen.contains("Threads — 4 open")
+            && threads_screen.contains("ASKING")
+            && threads_screen.contains("WORKING")
+            && threads_screen.contains("IDLE")
+            && threads_screen.contains("Run migrations")
+            && threads_screen.contains("Build parser"),
+        "expected Threads overview render:\n{threads_screen}"
+    );
+
+    // Press Enter to switch to the asking thread (`id3`) and verify its pending approval is active!
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(state.overlay.is_none());
+    assert_eq!(state.chat.id, id3);
+    assert!(state.pending_approval.is_some());
+
+    // Reopen Threads overview with `/threads` and archive the idle thread (`id4`).
+    state.handle_slash_command("/threads");
+    if let Some(Overlay::Threads { selected, .. }) = &mut state.overlay {
+        *selected = 3; // `id4` (idle)
+    }
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(state.open_thread_count(), 3);
+    assert!(state.store.load(&state.project_id, &id4).unwrap().archived);
+
+    // Archived tab should list `Write release notes`; Enter restores & switches to it!
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        &tx,
+    );
+    term.draw(|f| draw(f, &state)).unwrap();
+    let archived_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        archived_screen.contains("Archived (1)") && archived_screen.contains("Write release notes"),
+        "expected archived thread in Archived tab:\n{archived_screen}"
+    );
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(state.chat.id, id4);
+    assert!(!state.store.load(&state.project_id, &id4).unwrap().archived);
+    assert_eq!(state.open_thread_count(), 4);
+
+    // Closing a working thread (`id1`) requires two-press confirmation (`c` twice).
+    state.open_threads_overlay();
+    if let Some(Overlay::Threads { selected, .. }) = &mut state.overlay {
+        *selected = 0; // `id1` (working)
+    }
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(state.open_thread_count(), 4, "first press should only arm confirmation");
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Threads {
+            confirm_action: Some(crate::state::ThreadConfirmAction::Close(ref cid)),
+            ..
+        }) if cid == &id1
+    ));
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(state.open_thread_count(), 3, "second press should stop & close working thread");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
