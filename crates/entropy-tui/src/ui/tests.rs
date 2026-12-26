@@ -6248,3 +6248,215 @@ fn multi_thread_drag_guard_session_delete_bg_compact_and_subagent_usage() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn multi_thread_archive_preserves_disk_state_close_clears_draft_and_tools_overlay_syncs_on_harness_switch() {
+    use entropy::{ExternalHarnessKind, ExternalHarnessSpec, HandoffResult, SubagentEvent};
+
+    let _theme_guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!(
+        "entropy-ui-multi-thread-review3-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+
+    let mut chat1 = Chat::new("pmtr3");
+    chat1.title = "Compacted thread".into();
+    chat1.messages.push(json!({ "role": "user", "content": "Hello" }));
+    store.save(&mut chat1).unwrap();
+    let id1 = chat1.id.clone();
+
+    // Simulate fresher compaction written to disk by `run_turn` while TUI holds stale `chat1`.
+    let mut disk_chat = store.load("pmtr3", &id1).unwrap();
+    disk_chat.set_compaction(1, "Fresh on-disk summary".into());
+    store.save(&mut disk_chat).unwrap();
+
+    let base_conn = Connection {
+        base_url: "http://127.0.0.1:8787/v1".into(),
+        api_key: String::new(),
+        model: "qwen3-coder".into(),
+        context_window: 65_536,
+        available_models: vec![ModelInfo::new("qwen3-coder", Some(65_536))],
+        source_label: "Local".into(),
+        profile: None,
+        provider: Some("llama-server".into()),
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        first_step_effort: None,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        auto_detected: false,
+        startup_warning: None,
+        external_harness: None,
+    };
+
+    let mut state = AppState::new(
+        root.clone(),
+        store.clone(),
+        base_conn.clone(),
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat1,
+    );
+
+    // 1. Archiving an already-persisted thread must preserve fresher on-disk compaction state.
+    assert!(state.archive_thread(&id1, false).is_ok());
+    let archived_disk = store.load("pmtr3", &id1).unwrap();
+    assert!(archived_disk.archived);
+    assert_eq!(
+        archived_disk.compaction.as_ref().map(|c| c.summary.as_str()),
+        Some("Fresh on-disk summary"),
+        "archive_thread must not overwrite fresher on-disk compaction with stale in-memory Chat"
+    );
+
+    // 2. Closing the sole open thread clears composer draft, pending images, and compact_seq.
+    state.composer.insert_str("unsent draft");
+    state.compact_seq = 9;
+    let sole_id = state.chat.id.clone();
+    assert!(state.close_thread(&sole_id, true).is_ok());
+    assert!(state.composer.text.is_empty(), "closing sole thread must clear composer draft");
+    assert_eq!(state.compact_seq, 0, "closing sole thread must reset compact_seq");
+
+    // 3. Background subagent Context + Completed clears stale live stream and marks unread;
+    //    background handoff clears stale mutation flags.
+    state.chat.messages.push(json!({ "role": "user", "content": "Start work" }));
+    let t1 = state.chat.id.clone();
+    state.apply_event(crate::state::TuiEvent::Subagent(SubagentEvent::Started {
+        id: "sub_live".into(),
+        parent_chat: t1.clone(),
+        child_chat: None,
+        role: "explorer".into(),
+        title: "Explore".into(),
+        prompt: "Check".into(),
+        model_label: "qwen3-coder".into(),
+    }));
+    state.apply_event(crate::state::TuiEvent::Subagent(SubagentEvent::LiveText {
+        id: "sub_live".into(),
+        text: "partial foreground stream".into(),
+    }));
+    state.last_turn_may_have_mutated_files = true;
+    state.open_new_thread(true);
+    state.apply_event(crate::state::TuiEvent::Subagent(SubagentEvent::Context {
+        id: "sub_live".into(),
+        context_tokens: 4096,
+        context_window: 32768,
+        estimated: false,
+        max_tokens: Some(8192),
+        max_steps: 10,
+        turn: 2,
+        pruned_epochs: 1,
+    }));
+    state.apply_event(crate::state::TuiEvent::Subagent(SubagentEvent::Completed {
+        id: "sub_live".into(),
+        result: "Done".into(),
+        usage: None,
+        child_chat: None,
+        patch_path: None,
+    }));
+    let bg = state.background_threads.get(&t1).expect("t1 parked");
+    let sub = bg.active_subagents.get("sub_live").expect("sub_live");
+    assert_eq!(sub.context_tokens, 4096);
+    assert_eq!(sub.turn, 2);
+    assert!(
+        sub.live_text.is_none(),
+        "background Completed must clear stale foreground live_text"
+    );
+    assert!(bg.unread, "standalone background subagent completion should mark unread");
+
+    let hseq = state.allocate_compact_seq();
+    state.background_threads.get_mut(&t1).unwrap().compact_seq = hseq;
+    let new_chat = Chat::new("pmtr3");
+    let new_id = new_chat.id.clone();
+    state.apply_event(crate::state::TuiEvent::HandoffFinished {
+        seq: hseq,
+        source_chat_id: t1.clone(),
+        result: Ok(Box::new(HandoffResult {
+            chat: new_chat,
+            brief: "summary".into(),
+            next_goal: "next".into(),
+            used_fallback: false,
+        })),
+    });
+    let bg_after = state.background_threads.get(&new_id).expect("handed-off bg");
+    assert!(!bg_after.last_turn_may_have_mutated_files);
+    assert!(!bg_after.turn_used_subagent);
+
+    // 4. Switching between two external harnesses while Overlay::Tools is open resets selection & inspect.
+    let mut claude_conn = base_conn.clone();
+    claude_conn.external_harness = Some(Box::new(ExternalHarnessSpec {
+        kind: ExternalHarnessKind::ClaudeCode,
+        command: "claude".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    }));
+    let mut codex_conn = base_conn.clone();
+    codex_conn.external_harness = Some(Box::new(ExternalHarnessSpec {
+        kind: ExternalHarnessKind::Codex,
+        command: "codex".into(),
+        args: Vec::new(),
+        env: Default::default(),
+    }));
+    state.connection = claude_conn;
+    state.open_tools_overlay();
+    if let Some(Overlay::Tools {
+        selected,
+        inspect,
+        read_only,
+        ..
+    }) = &mut state.overlay
+    {
+        assert!(*read_only);
+        *selected = 3;
+        *inspect = Some(crate::state::ToolInspectState {
+            scroll: 5,
+            show_canonical: false,
+        });
+    }
+    state.apply_event(crate::state::TuiEvent::Connected {
+        seq: state.connect_seq,
+        connection: codex_conn,
+    });
+    if let Some(Overlay::Tools {
+        selected,
+        inspect,
+        read_only,
+        ..
+    }) = &state.overlay
+    {
+        assert!(*read_only);
+        assert_eq!(*selected, 0, "switching external harnesses must reset selected tool");
+        assert!(inspect.is_none(), "switching external harnesses must close stale tool inspector");
+    } else {
+        panic!("expected Tools overlay");
+    }
+
+    // 5. `/clear` must preserve shared file_tracker fingerprints while background threads exist.
+    let tracked_file = root.join("sample.rs");
+    let content = b"fn main() {}\n";
+    std::fs::write(&tracked_file, content).unwrap();
+    state
+        .sessions
+        .file_tracker()
+        .record(&tracked_file, content);
+    state.chat.messages.push(json!({ "role": "user", "content": "msg" }));
+    let _ = state.handle_slash_command("/clear");
+    assert!(
+        state.sessions.file_tracker().is_fresh(&tracked_file, content),
+        "/clear must keep shared file_tracker fingerprints while background threads are open"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

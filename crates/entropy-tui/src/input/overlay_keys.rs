@@ -2752,6 +2752,12 @@ pub(super) fn handle_overlay_key(
                                         "Empty unsaved thread has nothing to archive — press c to close it.",
                                     );
                                 }
+                                Err("io_error") => {
+                                    *confirm_action = None;
+                                    state.set_warn_toast(
+                                        "Failed to archive thread on disk.",
+                                    );
+                                }
                                 Err(_) => {}
                             }
                         }
