@@ -666,19 +666,6 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
             if !sel.dragging {
                 return MouseEffect::None;
             }
-            // Clicking the multi-thread status bar above the prompt opens `/threads`.
-            let threads_strip = state.threads_strip_rect.get();
-            if threads_strip.width > 0
-                && threads_strip.height > 0
-                && mouse.column >= threads_strip.x
-                && mouse.column < threads_strip.x.saturating_add(threads_strip.width)
-                && mouse.row >= threads_strip.y
-                && mouse.row < threads_strip.y.saturating_add(threads_strip.height)
-            {
-                state.exit_transcript_copy_mode();
-                state.open_threads_overlay();
-                return MouseEffect::Redraw;
-            }
             let vp = state.transcript_viewport.get();
             if vp.height > 0 {
                 if mouse.row < vp.y {

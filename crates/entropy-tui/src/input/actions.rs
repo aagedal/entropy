@@ -865,8 +865,7 @@ pub(crate) fn dispatch_action(
             state.busy = true;
             state.busy_label = Some("handing off…".into());
             state.turn_started_at = Some(std::time::Instant::now());
-            state.compact_seq = state.compact_seq.wrapping_add(1);
-            let seq = state.compact_seq;
+            let seq = state.allocate_compact_seq();
             let tx = tx.clone();
             tokio::spawn(async move {
                 struct HandoffTaskGuard {
@@ -1384,8 +1383,7 @@ pub(crate) fn start_compact_task(
     state.busy = true;
     state.busy_label = Some("compacting…".into());
     state.turn_started_at = Some(std::time::Instant::now());
-    state.compact_seq = state.compact_seq.wrapping_add(1);
-    let seq = state.compact_seq;
+    let seq = state.allocate_compact_seq();
     let tx = tx.clone();
     tokio::spawn(async move {
         struct CompactTaskGuard {

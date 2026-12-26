@@ -1165,6 +1165,20 @@ impl AppState {
                     // Only tear down warm subprocesses for the active chat so other running
                     // external-harness threads continue uninterrupted.
                     self.invalidate_external_harness_for_chat(&self.chat.id);
+                    if let Some(Overlay::Tools {
+                        selected,
+                        inspect,
+                        read_only,
+                        ..
+                    }) = &mut self.overlay
+                    {
+                        let now_ext = self.connection.is_external_harness();
+                        if *read_only != now_ext {
+                            *read_only = now_ext;
+                            *selected = 0;
+                            *inspect = None;
+                        }
+                    }
                 }
                 if !self.busy && self.welcome_anim_remaining == 0 && self.chat.messages.is_empty() {
                     self.tick = 0;
@@ -1283,7 +1297,11 @@ impl AppState {
                 chat_id,
                 result,
             } => {
-                if seq != self.compact_seq || chat_id != self.chat.id {
+                if chat_id != self.chat.id {
+                    self.apply_background_compact_finished(seq, &chat_id, result);
+                    return;
+                }
+                if seq != self.compact_seq {
                     return;
                 }
                 self.busy = false;
@@ -1317,7 +1335,11 @@ impl AppState {
                 source_chat_id,
                 result,
             } => {
-                if seq != self.compact_seq || source_chat_id != self.chat.id {
+                if source_chat_id != self.chat.id {
+                    self.apply_background_handoff_finished(seq, &source_chat_id, result);
+                    return;
+                }
+                if seq != self.compact_seq {
                     return;
                 }
                 self.busy = false;
@@ -1327,6 +1349,7 @@ impl AppState {
                 match result {
                     Ok(handoff) => {
                         self.chat = handoff.chat;
+                        self.sync_active_thread_registration();
                         self.reset_transient_session_state(true, true);
                         self.emitted_message_count = 0;
                         if !handoff.next_goal.is_empty() && self.composer.text.trim().is_empty() {

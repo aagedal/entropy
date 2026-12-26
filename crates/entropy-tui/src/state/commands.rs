@@ -2480,6 +2480,7 @@ impl AppState {
                 match self.store.save(&mut forked) {
                     Ok(()) => {
                         self.chat = forked;
+                        self.sync_active_thread_registration();
                         self.reset_transient_session_state(true, true);
                         self.emitted_message_count = 0;
                         self.push_notice(

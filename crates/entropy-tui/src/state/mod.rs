@@ -147,6 +147,8 @@ pub struct AppState {
     pub background_threads: HashMap<String, BackgroundThread>,
     /// Monotonic global turn ID counter shared across all open threads.
     pub next_turn_id: u64,
+    /// Monotonic global compaction/handoff sequence counter shared across all open threads.
+    pub next_compact_seq: u64,
     pub notices: Vec<NoticeEntry>,
     /// Monotonic generation bumped whenever `notices` is pushed, cleared, or modified.
     pub notices_gen: u64,
@@ -455,6 +457,7 @@ impl AppState {
             open_thread_order: vec![initial_chat_id],
             background_threads: HashMap::new(),
             next_turn_id: 0,
+            next_compact_seq: 0,
             notices,
             notices_gen: 0,
             busy: false,
@@ -2066,9 +2069,11 @@ impl AppState {
             self.checkpoints.clear();
         }
         self.redo_checkpoints.clear();
-        self.sessions.file_tracker().clear();
-        self.sessions.clear_session_approvals();
-        self.persistent_runner = None;
+        if self.background_threads.is_empty() {
+            self.sessions.file_tracker().clear();
+            self.sessions.clear_session_approvals();
+            self.persistent_runner = None;
+        }
         self.cache_warm_in_flight = false;
         self.warm_seq = self.warm_seq.wrapping_add(1);
         self.welcome_anim_remaining = 0;
