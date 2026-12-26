@@ -4851,3 +4851,38 @@ fn session_manager_cancels_background_subagents_retains_nested_cancels_and_clear
     sessions.stop_and_delete("chat-bg");
     assert!(sessions.swarm_board().list("chat-bg").is_empty());
 }
+
+#[test]
+fn background_subagent_steer_close_helpers_reject_subsequent_steers_atomically() {
+    let sessions = SessionManager::new();
+    let bg = sessions.background_subagents();
+
+    // 1. `try_close_or_drain_steers` drains queued steers without closing, then closes when empty.
+    let (id1, mut rx1, _cancel1) = bg.register("chat-st", "worker", "read_only");
+    assert!(bg.steer("chat-st", &id1, "update tests".into()).is_ok());
+    let drained = bg.try_close_or_drain_steers(&mut rx1);
+    assert_eq!(drained, vec!["update tests".to_string()]);
+    assert!(
+        bg.steer("chat-st", &id1, "second steer".into()).is_ok(),
+        "receiver stays open when a steer was drained"
+    );
+    assert_eq!(
+        bg.try_close_or_drain_steers(&mut rx1),
+        vec!["second steer".to_string()]
+    );
+    assert!(bg.try_close_or_drain_steers(&mut rx1).is_empty());
+    let err = bg
+        .steer("chat-st", &id1, "too late".into())
+        .expect_err("steer after atomic close must fail");
+    assert!(err.contains("no longer accepting steers"), "{err}");
+
+    // 2. `close_and_drain_steers` drains already-accepted steers and immediately rejects new ones.
+    let (id2, mut rx2, _cancel2) = bg.register("chat-st", "worker", "read_only");
+    assert!(bg.steer("chat-st", &id2, "before synthesis".into()).is_ok());
+    let synth_steers = bg.close_and_drain_steers(&mut rx2);
+    assert_eq!(synth_steers, vec!["before synthesis".to_string()]);
+    let err2 = bg
+        .steer("chat-st", &id2, "during synthesis".into())
+        .expect_err("steer during synthesis must fail");
+    assert!(err2.contains("no longer accepting steers"), "{err2}");
+}
