@@ -4458,3 +4458,144 @@ fn tools_overlay_slash_presets_space_toggle_and_per_model_switching() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn tools_overlay_payload_inspector_shows_wire_schema_prompt_lines_and_navigation() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let root = std::env::temp_dir().join(format!(
+        "entropy-state-tools-inspect-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = entropy::ChatStore::at(root.join("chats"));
+    let chat = entropy::Chat::new("ptoolsinspect");
+    let mut conn = crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    conn.model = "claude-sonnet-4".into();
+    conn.wire = entropy::WireProtocol::AnthropicMessages;
+    let mut cfg = entropy::EntropyConfig::default();
+    cfg.tools.push(entropy::CustomToolConfig {
+        name: "lint_check".into(),
+        description: "Run project linter".into(),
+        command: "echo ok".into(),
+        read_only: true,
+        parameters: None,
+    });
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        cfg,
+        entropy::ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    state.sandbox = entropy::SandboxMode::Off;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. Inspect `read` under Anthropic wire protocol: `input_schema` in wire vs `function` in canonical, plus prompt hint.
+    let read_info = state.inspect_tool_payload(state.effective_toolset(), entropy::ToolId::Read);
+    assert!(read_info.will_send);
+    assert_eq!(read_info.wire_definitions.len(), 1);
+    assert_eq!(read_info.wire_definitions[0]["name"], "read");
+    assert!(read_info.wire_definitions[0].get("input_schema").is_some());
+    assert!(read_info.canonical_definitions[0].get("function").is_some());
+    assert!(read_info.wire_tokens > 0 && read_info.wire_bytes > 0);
+    assert!(
+        read_info
+            .prompt_lines
+            .iter()
+            .any(|l| l.contains("read(paths: [...])")),
+        "expected read capability prompt line: {:?}",
+        read_info.prompt_lines
+    );
+
+    // 2. Inspect `swarm`: shows preview extending `subagent` with delta tokens.
+    let swarm_info = state.inspect_tool_payload(state.effective_toolset(), entropy::ToolId::Swarm);
+    assert!(!swarm_info.will_send);
+    assert!(swarm_info.swarm_delta_tokens.is_some_and(|d| d > 0));
+    assert_eq!(swarm_info.wire_definitions[0]["name"], "subagent");
+
+    // 3. Inspect `custom`: shows configured `[[tools]]` schema.
+    let custom_info =
+        state.inspect_tool_payload(state.effective_toolset(), entropy::ToolId::Custom);
+    assert!(custom_info.will_send);
+    assert_eq!(custom_info.wire_definitions.len(), 1);
+    assert_eq!(custom_info.wire_definitions[0]["name"], "lint_check");
+
+    // 4. Open `/tools`, press `i` to inspect, `f` to toggle canonical, `]` to advance, `c` to copy, `Esc` to return to list.
+    state.open_tools_overlay();
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Tools {
+            selected: 0,
+            inspect: Some(crate::state::ToolInspectState {
+                scroll: 0,
+                show_canonical: false,
+            }),
+            ..
+        })
+    ));
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Tools {
+            inspect: Some(crate::state::ToolInspectState {
+                show_canonical: true,
+                ..
+            }),
+            ..
+        })
+    ));
+    let eff = crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(
+        eff,
+        crate::input::LoopEffect::CopyText { ref text, .. } if text.contains("\"function\"")
+    ));
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Tools {
+            selected: 1,
+            inspect: Some(_),
+            ..
+        })
+    ));
+    // Esc closes inspector back to the `/tools` list without dismissing `/tools`.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Tools {
+            selected: 1,
+            inspect: None,
+            ..
+        })
+    ));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

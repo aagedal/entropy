@@ -5061,6 +5061,30 @@ fn tools_overlay_renders_presets_checkboxes_and_live_token_budget() {
             && !screen.contains("Pi-style"),
         "preset names must remain Entropy-native:\n{screen}"
     );
+    assert!(
+        screen.contains("i inspect"),
+        "expected inspect shortcut hint in /tools overlay:\n{screen}"
+    );
+
+    // Pressing `i` opens the per-tool payload inspector showing exact wire JSON + prompt lines.
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    crate::input::handle_key_event(
+        &mut state,
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('i'),
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        &tx,
+    );
+    term.draw(|f| draw(f, &state)).unwrap();
+    let inspect_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        inspect_screen.contains("Tool Payload · read")
+            && inspect_screen.contains("[SENT TO MODEL]")
+            && inspect_screen.contains("Tool Schema JSON")
+            && inspect_screen.contains("\"name\": \"read\""),
+        "unexpected /tools payload inspector render:\n{inspect_screen}"
+    );
 
     // Web tools sandbox warning overlay renders clearly for both Off and Offline sandboxes.
     state.sandbox = entropy::SandboxMode::Off;

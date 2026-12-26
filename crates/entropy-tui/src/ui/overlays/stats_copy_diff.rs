@@ -1,0 +1,1507 @@
+//! Stats, entropy animation, copy picker, shortcuts, diff, API key prompt, and skill detail overlays.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Wrap,
+};
+use unicode_width::UnicodeWidthStr;
+
+use crate::state::{AppState, CopyFilterTab, CopyItem, CopyItemKind, truncate_inline};
+use super::{draw_filter_bar, list_highlight_style, surface_style};
+use super::super::{
+    ALT_ARROWS_COMPACT, ALT_ARROWS_LABEL, ALT_C_LABEL, ALT_ENTER_LABEL, ALT_M_LABEL, ALT_P_LABEL,
+    ALT_R_LABEL, blend_color, c_accent, c_accent_alt, c_badge_fg, c_border_focus, c_border_subtle,
+    c_branch, c_code_bg, c_diff_add_bg, c_diff_del_bg, c_err, c_key_bg, c_muted, c_ok,
+    c_surface_bg, c_surface_fg, c_user_bg, c_user_fg, c_warn,
+};
+use super::super::format::{
+    fmt_tokens, fmt_tokens_detailed, sanitize_terminal_multiline, sanitize_terminal_text,
+    sanitize_terminal_text_cow, truncate_display, wrap_plain,
+};
+use super::super::transcript::{render_markdown_rows, wrap_with_continuation_prefix};
+
+fn format_rate_per_mtok(rate: f64) -> String {
+    if rate == 0.0 {
+        "$0".into()
+    } else if rate < 0.01 {
+        format!("${rate:.4}")
+    } else if rate < 1.0 {
+        format!("${rate:.3}")
+    } else {
+        format!("${rate:.2}")
+    }
+}
+
+pub(super) fn draw_stats_overlay(
+    frame: &mut Frame,
+    popup: Rect,
+    summary: &entropy::UsageStatsSummary,
+    selected: usize,
+    cost_prompt: Option<&crate::state::StatsCostPrompt>,
+) {
+    let bottom_hint = if cost_prompt.is_some() {
+        " Enter save · empty/clear to remove · Esc cancel "
+    } else {
+        " ↑↓ select model · c set cost · e export JSON · v export CSV · r refresh · Esc close "
+    };
+    let outer = Block::default()
+        .title(Span::styled(
+            " Token Stats ",
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(bottom_hint, Style::default().fg(c_muted())))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_border_focus()))
+        .style(surface_style());
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+    if inner.width < 10 || inner.height < 4 {
+        return;
+    }
+
+    // Top overview panel + split bottom master/detail view.
+    let overview_h = 4u16.min(inner.height);
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(overview_h), Constraint::Min(1)])
+        .split(inner);
+
+    // 1. Top Total Usage overview.
+    let cache_part = summary
+        .overall_cache_hit_ratio()
+        .map(|r| format!(" · {:.0}% cached", r * 100.0))
+        .unwrap_or_default();
+    let avg_tps_part = if summary.total_llm_ms > 0 && summary.total_completion_tokens > 0 {
+        let tps = summary.total_completion_tokens as f64 / (summary.total_llm_ms as f64 / 1_000.0);
+        format!(" · {tps:.1} tok/s")
+    } else {
+        String::new()
+    };
+    let mut cost_spans = vec![Span::styled("  Cost   ", Style::default().fg(c_muted()))];
+    if summary.has_any_priced_model {
+        cost_spans.push(Span::styled(
+            entropy::format_usd(summary.total_cost_usd),
+            Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
+        ));
+        let mut breakdown = Vec::new();
+        if summary.api_cost_usd > 0.0 {
+            breakdown.push(format!("API {}", entropy::format_usd(summary.api_cost_usd)));
+        }
+        if summary.local_cost_usd > 0.0 {
+            breakdown.push(format!(
+                "Local {}",
+                entropy::format_usd(summary.local_cost_usd)
+            ));
+        }
+        if !breakdown.is_empty() {
+            cost_spans.push(Span::styled(
+                format!(" ({})", breakdown.join(" · ")),
+                Style::default().fg(c_muted()),
+            ));
+        }
+        if summary.unpriced_local_models > 0 {
+            cost_spans.push(Span::styled(
+                format!(
+                    " · {} local unpriced",
+                    summary.unpriced_local_models
+                ),
+                Style::default().fg(c_muted()),
+            ));
+        }
+    } else if summary.total_models == 0 {
+        cost_spans.push(Span::styled("$0.00", Style::default().fg(c_muted())));
+    } else {
+        cost_spans.push(Span::styled(
+            "unpriced (press c to set optional $/1M cost)",
+            Style::default().fg(c_muted()),
+        ));
+    }
+
+    let rule_w = sections[0].width as usize;
+    let overview_lines = vec![
+        Line::from(vec![
+            Span::styled(
+                "  TOTAL USAGE  ",
+                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "{} model{} · {} turn{} · {} step{} · {} tool{}{avg_tps_part}",
+                    summary.total_models,
+                    if summary.total_models == 1 { "" } else { "s" },
+                    summary.total_turns,
+                    if summary.total_turns == 1 { "" } else { "s" },
+                    summary.total_steps,
+                    if summary.total_steps == 1 { "" } else { "s" },
+                    summary.total_tool_calls,
+                    if summary.total_tool_calls == 1 { "" } else { "s" },
+                ),
+                Style::default().fg(c_muted()),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  Tokens ", Style::default().fg(c_muted())),
+            Span::styled(
+                fmt_tokens_detailed(summary.total_tokens),
+                Style::default()
+                    .fg(c_surface_fg())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "  ({} in · {} out{cache_part})",
+                    fmt_tokens(summary.total_prompt_tokens),
+                    fmt_tokens(summary.total_completion_tokens),
+                ),
+                Style::default().fg(c_muted()),
+            ),
+        ]),
+        Line::from(cost_spans),
+        Line::from(Span::styled(
+            "─".repeat(rule_w),
+            Style::default().fg(c_border_subtle()),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(overview_lines), sections[0]);
+
+    let body = sections[1];
+    if summary.models.is_empty() {
+        let empty = vec![
+            Line::default(),
+            Line::from(Span::styled(
+                "  No token usage recorded yet.",
+                Style::default()
+                    .fg(c_surface_fg())
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::default(),
+            Line::from(Span::styled(
+                "  Send a prompt to start tracking per-model token usage and API/local costs.",
+                Style::default().fg(c_muted()),
+            )),
+            Line::from(Span::styled(
+                "  You can also pre-configure local model costs with `/stats cost <model> <$/1M>`.",
+                Style::default().fg(c_muted()),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(empty).wrap(Wrap { trim: false }), body);
+        return;
+    }
+
+    let clamped_sel = selected.min(summary.models.len() - 1);
+    let (left_area, right_area, side_by_side) = if body.width >= 58 {
+        let left_w = ((body.width as usize) * 36 / 100)
+            .clamp(22, 36)
+            .min(body.width.saturating_sub(30) as usize) as u16;
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(left_w), Constraint::Min(24)])
+            .split(body);
+        (panes[0], panes[1], true)
+    } else {
+        let list_h = (summary.models.len() as u16 + 1).clamp(3, 6).min(body.height / 2);
+        let panes = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(list_h), Constraint::Min(3)])
+            .split(body);
+        (panes[0], panes[1], false)
+    };
+
+    // 2. Left pane: selectable list of models.
+    let left_header = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(left_area);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                format!(" Models ({}) ", summary.models.len()),
+                Style::default()
+                    .fg(c_accent_alt())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("tok", Style::default().fg(c_muted())),
+        ])),
+        left_header[0],
+    );
+
+    let list_inner_w = left_header[1].width as usize;
+    let items: Vec<ListItem> = summary
+        .models
+        .iter()
+        .map(|m| {
+            let tok_str = fmt_tokens(m.record.total_tokens());
+            let tag = if m.record.is_local { "L" } else { "A" };
+            let tag_col = if m.record.is_local {
+                c_accent_alt()
+            } else {
+                c_accent()
+            };
+            // Reserve 2 (highlight symbol) + 3 (`L `) + 1 + tok_str + 1 margin.
+            let name_budget = list_inner_w
+                .saturating_sub(tok_str.len() + 7)
+                .max(6);
+            let name = truncate_display(
+                &sanitize_terminal_text(&m.record.model),
+                name_budget,
+            );
+            let pad = name_budget.saturating_sub(name.width());
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{tag} "), Style::default().fg(tag_col)),
+                Span::styled(name, Style::default().fg(c_surface_fg())),
+                Span::raw(" ".repeat(pad + 1)),
+                Span::styled(tok_str, Style::default().fg(c_muted())),
+            ]))
+        })
+        .collect();
+    let list = List::new(items)
+        .highlight_style(list_highlight_style())
+        .highlight_symbol("▸ ");
+    let mut list_state = ListState::default();
+    list_state.select(Some(clamped_sel));
+    frame.render_stateful_widget(list, left_header[1], &mut list_state);
+
+    // 3. Right pane: detailed stats for the selected model (+ optional inline cost editor).
+    let detail_block = if side_by_side {
+        Block::default()
+            .borders(Borders::LEFT)
+            .border_style(Style::default().fg(c_border_subtle()))
+            .style(surface_style())
+    } else {
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(c_border_subtle()))
+            .style(surface_style())
+    };
+    let detail_inner = detail_block.inner(right_area);
+    frame.render_widget(detail_block, right_area);
+    if detail_inner.width < 8 || detail_inner.height < 2 {
+        return;
+    }
+
+    let m = &summary.models[clamped_sel];
+    let r = &m.record;
+    let prompt_h = if cost_prompt.is_some() { 4u16 } else { 0u16 };
+    let detail_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(1),
+            Constraint::Length(prompt_h.min(detail_inner.height)),
+        ])
+        .split(detail_inner);
+
+    let w = detail_chunks[0].width.saturating_sub(2) as usize;
+    let (ep_badge, ep_col) = if r.is_local {
+        (" Local ", c_accent_alt())
+    } else {
+        (" API ", c_accent())
+    };
+    let model_title = truncate_display(
+        &sanitize_terminal_text(&r.model),
+        w.saturating_sub(ep_badge.len() + 3).max(8),
+    );
+    let bar_w = w.saturating_sub(24).clamp(8, 28);
+    let filled = ((m.token_share * bar_w as f64).round() as usize).min(bar_w);
+    let share_bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
+
+    let row_kv = |label: &'static str, val: String, val_col: Color| -> Line<'static> {
+        Line::from(vec![
+            Span::styled(format!("  {label:<12} "), Style::default().fg(c_muted())),
+            Span::styled(val, Style::default().fg(val_col)),
+        ])
+    };
+
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                model_title,
+                Style::default()
+                    .fg(c_surface_fg())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                ep_badge,
+                Style::default()
+                    .fg(c_badge_fg())
+                    .bg(ep_col)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(Span::styled(
+            format!(" {}", "─".repeat(w.max(1))),
+            Style::default().fg(c_border_subtle()),
+        )),
+    ];
+
+    if !r.provider.is_empty() {
+        lines.push(row_kv(
+            "Endpoint",
+            sanitize_terminal_text(&r.provider),
+            c_surface_fg(),
+        ));
+    }
+    lines.push(Line::from(vec![
+        Span::styled(format!("  {:<12} ", "Share"), Style::default().fg(c_muted())),
+        Span::styled(share_bar, Style::default().fg(ep_col)),
+        Span::styled(
+            format!("  {:.1}%", m.token_share * 100.0),
+            Style::default().fg(c_surface_fg()),
+        ),
+    ]));
+    lines.push(row_kv(
+        "Total",
+        fmt_tokens_detailed(r.total_tokens()),
+        c_surface_fg(),
+    ));
+    lines.push(row_kv(
+        "  Prompt",
+        format!(
+            "{}  (uncached {})",
+            fmt_tokens_detailed(r.prompt_tokens),
+            fmt_tokens(r.uncached_prompt_tokens())
+        ),
+        c_surface_fg(),
+    ));
+    if r.cached_tokens > 0 || r.cache_write_tokens > 0 {
+        let hit_note = r
+            .cache_hit_ratio()
+            .map(|ratio| format!(" · {:.0}% hit", ratio * 100.0))
+            .unwrap_or_default();
+        lines.push(row_kv(
+            "  Cached",
+            format!(
+                "{} read · {} write{hit_note}",
+                fmt_tokens(r.cached_tokens),
+                fmt_tokens(r.cache_write_tokens)
+            ),
+            c_ok(),
+        ));
+    }
+    lines.push(row_kv(
+        "  Output",
+        fmt_tokens_detailed(r.completion_tokens),
+        c_surface_fg(),
+    ));
+    lines.push(row_kv(
+        "Activity",
+        format!(
+            "{} session{} · {} turn{} · {} step{} · {} tool{}",
+            r.sessions,
+            if r.sessions == 1 { "" } else { "s" },
+            r.turns,
+            if r.turns == 1 { "" } else { "s" },
+            r.steps,
+            if r.steps == 1 { "" } else { "s" },
+            r.tool_calls,
+            if r.tool_calls == 1 { "" } else { "s" },
+        ),
+        c_surface_fg(),
+    ));
+    if let Some(tps) = r.avg_tokens_per_sec() {
+        let secs = r.llm_ms as f64 / 1_000.0;
+        lines.push(row_kv(
+            "Throughput",
+            format!("{tps:.1} tok/s  ({secs:.1}s LLM time)"),
+            c_accent_alt(),
+        ));
+    }
+    if r.last_used_at > 0 {
+        let last = entropy::format_unix_utc(r.last_used_at)
+            .replace('T', " ")
+            .replace('Z', " UTC");
+        lines.push(row_kv("Last used", last, c_muted()));
+    }
+
+    lines.push(Line::default());
+    let src_badge = match m.pricing_source {
+        entropy::PricingSource::Custom => ("custom", c_accent_alt()),
+        entropy::PricingSource::BuiltInApi => ("built-in API", c_accent()),
+        entropy::PricingSource::Unpriced => {
+            if r.is_local {
+                ("local · optional", c_muted())
+            } else {
+                ("unpriced", c_muted())
+            }
+        }
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            "  Cost & Pricing  ",
+            Style::default()
+                .fg(c_accent())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("[{}]", src_badge.0), Style::default().fg(src_badge.1)),
+    ]));
+    if let Some(pricing) = m.pricing {
+        lines.push(row_kv(
+            "  Rate / 1M",
+            format!(
+                "{} in / {} out",
+                format_rate_per_mtok(pricing.input_per_mtok),
+                format_rate_per_mtok(pricing.output_per_mtok),
+            ),
+            c_surface_fg(),
+        ));
+        if (pricing.cache_read_per_mtok - pricing.input_per_mtok).abs() > 1e-6
+            || (pricing.cache_write_per_mtok - pricing.input_per_mtok).abs() > 1e-6
+        {
+            lines.push(row_kv(
+                "  Cache / 1M",
+                format!(
+                    "{} read / {} write",
+                    format_rate_per_mtok(pricing.cache_read_per_mtok),
+                    format_rate_per_mtok(pricing.cache_write_per_mtok),
+                ),
+                c_muted(),
+            ));
+        }
+        if let Some(usd) = m.estimated_cost_usd {
+            lines.push(row_kv(
+                "  Est. cost",
+                entropy::format_usd(usd),
+                c_ok(),
+            ));
+        }
+        lines.push(Line::from(Span::styled(
+            "  Press [c] to edit or clear custom $/1M rate.",
+            Style::default().fg(c_muted()),
+        )));
+    } else if r.is_local {
+        lines.push(row_kv("  Est. cost", "$0.00 (local)".into(), c_muted()));
+        lines.push(Line::from(Span::styled(
+            "  Press [c] to add optional $/1M cost (e.g. power / hardware).",
+            Style::default().fg(c_muted()),
+        )));
+    } else {
+        lines.push(row_kv(
+            "  Est. cost",
+            "— (unknown model rate)".into(),
+            c_muted(),
+        ));
+        lines.push(Line::from(Span::styled(
+            "  Press [c] to set a custom $/1M token rate.",
+            Style::default().fg(c_muted()),
+        )));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }),
+        detail_chunks[0],
+    );
+
+    if let Some(prompt) = cost_prompt
+        && detail_chunks[1].height >= 3
+    {
+        let label = if prompt.is_local {
+            " Custom local rate ($/1M tok) "
+        } else {
+            " Custom rate override ($/1M tok) "
+        };
+        let prompt_block = Block::default()
+            .title(Span::styled(
+                label,
+                Style::default()
+                    .fg(c_accent_alt())
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(c_accent_alt()))
+            .style(surface_style());
+        let prompt_inner = prompt_block.inner(detail_chunks[1]);
+        frame.render_widget(prompt_block, detail_chunks[1]);
+
+        let mut p_lines = vec![Line::from(vec![
+            Span::styled(" $ ", Style::default().fg(c_accent())),
+            Span::styled(
+                prompt.input.as_str(),
+                Style::default()
+                    .fg(c_surface_fg())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("▏", Style::default().fg(c_accent())),
+        ])];
+        if let Some(err) = &prompt.error {
+            p_lines.push(Line::from(Span::styled(
+                format!(" {err}"),
+                Style::default().fg(c_err()),
+            )));
+        } else {
+            p_lines.push(Line::from(Span::styled(
+                " e.g. `0.05` (flat) or `0.05 / 0.20` (in / out); empty clears",
+                Style::default().fg(c_muted()),
+            )));
+        }
+        frame.render_widget(Paragraph::new(p_lines), prompt_inner);
+    }
+}
+
+pub(super) fn draw_entropy_overlay(
+    frame: &mut Frame,
+    popup: Rect,
+    anim_tick: usize,
+    remaining: Option<usize>,
+    fullscreen: bool,
+    paused: bool,
+) {
+    let has_color = c_accent() != Color::Reset;
+    let is_paused = paused || remaining == Some(0);
+    let cycle_t = (anim_tick % super::super::entropy_3d::LOOP_TICKS) as f32
+        / (super::super::entropy_3d::LOOP_TICKS as f32);
+    let phase = super::super::entropy_3d::EntropyPhase::from_unit(cycle_t);
+    let (phase_glyph, phase_col) = match phase {
+        super::super::entropy_3d::EntropyPhase::OrderPulse => ("◆", c_accent()),
+        super::super::entropy_3d::EntropyPhase::Dispersion => ("✧", c_accent_alt()),
+        super::super::entropy_3d::EntropyPhase::GravityWave => ("◎", c_branch()),
+        super::super::entropy_3d::EntropyPhase::Reformation => ("✦", c_ok()),
+    };
+
+    if fullscreen {
+        let stage_cols = (popup.width as usize).max(1);
+        let stage_rows = (popup.height.saturating_sub(1) as usize).max(1);
+        let braille_rows = super::super::entropy_3d::render_entropy_3d_rows_hires(
+            anim_tick,
+            stage_cols,
+            stage_rows,
+            has_color,
+        );
+        let mut lines: Vec<Line<'static>> = Vec::with_capacity(popup.height as usize);
+        for row in braille_rows {
+            lines.push(Line::from(row));
+        }
+        if popup.height >= 2 {
+            let mut hud = vec![
+                Span::styled(
+                    " ❖ ENTROPY ",
+                    Style::default()
+                        .fg(c_accent())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("· ", Style::default().fg(c_border_subtle())),
+                Span::styled(format!("{phase_glyph} "), Style::default().fg(phase_col)),
+                Span::styled(
+                    phase.label(),
+                    Style::default().fg(blend_color(c_muted(), phase_col, 0.55)),
+                ),
+            ];
+            if is_paused {
+                hud.push(Span::styled(" · paused", Style::default().fg(c_warn())));
+            }
+            hud.push(Span::styled(
+                if is_paused {
+                    "   Space resume · r restart · f compact · Esc exit"
+                } else {
+                    "   Space pause · r restart · f compact · Esc exit"
+                },
+                Style::default().fg(c_muted()),
+            ));
+            lines.push(Line::from(hud).centered());
+        }
+        frame.render_widget(Paragraph::new(lines), popup);
+        return;
+    }
+
+    let inner_w = popup.width.saturating_sub(2) as usize;
+    let inner_h = popup.height.saturating_sub(2) as usize;
+    let stage_cols = inner_w.saturating_sub(4).clamp(10, 26);
+    let stage_rows = inner_h.saturating_sub(3).clamp(4, 7);
+
+    let braille_rows =
+        super::super::entropy_3d::render_entropy_3d_rows(anim_tick, stage_cols, stage_rows, has_color);
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(stage_rows + 3);
+    lines.push(Line::default());
+    let left_pad = inner_w.saturating_sub(stage_cols) / 2;
+    for row in braille_rows {
+        let mut spans = Vec::with_capacity(row.len() + 1);
+        if left_pad > 0 {
+            spans.push(Span::raw(" ".repeat(left_pad)));
+        }
+        spans.extend(row);
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::default());
+    let mut caption = vec![
+        Span::styled(format!("{phase_glyph} "), Style::default().fg(phase_col)),
+        Span::styled(
+            phase.label(),
+            Style::default().fg(blend_color(c_muted(), phase_col, 0.55)),
+        ),
+    ];
+    if is_paused {
+        caption.push(Span::styled("  · paused", Style::default().fg(c_muted())));
+    }
+    lines.push(Line::from(caption).centered());
+
+    let block = Block::default()
+        .title(Span::styled(
+            " ❖ Entropy ",
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            " f fullscreen · r replay · Esc close ",
+            Style::default().fg(c_muted()),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_border_focus()))
+        .style(surface_style());
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+pub(super) fn draw_copy_overlay(
+    frame: &mut Frame,
+    popup: Rect,
+    state: &AppState,
+    items: &[CopyItem],
+    tab: CopyFilterTab,
+    filter: &str,
+    selected: usize,
+) {
+    let mut cache = state.copy_filter_cache.borrow_mut();
+    let match_indices = cache.ensure(items, tab, filter);
+    let matches: Vec<&CopyItem> = match_indices.iter().map(|&idx| &items[idx]).collect();
+    drop(cache);
+    let title_pos = if matches.is_empty() {
+        format!(" Copy · {} ", tab.label())
+    } else {
+        format!(
+            " Copy · {} ({}/{}) ",
+            tab.label(),
+            selected.min(matches.len() - 1) + 1,
+            matches.len()
+        )
+    };
+    let block = Block::default()
+        .title(Span::styled(
+            title_pos,
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            " Enter copy · Tab switch view · ↑↓ pick · type to filter · Esc close ",
+            Style::default().fg(c_muted()),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_border_focus()))
+        .style(surface_style());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.height < 4 || inner.width < 12 {
+        return;
+    }
+
+    let show_preview = inner.height >= 10 && !matches.is_empty();
+    let preview_h = if show_preview {
+        ((inner.height as usize) / 3).clamp(4, 9) as u16
+    } else {
+        0
+    };
+    let divider_h = if show_preview { 1 } else { 0 };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),         // Category tabs
+            Constraint::Length(1),         // Filter bar
+            Constraint::Min(2),            // Matching item list
+            Constraint::Length(divider_h), // Preview header
+            Constraint::Length(preview_h), // Live preview
+        ])
+        .split(inner);
+
+    // 1. Category tab bar with single-pass live counts.
+    let mut tab_counts = [0usize; CopyFilterTab::ALL_TABS.len()];
+    for item in items {
+        for (idx, t) in CopyFilterTab::ALL_TABS.iter().enumerate() {
+            if t.matches(item.kind) {
+                tab_counts[idx] += 1;
+            }
+        }
+    }
+    let mut tab_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut tab_total = 0usize;
+    for (idx, t) in CopyFilterTab::ALL_TABS.iter().enumerate() {
+        if idx > 0 {
+            tab_spans.push(Span::raw("  "));
+        }
+        let count = tab_counts[idx];
+        let label = format!(" {} ({count}) ", t.label());
+        if *t == tab {
+            tab_total = count;
+            let st = if c_accent() == Color::Reset {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(c_badge_fg())
+                    .bg(c_accent())
+                    .add_modifier(Modifier::BOLD)
+            };
+            tab_spans.push(Span::styled(label, st));
+        } else {
+            tab_spans.push(Span::styled(label, Style::default().fg(c_muted())));
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(tab_spans)), chunks[0]);
+
+    // 2. Filter bar.
+    draw_filter_bar(frame, chunks[1], filter, tab_total, matches.len());
+
+    // 3. List of matching items.
+    if matches.is_empty() {
+        let msg = if tab_total == 0 {
+            format!(
+                "No {} items in this session yet. Press Tab to switch view.",
+                tab.label().to_ascii_lowercase()
+            )
+        } else {
+            "No items match the current filter.".to_string()
+        };
+        frame.render_widget(
+            Paragraph::new(format!("  {msg}")).style(Style::default().fg(c_muted())),
+            chunks[2],
+        );
+        return;
+    }
+
+    let sel_idx = selected.min(matches.len() - 1);
+    let inner_w = chunks[2].width.saturating_sub(2) as usize;
+    let (win_start, win_end) =
+        super::super::centered_scroll_window(matches.len(), sel_idx, chunks[2].height as usize);
+    let list_items: Vec<ListItem> = matches[win_start..win_end]
+        .iter()
+        .enumerate()
+        .map(|(off, item)| {
+            let num_tag = format!("#{:<2} ", win_start + off + 1);
+            let badge_color = match item.kind {
+                CopyItemKind::BashSnippet => c_ok(),
+                CopyItemKind::BashCommand => c_accent(),
+                CopyItemKind::BashOutput => c_warn(),
+                CopyItemKind::CodeBlock => c_accent_alt(),
+                CopyItemKind::Response => c_branch(),
+            };
+            let badge_text = format!("[{}]", sanitize_terminal_text(&item.badge));
+            let meta = if item.line_count > 1 {
+                format!("  {}L", item.line_count)
+            } else {
+                let cc = if item.content.is_ascii() {
+                    item.content.len()
+                } else {
+                    item.content.chars().count()
+                };
+                format!("  {cc}c")
+            };
+            let overhead = num_tag.width() + badge_text.width() + 2 + meta.width();
+            let sum_budget = inner_w.saturating_sub(overhead).max(10);
+            let shown = truncate_display(&item.summary, sum_budget);
+            let pad = inner_w
+                .saturating_sub(num_tag.width() + badge_text.width() + 1 + shown.width() + meta.width());
+            ListItem::new(Line::from(vec![
+                Span::styled(num_tag, Style::default().fg(c_muted())),
+                Span::styled(
+                    badge_text,
+                    Style::default()
+                        .fg(badge_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                Span::styled(shown, Style::default().fg(c_surface_fg())),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(meta, Style::default().fg(c_muted())),
+            ]))
+        })
+        .collect();
+    let list = List::new(list_items)
+        .highlight_style(list_highlight_style())
+        .highlight_symbol("▸ ");
+    let mut list_state = ListState::default();
+    list_state.select(Some(sel_idx.saturating_sub(win_start)));
+    frame.render_stateful_widget(list, chunks[2], &mut list_state);
+
+    // 4 & 5. Live preview pane for the selected item.
+    if show_preview {
+        let item = matches[sel_idx];
+        let char_count = if item.content.is_ascii() {
+            item.content.len()
+        } else {
+            item.content.chars().count()
+        };
+        let header_detail = match &item.context {
+            Some(ctx) => format!(
+                " Preview: $ {} ({}L · {}c) ",
+                truncate_inline(ctx, (chunks[3].width as usize).saturating_sub(32).max(12)),
+                item.line_count,
+                char_count
+            ),
+            None => format!(
+                " Preview ({} · {}L · {}c) ",
+                sanitize_terminal_text(&item.badge),
+                item.line_count,
+                char_count
+            ),
+        };
+        let rule_len = (chunks[3].width as usize).saturating_sub(header_detail.width() + 3);
+        let divider = Line::from(vec![
+            Span::styled(" ──", Style::default().fg(c_border_subtle())),
+            Span::styled(header_detail, Style::default().fg(c_muted())),
+            Span::styled("─".repeat(rule_len), Style::default().fg(c_border_subtle())),
+        ]);
+        frame.render_widget(Paragraph::new(divider), chunks[3]);
+
+        let max_lines = chunks[4].height as usize;
+        let max_cols = chunks[4].width.saturating_sub(2) as usize;
+        let lang = match item.kind {
+            CopyItemKind::BashSnippet | CopyItemKind::BashCommand => crate::highlight::Lang::Shell,
+            CopyItemKind::CodeBlock => crate::highlight::detect_lang(&item.badge),
+            CopyItemKind::BashOutput | CopyItemKind::Response => crate::highlight::Lang::Generic,
+        };
+        let is_code = matches!(
+            item.kind,
+            CopyItemKind::BashSnippet | CopyItemKind::BashCommand | CopyItemKind::CodeBlock
+        );
+        let bg = if is_code && c_code_bg() != Color::Reset {
+            c_code_bg()
+        } else {
+            c_surface_bg()
+        };
+        let mut in_block_comment = false;
+        let mut preview_raw: Vec<&str> = Vec::with_capacity(max_lines + 1);
+        for raw in item.content.lines().take(max_lines + 1) {
+            preview_raw.push(raw);
+        }
+        let overflow = preview_raw.len() > max_lines;
+        let take_n = if overflow {
+            max_lines.saturating_sub(1)
+        } else {
+            preview_raw.len()
+        };
+        let mut preview_lines: Vec<Line<'static>> = Vec::with_capacity(max_lines);
+        for raw in preview_raw.iter().take(take_n) {
+            let clean = truncate_display(raw, max_cols.max(8));
+            let mut spans = vec![Span::styled(" ", Style::default().bg(bg))];
+            if is_code {
+                for mut sp in crate::highlight::highlight_line_stateful(lang, &clean, &mut in_block_comment) {
+                    sp.style = sp.style.bg(bg);
+                    spans.push(sp);
+                }
+            } else {
+                spans.push(Span::styled(clean, Style::default().fg(c_surface_fg()).bg(bg)));
+            }
+            preview_lines.push(Line::from(spans));
+        }
+        if overflow {
+            let rem = item.line_count.saturating_sub(take_n).max(1);
+            preview_lines.push(Line::from(Span::styled(
+                format!(" … +{rem} more line{}", if rem == 1 { "" } else { "s" }),
+                Style::default().fg(c_muted()).bg(bg),
+            )));
+        }
+        frame.render_widget(
+            Paragraph::new(preview_lines).style(Style::default().bg(bg)),
+            chunks[4],
+        );
+    }
+}
+
+pub(super) fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scroll: usize) {
+    let block = Block::default()
+        .title(Span::styled(
+            " Keyboard Shortcuts ",
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            " ↑↓ scroll · /help commands · Esc or ? close ",
+            Style::default().fg(c_muted()),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_border_focus()))
+        .style(surface_style());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let subagents_desc = format!("Inspect, cycle ({ALT_ARROWS_COMPACT}), cancel, or review/apply worktree patches");
+    let provider_keys = format!("{ALT_P_LABEL} / F2");
+    let model_keys = format!("{ALT_M_LABEL} / F3");
+    let raw_keys = format!("{ALT_R_LABEL} / F4");
+    let copy_keys = format!("{ALT_C_LABEL} / F5");
+    let sections: &[(&str, &[(&str, &str)])] = &[
+        (
+            "Frequent & Modes",
+            &[
+                ("Shift+Tab", "Toggle Plan (read-only) ↔ Build mode"),
+                (provider_keys.as_str(), "Switch local server, cloud API provider, or profile"),
+                (model_keys.as_str(), "Filter & switch active model"),
+                ("Ctrl+S", "Open hierarchical sessions tree"),
+                ("? / F1", "Open this keyboard shortcuts viewer (when input empty / anytime)"),
+                ("Remote Mac Opt", "Set `macos_option_shortcuts = true` in config.toml (or use F2–F5)"),
+                ("Ctrl+Q", "Quit Entropy (or double-tap Ctrl+C)"),
+            ],
+        ),
+        (
+            "During a Turn",
+            &[
+                ("Enter", "Send prompt · mid-turn steer while busy · queue while connecting"),
+                (ALT_ENTER_LABEL, "Queue follow-up message (runs after current turn completes)"),
+                ("Esc / Ctrl+C", "Stop turn (restores prompt to edit if no edits yet) · cancel queued"),
+                ("y / p / P / v", "Allow · session prefix · save prefix · view full command/diff"),
+                ("a / n / f / ?", "Auto-allow session · deny · deny with feedback · explain bash cmd"),
+                ("Ctrl+A", subagents_desc.as_str()),
+                ("Ctrl+B / F6", "Expand ongoing & recent bash commands (full command + live output)"),
+                ("F7", "Collapse / restore docked right-hand Sub-agents & Commands sidebars"),
+            ],
+        ),
+        (
+            "Transcript & History",
+            &[
+                ("Ctrl+F", "Search inside current transcript (Enter / Shift+Enter to jump)"),
+                ("Ctrl+R", "Reverse search prompt history"),
+                ("Esc × 2", "Rewind or fork from any prior user turn (restores checkpoints)"),
+                ("Ctrl+T", "Collapse / expand model reasoning blocks"),
+                ("Ctrl+E", "Toggle compact vs. full tool output (when composer empty; else line end)"),
+                ("Ctrl+O", "Copy last assistant response to clipboard (OSC 52 + OS)"),
+                ("Alt+V / F8", "Vim transcript copy mode (hjkl · {/} user msgs · v/V · y yank)"),
+                ("Ctrl/Cmd+Click", "Open URL or workspace file:line directly from transcript"),
+                (copy_keys.as_str(), "Open /copy picker for latest bash commands, outputs & code blocks"),
+                ("Mouse drag", "Select & copy transcript text directly (2× word · 3× full line)"),
+                (raw_keys.as_str(), "Toggle borderless raw native scrollback for text selection"),
+                ("Ctrl+↑ / Alt+↑", "Jump to previous / next user message (also Shift/Alt+PgUp/PgDn)"),
+                ("PgUp / PgDn", "Scroll transcript (also Shift+↑/↓, Ctrl+U/D, mouse wheel, Home/End)"),
+            ],
+        ),
+        (
+            "Composer & Quick Prefixes",
+            &[
+                ("Shift+Enter / ^J", "Insert newline (or trailing `\\` + Enter; Up/Down moves rows then history)"),
+                ("Alt+Up / Alt+S", "Pop queued · stash/pop draft (/stash)"),
+                (ALT_ARROWS_LABEL, "Jump backward / forward by word (also Ctrl+← / Ctrl+→)"),
+                ("Ctrl+W / Alt+D", "Delete previous / next word (also Ctrl+Backspace, Ctrl+K, Ctrl+U)"),
+                ("Ctrl+Z / Ctrl+Y", "Undo / redo composer edits (recovers accidental Esc clear + pastes)"),
+                ("Ctrl+V", "Paste image directly from OS clipboard (also drag-and-drop path)"),
+                ("Ctrl+G", "Edit current draft in external $VISUAL / $EDITOR"),
+                ("/ · @ · !", "Slash autocomplete · @file / @file#start-end · !local shell"),
+            ],
+        ),
+    ];
+
+    let desc_w = inner.width.saturating_sub(23).max(16) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (idx, (heading, entries)) in sections.iter().enumerate() {
+        if idx > 0 {
+            lines.push(Line::default());
+        }
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                (*heading).to_string(),
+                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        for &(keys, desc) in *entries {
+            let key_chip = format!(" {keys:<15} ");
+            let wrapped = wrap_plain(desc, desc_w);
+            for (w_idx, part) in wrapped.into_iter().enumerate() {
+                if w_idx == 0 {
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(
+                            key_chip.clone(),
+                            Style::default()
+                                .fg(c_accent_alt())
+                                .bg(c_key_bg())
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw("  "),
+                        Span::styled(part, Style::default().fg(c_surface_fg())),
+                    ]));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::raw(" ".repeat(21)),
+                        Span::styled(part, Style::default().fg(c_surface_fg())),
+                    ]));
+                }
+            }
+        }
+    }
+
+    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    state.overlay_max_scroll.set(max_scroll);
+    let scroll_top = scroll.min(max_scroll);
+    let visible_end = (scroll_top + inner.height as usize).min(lines.len());
+    let visible: Vec<Line<'static>> = lines.into_iter().skip(scroll_top).take(visible_end - scroll_top).collect();
+    frame.render_widget(Paragraph::new(visible), inner);
+    if max_scroll > 0 && inner.width > 2 {
+        let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .thumb_symbol("┃")
+            .thumb_style(Style::default().fg(c_border_subtle()));
+        frame.render_stateful_widget(scrollbar, inner, &mut sb_state);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_diff_overlay(
+    frame: &mut Frame,
+    popup: Rect,
+    state: &AppState,
+    overlay_id: u64,
+    title: &str,
+    diff_lines: &[String],
+    scroll: usize,
+    is_split: bool,
+    split_available: bool,
+) {
+    let layout_part = if !split_available {
+        ""
+    } else if is_split {
+        " · s modal"
+    } else {
+        " · s split"
+    };
+    let block = Block::default()
+        .title(Span::styled(
+            format!(" {} ", sanitize_terminal_text(title)),
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            format!(" ↑↓/j/k/PgUp/PgDn scroll · g/G top/end{layout_part} · c copy · Esc/q close "),
+            Style::default().fg(c_muted()),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_accent()))
+        .style(surface_style());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let width = inner.width.saturating_sub(2).max(16) as usize;
+    let theme_gen = super::super::theme_generation();
+
+    let mut diff_cache = state.diff_cache.borrow_mut();
+    if diff_cache.overlay_id != overlay_id
+        || diff_cache.width != width
+        || diff_cache.theme_gen != theme_gen
+    {
+        let mut wrapped_rendered: Vec<Line<'static>> = Vec::with_capacity(diff_lines.len());
+        let style_hdr = Style::default().fg(c_accent()).add_modifier(Modifier::BOLD);
+        let style_meta = Style::default().fg(c_accent_alt());
+        let style_hunk = Style::default().fg(c_accent());
+        let style_add = Style::default().fg(c_ok()).bg(c_diff_add_bg());
+        let style_del = Style::default().fg(c_err()).bg(c_diff_del_bg());
+        let style_plain = Style::default().fg(c_surface_fg());
+        for raw in diff_lines {
+            let style = if raw.starts_with("diff --git") {
+                style_hdr
+            } else if raw.starts_with("+++") || raw.starts_with("---") {
+                style_meta
+            } else if raw.starts_with("@@") {
+                style_hunk
+            } else if raw.starts_with('+') {
+                style_add
+            } else if raw.starts_with('-') {
+                style_del
+            } else {
+                style_plain
+            };
+            let sanitized = sanitize_terminal_text_cow(raw);
+            for text in wrap_with_continuation_prefix(&sanitized, width, "↳ ") {
+                let clipped = truncate_display(&text, width);
+                let mut spans = vec![Span::styled(clipped.clone(), style)];
+                if style.bg.is_some() {
+                    let w = clipped.width();
+                    if w < width {
+                        spans.push(Span::styled(" ".repeat(width - w), style));
+                    }
+                }
+                wrapped_rendered.push(Line::from(spans));
+            }
+        }
+        diff_cache.overlay_id = overlay_id;
+        diff_cache.width = width;
+        diff_cache.theme_gen = theme_gen;
+        diff_cache.rendered = wrapped_rendered;
+    }
+
+    let total_wrapped = diff_cache.rendered.len();
+    let max_scroll = total_wrapped.saturating_sub(inner.height as usize);
+    state.overlay_max_scroll.set(max_scroll);
+    let scroll_top = scroll.min(max_scroll);
+    let visible_end = (scroll_top + inner.height as usize).min(total_wrapped);
+    let rendered: Vec<Line<'static>> = diff_cache.rendered[scroll_top..visible_end].to_vec();
+    drop(diff_cache);
+    let text_area = if max_scroll > 0 && inner.width > 2 {
+        Rect {
+            width: inner.width - 1,
+            ..inner
+        }
+    } else {
+        inner
+    };
+
+    frame.render_widget(Paragraph::new(rendered), text_area);
+    if max_scroll > 0 && inner.width > 2 {
+        let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .thumb_symbol("┃")
+            .thumb_style(Style::default().fg(c_border_subtle()));
+        frame.render_stateful_widget(scrollbar, inner, &mut sb_state);
+    }
+}
+
+pub(super) fn draw_provider_api_key_prompt(
+    frame: &mut Frame,
+    popup: Rect,
+    prompt: &crate::state::ProviderApiKeyPrompt,
+) {
+    let clean_label = sanitize_terminal_text(&prompt.option.label);
+    let title = format!(" API Key · {clean_label} ");
+    let block = Block::default()
+        .title(Span::styled(
+            truncate_display(&title, popup.width.saturating_sub(2) as usize),
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            truncate_display(
+                " Enter connect · Tab toggle save · Ctrl+R show/hide · Esc back ",
+                popup.width.saturating_sub(2) as usize,
+            ),
+            Style::default().fg(c_muted()),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_border_focus()))
+        .style(surface_style());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let inner_w = inner.width.saturating_sub(2).max(16) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::default());
+    let clean_detail = sanitize_terminal_text(&prompt.option.detail);
+    lines.push(Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            clean_label,
+            Style::default()
+                .fg(c_surface_fg())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "  ·  {}",
+                truncate_display(&clean_detail, inner_w.saturating_sub(14).max(12))
+            ),
+            Style::default().fg(c_muted()),
+        ),
+    ]));
+    let env_hint = match prompt.env_var.as_deref() {
+        Some(env) => {
+            let clean_env = sanitize_terminal_text(env);
+            format!(" Paste your API key below (or export `{clean_env}` in your shell):")
+        }
+        None => " Paste your API key below:".to_string(),
+    };
+    lines.push(Line::from(Span::styled(
+        env_hint,
+        Style::default().fg(c_muted()),
+    )));
+    lines.push(Line::default());
+
+    let field_budget = inner_w.saturating_sub(6).max(12);
+    let display_input = if prompt.input.is_empty() {
+        None
+    } else if prompt.reveal {
+        let clean = sanitize_terminal_text(&prompt.input);
+        if clean.width() > field_budget {
+            let tail_budget = field_budget.saturating_sub(1);
+            let mut rev_graphemes = Vec::new();
+            let mut w = 0usize;
+            for g in unicode_segmentation::UnicodeSegmentation::graphemes(clean.as_str(), true).rev()
+            {
+                let gw = unicode_width::UnicodeWidthStr::width(g);
+                if w + gw > tail_budget {
+                    break;
+                }
+                w += gw;
+                rev_graphemes.push(g);
+            }
+            rev_graphemes.reverse();
+            let tail: String = rev_graphemes.into_iter().collect();
+            Some(format!("…{tail}"))
+        } else {
+            Some(clean)
+        }
+    } else {
+        let count = prompt.input.chars().count().min(field_budget);
+        Some("•".repeat(count))
+    };
+    let field_line = match display_input {
+        Some(shown) => {
+            let pad = field_budget.saturating_sub(shown.width());
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    " › ",
+                    Style::default().fg(c_accent()).bg(c_user_bg()),
+                ),
+                Span::styled(
+                    shown,
+                    Style::default()
+                        .fg(c_user_fg())
+                        .bg(c_user_bg())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("▏", Style::default().fg(c_accent()).bg(c_user_bg())),
+                Span::styled(" ".repeat(pad), Style::default().bg(c_user_bg())),
+            ])
+        }
+        None => {
+            let placeholder = truncate_display("Paste or type API key…", field_budget);
+            let pad = field_budget.saturating_sub(placeholder.width());
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    " › ",
+                    Style::default().fg(c_accent()).bg(c_user_bg()),
+                ),
+                Span::styled("▏", Style::default().fg(c_accent()).bg(c_user_bg())),
+                Span::styled(placeholder, Style::default().fg(c_muted()).bg(c_user_bg())),
+                Span::styled(" ".repeat(pad), Style::default().bg(c_user_bg())),
+            ])
+        }
+    };
+    lines.push(field_line);
+    lines.push(Line::default());
+
+    let (checkbox, save_label, save_color) = if prompt.save_to_global {
+        (
+            "[x]",
+            " Save key to ~/.config/entropy/config.toml (0600)",
+            c_ok(),
+        )
+    } else {
+        (
+            "[ ]",
+            " Use for this session only (press Tab to save in ~/.config/entropy/config.toml)",
+            c_muted(),
+        )
+    };
+    lines.push(Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            checkbox,
+            Style::default()
+                .fg(if prompt.save_to_global { c_ok() } else { c_accent() })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(save_label, Style::default().fg(save_color)),
+    ]));
+
+    if let Some(err) = prompt.error.as_deref() {
+        lines.push(Line::default());
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                sanitize_terminal_text(err),
+                Style::default().fg(c_err()).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .style(surface_style()),
+        inner,
+    );
+}
+
+pub(super) fn draw_skill_detail_overlay(
+    frame: &mut Frame,
+    popup: Rect,
+    state: &AppState,
+    items: &[entropy::Skill],
+    selected: usize,
+    scroll: usize,
+) {
+    let idx = selected.min(items.len().saturating_sub(1));
+    let Some(skill) = items.get(idx) else {
+        return;
+    };
+    let clean_name = sanitize_terminal_text(&skill.name);
+    let sibling_tag = if items.len() > 1 {
+        format!(" ({}/{})", idx + 1, items.len())
+    } else {
+        String::new()
+    };
+    let title = format!(" Skill · /{clean_name}{sibling_tag} ");
+    let nav_hint = if items.len() > 1 {
+        " ↑↓/PgUp/PgDn scroll · [ ] prev/next · Enter insert `/skill` · ←/Esc back "
+    } else {
+        " ↑↓/PgUp/PgDn scroll · Enter insert `/skill` · ←/Esc back "
+    };
+    let block = Block::default()
+        .title(Span::styled(
+            truncate_display(&title, popup.width.saturating_sub(2) as usize),
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            truncate_display(nav_hint, popup.width.saturating_sub(2) as usize),
+            Style::default().fg(c_muted()),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_border_focus()))
+        .style(surface_style());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let text_width = inner.width.saturating_sub(1).max(16) as usize;
+    let theme_gen = super::super::theme_generation();
+    {
+        let mut cache = state.skill_detail_cache.borrow_mut();
+        let hit = cache.valid
+            && cache.skill_path == skill.path
+            && cache.instructions_len == skill.instructions.len()
+            && cache.width == text_width
+            && cache.theme_gen == theme_gen;
+        if !hit {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            let display_path = sanitize_terminal_text(&skill.path.display().to_string());
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("/{clean_name}"),
+                    Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    format!("[{}]", skill.scope.label()),
+                    Style::default().fg(c_accent_alt()),
+                ),
+            ]));
+            for wrapped_src in wrap_plain(&format!("Source: {display_path}"), text_width) {
+                lines.push(Line::from(Span::styled(
+                    wrapped_src,
+                    Style::default().fg(c_muted()),
+                )));
+            }
+            if !skill.description.trim().is_empty() {
+                let clean_desc = sanitize_terminal_text(&skill.description);
+                for (idx, wrapped_desc) in
+                    wrap_plain(&format!("Summary: {clean_desc}"), text_width)
+                        .into_iter()
+                        .enumerate()
+                {
+                    if idx == 0 {
+                        if let Some(rest) = wrapped_desc.strip_prefix("Summary: ") {
+                            lines.push(Line::from(vec![
+                                Span::styled("Summary: ", Style::default().fg(c_muted())),
+                                Span::styled(
+                                    rest.to_string(),
+                                    Style::default().fg(c_surface_fg()),
+                                ),
+                            ]));
+                        } else {
+                            lines.push(Line::from(Span::styled(
+                                wrapped_desc,
+                                Style::default().fg(c_surface_fg()),
+                            )));
+                        }
+                    } else {
+                        lines.push(Line::from(Span::styled(
+                            wrapped_desc,
+                            Style::default().fg(c_surface_fg()),
+                        )));
+                    }
+                }
+            }
+            lines.push(Line::from(Span::styled(
+                "─".repeat(text_width),
+                Style::default().fg(c_border_subtle()),
+            )));
+            lines.push(Line::default());
+
+            let body_text = sanitize_terminal_multiline(&skill.instructions);
+            if body_text.trim().is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "(This skill has no instruction body.)",
+                    Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
+                )));
+            } else {
+                for row in render_markdown_rows(&body_text, text_width) {
+                    let adapted: Vec<Span<'static>> = row
+                        .into_iter()
+                        .map(|mut sp| {
+                            if sp.style.fg.is_none() || sp.style.fg == Some(Color::Reset) {
+                                sp.style = sp.style.fg(c_surface_fg());
+                            }
+                            sp
+                        })
+                        .collect();
+                    lines.push(Line::from(adapted));
+                }
+            }
+            cache.valid = true;
+            cache.skill_path = skill.path.clone();
+            cache.instructions_len = skill.instructions.len();
+            cache.width = text_width;
+            cache.theme_gen = theme_gen;
+            cache.lines = lines;
+        }
+    }
+
+    let cache = state.skill_detail_cache.borrow();
+    let total = cache.lines.len();
+    let view_h = inner.height as usize;
+    let max_scroll = total.saturating_sub(view_h);
+    state.overlay_max_scroll.set(max_scroll);
+    let clamped_scroll = scroll.min(max_scroll);
+    let text_area = if total > view_h && inner.width > 2 {
+        Rect {
+            width: inner.width.saturating_sub(1),
+            ..inner
+        }
+    } else {
+        inner
+    };
+    let visible: Vec<Line<'static>> = cache
+        .lines
+        .iter()
+        .skip(clamped_scroll)
+        .take(view_h)
+        .cloned()
+        .collect();
+    frame.render_widget(Paragraph::new(visible), text_area);
+    if total > view_h && inner.width > 2 {
+        let mut sb = ScrollbarState::new(max_scroll.saturating_add(1)).position(clamped_scroll);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_symbol("┃")
+                .track_style(Style::default().fg(c_border_subtle()))
+                .thumb_style(Style::default().fg(c_muted())),
+            inner,
+            &mut sb,
+        );
+    }
+}

@@ -2313,6 +2313,50 @@ pub fn build_stream_request(
     )
 }
 
+/// Formats a single canonical OpenAI-style tool definition into the exact JSON object sent to the
+/// model for `wire` (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, or Google
+/// GenAI `functionDeclarations` entry).
+pub fn format_tool_for_wire(wire: WireProtocol, tool: &Value) -> Option<Value> {
+    match wire {
+        WireProtocol::OpenAiCompletions => Some(tool.clone()),
+        WireProtocol::OpenAiResponses => responses::format_responses_tool(tool),
+        WireProtocol::AnthropicMessages => anthropic::format_anthropic_tool(tool),
+        WireProtocol::GoogleGenAi => gemini::format_gemini_tool(tool),
+    }
+}
+
+/// Formats a list of canonical OpenAI-style tool definitions into the exact `tools` array sent in
+/// request bodies for `wire`.
+pub fn format_tools_for_wire(wire: WireProtocol, tools: &[Value]) -> Vec<Value> {
+    match wire {
+        WireProtocol::OpenAiCompletions => tools.to_vec(),
+        WireProtocol::OpenAiResponses => tools
+            .iter()
+            .filter_map(responses::format_responses_tool)
+            .collect(),
+        WireProtocol::AnthropicMessages => {
+            let mut out: Vec<Value> = tools
+                .iter()
+                .filter_map(anthropic::format_anthropic_tool)
+                .collect();
+            if let Some(last) = out.last_mut()
+                && let Some(obj) = last.as_object_mut()
+            {
+                obj.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+            }
+            out
+        }
+        WireProtocol::GoogleGenAi => {
+            let decls: Vec<Value> = tools.iter().filter_map(gemini::format_gemini_tool).collect();
+            if decls.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({ "functionDeclarations": decls })]
+            }
+        }
+    }
+}
+
 /// Builds a streaming request payload for the selected [`WireProtocol`] and [`ReasoningEffort`].
 pub fn build_stream_request_with_effort(
     wire: WireProtocol,

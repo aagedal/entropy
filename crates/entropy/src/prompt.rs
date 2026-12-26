@@ -1093,16 +1093,16 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
         let ts = cfg.toolset.unwrap_or_default();
         let mut caps: Vec<&str> = vec!["batch independent tool calls in parallel"];
         if ts.read {
-            caps.push("read multiple files via `read(paths: [...])`");
+            caps.push(CAP_READ_PROMPT_CLAUSE);
         }
         if cfg.edits && ts.edit {
-            caps.push("apply multiple hunks in one `edit` (`edits` array)");
+            caps.push(CAP_EDIT_PROMPT_CLAUSE);
         }
         if cfg.commands && ts.bash {
-            caps.push("run scripts or edge-case checks via `bash`");
+            caps.push(CAP_BASH_PROMPT_CLAUSE);
         }
         if cfg.subagents && ts.subagent {
-            caps.push("delegate broad read-only surveys to `subagent`");
+            caps.push(CAP_SUBAGENT_PROMPT_CLAUSE);
         }
         if caps.len() >= 2 {
             prompt.push('\n');
@@ -1200,6 +1200,93 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
     out
 }
 
+const CAP_READ_PROMPT_CLAUSE: &str = "read multiple files via `read(paths: [...])`";
+const CAP_EDIT_PROMPT_CLAUSE: &str = "apply multiple hunks in one `edit` (`edits` array)";
+const CAP_BASH_PROMPT_CLAUSE: &str = "run scripts or edge-case checks via `bash`";
+const CAP_SUBAGENT_PROMPT_CLAUSE: &str = "delegate broad read-only surveys to `subagent`";
+const GOAL_TASKS_PROMPT_LINE: &str =
+    "- Break complex work into concrete checklist items with the `tasks` tool and keep statuses accurate.";
+
+/// Returns the exact system-prompt lines/clauses gated by `id` under `cfg` (empty when `id` adds
+/// no dedicated system-prompt guidance). Used by the `/tools` payload inspector so users can see
+/// both the tool JSON schema and any prompt guidance sent to the model.
+pub fn tool_prompt_lines(cfg: &PromptConfig, id: crate::tools::ToolId) -> Vec<String> {
+    use crate::tools::ToolId;
+
+    let effective_minimal = cfg.minimal_context || cfg.toolset.is_some_and(|t| t.is_bash_only());
+    let chat_only = !effective_minimal && cfg.toolset.is_some_and(|t| t.is_empty());
+    let ts = cfg.toolset.unwrap_or_default();
+    let mut lines = Vec::new();
+
+    if chat_only {
+        return lines;
+    }
+
+    if effective_minimal {
+        if id == ToolId::Bash && cfg.commands && ts.bash {
+            let mut hints = String::from("Oversized outputs offload to a temp file path");
+            match (cfg.idle_background_secs, cfg.foreground_background_secs) {
+                (Some(idle), Some(fg)) => hints.push_str(&format!(
+                    "; commands silent >{idle}s or active >{fg}s without `timeout` auto-background"
+                )),
+                (Some(idle), None) => hints.push_str(&format!(
+                    "; commands silent >{idle}s without `timeout` auto-background"
+                )),
+                (None, Some(fg)) => hints.push_str(&format!(
+                    "; commands active >{fg}s without `timeout` auto-background"
+                )),
+                (None, None) => {}
+            }
+            if cfg.resource_meter {
+                hints.push_str("; `[ctx: ...]` reports context/cache/time");
+            }
+            hints.push('.');
+            lines.push(format!(
+                "Use `bash` to inspect, search, edit, and verify files directly. Combine related shell operations when practical, make focused changes, and verify edge cases. {hints}"
+            ));
+        }
+        return lines;
+    }
+
+    match id {
+        ToolId::Read if ts.read => {
+            lines.push(format!("Capability hint: You can {CAP_READ_PROMPT_CLAUSE}."));
+            let has_visible_skills = if cfg.trust_project_prompts {
+                !cfg.skills.is_empty()
+            } else {
+                cfg.skills
+                    .iter()
+                    .any(|s| s.scope != crate::skills::SkillScope::Project)
+            };
+            if has_visible_skills {
+                lines.push(
+                    "Skills index header: Skills (call `read` on a skill's SKILL.md only when the task matches):"
+                        .to_string(),
+                );
+            }
+        }
+        ToolId::Edit if cfg.edits && ts.edit => {
+            lines.push(format!("Capability hint: You can {CAP_EDIT_PROMPT_CLAUSE}."));
+        }
+        ToolId::Bash if cfg.commands && ts.bash => {
+            lines.push(format!("Capability hint: You can {CAP_BASH_PROMPT_CLAUSE}."));
+        }
+        ToolId::Subagent if cfg.subagents && ts.subagent => {
+            lines.push(format!(
+                "Capability hint: You can {CAP_SUBAGENT_PROMPT_CLAUSE}."
+            ));
+        }
+        ToolId::Tasks
+            if ts.tasks && cfg.goal.as_deref().is_some_and(|g| !g.trim().is_empty()) =>
+        {
+            lines.push(GOAL_TASKS_PROMPT_LINE.to_string());
+        }
+        _ => {}
+    }
+
+    lines
+}
+
 /// Builds the lean system prompt for a project.
 pub fn build(cfg: &PromptConfig) -> String {
     build_breakdown(cfg).combined()
@@ -1207,9 +1294,9 @@ pub fn build(cfg: &PromptConfig) -> String {
 
 fn format_goal_section(goal: &str, include_tasks_tool: bool) -> String {
     let tasks_line = if include_tasks_tool {
-        "- Break complex work into concrete checklist items with the `tasks` tool and keep statuses accurate.\n"
+        format!("{GOAL_TASKS_PROMPT_LINE}\n")
     } else {
-        ""
+        String::new()
     };
     let tasks_done_clause = if include_tasks_tool {
         " and all tasks are done"

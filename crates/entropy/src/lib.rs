@@ -158,7 +158,8 @@ pub use prompt::{
     clear_project_memory, distill_project_memory, distill_project_memory_with_masker,
     global_memory_path, load_global_memory,
     load_project_memory, parse_learned_memory_bullets, parse_memory_notes, project_memory_path,
-    remove_project_memory_note_at, save_raw_project_memory, update_project_memory_note_at,
+    remove_project_memory_note_at, save_raw_project_memory, tool_prompt_lines,
+    update_project_memory_note_at,
 };
 pub use sandbox::{
     LandlockPolicy, LinuxSandboxBackend, SandboxMode, SandboxedShellRunner,
@@ -186,10 +187,11 @@ pub use wire::{
     RateLimitSnapshot, RepetitionAbort, RepetitionChannel, RepetitionDetector, RepetitionKind,
     SUBAGENT_CACHE_SLOT, StreamOptions, StreamRepetitionGuard, answer_headroom_tokens,
     apply_cache_hints, cached_local_thinking_levels, clear_endpoint_capability_caches,
-    compute_thinking_budget, find_tool_parameters_schema, http_client, is_context_overflow_error,
-    latest_endpoint_rate_limit, parse_llama_props_thinking_levels, parse_rate_limit_headers,
-    record_endpoint_rate_limit, repair_tool_arguments, repair_tool_arguments_with_schema,
-    stream_chat_with_cache, visible_stream_prefix, warm_prompt_cache,
+    compute_thinking_budget, find_tool_parameters_schema, format_tool_for_wire,
+    format_tools_for_wire, http_client, is_context_overflow_error, latest_endpoint_rate_limit,
+    parse_llama_props_thinking_levels, parse_rate_limit_headers, record_endpoint_rate_limit,
+    repair_tool_arguments, repair_tool_arguments_with_schema, stream_chat_with_cache,
+    visible_stream_prefix, warm_prompt_cache,
 };
 pub use tools::{
     BackgroundProcessManager, BackgroundProcessSnapshot, BoardEntry, BoardToolProvider,

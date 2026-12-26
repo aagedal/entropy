@@ -277,7 +277,7 @@ class ContextBenchTests(unittest.TestCase):
             "crates/entropy/src/engine/mod.rs",
             "crates/entropy/src/subagent/mod.rs",
             "crates/entropy/src/wire/mod.rs",
-            "crates/entropy/src/tools/workspace.rs",
+            "crates/entropy/src/tools/workspace/mod.rs",
             "crates/entropy/src/mcp/mod.rs",
         ):
             self.assertIn(rel, s5_prompt)
@@ -498,7 +498,7 @@ class ContextBenchTests(unittest.TestCase):
             "MAX_STEPS": "crates/entropy/src/engine/mod.rs",
             "MAX_SUBAGENT_STEPS": "crates/entropy/src/subagent/mod.rs",
             "DEFAULT_STREAM_IDLE_TIMEOUT": "crates/entropy/src/wire/mod.rs",
-            "MAX_READ_LINES": "crates/entropy/src/tools/workspace.rs",
+            "MAX_READ_LINES": "crates/entropy/src/tools/workspace/mod.rs",
             "LAZY_MCP_THRESHOLD": "crates/entropy/src/mcp/mod.rs",
         }
         for sym, pat in run_bench.S5_EXPECTED_FACTS:

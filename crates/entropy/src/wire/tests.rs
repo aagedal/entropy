@@ -6388,3 +6388,51 @@ async fn sparse_tool_call_index_eof_without_done_does_not_fail_on_empty_slot_zer
     assert_eq!(reply.calls[0].name, "read");
     let _ = srv.await;
 }
+
+#[test]
+fn format_tool_for_wire_matches_each_protocol_payload() {
+    let canonical = json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "description": "Read a file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
+                },
+                "required": ["path"]
+            }
+        }
+    });
+
+    // OpenAI Chat Completions preserves canonical form verbatim.
+    assert_eq!(
+        format_tool_for_wire(WireProtocol::OpenAiCompletions, &canonical).unwrap(),
+        canonical
+    );
+
+    // OpenAI Responses flattens `function` to top-level fields.
+    let resp = format_tool_for_wire(WireProtocol::OpenAiResponses, &canonical).unwrap();
+    assert_eq!(resp["type"], "function");
+    assert_eq!(resp["name"], "read");
+    assert_eq!(resp["description"], "Read a file.");
+    assert!(resp.get("function").is_none());
+    assert!(resp["parameters"]["properties"]["path"].is_object());
+
+    // Anthropic Messages uses `input_schema` and omits `type: "function"`.
+    let anth = format_tool_for_wire(WireProtocol::AnthropicMessages, &canonical).unwrap();
+    assert_eq!(anth["name"], "read");
+    assert!(anth.get("type").is_none());
+    assert_eq!(anth["input_schema"], canonical["function"]["parameters"]);
+    let anth_list =
+        format_tools_for_wire(WireProtocol::AnthropicMessages, std::slice::from_ref(&canonical));
+    assert_eq!(anth_list[0]["cache_control"], json!({ "type": "ephemeral" }));
+
+    // Google GenAI emits `functionDeclarations` entries with sanitized `parameters`.
+    let gem = format_tool_for_wire(WireProtocol::GoogleGenAi, &canonical).unwrap();
+    assert_eq!(gem["name"], "read");
+    assert_eq!(gem["parameters"]["type"], "object");
+    let gem_list = format_tools_for_wire(WireProtocol::GoogleGenAi, &[canonical]);
+    assert_eq!(gem_list[0]["functionDeclarations"][0]["name"], "read");
+}

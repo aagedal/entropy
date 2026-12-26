@@ -101,7 +101,7 @@ SCENARIOS: dict[str, dict[str, Any]] = {
             "1) `crates/entropy/src/engine/mod.rs` -> `MAX_STEPS`, "
             "2) `crates/entropy/src/subagent/mod.rs` -> `MAX_SUBAGENT_STEPS`, "
             "3) `crates/entropy/src/wire/mod.rs` -> `DEFAULT_STREAM_IDLE_TIMEOUT` (seconds), "
-            "4) `crates/entropy/src/tools/workspace.rs` -> `MAX_READ_LINES`, "
+            "4) `crates/entropy/src/tools/workspace/mod.rs` -> `MAX_READ_LINES`, "
             "5) `crates/entropy/src/mcp/mod.rs` -> `LAZY_MCP_THRESHOLD`. "
             "Output a concise 5-bullet list with exact `CONSTANT = VALUE` pairs."
         ),
