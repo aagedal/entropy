@@ -61,7 +61,7 @@ pub use attachments::{
 };
 pub use chat::{
     Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, DanglingToolCall, ExportFormat,
-    ReconcileReport, SubagentMeta, TaskItem, TaskStatus, format_task_list,
+    ExternalSessionMeta, ReconcileReport, SubagentMeta, TaskItem, TaskStatus, format_task_list,
     interrupted_tool_receipt, project_id_for_path, user_message_title_source,
 };
 pub use checkpoint::{
@@ -139,13 +139,13 @@ pub use mentions::{
     expand_special_at_mentions_with_rules_and_masker, has_special_at_mentions, is_safe_git_ref,
 };
 pub use models::{
-    BUILTIN_PROVIDERS, CacheWarmingMode, ModelInfo, ModelLoadStatus, ModelPricing, ProviderPreset,
-    ReasoningEffort, ReasoningSummary, RequestOverrides, TextVerbosity, WireProtocol,
-    completions_url,
-    default_stream_idle_timeout, endpoint_url, estimate_cost_usd, estimate_model_pricing,
-    fetch_models, find_provider_by_url, find_provider_preset, format_usd, infer_context_window,
-    is_local_url, normalize_base_url, suggest_profile_name_from_url,
-    validate_and_normalize_endpoint_url,
+    BUILTIN_HARNESS_PRESETS, BUILTIN_PROVIDERS, CacheWarmingMode, ExternalHarnessKind,
+    ExternalHarnessPreset, ExternalHarnessSpec, ModelInfo, ModelLoadStatus, ModelPricing,
+    ProviderPreset, ReasoningEffort, ReasoningSummary, RequestOverrides, TextVerbosity,
+    WireProtocol, completions_url, default_stream_idle_timeout, endpoint_url, estimate_cost_usd,
+    estimate_model_pricing, fetch_models, find_binary_on_path, find_harness_preset,
+    find_provider_by_url, find_provider_preset, format_usd, infer_context_window, is_local_url,
+    normalize_base_url, suggest_profile_name_from_url, validate_and_normalize_endpoint_url,
 };
 pub use path_rules::{
     PathBoundaryRules, SUGGESTED_HIDDEN_PATHS, SUGGESTED_WRITE_PROTECTED_PATHS, glob_match_ci,

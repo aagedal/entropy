@@ -1,7 +1,8 @@
 use crate::engine::ModelEndpoint;
 use crate::models::{
-    ReasoningEffort, ReasoningSummary, RequestOverrides, WireProtocol, endpoint_url,
-    find_provider_by_url, find_provider_preset, infer_context_window, normalize_base_url,
+    ExternalHarnessPreset, ReasoningEffort, ReasoningSummary, RequestOverrides, WireProtocol,
+    endpoint_url, find_harness_preset, find_provider_by_url, find_provider_preset,
+    infer_context_window, normalize_base_url,
 };
 
 use super::{EntropyConfig, ProfileConfig, ResolvedEndpointConfig};
@@ -20,6 +21,8 @@ impl EntropyConfig {
         if let Some(prov_name) = cli_provider.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(preset) = find_provider_preset(prov_name) {
                 apply_preset(&mut out, preset);
+            } else if let Some(harness_preset) = find_harness_preset(prov_name) {
+                apply_harness_preset(&mut out, harness_preset);
             } else if let Some(prof) = self.profiles.get(prov_name) {
                 out.profile = Some(prov_name.to_string());
                 apply_profile(&mut out, prof, prov_name);
@@ -51,9 +54,19 @@ impl EntropyConfig {
                 return out;
             }
             // Convenience: if `--profile openrouter` or `profile = "openrouter"` matches a built-in
-            // provider preset, use it and apply top-level refinements when not overridden via CLI.
+            // provider or external harness preset, use it and apply top-level refinements when not overridden via CLI.
             if let Some(preset) = find_provider_preset(name) {
                 apply_preset(&mut out, preset);
+                if cli_profile.is_none() {
+                    self.apply_top_level_refinements(&mut out);
+                }
+                if out.minimal_context.is_none() {
+                    out.minimal_context = self.minimal_context;
+                }
+                return out;
+            }
+            if let Some(harness_preset) = find_harness_preset(name) {
+                apply_harness_preset(&mut out, harness_preset);
                 if cli_profile.is_none() {
                     self.apply_top_level_refinements(&mut out);
                 }
@@ -73,10 +86,12 @@ impl EntropyConfig {
         }
 
         // 3. Top-level `provider` preset + top-level overrides (`base_url`, `api_key`, `api_key_env`, `model`).
-        if let Some(prov_name) = self.provider.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            && let Some(preset) = find_provider_preset(prov_name)
-        {
-            apply_preset(&mut out, preset);
+        if let Some(prov_name) = self.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(preset) = find_provider_preset(prov_name) {
+                apply_preset(&mut out, preset);
+            } else if let Some(harness_preset) = find_harness_preset(prov_name) {
+                apply_harness_preset(&mut out, harness_preset);
+            }
         }
         if let Some(wire) = self.wire {
             out.wire = Some(wire);
@@ -503,11 +518,35 @@ fn apply_preset(out: &mut ResolvedEndpointConfig, preset: &crate::models::Provid
     }
 }
 
+fn apply_harness_preset(out: &mut ResolvedEndpointConfig, preset: &ExternalHarnessPreset) {
+    out.provider = Some(preset.id.to_string());
+    out.wire = None;
+    out.label = Some(preset.label.to_string());
+    out.base_url = None;
+    out.raw_endpoint_url = None;
+    out.api_key = None;
+    out.api_key_env = None;
+    out.model = preset.default_model.map(str::to_string);
+    out.context_window = None;
+    out.request_overrides.headers.clear();
+    out.request_overrides.extra_body.clear();
+    out.external_harness = Some(preset.to_spec());
+}
+
 fn apply_profile(out: &mut ResolvedEndpointConfig, prof: &ProfileConfig, name: &str) {
-    if let Some(prov_name) = prof.provider.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        && let Some(preset) = find_provider_preset(prov_name)
-    {
-        apply_preset(out, preset);
+    if let Some(prov_name) = prof.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(preset) = find_provider_preset(prov_name) {
+            apply_preset(out, preset);
+        } else if let Some(harness_preset) = find_harness_preset(prov_name) {
+            apply_harness_preset(out, harness_preset);
+        }
+    }
+    if let Some(spec) = prof.external_harness_spec() {
+        out.external_harness = Some(spec);
+        out.base_url = None;
+        out.raw_endpoint_url = None;
+        out.api_key = None;
+        out.api_key_env = None;
     }
     if let Some(wire) = prof.wire {
         out.wire = Some(wire);

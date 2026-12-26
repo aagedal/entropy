@@ -537,6 +537,7 @@ pub(super) fn build_bg_compaction_chat(
         parent_id: None,
         forked_at: None,
         subagent: None,
+        external_session: None,
         tasks: Vec::new(),
         goal: chat.goal.clone(),
         session_cost_usd: 0.0,

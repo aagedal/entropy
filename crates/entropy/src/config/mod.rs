@@ -880,6 +880,19 @@ impl EntropyConfig {
             if prof.minimal_context == Some(true) {
                 details.push("minimal_context=true".into());
             }
+            if let Some(h) = prof.harness {
+                details.push(format!("harness={}", h.config_value()));
+            }
+            if let Some(cmd) = prof.command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                details.push(format!("command=`{cmd}`"));
+            }
+            if !prof.args.is_empty() {
+                details.push(format!("args=[{}]", prof.args.join(", ")));
+            }
+            if !prof.env.is_empty() {
+                let keys: Vec<&str> = prof.env.keys().map(String::as_str).collect();
+                details.push(format!("env=[{}]", keys.join(", ")));
+            }
             if details.is_empty() {
                 sensitive.push(format!("[profiles.{name}]"));
             } else {
