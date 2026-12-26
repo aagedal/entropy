@@ -495,6 +495,9 @@ impl ChatStore {
             return Ok(());
         }
         guard.last_seq = my_seq;
+        if guard.archived_override == Some(true) {
+            chat.archived = true;
+        }
         guard.absorb_metrics(
             chat.session_prompt_tokens,
             chat.session_completion_tokens,
@@ -529,6 +532,9 @@ impl ChatStore {
             if guard.deleted {
                 return Ok(());
             }
+            if guard.archived_override == Some(true) {
+                chat.archived = true;
+            }
             guard.absorb_metrics(
                 chat.session_prompt_tokens,
                 chat.session_completion_tokens,
@@ -540,10 +546,11 @@ impl ChatStore {
                 .max(guard.max_completion_tokens);
             chat.session_cost_usd = chat.session_cost_usd.max(guard.max_cost_usd);
         }
-        let (snap_prompt, snap_completion, snap_cost) = (
+        let (snap_prompt, snap_completion, snap_cost, snap_archived) = (
             chat.session_prompt_tokens,
             chat.session_completion_tokens,
             chat.session_cost_usd,
+            chat.archived,
         );
         let bytes = if tokio::runtime::Handle::try_current()
             .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
@@ -559,13 +566,18 @@ impl ChatStore {
             }
             guard.last_seq = my_seq;
             guard.absorb_metrics(snap_prompt, snap_completion, snap_cost);
-            // Fallback only for a genuine concurrent `update_session_metrics` race between
-            // serialization and acquiring the write lock above.
-            let final_bytes = if guard.max_prompt_tokens > snap_prompt
+            // Fallback only for a genuine concurrent `update_session_metrics` or `set_archived`
+            // race between serialization and acquiring the write lock above.
+            let need_archive_override = guard.archived_override == Some(true) && !snap_archived;
+            let final_bytes = if need_archive_override
+                || guard.max_prompt_tokens > snap_prompt
                 || guard.max_completion_tokens > snap_completion
                 || guard.max_cost_usd > snap_cost + f64::EPSILON
             {
                 if let Ok(mut parsed) = serde_json::from_slice::<Chat>(&bytes) {
+                    if need_archive_override {
+                        parsed.archived = true;
+                    }
                     parsed.session_prompt_tokens =
                         parsed.session_prompt_tokens.max(guard.max_prompt_tokens);
                     parsed.session_completion_tokens = parsed
@@ -636,10 +648,11 @@ impl ChatStore {
         anyhow::ensure!(valid_id(id), "bad chat id");
         let path = self.folder(project)?.join(format!("{id}.json"));
         let gate = chat_write_gate(&path);
-        let guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.deleted {
             return Ok(());
         }
+        guard.archived_override = if archived { Some(true) } else { None };
         let raw = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1113,6 +1126,7 @@ impl ChatStore {
             let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
             std::fs::remove_file(&main_path)?;
             guard.deleted = true;
+            guard.archived_override = None;
             guard.last_seq = u64::MAX;
         }
         let _ = std::fs::remove_file(dir.join(format!("{id}.checkpoints.json")));
@@ -2096,6 +2110,7 @@ where
 struct ChatWriteState {
     last_seq: u64,
     deleted: bool,
+    archived_override: Option<bool>,
     max_prompt_tokens: u64,
     max_completion_tokens: u64,
     max_cost_usd: f64,
@@ -3381,5 +3396,53 @@ mod tests {
         assert!(md.contains("[Image attachment]"));
         assert!(!md.contains("AAAA_SENSITIVE_BASE64_BLOB_ZZZZ"));
         assert!(!md.contains("data:image/png;base64"));
+    }
+
+    #[tokio::test]
+    async fn set_archived_survives_stale_concurrent_save_and_clears_on_unarchive() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-chat-archive-race-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ChatStore::at(&dir);
+        let mut chat = Chat::new("proj");
+        chat.messages.push(json!({"role": "user", "content": "hello"}));
+        store.save(&mut chat).unwrap();
+
+        // Simulate a stale in-flight turn clone that still has `archived = false`.
+        let mut stale_turn_clone = chat.clone();
+        stale_turn_clone
+            .messages
+            .push(json!({"role": "assistant", "content": "done"}));
+
+        // User archives the thread before the dying turn flushes.
+        store.set_archived("proj", &chat.id, true).unwrap();
+        assert!(store.load("proj", &chat.id).unwrap().archived);
+
+        // Stale sync and async saves must preserve `archived = true`.
+        store.save_async(&mut stale_turn_clone).await.unwrap();
+        let after_async = store.load("proj", &chat.id).unwrap();
+        assert!(after_async.archived, "stale save_async must not clear archived flag");
+        assert_eq!(after_async.messages.len(), 2);
+
+        stale_turn_clone.archived = false;
+        store.save(&mut stale_turn_clone).unwrap();
+        assert!(
+            store.load("proj", &chat.id).unwrap().archived,
+            "stale sync save must not clear archived flag"
+        );
+
+        // Unarchiving clears the override so subsequent saves persist `archived = false`.
+        store.set_archived("proj", &chat.id, false).unwrap();
+        assert!(!store.load("proj", &chat.id).unwrap().archived);
+        stale_turn_clone.archived = false;
+        store.save(&mut stale_turn_clone).unwrap();
+        assert!(!store.load("proj", &chat.id).unwrap().archived);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
