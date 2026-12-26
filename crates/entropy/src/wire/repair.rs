@@ -73,10 +73,49 @@ pub fn coerce_value_with_schema(val: &mut Value, schema: &Value) -> bool {
 ///
 /// Never invents missing required fields, never strips unknown fields, and leaves unrepairable
 /// payloads untouched so downstream validation errors stay accurate.
+/// Validates that `raw` is a well-formed JSON object without building a `serde_json::Value` DOM.
+pub(crate) fn is_valid_json_object(raw: &str) -> bool {
+    struct JsonObjectValidator;
+    impl<'de> serde::de::Visitor<'de> for JsonObjectValidator {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(())
+        }
+    }
+    struct OnlyObject;
+    impl<'de> serde::Deserialize<'de> for OnlyObject {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_map(JsonObjectValidator)?;
+            Ok(OnlyObject)
+        }
+    }
+    let trimmed = raw.trim();
+    trimmed.starts_with('{') && serde_json::from_str::<OnlyObject>(trimmed).is_ok()
+}
+
 pub fn repair_tool_arguments_with_schema(raw: &str, schema: Option<&Value>) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "{}".to_string();
+    }
+
+    // Zero-DOM fast path: when no schema coercion is requested and `trimmed` is already a valid
+    // JSON object, validate via streaming `IgnoredAny` without allocating a `Value` tree.
+    if schema.is_none() && is_valid_json_object(trimmed) {
+        return trimmed.to_string();
     }
 
     let (mut val, structurally_changed) = match serde_json::from_str::<Value>(trimmed) {
@@ -601,9 +640,11 @@ fn parse_xml_function_calls(
         }
 
         let schema = find_tool_parameters_schema(allowed_tools, name);
-        let raw_obj = Value::Object(map).to_string();
-        let repaired = repair_tool_arguments_with_schema(&raw_obj, schema);
-        parsed.push((name.to_string(), repaired));
+        let mut obj = Value::Object(map);
+        if let Some(s) = schema {
+            coerce_value_to_schema(&mut obj, s);
+        }
+        parsed.push((name.to_string(), obj.to_string()));
     }
     parsed
 }
@@ -620,17 +661,22 @@ fn parse_json_tool_call_value(
     let schema = find_tool_parameters_schema(allowed_tools, name);
     let args = match v.get("arguments").or_else(|| v.get("parameters")) {
         Some(obj @ Value::Object(_)) => {
-            let raw_obj = obj.to_string();
-            repair_tool_arguments_with_schema(&raw_obj, schema)
+            if let Some(s) = schema {
+                let mut cloned = obj.clone();
+                coerce_value_to_schema(&mut cloned, s);
+                cloned.to_string()
+            } else {
+                obj.to_string()
+            }
         }
         Some(Value::String(s)) => {
             let repaired = repair_tool_arguments_with_schema(s, schema);
-            if serde_json::from_str::<Value>(&repaired).is_ok_and(|v| v.is_object()) {
+            if is_valid_json_object(&repaired) {
                 repaired
             } else {
                 let quoted = Value::String(s.clone()).to_string();
                 let coerced = repair_tool_arguments_with_schema(&quoted, schema);
-                if serde_json::from_str::<Value>(&coerced).is_ok_and(|v| v.is_object()) {
+                if is_valid_json_object(&coerced) {
                     coerced
                 } else {
                     repaired

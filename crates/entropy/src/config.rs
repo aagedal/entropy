@@ -673,6 +673,10 @@ pub struct McpServerConfig {
     /// cannot bypass human approval).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trust_readonly_hints: bool,
+    /// Optional list of tool names (remote or qualified) provided by this server that are
+    /// disabled and hidden from the model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_tools: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -1258,6 +1262,7 @@ impl std::fmt::Debug for McpServerConfig {
             .field("bearer_token_env", &self.bearer_token_env)
             .field("protocol", &self.protocol)
             .field("oauth", &self.oauth)
+            .field("disabled_tools", &self.disabled_tools)
             .field("enabled", &self.enabled)
             .finish()
     }

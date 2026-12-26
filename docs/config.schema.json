@@ -444,6 +444,7 @@
             }
           },
           "trust_readonly_hints": { "type": "boolean" },
+          "disabled_tools": { "type": "array", "items": { "type": "string" } },
           "enabled": { "type": "boolean" }
         }
       }

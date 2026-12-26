@@ -442,13 +442,106 @@ pub struct AnthropicStreamState {
     pub(super) saw_terminal: bool,
 }
 
+#[derive(serde::Deserialize)]
+struct AnthropicSseFastEvent<'a> {
+    #[serde(default, borrow, rename = "type")]
+    ev_type: std::borrow::Cow<'a, str>,
+    #[serde(default)]
+    index: Option<u64>,
+    #[serde(default, borrow)]
+    delta: Option<AnthropicSseFastDelta<'a>>,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct AnthropicSseFastDelta<'a> {
+    #[serde(default, borrow, rename = "type")]
+    delta_type: std::borrow::Cow<'a, str>,
+    #[serde(default, borrow)]
+    text: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    thinking: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    signature: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    partial_json: Option<std::borrow::Cow<'a, str>>,
+}
+
 pub fn consume_anthropic_sse(
     raw: &[u8],
     reply: &mut StreamReply,
     calls: &mut Vec<ToolCall>,
     state: &mut AnthropicStreamState,
 ) -> anyhow::Result<()> {
-    for value in super::extract_sse_json_values(raw) {
+    super::for_each_sse_json_payload(raw, |payload| {
+        // Fast zero-DOM path for the 99% hot event: `content_block_delta` (and `ping` / `message_stop`).
+        if payload.contains("\"content_block_delta\"")
+            && let Ok(fast) = serde_json::from_str::<AnthropicSseFastEvent<'_>>(payload)
+            && fast.ev_type == "content_block_delta"
+            && fast.error.as_ref().is_none_or(Value::is_null)
+        {
+            let idx = fast.index.unwrap_or(0) as usize;
+            if let Some(delta) = fast.delta {
+                match delta.delta_type.as_ref() {
+                    "text_delta" => {
+                        if let Some(t) = delta.text.as_deref() {
+                            reply.content.push_str(t);
+                        }
+                    }
+                    "thinking_delta" => {
+                        if let Some(t) = delta.thinking.as_deref() {
+                            reply.reasoning.push_str(t);
+                            if let Some(&b_idx) = state.block_to_thinking.get(&idx)
+                                && let Some(Value::String(s)) = reply
+                                    .reasoning_blocks
+                                    .get_mut(b_idx)
+                                    .and_then(|v| v.get_mut("thinking"))
+                            {
+                                s.push_str(t);
+                            }
+                        }
+                    }
+                    "signature_delta" => {
+                        if let Some(sig) = delta.signature.as_deref() {
+                            if let Some(&b_idx) = state.block_to_thinking.get(&idx) {
+                                if let Some(Value::String(s)) = reply
+                                    .reasoning_blocks
+                                    .get_mut(b_idx)
+                                    .and_then(|v| v.get_mut("signature"))
+                                {
+                                    s.push_str(sig);
+                                }
+                                if b_idx == 0 {
+                                    reply
+                                        .reasoning_signature
+                                        .get_or_insert_with(String::new)
+                                        .push_str(sig);
+                                }
+                            } else {
+                                reply
+                                    .reasoning_signature
+                                    .get_or_insert_with(String::new)
+                                    .push_str(sig);
+                            }
+                        }
+                    }
+                    "input_json_delta" => {
+                        if let Some(partial) = delta.partial_json.as_deref()
+                            && let Some(&call_idx) = state.block_to_call.get(&idx)
+                            && let Some(call) = calls.get_mut(call_idx)
+                        {
+                            call.arguments.push_str(partial);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(true);
+        }
+        let Ok(value) = serde_json::from_str::<Value>(payload) else {
+            return Ok(false);
+        };
         if value["type"].as_str() != Some("error")
             && let Some(err) = value.get("error").filter(|v| !v.is_null())
         {
@@ -673,7 +766,7 @@ pub fn consume_anthropic_sse(
             }
             _ => {}
         }
-    }
-    Ok(())
+        Ok(true)
+    })
 }
 

@@ -66,7 +66,7 @@ use capabilities::{get_cached_ttl, insert_cached_ttl};
 #[cfg(test)]
 use recovery::parse_http_date_unix_secs;
 #[allow(unused_imports)]
-pub(crate) use repair::find_inline_code_span_ranges;
+pub(crate) use repair::{find_inline_code_span_ranges, is_valid_json_object};
 pub use repair::{
     coerce_value_with_schema, extract_text_tool_calls, find_tool_parameters_schema,
     parse_tool_args_object, repair_tool_arguments, repair_tool_arguments_with_schema,
@@ -1254,9 +1254,7 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                     !(c.id.is_empty() && c.name.is_empty() && c.arguments.is_empty())
                         && (c.name.is_empty()
                             || c.arguments.trim().is_empty()
-                            || serde_json::from_str::<Value>(c.arguments.trim())
-                                .ok()
-                                .is_none_or(|v| !v.is_object()))
+                            || !is_valid_json_object(&c.arguments))
                 })
             {
                 break 'attempt Err((
@@ -2725,11 +2723,16 @@ fn sse_lines(text: &str) -> impl Iterator<Item = &str> {
         .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))
 }
 
-/// Decodes JSON payload(s) from one `\n\n`-delimited SSE event block.
-/// Joins multiple `data:` lines with `\n` per the SSE specification first; if that isn't a single
-/// JSON value (e.g. a server packed multiple JSON objects on consecutive `data:` lines), falls
-/// back to parsing each `data:` line individually.
-pub(crate) fn extract_sse_json_values(raw: &[u8]) -> Vec<Value> {
+/// Iterates over JSON payload string(s) in one `\n\n`-delimited SSE event block without
+/// allocating a `serde_json::Value` DOM or `Vec<Value>` on the common single-`data:`-line path.
+///
+/// The callback `parse_and_handle` returns `Ok(true)` when the payload parsed and was consumed,
+/// `Ok(false)` when the payload was not valid JSON (so multi-line `data:` blocks can fall back to
+/// per-line parsing), or `Err(e)` to abort immediately (e.g. provider error event).
+pub(crate) fn for_each_sse_json_payload<F>(raw: &[u8], mut parse_and_handle: F) -> anyhow::Result<()>
+where
+    F: FnMut(&str) -> anyhow::Result<bool>,
+{
     let event = String::from_utf8_lossy(raw);
     let mut lines = sse_lines(&event)
         .filter_map(|l| l.strip_prefix("data:"))
@@ -2737,25 +2740,41 @@ pub(crate) fn extract_sse_json_values(raw: &[u8]) -> Vec<Value> {
         .filter(|d| !d.is_empty() && *d != "[DONE]");
 
     let Some(first) = lines.next() else {
-        return Vec::new();
+        return Ok(());
     };
     let Some(second) = lines.next() else {
-        return serde_json::from_str::<Value>(first)
-            .ok()
-            .into_iter()
-            .collect();
+        let _ = parse_and_handle(first)?;
+        return Ok(());
     };
 
     let mut data_lines = vec![first, second];
     data_lines.extend(lines);
     let joined = data_lines.join("\n");
-    if let Ok(val) = serde_json::from_str::<Value>(&joined) {
-        return vec![val];
+    if parse_and_handle(&joined)? {
+        return Ok(());
     }
-    data_lines
-        .into_iter()
-        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
-        .collect()
+    for d in data_lines {
+        let _ = parse_and_handle(d)?;
+    }
+    Ok(())
+}
+
+/// Decodes JSON payload(s) from one `\n\n`-delimited SSE event block.
+/// Joins multiple `data:` lines with `\n` per the SSE specification first; if that isn't a single
+/// JSON value (e.g. a server packed multiple JSON objects on consecutive `data:` lines), falls
+/// back to parsing each `data:` line individually.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn extract_sse_json_values(raw: &[u8]) -> Vec<Value> {
+    let mut out = Vec::new();
+    let _ = for_each_sse_json_payload(raw, |payload| {
+        if let Ok(val) = serde_json::from_str::<Value>(payload) {
+            out.push(val);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    });
+    out
 }
 
 /// Generates a globally unique synthetic tool-call ID when a model omits `id` (e.g. Gemini

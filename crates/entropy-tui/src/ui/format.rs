@@ -2,23 +2,117 @@
 
 use std::borrow::Cow;
 
+use serde::Deserialize;
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr;
 
 use crate::state::truncate_inline;
 
+/// Lightweight borrowing view over tool-call JSON arguments so summarizing multi-100KB `write` /
+/// `edit` / `bash` payloads skips large body fields (`content`, `old_string`, `new_string`,
+/// `edits`, `patch`) via `IgnoredAny` without building a full `serde_json::Value` DOM.
+#[derive(Default, Deserialize)]
+struct ToolSummaryArgs<'a> {
+    #[serde(default, borrow)]
+    path: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    paths: Option<Vec<Option<Cow<'a, str>>>>,
+    #[serde(default)]
+    outline: Option<bool>,
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    start_line: Option<u64>,
+    #[serde(default)]
+    limit: Option<u64>,
+    #[serde(default)]
+    end_line: Option<u64>,
+    #[serde(default, borrow)]
+    pattern: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    op: Option<Cow<'a, str>>,
+    #[serde(default)]
+    line: Option<u64>,
+    #[serde(default, borrow)]
+    symbol: Option<Cow<'a, str>>,
+    #[serde(default)]
+    files_only: Option<bool>,
+    #[serde(default)]
+    context: Option<u64>,
+    #[serde(default, borrow)]
+    bg: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    description: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    command: Option<Cow<'a, str>>,
+    #[serde(default)]
+    background: Option<bool>,
+    #[serde(default, borrow)]
+    cwd: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    workdir: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    role: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    mode: Option<Cow<'a, str>>,
+}
+
+impl ToolSummaryArgs<'_> {
+    fn from_value_fallback(v: &Value) -> ToolSummaryArgs<'static> {
+        let s = |k: &str| v[k].as_str().map(|s| Cow::Owned(s.to_owned()));
+        ToolSummaryArgs {
+            path: s("path"),
+            paths: v["paths"].as_array().map(|a| {
+                a.iter()
+                    .map(|item| item.as_str().map(|x| Cow::Owned(x.to_owned())))
+                    .collect()
+            }),
+            outline: v["outline"].as_bool(),
+            offset: v["offset"].as_u64(),
+            start_line: v["start_line"].as_u64(),
+            limit: v["limit"].as_u64(),
+            end_line: v["end_line"].as_u64(),
+            pattern: s("pattern"),
+            op: s("op"),
+            line: v["line"].as_u64(),
+            symbol: s("symbol"),
+            files_only: v["files_only"].as_bool(),
+            context: v["context"].as_u64(),
+            bg: s("bg"),
+            description: s("description"),
+            command: s("command"),
+            background: v["background"].as_bool(),
+            cwd: s("cwd"),
+            workdir: s("workdir"),
+            role: s("role"),
+            mode: s("mode"),
+        }
+    }
+}
+
 pub(crate) fn summarize_tool_args(name: &str, raw_args: &str) -> String {
-    let args: Value = serde_json::from_str(raw_args).unwrap_or_default();
+    if !matches!(
+        name,
+        "read" | "write" | "edit" | "glob" | "lsp" | "grep" | "bash" | "subagent"
+    ) {
+        return truncate_inline(raw_args, 80);
+    }
+    let args: ToolSummaryArgs<'_> = match serde_json::from_str(raw_args) {
+        Ok(a) => a,
+        Err(_) => serde_json::from_str::<Value>(raw_args)
+            .map(|v| ToolSummaryArgs::from_value_fallback(&v))
+            .unwrap_or_default(),
+    };
     match name {
         "read" => {
-            if let Some(arr) = args["paths"].as_array().filter(|a| !a.is_empty()) {
+            if let Some(arr) = args.paths.as_deref().filter(|a| !a.is_empty()) {
                 let mut names: Vec<&str> = Vec::new();
-                if let Some(p) = args["path"].as_str().filter(|s| !s.is_empty()) {
+                if let Some(p) = args.path.as_deref().filter(|s| !s.is_empty()) {
                     names.push(p);
                 }
                 for item in arr {
-                    if let Some(s) = item.as_str().filter(|s| !s.is_empty())
+                    if let Some(s) = item.as_deref().filter(|s| !s.is_empty())
                         && !names.contains(&s)
                     {
                         names.push(s);
@@ -29,19 +123,19 @@ pub(crate) fn summarize_tool_args(name: &str, raw_args: &str) -> String {
                 } else {
                     format!("{}, {} (+{})", names[0], names[1], names.len() - 2)
                 };
-                if args["outline"].as_bool().unwrap_or(false) {
+                if args.outline.unwrap_or(false) {
                     format!("{shown} (outline)")
                 } else {
                     shown
                 }
             } else {
-                let path = args["path"].as_str().unwrap_or("");
-                if args["outline"].as_bool().unwrap_or(false) {
+                let path = args.path.as_deref().unwrap_or("");
+                if args.outline.unwrap_or(false) {
                     format!("{path} (outline)")
                 } else {
-                    let start = args["offset"].as_u64().or_else(|| args["start_line"].as_u64());
-                    let limit = args["limit"].as_u64();
-                    let end = args["end_line"].as_u64();
+                    let start = args.offset.or(args.start_line);
+                    let limit = args.limit;
+                    let end = args.end_line;
                     match (start, end, limit) {
                         (Some(s), Some(e), _) => format!("{path}:{s}-{e}"),
                         (Some(s), None, Some(l)) => format!("{path}:{s}+{}", l),
@@ -51,13 +145,13 @@ pub(crate) fn summarize_tool_args(name: &str, raw_args: &str) -> String {
                 }
             }
         }
-        "write" | "edit" => args["path"].as_str().unwrap_or("").to_string(),
-        "glob" => args["pattern"].as_str().unwrap_or("").to_string(),
+        "write" | "edit" => args.path.as_deref().unwrap_or("").to_string(),
+        "glob" => args.pattern.as_deref().unwrap_or("").to_string(),
         "lsp" => {
-            let op = args["op"].as_str().unwrap_or("query");
-            let path = args["path"].as_str().unwrap_or("");
-            let line = args["line"].as_u64();
-            let sym = args["symbol"].as_str().filter(|s| !s.is_empty());
+            let op = args.op.as_deref().unwrap_or("query");
+            let path = args.path.as_deref().unwrap_or("");
+            let line = args.line;
+            let sym = args.symbol.as_deref().filter(|s| !s.is_empty());
             match (line, sym) {
                 (Some(l), Some(s)) => format!("{op} {path}:{l} ({s})"),
                 (Some(l), None) => format!("{op} {path}:{l}"),
@@ -66,32 +160,37 @@ pub(crate) fn summarize_tool_args(name: &str, raw_args: &str) -> String {
             }
         }
         "grep" => {
-            let pat = args["pattern"].as_str().unwrap_or("");
-            let mut out = if let Some(p) = args["path"].as_str().filter(|s| !s.is_empty()) {
+            let pat = args.pattern.as_deref().unwrap_or("");
+            let mut out = if let Some(p) = args.path.as_deref().filter(|s| !s.is_empty()) {
                 format!("/{pat}/ in {p}")
             } else {
                 format!("/{pat}/")
             };
-            if args["files_only"].as_bool().unwrap_or(false) {
+            if args.files_only.unwrap_or(false) {
                 out.push_str(" (files)");
-            } else if let Some(c) = args["context"].as_u64().filter(|&n| n > 0) {
+            } else if let Some(c) = args.context.filter(|&n| n > 0) {
                 out.push_str(&format!(" (-C {c})"));
             }
             out
         }
         "bash" => {
-            if let Some(bg) = args["bg"].as_str().filter(|s| !s.trim().is_empty()) {
+            if let Some(bg) = args.bg.as_deref().filter(|s| !s.trim().is_empty()) {
                 format!("bg {bg}")
-            } else if let Some(desc) = args["description"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            } else if let Some(desc) = args
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let short = truncate_inline(desc, 86);
-                if args["background"].as_bool().unwrap_or(false) {
+                if args.background.unwrap_or(false) {
                     format!("& {short}")
                 } else {
                     short
                 }
             } else {
-                let cmd = truncate_inline(args["command"].as_str().unwrap_or(""), 86);
-                if args["background"].as_bool().unwrap_or(false) {
+                let cmd = truncate_inline(args.command.as_deref().unwrap_or(""), 86);
+                if args.background.unwrap_or(false) {
                     format!("& {cmd}")
                 } else {
                     cmd
@@ -99,9 +198,9 @@ pub(crate) fn summarize_tool_args(name: &str, raw_args: &str) -> String {
             }
         }
         "subagent" => {
-            let role = args["role"].as_str().unwrap_or("Explore");
-            let desc = args["description"].as_str().unwrap_or("");
-            match args["mode"].as_str() {
+            let role = args.role.as_deref().unwrap_or("Explore");
+            let desc = args.description.as_deref().unwrap_or("");
+            match args.mode.as_deref() {
                 Some(m) if !m.is_empty() && m != "read_only" => format!("[{role} · {m}] {desc}"),
                 _ => format!("[{role}] {desc}"),
             }
@@ -116,10 +215,10 @@ pub(crate) fn summarize_tool_args(name: &str, raw_args: &str) -> String {
 /// never letting a model-supplied `description` string replace or hide the command being executed.
 pub(crate) fn summarize_tool_args_for_approval(name: &str, raw_args: &str) -> String {
     if name == "bash" || name == entropy::SANDBOX_RETRY_TOOL_NAME {
-        let parsed = serde_json::from_str::<Value>(raw_args).ok();
+        let parsed = serde_json::from_str::<ToolSummaryArgs<'_>>(raw_args).ok();
         if let Some(bg) = parsed
             .as_ref()
-            .and_then(|v| v["bg"].as_str())
+            .and_then(|v| v.bg.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -134,18 +233,14 @@ pub(crate) fn summarize_tool_args_for_approval(name: &str, raw_args: &str) -> St
         let mut out = truncate_inline(cmd_text, 86);
         if let Some(cwd) = parsed
             .as_ref()
-            .and_then(|v| v["cwd"].as_str().or_else(|| v["workdir"].as_str()))
+            .and_then(|v| v.cwd.as_deref().or(v.workdir.as_deref()))
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             let short_cwd = truncate_inline(cwd, 32);
             out = format!("[in {short_cwd}] {out}");
         }
-        if parsed
-            .as_ref()
-            .and_then(|v| v["background"].as_bool())
-            .unwrap_or(false)
-        {
+        if parsed.as_ref().and_then(|v| v.background).unwrap_or(false) {
             return format!("& {out}");
         }
         return out;
@@ -246,10 +341,35 @@ pub(super) fn fmt_relative_age(now_secs: u64, ts_secs: u64) -> String {
     }
 }
 
+/// Returns `Some(s.len())` in a single byte scan when `s` contains only printable ASCII
+/// (`0x20..=0x7E`), simultaneously proving `s` needs no terminal sanitization and its display
+/// width equals `s.len()`.
+#[inline]
+pub(crate) fn clean_ascii_width(s: &str) -> Option<usize> {
+    if s.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        Some(s.len())
+    } else {
+        None
+    }
+}
+
+/// Fast display-width measurement that skips `unicode-width` table lookups for printable ASCII.
+#[inline]
+pub(crate) fn display_width_fast(s: &str) -> usize {
+    if let Some(w) = clean_ascii_width(s) {
+        w
+    } else {
+        s.width()
+    }
+}
+
 /// Fast check: returns `true` when `s` contains no ESC, tab, control chars, or (when
 /// `!preserve_newlines`) newlines, so sanitization can borrow `s` with zero heap allocation.
 #[inline]
 fn is_clean_terminal_text(s: &str, preserve_newlines: bool) -> bool {
+    if !preserve_newlines && clean_ascii_width(s).is_some() {
+        return true;
+    }
     if s.is_ascii() {
         return s.bytes().all(|b| {
             (b >= 0x20 && b != 0x7f) || (preserve_newlines && b == b'\n')
@@ -535,39 +655,91 @@ pub(super) fn wrap_plain_exact(text: &str, max_width: usize) -> Vec<String> {
             lines.push(String::new());
             continue;
         }
-        // Fast path: short lines that already fit within `max_w` avoid per-word scanning.
+        // Fast path: short ASCII lines that already fit within `max_w` avoid per-word scanning.
         if para.len() <= max_w && para.is_ascii() {
             lines.push(para.trim_end().to_string());
             continue;
         }
-        let mut current = String::new();
+        let is_ascii_para = para.is_ascii();
+        let mut line_start: Option<usize> = None;
+        let mut line_end = 0usize;
         let mut current_w = 0usize;
+        let mut byte_pos = 0usize;
+
         for word in para.split_inclusive(char::is_whitespace) {
-            let word_w = word.width();
-            if !current.is_empty() && current_w + word_w > max_w {
-                lines.push(current.trim_end().to_string());
-                current.clear();
+            let word_start = byte_pos;
+            byte_pos += word.len();
+            let word_w = if is_ascii_para { word.len() } else { word.width() };
+
+            if line_start.is_some() && current_w + word_w > max_w {
+                let s = line_start.unwrap();
+                lines.push(para[s..line_end].trim_end().to_string());
+                line_start = None;
                 current_w = 0;
             }
-            if word.trim_end().width() > max_w {
-                // Hard-wrap very long unbroken tokens (URLs, paths, hashes) on grapheme boundaries.
-                for g in word.graphemes(true) {
-                    let gw = g.width();
-                    if current_w + gw > max_w && !current.is_empty() {
-                        lines.push(current.trim_end().to_string());
-                        current.clear();
+            let trimmed_word = word.trim_end();
+            let trimmed_w = if is_ascii_para {
+                trimmed_word.len()
+            } else {
+                trimmed_word.width()
+            };
+            if trimmed_w > max_w {
+                // Hard-wrap very long unbroken tokens (URLs, paths, hashes).
+                if is_ascii_para {
+                    let mut rem = word;
+                    while !rem.is_empty() {
+                        let space_left = max_w.saturating_sub(current_w).max(1);
+                        if rem.len() <= space_left {
+                            if line_start.is_none() {
+                                let offset = word_start + (word.len() - rem.len());
+                                line_start = Some(offset);
+                                line_end = byte_pos;
+                                current_w = rem.len();
+                            } else {
+                                line_end = byte_pos;
+                                current_w += rem.len();
+                            }
+                            break;
+                        }
+                        if let Some(s) = line_start.take() {
+                            lines.push(para[s..line_end].trim_end().to_string());
+                            current_w = 0;
+                        }
+                        let take = max_w.min(rem.len());
+                        lines.push(rem[..take].trim_end().to_string());
+                        rem = &rem[take..];
+                    }
+                } else {
+                    if let Some(s) = line_start.take() {
+                        lines.push(para[s..line_end].trim_end().to_string());
                         current_w = 0;
                     }
-                    current.push_str(g);
-                    current_w += gw;
+                    let mut current = String::new();
+                    for g in word.graphemes(true) {
+                        let gw = g.width();
+                        if current_w + gw > max_w && !current.is_empty() {
+                            lines.push(current.trim_end().to_string());
+                            current.clear();
+                            current_w = 0;
+                        }
+                        current.push_str(g);
+                        current_w += gw;
+                    }
+                    if !current.is_empty() {
+                        lines.push(current.trim_end().to_string());
+                        current_w = 0;
+                    }
                 }
             } else {
-                current.push_str(word);
+                if line_start.is_none() {
+                    line_start = Some(word_start);
+                }
+                line_end = byte_pos;
                 current_w += word_w;
             }
         }
-        if !current.is_empty() {
-            lines.push(current.trim_end().to_string());
+        if let Some(s) = line_start {
+            lines.push(para[s..line_end].trim_end().to_string());
         }
     }
     if lines.is_empty() {
