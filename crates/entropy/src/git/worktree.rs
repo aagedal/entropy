@@ -1028,24 +1028,35 @@ pub async fn run_worktree_setup_command(
     let mut child = crate::tools::spawn_tokio_command(&mut cmd)
         .with_context(|| format!("starting worktree setup command `{trimmed}`"))?;
     let pid = child.id();
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    const MAX_SETUP_OUTPUT: u64 = 128 * 1024;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    const MAX_SETUP_OUTPUT: usize = 128 * 1024;
 
-    let out_task = tokio::spawn(async move {
+    async fn read_bounded_and_drain<R: tokio::io::AsyncRead + Unpin>(
+        mut pipe: Option<R>,
+        cap: usize,
+    ) -> Vec<u8> {
         let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stdout_pipe {
-            let _ = pipe.take(MAX_SETUP_OUTPUT).read_to_end(&mut buf).await;
+        let Some(ref mut r) = pipe else {
+            return buf;
+        };
+        let mut chunk = [0u8; 8192];
+        loop {
+            match r.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if buf.len() < cap {
+                        let take = (cap - buf.len()).min(n);
+                        buf.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
         }
         buf
-    });
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stderr_pipe {
-            let _ = pipe.take(MAX_SETUP_OUTPUT).read_to_end(&mut buf).await;
-        }
-        buf
-    });
+    }
+
+    let out_task = tokio::spawn(read_bounded_and_drain(stdout_pipe, MAX_SETUP_OUTPUT));
+    let err_task = tokio::spawn(read_bounded_and_drain(stderr_pipe, MAX_SETUP_OUTPUT));
 
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(res) => res.context("waiting for worktree setup command")?,

@@ -117,7 +117,7 @@ impl Workspace {
                 | "code_actions"
                 | "fix"
         ) {
-            let expected = if self.edits {
+            let expected = if self.allows_edits() {
                 "`definition`, `references`, `hover`, `symbols`, `workspace_symbol`, `diagnostics`, `rename`, or `code_action`"
             } else {
                 "`definition`, `references`, `hover`, `symbols`, `workspace_symbol`, or `diagnostics`"
@@ -142,7 +142,7 @@ impl Workspace {
             None
         };
 
-        if (op == "rename" || apply_selector.is_some()) && !self.edits {
+        if (op == "rename" || apply_selector.is_some()) && !self.allows_edits() {
             return Err(
                 "LSP `rename` and applying `code_action` edits are disabled in read-only / Plan mode."
                     .into(),
@@ -1004,20 +1004,7 @@ impl Workspace {
         let tracker = Arc::clone(&self.read_tracker);
         let stage1 = tokio::task::spawn_blocking(move || {
             let reject_leaf_symlink = |raw: &str| -> Result<(), String> {
-                let p = Path::new(raw);
-                let candidate = if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    resolver.main().join(p)
-                };
-                if std::fs::symlink_metadata(&candidate)
-                    .is_ok_and(|m| m.file_type().is_symlink())
-                {
-                    return Err(format!(
-                        "Error: `{raw}` is a symlink; refusing to modify or delete through a symlink."
-                    ));
-                }
-                Ok(())
+                resolver.reject_leaf_symlink(raw)
             };
 
             // Stage 1: Validate every path, symlink safety, freshness, and compute all new file

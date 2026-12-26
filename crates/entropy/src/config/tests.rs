@@ -2116,4 +2116,39 @@ preset = "default"
     let widen_res = widen_proj.split_safe_and_sensitive();
     assert!(widen_res.safe.toolset.is_empty());
     assert!(!widen_res.sensitive_items.is_empty());
+
+    // Untrusted project with a safe `[toolset]` (e.g. `preset = "lean"` or `disabled = ["tasks"]`)
+    // must NEVER widen a user's restrictive global `[toolset] preset = "read-only"`.
+    let tmp = std::env::temp_dir().join(format!(
+        "entropy-untrusted-narrow-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let ws = tmp.join("ws");
+    std::fs::create_dir_all(ws.join(".entropy")).unwrap();
+    let global_path = tmp.join("global.toml");
+    std::fs::write(
+        &global_path,
+        "[toolset]\npreset = \"read-only\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join(".entropy/config.toml"),
+        "[toolset]\npreset = \"lean\"\n\n[model_tools.\"m1\"]\npreset = \"lean\"\n",
+    )
+    .unwrap();
+    let loaded = EntropyConfig::load_from_paths(Some(&global_path), Some(&ws), None, false);
+    let ts_default = loaded.config.effective_toolset(None, None);
+    let ts_m1 = loaded.config.effective_toolset(None, Some("m1"));
+    assert!(
+        !ts_default.write && !ts_default.edit && !ts_default.bash,
+        "untrusted project lean preset must not widen global read-only: {ts_default:?}"
+    );
+    assert!(
+        !ts_m1.write && !ts_m1.edit && !ts_m1.bash,
+        "untrusted project model_tools lean preset must not widen global read-only: {ts_m1:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
 }

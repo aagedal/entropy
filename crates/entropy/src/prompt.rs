@@ -351,6 +351,26 @@ pub fn load_project_memory(workspace_root: &Path) -> Option<String> {
     Some(clip(trimmed, MAX_MEMORY_CHARS))
 }
 
+/// Loads `.entropy/MEMORY.md` without length clipping while respecting configured `hidden_paths`
+/// and symlink containment (used by the `memory` tool so 1-based note indices match `remove`).
+pub(crate) fn load_project_memory_unclipped_with_rules(
+    workspace_root: &Path,
+    path_rules: &crate::path_rules::PathBoundaryRules,
+    roots: &[PathBuf],
+) -> Option<String> {
+    let rules = (!path_rules.hidden_paths.is_empty()).then_some((path_rules, roots));
+    let raw = read_contained_no_symlink_file(
+        workspace_root,
+        &workspace_root.join(PROJECT_MEMORY_FILE),
+        rules,
+    )?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// Loads and caps `.entropy/MEMORY.md` while also respecting configured `hidden_paths`.
 pub(crate) fn load_project_memory_with_rules(
     workspace_root: &Path,
@@ -1003,6 +1023,8 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
     let main_path_rules = (!cfg.path_rules.hidden_paths.is_empty())
         .then_some((&cfg.path_rules, main_roots.as_slice()));
     if cfg.trust_project_prompts {
+        let eff_edits = cfg.edits && cfg.toolset.is_none_or(|t| t.allows_edits());
+        let eff_commands = cfg.commands && cfg.toolset.is_none_or(|t| t.bash);
         for rel in SYSTEM_OVERRIDE_FILES {
             if let Some(custom) = read_contained_no_symlink_file(
                 &cfg.main_folder,
@@ -1015,7 +1037,7 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
                     if !prompt.ends_with('\n') {
                         prompt.push('\n');
                     }
-                    append_override_guards(cfg, &mut prompt);
+                    append_override_guards(cfg, eff_edits, eff_commands, chat_only, &mut prompt);
                     out.system_prompt = prompt;
                     out.goal = goal_section;
                     return out;
@@ -1177,7 +1199,11 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
         &mut out.memory,
     );
 
-    if !effective_minimal && !chat_only && !cfg.skills.is_empty() {
+    if !effective_minimal
+        && !chat_only
+        && cfg.toolset.is_none_or(|t| t.read)
+        && !cfg.skills.is_empty()
+    {
         let filtered: Vec<_>;
         let skills_slice: &[crate::skills::Skill] = if cfg.trust_project_prompts {
             &cfg.skills
@@ -1316,12 +1342,24 @@ fn format_goal_section(goal: &str, include_tasks_tool: bool) -> String {
     )
 }
 
-fn append_override_guards(cfg: &PromptConfig, prompt: &mut String) {
-    if !cfg.edits && !cfg.commands {
+fn append_override_guards(
+    cfg: &PromptConfig,
+    eff_edits: bool,
+    eff_commands: bool,
+    chat_only: bool,
+    prompt: &mut String,
+) {
+    if chat_only {
+        prompt.push_str(
+            "\nChat-only mode: no tools are enabled; answer directly without attempting to call tools.\n",
+        );
+        return;
+    }
+    if !eff_edits && !eff_commands {
         prompt.push_str(
             "\nRead-only / Plan mode: file edits and shell commands are disabled; inspect code and suggest changes instead.\n",
         );
-    } else if !cfg.edits {
+    } else if !eff_edits {
         prompt.push_str("\nThis project is read-only: suggest changes instead of editing files.\n");
     }
 

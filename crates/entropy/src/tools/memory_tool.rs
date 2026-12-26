@@ -12,8 +12,8 @@ use tokio::sync::watch;
 
 use crate::path_rules::PathBoundaryRules;
 use crate::prompt::{
-    MAX_MEMORY_CHARS, PROJECT_MEMORY_FILE, append_project_memory, load_project_memory,
-    parse_memory_notes, project_memory_path, remove_project_memory_note_at,
+    MAX_MEMORY_CHARS, PROJECT_MEMORY_FILE, append_project_memory, parse_memory_notes,
+    project_memory_path, remove_project_memory_note_at,
 };
 use super::{OutputCallback, ReplayPolicy, ToolProvider};
 
@@ -100,6 +100,7 @@ impl ToolProvider for MemoryToolProvider {
         let raw_args = arguments.to_string();
         let defs = self.definitions();
         let root = self.workspace_root.clone();
+        let path_rules = self.path_rules.clone();
         let writable = self.writable;
         let hidden = self.is_memory_hidden();
         let write_protected = self.is_memory_write_protected();
@@ -124,10 +125,17 @@ impl ToolProvider for MemoryToolProvider {
 
             match op.as_str() {
                 "read" | "list" => {
-                    let raw = tokio::task::spawn_blocking(move || load_project_memory(&root))
-                        .await
-                        .ok()
-                        .flatten();
+                    let raw = tokio::task::spawn_blocking(move || {
+                        let roots = [root.clone()];
+                        crate::prompt::load_project_memory_unclipped_with_rules(
+                            &root,
+                            &path_rules,
+                            &roots,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .flatten();
                     match raw {
                         Some(body) => {
                             let notes = parse_memory_notes(&body);
@@ -193,7 +201,11 @@ impl ToolProvider for MemoryToolProvider {
                     else {
                         return "Error: `memory(op=\"remove\")` requires 1-based `index`.".into();
                     };
-                    let idx0 = (idx_1 - 1) as usize;
+                    let Ok(idx0) = usize::try_from(idx_1 - 1) else {
+                        return format!(
+                            "Error: no note at index {idx_1} in `{PROJECT_MEMORY_FILE}`."
+                        );
+                    };
                     match tokio::task::spawn_blocking(move || {
                         remove_project_memory_note_at(&root, idx0)
                     })

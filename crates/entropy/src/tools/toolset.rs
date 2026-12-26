@@ -755,6 +755,61 @@ impl ToolSetConfig {
             .collect()
     }
 
+    /// Layers a higher-precedence [`ToolSetConfig`] over `self`.
+    ///
+    /// When `other` specifies an explicit `preset`, it replaces `self` cleanly; when `other`
+    /// only carries `enabled`/`disabled` deltas (`preset: None`), those deltas are layered onto
+    /// `self` so restrictive global presets or disabled tools are preserved instead of wiped.
+    pub fn merge_over(&mut self, other: Self) {
+        if other.is_empty() {
+            return;
+        }
+        if other.preset.is_some() {
+            *self = other;
+            return;
+        }
+        for name in other.enabled {
+            if let Some(id) = ToolId::parse(&name) {
+                self.disabled
+                    .retain(|d| ToolId::parse(d) != Some(id));
+                if !self.enabled.iter().any(|e| ToolId::parse(e) == Some(id)) {
+                    self.enabled.push(name);
+                }
+            } else if !self.enabled.contains(&name) {
+                self.enabled.push(name);
+            }
+        }
+        for name in other.disabled {
+            if let Some(id) = ToolId::parse(&name) {
+                self.enabled
+                    .retain(|e| ToolId::parse(e) != Some(id));
+                if !self.disabled.iter().any(|d| ToolId::parse(d) == Some(id)) {
+                    self.disabled.push(name);
+                }
+            } else if !self.disabled.contains(&name) {
+                self.disabled.push(name);
+            }
+        }
+    }
+
+    /// Intersects `self` with an untrusted project's safe [`ToolSetConfig`] override relative to
+    /// `base`, guaranteeing that an untrusted project config can only *narrow* (disable) tools and
+    /// can never re-enable a tool disabled by the user's global configuration.
+    pub fn merge_restrictive_over(&mut self, base: ToolSet, other: Self) {
+        if other.is_empty() {
+            return;
+        }
+        let cur = self.resolve_over(base);
+        let candidate = other.resolve_over(cur);
+        let mut narrowed = ToolSet::from_preset(ToolPreset::ChatOnly);
+        for id in ToolId::ALL {
+            if cur.is_enabled(id) && candidate.is_enabled(id) {
+                narrowed.set(id, true);
+            }
+        }
+        *self = narrowed.to_config();
+    }
+
     /// Returns `true` when this config requests Minimal (bash-only) mode or enables
     /// write/execution/network/external tools beyond safe restrictive overrides.
     pub fn has_sensitive_project_settings(&self) -> bool {
@@ -773,6 +828,8 @@ impl ToolSetConfig {
                         | ToolId::Edit
                         | ToolId::ApplyPatch
                         | ToolId::Subagent
+                        | ToolId::Swarm
+                        | ToolId::Memory
                         | ToolId::WebFetch
                         | ToolId::WebSearch
                         | ToolId::Mcp
