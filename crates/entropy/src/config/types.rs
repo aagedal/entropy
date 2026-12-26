@@ -170,7 +170,7 @@ pub struct ProfileConfig {
 
 impl ProfileConfig {
     /// Infers the wire protocol that endpoint resolution chooses when `wire` is omitted (`None`),
-    /// matching [`EntropyConfig::resolve_endpoint`]:
+    /// matching [`super::EntropyConfig::resolve_endpoint`]:
     /// 1. Explicit URL endpoint suffix (`/responses`, `/messages`, `/chat/completions`, Gemini URL)
     /// 2. Named provider preset (`provider = "openai"` / `"anthropic"` / `"gemini"` / …)
     /// 3. Known provider matched by `base_url` host/prefix (`find_provider_by_url`)

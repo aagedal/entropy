@@ -33,7 +33,9 @@ pub use linux::{
 };
 pub use macos::{build_macos_seatbelt_profile, build_macos_seatbelt_profile_with_extras};
 pub use paths::expand_sandbox_path;
-pub(crate) use paths::{is_sensitive_path, is_sensitive_sandbox_env_var};
+pub(crate) use paths::is_sensitive_path;
+#[cfg(any(unix, test))]
+pub(crate) use paths::is_sensitive_sandbox_env_var;
 
 #[cfg(target_os = "linux")]
 use linux::{cached_bwrap_path, detect_linux_backend, landlock};

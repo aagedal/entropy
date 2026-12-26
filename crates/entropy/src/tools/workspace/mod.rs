@@ -10,7 +10,7 @@ mod read_tracker;
 mod tests;
 
 pub use read_tracker::FileReadTracker;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) use path_resolver::read_bounded_file_bytes;
 
 use std::collections::{HashMap, HashSet};

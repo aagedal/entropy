@@ -9,7 +9,7 @@
 //!
 //! All configured MCP servers connect **in parallel** during startup (preserving deterministic
 //! ordering), paginate `tools/list` via `nextCursor`, and expose discovered tools through
-//! [`ToolProvider`] (`mcp__<server>__<tool>` or deferred `mcp_discover`/`mcp_call` when >5 tools).
+//! [`crate::tools::ToolProvider`] (`mcp__<server>__<tool>` or deferred `mcp_discover`/`mcp_call` when >5 tools).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -482,7 +482,7 @@ struct RecoveredServerData {
 }
 
 /// Manages a set of connected stdio and Streamable HTTP MCP servers and exposes their tools,
-/// resources, and prompts via [`ToolProvider`] and direct API methods.
+/// resources, and prompts via [`crate::tools::ToolProvider`] and direct API methods.
 pub struct McpManager {
     clients: RwLock<HashMap<String, Arc<McpTransportClient>>>,
     connect_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
