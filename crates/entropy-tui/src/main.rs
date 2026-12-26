@@ -201,6 +201,26 @@ impl From<EditModeArg> for entropy::EditMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ToolPresetArg {
+    Default,
+    Lean,
+    Minimal,
+    #[value(name = "read-only")]
+    ReadOnly,
+}
+
+impl From<ToolPresetArg> for entropy::ToolPreset {
+    fn from(value: ToolPresetArg) -> Self {
+        match value {
+            ToolPresetArg::Default => entropy::ToolPreset::Default,
+            ToolPresetArg::Lean => entropy::ToolPreset::Lean,
+            ToolPresetArg::Minimal => entropy::ToolPreset::Minimal,
+            ToolPresetArg::ReadOnly => entropy::ToolPreset::ReadOnly,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum OutputFormat {
     #[default]
@@ -387,6 +407,14 @@ struct Cli {
     /// (catastrophic commands and non-/tmp recursive `rm` remain guarded). Off by default.
     #[arg(long, alias = "minimal-context", conflicts_with_all = ["no_bash", "no_edits"])]
     minimal: bool,
+
+    /// Select a built-in toolset preset (`default`, `lean`, `minimal`, or `read-only`).
+    #[arg(long = "tool-preset", value_enum, conflicts_with = "minimal")]
+    tool_preset: Option<ToolPresetArg>,
+
+    /// Explicit comma-separated tool list or +/- modifiers (e.g. `read,write,edit,bash` or `+web_search,-tasks`).
+    #[arg(long = "tools", value_name = "LIST", conflicts_with_all = ["minimal", "tool_preset"])]
+    tools: Option<String>,
 
     /// Dry-run permission/sandbox evaluation for a shell command without executing it, then exit.
     /// Combine with `--output jsonl` for machine-readable JSON output.
@@ -1092,6 +1120,17 @@ async fn main() -> anyhow::Result<()> {
     {
         let _ = crate::ui::set_theme_by_name(saved_theme);
     }
+    let cli_toolset: Option<entropy::ToolSet> = if let Some(preset) = cli.tool_preset {
+        Some(entropy::ToolSet::from_preset(preset.into()))
+    } else if let Some(ref raw_tools) = cli.tools {
+        let base = config.effective_toolset(cli.profile.as_deref(), cli.model.as_deref());
+        Some(
+            entropy::ToolSet::parse_cli_spec(raw_tools, base)
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+        )
+    } else {
+        None
+    };
     let cli_overrides = CliConfigOverrides {
         profile: cli.profile.clone(),
         provider: cli.provider.clone(),
@@ -1112,7 +1151,8 @@ async fn main() -> anyhow::Result<()> {
         web_fetch: cli.web_fetch,
         web_search: cli.web_search,
         persistent_shell: cli.persistent_shell,
-        minimal_context: cli.minimal,
+        minimal_context: cli.minimal || cli_toolset.is_some_and(|t| t.is_bash_only()),
+        toolset: cli_toolset,
         auto_load_skills: cli.auto_load_skills,
         edit_mode: cli.edit_mode.map(Into::into),
         image_max_dimension: cli.image_max_dimension,
@@ -1121,7 +1161,12 @@ async fn main() -> anyhow::Result<()> {
     cli_overrides.apply(&mut config);
 
     let spec = cli_overrides.connection_spec(&config);
+    let resolved_startup_ts = config.effective_toolset(
+        spec.profile.as_deref(),
+        spec.model.as_deref(),
+    );
     let minimal_active = (cli.minimal
+        || resolved_startup_ts.is_bash_only()
         || config.effective_minimal_context_for_active_profile(spec.profile.as_deref()))
         && !cli.plan
         && !cli.no_bash
@@ -1386,6 +1431,7 @@ pub(crate) struct TurnHostOverrides {
     pub goal: Option<String>,
     pub pending_mcp: Option<Arc<entropy::PendingMcpProvider>>,
     pub minimal_context: bool,
+    pub toolset: Option<entropy::ToolSet>,
 }
 
 /// Constructs a session-scoped [`entropy::PersistentShellRunner`] that applies OS sandboxing (if
@@ -1511,7 +1557,27 @@ pub(crate) fn build_turn_config_with_host(
         .bash
         .then(|| shell_runner.clone());
 
-    let minimal_context = host.minimal_context && capabilities.bash && capabilities.edits;
+    let mut effective_toolset = host.toolset.unwrap_or_else(|| {
+        config.effective_toolset(
+            connection.profile.as_deref(),
+            (!connection.model.is_empty()).then_some(connection.model.as_str()),
+        )
+    });
+    if host.minimal_context && capabilities.bash && capabilities.edits {
+        effective_toolset = entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal);
+    }
+    if !capabilities.edits {
+        effective_toolset.write = false;
+        effective_toolset.edit = false;
+    }
+    if !capabilities.bash {
+        effective_toolset.bash = false;
+    }
+    if !capabilities.subagents {
+        effective_toolset.subagent = false;
+    }
+    let minimal_context =
+        (host.minimal_context || effective_toolset.is_bash_only()) && capabilities.bash && capabilities.edits;
     let effective_idle_bg =
         config.effective_idle_background_timeout_for_mode(non_interactive || minimal_context);
     let effective_fg_bg =
@@ -1529,7 +1595,7 @@ pub(crate) fn build_turn_config_with_host(
     }
     prompt_cfg.commands = capabilities.bash;
     prompt_cfg.edits = capabilities.edits;
-    prompt_cfg.subagents = capabilities.subagents && !minimal_context;
+    prompt_cfg.subagents = capabilities.subagents && effective_toolset.subagent && !minimal_context;
     prompt_cfg.trust_project_prompts = host.workspace_trusted;
     prompt_cfg.path_rules = config.permissions.path_boundary_rules();
     prompt_cfg.skills = if minimal_context || !config.auto_load_skills_enabled() {
@@ -1540,6 +1606,7 @@ pub(crate) fn build_turn_config_with_host(
     prompt_cfg.goal = host.goal;
     prompt_cfg.model = (!connection.model.is_empty()).then(|| connection.model.clone());
     prompt_cfg.minimal_context = minimal_context;
+    prompt_cfg.toolset = Some(effective_toolset);
     prompt_cfg.idle_background_secs = effective_idle_bg.map(|d| d.as_secs());
     prompt_cfg.foreground_background_secs = effective_fg_bg.map(|d| d.as_secs());
     prompt_cfg.resource_meter = config.resource_meter_enabled();
@@ -1559,6 +1626,7 @@ pub(crate) fn build_turn_config_with_host(
         // default unless explicitly configured in `config.toml`.
         .with_idle_background_timeout(effective_idle_bg)
         .with_foreground_background_timeout(effective_fg_bg)
+        .with_toolset(effective_toolset)
         .with_bash_only(minimal_context)
         .with_omit_bash_description(minimal_context && non_interactive);
     if sandbox.is_enabled() && capabilities.bash && !has_external_runner {
@@ -1593,11 +1661,12 @@ pub(crate) fn build_turn_config_with_host(
     }
     // Gate unsandboxed host LSP subprocesses identically to stdio MCP servers so `--sandbox`,
     // `--plan`, `--minimal`, and `--no-bash` never launch host language servers unnecessarily.
-    let effective_lsp = if capabilities.bash && !sandbox.is_enabled() && !minimal_context {
-        lsp
-    } else {
-        None
-    };
+    let effective_lsp =
+        if capabilities.bash && !sandbox.is_enabled() && !minimal_context && effective_toolset.lsp {
+            lsp
+        } else {
+            None
+        };
     if let Some(lsp_mgr) = &effective_lsp {
         workspace = workspace.with_lsp(lsp_mgr.clone());
     }
@@ -1613,7 +1682,8 @@ pub(crate) fn build_turn_config_with_host(
     let subagent_endpoint = config
         .resolve_subagent_endpoint(&endpoint)
         .unwrap_or_else(|| endpoint.clone());
-    let subagents: Option<Arc<dyn SubagentHandler>> = (capabilities.subagents && !minimal_context).then(|| {
+    let subagents: Option<Arc<dyn SubagentHandler>> =
+        (capabilities.subagents && effective_toolset.subagent && !minimal_context).then(|| {
         Arc::new(DefaultSubagentHandler {
             project_name: project_name.to_string(),
             folders,
@@ -1683,7 +1753,7 @@ pub(crate) fn build_turn_config_with_host(
 
     let mut extra_tools: Vec<Arc<dyn ToolProvider>> = Vec::new();
     if !minimal_context {
-    if config.web_fetch == Some(true) && sandbox.allows_network() {
+    if effective_toolset.web_fetch && sandbox.allows_network() {
         let cap = entropy::inline_output_cap(endpoint.context_window)
             .min(DEFAULT_WEB_FETCH_MAX_CHARS);
         let mut fetcher = WebFetchProvider::new(cap);
@@ -1692,7 +1762,7 @@ pub(crate) fn build_turn_config_with_host(
         }
         extra_tools.push(Arc::new(fetcher));
     }
-    if config.web_search.is_enabled() && sandbox.allows_network() {
+    if effective_toolset.web_search && sandbox.allows_network() {
         let cap = entropy::inline_output_cap(endpoint.context_window)
             .min(DEFAULT_WEB_SEARCH_MAX_CHARS);
         extra_tools.push(Arc::new(WebSearchProvider::from_config(
@@ -1700,13 +1770,13 @@ pub(crate) fn build_turn_config_with_host(
             cap,
         )));
     }
-    if !config.tools.is_empty() && capabilities.bash {
+    if effective_toolset.custom && !config.tools.is_empty() && capabilities.bash {
         extra_tools.push(Arc::new(CustomToolRegistry::new(
             config.tools.clone(),
             shell_runner,
         )));
     }
-    let allow_mcp = if !capabilities.edits && !capabilities.bash {
+    let allow_mcp = if !effective_toolset.mcp || (!capabilities.edits && !capabilities.bash) {
         // Read-only `--plan` / `--no-edits --no-bash` mode must not expose side-effecting MCP tools.
         false
     } else if !sandbox.allows_network() {
@@ -1771,6 +1841,7 @@ pub(crate) fn build_turn_config_with_host(
         compaction: config.compaction.clone(),
         minimal_context,
         resource_meter: config.resource_meter_enabled(),
+        tasks_enabled: effective_toolset.tasks,
         ask_user: false,
         max_steps: MAX_STEPS,
     })
@@ -2922,6 +2993,7 @@ async fn tui_event_loop<W: io::Write>(
                         goal: state.chat.goal.clone(),
                         pending_mcp: state.mcp_pending.clone(),
                         minimal_context: state.minimal_context,
+                        toolset: Some(state.effective_toolset()),
                     };
                     if let Ok(mut turn_cfg) = build_turn_config_with_host(
                         &state.project_name,
@@ -2943,7 +3015,7 @@ async fn tui_event_loop<W: io::Write>(
                         false,
                         host,
                     ) {
-                        turn_cfg.ask_user = state.config.ask_user.unwrap_or(true);
+                        turn_cfg.ask_user = state.effective_toolset().ask_user;
                         state.cache_warm_in_flight = true;
                         state.idle_warm_count = state.idle_warm_count.saturating_add(1);
                         state.warm_seq = state.warm_seq.wrapping_add(1);
@@ -3621,6 +3693,7 @@ fn launch_turn_task(
         goal: state.chat.goal.clone(),
         pending_mcp: state.mcp_pending.clone(),
         minimal_context: state.minimal_context,
+        toolset: Some(state.effective_toolset()),
     };
     let mut cfg = match build_turn_config_with_host(
         &state.project_name,
@@ -3650,7 +3723,7 @@ fn launch_turn_task(
         }
     };
     cfg.max_steps = state.max_steps;
-    cfg.ask_user = state.config.ask_user.unwrap_or(true);
+    cfg.ask_user = state.effective_toolset().ask_user;
 
     state.active_turn_id = state.active_turn_id.wrapping_add(1).max(1);
     let turn_id = state.active_turn_id;

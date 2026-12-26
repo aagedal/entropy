@@ -1240,6 +1240,181 @@ fn handle_overlay_key(
                 }
             }
         }
+        Overlay::Tools { draft, selected } => {
+            use entropy::{ToolId, ToolPreset};
+            let total = ToolId::ALL.len();
+            if no_ctrl_alt {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *selected = if *selected == 0 {
+                            total.saturating_sub(1)
+                        } else {
+                            *selected - 1
+                        };
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *selected = if *selected + 1 >= total {
+                            0
+                        } else {
+                            *selected + 1
+                        };
+                    }
+                    KeyCode::Char(' ') => {
+                        if let Some(&id) = ToolId::ALL.get(*selected) {
+                            let hard_locked = match id {
+                                ToolId::Write | ToolId::Edit => !state.build_capabilities.edits,
+                                ToolId::Bash => !state.build_capabilities.bash,
+                                ToolId::Subagent => !state.build_capabilities.subagents,
+                                _ => false,
+                            };
+                            if hard_locked {
+                                state.set_warn_toast(format!(
+                                    "`{}` is disabled by CLI capability flags.",
+                                    id.as_str()
+                                ));
+                            } else {
+                                draft.toggle(id);
+                            }
+                        }
+                    }
+                    KeyCode::Char('1') => {
+                        *draft = entropy::ToolSet::from_preset(ToolPreset::Default);
+                    }
+                    KeyCode::Char('2') => {
+                        *draft = entropy::ToolSet::from_preset(ToolPreset::Lean);
+                    }
+                    KeyCode::Char('3') => {
+                        *draft = entropy::ToolSet::from_preset(ToolPreset::Minimal);
+                    }
+                    KeyCode::Char('4') => {
+                        *draft = entropy::ToolSet::from_preset(ToolPreset::ReadOnly);
+                    }
+                    KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                        let next_preset = match draft.matching_preset() {
+                            Some(ToolPreset::Default) => ToolPreset::Lean,
+                            Some(ToolPreset::Lean) => ToolPreset::Minimal,
+                            Some(ToolPreset::Minimal) => ToolPreset::ReadOnly,
+                            Some(ToolPreset::ReadOnly) | None => ToolPreset::Default,
+                        };
+                        *draft = entropy::ToolSet::from_preset(next_preset);
+                    }
+                    KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                        let prev_preset = match draft.matching_preset() {
+                            Some(ToolPreset::Default) | None => ToolPreset::ReadOnly,
+                            Some(ToolPreset::Lean) => ToolPreset::Default,
+                            Some(ToolPreset::Minimal) => ToolPreset::Lean,
+                            Some(ToolPreset::ReadOnly) => ToolPreset::Minimal,
+                        };
+                        *draft = entropy::ToolSet::from_preset(prev_preset);
+                    }
+                    KeyCode::Enter => {
+                        let next = *draft;
+                        let reconnect = state.apply_toolset(next, true);
+                        if reconnect {
+                            crate::spawn_mcp_connect_with_pending(state, tx);
+                        }
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('m') | KeyCode::Char('M') => {
+                        let next = *draft;
+                        match state.save_toolset_for_model(next) {
+                            Ok(model_name) => {
+                                let label = next.preset_label();
+                                let reconnect = state.apply_toolset(next, true);
+                                state.push_notice(
+                                    format!(
+                                        "Saved {label} toolset for model `{model_name}` in ~/.config/entropy/config.toml."
+                                    ),
+                                    false,
+                                );
+                                state.set_toast(format!("Saved {label} for {model_name}"));
+                                if reconnect {
+                                    crate::spawn_mcp_connect_with_pending(state, tx);
+                                }
+                                return LoopEffect::None;
+                            }
+                            Err(err) => {
+                                state.set_warn_toast(err);
+                            }
+                        }
+                    }
+                    KeyCode::Char('s') | KeyCode::Char('S') => {
+                        let next = *draft;
+                        match state.save_toolset_global(next) {
+                            Ok(()) => {
+                                let label = next.preset_label();
+                                let reconnect = state.apply_toolset(next, true);
+                                state.push_notice(
+                                    format!(
+                                        "Saved {label} as global default toolset in ~/.config/entropy/config.toml."
+                                    ),
+                                    false,
+                                );
+                                state.set_toast(format!("Saved global default: {label}"));
+                                if reconnect {
+                                    crate::spawn_mcp_connect_with_pending(state, tx);
+                                }
+                                return LoopEffect::None;
+                            }
+                            Err(err) => {
+                                state.set_warn_toast(err);
+                            }
+                        }
+                    }
+                    KeyCode::Char('p') | KeyCode::Char('P') => {
+                        let next = *draft;
+                        match state.save_toolset_for_profile(next) {
+                            Ok(prof_name) => {
+                                let label = next.preset_label();
+                                let reconnect = state.apply_toolset(next, true);
+                                state.push_notice(
+                                    format!(
+                                        "Saved {label} toolset for profile `{prof_name}` in ~/.config/entropy/config.toml."
+                                    ),
+                                    false,
+                                );
+                                state.set_toast(format!("Saved {label} for profile {prof_name}"));
+                                if reconnect {
+                                    crate::spawn_mcp_connect_with_pending(state, tx);
+                                }
+                                return LoopEffect::None;
+                            }
+                            Err(err) => {
+                                state.set_warn_toast(err);
+                            }
+                        }
+                    }
+                    KeyCode::Char('q') => {
+                        return LoopEffect::None;
+                    }
+                    _ => {}
+                }
+            } else if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
+            {
+                let next = *draft;
+                match state.save_toolset_global(next) {
+                    Ok(()) => {
+                        let label = next.preset_label();
+                        let reconnect = state.apply_toolset(next, true);
+                        state.push_notice(
+                            format!(
+                                "Saved {label} as global default toolset in ~/.config/entropy/config.toml."
+                            ),
+                            false,
+                        );
+                        state.set_toast(format!("Saved global default: {label}"));
+                        if reconnect {
+                            crate::spawn_mcp_connect_with_pending(state, tx);
+                        }
+                        return LoopEffect::None;
+                    }
+                    Err(err) => {
+                        state.set_warn_toast(err);
+                    }
+                }
+            }
+        }
         Overlay::MinimalConfirm => {
             let max_scroll = state.overlay_max_scroll.get();
             if no_ctrl_alt {
@@ -3502,6 +3677,14 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(step);
             } else {
                 state.overlay_scroll = state.overlay_scroll.saturating_add(step).min(max_scroll);
+            }
+        }
+        Overlay::Tools { selected, .. } => {
+            let len = entropy::ToolId::ALL.len();
+            if up {
+                *selected = selected.saturating_sub(1);
+            } else if len > 0 {
+                *selected = (*selected + 1).min(len - 1);
             }
         }
         Overlay::Entropy { .. } => {}

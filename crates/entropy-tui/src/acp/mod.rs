@@ -1510,6 +1510,7 @@ pub(super) async fn spawn_acp_turn(
             .effective_minimal_context_for_active_profile(sess.connection.profile.as_deref())
             && sess.capabilities.bash
             && sess.capabilities.edits,
+        toolset: None,
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(
         &sess.project_name,
