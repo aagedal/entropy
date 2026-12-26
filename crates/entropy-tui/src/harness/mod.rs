@@ -178,7 +178,12 @@ impl ExternalHarnessRuntime {
             // placeholders (e.g. ACP `acp-agent-tools` or baseline Claude built-ins).
             entry.retain(|t| t.source != ExternalToolSource::Catalog);
         }
+        let has_live_tools = has_live_incoming
+            || entry.iter().any(|t| t.source == ExternalToolSource::Live);
         for tool in incoming {
+            if has_live_tools && tool.source == ExternalToolSource::Catalog {
+                continue;
+            }
             if let Some(existing) = entry
                 .iter_mut()
                 .find(|t| t.name.eq_ignore_ascii_case(&tool.name) && t.category == tool.category)

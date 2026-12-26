@@ -800,6 +800,11 @@ impl AppState {
                             "Discovered {live_count} live tool/capability entries from `{}`.",
                             spec.command
                         ));
+                    } else if self.external_harness.has_live_tools(&spec) {
+                        self.set_info_toast(format!(
+                            "Kept existing live tool entries for `{}`.",
+                            spec.command
+                        ));
                     } else {
                         self.set_info_toast(format!(
                             "Updated tool reference for `{}` (send a prompt to capture live session tools).",
@@ -1172,12 +1177,9 @@ impl AppState {
                         ..
                     }) = &mut self.overlay
                     {
-                        let now_ext = self.connection.is_external_harness();
-                        if *read_only != now_ext {
-                            *read_only = now_ext;
-                            *selected = 0;
-                            *inspect = None;
-                        }
+                        *read_only = self.connection.is_external_harness();
+                        *selected = 0;
+                        *inspect = None;
                     }
                 }
                 if !self.busy && self.welcome_anim_remaining == 0 && self.chat.messages.is_empty() {
@@ -1234,6 +1236,12 @@ impl AppState {
                     }
                 }
                 self.sync_minimal_context_for_active_profile();
+                if switched_ext && !self.connection.is_external_harness() {
+                    let effective = self.effective_toolset();
+                    if let Some(Overlay::Tools { draft, .. }) = &mut self.overlay {
+                        *draft = effective;
+                    }
+                }
                 if save_api_key && self.connection.reachable {
                     self.persist_global_api_key();
                 }
