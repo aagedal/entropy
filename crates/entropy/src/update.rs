@@ -324,11 +324,6 @@ impl ReleaseTarget {
                 format: ArchiveFormat::TarGz,
                 binary_name: "entropy",
             }),
-            ("macos", "x86_64") => Some(Self {
-                triple: "x86_64-apple-darwin",
-                format: ArchiveFormat::TarGz,
-                binary_name: "entropy",
-            }),
             ("linux", "x86_64") => Some(Self {
                 triple: "x86_64-unknown-linux-gnu",
                 format: ArchiveFormat::TarGz,
@@ -2333,5 +2328,14 @@ mod tests {
 
         let missing_deleted = PathBuf::from(format!("{} (deleted)", tmp.join("gone").display()));
         assert!(resolve_live_executable_path(missing_deleted).is_err());
+    }
+
+    #[test]
+    fn release_targets_skip_intel_macos() {
+        assert!(ReleaseTarget::for_os_arch("macos", "aarch64").is_some());
+        assert!(ReleaseTarget::for_os_arch("macos", "x86_64").is_none());
+        assert!(ReleaseTarget::for_os_arch("linux", "x86_64").is_some());
+        assert!(ReleaseTarget::for_os_arch("linux", "aarch64").is_some());
+        assert!(ReleaseTarget::for_os_arch("windows", "x86_64").is_some());
     }
 }

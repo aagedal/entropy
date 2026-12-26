@@ -10,7 +10,6 @@ from pathlib import Path
 
 REQUIRED_TARGETS = (
     "aarch64-apple-darwin",
-    "x86_64-apple-darwin",
     "aarch64-unknown-linux-gnu",
     "x86_64-unknown-linux-gnu",
 )
@@ -41,7 +40,7 @@ def parse_checksums(text: str) -> dict[str, str]:
 
 
 def render_formula(tag: str, repo: str, checksums: dict[str, str]) -> str:
-    """Renders a Homebrew `Entropy` formula targeting macOS (arm64/x64) and Linux (arm64/x64)."""
+    """Renders a Homebrew `Entropy` formula targeting macOS (arm64) and Linux (arm64/x64)."""
     clean_tag = tag.strip()
     if not re.fullmatch(r"[vV]?[0-9A-Za-z._+-]+", clean_tag):
         raise ValueError(f"Invalid release tag: {tag!r}")
@@ -60,7 +59,6 @@ def render_formula(tag: str, repo: str, checksums: dict[str, str]) -> str:
 
     base = f"https://github.com/{clean_repo}/releases/download/{clean_tag}"
     arm_mac = sha_for("aarch64-apple-darwin")
-    x64_mac = sha_for("x86_64-apple-darwin")
     arm_linux = sha_for("aarch64-unknown-linux-gnu")
     x64_linux = sha_for("x86_64-unknown-linux-gnu")
 
@@ -74,9 +72,6 @@ def render_formula(tag: str, repo: str, checksums: dict[str, str]) -> str:
     if Hardware::CPU.arm?
       url "{base}/entropy-{clean_tag}-aarch64-apple-darwin.tar.gz"
       sha256 "{arm_mac}"
-    else
-      url "{base}/entropy-{clean_tag}-x86_64-apple-darwin.tar.gz"
-      sha256 "{x64_mac}"
     end
   end
 
@@ -111,16 +106,16 @@ def run_self_test() -> int:
         for i, target in enumerate(REQUIRED_TARGETS)
     )
     parsed = parse_checksums(sample)
-    assert len(parsed) == 4
+    assert len(parsed) == 3
     formula = render_formula("v0.4.0", "aagedal/entropy", parsed)
     assert 'class Entropy < Formula' in formula
     assert 'version "0.4.0"' in formula
     assert 'entropy-v0.4.0-aarch64-apple-darwin.tar.gz' in formula
-    assert 'entropy-v0.4.0-x86_64-apple-darwin.tar.gz' in formula
+    assert 'x86_64-apple-darwin' not in formula
     assert 'entropy-v0.4.0-aarch64-unknown-linux-gnu.tar.gz' in formula
     assert 'entropy-v0.4.0-x86_64-unknown-linux-gnu.tar.gz' in formula
     assert 'sha256 "' + ("1" * 64) + '"' in formula
-    assert 'sha256 "' + ("4" * 64) + '"' in formula
+    assert 'sha256 "' + ("3" * 64) + '"' in formula
     assert 'quiet_system "#{bin}/entropy", "--version"' in formula
     assert 'assert_match version.to_s, shell_output("#{bin}/entropy --version")' in formula
     assert "elsif Hardware::CPU.intel? && Hardware::CPU.is_64_bit?" in formula

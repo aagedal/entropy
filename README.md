@@ -12,7 +12,7 @@ See [COMPARISON.md](COMPARISON.md) for a detailed comparison with **Pi**, **Open
 
 ## Quick Start
 
-Prebuilt binaries (macOS Apple Silicon / Intel, Linux x86_64 / arm64, Windows x86_64) and a Homebrew formula (`entropy.rb`) are published on [GitHub Releases](https://github.com/aagedal/entropy/releases), or install from source (Rust 1.90+):
+Prebuilt binaries (macOS Apple Silicon, Linux x86_64 / arm64, Windows x86_64) and a Homebrew formula (`entropy.rb`) are published on [GitHub Releases](https://github.com/aagedal/entropy/releases), or install from source (Rust 1.90+):
 
 ```sh
 # Install via Cargo
