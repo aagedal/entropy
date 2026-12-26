@@ -1,8 +1,10 @@
 //! OpenAI-compatible SSE stream parsing, token usage telemetry, and stop-reason normalization.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::bail;
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::ToolCall;
@@ -589,8 +591,7 @@ pub fn normalize_inline_thinking(reply: &mut StreamReply) {
 }
 
 fn is_valid_json_object(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_ok_and(|v| v.is_object())
+    crate::wire::is_valid_json_object(raw)
 }
 
 pub(crate) fn is_truncated_tool_call(reply: &StreamReply, call: &ToolCall) -> bool {
@@ -634,137 +635,611 @@ pub fn consume_sse_event(
     consume_sse_event_with_state(raw, reply, calls, &mut state)
 }
 
+#[derive(Deserialize)]
+struct OpenAiSseChunk<'a> {
+    #[serde(default)]
+    error: Option<Value>,
+    #[serde(default)]
+    usage: Option<OpenAiSseUsage>,
+    #[serde(default)]
+    timings: Option<OpenAiSseTimings>,
+    #[serde(default, borrow)]
+    choices: Option<OpenAiSseChoices<'a>>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiSseUsage {
+    #[serde(default)]
+    prompt_tokens: Option<u64>,
+    #[serde(default)]
+    completion_tokens: Option<u64>,
+    #[serde(default)]
+    total_tokens: Option<u64>,
+    #[serde(default)]
+    prompt_cache_hit_tokens: Option<u64>,
+    #[serde(default)]
+    prompt_tokens_details: Option<OpenAiSsePromptDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<OpenAiSseCompletionDetails>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiSsePromptDetails {
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiSseCompletionDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiSseTimings {
+    #[serde(default)]
+    cache_n: Option<u64>,
+    #[serde(default)]
+    prompt_n: Option<u64>,
+    #[serde(default)]
+    predicted_n: Option<u64>,
+}
+
+/// Captures `choices[0].delta` and the last non-empty `finish_reason` across `choices`
+/// without allocating a `Vec` for the `choices` array on every streamed token.
+struct OpenAiSseChoices<'a> {
+    first_delta: Option<OpenAiSseDelta<'a>>,
+    last_finish_reason: Option<Cow<'a, str>>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for OpenAiSseChoices<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ChoicesVisitor<'a>(std::marker::PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for ChoicesVisitor<'a> {
+            type Value = OpenAiSseChoices<'a>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("choices array")
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut first_delta = None;
+                let mut last_finish_reason = None;
+                let mut idx = 0usize;
+                while let Some(choice) = seq.next_element::<OpenAiSseChoice<'a>>()? {
+                    if idx == 0 {
+                        first_delta = choice.delta;
+                    }
+                    if let Some(reason) = choice.finish_reason
+                        && !reason.is_empty()
+                    {
+                        last_finish_reason = Some(reason);
+                    }
+                    idx += 1;
+                }
+                Ok(OpenAiSseChoices {
+                    first_delta,
+                    last_finish_reason,
+                })
+            }
+        }
+        deserializer.deserialize_seq(ChoicesVisitor(std::marker::PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenAiSseChoice<'a> {
+    #[serde(default, borrow)]
+    finish_reason: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    delta: Option<OpenAiSseDelta<'a>>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiSseDelta<'a> {
+    #[serde(default, borrow)]
+    content: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    refusal: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    reasoning_content: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    reasoning: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    tool_calls: Option<Vec<OpenAiSseToolCall<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiSseToolCall<'a> {
+    #[serde(default)]
+    index: Option<u64>,
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    function: Option<OpenAiSseToolCallFn<'a>>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiSseToolCallFn<'a> {
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    arguments: Option<OpenAiSseToolArgs<'a>>,
+}
+
+enum OpenAiSseToolArgs<'a> {
+    Str(Cow<'a, str>),
+    Obj(Value),
+    Other,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for OpenAiSseToolArgs<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ArgsVisitor<'a>(std::marker::PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for ArgsVisitor<'a> {
+            type Value = OpenAiSseToolArgs<'a>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("tool call arguments string or object")
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(OpenAiSseToolArgs::Str(Cow::Borrowed(v)))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OpenAiSseToolArgs::Str(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OpenAiSseToolArgs::Str(Cow::Owned(v)))
+            }
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let val = Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(OpenAiSseToolArgs::Obj(val))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OpenAiSseToolArgs::Other)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OpenAiSseToolArgs::Other)
+            }
+        }
+        deserializer.deserialize_any(ArgsVisitor(std::marker::PhantomData))
+    }
+}
+
+fn handle_openai_sse_error(error: &Value) -> anyhow::Result<()> {
+    let code_str: Option<String> = error
+        .get("code")
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_i64().map(|n| format!("status {n}")))
+        })
+        .or_else(|| error.get("type").and_then(Value::as_str).map(str::to_string))
+        .or_else(|| error.get("status").and_then(Value::as_str).map(str::to_string))
+        .filter(|s| !s.trim().is_empty());
+    let msg = error
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| error.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| error.to_string());
+    if let Some(code) = code_str {
+        bail!("the model server said ({code}): {msg}");
+    }
+    bail!("the model server said: {msg}");
+}
+
+fn consume_openai_sse_value(
+    value: &Value,
+    reply: &mut StreamReply,
+    calls: &mut Vec<ToolCall>,
+    state: &mut OpenAiStreamState,
+) -> anyhow::Result<()> {
+    if let Some(error) = value.get("error").filter(|v| !v.is_null()) {
+        return handle_openai_sse_error(error);
+    }
+    let mut usage_recorded = false;
+    if let Some(usage) = value.get("usage").and_then(Value::as_object) {
+        let prev = reply.usage;
+        let raw_prompt = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let raw_completion = usage
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let prompt_tokens = if raw_prompt > 0 {
+            raw_prompt
+        } else {
+            prev.map_or(0, |u| u.prompt_tokens)
+        };
+        let completion_tokens = if raw_completion > 0 {
+            raw_completion
+        } else {
+            prev.map_or(0, |u| u.completion_tokens)
+        };
+        let cached_tokens = usage
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+            .or_else(|| {
+                usage
+                    .get("prompt_cache_hit_tokens")
+                    .and_then(Value::as_u64)
+                    .filter(|&n| n > 0)
+            })
+            .or_else(|| {
+                value
+                    .get("timings")
+                    .and_then(|t| t.get("cache_n"))
+                    .and_then(Value::as_u64)
+                    .filter(|&n| n > 0)
+            })
+            .unwrap_or_else(|| prev.map_or(0, |u| u.cached_tokens));
+        if let Some(rt) = usage
+            .get("completion_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(Value::as_u64)
+            && rt > 0
+        {
+            reply.reasoning_tokens = rt;
+        }
+        let computed_total = prompt_tokens.saturating_add(completion_tokens);
+        let total_tokens = usage
+            .get("total_tokens")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+            .map(|n| n.max(computed_total))
+            .unwrap_or(computed_total);
+        if total_tokens > 0 {
+            reply.usage = Some(TokenUsage {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                cached_tokens,
+                cache_write_tokens: 0,
+            });
+            usage_recorded = true;
+        }
+    }
+    if !usage_recorded
+        && let Some(timings) = value.get("timings").and_then(Value::as_object)
+    {
+        let cache_n = timings.get("cache_n").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(u) = reply.usage.as_mut() {
+            if cache_n > 0 {
+                u.cached_tokens = cache_n;
+            }
+        } else {
+            let prompt_n = timings.get("prompt_n").and_then(Value::as_u64).unwrap_or(0);
+            let pred_n = timings.get("predicted_n").and_then(Value::as_u64).unwrap_or(0);
+            let prompt_tokens = cache_n.saturating_add(prompt_n);
+            let total_tokens = prompt_tokens.saturating_add(pred_n);
+            if total_tokens > 0 {
+                reply.usage = Some(TokenUsage {
+                    prompt_tokens,
+                    completion_tokens: pred_n,
+                    total_tokens,
+                    cached_tokens: cache_n,
+                    cache_write_tokens: 0,
+                });
+            }
+        }
+    }
+    if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+        for choice in choices {
+            if let Some(reason) = choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                && reply.refusal.trim().is_empty()
+            {
+                reply.stop_reason = Some(StopReason::from_openai_finish_reason(reason));
+            }
+        }
+    }
+    read_delta_with_state(&value["choices"][0]["delta"], reply, calls, state);
+    Ok(())
+}
+
 pub(crate) fn consume_sse_event_with_state(
     raw: &[u8],
     reply: &mut StreamReply,
     calls: &mut Vec<ToolCall>,
     state: &mut OpenAiStreamState,
 ) -> anyhow::Result<()> {
-    for value in crate::wire::extract_sse_json_values(raw) {
-        if let Some(error) = value.get("error").filter(|v| !v.is_null()) {
-            let code_str: Option<String> = error
-                .get("code")
-                .and_then(|v| {
-                    v.as_str()
-                        .map(str::to_string)
-                        .or_else(|| v.as_i64().map(|n| format!("status {n}")))
-                })
-                .or_else(|| error.get("type").and_then(Value::as_str).map(str::to_string))
-                .or_else(|| error.get("status").and_then(Value::as_str).map(str::to_string))
-                .filter(|s| !s.trim().is_empty());
-            let msg = error
-                .get("message")
-                .and_then(Value::as_str)
-                .or_else(|| error.as_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| error.to_string());
-            if let Some(code) = code_str {
-                bail!("the model server said ({code}): {msg}");
+    crate::wire::for_each_sse_json_payload(raw, |payload| {
+        if let Ok(chunk) = serde_json::from_str::<OpenAiSseChunk<'_>>(payload) {
+            if let Some(error) = chunk.error.as_ref().filter(|v| !v.is_null()) {
+                handle_openai_sse_error(error)?;
             }
-            bail!("the model server said: {msg}");
-        }
-        let mut usage_recorded = false;
-        if let Some(usage) = value.get("usage").and_then(Value::as_object) {
-            let prev = reply.usage;
-            let raw_prompt = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-            let raw_completion = usage
-                .get("completion_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let prompt_tokens = if raw_prompt > 0 {
-                raw_prompt
-            } else {
-                prev.map_or(0, |u| u.prompt_tokens)
-            };
-            let completion_tokens = if raw_completion > 0 {
-                raw_completion
-            } else {
-                prev.map_or(0, |u| u.completion_tokens)
-            };
-            let cached_tokens = usage
-                .get("prompt_tokens_details")
-                .and_then(|d| d.get("cached_tokens"))
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0)
-                .or_else(|| {
-                    usage
-                        .get("prompt_cache_hit_tokens")
-                        .and_then(Value::as_u64)
-                        .filter(|&n| n > 0)
-                })
-                .or_else(|| {
-                    value
-                        .get("timings")
-                        .and_then(|t| t.get("cache_n"))
-                        .and_then(Value::as_u64)
-                        .filter(|&n| n > 0)
-                })
-                .unwrap_or_else(|| prev.map_or(0, |u| u.cached_tokens));
-            if let Some(rt) = usage
-                .get("completion_tokens_details")
-                .and_then(|d| d.get("reasoning_tokens"))
-                .and_then(Value::as_u64)
-                && rt > 0
-            {
-                reply.reasoning_tokens = rt;
-            }
-            let computed_total = prompt_tokens.saturating_add(completion_tokens);
-            let total_tokens = usage
-                .get("total_tokens")
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0)
-                .map(|n| n.max(computed_total))
-                .unwrap_or(computed_total);
-            if total_tokens > 0 {
-                reply.usage = Some(TokenUsage {
-                    prompt_tokens,
-                    completion_tokens,
-                    total_tokens,
-                    cached_tokens,
-                    cache_write_tokens: 0,
-                });
-                usage_recorded = true;
-            }
-        }
-        if !usage_recorded
-            && let Some(timings) = value.get("timings").and_then(Value::as_object)
-        {
-            let cache_n = timings.get("cache_n").and_then(Value::as_u64).unwrap_or(0);
-            if let Some(u) = reply.usage.as_mut() {
-                if cache_n > 0 {
-                    u.cached_tokens = cache_n;
+            let mut usage_recorded = false;
+            if let Some(usage) = chunk.usage.as_ref() {
+                let prev = reply.usage;
+                let raw_prompt = usage.prompt_tokens.unwrap_or(0);
+                let raw_completion = usage.completion_tokens.unwrap_or(0);
+                let prompt_tokens = if raw_prompt > 0 {
+                    raw_prompt
+                } else {
+                    prev.map_or(0, |u| u.prompt_tokens)
+                };
+                let completion_tokens = if raw_completion > 0 {
+                    raw_completion
+                } else {
+                    prev.map_or(0, |u| u.completion_tokens)
+                };
+                let cached_tokens = usage
+                    .prompt_tokens_details
+                    .as_ref()
+                    .and_then(|d| d.cached_tokens)
+                    .filter(|&n| n > 0)
+                    .or_else(|| usage.prompt_cache_hit_tokens.filter(|&n| n > 0))
+                    .or_else(|| {
+                        chunk
+                            .timings
+                            .as_ref()
+                            .and_then(|t| t.cache_n)
+                            .filter(|&n| n > 0)
+                    })
+                    .unwrap_or_else(|| prev.map_or(0, |u| u.cached_tokens));
+                if let Some(rt) = usage
+                    .completion_tokens_details
+                    .as_ref()
+                    .and_then(|d| d.reasoning_tokens)
+                    && rt > 0
+                {
+                    reply.reasoning_tokens = rt;
                 }
-            } else {
-                let prompt_n = timings.get("prompt_n").and_then(Value::as_u64).unwrap_or(0);
-                let pred_n = timings.get("predicted_n").and_then(Value::as_u64).unwrap_or(0);
-                let prompt_tokens = cache_n.saturating_add(prompt_n);
-                let total_tokens = prompt_tokens.saturating_add(pred_n);
+                let computed_total = prompt_tokens.saturating_add(completion_tokens);
+                let total_tokens = usage
+                    .total_tokens
+                    .filter(|&n| n > 0)
+                    .map(|n| n.max(computed_total))
+                    .unwrap_or(computed_total);
                 if total_tokens > 0 {
                     reply.usage = Some(TokenUsage {
                         prompt_tokens,
-                        completion_tokens: pred_n,
+                        completion_tokens,
                         total_tokens,
-                        cached_tokens: cache_n,
+                        cached_tokens,
                         cache_write_tokens: 0,
                     });
+                    usage_recorded = true;
                 }
             }
-        }
-        if let Some(choices) = value.get("choices").and_then(Value::as_array) {
-            for choice in choices {
-                if let Some(reason) = choice
-                    .get("finish_reason")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+            if !usage_recorded
+                && let Some(timings) = chunk.timings.as_ref()
+            {
+                let cache_n = timings.cache_n.unwrap_or(0);
+                if let Some(u) = reply.usage.as_mut() {
+                    if cache_n > 0 {
+                        u.cached_tokens = cache_n;
+                    }
+                } else {
+                    let prompt_n = timings.prompt_n.unwrap_or(0);
+                    let pred_n = timings.predicted_n.unwrap_or(0);
+                    let prompt_tokens = cache_n.saturating_add(prompt_n);
+                    let total_tokens = prompt_tokens.saturating_add(pred_n);
+                    if total_tokens > 0 {
+                        reply.usage = Some(TokenUsage {
+                            prompt_tokens,
+                            completion_tokens: pred_n,
+                            total_tokens,
+                            cached_tokens: cache_n,
+                            cache_write_tokens: 0,
+                        });
+                    }
+                }
+            }
+            if let Some(choices) = chunk.choices {
+                if let Some(reason) = choices.last_finish_reason.as_deref()
                     && reply.refusal.trim().is_empty()
                 {
                     reply.stop_reason = Some(StopReason::from_openai_finish_reason(reason));
                 }
+                if let Some(delta) = choices.first_delta {
+                    if let Some(text) = delta.content.as_deref() {
+                        reply.content.push_str(text);
+                    }
+                    if let Some(refusal) = delta.refusal.as_deref() {
+                        reply.refusal.push_str(refusal);
+                        if !refusal.trim().is_empty() {
+                            reply.stop_reason = Some(StopReason::Other("refusal".into()));
+                        }
+                    }
+                    if let Some(text) = delta
+                        .reasoning_content
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or(delta.reasoning.as_deref())
+                    {
+                        reply.reasoning.push_str(text);
+                    }
+                    if let Some(tc_list) = delta.tool_calls {
+                        for tc in tc_list {
+                            let new_id = tc.id.as_deref().filter(|s| !s.is_empty());
+                            let (fn_name, args) = match tc.function {
+                                Some(f) => (f.name, f.arguments),
+                                None => (None, None),
+                            };
+                            let incoming_name = fn_name.as_deref().filter(|s| !s.is_empty());
+                            apply_openai_tool_call_delta(
+                                tc.index,
+                                new_id,
+                                incoming_name,
+                                args,
+                                calls,
+                                state,
+                            );
+                        }
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        // Fallback for non-standard provider schemas (e.g. non-string content fields).
+        if let Ok(value) = serde_json::from_str::<Value>(payload) {
+            consume_openai_sse_value(&value, reply, calls, state)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+}
+
+fn apply_openai_tool_call_delta(
+    raw_index: Option<u64>,
+    new_id: Option<&str>,
+    incoming_name: Option<&str>,
+    args: Option<OpenAiSseToolArgs<'_>>,
+    calls: &mut Vec<ToolCall>,
+    state: &mut OpenAiStreamState,
+) {
+    let has_new_id = new_id.is_some();
+    let slot_has_complete_json_args = |slot: &ToolCall| -> bool {
+        let trimmed = slot.arguments.trim();
+        !trimmed.is_empty()
+            && trimmed.starts_with('{')
+            && trimmed.ends_with('}')
+            && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
+    };
+    let index = match raw_index {
+        Some(i) if i <= 256 => {
+            let wire_idx = i as usize;
+            if let Some(id) = new_id {
+                if let Some(existing) = calls.iter().position(|c| c.id == id) {
+                    state.index_to_slot.insert(wire_idx, existing);
+                    existing
+                } else {
+                    let mapped = state.index_to_slot.get(&wire_idx).copied().unwrap_or(wire_idx);
+                    let claimed_by_other_wire = !state.index_to_slot.contains_key(&wire_idx)
+                        && (state.redirected_slots.contains(&mapped)
+                            || state.index_to_slot.values().any(|&s| s == mapped));
+                    let slot_already_occupied = mapped < calls.len()
+                        && (claimed_by_other_wire
+                            || (!calls[mapped].id.is_empty() && calls[mapped].id != id)
+                            || (calls[mapped].id.is_empty()
+                                && !calls[mapped].name.is_empty()
+                                && (incoming_name
+                                    .is_some_and(|n| n != calls[mapped].name.as_str())
+                                    || (incoming_name.is_some()
+                                        && slot_has_complete_json_args(&calls[mapped])))));
+                    if slot_already_occupied {
+                        if calls.len() > 256 {
+                            return;
+                        }
+                        let new_slot = calls.len();
+                        state.index_to_slot.insert(wire_idx, new_slot);
+                        if new_slot != wire_idx {
+                            state.redirected_slots.insert(new_slot);
+                        }
+                        new_slot
+                    } else {
+                        state.index_to_slot.insert(wire_idx, mapped);
+                        mapped
+                    }
+                }
+            } else {
+                let mapped = match state.index_to_slot.get(&wire_idx).copied() {
+                    Some(slot) => slot,
+                    None if wire_idx < calls.len()
+                        && (state.redirected_slots.contains(&wire_idx)
+                            || state.index_to_slot.values().any(|&s| s == wire_idx)) =>
+                    {
+                        if calls.len() > 256 {
+                            return;
+                        }
+                        let new_slot = calls.len();
+                        state.index_to_slot.insert(wire_idx, new_slot);
+                        if new_slot != wire_idx {
+                            state.redirected_slots.insert(new_slot);
+                        }
+                        new_slot
+                    }
+                    None => wire_idx,
+                };
+                let starts_new_unnamed_call = mapped < calls.len()
+                    && !calls[mapped].name.is_empty()
+                    && incoming_name.is_some_and(|n| {
+                        slot_has_complete_json_args(&calls[mapped])
+                            || (n != calls[mapped].name.as_str()
+                                && !calls[mapped].arguments.is_empty())
+                    });
+                if starts_new_unnamed_call {
+                    if calls.len() > 256 {
+                        return;
+                    }
+                    let new_slot = calls.len();
+                    state.index_to_slot.insert(wire_idx, new_slot);
+                    if new_slot != wire_idx {
+                        state.redirected_slots.insert(new_slot);
+                    }
+                    new_slot
+                } else {
+                    mapped
+                }
             }
         }
-        read_delta_with_state(&value["choices"][0]["delta"], reply, calls, state);
+        Some(_) => return,
+        None => {
+            if let Some(id) = new_id {
+                if let Some(existing) = calls.iter().position(|c| c.id == id) {
+                    existing
+                } else if calls.len() <= 256 {
+                    calls.len()
+                } else {
+                    return;
+                }
+            } else if !has_new_id && !calls.is_empty() {
+                let last_idx = calls.len() - 1;
+                let starts_new_unnamed_call = !calls[last_idx].name.is_empty()
+                    && incoming_name.is_some_and(|n| {
+                        slot_has_complete_json_args(&calls[last_idx])
+                            || (n != calls[last_idx].name.as_str()
+                                && !calls[last_idx].arguments.is_empty())
+                    });
+                if starts_new_unnamed_call {
+                    if calls.len() > 256 {
+                        return;
+                    }
+                    calls.len()
+                } else {
+                    last_idx
+                }
+            } else if calls.len() <= 256 {
+                calls.len()
+            } else {
+                return;
+            }
+        }
+    };
+    if calls.len() <= index {
+        calls.resize(index + 1, ToolCall::default());
     }
-    Ok(())
+    let call = &mut calls[index];
+    if let Some(id) = new_id {
+        call.id = id.to_string();
+    }
+    if let Some(name) = incoming_name
+        && (call.name.is_empty() || call.name != name)
+    {
+        call.name.push_str(name);
+    }
+    match args {
+        Some(OpenAiSseToolArgs::Str(arguments)) => call.arguments.push_str(&arguments),
+        Some(OpenAiSseToolArgs::Obj(obj)) if call.arguments.trim().is_empty() => {
+            call.arguments = obj.to_string();
+        }
+        _ => {}
+    }
 }
 
 pub fn read_delta(delta: &Value, reply: &mut StreamReply, calls: &mut Vec<ToolCall>) {
@@ -1133,6 +1608,39 @@ mod tests {
         assert_eq!(calls[0].name, "read");
         let parsed: Value = serde_json::from_str(&calls[0].arguments).unwrap();
         assert_eq!(parsed["path"], "src/lib.rs");
+    }
+
+    #[test]
+    fn typed_sse_fast_path_handles_escapes_usage_timings_and_nonstandard_fallback() {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        let mut state = OpenAiStreamState::default();
+
+        // 1. Escaped strings, null fields, and timings + usage in typed fast path.
+        let ev1 = r#"data: {"choices":[{"index":0,"delta":{"content":"line1\n\"quoted\"","reasoning_content":"step 1\t→ ok"},"finish_reason":null}],"timings":{"cache_n":120,"prompt_n":30,"predicted_n":10}}"#.as_bytes();
+        consume_sse_event_with_state(ev1, &mut reply, &mut calls, &mut state).unwrap();
+        assert_eq!(reply.content, "line1\n\"quoted\"");
+        assert_eq!(reply.reasoning, "step 1\t→ ok");
+        assert_eq!(reply.usage.unwrap().cached_tokens, 120);
+
+        // 2. Usage chunk with prompt_tokens_details and completion_tokens_details.
+        let ev2 = br#"data: {"choices":[],"usage":{"prompt_tokens":200,"completion_tokens":45,"total_tokens":245,"prompt_tokens_details":{"cached_tokens":150},"completion_tokens_details":{"reasoning_tokens":20}}}"#;
+        consume_sse_event_with_state(ev2, &mut reply, &mut calls, &mut state).unwrap();
+        assert_eq!(reply.usage.unwrap().prompt_tokens, 200);
+        assert_eq!(reply.usage.unwrap().cached_tokens, 150);
+        assert_eq!(reply.reasoning_tokens, 20);
+
+        // 3. Non-standard schema (e.g. content as array) falls back cleanly without erroring.
+        let ev3 = br#"data: {"choices":[{"index":0,"delta":{"content":[{"type":"text"}]},"finish_reason":"stop"}]}"#;
+        consume_sse_event_with_state(ev3, &mut reply, &mut calls, &mut state).unwrap();
+        assert_eq!(reply.stop_reason, Some(StopReason::Stop));
+
+        // 4. Zero-DOM `is_valid_json_object` and `repair_tool_arguments` fast path.
+        assert!(crate::wire::is_valid_json_object(r#"{"path":"a.rs","nested":{"x":[1,2,3]}}"#));
+        assert!(!crate::wire::is_valid_json_object(r#"[1, 2, 3]"#));
+        assert!(!crate::wire::is_valid_json_object(r#"{"path":"unterminated"#));
+        let valid_large = format!(r#"{{"path":"big.rs","content":"{}"}}"#, "a".repeat(64 * 1024));
+        assert_eq!(crate::wire::repair_tool_arguments(&valid_large), valid_large);
     }
 }
 

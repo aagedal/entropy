@@ -802,14 +802,90 @@ fn sanitize_gemini_schema_inner<'a>(
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiSseChunk<'a> {
+    #[serde(default)]
+    error: Option<Value>,
+    #[serde(default, borrow)]
+    prompt_feedback: Option<GeminiPromptFeedback<'a>>,
+    #[serde(default, borrow)]
+    candidates: Option<Vec<GeminiCandidate<'a>>>,
+    #[serde(default)]
+    usage_metadata: Option<GeminiUsageMetadata>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiPromptFeedback<'a> {
+    #[serde(default, borrow)]
+    block_reason: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiCandidate<'a> {
+    #[serde(default, borrow)]
+    content: Option<GeminiContent<'a>>,
+    #[serde(default, borrow)]
+    finish_reason: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(serde::Deserialize)]
+struct GeminiContent<'a> {
+    #[serde(default, borrow)]
+    parts: Option<Vec<GeminiPart<'a>>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiPart<'a> {
+    #[serde(default, borrow)]
+    text: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    thought: Option<bool>,
+    #[serde(default, borrow)]
+    thought_signature: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    function_call: Option<GeminiFunctionCall<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct GeminiFunctionCall<'a> {
+    #[serde(default, borrow)]
+    id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    name: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    args: Option<Value>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiUsageMetadata {
+    #[serde(default)]
+    prompt_token_count: Option<u64>,
+    #[serde(default)]
+    candidates_token_count: Option<u64>,
+    #[serde(default)]
+    thoughts_token_count: Option<u64>,
+    #[serde(default)]
+    total_token_count: Option<u64>,
+    #[serde(default)]
+    cached_content_token_count: Option<u64>,
+}
+
 /// Consumes one SSE event block emitted by Google Gemini `:streamGenerateContent?alt=sse`.
 pub fn consume_gemini_sse(
     raw: &[u8],
     reply: &mut StreamReply,
     calls: &mut Vec<ToolCall>,
 ) -> anyhow::Result<()> {
-    for chunk in super::extract_sse_json_values(raw) {
-        if let Some(err) = chunk.get("error").filter(|v| !v.is_null()) {
+    super::for_each_sse_json_payload(raw, |payload| {
+        let Ok(chunk) = serde_json::from_str::<GeminiSseChunk<'_>>(payload) else {
+            return Ok(false);
+        };
+        if let Some(err) = chunk.error.as_ref().filter(|v| !v.is_null()) {
             let code = err["code"].as_u64();
             let status = err["status"].as_str().unwrap_or("");
             let msg = err["message"]
@@ -824,20 +900,24 @@ pub fn consume_gemini_sse(
             }
         }
 
-        if chunk["candidates"].as_array().is_none_or(|c| c.is_empty())
-            && let Some(block_reason) = chunk["promptFeedback"]["blockReason"]
-                .as_str()
+        let candidates_empty = chunk.candidates.as_ref().is_none_or(Vec::is_empty);
+        if candidates_empty
+            && let Some(block_reason) = chunk
+                .prompt_feedback
+                .as_ref()
+                .and_then(|pf| pf.block_reason.as_deref())
                 .filter(|s| !s.is_empty())
         {
             bail!("Gemini blocked prompt: {block_reason}");
         }
 
-        if let Some(candidate) = chunk["candidates"].as_array().and_then(|c| c.first()) {
-            if let Some(parts) = candidate["content"]["parts"].as_array() {
+        if let Some(candidate) = chunk.candidates.as_ref().and_then(|c| c.first()) {
+            if let Some(parts) = candidate.content.as_ref().and_then(|c| c.parts.as_ref()) {
                 for part in parts {
-                    let has_fc = part.get("functionCall").is_some_and(Value::is_object);
-                    if let Some(sig) = part["thoughtSignature"]
-                        .as_str()
+                    let has_fc = part.function_call.is_some();
+                    if let Some(sig) = part
+                        .thought_signature
+                        .as_deref()
                         .filter(|s| !s.is_empty())
                         && (calls.is_empty() || (has_fc && reply.reasoning_signature.is_none()))
                     {
@@ -845,27 +925,29 @@ pub fn consume_gemini_sse(
                         // subsequent `functionCall` parts nor trailing non-FC parts overwrite it.
                         reply.reasoning_signature = Some(sig.to_string());
                     }
-                    if part["thought"].as_bool() == Some(true) {
-                        if let Some(t) = part["text"].as_str() {
+                    if part.thought == Some(true) {
+                        if let Some(t) = part.text.as_deref() {
                             reply.reasoning.push_str(t);
                         }
-                    } else if let Some(t) = part["text"].as_str() {
+                    } else if let Some(t) = part.text.as_deref() {
                         reply.content.push_str(t);
                     }
-                    if let Some(fc) = part.get("functionCall").filter(|v| v.is_object())
+                    if let Some(fc) = part.function_call.as_ref()
                         && calls.len() < super::MAX_STREAM_TOOL_CALLS
                     {
-                        let name = fc["name"].as_str().unwrap_or("").to_string();
+                        let name = fc.name.as_deref().unwrap_or("").to_string();
                         if !name.is_empty() {
-                            let id = fc["id"]
-                                .as_str()
+                            let id = fc
+                                .id
+                                .as_deref()
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_string)
                                 .unwrap_or_else(|| super::next_synthetic_call_id("gemini_call"));
                             let arguments = fc
-                                .get("args")
+                                .args
+                                .as_ref()
                                 .filter(|v| !v.is_null())
-                                .map(|v| v.to_string())
+                                .map(Value::to_string)
                                 .unwrap_or_else(|| "{}".to_string());
                             calls.push(ToolCall {
                                 id,
@@ -876,8 +958,9 @@ pub fn consume_gemini_sse(
                     }
                 }
             }
-            if let Some(reason) = candidate["finishReason"]
-                .as_str()
+            if let Some(reason) = candidate
+                .finish_reason
+                .as_deref()
                 .filter(|r| !r.is_empty())
             {
                 reply.stop_reason = Some(match reason {
@@ -894,24 +977,24 @@ pub fn consume_gemini_sse(
             }
         }
 
-        if let Some(usage) = chunk.get("usageMetadata").filter(|v| v.is_object()) {
-            let prompt = usage["promptTokenCount"].as_u64().unwrap_or(0);
-            let candidates = usage["candidatesTokenCount"].as_u64().unwrap_or(0);
-            let thoughts = usage["thoughtsTokenCount"].as_u64().unwrap_or(0);
-            let total = usage["totalTokenCount"].as_u64().unwrap_or(0);
+        if let Some(usage) = chunk.usage_metadata.as_ref() {
+            let prompt = usage.prompt_token_count.unwrap_or(0);
+            let candidates = usage.candidates_token_count.unwrap_or(0);
+            let thoughts = usage.thoughts_token_count.unwrap_or(0);
+            let total = usage.total_token_count.unwrap_or(0);
             let completion_sum = candidates.saturating_add(thoughts);
             let completion = if completion_sum > 0 {
                 completion_sum
             } else {
                 total.saturating_sub(prompt)
             };
-            let cached = usage["cachedContentTokenCount"].as_u64().unwrap_or(0);
+            let cached = usage.cached_content_token_count.unwrap_or(0);
             if thoughts > 0 {
                 reply.reasoning_tokens = thoughts;
             }
             update_usage_with_cache(reply, prompt, completion, cached, 0);
         }
-    }
-    Ok(())
+        Ok(true)
+    })
 }
 

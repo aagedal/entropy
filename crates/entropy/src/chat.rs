@@ -441,9 +441,9 @@ impl ChatStore {
     pub fn load(&self, project: &str, id: &str) -> anyhow::Result<Chat> {
         anyhow::ensure!(valid_id(id), "bad chat id");
         let path = self.folder(project)?.join(format!("{id}.json"));
-        let raw = std::fs::read_to_string(&path)
+        let bytes = std::fs::read(&path)
             .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-        Ok(serde_json::from_str(&raw)?)
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     fn prepare_chat_for_save(&self, chat: &mut Chat) -> anyhow::Result<PathBuf> {
@@ -524,9 +524,9 @@ impl ChatStore {
         let bytes = if tokio::runtime::Handle::try_current()
             .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
         {
-            tokio::task::block_in_place(|| serde_json::to_vec(chat))?
+            tokio::task::block_in_place(|| serialize_chat_bytes(chat))?
         } else {
-            serde_json::to_vec(chat)?
+            serialize_chat_bytes(chat)?
         };
         tokio::task::spawn_blocking(move || {
             let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -582,12 +582,12 @@ impl ChatStore {
             return Ok(());
         }
         guard.absorb_metrics(prompt_tokens, completion_tokens, cost_usd);
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(s) => s,
+        let raw = match std::fs::read(&path) {
+            Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(anyhow::anyhow!("{}: {e}", path.display())),
         };
-        let mut on_disk: Chat = serde_json::from_str(&raw)?;
+        let mut on_disk: Chat = serde_json::from_slice(&raw)?;
         let new_prompt = on_disk.session_prompt_tokens.max(guard.max_prompt_tokens);
         let new_completion = on_disk
             .session_completion_tokens
@@ -612,27 +612,66 @@ impl ChatStore {
     /// lexing their `messages` array) and counts top-level `messages` without allocating full
     /// `serde_json::Value` trees.
     pub fn list(&self, project: &str) -> Vec<ChatSummary> {
+        use std::io::Read as _;
+
         let Ok(dir) = self.folder(project) else {
             return Vec::new();
         };
-        let mut chats: Vec<ChatSummary> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| is_chat_json_path(&e.path()))
-            .filter_map(|e| {
-                let file = std::fs::File::open(e.path()).ok()?;
-                serde_json::from_reader::<_, ChatListHeader>(std::io::BufReader::new(file)).ok()
-            })
-            .map(|c| ChatSummary {
-                id: c.id,
-                title: c.title,
-                updated: c.updated,
-                parent_id: c.parent_id,
-                forked_at: c.forked_at,
-                message_count: c.messages,
-            })
-            .collect();
+        // Reuse a single scratch buffer across files and parse via `from_slice` (3-4x faster than
+        // byte-by-byte `from_reader(BufReader)`), checking the 8 KiB prefix first so multi-MB
+        // sub-agent transcripts are skipped without reading them to EOF.
+        let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+        let mut chats: Vec<ChatSummary> = Vec::new();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if !is_chat_json_path(&path) {
+                continue;
+            }
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            buf.clear();
+            let mut prefix = [0u8; CHILD_HEADER_PREFIX_BYTES];
+            let mut filled = 0usize;
+            let mut hit_eof = false;
+            while filled < prefix.len() {
+                match file.read(&mut prefix[filled..]) {
+                    Ok(0) => {
+                        hit_eof = true;
+                        break;
+                    }
+                    Ok(n) => filled += n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        filled = 0;
+                        hit_eof = true;
+                        break;
+                    }
+                }
+            }
+            if filled == 0 {
+                continue;
+            }
+            if scan_child_header_prefix(&prefix[..filled])
+                .is_some_and(|h| h.subagent.is_some())
+            {
+                continue;
+            }
+            buf.extend_from_slice(&prefix[..filled]);
+            if !hit_eof && file.read_to_end(&mut buf).is_err() {
+                continue;
+            }
+            if let Ok(c) = serde_json::from_slice::<ChatListHeader>(&buf) {
+                chats.push(ChatSummary {
+                    id: c.id,
+                    title: c.title,
+                    updated: c.updated,
+                    parent_id: c.parent_id,
+                    forked_at: c.forked_at,
+                    message_count: c.messages,
+                });
+            }
+        }
         chats.sort_by_key(|c| std::cmp::Reverse(c.updated));
         chats
     }
@@ -665,13 +704,14 @@ impl ChatStore {
             .collect();
 
         let mut ranked: Vec<(u8, usize, u64, ChatSearchHit)> = Vec::new();
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
             if !is_chat_json_path(&path) {
                 continue;
             }
             // Skip sub-agent transcripts via the 8 KiB prefix header and reuse the opened handle
-            // when reading the full file so we avoid opening every chat file twice.
+            // + scratch buffer when reading the full file so we avoid extra allocations/opens.
             let Ok(mut file) = std::fs::File::open(&path) else {
                 continue;
             };
@@ -680,23 +720,26 @@ impl ChatStore {
             {
                 continue;
             }
-            let mut raw = String::new();
+            raw_buf.clear();
             if std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0)).is_err()
-                || std::io::Read::read_to_string(&mut file, &mut raw).is_err()
+                || std::io::Read::read_to_end(&mut file, &mut raw_buf).is_err()
             {
                 continue;
             }
+            let Ok(raw) = std::str::from_utf8(&raw_buf) else {
+                continue;
+            };
             // Fast pre-filter on raw JSON bytes before paying full `Chat` deserialization cost.
             // Skip terms containing characters that JSON escapes (`"`, `\`, or control chars) so
             // queries like `"error"` or `src\main.rs` are never falsely dropped.
             if !prefilter_terms.is_empty()
                 && !prefilter_terms
                     .iter()
-                    .all(|t| find_ascii_case_insensitive(&raw, t).is_some())
+                    .all(|t| find_ascii_case_insensitive(raw, t).is_some())
             {
                 continue;
             }
-            let Ok(chat) = serde_json::from_str::<Chat>(&raw) else {
+            let Ok(chat) = serde_json::from_slice::<Chat>(&raw_buf) else {
                 continue;
             };
             if chat.subagent.is_some() {
@@ -2086,8 +2129,18 @@ fn tombstone_chat_write_gates_under(dir: &Path) {
     }
 }
 
+fn serialize_chat_bytes(chat: &Chat) -> serde_json::Result<Vec<u8>> {
+    // Pre-size serialization buffer proportionally to message count to avoid repeated
+    // power-of-two reallocations on long transcripts.
+    let cap = (chat.messages.len().saturating_mul(512)).clamp(4 * 1024, 2 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    serde_json::to_writer(&mut buf, chat)?;
+    Ok(buf)
+}
+
 fn write_private_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> anyhow::Result<()> {
-    let bytes = serde_json::to_vec(value)?;
+    let mut bytes = Vec::with_capacity(4 * 1024);
+    serde_json::to_writer(&mut bytes, value)?;
     crate::fs_util::atomic_write_private(path, &bytes).map_err(anyhow::Error::from)
 }
 

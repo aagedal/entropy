@@ -438,13 +438,80 @@ pub struct ResponsesStreamState {
     pub(super) saw_terminal: bool,
 }
 
+#[derive(serde::Deserialize)]
+struct ResponsesSseFastDelta<'a> {
+    #[serde(default, borrow, rename = "type")]
+    ev_type: std::borrow::Cow<'a, str>,
+    #[serde(default)]
+    output_index: Option<u64>,
+    #[serde(default)]
+    content_index: Option<u64>,
+    #[serde(default, borrow)]
+    delta: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
 pub fn consume_responses_sse(
     raw: &[u8],
     reply: &mut StreamReply,
     calls: &mut Vec<ToolCall>,
     state: &mut ResponsesStreamState,
 ) -> anyhow::Result<()> {
-    for value in super::extract_sse_json_values(raw) {
+    super::for_each_sse_json_payload(raw, |payload| {
+        // Fast zero-DOM path for the hot streaming `.delta` events.
+        if payload.contains(".delta\"")
+            && let Ok(fast) = serde_json::from_str::<ResponsesSseFastDelta<'_>>(payload)
+            && fast.error.as_ref().is_none_or(Value::is_null)
+        {
+            match fast.ev_type.as_ref() {
+                "response.output_text.delta" => {
+                    let out_idx = fast.output_index.unwrap_or(0);
+                    let content_idx = fast.content_index.unwrap_or(0);
+                    if let Some(d) = fast.delta.as_deref()
+                        && !d.is_empty()
+                    {
+                        reply.content.push_str(d);
+                        state.received_text_parts.insert((out_idx, content_idx));
+                    }
+                    return Ok(true);
+                }
+                "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                    if let Some(d) = fast.delta.as_deref() {
+                        reply.reasoning.push_str(d);
+                    }
+                    return Ok(true);
+                }
+                "response.function_call_arguments.delta" => {
+                    let out_idx = fast.output_index.unwrap_or(0) as usize;
+                    if let Some(d) = fast.delta.as_deref()
+                        && let Some(&call_idx) = state.output_to_call.get(&out_idx)
+                        && let Some(call) = calls.get_mut(call_idx)
+                    {
+                        call.arguments.push_str(d);
+                    }
+                    return Ok(true);
+                }
+                "response.refusal.delta" => {
+                    let out_idx = fast.output_index.unwrap_or(0);
+                    let content_idx = fast.content_index.unwrap_or(0);
+                    if let Some(d) = fast.delta.as_deref()
+                        && !d.is_empty()
+                    {
+                        reply.refusal.push_str(d);
+                        state.received_refusal_parts.insert((out_idx, content_idx));
+                        if !d.trim().is_empty() {
+                            reply.stop_reason = Some(StopReason::Other("refusal".into()));
+                        }
+                    }
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+        let Ok(value) = serde_json::from_str::<Value>(payload) else {
+            return Ok(false);
+        };
         let ev_type = value["type"].as_str().unwrap_or("");
         if !matches!(ev_type, "error" | "response.failed")
             && let Some(err) = value.get("error").filter(|v| !v.is_null())
@@ -735,11 +802,11 @@ pub fn consume_responses_sse(
             }
             _ => {}
         }
-    }
-    Ok(())
+        Ok(true)
+    })
 }
 
 fn is_valid_json_object_str(raw: &str) -> bool {
-    serde_json::from_str::<Value>(raw.trim()).is_ok_and(|v| v.is_object())
+    super::is_valid_json_object(raw)
 }
 
