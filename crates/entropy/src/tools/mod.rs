@@ -8,11 +8,14 @@
 mod compact_output;
 mod outline;
 mod process;
+mod toolset;
 mod web;
 mod web_search;
 mod workspace;
 #[cfg(test)]
 mod tests;
+
+pub use toolset::{ToolCategory, ToolId, ToolPreset, ToolSet, ToolSetConfig};
 
 pub use compact_output::{clean_ansi_and_cr, compact_command_output};
 #[cfg(any(target_os = "macos", target_os = "linux", test))]

@@ -820,6 +820,9 @@ pub struct Workspace {
     /// When `true`, exposes only the `bash` tool (minimal context mode) and refuses other
     /// built-in workspace tools even if invoked directly.
     bash_only: bool,
+    /// Optional explicit [`ToolSet`] controlling which workspace tools (`read`, `glob`, `grep`,
+    /// `write`, `edit`, `bash`, `lsp`) are exposed and permitted at runtime.
+    toolset: Option<super::ToolSet>,
     /// When `true` alongside `bash_only`, omits the optional `description` parameter from the
     /// `bash` tool schema (e.g. headless/non-interactive minimal runs where nothing renders it).
     omit_bash_description: bool,
@@ -895,6 +898,7 @@ impl Workspace {
             fallback_secret_masker: OnceLock::new(),
             edits,
             bash_only: false,
+            toolset: None,
             omit_bash_description: false,
             max_bash_timeout: MAX_TIMEOUT,
             image_max_dimension: Some(crate::attachments::DEFAULT_IMAGE_MAX_DIMENSION),
@@ -911,6 +915,43 @@ impl Workspace {
         self.bash_only = bash_only;
         self.cached_defs = OnceLock::new();
         self
+    }
+
+    /// Configures a granular [`super::ToolSet`] controlling which built-in workspace tools
+    /// (`read`, `glob`, `grep`, `write`, `edit`, `bash`, `lsp`) are exposed and executable.
+    pub fn with_toolset(mut self, toolset: super::ToolSet) -> Self {
+        self.toolset = Some(toolset);
+        self.cached_defs = OnceLock::new();
+        self
+    }
+
+    /// Returns the active [`super::ToolSet`] for this workspace, falling back to `Minimal` when
+    /// `bash_only` is set or `Default` otherwise.
+    pub fn toolset(&self) -> super::ToolSet {
+        if self.bash_only {
+            super::ToolSet::from_preset(super::ToolPreset::Minimal)
+        } else {
+            self.toolset.unwrap_or_default()
+        }
+    }
+
+    /// Returns `true` when workspace tool `name` is permitted by both hard capabilities and the
+    /// active [`super::ToolSet`].
+    pub fn is_tool_enabled(&self, name: &str) -> bool {
+        if self.is_bash_only() {
+            return name == "bash" && self.runner.is_some();
+        }
+        let ts = self.toolset.unwrap_or_default();
+        match name {
+            "read" => ts.read,
+            "glob" => ts.glob,
+            "grep" => ts.grep,
+            "write" => self.edits && ts.write,
+            "edit" => self.edits && ts.edit,
+            "bash" => self.runner.is_some() && ts.bash,
+            "lsp" => self.lsp.is_some() && ts.lsp,
+            _ => false,
+        }
     }
 
     /// Omits the optional `description` parameter from the `bash` schema in `bash_only` mode
@@ -937,7 +978,7 @@ impl Workspace {
 
     /// Returns `true` when this workspace is restricted to the `bash` tool only.
     pub fn is_bash_only(&self) -> bool {
-        self.bash_only
+        self.bash_only || self.toolset.is_some_and(|t| t.is_bash_only())
     }
 
     /// Configures the `BlockAnchor` fuzzy similarity threshold used by `edit`
@@ -1230,7 +1271,8 @@ impl Workspace {
     /// Returns `true` when this workspace enables mutating or command-execution tools
     /// (`edit`/`write` or `bash`), and `false` in strictly read-only / Plan mode.
     pub fn allows_actions(&self) -> bool {
-        self.edits || self.runner.is_some()
+        let ts = self.toolset();
+        (self.edits && ts.allows_edits()) || (self.runner.is_some() && ts.bash)
     }
 
     /// The tools to offer the model, in OpenAI function-calling format (lazily cached per workspace).
@@ -1258,7 +1300,7 @@ impl Workspace {
             })
         };
         let timeout_desc = format!("Secs (1..{})", self.max_bash_timeout);
-        if self.bash_only {
+        if self.is_bash_only() {
             let mut tools = Vec::new();
             if let Some(runner) = &self.runner {
                 let desc = if runner.is_sandboxed() {
@@ -1274,7 +1316,7 @@ impl Workspace {
                 } else {
                     json!({
                         "command": { "type": "string" },
-                        "description": { "type": "string", "description": "Short summary" },
+                        "description": { "type": "string", "description": "Summary" },
                         "timeout": { "type": "integer", "description": timeout_desc }
                     })
                 };
@@ -1282,14 +1324,16 @@ impl Workspace {
             }
             return tools;
         }
-        let mut tools = vec![
-            tool(
+        let ts = self.toolset.unwrap_or_default();
+        let mut tools = Vec::new();
+        if ts.read {
+            tools.push(tool(
                 "read",
-                "Read file/dir, batch (`paths`), or symbol outline (`outline: true`).",
+                "Read file/dir, batch (paths), or outline.",
                 json!({
                     "path": { "type": "string" },
                     "paths": { "type": "array", "items": { "type": "string" } },
-                    "offset": { "type": "integer", "description": "1-based line" },
+                    "offset": { "type": "integer", "description": "1-based" },
                     "limit": { "type": "integer" },
                     "outline": { "type": "boolean" },
                     "line_numbers": { "type": "boolean" },
@@ -1297,19 +1341,23 @@ impl Workspace {
                     "force": { "type": "boolean" }
                 }),
                 &[],
-            ),
-            tool(
+            ));
+        }
+        if ts.glob {
+            tools.push(tool(
                 "glob",
-                "Find files by glob (`**/*.rs`). Respects .gitignore.",
+                "Find files by glob (.gitignore-aware).",
                 json!({
                     "pattern": { "type": "string" },
                     "path": { "type": "string" }
                 }),
                 &["pattern"],
-            ),
-            tool(
+            ));
+        }
+        if ts.grep {
+            tools.push(tool(
                 "grep",
-                "Search files (`file:line: text`). Respects .gitignore.",
+                "Search files (file:line: text).",
                 json!({
                     "pattern": { "type": "string" },
                     "path": { "type": "string" },
@@ -1322,45 +1370,45 @@ impl Workspace {
                     "offset": { "type": "integer" }
                 }),
                 &["pattern"],
-            ),
-        ];
-        if self.lsp.is_some() {
+            ));
+        }
+        if self.lsp.is_some() && ts.lsp {
             if self.edits {
                 tools.push(tool(
                     "lsp",
-                    "Semantic LSP lookup/refactor (`line` optional when `symbol` given).",
+                    "LSP lookup/refactor (line optional with symbol).",
                     json!({
                         "op": { "type": "string", "enum": ["definition", "references", "hover", "symbols", "workspace_symbol", "diagnostics", "rename", "code_action"] },
                         "path": { "type": "string" },
                         "line": { "type": "integer", "description": "1-based" },
                         "end_line": { "type": "integer" },
                         "col": { "type": "integer", "description": "1-based" },
-                        "symbol": { "type": "string", "description": "Name or query" },
-                        "new_name": { "type": "string", "description": "For rename" },
+                        "symbol": { "type": "string", "description": "Symbol/query" },
+                        "new_name": { "type": "string", "description": "Rename target" },
                         "kind": { "type": "string", "description": "Action kind" },
-                        "apply": { "type": "string", "description": "Index, preferred, or title" }
+                        "apply": { "type": "string", "description": "Index/preferred/title" }
                     }),
                     &["op"],
                 ));
             } else {
                 tools.push(tool(
                     "lsp",
-                    "Semantic LSP lookup (`line` optional when `symbol` given).",
+                    "LSP lookup (line optional with symbol).",
                     json!({
                         "op": { "type": "string", "enum": ["definition", "references", "hover", "symbols", "workspace_symbol", "diagnostics"] },
                         "path": { "type": "string" },
                         "line": { "type": "integer", "description": "1-based" },
                         "col": { "type": "integer", "description": "1-based" },
-                        "symbol": { "type": "string", "description": "Name or query" }
+                        "symbol": { "type": "string", "description": "Symbol/query" }
                     }),
                     &["op"],
                 ));
             }
         }
-        if self.edits {
+        if self.edits && ts.write {
             tools.push(tool(
                 "write",
-                "Create or overwrite a file (or pass `append: true` to append chunks). Prefer `edit` for existing files.",
+                "Create/overwrite file (`append: true` for chunks). Prefer `edit` for existing files.",
                 json!({
                     "path": { "type": "string" },
                     "content": { "type": "string" },
@@ -1368,15 +1416,17 @@ impl Workspace {
                 }),
                 &["path", "content"],
             ));
+        }
+        if self.edits && ts.edit {
             if self.edit_mode == EditMode::Hashline {
                 tools.push(tool(
                     "edit",
-                    "Edit lines by `line:hash` anchors from `read` (`start_ref` e.g. `12:km`; ALWAYS set `end_ref` when replacing >1 line; `after: true` inserts after `start_ref`; raw code in `new_string` without prefixes; or atomic `edits` list). Read first.",
+                    "Edit lines by `line:hash` anchors from `read` (set `end_ref` for >1 line; `after: true` inserts after `start_ref`; raw code in `new_string`; or `edits` list). Read first.",
                     json!({
                         "path": { "type": "string" },
-                        "start_ref": { "type": "string", "description": "Line anchor e.g. 12:km" },
-                        "end_ref": { "type": "string", "description": "Inclusive end anchor (required for multi-line replace)" },
-                        "new_string": { "type": "string", "description": "Raw replacement text (no line:hash| prefix)" },
+                        "start_ref": { "type": "string", "description": "e.g. 12:km" },
+                        "end_ref": { "type": "string", "description": "Inclusive end" },
+                        "new_string": { "type": "string", "description": "Raw text (no prefix)" },
                         "after": { "type": "boolean", "description": "Insert after start_ref" },
                         "edits": {
                             "type": "array",
@@ -1397,7 +1447,7 @@ impl Workspace {
             } else {
                 tools.push(tool(
                     "edit",
-                    "Replace text in a file (`old_string`/`new_string`, or atomic `edits` list). Read first.",
+                    "Replace text in a file (`old_string`/`new_string`, or `edits` list). Read first.",
                     json!({
                         "path": { "type": "string" },
                         "old_string": { "type": "string" },
@@ -1420,22 +1470,24 @@ impl Workspace {
                 ));
             }
         }
-        if let Some(runner) = &self.runner {
+        if let Some(runner) = &self.runner
+            && ts.bash
+        {
             let desc = if runner.is_sandboxed() {
-                format!("Run a sandboxed {} command from the main folder.", runner.shell_description())
+                format!("Run a sandboxed {} command.", runner.shell_description())
             } else {
-                format!("Run a {} command in the main folder.", runner.shell_description())
+                format!("Run a {} command.", runner.shell_description())
             };
             tools.push(tool(
                 "bash",
                 &desc,
                 json!({
                     "command": { "type": "string" },
-                    "description": { "type": "string", "description": "Short summary" },
+                    "description": { "type": "string", "description": "Summary" },
                     "cwd": { "type": "string" },
                     "timeout": { "type": "integer", "description": timeout_desc },
-                    "background": { "type": "boolean", "description": "Run asynchronously & return bg_id immediately (for servers, long jobs, or parallel commands)" },
-                    "bg": { "type": "string", "description": "`list|output:<id>|wait:<id>|stop:<id>`" }
+                    "background": { "type": "boolean", "description": "Run in background; returns bg_id" },
+                    "bg": { "type": "string", "description": "list|output:<id>|wait:<id>|stop:<id>" }
                 }),
                 &[],
             ));
@@ -1532,30 +1584,45 @@ impl Workspace {
             Ok(Value::Object(map)) => Value::Object(map),
             _ => return format!("Error: the arguments aren't a JSON object: {}", clip(arguments, 200)),
         };
-        if self.bash_only && name != "bash" {
+        if self.is_bash_only() && name != "bash" {
             return format!(
                 "Error: minimal context mode only exposes the `bash` tool (`{name}` is disabled)."
             );
         }
+        let ts = self.toolset.unwrap_or_default();
+        if matches!(name, "read" | "glob" | "grep" | "write" | "edit" | "bash" | "lsp")
+            && !match name {
+                "read" => ts.read,
+                "glob" => ts.glob,
+                "grep" => ts.grep,
+                "write" => ts.write,
+                "edit" => ts.edit,
+                "bash" => ts.bash,
+                "lsp" => ts.lsp,
+                _ => true,
+            }
+        {
+            return format!("Error: tool `{name}` is disabled in the active toolset.");
+        }
         let read_budget = max_inline_chars.unwrap_or(MAX_RESULT);
         let mut read_processed_paths: Option<Vec<String>> = None;
         let result = match name {
-            "read" => match self.read(&args, read_budget, cancel.clone()).await {
+            "read" if ts.read => match self.read(&args, read_budget, cancel.clone()).await {
                 Ok((text, processed)) => {
                     read_processed_paths = Some(processed);
                     Ok(text)
                 }
                 Err(err) => Err(err),
             },
-            "glob" => self.glob(&args, cancel.clone()).await,
-            "grep" => self.grep(&args, cancel.clone()).await,
-            "lsp" if self.lsp.is_some() => {
+            "glob" if ts.glob => self.glob(&args, cancel.clone()).await,
+            "grep" if ts.grep => self.grep(&args, cancel.clone()).await,
+            "lsp" if self.lsp.is_some() && ts.lsp => {
                 self.lsp_query(call_id, &args, read_budget, defer_post_edit, cancel.clone())
                     .await
             }
-            "write" if self.edits => self.write(&args).await,
-            "edit" if self.edits => self.edit(&args).await,
-            "bash" if self.runner.is_some() => {
+            "write" if self.edits && ts.write => self.write(&args).await,
+            "edit" if self.edits && ts.edit => self.edit(&args).await,
+            "bash" if self.runner.is_some() && ts.bash => {
                 self.bash_for_call(call_id, &args, cancel.clone(), on_output)
                     .await
             }

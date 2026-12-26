@@ -237,13 +237,13 @@ pub enum HarnessEvent {
     State { chat: String, busy: bool, error: Option<String> },
 }
 
-/// Built-in schema for the interactive `ask_user` structured clarification tool (~95 tokens).
+/// Built-in schema for the interactive `ask_user` structured clarification tool.
 pub fn ask_user_tool_definition() -> Value {
     json!({
         "type": "function",
         "function": {
             "name": "ask_user",
-            "description": "Ask the user 1–4 crisp multiple-choice questions when a missing product or architecture decision would materially change the result. Put the recommended option first prefixed with `(Recommended) `.",
+            "description": "Ask 1–4 multiple-choice questions when a user decision materially changes the result. Put the recommended option first prefixed with `(Recommended) `.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -347,13 +347,13 @@ pub(crate) fn parse_ask_user_questions(arguments: &str) -> Result<Vec<UserQuesti
     Ok(out)
 }
 
-/// Built-in schema for the lightweight `tasks` checklist tool (~105 tokens).
+/// Built-in schema for the lightweight `tasks` checklist tool.
 pub fn tasks_tool_definition() -> Value {
     json!({
         "type": "function",
         "function": {
             "name": "tasks",
-            "description": "Manage session checklist: `items` (replace), `update` (patch by id), `remove` (ids), `clear`, or omit to view.",
+            "description": "Session checklist: `items` (replace), `update`, `remove`, `clear`, or `{}` to view.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -841,6 +841,9 @@ pub struct TurnConfig {
     /// Append a compact one-line `[ctx: ...]` resource meter to the final tool result of each step
     /// (`true` by default; zero KV-cache penalty because prior messages are never mutated).
     pub resource_meter: bool,
+    /// Enable the built-in interactive `tasks` checklist tool (`true` by default for interactive
+    /// turns; automatically suppressed in `minimal_context` and `non_interactive` turns).
+    pub tasks_enabled: bool,
     /// Enable the built-in interactive `ask_user` structured clarification tool (`false` by
     /// default for zero schema overhead when a host does not render interactive question cards;
     /// automatically suppressed in `minimal_context` and `non_interactive` turns).
@@ -872,6 +875,7 @@ impl TurnConfig {
             compaction: CompactionConfig::default(),
             minimal_context: false,
             resource_meter: true,
+            tasks_enabled: true,
             ask_user: false,
             max_steps: MAX_STEPS,
         }
@@ -879,6 +883,11 @@ impl TurnConfig {
 
     pub fn with_resource_meter(mut self, enabled: bool) -> Self {
         self.resource_meter = enabled;
+        self
+    }
+
+    pub fn with_tasks_enabled(mut self, enabled: bool) -> Self {
+        self.tasks_enabled = enabled;
         self
     }
 
@@ -949,7 +958,9 @@ impl TurnConfig {
             return tools;
         }
         if !self.non_interactive {
-            tools.push(tasks_tool_definition());
+            if self.tasks_enabled {
+                tools.push(tasks_tool_definition());
+            }
             if self.ask_user {
                 tools.push(ask_user_tool_definition());
             }

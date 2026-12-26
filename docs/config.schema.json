@@ -163,6 +163,47 @@
     "resource_meter": { "type": "boolean" },
     "persistent_shell": { "type": "boolean" },
     "minimal_context": { "type": "boolean" },
+    "toolset": {
+      "type": "object",
+      "description": "Default toolset preset and per-tool enable/disable overrides.",
+      "additionalProperties": false,
+      "properties": {
+        "preset": {
+          "type": "string",
+          "enum": ["default", "lean", "minimal", "read-only"]
+        },
+        "enabled": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "disabled": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "model_tools": {
+      "type": "object",
+      "description": "Per-model toolset overrides keyed by model ID (matched case-insensitively).",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "preset": {
+            "type": "string",
+            "enum": ["default", "lean", "minimal", "read-only"]
+          },
+          "enabled": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "disabled": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
     "edit_mode": {
       "type": "string",
       "enum": ["replace", "hashline"]
@@ -346,7 +387,25 @@
             "type": "object",
             "additionalProperties": { "type": "string" }
           },
-          "minimal_context": { "type": "boolean" }
+          "minimal_context": { "type": "boolean" },
+          "toolset": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "preset": {
+                "type": "string",
+                "enum": ["default", "lean", "minimal", "read-only"]
+              },
+              "enabled": {
+                "type": "array",
+                "items": { "type": "string" }
+              },
+              "disabled": {
+                "type": "array",
+                "items": { "type": "string" }
+              }
+            }
+          }
         }
       }
     },

@@ -1049,9 +1049,9 @@ async fn run_turn_inner(
             for item in dangling {
                 let policy = replay_policy_for_tool_call(&item.call, &cfg);
                 let tool_disabled = cfg.minimal_context
-                    || (cfg.workspace.is_bash_only()
-                        && matches!(item.call.name.as_str(), "read" | "glob" | "grep" | "lsp"))
-                    || (item.call.name == "tasks" && cfg.non_interactive);
+                    || (matches!(item.call.name.as_str(), "read" | "glob" | "grep" | "lsp")
+                        && !cfg.workspace.is_tool_enabled(&item.call.name))
+                    || (item.call.name == "tasks" && (cfg.non_interactive || !cfg.tasks_enabled));
                 let can_replay = policy == ReplayPolicy::Safe
                     && !tool_disabled
                     && !*stopped.borrow()
@@ -1083,7 +1083,7 @@ async fn run_turn_inner(
                         }
                         PreToolHookOutcome::Allow => {
                             if item.call.name == "tasks" {
-                                if cfg.minimal_context || cfg.non_interactive {
+                                if cfg.minimal_context || cfg.non_interactive || !cfg.tasks_enabled {
                                     interrupted_other += 1;
                                     interrupted_tool_receipt(&item.call.name, policy)
                                 } else {
@@ -2230,7 +2230,8 @@ async fn run_turn_inner(
                 && !reply.is_refusal()
             {
                 let goal_status = detect_goal_marker(&reply.content);
-                let tasks_available = !cfg.minimal_context && !cfg.non_interactive;
+                let tasks_available =
+                    !cfg.minimal_context && !cfg.non_interactive && cfg.tasks_enabled;
                 let open_tasks: Vec<String> = if tasks_available {
                     chat.tasks
                         .iter()
@@ -2755,7 +2756,11 @@ async fn run_turn_inner(
                 }
             {
                 hook_short_circuit
-            } else if call.name == "tasks" && !cfg.minimal_context && !cfg.non_interactive {
+            } else if call.name == "tasks"
+                && !cfg.minimal_context
+                && !cfg.non_interactive
+                && cfg.tasks_enabled
+            {
                 executed = true;
                 super::run_tasks_tool(chat, &call.arguments, sink.as_ref())
             } else if call.name == "ask_user"

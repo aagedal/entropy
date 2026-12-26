@@ -3517,12 +3517,12 @@ impl SubagentHandler for DefaultSubagentHandler {
             );
         }
         let desc = match (self.capabilities.allow_worktree, self.capabilities.runner.is_some(), self.persistence.is_some()) {
-            (true, _, true) => "Delegate a task to an isolated sub-agent, resume one, or apply a worktree patch.",
-            (true, _, false) => "Delegate a task to an isolated sub-agent, or apply a worktree patch.",
-            (false, true, true) => "Delegate a read-only or verification task to an isolated sub-agent, or resume one.",
-            (false, true, false) => "Delegate a read-only or verification task to an isolated sub-agent.",
-            (false, false, true) => "Delegate a read-only exploration task to an isolated sub-agent, or resume one.",
-            (false, false, false) => "Delegate a read-only exploration task to an isolated sub-agent.",
+            (true, _, true) => "Delegate to an isolated sub-agent, resume, or apply a worktree patch.",
+            (true, _, false) => "Delegate to an isolated sub-agent, or apply a worktree patch.",
+            (false, true, true) => "Delegate read-only/verify task to an isolated sub-agent, or resume.",
+            (false, true, false) => "Delegate read-only/verify task to an isolated sub-agent.",
+            (false, false, true) => "Delegate read-only task to an isolated sub-agent, or resume.",
+            (false, false, false) => "Delegate read-only task to an isolated sub-agent.",
         };
         json!({
             "type": "function",

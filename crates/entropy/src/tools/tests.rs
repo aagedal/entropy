@@ -4984,3 +4984,69 @@ async fn background_process_start_cancellable_aborts_before_spawn_and_stops_on_s
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn workspace_toolset_filters_schemas_refuses_disabled_tools_and_aligns_prompt() {
+    let (root, _) = workspace("toolset-filter");
+    std::fs::write(root.join("hello.txt"), "hello\n").unwrap();
+    let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&root));
+
+    let full_ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: root.clone(),
+            writable: true,
+        }],
+        Some(Arc::clone(&runner)),
+        true,
+    )
+    .unwrap();
+    let full_defs = full_ws.definitions();
+    let full_bytes: usize = full_defs
+        .iter()
+        .map(|d| serde_json::to_string(d).unwrap().len())
+        .sum();
+
+    let lean_ts = crate::tools::ToolSet::from_preset(crate::tools::ToolPreset::Lean);
+    let lean_ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: root.clone(),
+            writable: true,
+        }],
+        Some(Arc::clone(&runner)),
+        true,
+    )
+    .unwrap()
+    .with_toolset(lean_ts);
+
+    let lean_defs = lean_ws.definitions();
+    let lean_names: Vec<&str> = lean_defs
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str())
+        .collect();
+    assert_eq!(lean_names, vec!["read", "write", "edit", "bash"]);
+
+    let lean_bytes: usize = lean_defs
+        .iter()
+        .map(|d| serde_json::to_string(d).unwrap().len())
+        .sum();
+    assert!(
+        lean_bytes < full_bytes,
+        "lean schema ({lean_bytes}B) should be smaller than full ({full_bytes}B)"
+    );
+
+    // Disabled workspace tools are rejected at runtime.
+    let glob_out = run(&lean_ws, "glob", json!({"pattern": "*.txt"})).await;
+    assert!(glob_out.contains("disabled in the active toolset"), "{glob_out}");
+    let read_out = run(&lean_ws, "read", json!({"path": "hello.txt"})).await;
+    assert!(read_out.contains("hello"), "{read_out}");
+
+    // Prompt hints adapt to the active ToolSet (omitting disabled `subagent`).
+    let mut pcfg = crate::prompt::PromptConfig::local("demo", root.clone(), "bash");
+    pcfg.toolset = Some(lean_ts);
+    let prompt = crate::prompt::build(&pcfg);
+    assert!(prompt.contains("`read(paths: [...])`"), "{prompt}");
+    assert!(prompt.contains("`bash`"), "{prompt}");
+    assert!(!prompt.contains("subagent"), "lean prompt should omit disabled subagent: {prompt}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

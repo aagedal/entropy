@@ -117,12 +117,12 @@ impl ToolProvider for WebSearchProvider {
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search the web and return concise titles, URLs, and snippets.",
+                "description": "Search the web; returns titles, URLs, and snippets.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Search query" },
-                        "max_results": { "type": "integer", "description": "Max hits (default 5, max 10)" }
+                        "query": { "type": "string" },
+                        "max_results": { "type": "integer", "description": "Max hits (5, cap 10)" }
                     },
                     "required": ["query"]
                 }

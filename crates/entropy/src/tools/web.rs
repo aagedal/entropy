@@ -234,12 +234,12 @@ impl ToolProvider for WebFetchProvider {
             "type": "function",
             "function": {
                 "name": "web_fetch",
-                "description": "Fetch an HTTP/HTTPS URL and return readable markdown/text (bounded).",
+                "description": "Fetch an HTTP/HTTPS URL as bounded markdown/text.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "url": { "type": "string", "description": "http:// or https:// URL" },
-                        "max_chars": { "type": "integer", "description": "Max output chars (default 12000, max 30000)" }
+                        "url": { "type": "string", "description": "http(s) URL" },
+                        "max_chars": { "type": "integer", "description": "Max chars (12000, cap 30000)" }
                     },
                     "required": ["url"]
                 }
