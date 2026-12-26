@@ -2054,8 +2054,11 @@ impl AppState {
         self.queued_prompt = None;
         self.queued_compact = None;
         self.queued_turn_items.clear();
+        self.exit_transcript_copy_mode();
         self.close_transcript_search();
         self.clear_selection();
+        self.last_llm_activity = None;
+        self.idle_warm_count = 0;
         self.active_subagents.clear();
         self.subagent_order.clear();
         self.bash_commands.clear();

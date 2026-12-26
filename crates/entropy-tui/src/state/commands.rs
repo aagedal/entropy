@@ -2458,7 +2458,12 @@ impl AppState {
                 }
                 self.transcript_selection = None;
                 self.queued_compact = None;
-                self.sessions.file_tracker().clear();
+                if self.background_threads.is_empty() {
+                    self.sessions.file_tracker().clear();
+                } else {
+                    self.sessions.file_tracker().clear_read_ranges();
+                    self.sessions.file_tracker().clear_loaded_instructions();
+                }
                 self.usage_used = 0;
                 self.usage_cached = 0;
                 self.usage_cache_write = 0;

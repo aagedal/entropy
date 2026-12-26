@@ -184,6 +184,44 @@ impl BackgroundThread {
             self.notices.drain(..excess);
         }
     }
+
+    /// Bounds in-memory `active_subagents` on a parked thread (matching foreground's 64-entry cap).
+    pub fn evict_excess_completed_subagents(&mut self) {
+        const MAX_TRACKED_SUBAGENTS: usize = 64;
+        while self.subagent_order.len() > MAX_TRACKED_SUBAGENTS {
+            let candidate = self
+                .subagent_order
+                .iter()
+                .position(|cid| {
+                    self.active_subagents.get(cid).is_none_or(|s| {
+                        !s.is_running() && !(s.patch_exists && s.patch_status.is_none())
+                    })
+                })
+                .or_else(|| {
+                    self.subagent_order.iter().position(|cid| {
+                        self.active_subagents
+                            .get(cid)
+                            .is_none_or(|s| !s.is_running())
+                    })
+                });
+            let Some(pos) = candidate else {
+                break;
+            };
+            let evicted = self.subagent_order.remove(pos);
+            self.active_subagents.remove(&evicted);
+        }
+    }
+}
+
+fn clear_subagent_live_stream(sub: &mut ActiveSubagent) {
+    sub.live_text = None;
+    sub.live_text_preview = None;
+    sub.live_text_gen = sub.live_text_gen.wrapping_add(1);
+    sub.live_thinking = None;
+    sub.live_thinking_preview = None;
+    sub.live_thinking_gen = sub.live_thinking_gen.wrapping_add(1);
+    sub.live_stream_started_at = None;
+    sub.live_stream_chars = 0;
 }
 
 fn format_connection_harness_label(conn: &Connection) -> String {
@@ -698,8 +736,12 @@ impl AppState {
             // Closing the sole open thread resets to a fresh empty thread.
             self.chat = Chat::new(&self.project_id);
             self.reset_transient_session_state(true, true);
+            self.composer.clear();
+            self.on_composer_edited();
+            self.pending_images.clear();
             self.emitted_message_count = 0;
             self.active_turn_id = 0;
+            self.compact_seq = 0;
             self.busy = false;
             self.open_thread_order.clear();
             self.sync_active_thread_registration();
@@ -726,7 +768,8 @@ impl AppState {
                 .get(id)
                 .is_some_and(|bg| !bg.chat.messages.is_empty())
         };
-        if !has_messages && self.store.load(&self.project_id, id).is_err() {
+        let on_disk = self.store.exists(&self.project_id, id);
+        if !has_messages && !on_disk {
             return Err("empty");
         }
 
@@ -736,18 +779,19 @@ impl AppState {
         self.sessions.stop(id);
         self.sessions.cancel_all_subagents_for_chat(id);
 
+        if self.store.set_archived(&self.project_id, id, true).is_err() {
+            return Err("io_error");
+        }
         if id == self.chat.id {
             self.chat.archived = true;
-            if has_messages {
-                let _ = self.store.save(&mut self.chat);
+            if has_messages && !on_disk && self.store.save(&mut self.chat).is_err() {
+                return Err("io_error");
             }
-            let _ = self.store.set_archived(&self.project_id, id, true);
         } else if let Some(bg) = self.background_threads.get_mut(id) {
             bg.chat.archived = true;
-            if has_messages {
-                let _ = self.store.save(&mut bg.chat);
+            if has_messages && !on_disk && self.store.save(&mut bg.chat).is_err() {
+                return Err("io_error");
             }
-            let _ = self.store.set_archived(&self.project_id, id, true);
         }
 
         self.close_thread(id, true)
@@ -755,7 +799,10 @@ impl AppState {
 
     /// Unarchives a persisted thread on disk and opens/switches to it. Returns `true` on success.
     pub fn unarchive_and_open_thread(&mut self, id: &str) -> bool {
-        let _ = self.store.set_archived(&self.project_id, id, false);
+        if let Err(err) = self.store.set_archived(&self.project_id, id, false) {
+            self.push_notice(format!("Couldn't restore thread: {err:#}"), true);
+            return false;
+        }
         self.switch_to_thread_or_session(id);
         if self.chat.id == id {
             self.chat.archived = false;
@@ -1033,6 +1080,9 @@ impl AppState {
                 bg.last_turn_metrics = Some(metrics);
                 bg.chat.session_prompt_tokens = bg.session_metrics.prompt_tokens;
                 bg.chat.session_completion_tokens = bg.session_metrics.completion_tokens;
+                if let Some(usd) = bg.total_session_cost_usd() {
+                    bg.chat.session_cost_usd = usd;
+                }
             }
             HarnessEvent::Notice { text, .. } => {
                 bg.push_notice(text, false);
@@ -1259,6 +1309,8 @@ impl AppState {
                 bg.usage_cache_write = 0;
                 bg.last_error = None;
                 bg.push_notice("Compacted earlier turns into a summary checkpoint.".into(), false);
+                self.sessions.file_tracker().clear_read_ranges();
+                self.sessions.file_tracker().clear_loaded_instructions();
                 self.set_info_toast(format!(
                     "Thread \"{title}\" compacted · press {} to switch",
                     crate::ui::ALT_T_LABEL
@@ -1306,6 +1358,9 @@ impl AppState {
                 bg.chat = handoff.chat;
                 bg.active_turn_id = 0;
                 bg.compact_seq = 0;
+                bg.turn_may_have_mutated_files = false;
+                bg.last_turn_may_have_mutated_files = false;
+                bg.turn_used_subagent = false;
                 bg.streaming_content.clear();
                 bg.streaming_reasoning.clear();
                 bg.live_tool_outputs.clear();
@@ -1410,6 +1465,7 @@ impl AppState {
                         ..ActiveSubagent::default()
                     },
                 );
+                bg.evict_excess_completed_subagents();
             }
             SubagentEvent::StepStarted {
                 id,
@@ -1419,6 +1475,7 @@ impl AppState {
             } => {
                 for bg in self.background_threads.values_mut() {
                     if let Some(sub) = bg.active_subagents.get_mut(&id) {
+                        clear_subagent_live_stream(sub);
                         sub.steps.push(SubagentStep {
                             step_id,
                             verb,
@@ -1455,6 +1512,34 @@ impl AppState {
             SubagentEvent::Usage { id, usage } => {
                 self.record_background_subagent_usage(&id, usage);
             }
+            SubagentEvent::Context {
+                id,
+                context_tokens,
+                context_window,
+                estimated,
+                max_tokens,
+                max_steps,
+                turn,
+                pruned_epochs,
+            } => {
+                for bg in self.background_threads.values_mut() {
+                    if let Some(sub) = bg.active_subagents.get_mut(&id)
+                        && sub.is_running()
+                    {
+                        sub.context_tokens = context_tokens;
+                        sub.context_window = context_window;
+                        sub.context_estimated = estimated;
+                        sub.max_tokens = max_tokens;
+                        sub.max_steps = max_steps;
+                        sub.turn = turn;
+                        sub.pruned_epochs = pruned_epochs;
+                        if estimated {
+                            clear_subagent_live_stream(sub);
+                        }
+                        break;
+                    }
+                }
+            }
             SubagentEvent::Completed {
                 id,
                 result,
@@ -1467,12 +1552,16 @@ impl AppState {
                         sub.elapsed_ms = sub.elapsed_ms_now();
                         sub.started_at = None;
                         sub.status = "done".into();
+                        clear_subagent_live_stream(sub);
                         sub.patch_path =
                             patch_path.filter(|p| entropy::is_worktree_patch_file(p));
                         sub.refresh_patch_exists();
                         sub.result = Some(result);
                         if child_chat.is_some() {
                             sub.child_chat_id = child_chat;
+                        }
+                        if !bg.busy {
+                            bg.unread = true;
                         }
                         break;
                     }
@@ -1492,9 +1581,13 @@ impl AppState {
                         sub.elapsed_ms = sub.elapsed_ms_now();
                         sub.started_at = None;
                         sub.status = "cancelled".into();
+                        clear_subagent_live_stream(sub);
                         sub.result = Some(reason);
                         if child_chat.is_some() {
                             sub.child_chat_id = child_chat;
+                        }
+                        if !bg.busy {
+                            bg.unread = true;
                         }
                         break;
                     }
@@ -1514,9 +1607,13 @@ impl AppState {
                         sub.elapsed_ms = sub.elapsed_ms_now();
                         sub.started_at = None;
                         sub.status = format!("failed: {error}");
+                        clear_subagent_live_stream(sub);
                         sub.result = Some(error);
                         if child_chat.is_some() {
                             sub.child_chat_id = child_chat;
+                        }
+                        if !bg.busy {
+                            bg.unread = true;
                         }
                         break;
                     }

@@ -462,6 +462,15 @@ impl ChatStore {
         Ok(self.root.join(project))
     }
 
+    /// Returns `true` if a persisted chat file exists on disk for `(project, id)`.
+    pub fn exists(&self, project: &str, id: &str) -> bool {
+        valid_id(id)
+            && self
+                .folder(project)
+                .ok()
+                .is_some_and(|dir| dir.join(format!("{id}.json")).is_file())
+    }
+
     pub fn load(&self, project: &str, id: &str) -> anyhow::Result<Chat> {
         anyhow::ensure!(valid_id(id), "bad chat id");
         let path = self.folder(project)?.join(format!("{id}.json"));
@@ -495,8 +504,10 @@ impl ChatStore {
             return Ok(());
         }
         guard.last_seq = my_seq;
-        if guard.archived_override == Some(true) {
+        if guard.archived_override {
             chat.archived = true;
+        } else if my_seq < guard.unarchived_before_seq {
+            chat.archived = false;
         }
         guard.absorb_metrics(
             chat.session_prompt_tokens,
@@ -532,8 +543,10 @@ impl ChatStore {
             if guard.deleted {
                 return Ok(());
             }
-            if guard.archived_override == Some(true) {
+            if guard.archived_override {
                 chat.archived = true;
+            } else if my_seq < guard.unarchived_before_seq {
+                chat.archived = false;
             }
             guard.absorb_metrics(
                 chat.session_prompt_tokens,
@@ -568,15 +581,23 @@ impl ChatStore {
             guard.absorb_metrics(snap_prompt, snap_completion, snap_cost);
             // Fallback only for a genuine concurrent `update_session_metrics` or `set_archived`
             // race between serialization and acquiring the write lock above.
-            let need_archive_override = guard.archived_override == Some(true) && !snap_archived;
+            let desired_archived = if guard.archived_override {
+                Some(true)
+            } else if my_seq < guard.unarchived_before_seq {
+                Some(false)
+            } else {
+                None
+            };
+            let need_archive_override =
+                desired_archived.is_some_and(|want| want != snap_archived);
             let final_bytes = if need_archive_override
                 || guard.max_prompt_tokens > snap_prompt
                 || guard.max_completion_tokens > snap_completion
                 || guard.max_cost_usd > snap_cost + f64::EPSILON
             {
                 if let Ok(mut parsed) = serde_json::from_slice::<Chat>(&bytes) {
-                    if need_archive_override {
-                        parsed.archived = true;
+                    if let Some(want) = desired_archived {
+                        parsed.archived = want;
                     }
                     parsed.session_prompt_tokens =
                         parsed.session_prompt_tokens.max(guard.max_prompt_tokens);
@@ -652,19 +673,26 @@ impl ChatStore {
         if guard.deleted {
             return Ok(());
         }
-        guard.archived_override = if archived { Some(true) } else { None };
-        let raw = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        let unarchive_seq = if archived { 0 } else { gate.reserve_seq() };
+        match std::fs::read(&path) {
+            Ok(raw) => {
+                let mut on_disk: Chat = serde_json::from_slice(&raw)?;
+                if on_disk.archived != archived {
+                    on_disk.archived = archived;
+                    on_disk.updated = now();
+                    write_private_json(&path, &on_disk)?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(anyhow::anyhow!("{}: {e}", path.display())),
-        };
-        let mut on_disk: Chat = serde_json::from_slice(&raw)?;
-        if on_disk.archived == archived {
-            return Ok(());
         }
-        on_disk.archived = archived;
-        on_disk.updated = now();
-        write_private_json(&path, &on_disk)?;
+        if archived {
+            guard.archived_override = true;
+            guard.unarchived_before_seq = 0;
+        } else {
+            guard.archived_override = false;
+            guard.unarchived_before_seq = unarchive_seq;
+        }
         Ok(())
     }
 
@@ -1126,7 +1154,8 @@ impl ChatStore {
             let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
             std::fs::remove_file(&main_path)?;
             guard.deleted = true;
-            guard.archived_override = None;
+            guard.archived_override = false;
+            guard.unarchived_before_seq = 0;
             guard.last_seq = u64::MAX;
         }
         let _ = std::fs::remove_file(dir.join(format!("{id}.checkpoints.json")));
@@ -2110,7 +2139,8 @@ where
 struct ChatWriteState {
     last_seq: u64,
     deleted: bool,
-    archived_override: Option<bool>,
+    archived_override: bool,
+    unarchived_before_seq: u64,
     max_prompt_tokens: u64,
     max_completion_tokens: u64,
     max_cost_usd: f64,
@@ -3442,6 +3472,24 @@ mod tests {
         stale_turn_clone.archived = false;
         store.save(&mut stale_turn_clone).unwrap();
         assert!(!store.load("proj", &chat.id).unwrap().archived);
+
+        // `exists()` reflects persistence lifecycle accurately.
+        assert!(store.exists("proj", &chat.id));
+        store.delete("proj", &chat.id).unwrap();
+        assert!(!store.exists("proj", &chat.id));
+
+        // Corrupt-file `set_archived` error must NOT poison `archived_override`.
+        let mut chat2 = Chat::new("proj");
+        chat2.messages.push(json!({"role": "user", "content": "hi"}));
+        let corrupt_path = dir.join("proj").join(format!("{}.json", chat2.id));
+        std::fs::write(&corrupt_path, b"{not valid json").unwrap();
+        assert!(store.set_archived("proj", &chat2.id, true).is_err());
+        chat2.archived = false;
+        store.save(&mut chat2).unwrap();
+        assert!(
+            !store.load("proj", &chat2.id).unwrap().archived,
+            "failed set_archived must not arm archived_override"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1009,15 +1009,36 @@ fn external_tools_record_evicts_catalog_placeholders_and_claude_ignores_null_sch
     );
     assert!(after.iter().any(|t| t.name == "agentCapabilities"));
 
-    // Claude tool objects with `"input_schema": null` must not record `Some(Value::Null)`.
+    // Subsequent fallback/refresh catalog probes must NOT re-insert static placeholders
+    // once live tools have already been discovered.
+    rt.record_tools(&acp_spec, super::default_catalog_tools(&acp_spec));
+    let after_refresh = rt.tools_for(&acp_spec);
+    assert!(
+        !after_refresh
+            .iter()
+            .any(|t| t.source == ExternalToolSource::Catalog),
+        "catalog fallback must not re-insert placeholders after live discovery: {after_refresh:?}"
+    );
+    assert!(after_refresh.iter().any(|t| t.name == "agentCapabilities"));
+
+    // Claude tool objects with `"input_schema": null` must not record `Some(Value::Null)`,
+    // and must still fall back to non-null `inputSchema` / `parameters` aliases.
     let ev = json!({
         "type": "system",
         "subtype": "init",
-        "tools": [{
-            "name": "NullSchemaTool",
-            "description": "Tool with explicit null schema",
-            "input_schema": null
-        }]
+        "tools": [
+            {
+                "name": "NullSchemaTool",
+                "description": "Tool with explicit null schema",
+                "input_schema": null
+            },
+            {
+                "name": "FallbackSchemaTool",
+                "description": "Tool with null input_schema and valid inputSchema",
+                "input_schema": null,
+                "inputSchema": { "type": "object", "properties": { "q": { "type": "string" } } }
+            }
+        ]
     });
     let parsed = claude::parse_claude_init_tools(&ev);
     let tool = parsed
@@ -1027,5 +1048,13 @@ fn external_tools_record_evicts_catalog_placeholders_and_claude_ignores_null_sch
     assert!(
         tool.input_schema.is_none(),
         "JSON null input_schema should be treated as None"
+    );
+    let fallback = parsed
+        .iter()
+        .find(|t| t.name == "FallbackSchemaTool")
+        .expect("FallbackSchemaTool");
+    assert!(
+        fallback.input_schema.is_some(),
+        "explicit null input_schema should fall back to non-null inputSchema"
     );
 }

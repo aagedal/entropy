@@ -174,11 +174,9 @@ pub(crate) fn parse_claude_init_tools(ev: &Value) -> Vec<ExternalToolInfo> {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let schema = obj
-                    .get("input_schema")
-                    .or_else(|| obj.get("inputSchema"))
-                    .or_else(|| obj.get("parameters"))
-                    .filter(|v| !v.is_null())
+                let schema = ["input_schema", "inputSchema", "parameters"]
+                    .iter()
+                    .find_map(|key| obj.get(*key).filter(|v| !v.is_null()))
                     .cloned();
                 let category = if let Some(rest) = raw_name.strip_prefix("mcp__") {
                     format!("MCP ({})", rest.split("__").next().unwrap_or("mcp"))
