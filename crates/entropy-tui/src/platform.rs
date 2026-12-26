@@ -1066,7 +1066,7 @@ pub(crate) fn is_unsafe_os_open_target(path: &Path) -> bool {
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
-    if matches!(
+    let unsafe_ext = matches!(
         ext.as_deref(),
         Some(
             "command"
@@ -1103,19 +1103,17 @@ pub(crate) fn is_unsafe_os_open_target(path: &Path) -> bool {
                 | "pkg"
                 | "dmg"
         )
-    ) {
-        return true;
-    }
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        if let Ok(meta) = std::fs::metadata(path)
-            && (meta.permissions().mode() & 0o111) != 0
-        {
-            return true;
-        }
+        unsafe_ext
+            || std::fs::metadata(path).is_ok_and(|meta| (meta.permissions().mode() & 0o111) != 0)
     }
-    false
+    #[cfg(not(unix))]
+    {
+        unsafe_ext
+    }
 }
 
 /// Opens a validated URL or workspace file path in the user's browser, GUI editor, or OS default
