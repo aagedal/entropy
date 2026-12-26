@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use entropy::{
-    ApprovalPolicy, BUILTIN_PROVIDERS, EntropyConfig, ModelInfo, SandboxMode, WireProtocol,
-    find_provider_preset,
+    ApprovalPolicy, BUILTIN_HARNESS_PRESETS, BUILTIN_PROVIDERS, EntropyConfig, ModelInfo,
+    SandboxMode, WireProtocol, find_binary_on_path, find_provider_preset,
 };
 
 use super::helpers::{extract_user_text, rewrite_profile_references};
@@ -708,6 +708,29 @@ impl AppState {
 
         // 1. User-defined `[profiles.<name>]` from global + project config.toml.
         for (name, prof) in &self.config.profiles {
+            if let Some(ext) = prof.external_harness_spec() {
+                let is_active = self.connection.profile.as_deref() == Some(name.as_str());
+                let installed = find_binary_on_path(&ext.command).is_some();
+                out.push(ProviderOption {
+                    target: name.clone(),
+                    kind: ProviderTarget::Profile(name.clone()),
+                    label: name.clone(),
+                    category: "Harness",
+                    detail: format!(
+                        "{} · `{}` (external CLI; some Entropy features unavailable)",
+                        ext.kind.protocol_label(),
+                        ext.command_display(),
+                    ),
+                    status: if installed {
+                        "✓ installed".into()
+                    } else {
+                        "not on PATH".into()
+                    },
+                    key_ready: installed,
+                    is_active,
+                });
+                continue;
+            }
             let preset = prof.provider.as_deref().and_then(find_provider_preset);
             let env_name = prof
                 .api_key_env
@@ -851,6 +874,33 @@ impl AppState {
                 detail,
                 status,
                 key_ready: preset.is_local || has_key,
+                is_active,
+            });
+        }
+
+        // 4. Built-in external CLI harnesses (native drivers + ACP v1 bridges).
+        for hp in BUILTIN_HARNESS_PRESETS {
+            let installed = hp.is_installed();
+            let is_active = !auto_active
+                && self.connection.profile.is_none()
+                && self.connection.is_external_harness()
+                && self.connection.provider.as_deref() == Some(hp.id);
+            out.push(ProviderOption {
+                target: hp.id.to_string(),
+                kind: ProviderTarget::Harness(hp.id),
+                label: hp.label.to_string(),
+                category: "Harness",
+                detail: format!(
+                    "{} · {} (external CLI; limited Entropy features)",
+                    hp.kind.protocol_label(),
+                    hp.auth_hint,
+                ),
+                status: if installed {
+                    "✓ installed".into()
+                } else {
+                    "not on PATH".into()
+                },
+                key_ready: installed,
                 is_active,
             });
         }

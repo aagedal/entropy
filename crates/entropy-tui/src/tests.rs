@@ -413,6 +413,7 @@ async fn headless_jsonl_emits_terminal_summary_on_early_config_error() {
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
     // Pass a nonexistent workspace root so `build_turn_config` -> `Workspace::new` fails early.
     let missing_ws = dir.join("does_not_exist");
@@ -487,6 +488,7 @@ fn overlay_rewind_ignores_alt_r_and_submit_merges_queued_prompts() {
         connecting: true,
         auto_detected: true,
         startup_warning: None,
+        external_harness: None,
     };
     let project_id = entropy::project_id_for_path(&dir);
     let mut state = AppState::new(
@@ -571,6 +573,7 @@ fn enter_on_explicit_slash_args_does_not_overwrite_and_agents_patch_apply_is_gua
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
     let project_id = entropy::project_id_for_path(&dir);
     let mut state = AppState::new(
@@ -1659,6 +1662,7 @@ fn skills_reader_and_bounded_context_overrides_work_end_to_end() {
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
     let mut state = AppState::new(
         root.clone(),
@@ -1831,6 +1835,7 @@ async fn provider_picker_prompts_for_missing_api_key_inline_with_masking_and_pas
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
     let mut state = AppState::new(
         root.clone(),
@@ -2003,6 +2008,7 @@ async fn review_regressions_session_key_carryover_persistence_sanitization_and_c
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
     assert!(
         !conn.is_ollama(),
@@ -2509,6 +2515,7 @@ async fn custom_endpoint_editor_tui_overlay_slash_commands_and_cli_persistence()
             connecting: false,
             auto_detected: false,
             startup_warning: None,
+            external_harness: None,
         },
         cfg,
         ApprovalPolicy::Commands,
@@ -2847,6 +2854,7 @@ fn slash_export_writes_markdown_and_json_with_secret_masking() {
             connecting: false,
             auto_detected: false,
             startup_warning: None,
+            external_harness: None,
         },
         cfg,
         ApprovalPolicy::Commands,
@@ -2966,6 +2974,7 @@ fn queued_compact_while_busy_and_cancel_all_subagents_hotkey() {
             connecting: false,
             auto_detected: false,
             startup_warning: None,
+            external_harness: None,
         },
         EntropyConfig::default(),
         ApprovalPolicy::Commands,
@@ -3238,6 +3247,7 @@ fn profile_wire_override_persists_and_clears_stale_fields_across_save_paths() {
             connecting: false,
             auto_detected: false,
             startup_warning: None,
+            external_harness: None,
         },
         EntropyConfig::default(),
         ApprovalPolicy::Commands,
@@ -3423,6 +3433,7 @@ fn save_profile_clears_stale_credentials_on_target_change_and_rename_rewrites_re
             connecting: false,
             auto_detected: false,
             startup_warning: None,
+            external_harness: None,
         },
         cfg.clone(),
         ApprovalPolicy::Commands,
@@ -3519,6 +3530,7 @@ fn spawn_mcp_connect_clears_stale_mcp_statuses_when_disconnected_by_mode_or_sand
             connecting: false,
             auto_detected: false,
             startup_warning: None,
+            external_harness: None,
         },
         cfg,
         ApprovalPolicy::Commands,

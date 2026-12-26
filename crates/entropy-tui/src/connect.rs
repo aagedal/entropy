@@ -9,9 +9,10 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use entropy::{
-    CacheWarmingMode, EntropyConfig, ModelEndpoint, ModelInfo, ModelLoadStatus, ReasoningEffort,
-    ReasoningSummary, RequestOverrides, WireProtocol, endpoint_url, find_provider_by_url,
-    find_provider_preset, infer_context_window, models,
+    CacheWarmingMode, EntropyConfig, ExternalHarnessKind, ExternalHarnessPreset,
+    ExternalHarnessSpec, ModelEndpoint, ModelInfo, ModelLoadStatus, ReasoningEffort,
+    ReasoningSummary, RequestOverrides, WireProtocol, endpoint_url, find_harness_preset,
+    find_provider_by_url, find_provider_preset, infer_context_window, models,
 };
 
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 65_536;
@@ -36,6 +37,8 @@ pub struct ConnectionSpec {
     pub request_overrides: RequestOverrides,
     /// Explicit CLI `--header` overrides carried into [`Connection`] so config reloads never wipe them.
     pub cli_headers: BTreeMap<String, String>,
+    /// Optional external CLI harness specification (ACP v1, Claude Code CLI, or Codex CLI).
+    pub external_harness: Option<ExternalHarnessSpec>,
 }
 
 impl std::fmt::Debug for ConnectionSpec {
@@ -58,6 +61,7 @@ impl std::fmt::Debug for ConnectionSpec {
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
             .field("request_overrides", &self.request_overrides)
             .field("cli_header_keys", &cli_header_keys)
+            .field("external_harness", &self.external_harness)
             .finish()
     }
 }
@@ -211,10 +215,36 @@ impl ConnectionSpec {
                     RequestOverrides::default()
                 },
                 cli_headers: BTreeMap::new(),
+                external_harness: None,
             };
         }
 
         let resolved = config.resolve_endpoint(cli_profile.as_deref(), cli_provider.as_deref());
+        if let Some(ext_spec) = resolved.external_harness {
+            let model = cli_model
+                .filter(|s| !s.trim().is_empty())
+                .or(resolved.model);
+            let context_window = cli_context.or(resolved.context_window);
+            return Self {
+                profile: resolved.profile,
+                provider: resolved.provider,
+                wire: None,
+                label: resolved.label,
+                url: None,
+                api_key: None,
+                api_key_env: None,
+                model,
+                context_window,
+                reasoning_effort: cli_think.or(resolved.reasoning_effort),
+                first_step_effort: resolved.first_step_effort,
+                reasoning_summary: resolved.reasoning_summary,
+                cache_warming: None,
+                stream_idle_timeout_secs: resolved.stream_idle_timeout_secs,
+                request_overrides: RequestOverrides::default(),
+                cli_headers: BTreeMap::new(),
+                external_harness: Some(ext_spec),
+            };
+        }
         let env_url = if resolved.base_url.is_none() {
             std::env::var("OPENAI_BASE_URL")
                 .ok()
@@ -294,6 +324,7 @@ impl ConnectionSpec {
             stream_idle_timeout_secs: resolved.stream_idle_timeout_secs,
             request_overrides: resolved.request_overrides,
             cli_headers: BTreeMap::new(),
+            external_harness: None,
         }
     }
 
@@ -341,6 +372,35 @@ impl ConnectionSpec {
                     Self::from_connect_target(config, Some(id), None)
                 }
             }
+            crate::state::ProviderTarget::Harness(id) => {
+                if let Some(preset) = find_harness_preset(id) {
+                    Self::from_harness_preset(config, preset)
+                } else {
+                    Self::from_connect_target(config, Some(id), None)
+                }
+            }
+        }
+    }
+
+    fn from_harness_preset(config: &EntropyConfig, preset: &ExternalHarnessPreset) -> Self {
+        Self {
+            profile: None,
+            provider: Some(preset.id.to_string()),
+            wire: None,
+            label: Some(preset.label.to_string()),
+            url: None,
+            api_key: None,
+            api_key_env: None,
+            model: preset.default_model.map(str::to_string),
+            context_window: None,
+            reasoning_effort: config.reasoning_effort,
+            first_step_effort: None,
+            reasoning_summary: config.reasoning_summary,
+            cache_warming: None,
+            stream_idle_timeout_secs: config.stream_idle_timeout_secs,
+            request_overrides: RequestOverrides::default(),
+            cli_headers: BTreeMap::new(),
+            external_harness: Some(preset.to_spec()),
         }
     }
 
@@ -385,6 +445,7 @@ impl ConnectionSpec {
                 RequestOverrides::default()
             },
             cli_headers: BTreeMap::new(),
+            external_harness: None,
         }
     }
 
@@ -450,6 +511,9 @@ impl ConnectionSpec {
         if let Some(preset) = find_provider_preset(raw) {
             return Self::from_preset(config, preset, key_override);
         }
+        if let Some(harness_preset) = find_harness_preset(raw) {
+            return Self::from_harness_preset(config, harness_preset);
+        }
 
         let base_url = normalize_or_keep_query_endpoint(raw);
         let preset = find_provider_by_url(&base_url);
@@ -496,6 +560,7 @@ impl ConnectionSpec {
                 RequestOverrides::default()
             },
             cli_headers: BTreeMap::new(),
+            external_harness: None,
         }
     }
 }
@@ -543,6 +608,9 @@ pub struct Connection {
     pub auto_detected: bool,
     /// Optional status note if the server was unreachable, missing an API key, or had no loaded models.
     pub startup_warning: Option<String>,
+    /// When set, turns are delegated to this external CLI harness subprocess instead of Entropy's
+    /// native HTTP LLM loop.
+    pub external_harness: Option<ExternalHarnessSpec>,
 }
 
 impl std::fmt::Debug for Connection {
@@ -573,6 +641,7 @@ impl std::fmt::Debug for Connection {
             .field("connecting", &self.connecting)
             .field("auto_detected", &self.auto_detected)
             .field("startup_warning", &self.startup_warning)
+            .field("external_harness", &self.external_harness)
             .finish()
     }
 }
@@ -616,8 +685,65 @@ impl Connection {
             || entropy::wire::cached_local_server_n_ctx(&self.base_url).is_some()
     }
 
+    /// Returns `true` when turns are delegated to an external CLI harness backend.
+    pub fn is_external_harness(&self) -> bool {
+        self.external_harness.is_some()
+    }
+
+    /// Concise header badge label when an external CLI harness is active (e.g. `EXT · CLAUDE CLI`).
+    pub fn external_harness_badge(&self) -> Option<String> {
+        let spec = self.external_harness.as_ref()?;
+        Some(match spec.kind {
+            ExternalHarnessKind::Acp => {
+                let bin = std::path::Path::new(&spec.command)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&spec.command);
+                format!("EXT · ACP ({bin})")
+            }
+            ExternalHarnessKind::ClaudeCode | ExternalHarnessKind::Codex => {
+                format!("EXT · {}", spec.kind.short_tag())
+            }
+        })
+    }
+
     /// Creates an instant, zero-I/O optimistic connection state so the TUI launches immediately.
     pub fn pending(spec: &ConnectionSpec) -> Self {
+        if let Some(ext) = spec.external_harness.clone() {
+            let model = spec.model.clone().unwrap_or_else(|| "default".into());
+            let context_window = spec
+                .context_window
+                .or_else(|| infer_context_window(&model))
+                .unwrap_or(crate::harness::DEFAULT_EXTERNAL_CONTEXT_WINDOW);
+            let source_label = spec
+                .label
+                .clone()
+                .unwrap_or_else(|| ext.kind.protocol_label().to_string());
+            return Self {
+                base_url: String::new(),
+                api_key: String::new(),
+                model,
+                context_window,
+                available_models: Vec::new(),
+                source_label,
+                profile: spec.profile.clone(),
+                provider: spec.provider.clone(),
+                wire: WireProtocol::OpenAiCompletions,
+                reasoning_effort: spec.reasoning_effort.unwrap_or_default(),
+                first_step_effort: None,
+                reasoning_summary: spec.reasoning_summary.unwrap_or_default(),
+                cache_warming: CacheWarmingMode::Off,
+                stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
+                request_overrides: RequestOverrides::default(),
+                cli_headers: BTreeMap::new(),
+                api_key_env: None,
+                reachable: false,
+                connecting: true,
+                auto_detected: false,
+                startup_warning: None,
+                external_harness: Some(ext),
+            };
+        }
         let base_url = spec
             .url
             .as_deref()
@@ -656,6 +782,7 @@ impl Connection {
             connecting: true,
             auto_detected,
             startup_warning: None,
+            external_harness: None,
         }
     }
 
@@ -688,6 +815,9 @@ impl Connection {
     }
 
     pub fn is_ready(&self) -> bool {
+        if self.external_harness.is_some() {
+            return self.reachable;
+        }
         !self.base_url.trim().is_empty()
             && !self.model.trim().is_empty()
             && !self.missing_required_key()
@@ -695,6 +825,9 @@ impl Connection {
 
     /// True if this connection points at a known non-local API endpoint that requires a missing API key.
     pub fn missing_required_key(&self) -> bool {
+        if self.external_harness.is_some() {
+            return false;
+        }
         self.api_key.trim().is_empty()
             && self.api_key_env.is_some()
             && !self.request_overrides.has_auth_header()
@@ -804,8 +937,55 @@ impl Connection {
     }
 }
 
-/// Resolves a [`ConnectionSpec`] asynchronously (explicit URL/provider/profile or fast local probe).
+/// Resolves a [`ConnectionSpec`] asynchronously (external harness probe, explicit URL/provider/profile, or fast local probe).
 pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
+    if let Some(ext) = spec.external_harness.clone() {
+        let probe = crate::harness::probe_external_harness(&ext, None).await;
+        let model = spec
+            .model
+            .filter(|s| !s.trim().is_empty())
+            .or(probe.default_model)
+            .unwrap_or_else(|| "default".to_string());
+        let ctx = spec
+            .context_window
+            .or_else(|| {
+                probe
+                    .models
+                    .iter()
+                    .find(|m| m.id == model)
+                    .and_then(|m| m.context_window)
+            })
+            .or_else(|| infer_context_window(&model))
+            .unwrap_or(crate::harness::DEFAULT_EXTERNAL_CONTEXT_WINDOW);
+        let source_label = spec
+            .label
+            .unwrap_or_else(|| ext.kind.protocol_label().to_string());
+        return Connection {
+            base_url: String::new(),
+            api_key: String::new(),
+            model,
+            context_window: ctx,
+            available_models: probe.models,
+            source_label,
+            profile: spec.profile,
+            provider: spec.provider,
+            wire: WireProtocol::OpenAiCompletions,
+            reasoning_effort: spec.reasoning_effort.unwrap_or_default(),
+            first_step_effort: None,
+            reasoning_summary: spec.reasoning_summary.unwrap_or_default(),
+            cache_warming: CacheWarmingMode::Off,
+            stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
+            request_overrides: RequestOverrides::default(),
+            cli_headers: BTreeMap::new(),
+            api_key_env: None,
+            reachable: probe.installed,
+            connecting: false,
+            auto_detected: false,
+            startup_warning: probe.warning,
+            external_harness: Some(ext),
+        };
+    }
+
     if let Some(raw_url) = spec.url.filter(|s| !s.trim().is_empty()) {
         let base_url = normalize_or_keep_query_endpoint(&raw_url);
         let preset = spec
@@ -879,6 +1059,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                     "{label} requires an API key. Export `{env_name}` in your shell, or run `/connect {} <api-key>`.",
                     preset.map(|p| p.id).unwrap_or("openai")
                 )),
+                external_harness: None,
             };
         }
 
@@ -1017,6 +1198,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 connecting: false,
                 auto_detected: true,
                 startup_warning: None,
+                external_harness: None,
             };
         }
     }
@@ -1050,6 +1232,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                     "Connected to {label} ({base}), but no model is loaded yet. Load a model and press {} (or `/provider` to switch to an API model).",
                     crate::ui::ALT_M_LABEL,
                 )),
+                external_harness: None,
             };
         }
     }
@@ -1172,6 +1355,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
             "No local model server detected (probed :8787, :8080, :1234, :11434, :8000, :8888). Start a local server and run `/connect`, or press {} (`/provider`) to use an API provider.",
             crate::ui::ALT_P_LABEL,
         )),
+        external_harness: None,
     }
 }
 
@@ -1249,6 +1433,7 @@ async fn finalize_connection(
                 connecting: false,
                 auto_detected: false,
                 startup_warning: warning,
+                external_harness: None,
             }
         }
         Err(err) => {
@@ -1289,6 +1474,7 @@ async fn finalize_connection(
                 connecting: false,
                 auto_detected: false,
                 startup_warning: warning,
+                external_harness: None,
             }
         }
     }

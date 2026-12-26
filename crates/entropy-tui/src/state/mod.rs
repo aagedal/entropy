@@ -95,6 +95,8 @@ pub struct AppState {
     pub project_id: String,
     pub store: ChatStore,
     pub sessions: Arc<SessionManager>,
+    /// Live subprocess runtime for external CLI harnesses (ACP v1, Claude Code CLI, Codex CLI).
+    pub external_harness: Arc<crate::harness::ExternalHarnessRuntime>,
     pub connection: Connection,
     pub config: EntropyConfig,
     pub workspace_trust: WorkspaceTrustStatus,
@@ -409,6 +411,7 @@ impl AppState {
             project_id,
             store,
             sessions: Arc::new(SessionManager::new()),
+            external_harness: Arc::new(crate::harness::ExternalHarnessRuntime::new()),
             connection,
             config,
             workspace_trust: WorkspaceTrustStatus::NoProjectConfig,

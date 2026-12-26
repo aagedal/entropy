@@ -32,6 +32,7 @@ fn test_state() -> AppState {
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
     AppState::new(
         root,

@@ -2,6 +2,7 @@
 
 mod acp;
 mod connect;
+mod harness;
 mod headless;
 mod highlight;
 mod input;
@@ -3100,6 +3101,7 @@ async fn tui_event_loop<W: io::Write>(
             }
             _ = tokio::time::sleep(idle_warm_wait.unwrap_or(Duration::from_secs(3600))), if idle_warm_wait.is_some() => {
                 let can_warm = state.connection.cache_warming == entropy::CacheWarmingMode::Idle
+                    && !state.connection.is_external_harness()
                     && state.connection.wire == entropy::WireProtocol::AnthropicMessages
                     && state.connection.is_ready()
                     && !state.busy
@@ -3199,6 +3201,7 @@ async fn tui_event_loop<W: io::Write>(
         osc7577.clear();
     }
     state.sessions.stop_all();
+    state.external_harness.shutdown_all().await;
     state
         .sessions
         .background_processes()
@@ -3599,6 +3602,22 @@ pub(crate) fn spawn_git_probe(
 pub(crate) fn spawn_model_refresh(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
     state.models_seq = state.models_seq.wrapping_add(1);
     let seq = state.models_seq;
+    if let Some(ext_spec) = state.connection.external_harness.clone() {
+        let ws = state.workspace_root.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let probe = crate::harness::probe_external_harness(&ext_spec, Some(&ws)).await;
+            let res = if probe.installed {
+                Ok(probe.models)
+            } else {
+                Err(probe.warning.unwrap_or_else(|| {
+                    format!("External harness `{}` is not found on PATH.", ext_spec.command)
+                }))
+            };
+            let _ = tx.send(TuiEvent::ModelsLoaded { seq, result: res });
+        });
+        return;
+    }
     let base_url = state.connection.base_url.clone();
     if base_url.trim().is_empty() {
         let _ = tx.send(TuiEvent::ModelsLoaded {
@@ -3823,6 +3842,18 @@ fn launch_turn_task(
     tx: &mpsc::UnboundedSender<TuiEvent>,
     save_before_run: bool,
 ) -> bool {
+    if let Some(ext_spec) = state.connection.external_harness.clone() {
+        return launch_external_harness_turn_task(
+            state,
+            ext_spec,
+            stopped,
+            steer_rx,
+            follow_up_rx,
+            checkpoint,
+            tx,
+            save_before_run,
+        );
+    }
     let workspace_trusted = state.is_workspace_trusted();
     let host = TurnHostOverrides {
         host_fs: None,
@@ -4008,6 +4039,160 @@ fn launch_turn_task(
             follow_up_rx,
         )
         .await;
+        sessions.end_turn(&chat_id);
+        let finished_ckpt = tokio::task::spawn_blocking(move || checkpoint.take_finish())
+            .await
+            .ok()
+            .flatten();
+        guard.tx = None;
+        let _ = tx.send(TuiEvent::TurnFinished {
+            project_id,
+            chat_id,
+            turn_id,
+            error: res.err().map(|e| format!("{e:#}")),
+            checkpoint: finished_ckpt,
+            chat: Some(Box::new(chat_clone)),
+        });
+    });
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_external_harness_turn_task(
+    state: &mut AppState,
+    ext_spec: entropy::ExternalHarnessSpec,
+    stopped: tokio::sync::watch::Receiver<bool>,
+    steer_rx: mpsc::UnboundedReceiver<serde_json::Value>,
+    follow_up_rx: mpsc::UnboundedReceiver<serde_json::Value>,
+    checkpoint: Arc<CheckpointRecorder>,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+    save_before_run: bool,
+) -> bool {
+    state.active_turn_id = state.active_turn_id.wrapping_add(1).max(1);
+    let turn_id = state.active_turn_id;
+    state.busy = true;
+    state.busy_label = None;
+    state.turn_started_at = Some(Instant::now());
+    state.step_started_at = None;
+    state.clear_streaming();
+    state.live_tool_outputs.clear();
+    state.live_tool_output_gen = state.live_tool_output_gen.wrapping_add(1);
+    state.scroll_to_bottom();
+
+    let sessions = state.sessions.clone();
+    let runtime = state.external_harness.clone();
+    let store = state.store.clone();
+    let workspace_root = state.workspace_root.clone();
+    let git_checkpoints_enabled = state.config.git_checkpoints_enabled();
+    let path_rules = state.config.permissions.path_boundary_rules();
+    let provider_id = state
+        .connection
+        .profile
+        .clone()
+        .or_else(|| state.connection.provider.clone());
+    let model = (!state.connection.model.trim().is_empty()).then(|| state.connection.model.clone());
+    let reasoning_effort = state.connection.reasoning_effort;
+    let reasoning_summary = state.connection.reasoning_summary;
+    let approvals = state.effective_approvals();
+    let sandbox = state.sandbox;
+    let plan_mode = state.plan_mode;
+    let mut chat_clone = state.chat.clone();
+    let project_id = state.project_id.clone();
+    let chat_id = chat_clone.id.clone();
+    let tx = tx.clone();
+
+    tokio::spawn(async move {
+        struct ExtTurnGuard {
+            sessions: Arc<SessionManager>,
+            project_id: String,
+            chat_id: String,
+            turn_id: u64,
+            tx: Option<mpsc::UnboundedSender<TuiEvent>>,
+        }
+        impl Drop for ExtTurnGuard {
+            fn drop(&mut self) {
+                if let Some(tx) = self.tx.take() {
+                    self.sessions.end_turn(&self.chat_id);
+                    let _ = tx.send(TuiEvent::TurnFinished {
+                        project_id: self.project_id.clone(),
+                        chat_id: self.chat_id.clone(),
+                        turn_id: self.turn_id,
+                        error: Some("internal error: external harness task panicked".into()),
+                        checkpoint: None,
+                        chat: None,
+                    });
+                }
+            }
+        }
+        let mut guard = ExtTurnGuard {
+            sessions: sessions.clone(),
+            project_id: project_id.clone(),
+            chat_id: chat_id.clone(),
+            turn_id,
+            tx: Some(tx.clone()),
+        };
+
+        let prompt_text = chat_clone
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m["role"].as_str() == Some("user"))
+            .map(crate::harness::extract_prompt_text_from_message)
+            .unwrap_or_default();
+
+        if save_before_run
+            && let Err(e) = store.save_async(&mut chat_clone).await
+        {
+            chat_clone.messages.pop();
+            sessions.end_turn(&chat_id);
+            guard.tx = None;
+            let _ = tx.send(TuiEvent::TurnFinished {
+                project_id,
+                chat_id,
+                turn_id,
+                error: Some(format!("Couldn't save chat: {e:#}")),
+                checkpoint: None,
+                chat: Some(Box::new(chat_clone)),
+            });
+            return;
+        }
+        if git_checkpoints_enabled {
+            let ckpt_for_git = Arc::clone(&checkpoint);
+            let ws_for_git = workspace_root.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                ckpt_for_git.capture_git_baseline_in_workspace(&ws_for_git);
+            })
+            .await;
+        }
+
+        let sink: Arc<dyn EventSink> = Arc::new(
+            TuiEventSink::new(tx.clone(), turn_id, workspace_root.clone())
+                .with_path_rules(path_rules),
+        );
+        let req = crate::harness::ExternalTurnRequest {
+            spec: ext_spec,
+            provider_id,
+            workspace_root,
+            prompt: prompt_text,
+            model,
+            reasoning_effort,
+            reasoning_summary,
+            approvals,
+            sandbox,
+            plan_mode,
+            store,
+        };
+        let res = runtime
+            .run_turn(
+                &sessions,
+                sink,
+                req,
+                &mut chat_clone,
+                stopped,
+                steer_rx,
+                follow_up_rx,
+            )
+            .await;
         sessions.end_turn(&chat_id);
         let finished_ckpt = tokio::task::spawn_blocking(move || checkpoint.take_finish())
             .await

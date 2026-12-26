@@ -1330,6 +1330,29 @@ pub(crate) fn start_compact_task(
     focus: Option<String>,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
+    if let Some(ext_spec) = state.connection.external_harness.clone() {
+        let rt = state.external_harness.clone();
+        let ws = state.workspace_root.clone();
+        let chat = state.chat.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            match rt.compact_session(&ext_spec, &ws, &chat).await {
+                Ok(msg) => {
+                    let _ = tx.send(TuiEvent::Notice {
+                        message: msg,
+                        is_error: false,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(TuiEvent::Notice {
+                        message: format!("{err:#}"),
+                        is_error: true,
+                    });
+                }
+            }
+        });
+        return;
+    }
     let store = state.store.clone();
     let endpoint = state.connection.endpoint();
     let compaction_cfg = state.config.compaction.clone();

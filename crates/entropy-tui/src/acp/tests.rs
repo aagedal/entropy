@@ -101,6 +101,7 @@ fn mock_connection(base_url: String) -> Connection {
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     }
 }
 
@@ -2263,6 +2264,7 @@ async fn acp_refresh_mcp_updates_active_configs_and_clears_manager_on_mode_and_s
             connecting: false,
             auto_detected: false,
             startup_warning: None,
+            external_harness: None,
         },
         config: entropy_cfg,
         approvals: ApprovalPolicy::Never,
@@ -2666,6 +2668,7 @@ fn acp_session_for_different_cwd_refreshes_connection_overrides_without_bleed() 
             connecting: false,
             auto_detected: false,
             startup_warning: None,
+            external_harness: None,
         },
         config: entropy::EntropyConfig::default(),
         approvals: ApprovalPolicy::Commands,
@@ -2760,6 +2763,7 @@ async fn acp_uppercase_plan_and_build_slash_commands_switch_mode() {
             connecting: false,
             auto_detected: false,
             startup_warning: None,
+            external_harness: None,
         },
         config: entropy::EntropyConfig::default(),
         approvals: ApprovalPolicy::Commands,

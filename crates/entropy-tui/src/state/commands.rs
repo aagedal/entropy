@@ -80,15 +80,17 @@ pub(crate) fn apply_connection_to_config(
         } else {
             if let Some(provider) = &conn.provider {
                 to_save.provider = Some(provider.clone());
-                to_save.wire = entropy::ProfileConfig::wire_override_for_target(
-                    conn.wire,
-                    Some(provider.as_str()),
-                    None,
-                );
-                if let Some(env) = &conn.api_key_env {
-                    to_save.api_key_env = Some(env.clone());
+                if !conn.is_external_harness() {
+                    to_save.wire = entropy::ProfileConfig::wire_override_for_target(
+                        conn.wire,
+                        Some(provider.as_str()),
+                        None,
+                    );
+                    if let Some(env) = &conn.api_key_env {
+                        to_save.api_key_env = Some(env.clone());
+                    }
                 }
-            } else if !conn.base_url.is_empty() {
+            } else if !conn.base_url.is_empty() && !conn.is_external_harness() {
                 to_save.base_url = Some(conn.base_url.clone());
                 to_save.wire = entropy::ProfileConfig::wire_override_for_target(
                     conn.wire,
@@ -1581,6 +1583,16 @@ impl AppState {
             }
             "plan" => self.toggle_plan_mode(),
             "minimal" | "minimal-context" => {
+                if self.connection.is_external_harness() {
+                    self.push_notice(
+                        format!(
+                            "`/minimal` is unavailable while using external CLI harness `{}` (tools are managed by the external CLI). Switch to a native Entropy provider via `/provider`.",
+                            self.connection.source_label
+                        ),
+                        true,
+                    );
+                    return CommandAction::None;
+                }
                 let arg = rest.trim().to_ascii_lowercase();
                 let was_minimal = self.minimal_context;
                 match arg.as_str() {
@@ -1882,6 +1894,16 @@ impl AppState {
                 CommandAction::None
             }
             "btw" | "side" => {
+                if self.connection.is_external_harness() {
+                    self.push_notice(
+                        format!(
+                            "`/btw` side-chat uses Entropy's native LLM client and is unavailable with external CLI harness `{}`.",
+                            self.connection.source_label
+                        ),
+                        true,
+                    );
+                    return CommandAction::None;
+                }
                 if !self.connection.is_ready() {
                     self.push_notice("No model selected. Run `/model` or `/provider` first.", true);
                     return CommandAction::None;
@@ -1898,6 +1920,16 @@ impl AppState {
                 CommandAction::SideChat { question }
             }
             "review" => {
+                if self.connection.is_external_harness() {
+                    self.push_notice(
+                        format!(
+                            "`/review` isolated sub-agent uses Entropy's native harness and is unavailable with external CLI harness `{}`.",
+                            self.connection.source_label
+                        ),
+                        true,
+                    );
+                    return CommandAction::None;
+                }
                 if !self.connection.is_ready() {
                     self.push_notice("No model selected. Run `/model` or `/provider` first.", true);
                     return CommandAction::None;
@@ -1908,6 +1940,16 @@ impl AppState {
                 }
             }
             "oracle" => {
+                if self.connection.is_external_harness() {
+                    self.push_notice(
+                        format!(
+                            "`/oracle` uses Entropy's native sub-agent engine and is unavailable with external CLI harness `{}`.",
+                            self.connection.source_label
+                        ),
+                        true,
+                    );
+                    return CommandAction::None;
+                }
                 if !self.connection.is_ready() {
                     self.push_notice("No model selected. Run `/model` or `/provider` first.", true);
                     return CommandAction::None;
@@ -2403,6 +2445,13 @@ impl AppState {
                     return CommandAction::None;
                 }
                 self.chat.clear_context();
+                if self.chat.external_session.take().is_some() {
+                    let rt = Arc::clone(&self.external_harness);
+                    let cid = self.chat.id.clone();
+                    tokio::spawn(async move {
+                        rt.invalidate_chat(&cid).await;
+                    });
+                }
                 self.transcript_selection = None;
                 self.queued_compact = None;
                 self.sessions.file_tracker().clear();
@@ -2918,6 +2967,16 @@ impl AppState {
             "tools" => {
                 let arg = rest.trim();
                 if arg.is_empty() {
+                    if self.connection.is_external_harness() {
+                        self.push_notice(
+                            format!(
+                                "Tool selection is managed by external CLI harness `{}` (Entropy's `/tools` presets do not apply). Visual display toggles still work: `/tools compact|expand|all|errors|none|zen`.",
+                                self.connection.source_label
+                            ),
+                            false,
+                        );
+                        return CommandAction::None;
+                    }
                     self.open_tools_overlay();
                     return CommandAction::None;
                 }
