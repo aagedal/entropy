@@ -31,7 +31,7 @@
   - `/status`: Tabbed status overview with quick hotkeys (`[p]` provider, `[m]` model, `[t]` theme, `[e]` edit config with live hot-reload).
   - `/doctor` (or CLI `entropy --doctor`): Deterministic workspace audit (instruction bloat, emphatic anti-patterns, unprotected `.env*` files, duplicate memory notes, trust & Stop gate health).
   - `/btw <question>`: Quick tool-free side question using the current session context without adding to chat history.
-  - `/tools [all|errors|none|zen|expand <id>]`: Toggle compact/expanded tool output, filter transcript tool visibility (including Zen mode), or click any compact read-only tool row to expand it individually.
+  - `/tools [default|lean|minimal|read-only|chat-only|all-tools|all|errors|none|zen|expand <id>]`: Open the interactive Tools & Presets overlay (toggle tools, switch presets, press `i` on any tool to inspect the exact active wire-protocol JSON schema, token/byte cost, and gated system-prompt guidance, `f` to compare wire vs. canonical schema, `c` to copy JSON), or filter transcript tool visibility (including Zen mode).
   - `/fold [all|none|N]`: Fold completed multi-step turns into clickable summary banners while preserving user prompts and final replies.
   - `/stash [pop]` & `/sidebar [show|hide]` (`F7`): Stash/restore composer drafts and collapse/restore docked right-hand sidebars.
   - `/context`: Stacked-bar token breakdown modal (with `[` / `]` / `a` or `/context <size|auto>` for capability-bounded context window overrides).

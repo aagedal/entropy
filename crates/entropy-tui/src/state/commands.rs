@@ -4,14 +4,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use entropy::{
-    ApprovalPolicy, CommandRunner, ContextBudget, CustomToolRegistry, DEFAULT_WEB_FETCH_MAX_CHARS,
-    DEFAULT_WEB_SEARCH_MAX_CHARS, DefaultSubagentHandler, EntropyConfig, ImportSource,
-    LocalShellRunner, LspManager, MAX_MEMORY_CHARS, ModelInfo, PROJECT_MEMORY_FILE,
-    ReasoningEffort, ReasoningSummary, SandboxMode, SandboxedShellRunner, SubagentCapabilities,
-    SubagentHandler, ToolProvider, WebFetchProvider, WebSearchProvider, WireProtocol, Workspace,
-    WorkspaceFolder, WorkspaceTrustStatus, WorkspaceTrustStore, append_project_memory,
-    apply_imports_to_config, clear_project_memory, config_sha256_hex, context, discover_imports,
-    format_usd, load_project_memory, project_memory_path, skills,
+    ApprovalPolicy, ContextBudget, EntropyConfig, ImportSource, LspManager, MAX_MEMORY_CHARS,
+    ModelInfo, PROJECT_MEMORY_FILE, ReasoningEffort, ReasoningSummary, SandboxMode,
+    SandboxedShellRunner, WireProtocol, WorkspaceTrustStatus, WorkspaceTrustStore,
+    append_project_memory, apply_imports_to_config, clear_project_memory, config_sha256_hex,
+    context, discover_imports, format_usd, load_project_memory, project_memory_path, skills,
 };
 use serde_json::json;
 
@@ -710,45 +707,9 @@ impl AppState {
         .with_compaction_config(&self.config.compaction);
 
         let effective_ts = self.effective_toolset();
-        let minimal = effective_ts.is_bash_only() && self.capabilities.bash && self.capabilities.edits;
-        let mut prompt_cfg = entropy::PromptConfig::local(
-            &self.project_name,
-            self.workspace_root.clone(),
-            "shell",
-        );
-        if self.sandbox.is_enabled() {
-            prompt_cfg.internet = self.sandbox.allows_network();
-            prompt_cfg.environment_note = Some(format!(
-                "Environment: OS sandbox (workspace + temp writable, credentials blocked; internet {}).",
-                if self.sandbox.allows_network() { "on" } else { "off" }
-            ));
-        } else if minimal {
-            prompt_cfg.environment_note = None;
-        }
-        prompt_cfg.edits = self.capabilities.edits;
-        prompt_cfg.commands = self.capabilities.bash;
-        prompt_cfg.subagents = self.capabilities.subagents && effective_ts.subagent && !minimal;
-        prompt_cfg.trust_project_prompts = self.is_workspace_trusted();
-        prompt_cfg.path_rules = self.config.permissions.path_boundary_rules();
-        prompt_cfg.skills = if minimal || !self.config.auto_load_skills_enabled() {
-            Vec::new()
-        } else {
-            self.skills.clone()
-        };
-        prompt_cfg.goal = self.chat.goal.clone();
-        prompt_cfg.model =
-            (!self.connection.model.is_empty()).then(|| self.connection.model.clone());
-        prompt_cfg.minimal_context = minimal;
-        prompt_cfg.toolset = Some(effective_ts);
-        prompt_cfg.idle_background_secs = self
-            .config
-            .effective_idle_background_timeout_for_mode(minimal)
-            .map(|d| d.as_secs());
-        prompt_cfg.foreground_background_secs = self
-            .config
-            .effective_foreground_background_timeout_for_mode(minimal)
-            .map(|d| d.as_secs());
-        prompt_cfg.resource_meter = self.config.resource_meter_enabled();
+        let minimal =
+            effective_ts.is_bash_only() && self.capabilities.bash && self.capabilities.edits;
+        let prompt_cfg = self.build_prompt_config_for_toolset(effective_ts);
 
         let pb = entropy::prompt::build_breakdown(&prompt_cfg);
         let mut system_prompt_tokens = context::estimate_value_tokens(
@@ -762,131 +723,9 @@ impl AppState {
         let mut skills_tokens = estimate_str_tokens(&pb.skills);
 
         // Compute actual exposed tool definitions (built-in + subagent + web + custom + MCP).
-        let shell_runner: Option<Arc<dyn CommandRunner>> = self
-            .capabilities
-            .bash
-            .then(|| Arc::new(LocalShellRunner::new(&self.workspace_root)) as Arc<dyn CommandRunner>);
-        let folders = vec![WorkspaceFolder {
-            path: self.workspace_root.clone(),
-            writable: self.capabilities.edits,
-        }];
-        let mut tool_defs: Vec<serde_json::Value> =
-            Workspace::new(&folders, shell_runner.clone(), self.capabilities.edits)
-                .map(|mut ws| {
-                    ws = ws
-                        .with_edit_mode(self.config.edit_mode.unwrap_or_default())
-                        .with_max_bash_timeout(self.config.effective_max_bash_timeout_secs())
-                        .with_toolset(effective_ts)
-                        .with_bash_only(minimal);
-                    if !minimal
-                        && effective_ts.lsp
-                        && self.capabilities.bash
-                        && !self.sandbox.is_enabled()
-                        && let Some(lsp) = &self.lsp_manager
-                    {
-                        ws = ws.with_lsp(Arc::clone(lsp));
-                    }
-                    ws.definitions()
-                })
-                .unwrap_or_default();
-        let mut mcp_tool_count = 0usize;
-        if !minimal {
-            if effective_ts.tasks {
-                tool_defs.push(entropy::engine::tasks_tool_definition());
-            }
-            if effective_ts.ask_user {
-                tool_defs.push(entropy::ask_user_tool_definition());
-            }
-            if self.capabilities.subagents && effective_ts.subagent {
-                let sub = DefaultSubagentHandler {
-                    project_name: self.project_name.clone(),
-                    folders,
-                    endpoint: self.connection.endpoint(),
-                    observer: None,
-                    persistence: Some(entropy::SubagentPersistence {
-                        store: self.store.clone(),
-                        project_id: self.project_id.clone(),
-                    }),
-                    sessions: None,
-                    max_steps: self.config.subagent.max_steps,
-                    max_tokens: self.config.subagent.max_tokens,
-                    max_duration_secs: self.config.subagent.max_duration_secs,
-                    lsp: None,
-                    capabilities: SubagentCapabilities {
-                        runner: shell_runner.clone(),
-                        sandbox: self.sandbox,
-                        sandbox_writable_paths: Vec::new(),
-                        allow_worktree: self.capabilities.edits,
-                        rules: self.config.permissions.clone(),
-                        secret_env_vars: Vec::new(),
-                        direct_secrets: Vec::new(),
-                        max_depth: self.config.subagent.max_depth.unwrap_or(1),
-                    },
-                    swarm_enabled: effective_ts.swarm,
-                    board: effective_ts.board.then(|| self.sessions.swarm_board()),
-                };
-                tool_defs.push(sub.tool_definition());
-            }
-            if effective_ts.git_read {
-                tool_defs.extend(
-                    entropy::GitReadProvider::new(
-                        self.workspace_root.clone(),
-                        self.config.permissions.path_boundary_rules(),
-                    )
-                    .definitions(),
-                );
-            }
-            if effective_ts.memory {
-                tool_defs.extend(
-                    entropy::MemoryToolProvider::new(
-                        self.workspace_root.clone(),
-                        self.config.permissions.path_boundary_rules(),
-                        self.capabilities.edits,
-                    )
-                    .definitions(),
-                );
-            }
-            if effective_ts.board {
-                tool_defs.extend(
-                    entropy::BoardToolProvider::new(
-                        self.sessions.swarm_board(),
-                        self.chat.id.clone(),
-                        "coordinator",
-                    )
-                    .definitions(),
-                );
-            }
-            if effective_ts.web_fetch && self.sandbox.allows_network() {
-                let cap = entropy::inline_output_cap(budget.context_window)
-                    .min(DEFAULT_WEB_FETCH_MAX_CHARS);
-                tool_defs.extend(WebFetchProvider::new(cap).definitions());
-            }
-            if effective_ts.web_search && self.sandbox.allows_network() {
-                let cap = entropy::inline_output_cap(budget.context_window)
-                    .min(DEFAULT_WEB_SEARCH_MAX_CHARS);
-                tool_defs.extend(
-                    WebSearchProvider::from_config(&self.config.web_search, cap).definitions(),
-                );
-            }
-            if effective_ts.custom
-                && !self.config.tools.is_empty()
-                && let Some(runner) = shell_runner
-            {
-                tool_defs.extend(
-                    CustomToolRegistry::new(self.config.tools.clone(), runner).definitions(),
-                );
-            }
-            let allow_mcp = effective_ts.mcp
-                && (self.capabilities.edits || self.capabilities.bash)
-                && self.sandbox.allows_network();
-            if allow_mcp && let Some(mcp) = &self.mcp_manager {
-                let defs = mcp.definitions();
-                if !defs.is_empty() {
-                    mcp_tool_count = mcp.tool_count();
-                    tool_defs.extend(defs);
-                }
-            }
-        }
+        let assembled = self.assemble_tool_definitions_for_toolset(effective_ts);
+        let tool_defs = assembled.definitions;
+        let mcp_tool_count = assembled.mcp_tool_count;
         let tool_count = tool_defs.len();
         let mut tool_definitions_tokens: u64 = tool_defs
             .iter()
