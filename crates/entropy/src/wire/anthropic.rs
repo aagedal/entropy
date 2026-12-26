@@ -145,23 +145,7 @@ pub fn build_anthropic_request_for_window(
         }]);
     }
 
-    let mut anthropic_tools: Vec<Value> = tools
-        .iter()
-        .filter_map(|t| {
-            let func = t.get("function")?;
-            let name = func.get("name")?.as_str()?;
-            let description = func.get("description").and_then(Value::as_str).unwrap_or("");
-            let input_schema = func
-                .get("parameters")
-                .cloned()
-                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-            Some(json!({
-                "name": name,
-                "description": description,
-                "input_schema": input_schema,
-            }))
-        })
-        .collect();
+    let mut anthropic_tools: Vec<Value> = tools.iter().filter_map(format_anthropic_tool).collect();
     if let Some(last_tool) = anthropic_tools.last_mut()
         && let Some(obj) = last_tool.as_object_mut()
     {
@@ -172,6 +156,23 @@ pub fn build_anthropic_request_for_window(
     }
 
     body
+}
+
+/// Formats a single canonical OpenAI-style tool definition into the exact JSON object sent in
+/// Anthropic Messages (`/v1/messages`) `tools` payloads.
+pub(crate) fn format_anthropic_tool(tool: &Value) -> Option<Value> {
+    let func = tool.get("function")?;
+    let name = func.get("name")?.as_str()?;
+    let description = func.get("description").and_then(Value::as_str).unwrap_or("");
+    let input_schema = func
+        .get("parameters")
+        .cloned()
+        .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+    Some(json!({
+        "name": name,
+        "description": description,
+        "input_schema": input_schema,
+    }))
 }
 
 fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {

@@ -263,38 +263,7 @@ pub fn build_gemini_request_for_model_and_window(
     }
 
     if !tools.is_empty() {
-        let decls: Vec<Value> = tools
-            .iter()
-            .filter_map(|t| {
-                let func = t.get("function").unwrap_or(t);
-                let name = func["name"].as_str()?;
-                let desc = func["description"].as_str().unwrap_or("");
-                let mut decl = json!({
-                    "name": name,
-                    "description": desc,
-                });
-                if let Some(raw_params) = func.get("parameters") {
-                    let sanitized = sanitize_gemini_schema(raw_params);
-                    // Gemini `v1beta` `parameters` (OpenAPI 3.0 Schema) rejects any `OBJECT`
-                    // schema with missing or empty `properties`, strips `oneOf`/`allOf`/`not`,
-                    // and restricts `enum` to `repeated string`. Omit `parameters` only for
-                    // truly parameterless tools, and fall back to `parametersJsonSchema`
-                    // whenever raw or sanitized schemas need full JSON Schema semantics.
-                    if !is_parameterless_object_schema(raw_params) {
-                        if has_empty_object_schema(&sanitized)
-                            || needs_gemini_json_schema_fallback(raw_params)
-                            || needs_gemini_json_schema_fallback(&sanitized)
-                            || sanitized_gemini_schema_needs_fallback(&sanitized)
-                        {
-                            decl["parametersJsonSchema"] = raw_params.clone();
-                        } else {
-                            decl["parameters"] = sanitized;
-                        }
-                    }
-                }
-                Some(decl)
-            })
-            .collect();
+        let decls: Vec<Value> = tools.iter().filter_map(format_gemini_tool).collect();
         if !decls.is_empty() {
             body["tools"] = json!([{ "functionDeclarations": decls }]);
         }
@@ -348,6 +317,38 @@ pub fn build_gemini_request_for_model_and_window(
     }
 
     body
+}
+
+/// Formats a single canonical OpenAI-style tool definition into the exact `functionDeclarations`
+/// entry sent to Google Gemini (`v1beta`).
+pub(crate) fn format_gemini_tool(tool: &Value) -> Option<Value> {
+    let func = tool.get("function").unwrap_or(tool);
+    let name = func["name"].as_str()?;
+    let desc = func["description"].as_str().unwrap_or("");
+    let mut decl = json!({
+        "name": name,
+        "description": desc,
+    });
+    if let Some(raw_params) = func.get("parameters") {
+        let sanitized = sanitize_gemini_schema(raw_params);
+        // Gemini `v1beta` `parameters` (OpenAPI 3.0 Schema) rejects any `OBJECT`
+        // schema with missing or empty `properties`, strips `oneOf`/`allOf`/`not`,
+        // and restricts `enum` to `repeated string`. Omit `parameters` only for
+        // truly parameterless tools, and fall back to `parametersJsonSchema`
+        // whenever raw or sanitized schemas need full JSON Schema semantics.
+        if !is_parameterless_object_schema(raw_params) {
+            if has_empty_object_schema(&sanitized)
+                || needs_gemini_json_schema_fallback(raw_params)
+                || needs_gemini_json_schema_fallback(&sanitized)
+                || sanitized_gemini_schema_needs_fallback(&sanitized)
+            {
+                decl["parametersJsonSchema"] = raw_params.clone();
+            } else {
+                decl["parameters"] = sanitized;
+            }
+        }
+    }
+    Some(decl)
 }
 
 fn translate_gemini_user_parts(content: &Value) -> Vec<Value> {

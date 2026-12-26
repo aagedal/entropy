@@ -117,28 +117,29 @@ pub fn build_responses_request_with_options(
             body["include"] = json!(["reasoning.encrypted_content"]);
         }
     }
-    let resp_tools: Vec<Value> = tools
-        .iter()
-        .filter_map(|t| {
-            let func = t.get("function")?;
-            let name = func.get("name")?.as_str()?;
-            let description = func.get("description").and_then(Value::as_str).unwrap_or("");
-            let parameters = match func.get("parameters") {
-                Some(raw_parameters) => sanitize_responses_schema(raw_parameters),
-                None => json!({ "type": "object", "properties": {} }),
-            };
-            Some(json!({
-                "type": "function",
-                "name": name,
-                "description": description,
-                "parameters": parameters,
-            }))
-        })
-        .collect();
+    let resp_tools: Vec<Value> = tools.iter().filter_map(format_responses_tool).collect();
     if !resp_tools.is_empty() {
         body["tools"] = Value::Array(resp_tools);
     }
     body
+}
+
+/// Formats a single canonical OpenAI-style tool definition into the exact JSON object sent in
+/// OpenAI Responses (`/v1/responses`) `tools` payloads.
+pub(crate) fn format_responses_tool(tool: &Value) -> Option<Value> {
+    let func = tool.get("function")?;
+    let name = func.get("name")?.as_str()?;
+    let description = func.get("description").and_then(Value::as_str).unwrap_or("");
+    let parameters = match func.get("parameters") {
+        Some(raw_parameters) => sanitize_responses_schema(raw_parameters),
+        None => json!({ "type": "object", "properties": {} }),
+    };
+    Some(json!({
+        "type": "function",
+        "name": name,
+        "description": description,
+        "parameters": parameters,
+    }))
 }
 
 /// Normalizes JSON Schema tool parameter objects for OpenAI Responses (`/v1/responses`),
