@@ -409,6 +409,25 @@
                 "items": { "type": "string" }
               }
             }
+          },
+          "harness": {
+            "type": "string",
+            "enum": ["acp", "claude-code", "codex"],
+            "description": "External CLI harness backend driver (delegates turns to an external subscription-backed CLI instead of Entropy's native HTTP loop)."
+          },
+          "command": {
+            "type": "string",
+            "description": "Executable binary name or path for an external CLI harness profile (e.g. 'claude', 'codex', 'opencode', 'goose')."
+          },
+          "args": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Additional CLI arguments passed when spawning an external CLI harness subprocess."
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "Extra environment variables passed to an external CLI harness subprocess."
           }
         }
       }
