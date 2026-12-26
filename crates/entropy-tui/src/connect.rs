@@ -675,6 +675,18 @@ impl Connection {
         }
     }
 
+    /// Builds a [`ModelEndpoint`] applying per-profile or global `verbosity` from `config`.
+    pub fn endpoint_for_config(&self, config: &EntropyConfig) -> ModelEndpoint {
+        let verbosity = self
+            .profile
+            .as_deref()
+            .and_then(|p| config.profiles.get(p))
+            .and_then(|p| p.verbosity)
+            .or(config.verbosity)
+            .unwrap_or_default();
+        self.endpoint().with_text_verbosity(verbosity)
+    }
+
     pub fn is_ready(&self) -> bool {
         !self.base_url.trim().is_empty()
             && !self.model.trim().is_empty()

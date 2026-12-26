@@ -89,7 +89,214 @@ pub struct RestoreReport {
     pub skipped_oversized: Vec<PathBuf>,
 }
 
+/// Unified diff and line-change summary for a single agent turn checkpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnDiff {
+    pub diff: String,
+    pub files_changed: usize,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+impl TurnDiff {
+    pub fn is_empty(&self) -> bool {
+        self.diff.trim().is_empty()
+    }
+
+    /// Compact human-readable stat badge (e.g. `"3 files +42 -11"`).
+    pub fn summary(&self) -> String {
+        if self.is_empty() {
+            return "no changes".into();
+        }
+        let noun = if self.files_changed == 1 {
+            "file"
+        } else {
+            "files"
+        };
+        format!(
+            "{} {noun} +{} -{}",
+            self.files_changed, self.additions, self.deletions
+        )
+    }
+}
+
+/// Counts changed files, additions, and deletions from a unified diff string.
+fn count_unified_diff_stats(diff: &str) -> (usize, usize, usize) {
+    let mut files = 0usize;
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            files += 1;
+        } else if line.starts_with('+') && !line.starts_with("+++ ") {
+            additions += 1;
+        } else if line.starts_with('-') && !line.starts_with("--- ") {
+            deletions += 1;
+        }
+    }
+    (files, additions, deletions)
+}
+
+/// Computes the unified diff for `checkpoints[index]` up to `checkpoints[index + 1]` (or the live
+/// working tree if `index` is the latest checkpoint), enforcing `path_rules.hidden_paths`.
+pub fn diff_turn_at(
+    checkpoints: &[TurnCheckpoint],
+    index: usize,
+    workspace_root: &Path,
+    path_rules: &crate::path_rules::PathBoundaryRules,
+) -> anyhow::Result<TurnDiff> {
+    let Some(cp) = checkpoints.get(index) else {
+        anyhow::bail!("turn checkpoint index {index} out of range");
+    };
+    cp.diff_against(checkpoints.get(index + 1), workspace_root, path_rules)
+}
+
 impl TurnCheckpoint {
+    /// Computes a unified diff covering ONLY this turn (from this checkpoint's pre-turn snapshot up
+    /// to `next`'s pre-turn snapshot, or the live working tree when `next` is `None`), filtering
+    /// any paths matching `path_rules.hidden_paths`.
+    ///
+    /// Supports both deduplicated Git-tree checkpoints (`git_tree_before`) and per-file base64
+    /// checkpoints (`files`).
+    pub fn diff_against(
+        &self,
+        next: Option<&TurnCheckpoint>,
+        workspace_root: &Path,
+        path_rules: &crate::path_rules::PathBoundaryRules,
+    ) -> anyhow::Result<TurnDiff> {
+        let canon_ws = std::fs::canonicalize(workspace_root)
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        let roots = [canon_ws.clone(), workspace_root.to_path_buf()];
+
+        if let (Some(from_tree), Some(repo_root)) = (
+            self.git_tree_before.as_deref(),
+            self.git_repo_root.as_deref(),
+        ) {
+            let canon_repo = std::fs::canonicalize(repo_root).map_err(|e| {
+                anyhow::anyhow!(
+                    "cannot resolve git checkpoint repo `{}`: {e}",
+                    repo_root.display()
+                )
+            })?;
+            if canon_repo != canon_ws && !canon_repo.starts_with(&canon_ws) {
+                anyhow::bail!(
+                    "refusing to diff git checkpoint outside workspace root: `{}`",
+                    repo_root.display()
+                );
+            }
+            let next_tree = next
+                .filter(|n| {
+                    n.git_repo_root
+                        .as_deref()
+                        .and_then(|r| std::fs::canonicalize(r).ok())
+                        .is_some_and(|r| r == canon_repo)
+                })
+                .and_then(|n| n.git_tree_before.as_deref());
+            let raw_diff = diff_git_trees(&canon_repo, from_tree, next_tree)?;
+            let ws_prefix = crate::git::workspace_repo_rel_prefix(&canon_ws, &canon_repo);
+            let filtered = crate::git::filter_git_diff_hidden_paths_with_prefix(
+                &raw_diff,
+                path_rules,
+                ws_prefix.as_deref(),
+            );
+            let (files_changed, additions, deletions) = count_unified_diff_stats(&filtered);
+            return Ok(TurnDiff {
+                diff: filtered,
+                files_changed,
+                additions,
+                deletions,
+            });
+        }
+
+        if self.files.is_empty() {
+            return Ok(TurnDiff::default());
+        }
+
+        let mut combined = String::new();
+        for (path, before_opt) in &self.files {
+            if !path_rules.hidden_paths.is_empty() && path_rules.is_hidden(path, &roots) {
+                continue;
+            }
+            // Validate containment against workspace root so malformed checkpoints cannot probe
+            // arbitrary host files.
+            if validate_checkpoint_target(path, Some(&roots[..1])).is_err() {
+                continue;
+            }
+            if !path_rules.hidden_paths.is_empty()
+                && let Ok(canon_p) = std::fs::canonicalize(path)
+                && path_rules.is_hidden(&canon_p, &roots)
+            {
+                continue;
+            }
+
+            let after_opt: Option<Vec<u8>> = if let Some(next_cp) = next
+                && let Some(next_before) = next_cp.files.get(path)
+            {
+                next_before.clone()
+            } else {
+                match read_checkpoint_regular_file(path) {
+                    Ok(CheckpointRead::Ok(bytes)) => Some(bytes),
+                    Ok(CheckpointRead::Oversized | CheckpointRead::NotRegular) => continue,
+                    Err(_) => None,
+                }
+            };
+
+            if before_opt.as_ref() == after_opt.as_ref() {
+                continue;
+            }
+
+            let rel = crate::path_rules::strip_prefix_posix_fs(path, &canon_ws)
+                .or_else(|| crate::path_rules::strip_prefix_posix_fs(path, workspace_root))
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
+
+            let before_bytes = before_opt.as_deref();
+            let after_bytes = after_opt.as_deref();
+            let is_binary = before_bytes
+                .is_some_and(|b| b[..b.len().min(8192)].contains(&0))
+                || after_bytes.is_some_and(|b| b[..b.len().min(8192)].contains(&0));
+
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(&format!("diff --git a/{rel} b/{rel}\n"));
+            if is_binary {
+                combined.push_str(&format!("Binary files a/{rel} and b/{rel} differ\n"));
+                continue;
+            }
+            let before_text = before_bytes
+                .map(|b| String::from_utf8_lossy(b))
+                .unwrap_or_default();
+            let after_text = after_bytes
+                .map(|b| String::from_utf8_lossy(b))
+                .unwrap_or_default();
+            let body = crate::edit::unified_diff(&rel, &before_text, &after_text, 3, 4_000);
+            if before_opt.is_none() {
+                combined.push_str("new file mode 100644\n--- /dev/null\n");
+                combined.push_str(&format!("+++ b/{rel}\n"));
+            } else if after_opt.is_none() {
+                combined.push_str("deleted file mode 100644\n");
+                combined.push_str(&format!("--- a/{rel}\n+++ /dev/null\n"));
+            } else {
+                combined.push_str(&format!("--- a/{rel}\n+++ b/{rel}\n"));
+            }
+            // `crate::edit::unified_diff` emits `--- {rel}` / `+++ {rel}` as its first two lines;
+            // skip them since we emitted canonical git-diff headers above.
+            for line in body.lines().skip(2) {
+                combined.push_str(line);
+                combined.push('\n');
+            }
+        }
+
+        let (files_changed, additions, deletions) = count_unified_diff_stats(&combined);
+        Ok(TurnDiff {
+            diff: combined,
+            files_changed,
+            additions,
+            deletions,
+        })
+    }
+
     /// Constructs a Git-tree-backed checkpoint for a turn.
     pub fn with_git_tree(
         turn_message_index: usize,
@@ -2973,6 +3180,62 @@ mod tests {
             .expect("file-to-dir redo must succeed");
         assert!(path_f.is_dir());
         assert_eq!(std::fs::read(&path_leaf).unwrap(), b"leaf bytes");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn turn_checkpoint_diff_against_isolates_turns_and_filters_hidden_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-turn-diff-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let file_a = base.join("a.txt");
+        let secret = base.join(".env");
+        std::fs::write(&file_a, "line1\nline2\n").unwrap();
+        std::fs::write(&secret, "SECRET=old\n").unwrap();
+
+        // Turn 1: edits a.txt and .env.
+        let rec1 = CheckpointRecorder::new(0, "turn one");
+        rec1.record_before_write(&file_a);
+        rec1.record_before_write(&secret);
+        std::fs::write(&file_a, "line1\nline2_turn1\n").unwrap();
+        std::fs::write(&secret, "SECRET=leaked\n").unwrap();
+        let cp1 = rec1.finish().unwrap();
+
+        // Turn 2: edits a.txt again.
+        let rec2 = CheckpointRecorder::new(2, "turn two");
+        rec2.record_before_write(&file_a);
+        std::fs::write(&file_a, "line1\nline2_turn1\nline3_turn2\n").unwrap();
+        let cp2 = rec2.finish().unwrap();
+
+        let rules = crate::path_rules::PathBoundaryRules::new(vec![".env".into()], vec![]);
+        let cps = vec![cp1, cp2];
+
+        let d1 = diff_turn_at(&cps, 0, &base, &rules).unwrap();
+        assert_eq!(d1.files_changed, 1);
+        assert!(d1.diff.contains("+line2_turn1"), "turn 1 diff: {}", d1.diff);
+        assert!(
+            !d1.diff.contains("line3_turn2"),
+            "turn 1 diff must not bleed turn 2 changes: {}",
+            d1.diff
+        );
+        assert!(
+            !d1.diff.contains("SECRET=leaked"),
+            "turn 1 diff must exclude hidden_paths: {}",
+            d1.diff
+        );
+
+        let d2 = diff_turn_at(&cps, 1, &base, &rules).unwrap();
+        assert_eq!(d2.files_changed, 1);
+        assert!(d2.diff.contains("+line3_turn2"), "turn 2 diff: {}", d2.diff);
+        assert_eq!(d2.additions, 1);
+        assert_eq!(d2.deletions, 0);
 
         let _ = std::fs::remove_dir_all(&base);
     }

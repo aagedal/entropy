@@ -9,7 +9,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::tools::{BackgroundProcessManager, FileReadTracker};
-use super::{EventSink, HarnessEvent, ToolCall};
+use super::{EventSink, HarnessEvent, PendingUserQuestion, ToolCall, UserQuestionItem};
 
 struct RunningTurn {
     project: String,
@@ -23,6 +23,11 @@ struct PendingApprovalEntry {
     chat: String,
     call: ToolCall,
     tx: oneshot::Sender<bool>,
+}
+
+struct PendingQuestionEntry {
+    request: PendingUserQuestion,
+    tx: oneshot::Sender<String>,
 }
 
 #[derive(Default)]
@@ -39,6 +44,7 @@ pub struct SessionManager {
     running: Mutex<HashMap<String, RunningTurn>>,
     deleted: Mutex<HashSet<String>>,
     approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
+    pending_questions: Mutex<HashMap<String, PendingQuestionEntry>>,
     subagent_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     chat_approvals: Mutex<HashMap<String, ChatApprovalOverrides>>,
     session_allow_prefixes: Mutex<Vec<String>>,
@@ -140,6 +146,10 @@ impl SessionManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, entry| entry.chat != chat_id);
+        self.pending_questions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, entry| entry.request.chat != chat_id);
         let sub_prefix = format!("{chat_id}:");
         self.subagent_cancels
             .lock()
@@ -304,6 +314,10 @@ impl SessionManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(chat);
+        self.pending_questions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, entry| entry.request.chat != chat);
     }
 
     pub fn stop_project(&self, project: &str) {
@@ -324,9 +338,14 @@ impl SessionManager {
                 .chat_approvals
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for chat in removed_chats {
-                approvals.remove(&chat);
+            for chat in &removed_chats {
+                approvals.remove(chat);
             }
+            drop(approvals);
+            self.pending_questions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|_, entry| !removed_chats.iter().any(|c| c == &entry.request.chat));
         }
     }
 
@@ -334,6 +353,10 @@ impl SessionManager {
         for turn in self.running.lock().unwrap_or_else(|e| e.into_inner()).values() {
             let _ = turn.stop.send(true);
         }
+        self.pending_questions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.cancel_all_subagents();
     }
 
@@ -406,6 +429,122 @@ impl SessionManager {
             .filter(|entry| entry.chat == chat)
             .map(|entry| entry.call.clone())
             .collect()
+    }
+
+    /// Resolves a pending `ask_user` interactive clarification request by `request_id` with a
+    /// JSON response string. Returns `true` if a waiting request was found and notified.
+    pub fn answer_user_question(&self, request_id: &str, response_json: String) -> bool {
+        if let Some(entry) = self
+            .pending_questions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id)
+        {
+            let _ = entry.tx.send(response_json);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Dismisses/skips a pending `ask_user` clarification request by `request_id`.
+    pub fn skip_user_question(&self, request_id: &str) -> bool {
+        self.answer_user_question(request_id, r#"{"skipped":true}"#.to_string())
+    }
+
+    /// Returns all currently pending `ask_user` clarification requests for `chat`, ordered by `request_id`.
+    pub fn pending_user_questions(&self, chat: &str) -> Vec<PendingUserQuestion> {
+        let mut out: Vec<PendingUserQuestion> = self
+            .pending_questions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|entry| entry.request.chat == chat)
+            .map(|entry| entry.request.clone())
+            .collect();
+        out.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        out
+    }
+
+    /// Returns all currently pending `ask_user` clarification requests across all active chats.
+    pub fn all_pending_user_questions(&self) -> Vec<PendingUserQuestion> {
+        let mut out: Vec<PendingUserQuestion> = self
+            .pending_questions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|entry| entry.request.clone())
+            .collect();
+        out.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        out
+    }
+
+    /// Emits [`HarnessEvent::UserQuestion`] and waits until answered via [`Self::answer_user_question`],
+    /// skipped via [`Self::skip_user_question`], or cancelled via `stopped`. Always removes the
+    /// pending entry and emits [`HarnessEvent::UserQuestionResolved`] via a drop guard.
+    pub async fn wait_user_question(
+        &self,
+        sink: &dyn EventSink,
+        chat: &str,
+        questions: Vec<UserQuestionItem>,
+        stopped: &mut watch::Receiver<bool>,
+    ) -> String {
+        if *stopped.borrow() {
+            return r#"{"cancelled":true}"#.to_string();
+        }
+        static REQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = REQ_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let request_id = format!("ask-{chat}-{seq}");
+
+        struct QuestionGuard<'a> {
+            questions: &'a Mutex<HashMap<String, PendingQuestionEntry>>,
+            sink: &'a dyn EventSink,
+            chat: String,
+            request_id: String,
+        }
+        impl Drop for QuestionGuard<'_> {
+            fn drop(&mut self) {
+                self.questions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.request_id);
+                self.sink.emit(HarnessEvent::UserQuestionResolved {
+                    chat: self.chat.clone(),
+                    request_id: self.request_id.clone(),
+                });
+            }
+        }
+
+        let (tx, rx) = oneshot::channel();
+        self.pending_questions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                request_id.clone(),
+                PendingQuestionEntry {
+                    request: PendingUserQuestion {
+                        chat: chat.to_string(),
+                        request_id: request_id.clone(),
+                        questions: questions.clone(),
+                    },
+                    tx,
+                },
+            );
+        let _guard = QuestionGuard {
+            questions: &self.pending_questions,
+            sink,
+            chat: chat.to_string(),
+            request_id: request_id.clone(),
+        };
+        sink.emit(HarnessEvent::UserQuestion {
+            chat: chat.to_string(),
+            request_id,
+            questions,
+        });
+        tokio::select! {
+            ans = rx => ans.unwrap_or_else(|_| r#"{"skipped":true}"#.to_string()),
+            _ = crate::wait_cancelled(stopped) => r#"{"cancelled":true}"#.to_string(),
+        }
     }
 
     /// Grants a chat-scoped `bash` command prefix override (e.g. `"cargo fmt"`, `"git add"`).
@@ -514,6 +653,10 @@ impl SessionManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(chat);
+        self.pending_questions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, entry| entry.request.chat != chat);
     }
 
     /// Grants a session-scoped `bash` command prefix override (e.g. `"cargo fmt"`, `"git add"`).
@@ -633,6 +776,9 @@ impl SessionManager {
             }
         }
 
+        if *stopped.borrow() {
+            return false;
+        }
         let (answer, answered) = oneshot::channel();
         let key = format!("{chat}:{}", call.id);
         self.approvals

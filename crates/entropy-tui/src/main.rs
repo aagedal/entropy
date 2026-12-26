@@ -1054,6 +1054,35 @@ async fn main() -> anyhow::Result<()> {
         config_warnings.push(notice);
     }
     let mut config = loaded.config;
+    // Run trust-gated `worktree_setup_command` once when `--worktree` freshly created a worktree.
+    if let Some(ref wt) = worktree_info
+        && !wt.reused
+        && let Some(setup_cmd) = config
+            .worktree_setup_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let secret_env_vars = entropy::collect_config_secret_env_vars(&config);
+        match entropy::run_worktree_setup_command(
+            &wt.workspace_path,
+            setup_cmd,
+            config.effective_worktree_setup_timeout(),
+            &secret_env_vars,
+        )
+        .await
+        {
+            Ok(_) => {
+                config_warnings.push(format!(
+                    "Ran worktree_setup_command in new worktree `{}`.",
+                    wt.branch
+                ));
+            }
+            Err(err) => {
+                config_warnings.push(format!("worktree_setup_command failed: {err:#}"));
+            }
+        }
+    }
     // Load any custom themes from `~/.config/entropy/themes/` and apply persisted theme choice
     // unless overridden by `ENTROPY_THEME` or `NO_COLOR`.
     crate::ui::reload_custom_themes();
@@ -1128,7 +1157,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let max_steps = cli.max_steps.unwrap_or(MAX_STEPS).max(1);
 
-    let initial_chat = if let Some(id) = cli.session {
+    let mut initial_chat = if let Some(id) = cli.session {
         let (chat, migrated_notice) =
             load_or_fork_session_for_workspace(&store, &project_id, &id, &workspace_root)?;
         if let Some(notice) = migrated_notice {
@@ -1144,6 +1173,13 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Chat::new(&project_id)
     };
+    if !initial_chat.messages.is_empty() && !cli.acp && !cli.rpc && cli.prompt.is_none() {
+        let report = initial_chat.reconcile_interrupted();
+        if let Some(summary) = report.summary(initial_chat.goal.is_some()) {
+            let _ = store.save(&mut initial_chat);
+            config_warnings.push(summary);
+        }
+    }
 
     let warn_untrusted_non_interactive = |trust: &WorkspaceTrustStatus| {
         if let WorkspaceTrustStatus::Untrusted {
@@ -1508,9 +1544,7 @@ pub(crate) fn build_turn_config_with_host(
     prompt_cfg.foreground_background_secs = effective_fg_bg.map(|d| d.as_secs());
     prompt_cfg.resource_meter = config.resource_meter_enabled();
 
-    let endpoint = connection
-        .endpoint()
-        .with_text_verbosity(config.verbosity.unwrap_or_default());
+    let endpoint = connection.endpoint_for_config(config);
     let runtime_profile = entropy::RuntimeProfile::detect(&endpoint);
     let mut workspace = Workspace::new(&folders, runner.clone(), capabilities.edits)?
         .with_path_rules(config.permissions.path_boundary_rules())
@@ -1737,6 +1771,7 @@ pub(crate) fn build_turn_config_with_host(
         compaction: config.compaction.clone(),
         minimal_context,
         resource_meter: config.resource_meter_enabled(),
+        ask_user: false,
         max_steps: MAX_STEPS,
     })
 }
@@ -2291,8 +2326,6 @@ async fn tui_event_loop<W: io::Write>(
     let mut osc7577 = resume::Osc7577Resume::from_env();
     let mut last_osc_key: Option<OscResumeKey> = None;
     let mut terminal_focused = true;
-    let mut idle_check = tokio::time::interval(Duration::from_secs(15));
-    idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut warm_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut warm_handle_seq: u64 = 0;
     const IDLE_WARM_AFTER: Duration = Duration::from_secs(270);
@@ -2404,6 +2437,15 @@ async fn tui_event_loop<W: io::Write>(
             && !state.chat.messages.is_empty()
             && state.idle_warm_count < MAX_IDLE_WARMS
             && state.last_llm_activity.is_some();
+        let idle_warm_wait = if needs_idle_warm_check {
+            state.last_llm_activity.map(|t| {
+                IDLE_WARM_AFTER
+                    .saturating_sub(t.elapsed())
+                    .saturating_add(Duration::from_millis(5))
+            })
+        } else {
+            None
+        };
         let toast_expiry = if !needs_animation {
             state.toast_remaining()
         } else {
@@ -2439,6 +2481,10 @@ async fn tui_event_loop<W: io::Write>(
                             if key.kind == KeyEventKind::Press
                                 || (key.kind == KeyEventKind::Repeat
                                     && state.pending_approval.is_none()
+                                    && state
+                                        .pending_question
+                                        .as_ref()
+                                        .is_none_or(|q| q.editing_custom)
                                     && is_repeatable_key(&key)) =>
                         {
                             dirty = true;
@@ -2852,7 +2898,7 @@ async fn tui_event_loop<W: io::Write>(
                     urgent_draw = true;
                 }
             }
-            _ = idle_check.tick(), if needs_idle_warm_check => {
+            _ = tokio::time::sleep(idle_warm_wait.unwrap_or(Duration::from_secs(3600))), if idle_warm_wait.is_some() => {
                 let can_warm = state.connection.cache_warming == entropy::CacheWarmingMode::Idle
                     && state.connection.wire == entropy::WireProtocol::AnthropicMessages
                     && state.connection.is_ready()
@@ -2877,7 +2923,7 @@ async fn tui_event_loop<W: io::Write>(
                         pending_mcp: state.mcp_pending.clone(),
                         minimal_context: state.minimal_context,
                     };
-                    if let Ok(turn_cfg) = build_turn_config_with_host(
+                    if let Ok(mut turn_cfg) = build_turn_config_with_host(
                         &state.project_name,
                         &state.project_id,
                         &state.workspace_root,
@@ -2897,6 +2943,7 @@ async fn tui_event_loop<W: io::Write>(
                         false,
                         host,
                     ) {
+                        turn_cfg.ask_user = state.config.ask_user.unwrap_or(true);
                         state.cache_warm_in_flight = true;
                         state.idle_warm_count = state.idle_warm_count.saturating_add(1);
                         state.warm_seq = state.warm_seq.wrapping_add(1);
@@ -3152,6 +3199,18 @@ pub(crate) fn handle_paste_event(
 ) -> bool {
     if state.overlay.is_some() {
         handle_overlay_paste(state, pasted, tx)
+    } else if let Some(q) = state.pending_question.as_mut() {
+        if q.editing_custom {
+            let clean = crate::ui::format::sanitize_terminal_text(pasted);
+            let single = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !single.is_empty()
+                && let Some(slot) = q.custom_answers.get_mut(q.current_q)
+            {
+                slot.push_str(&single);
+                return true;
+            }
+        }
+        false
     } else if state.pending_approval.is_some() {
         if let Some(draft) = state.approval_feedback.as_mut() {
             let clean = crate::ui::format::sanitize_terminal_text(pasted);
@@ -3161,6 +3220,8 @@ pub(crate) fn handle_paste_event(
                 return true;
             }
         }
+        false
+    } else if state.transcript_copy_mode.is_some() {
         false
     } else if let Some(search) = state.transcript_search.as_mut() {
         let clean = crate::ui::format::sanitize_terminal_text(pasted);
@@ -3589,6 +3650,7 @@ fn launch_turn_task(
         }
     };
     cfg.max_steps = state.max_steps;
+    cfg.ask_user = state.config.ask_user.unwrap_or(true);
 
     state.active_turn_id = state.active_turn_id.wrapping_add(1).max(1);
     let turn_id = state.active_turn_id;

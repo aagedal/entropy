@@ -4025,3 +4025,145 @@ fn vim_copy_mode_navigates_selects_and_yanks_transcript_text() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pending_question_card_handles_single_multi_custom_and_approval_priority_over_vim_copy() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-tui-ask-user-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("proj");
+    chat.messages.push(serde_json::json!({
+        "role": "assistant",
+        "content": "Long line with many columns 0123456789abcdefghijklmnopqrstuvwxyz\n\nHi"
+    }));
+    let mut state = AppState::new(
+        dir.clone(),
+        store,
+        crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default()),
+        EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    let backend = ratatui::backend::TestBackend::new(90, 28);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| crate::ui::draw(f, &state)).unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // 1. Vim copy mode must yield to a pending tool approval (pressing `n` denies approval instead of no-oping).
+    state.enter_transcript_copy_mode();
+    assert!(state.transcript_copy_mode.is_some());
+    state.apply_event(TuiEvent::Harness {
+        turn_id: 0,
+        event: HarnessEvent::Approval {
+            chat: state.chat.id.clone(),
+            call: "call_1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"echo hi"}"#.into(),
+        },
+    });
+    assert!(
+        state.transcript_copy_mode.is_none(),
+        "incoming Approval must exit Vim copy mode"
+    );
+    assert!(state.pending_approval.is_some());
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
+    assert!(state.pending_approval.is_none());
+
+    // 2. Interactive `ask_user` card: render & complete a 2-question flow (single-select + custom Other).
+    state.apply_event(TuiEvent::Harness {
+        turn_id: 0,
+        event: HarnessEvent::UserQuestion {
+            chat: state.chat.id.clone(),
+            request_id: "ask-1".into(),
+            questions: vec![
+                entropy::UserQuestionItem {
+                    question: "Pick framework?".into(),
+                    options: vec!["(Recommended) Ratatui".into(), "Raw ANSI".into()],
+                    multi_select: false,
+                },
+                entropy::UserQuestionItem {
+                    question: "Extra notes?".into(),
+                    options: vec!["None".into(), "Strict".into()],
+                    multi_select: true,
+                },
+            ],
+        },
+    });
+    assert!(state.pending_question.is_some());
+    terminal.draw(|f| crate::ui::draw(f, &state)).unwrap();
+
+    // Press `1` to pick first option on Q1 and auto-advance to Q2.
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), &tx);
+    assert_eq!(state.pending_question.as_ref().unwrap().current_q, 1);
+
+    // Move to "Other…" (index 2), press Enter to edit, type "fast", press Enter to submit.
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(state.pending_question.as_ref().unwrap().editing_custom);
+    for ch in "fast".chars() {
+        input::handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &tx,
+        );
+    }
+    let resp = state.pending_question.as_ref().unwrap().build_response_json();
+    assert!(resp.contains("(Recommended) Ratatui"), "{resp}");
+    assert!(resp.contains("\"custom\":\"fast\""), "{resp}");
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(state.pending_question.is_none());
+
+    // 3. Link opener preserves balanced parentheses in Wikipedia URLs.
+    let wiki = crate::platform::extract_link_from_line(
+        "See (https://en.wikipedia.org/wiki/Rust_(programming_language)).",
+        None,
+        &dir,
+        true,
+    );
+    assert_eq!(
+        wiki,
+        Some(crate::platform::OpenLinkTarget::Url(
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)".into()
+        ))
+    );
+
+    // 4. `Connection::endpoint_for_config` honors top-level and profile `verbosity`.
+    let mut cfg = EntropyConfig {
+        verbosity: Some(entropy::TextVerbosity::Low),
+        ..Default::default()
+    };
+    let mut conn =
+        crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    assert_eq!(
+        conn.endpoint_for_config(&cfg).text_verbosity,
+        entropy::TextVerbosity::Low
+    );
+    conn.profile = Some("p1".into());
+    cfg.profiles.insert(
+        "p1".into(),
+        entropy::ProfileConfig {
+            verbosity: Some(entropy::TextVerbosity::High),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        conn.endpoint_for_config(&cfg).text_verbosity,
+        entropy::TextVerbosity::High
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

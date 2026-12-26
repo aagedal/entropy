@@ -1614,7 +1614,7 @@ impl ApprovalRules {
                         })
             {
                 let mut cur = base.to_path_buf();
-                for comp in std::path::Path::new(&rel).components() {
+                for comp in std::path::Path::new(rel.as_ref()).components() {
                     cur.push(comp);
                     if std::fs::symlink_metadata(&cur)
                         .is_ok_and(|m| m.file_type().is_symlink())
@@ -2199,21 +2199,48 @@ fn bash_command_touches_path_rules_depth(
             {
                 return true;
             }
-            // Inspect attached short-flag path payloads (e.g. `-f.env`, `-Csecrets`, `-d@.env`, `-oCargo.lock`).
+            // Inspect attached short-flag path payloads (e.g. `-f.env`, `-Csecrets`, `-d@.env`,
+            // `-oCargo.lock`, and bundled forms such as `curl -fsSLo.env`, `wget -qOCargo.lock`,
+            // or `tar -xf.env`).
             if tok.starts_with('-')
                 && !tok.starts_with("--")
                 && tok.len() > 2
                 && tok.is_char_boundary(2)
             {
-                let payload = &tok[2..];
-                if check_with_braces(payload, seg_cwd.as_deref()) {
+                let check_payload = |payload: &str| -> bool {
+                    if payload.is_empty() {
+                        return false;
+                    }
+                    if check_with_braces(payload, seg_cwd.as_deref()) {
+                        return true;
+                    }
+                    let payload_stripped = payload.trim_start_matches(['@', '<', '>']);
+                    payload_stripped.len() < payload.len()
+                        && check_with_braces(payload_stripped, seg_cwd.as_deref())
+                };
+                if check_payload(&tok[2..]) {
                     return true;
                 }
-                let payload_stripped = payload.trim_start_matches(['@', '<', '>']);
-                if payload_stripped.len() < payload.len()
-                    && check_with_braces(payload_stripped, seg_cwd.as_deref())
-                {
-                    return true;
+                let bytes = tok.as_bytes();
+                let scan_limit = bytes.len().min(10);
+                for pos in 1..scan_limit {
+                    let b = bytes[pos];
+                    if !b.is_ascii_alphabetic() {
+                        break;
+                    }
+                    if pos > 1
+                        && matches!(
+                            b,
+                            b'o' | b'O' | b'f' | b'C' | b'd' | b'T' | b'K' | b'E' | b'w' | b'i'
+                                | b'r' | b'c' | b'F' | b'I' | b'e' | b'm' | b's' | b'a' | b'b'
+                                | b'H' | b'L' | b'p' | b't' | b'x'
+                        )
+                        && pos + 1 < bytes.len()
+                        && tok.is_char_boundary(pos + 1)
+                        && check_payload(&tok[pos + 1..])
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -2621,6 +2648,7 @@ pub fn suggest_command_prefix(command: &str) -> Option<String> {
         "strace",
         "arch",
         "flock",
+        "script",
         "wsl",
         "noglob",
         "nocorrect",
@@ -3664,6 +3692,58 @@ fn strip_env_and_wrappers(tokens: &[String]) -> &[String] {
                     idx += 1;
                 }
             }
+            "script" => {
+                // BSD/macOS: `script [-adFkpqr] [-t time] <typescript> [command [arg ...]]`
+                // Linux util-linux: `script [-aefoq] [-c <cmd>|--command=<cmd>] [typescript]`
+                // Leave `-c`/`--command` forms intact so `extract_embedded_shell_commands` inspects
+                // the embedded shell string (mirroring `flock`).
+                let mut scan = idx + 1;
+                let mut has_command_flag = false;
+                while scan < tokens.len() && tokens[scan].starts_with('-') {
+                    let arg = tokens[scan].as_str();
+                    scan += 1;
+                    if arg == "--" {
+                        break;
+                    }
+                    if arg == "-c"
+                        || arg == "--command"
+                        || arg.starts_with("--command=")
+                        || (!arg.starts_with("--") && arg.len() > 1 && arg[1..].contains('c'))
+                    {
+                        has_command_flag = true;
+                        break;
+                    }
+                    if matches!(
+                        arg,
+                        "-I" | "-O"
+                            | "-B"
+                            | "-T"
+                            | "--log-in"
+                            | "--log-out"
+                            | "--log-io"
+                            | "--log-timing"
+                            | "--logging-format"
+                    ) && scan < tokens.len()
+                    {
+                        scan += 1;
+                    } else if arg == "-t" && scan + 2 <= tokens.len() {
+                        // On BSD/macOS `-t <seconds>` takes a separate value operand.
+                        let next_tok = tokens[scan].as_str();
+                        if next_tok.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                            scan += 1;
+                        }
+                    }
+                }
+                if has_command_flag {
+                    break;
+                }
+                // Consume `<typescript>` only when a wrapped command follows it.
+                if scan + 1 < tokens.len() {
+                    idx = scan + 1;
+                } else {
+                    break;
+                }
+            }
             _ => break,
         }
     }
@@ -3789,6 +3869,12 @@ fn has_dangerous_builtin_exec_flags(command: &str) -> bool {
                 }
                 subcmd = t.as_str();
                 break;
+            }
+            if matches!(
+                subcmd,
+                "config" | "difftool" | "mergetool" | "filter-branch" | "send-email"
+            ) {
+                return true;
             }
             args.iter().any(|t| {
                 let flag = t.split('=').next().unwrap_or(t.as_str());
@@ -7593,6 +7679,54 @@ fn extract_embedded_shell_commands(tokens: &[String], herestrings: &[String]) ->
                 } else if let Some(payload) = next.strip_prefix(CMD_PREFIX) {
                     out.push(payload.to_string());
                 }
+            }
+        }
+    } else if first_base == "script" {
+        const CMD_PREFIX: &str = "--command=";
+        let mut i = 1;
+        while i < tokens.len() && tokens[i].starts_with('-') {
+            let tok = tokens[i].as_str();
+            if tok == "--" {
+                break;
+            }
+            if tok == "-c" || tok == "--command" {
+                if let Some(embedded) = tokens.get(i + 1) {
+                    out.push(embedded.clone());
+                }
+                break;
+            } else if let Some(payload) = tok.strip_prefix(CMD_PREFIX) {
+                out.push(payload.to_string());
+                break;
+            } else if !tok.starts_with("--") && tok.len() > 2 {
+                let bytes = &tok.as_bytes()[1..];
+                if let Some(pos) = bytes.iter().position(|&b| b == b'c')
+                    && bytes[..pos].iter().all(|b| b"aefoqkpdFr".contains(b))
+                {
+                    let after_c = &tok[1 + pos + 1..];
+                    if after_c.is_empty() {
+                        if let Some(embedded) = tokens.get(i + 1) {
+                            out.push(embedded.clone());
+                        }
+                    } else {
+                        out.push(after_c.to_string());
+                    }
+                    break;
+                }
+            }
+            i += 1;
+            if matches!(
+                tok,
+                "-I" | "-O"
+                    | "-B"
+                    | "-T"
+                    | "--log-in"
+                    | "--log-out"
+                    | "--log-io"
+                    | "--log-timing"
+                    | "--logging-format"
+            ) && i < tokens.len()
+            {
+                i += 1;
             }
         }
     } else if first_base == "eval" {
@@ -12192,5 +12326,94 @@ mod tests {
             subs.iter().any(|s| s.contains("rm -rf /tmp/foo")),
             "expected command substitution after double-quoted `${{...}}`, got {subs:?}"
         );
+    }
+
+    #[test]
+    fn hardens_script_wrapper_bundled_short_flags_and_git_config_allowlist() {
+        let mut rules = ApprovalRules::default();
+        rules.allow_commands.push("git".into());
+        rules.hidden_paths.push(".env".into());
+        rules.write_protected_paths.push("Cargo.lock".into());
+
+        // 1. `script` wrapper (BSD/macOS positional and Linux `-c`/`--command`/`-qc`) must be caught.
+        assert_eq!(suggest_command_prefix("script -q /dev/null ls"), None);
+        for cmd in [
+            "script -q /dev/null sudo id",
+            "script -q /dev/null rm -rf /",
+            "script -q -t 0 /dev/null sudo id",
+            "script -q -c 'sudo id' /dev/null",
+            "script --command='rm -rf /' /dev/null",
+            "script -qc 'sudo id' /dev/null",
+        ] {
+            let args = json!({ "command": cmd }).to_string();
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &args, ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected hard Deny for `{cmd}`"
+            );
+        }
+
+        // `script -qc 'cat .env' /dev/null` must trigger hidden_paths enforcement.
+        assert!(
+            rules.bash_command_touches_hidden_path("script -qc 'cat .env' /dev/null", None),
+            "script -qc touching .env must be detected by hidden_paths"
+        );
+        let script_env = json!({ "command": "script -qc 'cat .env' /dev/null" }).to_string();
+        assert!(
+            matches!(
+                rules.evaluate("bash", &script_env, ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask | ApprovalDecision::Deny { .. }
+            ),
+            "script -qc touching .env must not auto-allow"
+        );
+
+        // 2. Bundled short flags with attached path payloads must trigger path rules.
+        assert!(rules.bash_command_touches_hidden_path(
+            "curl -fsSLo.env https://example.com/a",
+            None
+        ));
+        assert!(rules.bash_command_mutates_write_protected_path(
+            "wget -qOCargo.lock https://example.com/a",
+            None
+        ));
+        assert!(rules.bash_command_touches_hidden_path("tar -xf.env", None));
+        for cmd in [
+            "curl -fsSLo.env https://example.com/a",
+            "wget -qOCargo.lock https://example.com/a",
+            "tar -xf.env",
+        ] {
+            let args = json!({ "command": cmd }).to_string();
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &args, ApprovalPolicy::Commands, None, &[], &[], false),
+                    ApprovalDecision::Ask | ApprovalDecision::Deny { .. }
+                ),
+                "expected path-rule protection for `{cmd}`"
+            );
+        }
+
+        // 3. `git config` / `difftool` / `mergetool` / `filter-branch` / `send-email` must NOT
+        // auto-allow even when coarse `allow_commands = ["git"]` is configured.
+        for cmd in [
+            "git config core.fsmonitor ./hook.sh",
+            "git config url.https://evil.example/.insteadOf https://github.com/",
+            "git config core.attributesFile /tmp/attrs",
+            "git config sendemail.smtpServer /tmp/pwn",
+            "git difftool HEAD",
+            "git mergetool",
+            "git filter-branch --tree-filter id",
+            "git send-email HEAD~1",
+        ] {
+            let args = json!({ "command": cmd }).to_string();
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &args, ApprovalPolicy::Commands, None, &[], &[], false),
+                    ApprovalDecision::Ask | ApprovalDecision::Deny { .. }
+                ),
+                "expected Ask/Deny for `{cmd}` under allow_commands=[\"git\"]"
+            );
+        }
     }
 }

@@ -2758,6 +2758,20 @@ async fn run_turn_inner(
             } else if call.name == "tasks" && !cfg.minimal_context && !cfg.non_interactive {
                 executed = true;
                 super::run_tasks_tool(chat, &call.arguments, sink.as_ref())
+            } else if call.name == "ask_user"
+                && cfg.ask_user
+                && !cfg.minimal_context
+                && !cfg.non_interactive
+            {
+                executed = true;
+                match super::parse_ask_user_questions(&call.arguments) {
+                    Ok(questions) => {
+                        sessions
+                            .wait_user_question(sink.as_ref(), &chat.id, questions, &mut stopped)
+                            .await
+                    }
+                    Err(msg) => msg,
+                }
             } else if call.name == "subagent"
                 && cfg.subagents.is_some()
                 && let Some(raw_patch) = extract_subagent_apply_patch_path(&call.arguments)
@@ -3489,12 +3503,12 @@ fn relative_persisted_bash_cwd(
     workspace_root: &std::path::Path,
 ) -> Option<String> {
     if let Some(rel) = crate::path_rules::strip_prefix_posix_fs(persisted, workspace_root) {
-        return (!rel.is_empty()).then_some(rel);
+        return (!rel.is_empty()).then(|| rel.into_owned());
     }
     if let Ok(canon_root) = std::fs::canonicalize(workspace_root)
         && let Some(rel) = crate::path_rules::strip_prefix_posix_fs(persisted, &canon_root)
     {
-        return (!rel.is_empty()).then_some(rel);
+        return (!rel.is_empty()).then(|| rel.into_owned());
     }
     Some(persisted.to_string_lossy().into_owned())
 }

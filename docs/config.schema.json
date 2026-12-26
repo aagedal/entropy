@@ -180,6 +180,20 @@
       "type": "string",
       "description": "Blocking Stop-hook verification command run before ending a turn: 'auto', 'off', or a shell command."
     },
+    "ask_user": {
+      "type": "boolean",
+      "description": "Enable the built-in interactive ask_user structured clarification tool in TUI/RPC sessions (default true; automatically suppressed in minimal_context and headless runs)."
+    },
+    "worktree_setup_command": {
+      "type": "string",
+      "description": "Trust-gated shell command run once inside newly created git worktrees (e.g. 'npm ci' or 'cargo fetch')."
+    },
+    "worktree_setup_timeout_secs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 600,
+      "description": "Timeout in seconds for worktree_setup_command (default 120, clamped 1..=600)."
+    },
     "web_fetch": { "type": "boolean" },
     "web_search": {
       "type": "object",

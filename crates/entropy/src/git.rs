@@ -1078,6 +1078,113 @@ pub struct SessionWorktreeInfo {
     pub reused: bool,
 }
 
+/// Runs a user-configured (trust-gated) `worktree_setup_command` inside a newly created git
+/// worktree with non-interactive secret-stripped environment, bounded output, and process-group
+/// teardown on timeout.
+pub async fn run_worktree_setup_command(
+    worktree_root: &Path,
+    command: &str,
+    timeout: Duration,
+    extra_secret_env_vars: &[String],
+) -> anyhow::Result<String> {
+    use tokio::io::AsyncReadExt as _;
+
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let mut cmd = {
+        #[cfg(windows)]
+        {
+            let mut c = Command::new("cmd");
+            c.args(["/C", trimmed]);
+            c
+        }
+        #[cfg(not(windows))]
+        {
+            let mut c = Command::new("sh");
+            c.args(["-c", trimmed]);
+            c
+        }
+    };
+    cmd.current_dir(worktree_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    crate::tools::apply_noninteractive_env(cmd.as_std_mut());
+    crate::tools::apply_noninteractive_git_ssh_env(cmd.as_std_mut());
+    crate::secrets::strip_provider_env(cmd.as_std_mut(), extra_secret_env_vars);
+
+    let mut child = crate::tools::spawn_tokio_command(&mut cmd)
+        .with_context(|| format!("starting worktree setup command `{trimmed}`"))?;
+    let pid = child.id();
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    const MAX_SETUP_OUTPUT: u64 = 128 * 1024;
+
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.take(MAX_SETUP_OUTPUT).read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.take(MAX_SETUP_OUTPUT).read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(res) => res.context("waiting for worktree setup command")?,
+        Err(_) => {
+            crate::tools::kill_process_group_async(pid).await;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            out_task.abort();
+            err_task.abort();
+            bail!(
+                "worktree_setup_command timed out after {}s",
+                timeout.as_secs()
+            );
+        }
+    };
+    let stdout = out_task.await.unwrap_or_default();
+    let stderr = err_task.await.unwrap_or_default();
+    let mut combined = String::new();
+    let out_s = String::from_utf8_lossy(&stdout);
+    let err_s = String::from_utf8_lossy(&stderr);
+    if !out_s.trim().is_empty() {
+        combined.push_str(out_s.trim());
+    }
+    if !err_s.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(err_s.trim());
+    }
+    if !status.success() {
+        let code = status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".into());
+        if combined.is_empty() {
+            bail!("worktree_setup_command exited with status {code}");
+        }
+        bail!(
+            "worktree_setup_command exited with status {code}: {}",
+            crate::tools::clip(&combined, 1_500)
+        );
+    }
+    Ok(crate::tools::clip(&combined, 4_000))
+}
+
 /// Creates (or re-attaches to) a persistent named git worktree for an isolated Entropy session
 /// (`entropy -w` / `--worktree [name]`).
 pub async fn create_or_attach_session_worktree(
@@ -1555,6 +1662,45 @@ async fn run_cmd_with_limit_and_stdin(
     .await
 }
 
+/// Returns `true` when the `git` subcommand in `args` can invoke clean/smudge filters or custom
+/// merge drivers (so `collect_git_filter_override_args` must be collected). Pure read-only ODB /
+/// ref plumbing commands (`rev-parse`, `log`, `ls-files`, `branch`, `symbolic-ref`, `show-ref`,
+/// `merge-base`, `for-each-ref`, `cat-file`, `check-ignore`, `worktree list/prune/remove`, etc.)
+/// never invoke filter/merge drivers and skip the extra `git config --get-regexp` subprocess.
+fn git_subcommand_needs_filter_overrides(args: &[&str]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "-c" || arg == "-C" || arg == "--git-dir" || arg == "--work-tree" {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return match arg {
+            "rev-parse" | "log" | "ls-files" | "branch" | "symbolic-ref" | "show-ref"
+            | "merge-base" | "for-each-ref" | "cat-file" | "check-ignore" | "remote" | "config" => {
+                false
+            }
+            "worktree" => {
+                let sub = args.get(i + 1).copied().unwrap_or("");
+                !matches!(sub, "list" | "prune" | "remove")
+            }
+            "apply" => {
+                let is_stat_only = args[i + 1..].iter().any(|a| *a == "--numstat" || *a == "--stat")
+                    && !args[i + 1..]
+                        .iter()
+                        .any(|a| *a == "--3way" || *a == "-3" || *a == "--check");
+                !is_stat_only
+            }
+            _ => true,
+        };
+    }
+    true
+}
+
 async fn run_cmd_with_limit_and_stdin_inner(
     program: &str,
     args: &[&str],
@@ -1570,14 +1716,16 @@ async fn run_cmd_with_limit_and_stdin_inner(
     if program == "git" {
         if harden_git {
             apply_hardened_git_config(cmd.as_std_mut());
-            let cwd_buf = cwd.to_path_buf();
-            let filter_args = tokio::task::spawn_blocking(move || {
-                crate::checkpoint::collect_git_filter_override_args(&cwd_buf)
-            })
-            .await
-            .context("git filter/merge config inspection task failed")??;
-            if !filter_args.is_empty() {
-                cmd.args(&filter_args);
+            if git_subcommand_needs_filter_overrides(args) {
+                let cwd_buf = cwd.to_path_buf();
+                let filter_args = tokio::task::spawn_blocking(move || {
+                    crate::checkpoint::collect_git_filter_override_args(&cwd_buf)
+                })
+                .await
+                .context("git filter/merge config inspection task failed")??;
+                if !filter_args.is_empty() {
+                    cmd.args(&filter_args);
+                }
             }
         } else {
             apply_user_git_env(cmd.as_std_mut());
@@ -2230,12 +2378,15 @@ pub(crate) fn filter_git_diff_hidden_paths_for_patch(
     let mut header_paths = Vec::new();
 
     let check_explicit_path = |raw: &str, strip_ab: bool| -> bool {
-        let path_part = raw
-            .trim_end_matches(['\r', '\n'])
-            .split('\t')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let stripped = raw.trim_end_matches(['\r', '\n']);
+        // `---`/`+++` append a tab when the filename contains trailing spaces; `rename`/`copy`
+        // lines write the raw filename without a tab delimiter. Never `.trim()` because Git does
+        // not C-quote filenames with leading/trailing spaces.
+        let path_part = if strip_ab {
+            stripped.split('\t').next().unwrap_or("")
+        } else {
+            stripped
+        };
         let unescaped = crate::subagent::unescape_git_diff_path(path_part);
         let path = if strip_ab {
             unescaped
@@ -5596,5 +5747,43 @@ detached
         assert!(entries[1].is_current);
         assert_eq!(entries[2].branch, None);
         assert_eq!(entries[2].head_short.as_deref(), Some("aabbccd"));
+    }
+
+    #[test]
+    fn filter_diff_preserves_trailing_spaces_on_unquoted_hidden_filenames() {
+        let rules = crate::path_rules::PathBoundaryRules::new(vec!["*.env ".into()], vec![]);
+        let diff = "diff --git a/secret.env  b/secret.env \n\
+--- a/secret.env \t\n\
++++ b/secret.env \t\n\
+@@ -1 +1 @@\n\
+-OLD=1\n\
++NEW=2\n\
+diff --git a/ok.txt b/ok.txt\n\
+--- a/ok.txt\n\
++++ b/ok.txt\n\
+@@ -1 +1 @@\n\
+-a\n\
++b\n";
+        let filtered = filter_git_diff_hidden_paths_with_prefix(diff, &rules, None);
+        assert!(!filtered.contains("NEW=2"), "hidden trailing-space file leaked: {filtered}");
+        assert!(filtered.contains("ok.txt"));
+    }
+
+    #[tokio::test]
+    async fn run_worktree_setup_command_executes_and_strips_provider_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-wt-setup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = run_worktree_setup_command(&dir, "echo setup-ok", Duration::from_secs(10), &[])
+            .await
+            .unwrap();
+        assert!(out.contains("setup-ok"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

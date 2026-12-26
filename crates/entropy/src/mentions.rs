@@ -45,6 +45,8 @@ fn run_bounded_git_cmd(workspace_root: &Path, args: &[&str]) -> Option<String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || -> (Vec<u8>, bool) {
@@ -65,6 +67,7 @@ fn run_bounded_git_cmd(workspace_root: &Path, args: &[&str]) -> Option<String> {
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
+                    crate::tools::kill_process_group(Some(child.id()));
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
@@ -74,6 +77,7 @@ fn run_bounded_git_cmd(workspace_root: &Path, args: &[&str]) -> Option<String> {
                 );
             }
             Err(_) => {
+                crate::tools::kill_process_group(Some(child.id()));
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -186,12 +190,7 @@ fn read_bounded_file_slice(
         return None;
     }
 
-    let meta = std::fs::metadata(&canon_file).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-
-    let file = std::fs::File::open(&canon_file).ok()?;
+    let file = crate::fs_util::open_regular_file_nonblocking(&canon_file, true).ok()?;
     let mut bytes = Vec::new();
     file.take(MAX_AT_MENTION_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)

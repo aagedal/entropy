@@ -1233,8 +1233,11 @@ impl AppState {
             "stats" => {
                 let trimmed = rest.trim();
                 if trimmed.is_empty() {
-                    self.open_stats_overlay();
-                    return CommandAction::None;
+                    return if self.open_stats_overlay() {
+                        CommandAction::LoadStats
+                    } else {
+                        CommandAction::None
+                    };
                 }
                 let mut parts = trimmed.split_whitespace();
                 let first = parts.next().unwrap_or("").to_ascii_lowercase();
@@ -1936,6 +1939,35 @@ impl AppState {
             }
             "diff" => {
                 let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+                if let Some(first) = args.first().map(|s| s.to_ascii_lowercase())
+                    && matches!(first.as_str(), "turn" | "last")
+                {
+                    if self.checkpoints.is_empty() {
+                        self.push_notice(
+                            "No turn checkpoints recorded in this session yet.",
+                            false,
+                        );
+                        return CommandAction::None;
+                    }
+                    let idx = if first == "last" || args.len() == 1 {
+                        self.checkpoints.len() - 1
+                    } else if let Ok(n) = args[1].parse::<usize>()
+                        && n >= 1
+                        && n <= self.checkpoints.len()
+                    {
+                        n - 1
+                    } else {
+                        self.push_notice(
+                            format!(
+                                "Usage: `/diff turn [1..={}]` or `/diff last`.",
+                                self.checkpoints.len()
+                            ),
+                            true,
+                        );
+                        return CommandAction::None;
+                    };
+                    return CommandAction::TurnDiff { index: idx };
+                }
                 CommandAction::GitDiff { args }
             }
             "doctor" | "audit" => {
@@ -2222,7 +2254,7 @@ impl AppState {
             }
             "sessions" | "history" | "resume" => {
                 self.open_sessions_overlay();
-                CommandAction::None
+                CommandAction::LoadWorktrees
             }
             "search" | "find" => self.open_search_overlay(rest),
             "tasks" | "todo" => {
@@ -2963,7 +2995,7 @@ impl AppState {
             }
             "thinking" | "reasoning" => {
                 self.show_thinking = !self.show_thinking;
-                self.transcript_selection = None;
+                self.exit_transcript_copy_mode();
                 self.push_notice(
                     if self.show_thinking {
                         "Reasoning blocks: visible."

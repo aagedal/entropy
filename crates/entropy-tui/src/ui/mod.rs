@@ -173,17 +173,20 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         && !split_diff_active
         && area.width >= 110
         && area.height >= 10;
-    let ongoing_commands = if state.has_running_bash_commands() {
-        state.ongoing_command_items()
-    } else {
-        Vec::new()
-    };
-    let command_sidebar_active = !ongoing_commands.is_empty()
-        && !state.sidebar_hidden
+    let command_sidebar_eligible = !state.sidebar_hidden
         && !state.inline_mode
         && !split_diff_active
         && area.width >= 110
         && area.height >= 10;
+    let ongoing_commands = if state.has_running_bash_commands() {
+        // Avoid cloning up to 8 KiB of bash output per frame when only the compact pill is shown
+        // (or when the sidebar only sanitizes the trailing 2 KiB).
+        let tail_budget = if command_sidebar_eligible { 2048 } else { 0 };
+        state.ongoing_command_items_with_tail(tail_budget)
+    } else {
+        Vec::new()
+    };
+    let command_sidebar_active = !ongoing_commands.is_empty() && command_sidebar_eligible;
     let any_sidebar_active = subagent_sidebar_active || command_sidebar_active;
     // Center the conversation column (transcript + warning/error banners + composer + inline
     // strips) on wide terminals (defaults to 120 cols; `/width off` or `max_conversation_width = 0`
@@ -254,20 +257,27 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         + composer_height
         + 1;
     let max_approval_h = area.height.saturating_sub(fixed_chrome);
-    let approval_height = match &state.pending_approval {
-        Some(p) => {
-            let inner_w = conv_col.width.saturating_sub(2).max(20) as usize;
-            let action_rows = approval_action_rows(p, state.approval_feedback.is_some(), inner_w);
-            let base = (4 + action_rows) as u16;
-            let wanted = if !p.diff_preview.is_empty() {
-                let max_diff = area.height.saturating_sub(12).min(10) as usize;
-                base + p.diff_preview.len().min(max_diff) as u16
-            } else {
-                base
-            };
-            wanted.min(max_approval_h.max(base.min(area.height.saturating_sub(6))))
+    let approval_height = if let Some(q) = &state.pending_question {
+        let opt_rows = q.option_count_with_other() as u16;
+        let tabs_row = u16::from(q.questions.len() > 1);
+        let wanted = (4 + tabs_row + opt_rows).min(14);
+        wanted.min(max_approval_h.max(6u16.min(area.height.saturating_sub(6))))
+    } else {
+        match &state.pending_approval {
+            Some(p) => {
+                let inner_w = conv_col.width.saturating_sub(2).max(20) as usize;
+                let action_rows = approval_action_rows(p, state.approval_feedback.is_some(), inner_w);
+                let base = (4 + action_rows) as u16;
+                let wanted = if !p.diff_preview.is_empty() {
+                    let max_diff = area.height.saturating_sub(12).min(10) as usize;
+                    base + p.diff_preview.len().min(max_diff) as u16
+                } else {
+                    base
+                };
+                wanted.min(max_approval_h.max(base.min(area.height.saturating_sub(6))))
+            }
+            None => 0,
         }
-        None => 0,
     };
 
     let chunks = Layout::default()
@@ -363,7 +373,9 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     if !state.chat.tasks.is_empty() {
         draw_tasks_strip(frame, center_rect(chunks[4]), state);
     }
-    if let Some(pending) = &state.pending_approval {
+    if let Some(q) = &state.pending_question {
+        draw_question_card(frame, center_rect(chunks[5]), q);
+    } else if let Some(pending) = &state.pending_approval {
         draw_approval_bar(
             frame,
             center_rect(chunks[5]),
@@ -1730,6 +1742,135 @@ fn draw_approval_bar(
     frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
 }
 
+fn draw_question_card(
+    frame: &mut Frame,
+    area: Rect,
+    qstate: &crate::state::PendingQuestionState,
+) {
+    if area.width < 12 || area.height < 4 {
+        return;
+    }
+    let Some(q) = qstate.active_question() else {
+        return;
+    };
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if qstate.questions.len() > 1 {
+        let mut tab_spans: Vec<Span<'static>> = Vec::new();
+        for idx in 0..qstate.questions.len() {
+            let active = idx == qstate.current_q;
+            let answered = qstate.question_has_answer(idx);
+            let mark = if answered { "✓" } else { "·" };
+            let label = format!(" Q{} {mark} ", idx + 1);
+            let style = if active {
+                Style::default()
+                    .fg(c_badge_fg())
+                    .bg(c_accent())
+                    .add_modifier(Modifier::BOLD)
+            } else if answered {
+                Style::default().fg(c_ok())
+            } else {
+                Style::default().fg(c_muted())
+            };
+            tab_spans.push(Span::styled(label, style));
+            tab_spans.push(Span::raw(" "));
+        }
+        lines.push(Line::from(tab_spans));
+    }
+
+    lines.push(Line::from(Span::styled(
+        truncate_display(&sanitize_terminal_text(&q.question), inner_w),
+        Style::default()
+            .fg(c_surface_fg())
+            .add_modifier(Modifier::BOLD),
+    )));
+
+    let selected_set = qstate.selections.get(qstate.current_q);
+    for (idx, opt) in q.options.iter().enumerate() {
+        let focused = idx == qstate.option_cursor;
+        let checked = selected_set.is_some_and(|s| s.contains(&idx));
+        let prefix = if q.multi_select {
+            if checked { "[x]" } else { "[ ]" }
+        } else if checked {
+            "(●)"
+        } else {
+            "( )"
+        };
+        let pointer = if focused { "▸ " } else { "  " };
+        let clean = sanitize_terminal_text(opt);
+        let style = if focused {
+            Style::default()
+                .fg(c_accent())
+                .add_modifier(Modifier::BOLD)
+        } else if checked {
+            Style::default().fg(c_ok())
+        } else {
+            Style::default().fg(c_text_fg())
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_display(&format!("{pointer}{}. {prefix} {clean}", idx + 1), inner_w),
+            style,
+        )));
+    }
+
+    // "Other…" custom freeform option at the end.
+    let other_focused = qstate.is_on_other();
+    let custom_val = qstate
+        .custom_answers
+        .get(qstate.current_q)
+        .map(String::as_str)
+        .unwrap_or("");
+    let pointer = if other_focused { "▸ " } else { "  " };
+    let other_label = if qstate.editing_custom {
+        format!("{pointer}Other: {}▏", sanitize_terminal_text(custom_val))
+    } else if !custom_val.trim().is_empty() {
+        format!("{pointer}Other: {}", sanitize_terminal_text(custom_val))
+    } else {
+        format!("{pointer}Other… (custom answer)")
+    };
+    let other_style = if qstate.editing_custom {
+        Style::default()
+            .fg(c_warn())
+            .add_modifier(Modifier::BOLD)
+    } else if other_focused {
+        Style::default()
+            .fg(c_accent())
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(c_muted())
+    };
+    lines.push(Line::from(Span::styled(
+        truncate_display(&other_label, inner_w),
+        other_style,
+    )));
+
+    let hint = if qstate.editing_custom {
+        "Enter confirm · Esc cancel edit"
+    } else if q.multi_select {
+        "↑↓ move · Space toggle · Enter confirm · Tab next · Esc skip"
+    } else if qstate.questions.len() > 1 {
+        "↑↓/1-6 choose · Enter confirm · Tab switch · Esc skip"
+    } else {
+        "↑↓/1-6 choose · Enter confirm · Esc skip"
+    };
+    lines.push(Line::from(Span::styled(
+        truncate_display(hint, inner_w),
+        Style::default().fg(c_muted()),
+    )));
+
+    let title = format!(
+        " Clarify ({}/{}) ",
+        qstate.current_q + 1,
+        qstate.questions.len()
+    );
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_accent()));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 fn format_bytes_short(bytes: u64) -> String {
     if bytes >= 1_048_576 {
         format!("{:.1} MB", bytes as f64 / 1_048_576.0)
@@ -1995,7 +2136,9 @@ fn draw_composer(
         frame.render_widget(display.block(block), area);
         if state.overlay.is_none()
             && state.pending_approval.is_none()
+            && state.pending_question.is_none()
             && state.transcript_search.is_none()
+            && state.transcript_copy_mode.is_none()
             && inner.width > 0
             && inner.height > 0
         {
@@ -2052,7 +2195,9 @@ fn draw_composer(
 
     if state.overlay.is_none()
         && state.pending_approval.is_none()
+        && state.pending_question.is_none()
         && state.transcript_search.is_none()
+        && state.transcript_copy_mode.is_none()
         && inner.width > 0
         && inner.height > 0
     {

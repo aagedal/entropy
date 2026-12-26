@@ -278,12 +278,13 @@ pub(crate) fn handle_key_event(
         return handle_overlay_key(state, key, tx);
     }
 
-    // Keyboard-only Vim transcript copy & link-open mode (`Alt+V` / `F6` / `/select`).
-    if state.transcript_copy_mode.is_some() {
-        return handle_vim_copy_mode_key(state, key);
+    // Pending `ask_user` structured clarification card takes precedence over approvals/copy/composer.
+    if state.pending_question.is_some() {
+        return handle_pending_question_key(state, key);
     }
 
-    // Pending approval prompt takes precedence over typing, but ignore modified chords
+    // Pending approval prompt takes precedence over Vim copy mode and typing, so a sudden tool
+    // approval during copy mode is never hijacked by `y`/`v`/`n`. Ignore modified chords
     // (e.g. `Ctrl+A` for Agents overlay or `Alt+P` for Providers) so they never accidentally
     // trigger `[a]` Auto-Allow All or `[p]` Allow Prefix. Explicit `y` is required (not `Enter`)
     // so mid-turn steering keypresses never accidentally approve a sudden tool call.
@@ -363,6 +364,13 @@ pub(crate) fn handle_key_event(
             }
         }
         return LoopEffect::None;
+    }
+
+    // Keyboard-only Vim transcript copy & link-open mode (`Alt+V` / `F8` / `/vim`).
+    // Evaluated AFTER `pending_question` and `pending_approval` so sudden approvals or
+    // clarification prompts are never hijacked by `y`/`v`/`n`.
+    if state.transcript_copy_mode.is_some() {
+        return handle_vim_copy_mode_key(state, key);
     }
 
     // In-transcript search bar (`Ctrl+F`) captures typing and match navigation until `Esc`.
@@ -554,6 +562,7 @@ pub(crate) fn handle_key_event(
             }
             KeyCode::Char('s') => {
                 state.open_sessions_overlay();
+                spawn_worktrees_refresh(state, tx);
                 return LoopEffect::None;
             }
             KeyCode::Char('r') => {
@@ -1502,18 +1511,8 @@ fn handle_overlay_key(
                         }
                     }
                     KeyCode::Char('r' | 'R') if no_ctrl_alt => {
-                        let current_model = summary
-                            .models
-                            .get(*selected)
-                            .map(|m| m.record.model.clone());
-                        let refreshed = state.build_usage_stats_summary();
-                        *selected = current_model
-                            .and_then(|name| {
-                                refreshed.models.iter().position(|m| m.record.model == name)
-                            })
-                            .unwrap_or(0);
-                        **summary = refreshed;
-                        state.set_info_toast("Refreshed token stats.");
+                        spawn_stats_refresh(state, tx);
+                        state.set_toast("Refreshing token stats…");
                     }
                     KeyCode::Char('q' | 'Q') if no_ctrl_alt => {
                         return LoopEffect::None;
@@ -2402,7 +2401,9 @@ fn handle_overlay_key(
                                     return LoopEffect::None;
                                 }
                                 let action = state.change_workspace(&wt.path.to_string_lossy());
-                                if let Some(ref latest) = wt.latest_session {
+                                if matches!(action, CommandAction::WorkspaceChanged { .. })
+                                    && let Some(ref latest) = wt.latest_session
+                                {
                                     state.switch_to_session(&latest.id);
                                 }
                                 return dispatch_action(state, action, tx);
@@ -2479,6 +2480,7 @@ fn handle_overlay_key(
                     match key.code {
                         KeyCode::Tab | KeyCode::BackTab if worktrees.len() > 1 => {
                             *show_worktrees = true;
+                            filter.clear();
                             *selected = worktrees
                                 .iter()
                                 .position(|w| w.is_current)
@@ -3835,7 +3837,7 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                 && mouse.row >= sb.y
                 && mouse.row < sb.y.saturating_add(sb.height)
             {
-                state.transcript_selection = None;
+                state.exit_transcript_copy_mode();
                 let clicked_idx = state
                     .subagent_sidebar_rows
                     .borrow()
@@ -3858,7 +3860,7 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                 && mouse.row >= pill.y
                 && mouse.row < pill.y.saturating_add(pill.height)
             {
-                state.transcript_selection = None;
+                state.exit_transcript_copy_mode();
                 state.open_agents_overlay();
                 return MouseEffect::Redraw;
             }
@@ -3872,7 +3874,7 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                 && mouse.row >= cmd_sb.y
                 && mouse.row < cmd_sb.y.saturating_add(cmd_sb.height)
             {
-                state.transcript_selection = None;
+                state.exit_transcript_copy_mode();
                 let clicked_id = state
                     .command_sidebar_rows
                     .borrow()
@@ -3925,8 +3927,11 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                     false,
                 )
             {
-                state.transcript_selection = None;
+                state.exit_transcript_copy_mode();
                 return MouseEffect::OpenLink(target);
+            }
+            if state.transcript_copy_mode.is_some() {
+                state.exit_transcript_copy_mode();
             }
             let clicks = state.register_mouse_click(mouse.column, mouse.row);
             match clicks {
@@ -4263,16 +4268,51 @@ pub(crate) fn dispatch_action(
                 });
             });
         }
+        CommandAction::TurnDiff { index } => {
+            let root = state.workspace_root.clone();
+            let ws_seq = state.workspace_seq;
+            let checkpoints = state.checkpoints.clone();
+            let path_rules = state.config.permissions.path_boundary_rules();
+            let label = checkpoints
+                .get(index)
+                .map(|c| c.label.clone())
+                .unwrap_or_else(|| format!("turn {}", index + 1));
+            let title = format!("turn {} diff ({label})", index + 1);
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    entropy::diff_turn_at(&checkpoints, index, &root, &path_rules)
+                        .map(|td| {
+                            if td.is_empty() {
+                                String::new()
+                            } else {
+                                td.diff
+                            }
+                        })
+                        .map_err(|e| format!("{e:#}"))
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("turn diff task failed: {e}")));
+                let _ = tx.send(TuiEvent::DiffLoaded {
+                    seq: ws_seq,
+                    title,
+                    result: res,
+                });
+            });
+        }
+        CommandAction::LoadWorktrees => {
+            spawn_worktrees_refresh(state, tx);
+        }
+        CommandAction::LoadStats => {
+            spawn_stats_refresh(state, tx);
+        }
         CommandAction::Review { args } => {
             let root = state.workspace_root.clone();
             let project_name = state.project_name.clone();
             let project_id = state.project_id.clone();
             let chat_id = state.chat.id.clone();
             let store = state.store.clone();
-            let mut endpoint = state
-                .connection
-                .endpoint()
-                .with_text_verbosity(state.config.verbosity.unwrap_or_default());
+            let mut endpoint = state.connection.endpoint_for_config(&state.config);
             let (review_args, eff_ov, sum_ov, verb_ov) = parse_review_overrides(&args);
             if let Some(eff) = eff_ov {
                 endpoint.reasoning_effort = eff;
@@ -4401,7 +4441,7 @@ pub(crate) fn dispatch_action(
             });
         }
         CommandAction::SideChat { question } => {
-            let endpoint = state.connection.endpoint();
+            let endpoint = state.connection.endpoint_for_config(&state.config);
             let masker = crate::build_secret_masker(&state.config, &endpoint);
             let chat_snapshot = state.chat.clone();
             let chat_id = state.chat.id.clone();
@@ -4477,7 +4517,7 @@ pub(crate) fn dispatch_action(
             let project_id = state.project_id.clone();
             let chat_id = state.chat.id.clone();
             let store = state.store.clone();
-            let parent_endpoint = state.connection.endpoint();
+            let parent_endpoint = state.connection.endpoint_for_config(&state.config);
             let endpoint = state
                 .config
                 .resolve_oracle_endpoint(&parent_endpoint)
@@ -4606,7 +4646,7 @@ pub(crate) fn dispatch_action(
             let project_id = state.project_id.clone();
             let chat_id = state.chat.id.clone();
             let store = state.store.clone();
-            let parent_endpoint = state.connection.endpoint();
+            let parent_endpoint = state.connection.endpoint_for_config(&state.config);
             let endpoint = state
                 .config
                 .resolve_profile_endpoint(
@@ -5642,14 +5682,24 @@ fn handle_vim_copy_mode_key(state: &mut AppState, key: KeyEvent) -> LoopEffect {
             .map(|s| s.width())
             .unwrap_or(0)
     };
+    let clamp_col = |state: &AppState, line: usize, col: usize| -> usize {
+        let w = line_width(state, line);
+        if w == 0 {
+            0
+        } else {
+            col.min(w - 1)
+        }
+    };
 
     if is_ctrl_shortcut(key.modifiers) {
         match key.code {
             KeyCode::Char('d') => {
                 mode.cursor.line = mode.cursor.line.saturating_add(half_page).min(max_line);
+                mode.cursor.col = clamp_col(state, mode.cursor.line, mode.cursor.col);
             }
             KeyCode::Char('u') => {
                 mode.cursor.line = mode.cursor.line.saturating_sub(half_page);
+                mode.cursor.col = clamp_col(state, mode.cursor.line, mode.cursor.col);
             }
             KeyCode::Char('f') => {
                 mode.cursor.line = mode
@@ -5657,12 +5707,14 @@ fn handle_vim_copy_mode_key(state: &mut AppState, key: KeyEvent) -> LoopEffect {
                     .line
                     .saturating_add(half_page.saturating_mul(2))
                     .min(max_line);
+                mode.cursor.col = clamp_col(state, mode.cursor.line, mode.cursor.col);
             }
             KeyCode::Char('b') => {
                 mode.cursor.line = mode
                     .cursor
                     .line
                     .saturating_sub(half_page.saturating_mul(2));
+                mode.cursor.col = clamp_col(state, mode.cursor.line, mode.cursor.col);
             }
             _ => {}
         }
@@ -5688,16 +5740,23 @@ fn handle_vim_copy_mode_key(state: &mut AppState, key: KeyEvent) -> LoopEffect {
         }
         KeyCode::Char('j') | KeyCode::Down => {
             mode.cursor.line = mode.cursor.line.saturating_add(1).min(max_line);
+            mode.cursor.col = clamp_col(state, mode.cursor.line, mode.cursor.col);
         }
         KeyCode::Char('k') | KeyCode::Up => {
             mode.cursor.line = mode.cursor.line.saturating_sub(1);
+            mode.cursor.col = clamp_col(state, mode.cursor.line, mode.cursor.col);
         }
         KeyCode::Char('h') | KeyCode::Left => {
-            mode.cursor.col = mode.cursor.col.saturating_sub(1);
+            if let Some(line_text) = crate::ui::extract_transcript_line(state, mode.cursor.line) {
+                mode.cursor.col = prev_grapheme_col(&line_text, mode.cursor.col);
+            } else {
+                mode.cursor.col = mode.cursor.col.saturating_sub(1);
+            }
         }
         KeyCode::Char('l') | KeyCode::Right => {
-            let max_col = line_width(state, mode.cursor.line).saturating_sub(1);
-            mode.cursor.col = mode.cursor.col.saturating_add(1).min(max_col);
+            if let Some(line_text) = crate::ui::extract_transcript_line(state, mode.cursor.line) {
+                mode.cursor.col = next_grapheme_col(&line_text, mode.cursor.col);
+            }
         }
         KeyCode::Char('0') | KeyCode::Home => {
             mode.cursor.col = 0;
@@ -5719,12 +5778,14 @@ fn handle_vim_copy_mode_key(state: &mut AppState, key: KeyEvent) -> LoopEffect {
                 .line
                 .saturating_add(half_page.saturating_mul(2))
                 .min(max_line);
+            mode.cursor.col = clamp_col(state, mode.cursor.line, mode.cursor.col);
         }
         KeyCode::PageUp => {
             mode.cursor.line = mode
                 .cursor
                 .line
                 .saturating_sub(half_page.saturating_mul(2));
+            mode.cursor.col = clamp_col(state, mode.cursor.line, mode.cursor.col);
         }
         KeyCode::Char('w') => {
             if let Some(line_text) = crate::ui::extract_transcript_line(state, mode.cursor.line) {
@@ -5841,4 +5902,263 @@ fn prev_word_col(line: &str, cur_col: usize) -> usize {
     }
     cols.get(i).map_or(0, |(col, _)| *col)
 }
+
+fn next_grapheme_col(line: &str, cur_col: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    use unicode_width::UnicodeWidthStr as _;
+    let mut col = 0usize;
+    let mut last_start = 0usize;
+    for g in line.graphemes(true) {
+        let gw = g.width();
+        if gw == 0 {
+            continue;
+        }
+        if col > cur_col {
+            return col;
+        }
+        last_start = col;
+        col += gw;
+    }
+    last_start
+}
+
+fn prev_grapheme_col(line: &str, cur_col: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    use unicode_width::UnicodeWidthStr as _;
+    if cur_col == 0 {
+        return 0;
+    }
+    let mut col = 0usize;
+    let mut prev_start = 0usize;
+    for g in line.graphemes(true) {
+        let gw = g.width();
+        if gw == 0 {
+            continue;
+        }
+        if col >= cur_col {
+            return prev_start;
+        }
+        prev_start = col;
+        col += gw;
+    }
+    prev_start
+}
+
+fn spawn_worktrees_refresh(state: &AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
+    let root = state.workspace_root.clone();
+    let store = state.store.clone();
+    let seq = state.workspace_seq;
+    let tx = tx.clone();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let worktrees = tokio::task::spawn_blocking(move || {
+                entropy::list_git_worktrees(&root)
+                    .into_iter()
+                    .map(|wt| {
+                        let wt_pid = entropy::project_id_for_path(&wt.path);
+                        let wt_sessions = store.list(&wt_pid);
+                        let session_count = wt_sessions.len();
+                        let latest_session = wt_sessions.into_iter().next();
+                        crate::state::WorktreeSessionEntry {
+                            path: wt.path,
+                            branch: wt.branch,
+                            head_short: wt.head_short,
+                            is_current: wt.is_current,
+                            session_count,
+                            latest_session,
+                        }
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(TuiEvent::WorktreesLoaded { seq, worktrees });
+        });
+    }
+}
+
+fn spawn_stats_refresh(state: &AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
+    let store = state.store.clone();
+    let pricing = state.config.model_pricing.clone();
+    let tx = tx.clone();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let summary = tokio::task::spawn_blocking(move || {
+                let usage_store = entropy::UsageStore::for_chat_store(&store);
+                let ledger = usage_store.load_or_backfill(&store);
+                entropy::UsageStatsSummary::build(&ledger, &pricing)
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(TuiEvent::StatsLoaded {
+                summary: Box::new(summary),
+            });
+        });
+    }
+}
+
+fn handle_pending_question_key(state: &mut AppState, key: KeyEvent) -> LoopEffect {
+    let Some(q) = state.pending_question.as_mut() else {
+        return LoopEffect::None;
+    };
+    if q.editing_custom {
+        match key.code {
+            KeyCode::Esc => {
+                q.editing_custom = false;
+            }
+            KeyCode::Enter => {
+                q.editing_custom = false;
+                let has_custom = q
+                    .custom_answers
+                    .get(q.current_q)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if has_custom
+                    && q.active_question().is_some_and(|item| !item.multi_select)
+                    && let Some(sel) = q.selections.get_mut(q.current_q)
+                {
+                    sel.clear();
+                }
+                if q.current_q + 1 < q.questions.len() {
+                    q.current_q += 1;
+                    q.option_cursor = 0;
+                } else {
+                    state.submit_pending_question();
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(buf) = q.custom_answers.get_mut(q.current_q) {
+                    pop_grapheme(buf);
+                }
+            }
+            KeyCode::Char('u') if is_ctrl_shortcut(key.modifiers) => {
+                if let Some(buf) = q.custom_answers.get_mut(q.current_q) {
+                    buf.clear();
+                }
+            }
+            KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
+                if let Some(buf) = q.custom_answers.get_mut(q.current_q) {
+                    buf.push(ch);
+                }
+            }
+            _ => {}
+        }
+        return LoopEffect::None;
+    }
+
+    let opt_count = q.option_count_with_other();
+    let multi = q.active_question().is_some_and(|item| item.multi_select);
+    let no_ctrl_alt = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+    match key.code {
+        KeyCode::Esc => {
+            state.skip_pending_question();
+        }
+        KeyCode::Tab | KeyCode::Right if q.questions.len() > 1 => {
+            q.current_q = (q.current_q + 1) % q.questions.len();
+            q.option_cursor = 0;
+        }
+        KeyCode::BackTab | KeyCode::Left if q.questions.len() > 1 => {
+            q.current_q = if q.current_q == 0 {
+                q.questions.len() - 1
+            } else {
+                q.current_q - 1
+            };
+            q.option_cursor = 0;
+        }
+        KeyCode::Up | KeyCode::Char('k') if no_ctrl_alt => {
+            if opt_count > 0 {
+                q.option_cursor = if q.option_cursor == 0 {
+                    opt_count - 1
+                } else {
+                    q.option_cursor - 1
+                };
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') if no_ctrl_alt => {
+            if opt_count > 0 {
+                q.option_cursor = (q.option_cursor + 1) % opt_count;
+            }
+        }
+        KeyCode::Char(' ') if no_ctrl_alt => {
+            if q.is_on_other() {
+                q.editing_custom = true;
+            } else if let Some(sel) = q.selections.get_mut(q.current_q) {
+                let idx = q.option_cursor;
+                if multi {
+                    if let Some(pos) = sel.iter().position(|&x| x == idx) {
+                        sel.remove(pos);
+                    } else {
+                        sel.push(idx);
+                        sel.sort_unstable();
+                    }
+                } else {
+                    sel.clear();
+                    sel.push(idx);
+                    if let Some(custom) = q.custom_answers.get_mut(q.current_q) {
+                        custom.clear();
+                    }
+                }
+            }
+        }
+        KeyCode::Char(d @ '1'..='6') if no_ctrl_alt => {
+            let idx = (d as u8 - b'1') as usize;
+            let raw_opts = q.active_question().map_or(0, |item| item.options.len());
+            if idx < raw_opts {
+                q.option_cursor = idx;
+                if let Some(sel) = q.selections.get_mut(q.current_q) {
+                    if multi {
+                        if let Some(pos) = sel.iter().position(|&x| x == idx) {
+                            sel.remove(pos);
+                        } else {
+                            sel.push(idx);
+                            sel.sort_unstable();
+                        }
+                    } else {
+                        sel.clear();
+                        sel.push(idx);
+                        if let Some(custom) = q.custom_answers.get_mut(q.current_q) {
+                            custom.clear();
+                        }
+                        if q.current_q + 1 < q.questions.len() {
+                            q.current_q += 1;
+                            q.option_cursor = 0;
+                        } else {
+                            state.submit_pending_question();
+                        }
+                    }
+                }
+            }
+        }
+        KeyCode::Enter => {
+            if q.is_on_other() {
+                q.editing_custom = true;
+            } else {
+                if !multi {
+                    if let Some(sel) = q.selections.get_mut(q.current_q) {
+                        sel.clear();
+                        sel.push(q.option_cursor);
+                    }
+                    if let Some(custom) = q.custom_answers.get_mut(q.current_q) {
+                        custom.clear();
+                    }
+                } else if !q.question_has_answer(q.current_q)
+                    && let Some(sel) = q.selections.get_mut(q.current_q)
+                {
+                    sel.push(q.option_cursor);
+                }
+                if q.current_q + 1 < q.questions.len() {
+                    q.current_q += 1;
+                    q.option_cursor = 0;
+                } else {
+                    state.submit_pending_question();
+                }
+            }
+        }
+        _ => {}
+    }
+    LoopEffect::None
+}
+
 

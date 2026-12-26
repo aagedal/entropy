@@ -613,6 +613,7 @@ impl UsageStore {
     pub fn load(&self) -> anyhow::Result<UsageLedger> {
         let gate = usage_write_gate(&self.path);
         let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _flock = self.acquire_file_lock();
         self.load_unlocked()
     }
 
@@ -621,6 +622,7 @@ impl UsageStore {
     pub fn load_or_backfill(&self, store: &ChatStore) -> UsageLedger {
         let gate = usage_write_gate(&self.path);
         let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _flock = self.acquire_file_lock();
         if self.path.exists()
             && let Ok(ledger) = self.load_unlocked()
         {
@@ -640,39 +642,57 @@ impl UsageStore {
         }
         let gate = usage_write_gate(&self.path);
         let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ledger = self.load_unlocked().unwrap_or_default();
+        let _flock = self.acquire_file_lock()?;
+        let mut ledger = self.load_unlocked()?;
         ledger.record(delta, now_unix_secs());
         self.save_unlocked(&ledger)
     }
 
-    fn load_unlocked(&self) -> anyhow::Result<UsageLedger> {
-        if !self.path.exists() {
-            return Ok(UsageLedger::default());
+    fn acquire_file_lock(&self) -> anyhow::Result<std::fs::File> {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            crate::fs_util::create_private_dir_all(parent)?;
         }
-        let raw = std::fs::read_to_string(&self.path)
-            .with_context(|| format!("reading {}", self.path.display()))?;
+        let lock_path = self.path.with_extension("lock");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&lock_path)
+            .with_context(|| format!("opening {}", lock_path.display()))?;
+        crate::fs_util::lock_file_exclusive_with_timeout(
+            &file,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(10),
+        )
+        .with_context(|| format!("locking {}", lock_path.display()))?;
+        Ok(file)
+    }
+
+    fn load_unlocked(&self) -> anyhow::Result<UsageLedger> {
+        let raw = match std::fs::read_to_string(&self.path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(UsageLedger::default());
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("reading {}", self.path.display()));
+            }
+        };
         let ledger: UsageLedger = serde_json::from_str(&raw)
             .with_context(|| format!("parsing {}", self.path.display()))?;
         Ok(ledger)
     }
 
     fn save_unlocked(&self, ledger: &UsageLedger) -> anyhow::Result<()> {
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
         let payload = serde_json::to_string_pretty(ledger)?;
-        let tmp = self.path.with_extension(format!(
-            "json.tmp.{}.{}",
-            std::process::id(),
-            now_unix_nanos()
-        ));
-        std::fs::write(&tmp, payload)?;
-        if let Err(err) = std::fs::rename(&tmp, &self.path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err.into());
-        }
+        crate::fs_util::atomic_write_private(&self.path, payload.as_bytes())
+            .with_context(|| format!("writing {}", self.path.display()))?;
         Ok(())
     }
 }
@@ -853,13 +873,6 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn now_unix_nanos() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-}
-
 /// Formats a Unix timestamp (seconds since 1970-01-01 UTC) as ISO-8601 `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn format_unix_utc(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
@@ -987,5 +1000,37 @@ mod tests {
 
         assert_eq!(csv_escape("simple"), "simple");
         assert_eq!(csv_escape("a,b\"c"), "\"a,b\"\"c\"");
+    }
+
+    #[test]
+    fn usage_store_record_does_not_wipe_corrupt_ledger() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-usage-corrupt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("usage_stats.json");
+        std::fs::write(&path, "{not valid json").unwrap();
+        let store = UsageStore::at(path.clone());
+        let res = store.record(&UsageDelta {
+            chat_id: "c1".into(),
+            model: "qwen".into(),
+            endpoint_url: "http://127.0.0.1:8080/v1".into(),
+            turns: 1,
+            steps: 1,
+            tool_calls: 0,
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            llm_ms: 100,
+        });
+        assert!(res.is_err(), "corrupt ledger must return Err instead of wiping");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not valid json");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

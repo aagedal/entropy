@@ -890,8 +890,34 @@ pub(crate) enum OpenLinkTarget {
 }
 
 fn trim_link_wrappers(raw: &str) -> &str {
-    raw.trim_start_matches(['(', '[', '<', '"', '\'', '`', '*'])
-        .trim_end_matches(['.', ',', ';', ')', ']', '>', '"', '\'', '`', '*', '!', '?'])
+    let mut s = raw.trim_start_matches(['(', '[', '<', '"', '\'', '`', '*']);
+    loop {
+        let trimmed = s.trim_end_matches(['.', ',', ';', '>', '"', '\'', '`', '*', '!', '?']);
+        if trimmed.len() != s.len() {
+            s = trimmed;
+            continue;
+        }
+        // Only strip trailing `)` or `]` when unbalanced (preserves valid URLs like Wikipedia
+        // `https://en.wikipedia.org/wiki/Rust_(programming_language)`).
+        if let Some(without) = s.strip_suffix(')') {
+            let opens = without.bytes().filter(|&b| b == b'(').count();
+            let closes = without.bytes().filter(|&b| b == b')').count();
+            if closes >= opens {
+                s = without;
+                continue;
+            }
+        }
+        if let Some(without) = s.strip_suffix(']') {
+            let opens = without.bytes().filter(|&b| b == b'[').count();
+            let closes = without.bytes().filter(|&b| b == b']').count();
+            if closes >= opens {
+                s = without;
+                continue;
+            }
+        }
+        break;
+    }
+    s
 }
 
 /// Extracts a clickable/openable URL (`https://...`) or existing workspace file reference
@@ -1062,8 +1088,10 @@ pub(crate) fn open_link_target(state: &mut AppState, target: OpenLinkTarget) {
                     }
                     #[cfg(windows)]
                     {
-                        let _ = std::process::Command::new("cmd")
-                            .args(["/C", "start", "", &url])
+                        // Avoid `cmd /C start` where `&`, `|`, `^`, `%` in URL query strings act
+                        // as shell metacharacters (breaking query params and risking injection).
+                        let _ = std::process::Command::new("rundll32.exe")
+                            .args(["url.dll,FileProtocolHandler", &url])
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
@@ -1084,36 +1112,44 @@ pub(crate) fn open_link_target(state: &mut AppState, target: OpenLinkTarget) {
             let _ = std::thread::Builder::new()
                 .name("entropy-open-file".into())
                 .spawn(move || {
-                    let editor_bin = editor
-                        .split_whitespace()
-                        .next()
+                    let editor_parts = split_editor_args(&editor, cfg!(windows));
+                    let editor_bin = editor_parts
+                        .first()
+                        .map(String::as_str)
                         .unwrap_or("")
                         .rsplit(['/', '\\'])
                         .next()
                         .unwrap_or("")
                         .to_ascii_lowercase();
+                    let editor_stem = editor_bin.strip_suffix(".exe").unwrap_or(&editor_bin);
                     // Prefer GUI editors with direct `:line` jump support when configured.
                     if matches!(
-                        editor_bin.as_str(),
+                        editor_stem,
                         "code" | "code-insiders" | "cursor" | "zed" | "subl" | "windsurf"
                     ) {
                         let target_arg = match line {
                             Some(l) => format!("{}:{l}", path.display()),
                             None => path.display().to_string(),
                         };
-                        let mut cmd = std::process::Command::new(
-                            editor.split_whitespace().next().unwrap_or(&editor_bin),
-                        );
-                        if matches!(editor_bin.as_str(), "code" | "code-insiders" | "cursor" | "windsurf") {
+                        let mut cmd = std::process::Command::new(&editor_parts[0]);
+                        if editor_parts.len() > 1 {
+                            cmd.args(&editor_parts[1..]);
+                        }
+                        if matches!(editor_stem, "code" | "code-insiders" | "cursor" | "windsurf")
+                            && !editor_parts.iter().any(|a| a == "--goto" || a == "-g")
+                        {
                             cmd.arg("--goto");
                         }
-                        let _ = cmd
+                        if cmd
                             .arg(target_arg)
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
-                            .status();
-                        return;
+                            .status()
+                            .is_ok_and(|s| s.success())
+                        {
+                            return;
+                        }
                     }
                     #[cfg(target_os = "macos")]
                     {
@@ -1135,8 +1171,8 @@ pub(crate) fn open_link_target(state: &mut AppState, target: OpenLinkTarget) {
                     }
                     #[cfg(windows)]
                     {
-                        let _ = std::process::Command::new("cmd")
-                            .args(["/C", "start", "", &path.display().to_string()])
+                        let _ = std::process::Command::new("rundll32.exe")
+                            .args(["url.dll,FileProtocolHandler", &path.display().to_string()])
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())

@@ -1151,6 +1151,18 @@ pub struct EntropyConfig {
     /// Trust-gated in project `.entropy/config.toml` identically to `post_edit_check`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done_check: Option<String>,
+    /// Opt-in built-in `ask_user` structured clarification tool (`true` by default in interactive
+    /// TUI/RPC sessions; set `false` to omit the `ask_user` schema). Automatically disabled in
+    /// `minimal_context` and headless (`-p`) runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_user: Option<bool>,
+    /// Optional shell command run once inside newly created git worktrees (e.g. `"npm ci"` or
+    /// `"cargo fetch"`). Trust-gated in project `.entropy/config.toml` identically to `done_check`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_setup_command: Option<String>,
+    /// Timeout in seconds for `worktree_setup_command` (defaults to 120s when unset, clamped 1..=600s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_setup_timeout_secs: Option<u64>,
     /// Opt-in built-in `web_fetch` tool (`false`/unset by default = 0 schema tokens; disabled when offline).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_fetch: Option<bool>,
@@ -1289,6 +1301,9 @@ impl std::fmt::Debug for EntropyConfig {
             post_edit_check,
             post_edit_check_timeout_secs,
             done_check,
+            ask_user,
+            worktree_setup_command,
+            worktree_setup_timeout_secs,
             web_fetch,
             web_search,
             profiles,
@@ -1346,6 +1361,9 @@ impl std::fmt::Debug for EntropyConfig {
             .field("post_edit_check", post_edit_check)
             .field("post_edit_check_timeout_secs", post_edit_check_timeout_secs)
             .field("done_check", done_check)
+            .field("ask_user", ask_user)
+            .field("worktree_setup_command", worktree_setup_command)
+            .field("worktree_setup_timeout_secs", worktree_setup_timeout_secs)
             .field("web_fetch", web_fetch)
             .field("web_search", web_search)
             .field("profiles", profiles)
@@ -1802,6 +1820,9 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "post_edit_check",
     "post_edit_check_timeout_secs",
     "done_check",
+    "ask_user",
+    "worktree_setup_command",
+    "worktree_setup_timeout_secs",
     "web_fetch",
     "web_search",
     "profiles",
@@ -1849,6 +1870,11 @@ fn validate_config_warnings(
             "`post_edit_check_timeout_secs = 0` in {source_label} is below minimum 1s; clamping to 1s."
         ));
     }
+    if cfg.worktree_setup_timeout_secs == Some(0) {
+        warnings.push(format!(
+            "`worktree_setup_timeout_secs = 0` in {source_label} is below minimum 1s; clamping to 1s."
+        ));
+    }
     if cfg.oracle.tool_enabled == Some(true) {
         warnings.push(format!(
             "`[oracle].tool_enabled = true` in {source_label} is not yet wired for autonomous sub-agent escalation; use `/oracle` instead."
@@ -1887,6 +1913,15 @@ impl EntropyConfig {
     /// Returns the effective `post_edit_check` timeout, clamped to at least 1 second.
     pub fn effective_post_edit_check_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.post_edit_check_timeout_secs.unwrap_or(15).max(1))
+    }
+
+    /// Returns the effective `worktree_setup_command` timeout, clamped to `1..=600` seconds (default 120s).
+    pub fn effective_worktree_setup_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            self.worktree_setup_timeout_secs
+                .unwrap_or(120)
+                .clamp(1, 600),
+        )
     }
 }
 
@@ -2003,6 +2038,16 @@ impl EntropyConfig {
             } else {
                 sensitive.push(format!(
                     "post_edit_check_timeout_secs = {secs} (outside safe 1..=120s range)"
+                ));
+            }
+        }
+        safe.ask_user = self.ask_user;
+        if let Some(secs) = self.worktree_setup_timeout_secs {
+            if (1..=600).contains(&secs) {
+                safe.worktree_setup_timeout_secs = Some(secs);
+            } else {
+                sensitive.push(format!(
+                    "worktree_setup_timeout_secs = {secs} (outside safe 1..=600s range)"
                 ));
             }
         }
@@ -2251,6 +2296,16 @@ impl EntropyConfig {
             } else {
                 sensitive.push(format!("done_check = \"{check}\""));
             }
+        }
+
+        // Worktree bootstrap command (executes arbitrary shell command on new worktree creation).
+        if let Some(cmd) = self
+            .worktree_setup_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sensitive.push(format!("worktree_setup_command = \"{cmd}\""));
         }
 
         // MCP servers (stdio command execution or remote HTTP with headers/bearer/OAuth).
@@ -2665,6 +2720,7 @@ impl EntropyConfig {
         let other_sandbox = non_empty(other.sandbox);
         let other_post_edit_check = non_empty(other.post_edit_check);
         let other_done_check = non_empty(other.done_check);
+        let other_worktree_setup = non_empty(other.worktree_setup_command);
 
         // Switching profile, provider, or base_url in a project config resets inherited global
         // endpoint fields so a global `model`, `profile`, or `api_key` cannot leak into or
@@ -2826,6 +2882,15 @@ impl EntropyConfig {
         }
         if other_done_check.is_some() {
             self.done_check = other_done_check;
+        }
+        if other.ask_user.is_some() {
+            self.ask_user = other.ask_user;
+        }
+        if other_worktree_setup.is_some() {
+            self.worktree_setup_command = other_worktree_setup;
+        }
+        if other.worktree_setup_timeout_secs.is_some() {
+            self.worktree_setup_timeout_secs = other.worktree_setup_timeout_secs;
         }
         if other.web_fetch.is_some() {
             self.web_fetch = other.web_fetch;
@@ -5565,6 +5630,33 @@ profile = "deep_oracle"
             oracle.reasoning_effort,
             ReasoningEffort::XHigh,
             "oracle must preserve explicit reasoning_effort configured on its profile"
+        );
+    }
+
+    #[test]
+    fn worktree_setup_command_is_trust_gated_and_ask_user_is_safe() {
+        let proj_cfg: EntropyConfig = toml::from_str(
+            r#"
+ask_user = false
+worktree_setup_command = "npm ci"
+worktree_setup_timeout_secs = 90
+"#,
+        )
+        .unwrap();
+        let split = proj_cfg.split_safe_and_sensitive();
+        assert_eq!(split.safe.ask_user, Some(false));
+        assert_eq!(split.safe.worktree_setup_timeout_secs, Some(90));
+        assert!(
+            split.safe.worktree_setup_command.is_none(),
+            "worktree_setup_command must be withheld until workspace is trusted"
+        );
+        assert!(
+            split
+                .sensitive_items
+                .iter()
+                .any(|d| d.contains("worktree_setup_command")),
+            "expected sensitive description for worktree_setup_command: {:?}",
+            split.sensitive_items
         );
     }
 }
