@@ -610,7 +610,7 @@ pub struct Connection {
     pub startup_warning: Option<String>,
     /// When set, turns are delegated to this external CLI harness subprocess instead of Entropy's
     /// native HTTP LLM loop.
-    pub external_harness: Option<ExternalHarnessSpec>,
+    pub external_harness: Option<Box<ExternalHarnessSpec>>,
 }
 
 impl std::fmt::Debug for Connection {
@@ -741,7 +741,7 @@ impl Connection {
                 connecting: true,
                 auto_detected: false,
                 startup_warning: None,
-                external_harness: Some(ext),
+                external_harness: Some(Box::new(ext)),
             };
         }
         let base_url = spec
@@ -982,7 +982,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
             connecting: false,
             auto_detected: false,
             startup_warning: probe.warning,
-            external_harness: Some(ext),
+            external_harness: Some(Box::new(ext)),
         };
     }
 

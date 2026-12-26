@@ -3602,7 +3602,7 @@ pub(crate) fn spawn_git_probe(
 pub(crate) fn spawn_model_refresh(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
     state.models_seq = state.models_seq.wrapping_add(1);
     let seq = state.models_seq;
-    if let Some(ext_spec) = state.connection.external_harness.clone() {
+    if let Some(ext_spec) = state.connection.external_harness.as_deref().cloned() {
         let ws = state.workspace_root.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
@@ -3842,7 +3842,7 @@ fn launch_turn_task(
     tx: &mpsc::UnboundedSender<TuiEvent>,
     save_before_run: bool,
 ) -> bool {
-    if let Some(ext_spec) = state.connection.external_harness.clone() {
+    if let Some(ext_spec) = state.connection.external_harness.as_deref().cloned() {
         return launch_external_harness_turn_task(
             state,
             ext_spec,

@@ -1330,7 +1330,7 @@ pub(crate) fn start_compact_task(
     focus: Option<String>,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
-    if let Some(ext_spec) = state.connection.external_harness.clone() {
+    if let Some(ext_spec) = state.connection.external_harness.as_deref().cloned() {
         let rt = state.external_harness.clone();
         let ws = state.workspace_root.clone();
         let chat = state.chat.clone();

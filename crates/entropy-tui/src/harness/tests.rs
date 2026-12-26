@@ -34,6 +34,20 @@ impl EventSink for RecordingSink {
     }
 }
 
+fn python_bin() -> String {
+    #[cfg(windows)]
+    {
+        if entropy::find_binary_on_path("python").is_some() {
+            return "python".into();
+        }
+    }
+    if entropy::find_binary_on_path("python3").is_some() {
+        "python3".into()
+    } else {
+        "python".into()
+    }
+}
+
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "entropy-ext-harness-test-{name}-{}-{}",
@@ -247,7 +261,7 @@ for raw in sys.stdin:
     let req = ExternalTurnRequest {
         spec: ExternalHarnessSpec {
             kind: ExternalHarnessKind::Acp,
-            command: "python3".into(),
+            command: python_bin(),
             args: vec!["-u".into(), "-c".into(), script.into()],
             env: BTreeMap::new(),
         },
@@ -367,7 +381,7 @@ print(json.dumps({
     let make_req = |prompt: &str| ExternalTurnRequest {
         spec: ExternalHarnessSpec {
             kind: ExternalHarnessKind::ClaudeCode,
-            command: "python3".into(),
+            command: python_bin(),
             args: vec!["-u".into(), "-c".into(), script.into()],
             env: BTreeMap::new(),
         },
@@ -498,7 +512,7 @@ for raw in sys.stdin:
     let dir = temp_dir("codex");
     let spec = ExternalHarnessSpec {
         kind: ExternalHarnessKind::Codex,
-        command: "python3".into(),
+        command: python_bin(),
         args: vec!["-u".into(), "-c".into(), script.into()],
         env: BTreeMap::new(),
     };

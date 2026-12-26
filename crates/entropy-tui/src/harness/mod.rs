@@ -113,6 +113,7 @@ impl ExternalHarnessRuntime {
 
     /// Executes one user turn through the configured external CLI harness, emitting standard
     /// [`HarnessEvent`] updates and persisting finalized messages + remote session metadata to `chat`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_turn(
         &self,
         sessions: &SessionManager,
@@ -145,7 +146,7 @@ impl ExternalHarnessRuntime {
             }
         };
 
-        let _ = chat_store_best_effort(&chat_id, &result, &sink);
+        chat_store_best_effort(&chat_id, &result, &sink);
         result
     }
 
@@ -208,6 +209,7 @@ impl ExternalHarnessRuntime {
         Ok(arc)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_acp_turn(
         &self,
         sessions: &SessionManager,
@@ -261,6 +263,7 @@ impl ExternalHarnessRuntime {
         Ok(arc)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_codex_turn(
         &self,
         sessions: &SessionManager,
@@ -723,6 +726,7 @@ pub(crate) async fn persist_external_chat(
 }
 
 /// Helper to bridge an external permission request into Entropy's `SessionManager::wait_approval`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn request_external_approval(
     sessions: &SessionManager,
     sink: &Arc<dyn EventSink>,
@@ -747,6 +751,7 @@ pub(crate) async fn request_external_approval(
 }
 
 /// Helper to emit final [`HarnessEvent::Metrics`] after an external turn completes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_turn_metrics(
     sink: &Arc<dyn EventSink>,
     chat_id: &str,

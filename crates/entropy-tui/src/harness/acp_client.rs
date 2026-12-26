@@ -360,30 +360,27 @@ impl AcpClientProcess {
             .map(str::trim)
             .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
             && self.applied_model.as_deref() != Some(model)
-        {
-            if self
+            && self
                 .call_simple(
                     "session/set_model",
                     json!({ "sessionId": session_id, "modelId": model }),
                 )
                 .await
                 .is_ok()
-            {
-                self.applied_model = Some(model.to_string());
-            }
+        {
+            self.applied_model = Some(model.to_string());
         }
         let target_mode = if req.plan_mode { "plan" } else { "build" };
-        if self.applied_mode.as_deref() != Some(target_mode) {
-            if self
+        if self.applied_mode.as_deref() != Some(target_mode)
+            && self
                 .call_simple(
                     "session/set_mode",
                     json!({ "sessionId": session_id, "modeId": target_mode }),
                 )
                 .await
                 .is_ok()
-            {
-                self.applied_mode = Some(target_mode.to_string());
-            }
+        {
+            self.applied_mode = Some(target_mode.to_string());
         }
 
         persist_external_chat(
