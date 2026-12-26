@@ -218,18 +218,76 @@ pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
     if !pattern.contains(['*', '?']) {
         return pattern.eq_ignore_ascii_case(text);
     }
+    // Zero-allocation fast path for single-`*` patterns (e.g. `*.pem`, `.env.*`, `src/*.rs`)
+    // where `*` matches zero or more non-`/` characters.
+    if !pattern.contains('?')
+        && let Some((prefix, suffix)) = pattern.split_once('*')
+        && !suffix.contains('*')
+    {
+        if text.len() < prefix.len().saturating_add(suffix.len()) {
+            return false;
+        }
+        let suffix_start = text.len() - suffix.len();
+        if !text.is_char_boundary(prefix.len()) || !text.is_char_boundary(suffix_start) {
+            return false;
+        }
+        return text[..prefix.len()].eq_ignore_ascii_case(prefix)
+            && text[suffix_start..].eq_ignore_ascii_case(suffix)
+            && !text[prefix.len()..suffix_start].contains('/');
+    }
+
+    // Stack-allocated fast path for patterns up to 64 chars (avoids 5 heap allocations per check).
+    const STACK_CAP: usize = 64;
+    let mut stack_p = ['\0'; STACK_CAP];
+    let mut pn = 0usize;
+    let mut overflow = false;
+    for c in pattern.chars() {
+        if pn < STACK_CAP {
+            stack_p[pn] = c.to_ascii_lowercase();
+            pn += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow {
+        let p = &stack_p[..pn];
+        let mut dp = [false; STACK_CAP + 1];
+        let mut entered = [false; STACK_CAP + 1];
+        let mut next = [false; STACK_CAP + 1];
+        let mut next_entered = [false; STACK_CAP + 1];
+        return glob_match_dp(
+            p,
+            text,
+            &mut dp[..=pn],
+            &mut entered[..=pn],
+            &mut next[..=pn],
+            &mut next_entered[..=pn],
+        );
+    }
+
     let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
     let pn = p.len();
-    // DP over pattern positions: `dp[pi]` = whether `p[..pi]` matches `t[..ti]`.
-    // Reuse two ping-pong scratch buffers across all characters so matching allocates O(1) times.
     let mut dp = vec![false; pn + 1];
     let mut entered = vec![false; pn + 1];
     let mut next = vec![false; pn + 1];
     let mut next_entered = vec![false; pn + 1];
+    glob_match_dp(&p, text, &mut dp, &mut entered, &mut next, &mut next_entered)
+}
+
+fn glob_match_dp<'a>(
+    p: &[char],
+    text: &str,
+    mut dp: &'a mut [bool],
+    entered: &mut [bool],
+    mut next: &'a mut [bool],
+    next_entered: &mut [bool],
+) -> bool {
+    let pn = p.len();
     dp[0] = true;
     entered[0] = true;
     // Propagate zero-width wildcard transitions at `ti = 0`.
-    propagate_zero_width(&p, &mut dp, &mut entered);
+    propagate_zero_width(p, dp, entered);
 
     for raw_tc in text.chars() {
         let tc = raw_tc.to_ascii_lowercase();
@@ -254,7 +312,7 @@ pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
                 next_entered[pi + 1] = true;
             }
         }
-        propagate_zero_width(&p, &mut next, &mut next_entered);
+        propagate_zero_width(p, next, next_entered);
         std::mem::swap(&mut dp, &mut next);
     }
 
@@ -366,31 +424,39 @@ pub fn path_matches_rule(rel_posix: &str, rule: &str) -> bool {
 /// Strips `root` from `path` using filesystem-appropriate prefix comparison (case-insensitive on
 /// macOS/Windows, and treating macOS `/private/{tmp,var,etc}` and `/{tmp,var,etc}` as equivalent)
 /// and returns the resulting relative path with POSIX `/` separators.
-pub(crate) fn strip_prefix_posix_fs(path: &Path, root: &Path) -> Option<String> {
+pub(crate) fn strip_prefix_posix_fs<'a>(
+    path: &'a Path,
+    root: &Path,
+) -> Option<std::borrow::Cow<'a, str>> {
     if let Ok(rel) = path.strip_prefix(root) {
+        if let Some(s) = rel.to_str()
+            && !s.contains('\\')
+        {
+            return Some(std::borrow::Cow::Borrowed(s));
+        }
         let rel_lossy = rel.to_string_lossy();
-        return Some(if rel_lossy.contains('\\') {
+        return Some(std::borrow::Cow::Owned(if rel_lossy.contains('\\') {
             rel_lossy.replace('\\', "/")
         } else {
             rel_lossy.into_owned()
-        });
+        }));
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         if let Some(rel) = strip_prefix_components_ci(path, root) {
-            return Some(rel);
+            return Some(std::borrow::Cow::Owned(rel));
         }
         #[cfg(target_os = "macos")]
         {
             if let Some(alt_root) = macos_private_alias(root)
                 && let Some(rel) = strip_prefix_components_ci(path, &alt_root)
             {
-                return Some(rel);
+                return Some(std::borrow::Cow::Owned(rel));
             }
             if let Some(alt_path) = macos_private_alias(path)
                 && let Some(rel) = strip_prefix_components_ci(&alt_path, root)
             {
-                return Some(rel);
+                return Some(std::borrow::Cow::Owned(rel));
             }
         }
     }
@@ -498,6 +564,13 @@ pub(crate) fn seatbelt_regex_for_rule(root_posix: &str, rule: &str) -> Option<St
         } else {
             format!("^{root_re}/{dir_re}(/.*)?$")
         }
+    } else if norm == "**" {
+        format!("^{root_re}(/.*)?$")
+    } else if let Some(prefix) = norm.strip_suffix("/**") {
+        // Match both the directory itself (`<ws>/<prefix>`) and its descendants (`<ws>/<prefix>/...`),
+        // symmetric with `PathBoundaryRules::is_hidden_dir` and trailing-`/` directory rules.
+        let prefix_re = glob_to_ci_ere(prefix);
+        format!("^{root_re}/{prefix_re}(/.*)?$")
     } else if !norm.contains('/') {
         let base_re = glob_to_ci_ere(&norm);
         format!("^{root_re}(/.*)?/{base_re}$")
@@ -759,5 +832,30 @@ mod tests {
             );
             assert!(rules.is_hidden_dir(Path::new("/tmp/ws/secrets"), tmp_roots));
         }
+    }
+
+    #[test]
+    fn seatbelt_regex_covers_directory_itself_for_globstar_rules_and_fast_globs_match() {
+        let re = seatbelt_regex_for_rule("/tmp/ws", "secrets/**").expect("regex");
+        let compiled = regex::Regex::new(&re).expect("valid ERE");
+        assert!(
+            compiled.is_match("/tmp/ws/secrets"),
+            "`secrets/**` Seatbelt regex must also deny reading/statting `<ws>/secrets` itself: {re}"
+        );
+        assert!(compiled.is_match("/tmp/ws/secrets/key.pem"));
+        assert!(!compiled.is_match("/tmp/ws/secrets_public/key.pem"));
+
+        // Verify zero-alloc single-`*` and stack-DP glob fast paths match expected cases.
+        assert!(glob_match_ci("*.pem", "CERT.PEM"));
+        assert!(!glob_match_ci("*.pem", "dir/cert.pem"));
+        assert!(glob_match_ci(".env.*", ".ENV.local"));
+        assert!(glob_match_ci("src/*.rs", "src/main.rs"));
+        assert!(!glob_match_ci("src/*.rs", "src/sub/main.rs"));
+        assert!(glob_match_ci("crates/**/secrets/*.key", "crates/a/b/secrets/x.key"));
+        assert!(glob_match_ci("crates/**/secrets/*.key", "crates/secrets/x.key"));
+        // Long >64-char glob exercises heap fallback cleanly.
+        let long_pat = format!("{}/**/*.txt", "a".repeat(70));
+        let long_txt = format!("{}/sub/file.txt", "a".repeat(70));
+        assert!(glob_match_ci(&long_pat, &long_txt));
     }
 }

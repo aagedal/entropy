@@ -3823,7 +3823,7 @@ impl McpManager {
 
     /// Retries any remote HTTP MCP servers that failed transiently during initial startup,
     /// replacing any stale startup-cached tools for recovered servers, disambiguating colliding
-    /// `qualified_name`s, and refreshing the on-disk [`McpToolCache`].
+    /// `qualified_name`s, and refreshing the on-disk `McpToolCache`.
     pub async fn retry_failed_http_servers(&self) {
         // Select any HTTP server that failed at startup and has not yet completed recovery — even
         // if a cached-tool invocation lazily connected its transport client in `self.clients` —
