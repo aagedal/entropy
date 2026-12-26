@@ -2056,3 +2056,71 @@ fn background_keepalive_preserves_session_temp_dir_until_released() {
     );
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[cfg(unix)]
+#[test]
+fn linux_bwrap_and_landlock_enforce_globstar_directory_rules() {
+    let base = std::env::temp_dir().join(format!(
+        "entropy-sb-globstar-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let ws = base.join("ws");
+    let tmp = base.join("sb-tmp");
+    std::fs::create_dir_all(ws.join("tests")).unwrap();
+    std::fs::create_dir_all(ws.join("secrets")).unwrap();
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(ws.join("tests/a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+
+    let ws_canon = resolve_best_effort(&ws);
+    let tests_canon = ws_canon.join("tests");
+    let secrets_canon = ws_canon.join("secrets");
+
+    let rules = crate::path_rules::PathBoundaryRules {
+        hidden_paths: vec!["secrets/**".into(), ".env".into()],
+        write_protected_paths: vec!["tests/**".into()],
+    };
+
+    // 1. Bubblewrap must mount `--tmpfs <ws>/secrets` and `--ro-bind <ws>/tests <ws>/tests`.
+    let args = build_linux_bwrap_args_inner(
+        &ws_canon,
+        None,
+        None,
+        "/bin/sh",
+        "true",
+        false,
+        &[],
+        &[],
+        None,
+        &rules,
+    );
+    let secrets_s = secrets_canon.display().to_string();
+    let tests_s = tests_canon.display().to_string();
+    assert!(
+        args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == secrets_s),
+        "expected `--tmpfs <ws>/secrets` for `secrets/**`: {args:?}"
+    );
+    assert!(
+        args.windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == tests_s && w[2] == tests_s),
+        "expected `--ro-bind <ws>/tests <ws>/tests` for `tests/**`: {args:?}"
+    );
+
+    // 2. Landlock must exclude empty `<ws>/secrets` and put `<ws>/tests` in read_only_paths.
+    let ll = build_linux_landlock_policy_with_rules(&ws_canon, None, &tmp, false, &[], &rules);
+    assert!(
+        !ll.read_write_paths.contains(&secrets_canon)
+            && !ll.read_only_paths.contains(&secrets_canon),
+        "empty `<ws>/secrets` must be hidden from Landlock policy: {ll:?}"
+    );
+    assert!(
+        !ll.read_write_paths.contains(&tests_canon) && ll.read_only_paths.contains(&tests_canon),
+        "`<ws>/tests` must be read-only in Landlock policy: {ll:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

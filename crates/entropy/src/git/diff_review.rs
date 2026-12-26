@@ -1167,16 +1167,18 @@ fn filter_status_lines_hidden_paths(
     let kept: Vec<&str> = lines
         .lines()
         .filter(|line| {
-            let trimmed = line.trim();
+            let raw = line.trim_end_matches('\r');
+            let trimmed = raw.trim();
             if trimmed.is_empty() {
                 return false;
             }
-            // Handles both `git status --short` (`XY path` / `XY old -> new`) and
-            // `git diff --name-status` (`M\tpath` / `R100\told\tnew`).
+            // Handles both `git status --short` (`XY path` / `XY old -> new`, preserving leading
+            // space on unstaged lines like `" M path"`) and `git diff --name-status` (`M\tpath` /
+            // `R100\told\tnew`).
             let paths_part = if let Some((_, rest)) = trimmed.split_once('\t') {
                 rest
-            } else if trimmed.len() > 3 && trimmed.as_bytes()[2] == b' ' {
-                trimmed[3..].trim()
+            } else if raw.len() > 3 && raw.as_bytes()[2] == b' ' {
+                raw[3..].trim()
             } else {
                 trimmed.split_once(' ').map_or(trimmed, |(_, r)| r.trim())
             };
@@ -1196,7 +1198,7 @@ fn filter_status_lines_hidden_paths(
     }
 }
 
-async fn working_diff_summary_with_rules(
+pub(super) async fn working_diff_summary_with_rules(
     root: &Path,
     max_chars: usize,
     staged_only: bool,

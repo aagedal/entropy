@@ -336,6 +336,10 @@ fn parse_unified_diff(text: &str) -> Result<Vec<PatchOp>, String> {
                 cur_lines.push(HunkLine::Add(rest.to_string()));
             } else if l.is_empty() && in_hunk {
                 if let Some((o, n)) = &mut hunk_rem {
+                    if *o == 0 && *n == 0 {
+                        i += 1;
+                        continue;
+                    }
                     *o = o.saturating_sub(1);
                     *n = n.saturating_sub(1);
                 }
@@ -470,7 +474,7 @@ pub fn apply_hunks_to_text(
     }
 
     let mut out = lines.join(eol);
-    if (had_trailing_nl || original.is_empty()) && !out.ends_with('\n') && !lines.is_empty() {
+    if (had_trailing_nl || original.is_empty()) && !lines.is_empty() {
         out.push_str(eol);
     }
     Ok(out)
@@ -651,5 +655,62 @@ mod tests {
 ";
         let ops = parse_patch(diff_u_add).unwrap();
         assert!(matches!(&ops[0], PatchOp::Add { path, content } if path == "created.txt" && content == "hello\n"));
+    }
+
+    #[test]
+    fn apply_patch_preserves_trailing_blank_lines_and_ignores_blank_separators_after_counted_hunks() {
+        // 1. Editing a file ending with a trailing blank line must preserve that blank line.
+        let patch = "\
+--- a/f.txt
++++ b/f.txt
+@@ -1,2 +1,2 @@
+-alpha
++ALPHA
+ beta
+
+";
+        let ops = parse_patch(patch).unwrap();
+        assert_eq!(ops.len(), 1);
+        match &ops[0] {
+            PatchOp::Update { path, hunks, .. } => {
+                // Also verifies trailing blank line after completed counted hunk does not fail match.
+                let res = apply_hunks_to_text(path, "alpha\nbeta\n\n", hunks).unwrap();
+                assert_eq!(res, "ALPHA\nbeta\n\n");
+                let res_single = apply_hunks_to_text(path, "alpha\nbeta\n", hunks).unwrap();
+                assert_eq!(res_single, "ALPHA\nbeta\n");
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+
+        // 2. Multi-file unified diff with blank line separating files must parse cleanly.
+        let multi = "\
+--- a/one.txt
++++ b/one.txt
+@@ -1,2 +1,2 @@
+-old1
++new1
+ keep1
+
+--- a/two.txt
++++ b/two.txt
+@@ -1,2 +1,2 @@
+-old2
++new2
+ keep2
+";
+        let ops = parse_patch(multi).unwrap();
+        assert_eq!(ops.len(), 2);
+        match &ops[0] {
+            PatchOp::Update { path, hunks, .. } => {
+                assert_eq!(apply_hunks_to_text(path, "old1\nkeep1\n", hunks).unwrap(), "new1\nkeep1\n");
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+        match &ops[1] {
+            PatchOp::Update { path, hunks, .. } => {
+                assert_eq!(apply_hunks_to_text(path, "old2\nkeep2\n", hunks).unwrap(), "new2\nkeep2\n");
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
     }
 }

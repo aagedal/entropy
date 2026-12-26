@@ -1515,6 +1515,7 @@ impl AppState {
                 return false;
             }
             if !self.minimal_context && require_minimal_confirm {
+                self.pending_minimal_save = None;
                 self.overlay_scroll = 0;
                 self.overlay = Some(Overlay::MinimalConfirm);
                 return false;

@@ -132,6 +132,52 @@ impl BackgroundSubagentManager {
         ))
     }
 
+    /// Atomically drains any pending non-empty coordinator steers under the `entries` lock.
+    /// If none are queued, closes `steer_rx` under the lock so no concurrent `steer()` call can
+    /// return `Ok("Queued mid-flight steer...")` after the worker decides to exit.
+    pub(crate) fn try_close_or_drain_steers(
+        &self,
+        steer_rx: &mut mpsc::UnboundedReceiver<String>,
+    ) -> Vec<String> {
+        let _guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = Vec::new();
+        while let Ok(msg) = steer_rx.try_recv() {
+            let s = msg.trim();
+            if !s.is_empty() {
+                pending.push(s.to_string());
+            }
+        }
+        if pending.is_empty() {
+            steer_rx.close();
+        }
+        pending
+    }
+
+    /// Closes `steer_rx` under the `entries` lock and drains any non-empty steers that were
+    /// already acknowledged before closing (used when entering synthesis).
+    pub(crate) fn close_and_drain_steers(
+        &self,
+        steer_rx: &mut mpsc::UnboundedReceiver<String>,
+    ) -> Vec<String> {
+        let _guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        steer_rx.close();
+        let mut pending = Vec::new();
+        while let Ok(msg) = steer_rx.try_recv() {
+            let s = msg.trim();
+            if !s.is_empty() {
+                pending.push(s.to_string());
+            }
+        }
+        pending
+    }
+
+    /// Closes `steer_rx` under the `entries` lock without draining (used when committing to
+    /// immediate exit/teardown where no further steers will be processed).
+    pub(crate) fn close_steers(&self, steer_rx: &mut mpsc::UnboundedReceiver<String>) {
+        let _guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        steer_rx.close();
+    }
+
     /// Cancels a running background sub-agent.
     pub fn cancel(&self, chat_id: &str, id: &str) -> Result<String, String> {
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());

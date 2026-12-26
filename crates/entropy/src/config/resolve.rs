@@ -257,30 +257,32 @@ impl EntropyConfig {
     /// Resolves the `[oracle]` advisor endpoint if configured, defaulting reasoning effort to
     /// `High` when neither `[oracle]` nor its referenced profile specifies an explicit effort.
     pub fn resolve_oracle_endpoint(&self, parent: &ModelEndpoint) -> Option<ModelEndpoint> {
-        if self.oracle.profile.is_none()
-            && self.oracle.model.is_none()
-            && self.oracle.reasoning_effort.is_none()
-        {
-            return None;
-        }
-        let profile_has_effort = self
+        let trimmed_prof = self
             .oracle
             .profile
             .as_deref()
             .map(str::trim)
-            .filter(|n| !n.is_empty())
+            .filter(|s| !s.is_empty());
+        let trimmed_model = self
+            .oracle
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if trimmed_prof.is_none()
+            && trimmed_model.is_none()
+            && self.oracle.reasoning_effort.is_none()
+        {
+            return None;
+        }
+        let profile_has_effort = trimmed_prof
             .and_then(|n| self.profiles.get(n))
             .is_some_and(|p| p.reasoning_effort.is_some());
         let effort = self
             .oracle
             .reasoning_effort
             .or_else(|| (!profile_has_effort).then_some(ReasoningEffort::High));
-        self.resolve_profile_endpoint(
-            self.oracle.profile.as_deref(),
-            self.oracle.model.as_deref(),
-            effort,
-            parent,
-        )
+        self.resolve_profile_endpoint(trimmed_prof, trimmed_model, effort, parent)
     }
 
 /// Assembles a [`ModelEndpoint`] from a partially specified [`ResolvedEndpointConfig`] and a

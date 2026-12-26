@@ -4843,3 +4843,134 @@ fn tools_minimal_save_waits_for_confirm_and_model_tools_override_stays_in_sync()
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn ctrl_c_clears_pending_minimal_save_and_mcp_paste_and_worktree_scroll_and_check_lsp_invariant() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut state = test_state();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. Ctrl+C cancelling `MinimalConfirm` clears `pending_minimal_save`, so a later session-only
+    //    `/minimal` confirmation does not unexpectedly persist Minimal mode into config.
+    let minimal = entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal);
+    state.apply_toolset_with_confirm(minimal, ToolSaveTarget::Global);
+    assert_eq!(state.pending_minimal_save, Some(ToolSaveTarget::Global));
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    assert!(state.overlay.is_none());
+    assert!(
+        state.pending_minimal_save.is_none(),
+        "Ctrl+C must clear pending_minimal_save"
+    );
+
+    // Defensive check: even if `pending_minimal_save` were somehow stale, `/minimal` clears it.
+    state.pending_minimal_save = Some(ToolSaveTarget::Global);
+    let _ = state.handle_slash_command("/minimal");
+    assert!(matches!(state.overlay, Some(Overlay::MinimalConfirm)));
+    assert!(state.pending_minimal_save.is_none());
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(state.minimal_context);
+    assert_ne!(
+        state.config.minimal_context,
+        Some(true),
+        "session-only /minimal must not persist to global config"
+    );
+
+    // 2. Bracketed paste into `/mcp` add_form and detail tool filter.
+    let mut mcp = McpOverlayState::default();
+    let mut form = McpAddForm::new();
+    form.is_http = true;
+    form.field = 2; // Endpoint URL
+    mcp.add_form = Some(form);
+    state.overlay = Some(Overlay::Mcp(mcp));
+    assert!(crate::input::handle_overlay_paste(
+        &mut state,
+        "https://mcp.example.com/v1\n",
+        &tx
+    ));
+    if let Some(Overlay::Mcp(ref mut m)) = state.overlay {
+        let f = m.add_form.as_mut().unwrap();
+        assert_eq!(f.target, "https://mcp.example.com/v1");
+        f.field = 1; // Transport toggle is not a text input
+    }
+    assert!(!crate::input::handle_overlay_paste(&mut state, "ignored", &tx));
+
+    let mut mcp_detail = McpOverlayState {
+        detail: Some(McpServerDetailView {
+            server_name: "docs".into(),
+            sub_tab: 0,
+            selected_tool: 3,
+            scroll: 0,
+            filter: String::new(),
+            filtering: true,
+        }),
+        ..Default::default()
+    };
+    state.overlay = Some(Overlay::Mcp(mcp_detail.clone()));
+    assert!(crate::input::handle_overlay_paste(&mut state, "search_docs", &tx));
+    if let Some(Overlay::Mcp(ref m)) = state.overlay {
+        let d = m.detail.as_ref().unwrap();
+        assert_eq!(d.filter, "search_docs");
+        assert_eq!(d.selected_tool, 0);
+    }
+    mcp_detail.detail.as_mut().unwrap().filtering = false;
+    state.overlay = Some(Overlay::Mcp(mcp_detail));
+    assert!(!crate::input::handle_overlay_paste(&mut state, "ignored", &tx));
+
+    // 3. Mouse wheel scrolling in `/sessions` Worktrees tab respects active `filter`.
+    let mk_wt = |branch: &str| WorktreeSessionEntry {
+        path: PathBuf::from(format!("/tmp/wt-{branch}")),
+        branch: Some(branch.into()),
+        head_short: Some("abc1234".into()),
+        is_current: false,
+        session_count: 1,
+        latest_session: None,
+    };
+    state.overlay = Some(Overlay::Sessions {
+        items: Vec::new(),
+        filter: "feat".into(),
+        selected: 0,
+        worktrees: vec![
+            mk_wt("main"),
+            mk_wt("feat-a"),
+            mk_wt("fix-1"),
+            mk_wt("feat-b"),
+            mk_wt("chore"),
+        ],
+        show_worktrees: true,
+    });
+    for _ in 0..5 {
+        crate::input::handle_overlay_mouse_scroll(&mut state, false);
+    }
+    if let Some(Overlay::Sessions { selected, .. }) = state.overlay {
+        assert_eq!(
+            selected, 1,
+            "worktree wheel scroll must clamp to filtered count (2 items -> max index 1)"
+        );
+    } else {
+        panic!("expected Sessions overlay");
+    }
+    crate::input::handle_overlay_mouse_scroll(&mut state, true);
+    if let Some(Overlay::Sessions { selected, .. }) = state.overlay {
+        assert_eq!(selected, 0, "single upward scroll must immediately move selection to 0");
+    }
+
+    // 4. `/check lsp` must maintain the invariant `lsp_manager.is_some() => mgr.is_active()`.
+    state.overlay = None;
+    let _ = state.handle_slash_command("/check lsp");
+    assert_eq!(state.post_edit_check.as_deref(), Some("lsp"));
+    assert!(
+        state.lsp_manager.as_ref().is_none_or(|m| m.is_active()),
+        "`lsp_manager` must only be Some when at least one LSP server is active"
+    );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

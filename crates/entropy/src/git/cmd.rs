@@ -442,9 +442,15 @@ pub async fn status_summary(dir: &Path) -> Option<GitSummary> {
     parse_porcelain_v2(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// Returns `git status --short` lines (empty when working tree is clean).
+/// Returns repo-root-relative `git status --short` lines (empty when working tree is clean).
 pub async fn status_short(dir: &Path) -> anyhow::Result<Vec<String>> {
-    let out = run_cmd("git", &["status", "--short"], dir, Duration::from_secs(5)).await?;
+    let out = run_cmd(
+        "git",
+        &["-c", "status.relativePaths=false", "status", "--short"],
+        dir,
+        Duration::from_secs(5),
+    )
+    .await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         bail!("git status failed: {stderr}");

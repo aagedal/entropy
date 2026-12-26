@@ -1623,6 +1623,7 @@ impl AppState {
                                 true,
                             );
                         } else {
+                            self.pending_minimal_save = None;
                             self.overlay_scroll = 0;
                             self.overlay = Some(Overlay::MinimalConfirm);
                         }
@@ -2112,16 +2113,23 @@ impl AppState {
                     self.push_notice("Post-edit checker disabled.", false);
                 } else if rest.eq_ignore_ascii_case("lsp") {
                     self.post_edit_check = Some("lsp".to_string());
-                    self.lsp_manager = Some(Arc::new(
-                        LspManager::new(&self.workspace_root, self.config.lsp.clone(), true)
-                            .with_stripped_env(entropy::collect_config_secret_env_vars(
-                                &self.config,
-                            )),
-                    ));
-                    self.push_notice(
-                        "Post-edit checker set to lightweight LSP diagnostics (lazy-starts installed language servers on edit).",
-                        false,
-                    );
+                    let stripped_env = entropy::collect_config_secret_env_vars(&self.config);
+                    entropy::register_process_stripped_env_vars(&stripped_env);
+                    let mgr = LspManager::new(&self.workspace_root, self.config.lsp.clone(), true)
+                        .with_stripped_env(stripped_env);
+                    if mgr.is_active() {
+                        self.lsp_manager = Some(Arc::new(mgr));
+                        self.push_notice(
+                            "Post-edit checker set to lightweight LSP diagnostics (lazy-starts installed language servers on edit).",
+                            false,
+                        );
+                    } else {
+                        self.lsp_manager = None;
+                        self.push_notice(
+                            "Post-edit checker set to `lsp`, but no installed or configured language servers were found in PATH.",
+                            true,
+                        );
+                    }
                 } else if rest.eq_ignore_ascii_case("auto") {
                     match entropy::detect_post_edit_check(&self.workspace_root) {
                         Some(detected) => {

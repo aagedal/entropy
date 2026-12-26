@@ -755,10 +755,13 @@ fn snap_middle_cut_boundaries(
         return (head_end, tail_start);
     }
 
+    let bytes = text.as_bytes();
+
     // Snap `head_end` backward to a newline inside the last 50% of the head slice (avoiding a
-    // trailing `\n` right before the omission banner).
+    // trailing `\n` right before the omission banner). Search raw bytes because `head_end / 2`
+    // may land mid-codepoint; `b'\n'` (0x0A) never appears inside multi-byte UTF-8 sequences.
     let min_head = head_end / 2;
-    if let Some(rel_nl) = text[min_head..head_end].rfind('\n') {
+    if let Some(rel_nl) = bytes[min_head..head_end].iter().rposition(|&b| b == b'\n') {
         let snapped = min_head + rel_nl;
         if snapped > 0 {
             head_end = snapped;
@@ -770,8 +773,8 @@ fn snap_middle_cut_boundaries(
     let tail_len = text.len().saturating_sub(tail_start);
     let max_tail = tail_start.saturating_add(tail_len / 2).min(text.len());
     if tail_start > 0
-        && text.as_bytes()[tail_start - 1] != b'\n'
-        && let Some(rel_nl) = text[tail_start..max_tail].find('\n')
+        && bytes[tail_start - 1] != b'\n'
+        && let Some(rel_nl) = bytes[tail_start..max_tail].iter().position(|&b| b == b'\n')
     {
         let snapped = tail_start + rel_nl + 1;
         if snapped < text.len() && snapped >= head_end {
@@ -915,6 +918,19 @@ mod registry_unit_tests {
             tail_part.starts_with("compiler diagnostic line "),
             "tail should start on full line: {tail_part:?}"
         );
+    }
+
+    #[test]
+    fn clip_multiline_multibyte_midpoints_do_not_panic() {
+        // `head_len = 31` chars of 2-byte `'é'` -> `raw_head_end = 62` -> `min_head = 31`
+        // (mid-codepoint); same for tail midpoint. Must snap cleanly without panicking.
+        let text = format!("{}\n{}", "é".repeat(31), "é".repeat(50));
+        let clipped = clip(&text, 47);
+        assert!(clipped.contains("chars omitted"), "{clipped}");
+
+        let cjk = format!("{}\n{}\n{}", "日本語".repeat(15), "中".repeat(40), "文".repeat(30));
+        let clipped_cjk = clip(&cjk, 40);
+        assert!(clipped_cjk.contains("chars omitted"), "{clipped_cjk}");
     }
 }
 

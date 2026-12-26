@@ -3632,6 +3632,31 @@ pub(crate) fn handle_overlay_paste(
             spawn_session_search(state, query.clone(), tx, false);
             true
         }
+        Overlay::Mcp(mcp) => {
+            if let Some(form) = mcp.add_form.as_mut() {
+                let target_buf = match form.field {
+                    0 => Some(&mut form.name),
+                    2 => Some(&mut form.target),
+                    3 if form.is_http => Some(&mut form.bearer_token_env),
+                    _ => None,
+                };
+                if let Some(buf) = target_buf {
+                    buf.push_str(&single);
+                    form.error = None;
+                    true
+                } else {
+                    false
+                }
+            } else if let Some(detail) = mcp.detail.as_mut()
+                && detail.filtering
+            {
+                detail.filter.push_str(&single);
+                detail.selected_tool = 0;
+                true
+            } else {
+                false
+            }
+        }
         Overlay::ThemeEditor(editor) => editor.handle_paste(&single),
         Overlay::HistorySearch { query, selected } => {
             query.push_str(&single);

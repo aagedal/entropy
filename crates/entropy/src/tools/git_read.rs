@@ -132,7 +132,7 @@ impl GitReadProvider {
                 i += 1;
                 continue;
             }
-            if !in_quotes && path_part[i..].starts_with(" -> ") {
+            if !in_quotes && bytes[i..].starts_with(b" -> ") {
                 arrow_pos = Some(i);
                 break;
             }
@@ -620,5 +620,17 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_git_status_paths_handles_unquoted_non_ascii_without_panic() {
+        assert_eq!(
+            GitReadProvider::extract_git_status_paths(" M café.rs"),
+            vec!["café.rs".to_string()]
+        );
+        assert_eq!(
+            GitReadProvider::extract_git_status_paths("R  café.rs -> 日本語.rs"),
+            vec!["café.rs".to_string(), "日本語.rs".to_string()]
+        );
     }
 }

@@ -901,6 +901,65 @@ async fn run_subagent_loop_with_swarm_inner(
     .await
 }
 
+fn try_close_or_drain_bg_steers(
+    sessions: Option<&SessionManager>,
+    steer_rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+) -> Vec<String> {
+    let Some(rx) = steer_rx.as_mut() else {
+        return Vec::new();
+    };
+    if let Some(s) = sessions {
+        s.background_subagents().try_close_or_drain_steers(rx)
+    } else {
+        let mut pending = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            let trimmed = msg.trim();
+            if !trimmed.is_empty() {
+                pending.push(trimmed.to_string());
+            }
+        }
+        if pending.is_empty() {
+            rx.close();
+        }
+        pending
+    }
+}
+
+fn close_and_drain_bg_steers(
+    sessions: Option<&SessionManager>,
+    steer_rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+) -> Vec<String> {
+    let Some(rx) = steer_rx.as_mut() else {
+        return Vec::new();
+    };
+    if let Some(s) = sessions {
+        s.background_subagents().close_and_drain_steers(rx)
+    } else {
+        rx.close();
+        let mut pending = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            let trimmed = msg.trim();
+            if !trimmed.is_empty() {
+                pending.push(trimmed.to_string());
+            }
+        }
+        pending
+    }
+}
+
+fn close_bg_steers(
+    sessions: Option<&SessionManager>,
+    steer_rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+) {
+    if let Some(rx) = steer_rx.as_mut() {
+        if let Some(s) = sessions {
+            s.background_subagents().close_steers(rx);
+        } else {
+            rx.close();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_subagent_loop_with_capabilities_body(
     project_name: &str,
@@ -1788,18 +1847,11 @@ async fn run_subagent_loop_with_capabilities_body(
                         .await;
                         continue;
                     }
-                    // Before completing, drain any mid-flight coordinator steers that arrived while
-                // the final step was streaming so acknowledged steers are never silently dropped.
-                if step + 1 < max_steps
-                    && let Some(rx) = steer_rx.as_mut()
-                {
-                    let mut late_steers = Vec::new();
-                    while let Ok(msg) = rx.try_recv() {
-                        let s = msg.trim();
-                        if !s.is_empty() {
-                            late_steers.push(s.to_string());
-                        }
-                    }
+                // Before completing, atomically drain any mid-flight coordinator steers or close
+                // `steer_rx` under the manager lock so acknowledged steers are never dropped
+                // during teardown or on the final step.
+                if step + 1 < max_steps {
+                    let late_steers = try_close_or_drain_bg_steers(sessions, &mut steer_rx);
                     if !late_steers.is_empty() {
                         let combined = format!("[Coordinator steer]\n{}", late_steers.join("\n"));
                         let steer_msg = json!({ "role": "user", "content": combined });
@@ -1820,6 +1872,8 @@ async fn run_subagent_loop_with_capabilities_body(
                         .await;
                         continue;
                     }
+                } else {
+                    close_bg_steers(sessions, &mut steer_rx);
                 }
                 let base = if trimmed.is_empty() {
                         format!(
@@ -1882,6 +1936,7 @@ async fn run_subagent_loop_with_capabilities_body(
                         .await;
                         continue;
                     }
+                    close_bg_steers(sessions, &mut steer_rx);
                     let base = "Sub-agent response was truncated at the token limit before producing a final summary.".to_string();
                     workspace
                         .stop_background_processes_and_wait(Duration::from_secs(2))
@@ -1998,18 +2053,11 @@ async fn run_subagent_loop_with_capabilities_body(
                     .await;
                     continue;
                 }
-                // Before completing, drain any mid-flight coordinator steers that arrived while
-                // the final step was streaming so acknowledged steers are never silently dropped.
-                if step + 1 < max_steps
-                    && let Some(rx) = steer_rx.as_mut()
-                {
-                    let mut late_steers = Vec::new();
-                    while let Ok(msg) = rx.try_recv() {
-                        let s = msg.trim();
-                        if !s.is_empty() {
-                            late_steers.push(s.to_string());
-                        }
-                    }
+                // Before completing, atomically drain any mid-flight coordinator steers or close
+                // `steer_rx` under the manager lock so acknowledged steers are never dropped
+                // during teardown or on the final step.
+                if step + 1 < max_steps {
+                    let late_steers = try_close_or_drain_bg_steers(sessions, &mut steer_rx);
                     if !late_steers.is_empty() {
                         let combined = format!("[Coordinator steer]\n{}", late_steers.join("\n"));
                         let steer_msg = json!({ "role": "user", "content": combined });
@@ -2030,6 +2078,8 @@ async fn run_subagent_loop_with_capabilities_body(
                         .await;
                         continue;
                     }
+                } else {
+                    close_bg_steers(sessions, &mut steer_rx);
                 }
                 let base = if trimmed.is_empty() {
                     if reply.is_thinking_only_stop() {
@@ -2811,33 +2861,25 @@ async fn run_subagent_loop_with_capabilities_body(
         if *subagent_cancel.borrow() {
             return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
         }
-        if let Some(rx) = steer_rx.as_mut() {
-            let mut late_steers = Vec::new();
-            while let Ok(msg) = rx.try_recv() {
-                let s = msg.trim();
-                if !s.is_empty() {
-                    late_steers.push(s.to_string());
-                }
-            }
-            if !late_steers.is_empty() {
-                let combined = format!("[Coordinator steer]\n{}", late_steers.join("\n"));
-                let steer_msg = json!({ "role": "user", "content": combined });
-                messages.push(steer_msg.clone());
-                save_child_message(
-                    persistence,
-                    &mut child_chat,
-                    steer_msg,
-                    "running",
-                    combine_persisted_usage(
-                        prior_usage,
-                        has_prior_usage,
-                        run_usage,
-                        has_run_usage,
-                    ),
-                    started_at,
-                )
-                .await;
-            }
+        let late_steers = close_and_drain_bg_steers(sessions, &mut steer_rx);
+        if !late_steers.is_empty() {
+            let combined = format!("[Coordinator steer]\n{}", late_steers.join("\n"));
+            let steer_msg = json!({ "role": "user", "content": combined });
+            messages.push(steer_msg.clone());
+            save_child_message(
+                persistence,
+                &mut child_chat,
+                steer_msg,
+                "running",
+                combine_persisted_usage(
+                    prior_usage,
+                    has_prior_usage,
+                    run_usage,
+                    has_run_usage,
+                ),
+                started_at,
+            )
+            .await;
         }
         let limit_label = stop_reason.synthesis_limit_label();
         let synthesis_prompt = json!({
@@ -3080,6 +3122,7 @@ async fn run_subagent_loop_with_capabilities_body(
     })
     .await;
 
+    close_bg_steers(sessions, &mut steer_rx);
     drop(_cancel_fwd_guard);
     // Ensure background processes are stopped and reaped on ALL exit paths (including Cancelled /
     // Err) before salvaging or removing the temporary worktree directory.

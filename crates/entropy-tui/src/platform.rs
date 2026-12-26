@@ -962,9 +962,11 @@ pub(crate) fn extract_link_from_line(
         }
         let end_col = start_col + raw_tok.width();
 
-        // Markdown link `[label](target)` — peel out the `(target)` portion.
+        // Markdown link `[label](target)` — peel out the `(target)` portion; let
+        // `trim_link_wrappers` strip only the unmatched Markdown-closing `)` while preserving
+        // balanced parentheses inside URLs (e.g. Wikipedia links).
         let inner = if let Some(pos) = trimmed.find("](") {
-            trimmed[pos + 2..].trim_end_matches(')')
+            &trimmed[pos + 2..]
         } else {
             trimmed
         };
@@ -1300,6 +1302,26 @@ mod link_opener_tests {
         assert!(
             extract_link_from_line(line, None, missing_root, true).is_none(),
             "missing workspace root must fail closed and not open arbitrary host paths"
+        );
+    }
+
+    #[test]
+    fn extract_link_preserves_balanced_parentheses_in_markdown_urls() {
+        let root = std::env::temp_dir();
+        let line = "See [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) for details.";
+        assert_eq!(
+            extract_link_from_line(line, None, &root, true),
+            Some(OpenLinkTarget::Url(
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)".into()
+            ))
+        );
+        // Trailing sentence punctuation after the Markdown link must still be stripped cleanly.
+        let line_punct = "([Rust](https://en.wikipedia.org/wiki/Rust_(programming_language))).";
+        assert_eq!(
+            extract_link_from_line(line_punct, None, &root, true),
+            Some(OpenLinkTarget::Url(
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)".into()
+            ))
         );
     }
 }

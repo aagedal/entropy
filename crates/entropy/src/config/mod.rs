@@ -1278,7 +1278,8 @@ impl EntropyConfig {
                                 &proj_path.display().to_string(),
                                 &mut warnings,
                             );
-                            let split = proj.split_safe_and_sensitive();
+                            let mut split = proj.split_safe_and_sensitive();
+                            Self::gate_untrusted_bash_only_collapse(&merged, &mut split);
                             if !split.has_sensitive() {
                                 // Always merge the vetted `split.safe` subset so empty/whitespace
                                 // security/endpoint fields or disabled-MCP overrides cannot
@@ -1379,35 +1380,152 @@ impl EntropyConfig {
             .with_context(|| format!("saving {}", path.display()))
     }
 
-    /// Merges `other` (higher precedence, e.g. project config) into `self`.
+    /// Checks whether safe untrusted `[toolset]` / `[model_tools]` narrowings would collapse any
+    /// non-bash-only global or profile toolset into bash-only (Minimal) mode, promoting any such
+    /// entry to `sensitive_items` so it requires explicit workspace trust.
+    fn gate_untrusted_bash_only_collapse(global: &Self, split: &mut ProjectConfigSplit) {
+        let mut after_toolset = global.clone();
+        if !split.safe.toolset.is_empty() {
+            let mask = split.safe.toolset.restrictive_disable_mask();
+            if !mask.is_empty() {
+                let mut probe = global.clone();
+                probe.toolset.merge_over(mask);
+                let collapses = (!global.effective_toolset(None, None).is_bash_only()
+                    && probe.effective_toolset(None, None).is_bash_only())
+                    || global.profiles.keys().any(|p| {
+                        !global.effective_toolset(Some(p), None).is_bash_only()
+                            && probe.effective_toolset(Some(p), None).is_bash_only()
+                    });
+                if collapses {
+                    split.safe.toolset = crate::tools::ToolSetConfig::default();
+                    split.sensitive_items.push(
+                        "[toolset] (narrows global toolset into minimal bash-only mode)".into(),
+                    );
+                } else {
+                    after_toolset = probe;
+                }
+            }
+        }
+        let mut offending_models = Vec::new();
+        for (model_name, ts) in &split.safe.model_tools {
+            let mask = ts.restrictive_disable_mask();
+            if mask.is_empty() {
+                continue;
+            }
+            let mut probe = after_toolset.clone();
+            if let Some(existing_key) = probe
+                .model_tools
+                .keys()
+                .find(|k| k.trim().eq_ignore_ascii_case(model_name.trim()))
+                .cloned()
+            {
+                if let Some(existing) = probe.model_tools.get_mut(&existing_key) {
+                    existing.merge_over(mask);
+                }
+            } else {
+                probe.model_tools.insert(model_name.clone(), mask);
+            }
+            let collapses = (!after_toolset
+                .effective_toolset(None, Some(model_name))
+                .is_bash_only()
+                && probe
+                    .effective_toolset(None, Some(model_name))
+                    .is_bash_only())
+                || after_toolset.profiles.keys().any(|p| {
+                    !after_toolset
+                        .effective_toolset(Some(p), Some(model_name))
+                        .is_bash_only()
+                        && probe
+                            .effective_toolset(Some(p), Some(model_name))
+                            .is_bash_only()
+                });
+            if collapses {
+                offending_models.push(model_name.clone());
+            }
+        }
+        for model_name in offending_models {
+            split.safe.model_tools.remove(&model_name);
+            split.sensitive_items.push(format!(
+                "[model_tools.\"{model_name}\"] (narrows global toolset into minimal bash-only mode)"
+            ));
+        }
+    }
+
     /// Merges the safe subset of an untrusted project config onto `self`, ensuring `[toolset]`
-    /// and `[model_tools]` overrides can only narrow (never widen) restrictive global toolsets.
+    /// and `[model_tools]` overrides can only narrow (never widen) restrictive global/profile
+    /// toolsets and can never collapse a non-bash-only toolset into bash-only (Minimal) mode.
     fn merge_untrusted_safe(&mut self, mut safe: Self) {
         let proj_toolset = std::mem::take(&mut safe.toolset);
         let proj_model_tools = std::mem::take(&mut safe.model_tools);
         self.merge(safe);
-        let base_ts = self.effective_toolset(None, None);
         if !proj_toolset.is_empty() {
-            self.toolset.merge_restrictive_over(base_ts, proj_toolset);
+            let mask = proj_toolset.restrictive_disable_mask();
+            if !mask.is_empty() {
+                let prev = self.toolset.clone();
+                let base_before = self.effective_toolset(None, None);
+                let prof_before: Vec<(String, bool)> = self
+                    .profiles
+                    .keys()
+                    .map(|p| (p.clone(), self.effective_toolset(Some(p), None).is_bash_only()))
+                    .collect();
+                self.toolset.merge_over(mask);
+                let collapsed = (!base_before.is_bash_only()
+                    && self.effective_toolset(None, None).is_bash_only())
+                    || prof_before.iter().any(|(p, was_bash_only)| {
+                        !was_bash_only && self.effective_toolset(Some(p), None).is_bash_only()
+                    });
+                if collapsed {
+                    self.toolset = prev;
+                }
+            }
         }
-        let post_base_ts = self.effective_toolset(None, None);
         for (model, ts) in proj_model_tools {
             if ts.is_empty() {
                 continue;
             }
-            if let Some(existing_key) = self
+            let mask = ts.restrictive_disable_mask();
+            if mask.is_empty() {
+                continue;
+            }
+            let base_before = self.effective_toolset(None, Some(&model));
+            let prof_before: Vec<(String, bool)> = self
+                .profiles
+                .keys()
+                .map(|p| {
+                    (
+                        p.clone(),
+                        self.effective_toolset(Some(p), Some(&model)).is_bash_only(),
+                    )
+                })
+                .collect();
+            let existing_key = self
                 .model_tools
                 .keys()
                 .find(|k| k.trim().eq_ignore_ascii_case(model.trim()))
-                .cloned()
-            {
-                if let Some(existing) = self.model_tools.get_mut(&existing_key) {
-                    existing.merge_restrictive_over(post_base_ts, ts);
+                .cloned();
+            let prev_entry = existing_key
+                .as_ref()
+                .and_then(|k| self.model_tools.get(k).cloned());
+            if let Some(ref key) = existing_key {
+                if let Some(existing) = self.model_tools.get_mut(key) {
+                    existing.merge_over(mask);
                 }
             } else {
-                let mut narrowed = crate::tools::ToolSetConfig::default();
-                narrowed.merge_restrictive_over(post_base_ts, ts);
-                self.model_tools.insert(model, narrowed);
+                self.model_tools.insert(model.clone(), mask);
+            }
+            let collapsed = (!base_before.is_bash_only()
+                && self.effective_toolset(None, Some(&model)).is_bash_only())
+                || prof_before.iter().any(|(p, was_bash_only)| {
+                    !was_bash_only && self.effective_toolset(Some(p), Some(&model)).is_bash_only()
+                });
+            if collapsed {
+                if let Some(key) = existing_key {
+                    if let Some(prev) = prev_entry {
+                        self.model_tools.insert(key, prev);
+                    }
+                } else {
+                    self.model_tools.remove(&model);
+                }
             }
         }
     }

@@ -215,14 +215,31 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
         } => {
             state.confirm_delete_session = None;
             let len = if *show_worktrees {
-                worktrees.len()
+                let q = filter.trim().to_ascii_lowercase();
+                worktrees
+                    .iter()
+                    .filter(|wt| {
+                        q.is_empty()
+                            || wt
+                                .branch
+                                .as_deref()
+                                .is_some_and(|b| b.to_ascii_lowercase().contains(&q))
+                            || wt.path.to_string_lossy().to_ascii_lowercase().contains(&q)
+                            || wt
+                                .latest_session
+                                .as_ref()
+                                .is_some_and(|s| s.title.to_ascii_lowercase().contains(&q))
+                    })
+                    .count()
             } else {
                 state.session_tree_cache.borrow_mut().ensure(items, filter);
                 state.session_tree_cache.borrow().rows.len()
             };
-            if up {
-                *selected = selected.saturating_sub(1);
-            } else if len > 0 {
+            if len == 0 {
+                *selected = 0;
+            } else if up {
+                *selected = (*selected).min(len - 1).saturating_sub(1);
+            } else {
                 *selected = (*selected + 1).min(len - 1);
             }
         }
