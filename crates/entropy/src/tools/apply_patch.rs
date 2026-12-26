@@ -1,0 +1,515 @@
+//! Multi-file atomic patch parser & in-memory hunk applier for the opt-in `apply_patch` tool.
+//!
+//! Accepts both the structured patch format (`*** Begin Patch` / `*** Add File:` /
+//! `*** Update File:` / `*** Move to:` / `*** Delete File:` / `*** End Patch`) and standard
+//! unified diffs (`--- a/...` / `+++ b/...` / `@@ ... @@`).
+
+/// One parsed file operation inside a multi-file patch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatchOp {
+    Add {
+        path: String,
+        content: String,
+    },
+    Delete {
+        path: String,
+    },
+    Update {
+        path: String,
+        move_to: Option<String>,
+        hunks: Vec<PatchHunk>,
+    },
+}
+
+/// One contiguous hunk of context/removed/added lines inside an `Update` operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchHunk {
+    /// Optional anchor header text after `@@` (e.g. `fn foo()`).
+    pub header: Option<String>,
+    pub lines: Vec<HunkLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HunkLine {
+    Context(String),
+    Remove(String),
+    Add(String),
+}
+
+const MAX_PATCH_BYTES: usize = 512 * 1024;
+const MAX_PATCH_OPS: usize = 64;
+
+/// Parses a structured `*** Begin Patch` document or a standard unified diff into [`PatchOp`]s.
+pub fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
+    if raw.len() > MAX_PATCH_BYTES {
+        return Err(format!(
+            "Error: patch exceeds maximum size ({MAX_PATCH_BYTES} bytes)."
+        ));
+    }
+    let normalized = raw.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Err("Error: `patch` is empty.".into());
+    }
+    let ops = if trimmed.contains("*** Begin Patch")
+        || trimmed.starts_with("*** Add File:")
+        || trimmed.starts_with("*** Update File:")
+        || trimmed.starts_with("*** Delete File:")
+    {
+        parse_structured_patch(&normalized)?
+    } else if normalized.lines().any(|l| l.starts_with("--- "))
+        && normalized.lines().any(|l| l.starts_with("+++ "))
+    {
+        parse_unified_diff(&normalized)?
+    } else {
+        return Err(
+            "Error: unrecognized patch format. Use `*** Begin Patch` (`*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** End Patch`) or a standard unified diff (`--- a/...` / `+++ b/...`)."
+                .into(),
+        );
+    };
+    if ops.is_empty() {
+        return Err("Error: patch contained no file operations.".into());
+    }
+    if ops.len() > MAX_PATCH_OPS {
+        return Err(format!(
+            "Error: patch touches {} files (limit is {MAX_PATCH_OPS}).",
+            ops.len()
+        ));
+    }
+    Ok(ops)
+}
+
+fn parse_structured_patch(text: &str) -> Result<Vec<PatchOp>, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0usize;
+    if let Some(pos) = lines.iter().position(|l| l.trim() == "*** Begin Patch") {
+        i = pos + 1;
+    }
+    let mut ops = Vec::new();
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed == "*** End Patch" {
+            break;
+        }
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("*** Add File:") {
+            let path = path.trim().to_string();
+            if path.is_empty() {
+                return Err("Error: `*** Add File:` missing file path.".into());
+            }
+            i += 1;
+            let mut body = Vec::new();
+            while i < lines.len() && !is_directive(lines[i]) {
+                let l = lines[i];
+                if let Some(rest) = l.strip_prefix('+') {
+                    body.push(rest);
+                } else {
+                    return Err(format!(
+                        "Error: expected `+`-prefixed line in `*** Add File: {path}`, got: {l}"
+                    ));
+                }
+                i += 1;
+            }
+            let mut content = body.join("\n");
+            if !body.is_empty() {
+                content.push('\n');
+            }
+            ops.push(PatchOp::Add { path, content });
+        } else if let Some(path) = line.strip_prefix("*** Delete File:") {
+            let path = path.trim().to_string();
+            if path.is_empty() {
+                return Err("Error: `*** Delete File:` missing file path.".into());
+            }
+            i += 1;
+            ops.push(PatchOp::Delete { path });
+        } else if let Some(path) = line.strip_prefix("*** Update File:") {
+            let path = path.trim().to_string();
+            if path.is_empty() {
+                return Err("Error: `*** Update File:` missing file path.".into());
+            }
+            i += 1;
+            let mut move_to = None;
+            if i < lines.len()
+                && let Some(dest) = lines[i].strip_prefix("*** Move to:")
+            {
+                let dest = dest.trim().to_string();
+                if dest.is_empty() {
+                    return Err(format!("Error: `*** Move to:` missing destination for `{path}`."));
+                }
+                move_to = Some(dest);
+                i += 1;
+            }
+            let mut hunks = Vec::new();
+            let mut cur_header: Option<String> = None;
+            let mut cur_lines: Vec<HunkLine> = Vec::new();
+            let mut in_hunk = false;
+            while i < lines.len() && !is_directive(lines[i]) {
+                let l = lines[i];
+                if l == "*** End of File" {
+                    i += 1;
+                    continue;
+                }
+                if let Some(rest) = l.strip_prefix("@@") {
+                    if in_hunk && !cur_lines.is_empty() {
+                        hunks.push(PatchHunk {
+                            header: cur_header.take(),
+                            lines: std::mem::take(&mut cur_lines),
+                        });
+                    }
+                    in_hunk = true;
+                    let hdr = rest.trim().trim_end_matches("@@").trim();
+                    cur_header = (!hdr.is_empty()).then(|| hdr.to_string());
+                } else if let Some(rest) = l.strip_prefix(' ') {
+                    in_hunk = true;
+                    cur_lines.push(HunkLine::Context(rest.to_string()));
+                } else if let Some(rest) = l.strip_prefix('-') {
+                    in_hunk = true;
+                    cur_lines.push(HunkLine::Remove(rest.to_string()));
+                } else if let Some(rest) = l.strip_prefix('+') {
+                    in_hunk = true;
+                    cur_lines.push(HunkLine::Add(rest.to_string()));
+                } else if l.is_empty() && in_hunk {
+                    cur_lines.push(HunkLine::Context(String::new()));
+                } else {
+                    return Err(format!(
+                        "Error: unexpected line inside `*** Update File: {path}` hunk: {l}"
+                    ));
+                }
+                i += 1;
+            }
+            if in_hunk && !cur_lines.is_empty() {
+                hunks.push(PatchHunk {
+                    header: cur_header,
+                    lines: cur_lines,
+                });
+            }
+            if hunks.is_empty() && move_to.is_none() {
+                return Err(format!(
+                    "Error: `*** Update File: {path}` has no hunks and no `*** Move to:`."
+                ));
+            }
+            ops.push(PatchOp::Update {
+                path,
+                move_to,
+                hunks,
+            });
+        } else {
+            return Err(format!("Error: unexpected patch directive: {trimmed}"));
+        }
+    }
+    Ok(ops)
+}
+
+fn is_directive(line: &str) -> bool {
+    let t = line.trim();
+    t == "*** End Patch"
+        || t == "*** Begin Patch"
+        || line.starts_with("*** Add File:")
+        || line.starts_with("*** Update File:")
+        || line.starts_with("*** Delete File:")
+}
+
+fn strip_diff_prefix(raw: &str) -> String {
+    let p = raw.split('\t').next().unwrap_or(raw).trim().trim_matches('"');
+    p.strip_prefix("a/")
+        .or_else(|| p.strip_prefix("b/"))
+        .unwrap_or(p)
+        .to_string()
+}
+
+fn parse_unified_diff(text: &str) -> Result<Vec<PatchOp>, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0usize;
+    let mut ops = Vec::new();
+    while i < lines.len() {
+        let line = lines[i];
+        if !line.starts_with("--- ") {
+            i += 1;
+            continue;
+        }
+        let old_raw = line.trim_start_matches("--- ").trim();
+        if i + 1 >= lines.len() || !lines[i + 1].starts_with("+++ ") {
+            return Err(format!("Error: missing `+++` header after `{line}`."));
+        }
+        let new_raw = lines[i + 1].trim_start_matches("+++ ").trim();
+        i += 2;
+
+        let is_add = old_raw == "/dev/null";
+        let is_del = new_raw == "/dev/null";
+        let old_path = strip_diff_prefix(old_raw);
+        let new_path = strip_diff_prefix(new_raw);
+
+        let mut hunks = Vec::new();
+        let mut cur_lines: Vec<HunkLine> = Vec::new();
+        let mut cur_header: Option<String> = None;
+        let mut in_hunk = false;
+        while i < lines.len() {
+            let l = lines[i];
+            if l.starts_with("diff --git ") || l.starts_with("--- ") {
+                break;
+            }
+            if l.starts_with("\\ No newline at end of file") {
+                i += 1;
+                continue;
+            }
+            if let Some(rest) = l.strip_prefix("@@") {
+                if in_hunk && !cur_lines.is_empty() {
+                    hunks.push(PatchHunk {
+                        header: cur_header.take(),
+                        lines: std::mem::take(&mut cur_lines),
+                    });
+                }
+                in_hunk = true;
+                let after = rest
+                    .split_once("@@")
+                    .map(|(_, trailing)| trailing.trim())
+                    .unwrap_or("");
+                cur_header = (!after.is_empty()).then(|| after.to_string());
+            } else if let Some(rest) = l.strip_prefix(' ') {
+                in_hunk = true;
+                cur_lines.push(HunkLine::Context(rest.to_string()));
+            } else if let Some(rest) = l.strip_prefix('-') {
+                in_hunk = true;
+                cur_lines.push(HunkLine::Remove(rest.to_string()));
+            } else if let Some(rest) = l.strip_prefix('+') {
+                in_hunk = true;
+                cur_lines.push(HunkLine::Add(rest.to_string()));
+            } else if l.is_empty() && in_hunk {
+                cur_lines.push(HunkLine::Context(String::new()));
+            } else if !in_hunk {
+                // Skip git metadata lines (index, mode, etc.)
+            } else {
+                break;
+            }
+            i += 1;
+        }
+        if in_hunk && !cur_lines.is_empty() {
+            hunks.push(PatchHunk {
+                header: cur_header,
+                lines: cur_lines,
+            });
+        }
+        if is_add {
+            let mut added = Vec::new();
+            for h in &hunks {
+                for hl in &h.lines {
+                    if let HunkLine::Add(s) = hl {
+                        added.push(s.as_str());
+                    }
+                }
+            }
+            let mut content = added.join("\n");
+            if !added.is_empty() {
+                content.push('\n');
+            }
+            ops.push(PatchOp::Add {
+                path: new_path,
+                content,
+            });
+        } else if is_del {
+            ops.push(PatchOp::Delete { path: old_path });
+        } else {
+            let move_to = (old_path != new_path).then_some(new_path);
+            ops.push(PatchOp::Update {
+                path: old_path,
+                move_to,
+                hunks,
+            });
+        }
+    }
+    Ok(ops)
+}
+
+/// Applies all [`PatchHunk`]s in order to `original` text in memory.
+pub fn apply_hunks_to_text(
+    path: &str,
+    original: &str,
+    hunks: &[PatchHunk],
+) -> Result<String, String> {
+    let had_trailing_nl = original.ends_with('\n');
+    let mut lines: Vec<String> = if original.is_empty() {
+        Vec::new()
+    } else {
+        original.lines().map(str::to_string).collect()
+    };
+
+    let mut search_from = 0usize;
+    for (hidx, hunk) in hunks.iter().enumerate() {
+        let old_seq: Vec<&str> = hunk
+            .lines
+            .iter()
+            .filter_map(|l| match l {
+                HunkLine::Context(s) | HunkLine::Remove(s) => Some(s.as_str()),
+                HunkLine::Add(_) => None,
+            })
+            .collect();
+        let new_seq: Vec<String> = hunk
+            .lines
+            .iter()
+            .filter_map(|l| match l {
+                HunkLine::Context(s) | HunkLine::Add(s) => Some(s.clone()),
+                HunkLine::Remove(_) => None,
+            })
+            .collect();
+
+        if old_seq.is_empty() {
+            // Pure insertion hunk: insert after optional header match or at end of file.
+            let insert_at = if let Some(hdr) = hunk.header.as_deref() {
+                lines[search_from..]
+                    .iter()
+                    .position(|l| l.contains(hdr))
+                    .map(|p| search_from + p + 1)
+                    .unwrap_or(lines.len())
+            } else {
+                lines.len()
+            };
+            let new_len = new_seq.len();
+            lines.splice(insert_at..insert_at, new_seq);
+            search_from = insert_at + new_len;
+            continue;
+        }
+
+        // Narrow initial search start if a `@@ <header>` anchor matches ahead.
+        let hinted_start = hunk
+            .header
+            .as_deref()
+            .and_then(|hdr| {
+                lines[search_from..]
+                    .iter()
+                    .position(|l| l.contains(hdr))
+                    .map(|p| search_from + p)
+            })
+            .unwrap_or(search_from);
+
+        let pos = find_subsequence(&lines, &old_seq, hinted_start)
+            .or_else(|| find_subsequence(&lines, &old_seq, 0))
+            .ok_or_else(|| {
+                let preview = old_seq
+                    .iter()
+                    .take(3)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                format!(
+                    "Error: hunk #{} in `{path}` did not match file contents (expected: `{preview}`).",
+                    hidx + 1
+                )
+            })?;
+
+        let new_len = new_seq.len();
+        lines.splice(pos..(pos + old_seq.len()), new_seq);
+        search_from = pos + new_len;
+    }
+
+    let mut out = lines.join("\n");
+    if (had_trailing_nl || !out.is_empty()) && !out.ends_with('\n') && !lines.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn find_subsequence(haystack: &[String], needle: &[&str], start: usize) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() || start + needle.len() > haystack.len() {
+        return None;
+    }
+    // 1. Exact line match
+    if let Some(rel) = haystack[start..]
+        .windows(needle.len())
+        .position(|w| w.iter().zip(needle.iter()).all(|(a, b)| a == b))
+    {
+        return Some(start + rel);
+    }
+    // 2. Trailing-whitespace-trimmed match
+    if let Some(rel) = haystack[start..]
+        .windows(needle.len())
+        .position(|w| {
+            w.iter()
+                .zip(needle.iter())
+                .all(|(a, b)| a.trim_end() == b.trim_end())
+        })
+    {
+        return Some(start + rel);
+    }
+    // 3. Full-trimmed line match (only when unique in remaining slice)
+    let mut matches = haystack[start..]
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, w)| {
+            w.iter()
+                .zip(needle.iter())
+                .all(|(a, b)| a.trim() == b.trim())
+        })
+        .map(|(i, _)| start + i);
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        None
+    } else {
+        Some(first)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_structured_patch_add_update_move_delete_and_applies_hunks() {
+        let patch = "\
+*** Begin Patch
+*** Add File: new_mod.rs
++pub fn hi() -> i32 {
++    42
++}
+*** Update File: lib.rs
+@@ fn main()
+ fn main() {
+-    old();
++    new();
+ }
+*** Delete File: dead.rs
+*** End Patch";
+        let ops = parse_patch(patch).unwrap();
+        assert_eq!(ops.len(), 3);
+        match &ops[0] {
+            PatchOp::Add { path, content } => {
+                assert_eq!(path, "new_mod.rs");
+                assert!(content.contains("42"));
+            }
+            other => panic!("expected Add, got {other:?}"),
+        }
+        match &ops[1] {
+            PatchOp::Update { path, hunks, .. } => {
+                let updated = apply_hunks_to_text(path, "fn main() {\n    old();\n}\n", hunks).unwrap();
+                assert_eq!(updated, "fn main() {\n    new();\n}\n");
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+        assert!(matches!(&ops[2], PatchOp::Delete { path } if path == "dead.rs"));
+    }
+
+    #[test]
+    fn parses_standard_unified_diff() {
+        let diff = "\
+--- a/foo.txt
++++ b/foo.txt
+@@ -1,3 +1,3 @@
+ alpha
+-beta
++BETA
+ gamma
+";
+        let ops = parse_patch(diff).unwrap();
+        assert_eq!(ops.len(), 1);
+        match &ops[0] {
+            PatchOp::Update { path, hunks, .. } => {
+                let res = apply_hunks_to_text(path, "alpha\nbeta\ngamma\n", hunks).unwrap();
+                assert_eq!(res, "alpha\nBETA\ngamma\n");
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+    }
+}

@@ -2781,7 +2781,20 @@ async fn run_turn_inner(
                 && cfg.subagents.is_some()
                 && let Some(raw_patch) = extract_subagent_apply_patch_path(&call.arguments)
             {
-                if !cfg.workspace.allows_edits() {
+                let dry_run = crate::wire::parse_tool_args_object(&call.arguments)
+                    .and_then(|v| v.get("dry_run").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                if dry_run {
+                    executed = true;
+                    let (returned_cfg, out) = check_subagent_worktree_patch(
+                        cfg,
+                        chat,
+                        &raw_patch,
+                    )
+                    .await?;
+                    cfg = returned_cfg;
+                    out
+                } else if !cfg.workspace.allows_edits() {
                     "Error: applying worktree patches is disabled in read-only / Plan mode.".into()
                 } else {
                     let needs_approval = cfg.approvals == ApprovalPolicy::Everything;
@@ -3710,6 +3723,54 @@ async fn drain_messages(
         append_batch_and_save(sessions, sink, store, chat, batch).await?;
     }
     Ok(count)
+}
+
+async fn check_subagent_worktree_patch(
+    cfg: TurnConfig,
+    chat: &Chat,
+    raw_patch: &str,
+) -> anyhow::Result<(TurnConfig, String)> {
+    let candidate = std::path::PathBuf::from(raw_patch);
+    let ws_main = cfg.workspace.main().to_path_buf();
+    let store = cfg.store.clone();
+    let project = chat.project.clone();
+    let chat_id = chat.id.clone();
+    let (canon, is_session_patch) = tokio::task::spawn_blocking(move || {
+        let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        let is_session_patch = crate::subagent::is_worktree_patch_file(&canon)
+            && (crate::tools::is_offloaded_output_file_for_workspace(&canon, &ws_main)
+                || crate::subagent::list_worktree_patches(&store, &project, &chat_id)
+                    .iter()
+                    .any(|p| {
+                        std::fs::canonicalize(&p.patch_path)
+                            .unwrap_or_else(|_| p.patch_path.clone())
+                            == canon
+                    }));
+        (canon, is_session_patch)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("worktree patch verification task failed: {e}"))?;
+    if !is_session_patch {
+        return Ok((
+            cfg,
+            format!("Error: `{raw_patch}` is not a verified worktree patch from this session."),
+        ));
+    }
+    let prepared = match crate::git::prepare_patch_file(
+        cfg.workspace.main(),
+        &canon,
+        Some(cfg.workspace.path_rules()),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => return Ok((cfg, format!("Error: {e:#}"))),
+    };
+    let out = match crate::git::check_prepared_patch(cfg.workspace.main(), &prepared, true).await {
+        Ok(msg) => msg,
+        Err(e) => format!("Error: {e:#}"),
+    };
+    Ok((cfg, out))
 }
 
 async fn apply_subagent_worktree_patch(

@@ -170,7 +170,7 @@
       "properties": {
         "preset": {
           "type": "string",
-          "enum": ["default", "lean", "minimal", "read-only", "chat-only"]
+          "enum": ["default", "lean", "minimal", "read-only", "chat-only", "all"]
         },
         "enabled": {
           "type": "array",
@@ -191,7 +191,7 @@
         "properties": {
           "preset": {
             "type": "string",
-            "enum": ["default", "lean", "minimal", "read-only", "chat-only"]
+            "enum": ["default", "lean", "minimal", "read-only", "chat-only", "all"]
           },
           "enabled": {
             "type": "array",
@@ -394,7 +394,7 @@
             "properties": {
               "preset": {
                 "type": "string",
-                "enum": ["default", "lean", "minimal", "read-only", "chat-only"]
+                "enum": ["default", "lean", "minimal", "read-only", "chat-only", "all"]
               },
               "enabled": {
                 "type": "array",

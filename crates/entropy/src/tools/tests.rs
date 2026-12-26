@@ -5069,3 +5069,87 @@ async fn workspace_toolset_filters_schemas_refuses_disabled_tools_and_aligns_pro
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn workspace_apply_patch_is_atomic_supports_dry_run_and_enforces_path_rules() {
+    let (root, _) = workspace("apply-patch-atomic");
+    std::fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    std::fs::write(root.join("old.txt"), "delete me\n").unwrap();
+    std::fs::write(root.join("protected.txt"), "keep\n").unwrap();
+
+    let rules = crate::path_rules::PathBoundaryRules::new(vec![], vec!["protected.txt".into()]);
+    let ts = crate::tools::ToolSet {
+        apply_patch: true,
+        ..Default::default()
+    };
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: root.clone(),
+            writable: true,
+        }],
+        None,
+        true,
+    )
+    .unwrap()
+    .with_path_rules(rules)
+    .with_toolset(ts);
+
+    let patch = "\
+*** Begin Patch
+*** Add File: created.txt
++hello
++world
+*** Update File: a.txt
+@@
+ one
+-two
++TWO
+ three
+*** Delete File: old.txt
+*** End Patch";
+
+    // 1. Dry run validates without mutating disk.
+    let dry = run(&ws, "apply_patch", json!({"patch": patch, "dry_run": true})).await;
+    assert!(dry.contains("Dry run OK (3 file(s))"), "{dry}");
+    assert!(!root.join("created.txt").exists());
+    assert!(root.join("old.txt").exists());
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\ntwo\nthree\n");
+
+    // 2. Real apply executes all 3 operations cleanly.
+    let applied = run(&ws, "apply_patch", json!({"patch": patch})).await;
+    assert!(applied.contains("Applied patch to 3 file(s)"), "{applied}");
+    assert_eq!(std::fs::read_to_string(root.join("created.txt")).unwrap(), "hello\nworld\n");
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\nTWO\nthree\n");
+    assert!(!root.join("old.txt").exists());
+
+    // 3. Failing second hunk aborts atomically without writing first file.
+    let bad_patch = "\
+*** Begin Patch
+*** Add File: should_not_exist.txt
++nope
+*** Update File: a.txt
+@@
+-NONEXISTENT_LINE
++CHANGED
+*** End Patch";
+    let err = run(&ws, "apply_patch", json!({"patch": bad_patch})).await;
+    assert!(err.contains("did not match"), "{err}");
+    assert!(
+        !root.join("should_not_exist.txt").exists(),
+        "failed patch must be atomic"
+    );
+
+    // 4. Write-protected paths are rejected.
+    let prot_patch = "\
+*** Begin Patch
+*** Update File: protected.txt
+@@
+-keep
++hacked
+*** End Patch";
+    let prot_err = run(&ws, "apply_patch", json!({"patch": prot_patch})).await;
+    assert!(prot_err.contains("write-protected"), "{prot_err}");
+    assert_eq!(std::fs::read_to_string(root.join("protected.txt")).unwrap(), "keep\n");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

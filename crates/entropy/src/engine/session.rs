@@ -1,15 +1,335 @@
 //! Active turn registry, cancellation, mid-turn steering/follow-ups, and tool approval state.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::bail;
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
-use crate::tools::{BackgroundProcessManager, FileReadTracker};
+use crate::tools::{BackgroundProcessManager, FileReadTracker, SwarmBoard};
 use super::{EventSink, HarnessEvent, PendingUserQuestion, ToolCall, UserQuestionItem};
+
+/// Lifecycle state of an asynchronous background sub-agent spawned in swarm mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundSubagentStatus {
+    Running,
+    Done,
+    Cancelled,
+}
+
+impl BackgroundSubagentStatus {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+struct BackgroundSubagentEntry {
+    id: String,
+    chat_id: String,
+    role: String,
+    mode: String,
+    started_at: Instant,
+    status: BackgroundSubagentStatus,
+    output: Option<String>,
+    delivered: bool,
+    steer_tx: mpsc::UnboundedSender<String>,
+    cancel_tx: watch::Sender<bool>,
+}
+
+/// Manages asynchronous background sub-agents spawned via `subagent(background: true)` so a
+/// coordinator can poll `status`, `wait` (`any`/`all`/`<id>`), `steer` mid-flight, or `cancel`.
+#[derive(Default)]
+pub struct BackgroundSubagentManager {
+    entries: Mutex<HashMap<String, BackgroundSubagentEntry>>,
+    notify: Arc<Notify>,
+    seq: AtomicU64,
+}
+
+impl BackgroundSubagentManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn key(chat_id: &str, id: &str) -> String {
+        format!("{chat_id}:{id}")
+    }
+
+    /// Registers a new background sub-agent and returns `(id, steer_rx, cancel_rx)`.
+    pub fn register(
+        &self,
+        chat_id: &str,
+        role: &str,
+        mode: &str,
+    ) -> (
+        String,
+        mpsc::UnboundedReceiver<String>,
+        watch::Receiver<bool>,
+    ) {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let id = format!("bg-{seq}");
+        let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            Self::key(chat_id, &id),
+            BackgroundSubagentEntry {
+                id: id.clone(),
+                chat_id: chat_id.to_string(),
+                role: role.to_string(),
+                mode: mode.to_string(),
+                started_at: Instant::now(),
+                status: BackgroundSubagentStatus::Running,
+                output: None,
+                delivered: false,
+                steer_tx,
+                cancel_tx,
+            },
+        );
+        (id, steer_rx, cancel_rx)
+    }
+
+    /// Marks a background sub-agent completed/cancelled and wakes any `wait` calls.
+    pub fn finish(&self, chat_id: &str, id: &str, output: String, cancelled: bool) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&Self::key(chat_id, id)) {
+            entry.status = if cancelled {
+                BackgroundSubagentStatus::Cancelled
+            } else {
+                BackgroundSubagentStatus::Done
+            };
+            entry.output = Some(output);
+        }
+        drop(guard);
+        self.notify.notify_waiters();
+    }
+
+    /// Queues a mid-flight steering message for a running background sub-agent.
+    pub fn steer(&self, chat_id: &str, id: &str, message: String) -> Result<String, String> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get(&Self::key(chat_id, id)) else {
+            return Err(format!("Error: unknown background sub-agent `{id}`."));
+        };
+        if entry.status != BackgroundSubagentStatus::Running {
+            return Err(format!(
+                "Error: background sub-agent `{id}` is already {} and cannot be steered.",
+                entry.status.label()
+            ));
+        }
+        entry
+            .steer_tx
+            .send(message)
+            .map_err(|_| format!("Error: background sub-agent `{id}` is no longer accepting steers."))?;
+        Ok(format!(
+            "Queued mid-flight steer for background sub-agent `{id}` ({}).",
+            entry.role
+        ))
+    }
+
+    /// Cancels a running background sub-agent.
+    pub fn cancel(&self, chat_id: &str, id: &str) -> Result<String, String> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get(&Self::key(chat_id, id)) else {
+            return Err(format!("Error: unknown background sub-agent `{id}`."));
+        };
+        if entry.status != BackgroundSubagentStatus::Running {
+            return Ok(format!(
+                "Background sub-agent `{id}` is already {}.",
+                entry.status.label()
+            ));
+        }
+        let _ = entry.cancel_tx.send(true);
+        Ok(format!("Cancelled background sub-agent `{id}`."))
+    }
+
+    pub fn cancel_for_chat(&self, chat_id: &str) -> usize {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = 0usize;
+        for entry in guard.values() {
+            if entry.chat_id == chat_id
+                && entry.status == BackgroundSubagentStatus::Running
+                && entry.cancel_tx.send(true).is_ok()
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn cancel_all(&self) -> usize {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = 0usize;
+        for entry in guard.values() {
+            if entry.status == BackgroundSubagentStatus::Running
+                && entry.cancel_tx.send(true).is_ok()
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Formats a status overview for one or all background sub-agents in `chat_id`.
+    pub fn status_report(&self, chat_id: &str, id: Option<&str>) -> String {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(target) = id.map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(e) = guard.get(&Self::key(chat_id, target)) else {
+                return format!("Error: unknown background sub-agent `{target}`.");
+            };
+            let elapsed = e.started_at.elapsed().as_secs();
+            let mut out = format!(
+                "Sub-agent `{}` (role={}, mode={}, status={}, elapsed={}s)",
+                e.id,
+                e.role,
+                e.mode,
+                e.status.label(),
+                elapsed
+            );
+            if let Some(body) = &e.output {
+                out.push_str("\n\n");
+                out.push_str(body);
+            }
+            return out;
+        }
+        let mut rows: Vec<&BackgroundSubagentEntry> = guard
+            .values()
+            .filter(|e| e.chat_id == chat_id)
+            .collect();
+        if rows.is_empty() {
+            return "No background sub-agents in this session.".into();
+        }
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut out = format!("Background sub-agents ({}):\n", rows.len());
+        for e in rows {
+            out.push_str(&format!(
+                "- `{}` [{}] role={} mode={} elapsed={}s{}\n",
+                e.id,
+                e.status.label(),
+                e.role,
+                e.mode,
+                e.started_at.elapsed().as_secs(),
+                if e.delivered { " (collected)" } else { "" }
+            ));
+        }
+        out.trim_end().to_string()
+    }
+
+    /// Waits for a specific background sub-agent, `"any"` (first finished), or `"all"`.
+    pub async fn wait(
+        &self,
+        chat_id: &str,
+        target: Option<&str>,
+        timeout: Duration,
+        mut cancel: watch::Receiver<bool>,
+    ) -> String {
+        let mode = target
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("any");
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                if mode.eq_ignore_ascii_case("any") {
+                    let mut ready: Vec<&mut BackgroundSubagentEntry> = guard
+                        .values_mut()
+                        .filter(|e| {
+                            e.chat_id == chat_id
+                                && e.status != BackgroundSubagentStatus::Running
+                                && !e.delivered
+                        })
+                        .collect();
+                    if !ready.is_empty() {
+                        ready.sort_by(|a, b| a.id.cmp(&b.id));
+                        let mut parts = Vec::with_capacity(ready.len());
+                        for e in ready {
+                            e.delivered = true;
+                            parts.push(format!(
+                                "[Sub-agent `{}` ({}, {})]\n{}",
+                                e.id,
+                                e.role,
+                                e.status.label(),
+                                e.output.as_deref().unwrap_or("(no output)")
+                            ));
+                        }
+                        return parts.join("\n\n---\n\n");
+                    }
+                    let any_running = guard.values().any(|e| {
+                        e.chat_id == chat_id && e.status == BackgroundSubagentStatus::Running
+                    });
+                    if !any_running {
+                        return "No running or uncollected background sub-agents.".into();
+                    }
+                } else if mode.eq_ignore_ascii_case("all") {
+                    let has_any = guard.values().any(|e| e.chat_id == chat_id);
+                    if !has_any {
+                        return "No background sub-agents in this session.".into();
+                    }
+                    let still_running = guard.values().any(|e| {
+                        e.chat_id == chat_id && e.status == BackgroundSubagentStatus::Running
+                    });
+                    if !still_running {
+                        let mut items: Vec<&mut BackgroundSubagentEntry> = guard
+                            .values_mut()
+                            .filter(|e| e.chat_id == chat_id && !e.delivered)
+                            .collect();
+                        if items.is_empty() {
+                            return "All background sub-agents were already collected.".into();
+                        }
+                        items.sort_by(|a, b| a.id.cmp(&b.id));
+                        let mut parts = Vec::with_capacity(items.len());
+                        for e in items {
+                            e.delivered = true;
+                            parts.push(format!(
+                                "[Sub-agent `{}` ({}, {})]\n{}",
+                                e.id,
+                                e.role,
+                                e.status.label(),
+                                e.output.as_deref().unwrap_or("(no output)")
+                            ));
+                        }
+                        return parts.join("\n\n---\n\n");
+                    }
+                } else {
+                    let Some(e) = guard.get_mut(&Self::key(chat_id, mode)) else {
+                        return format!("Error: unknown background sub-agent `{mode}`.");
+                    };
+                    if e.status != BackgroundSubagentStatus::Running {
+                        e.delivered = true;
+                        return format!(
+                            "[Sub-agent `{}` ({}, {})]\n{}",
+                            e.id,
+                            e.role,
+                            e.status.label(),
+                            e.output.as_deref().unwrap_or("(no output)")
+                        );
+                    }
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = crate::wait_cancelled(&mut cancel) => {
+                    return "Stopped by user.".into();
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    return format!(
+                        "Timed out waiting after {}s.\n{}",
+                        timeout.as_secs(),
+                        self.status_report(chat_id, None)
+                    );
+                }
+                _ = notified => {}
+            }
+        }
+    }
+}
 
 struct RunningTurn {
     project: String,
@@ -52,11 +372,23 @@ pub struct SessionManager {
     session_auto_allow: Mutex<bool>,
     file_tracker: Arc<FileReadTracker>,
     background_processes: Arc<BackgroundProcessManager>,
+    swarm_board: Arc<SwarmBoard>,
+    background_subagents: Arc<BackgroundSubagentManager>,
 }
 
 impl SessionManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the shared session coordination board (`SwarmBoard`).
+    pub fn swarm_board(&self) -> Arc<SwarmBoard> {
+        Arc::clone(&self.swarm_board)
+    }
+
+    /// Returns the shared background sub-agent lifecycle manager.
+    pub fn background_subagents(&self) -> Arc<BackgroundSubagentManager> {
+        Arc::clone(&self.background_subagents)
     }
 
     pub fn busy(&self, chat: &str) -> bool {
@@ -298,6 +630,7 @@ impl SessionManager {
         {
             let _ = turn.stop.send(true);
         }
+        self.background_subagents.cancel_for_chat(chat);
     }
 
     pub fn stop_and_delete(&self, chat: &str) {
@@ -358,6 +691,7 @@ impl SessionManager {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.cancel_all_subagents();
+        self.background_subagents.cancel_all();
     }
 
     pub fn is_deleted(&self, chat: &str) -> bool {
@@ -873,6 +1207,42 @@ mod tests {
         mgr.stop_all();
         assert!(*rx_chat.borrow(), "stop_all must cancel chat-scoped sub-agents");
         assert!(*rx_global.borrow(), "stop_all must cancel global sub-agents");
+    }
+
+    #[tokio::test]
+    async fn background_subagent_manager_steers_waits_and_cancels() {
+        let mgr = SessionManager::new();
+        let bg = mgr.background_subagents();
+        let (id1, mut steer1, cancel1) = bg.register("c1", "explorer", "read_only");
+        let (id2, _steer2, cancel2) = bg.register("c1", "builder", "worktree");
+
+        let status = bg.status_report("c1", None);
+        assert!(status.contains(&id1) && status.contains(&id2), "{status}");
+
+        let steered = bg.steer("c1", &id1, "focus on auth.rs".into()).unwrap();
+        assert!(steered.contains("Queued mid-flight steer"), "{steered}");
+        assert_eq!(steer1.try_recv().unwrap(), "focus on auth.rs");
+
+        let bg_clone = Arc::clone(&bg);
+        let id1_clone = id1.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            bg_clone.finish("c1", &id1_clone, "Found auth bug".into(), false);
+        });
+        let (_tx, rx) = watch::channel(false);
+        let any_out = bg
+            .wait("c1", Some("any"), Duration::from_secs(2), rx.clone())
+            .await;
+        assert!(any_out.contains("Found auth bug"), "{any_out}");
+        assert!(!*cancel1.borrow());
+
+        let cancelled = bg.cancel("c1", &id2).unwrap();
+        assert!(cancelled.contains("Cancelled"), "{cancelled}");
+        assert!(*cancel2.borrow());
+        bg.finish("c1", &id2, "Stopped by user.".into(), true);
+
+        let all_out = bg.wait("c1", Some("all"), Duration::from_secs(1), rx).await;
+        assert!(all_out.contains("Stopped by user."), "{all_out}");
     }
 }
 

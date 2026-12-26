@@ -36,10 +36,15 @@ pub enum ToolId {
     Grep,
     Write,
     Edit,
+    ApplyPatch,
     Bash,
     Subagent,
+    Swarm,
+    Board,
     Tasks,
     AskUser,
+    Memory,
+    GitRead,
     WebFetch,
     WebSearch,
     Lsp,
@@ -49,16 +54,21 @@ pub enum ToolId {
 
 impl ToolId {
     /// Canonical display order for UI overlays and config serialization.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 19] = [
         Self::Read,
         Self::Glob,
         Self::Grep,
         Self::Write,
         Self::Edit,
+        Self::ApplyPatch,
         Self::Bash,
         Self::Subagent,
+        Self::Swarm,
+        Self::Board,
         Self::Tasks,
         Self::AskUser,
+        Self::Memory,
+        Self::GitRead,
         Self::WebFetch,
         Self::WebSearch,
         Self::Lsp,
@@ -73,10 +83,15 @@ impl ToolId {
             Self::Grep => "grep",
             Self::Write => "write",
             Self::Edit => "edit",
+            Self::ApplyPatch => "apply_patch",
             Self::Bash => "bash",
             Self::Subagent => "subagent",
+            Self::Swarm => "swarm",
+            Self::Board => "board",
             Self::Tasks => "tasks",
             Self::AskUser => "ask_user",
+            Self::Memory => "memory",
+            Self::GitRead => "git_read",
             Self::WebFetch => "web_fetch",
             Self::WebSearch => "web_search",
             Self::Lsp => "lsp",
@@ -92,10 +107,15 @@ impl ToolId {
             "grep" | "search" => Some(Self::Grep),
             "write" => Some(Self::Write),
             "edit" => Some(Self::Edit),
+            "apply_patch" | "patch" => Some(Self::ApplyPatch),
             "bash" | "shell" => Some(Self::Bash),
             "subagent" | "subagents" | "agents" => Some(Self::Subagent),
+            "swarm" | "async_subagent" => Some(Self::Swarm),
+            "board" | "scratchpad" => Some(Self::Board),
             "tasks" | "todo" | "todos" => Some(Self::Tasks),
             "ask_user" | "ask" => Some(Self::AskUser),
+            "memory" | "project_memory" => Some(Self::Memory),
+            "git_read" | "git" => Some(Self::GitRead),
             "web_fetch" | "webfetch" | "fetch" => Some(Self::WebFetch),
             "web_search" | "websearch" => Some(Self::WebSearch),
             "lsp" => Some(Self::Lsp),
@@ -107,11 +127,17 @@ impl ToolId {
 
     pub const fn category(self) -> ToolCategory {
         match self {
-            Self::Read | Self::Glob | Self::Grep | Self::Write | Self::Edit | Self::Bash => {
-                ToolCategory::Core
+            Self::Read
+            | Self::Glob
+            | Self::Grep
+            | Self::Write
+            | Self::Edit
+            | Self::ApplyPatch
+            | Self::Bash => ToolCategory::Core,
+            Self::Subagent | Self::Swarm | Self::Board | Self::Tasks | Self::AskUser | Self::Memory => {
+                ToolCategory::Workflow
             }
-            Self::Subagent | Self::Tasks | Self::AskUser => ToolCategory::Workflow,
-            Self::WebFetch | Self::WebSearch | Self::Lsp | Self::Mcp | Self::Custom => {
+            Self::GitRead | Self::WebFetch | Self::WebSearch | Self::Lsp | Self::Mcp | Self::Custom => {
                 ToolCategory::Optional
             }
         }
@@ -124,10 +150,15 @@ impl ToolId {
             Self::Grep => "Search file contents with regex/literal matching",
             Self::Write => "Create or overwrite files (with chunked-write guard)",
             Self::Edit => "Surgical multi-strategy or hashline file edits",
+            Self::ApplyPatch => "Apply multi-file structured patches or unified diffs atomically",
             Self::Bash => "Run shell commands with output compaction & bg jobs",
             Self::Subagent => "Delegate isolated read-only, verify, or worktree tasks",
+            Self::Swarm => "Async sub-agent controls (background, wait, steer, cancel, dry-run)",
+            Self::Board => "Shared session coordination board for main agent & sub-agents",
             Self::Tasks => "Persisted session checklist (survives compaction)",
             Self::AskUser => "Interactive multiple-choice clarification prompt",
+            Self::Memory => "Read or update durable notes in .entropy/MEMORY.md",
+            Self::GitRead => "Read-only Git status, diff, log, show, blame (no shell)",
             Self::WebFetch => "Fetch bounded HTTP/HTTPS pages as Markdown (network)",
             Self::WebSearch => "Search the web (DuckDuckGo or configured provider)",
             Self::Lsp => "Semantic LSP lookup, diagnostics, and refactors (if active)",
@@ -147,6 +178,7 @@ impl ToolId {
                 EditMode::Replace => 132,
                 EditMode::Hashline => 185,
             },
+            Self::ApplyPatch => 105,
             Self::Bash => {
                 if bash_only {
                     72
@@ -155,8 +187,12 @@ impl ToolId {
                 }
             }
             Self::Subagent => 120,
+            Self::Swarm => 55,
+            Self::Board => 96,
             Self::Tasks => 138,
             Self::AskUser => 138,
+            Self::Memory => 76,
+            Self::GitRead => 98,
             Self::WebFetch => 82,
             Self::WebSearch => 78,
             Self::Lsp => 170,
@@ -177,19 +213,22 @@ pub enum ToolPreset {
     Lean,
     /// Bash-only mode for maximum context efficiency (best suited for large models & tight windows).
     Minimal,
-    /// Safe read-only exploration (`read`, `glob`, `grep`, plus read-only `lsp` and `subagent`).
+    /// Safe read-only exploration (`read`, `glob`, `grep`, `git_read`, plus read-only `lsp` and `subagent`).
     ReadOnly,
     /// Pure chat mode with all tools disabled (0 schema tokens).
     ChatOnly,
+    /// Every built-in, swarm, memory, git, and web tool enabled (best suited for large capable models).
+    All,
 }
 
 impl ToolPreset {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Default,
         Self::Lean,
         Self::Minimal,
         Self::ReadOnly,
         Self::ChatOnly,
+        Self::All,
     ];
 
     pub const fn config_value(self) -> &'static str {
@@ -199,6 +238,7 @@ impl ToolPreset {
             Self::Minimal => "minimal",
             Self::ReadOnly => "read-only",
             Self::ChatOnly => "chat-only",
+            Self::All => "all",
         }
     }
 
@@ -209,6 +249,7 @@ impl ToolPreset {
             Self::Minimal => "Minimal",
             Self::ReadOnly => "Read-Only",
             Self::ChatOnly => "Chat Only",
+            Self::All => "All Tools",
         }
     }
 
@@ -217,18 +258,20 @@ impl ToolPreset {
             Self::Default => "Balanced core + workflow tools (great for small local & large models)",
             Self::Lean => "Core 4 primitives (read, write, edit, bash) for low token overhead",
             Self::Minimal => "Bash-only mode for maximum context efficiency (best for large models)",
-            Self::ReadOnly => "Read-only code exploration and search (no edits or shell execution)",
+            Self::ReadOnly => "Read-only code & Git exploration (no edits or shell execution)",
             Self::ChatOnly => "No tools enabled (0 schema tokens; pure chat and Q&A)",
+            Self::All => "All built-in, swarm, memory, git & web tools (best for large models)",
         }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
-            "default" | "entropy" | "entropy-default" | "standard" | "full" => Some(Self::Default),
+            "default" | "entropy" | "entropy-default" | "standard" => Some(Self::Default),
             "lean" | "core" | "core4" | "compact" => Some(Self::Lean),
             "minimal" | "min" | "bash-only" | "bash" => Some(Self::Minimal),
             "read-only" | "readonly" | "ro" | "explore" | "review" | "plan" => Some(Self::ReadOnly),
             "chat-only" | "chatonly" | "chat" | "none" | "no-tools" => Some(Self::ChatOnly),
+            "all" | "all-tools" | "full" | "swarm" => Some(Self::All),
             _ => None,
         }
     }
@@ -242,10 +285,15 @@ pub struct ToolSet {
     pub grep: bool,
     pub write: bool,
     pub edit: bool,
+    pub apply_patch: bool,
     pub bash: bool,
     pub subagent: bool,
+    pub swarm: bool,
+    pub board: bool,
     pub tasks: bool,
     pub ask_user: bool,
+    pub memory: bool,
+    pub git_read: bool,
     pub web_fetch: bool,
     pub web_search: bool,
     pub lsp: bool,
@@ -268,10 +316,15 @@ impl ToolSet {
             grep: false,
             write: false,
             edit: false,
+            apply_patch: false,
             bash: false,
             subagent: false,
+            swarm: false,
+            board: false,
             tasks: false,
             ask_user: false,
+            memory: false,
+            git_read: false,
             web_fetch: false,
             web_search: false,
             lsp: false,
@@ -289,10 +342,15 @@ impl ToolSet {
                 grep: true,
                 write: true,
                 edit: true,
+                apply_patch: false,
                 bash: true,
                 subagent: true,
+                swarm: false,
+                board: false,
                 tasks: true,
                 ask_user: true,
+                memory: false,
+                git_read: false,
                 web_fetch: false,
                 web_search: false,
                 lsp: true,
@@ -305,10 +363,15 @@ impl ToolSet {
                 grep: false,
                 write: true,
                 edit: true,
+                apply_patch: false,
                 bash: true,
                 subagent: false,
+                swarm: false,
+                board: false,
                 tasks: false,
                 ask_user: false,
+                memory: false,
+                git_read: false,
                 web_fetch: false,
                 web_search: false,
                 lsp: false,
@@ -321,10 +384,15 @@ impl ToolSet {
                 grep: false,
                 write: false,
                 edit: false,
+                apply_patch: false,
                 bash: true,
                 subagent: false,
+                swarm: false,
+                board: false,
                 tasks: false,
                 ask_user: false,
+                memory: false,
+                git_read: false,
                 web_fetch: false,
                 web_search: false,
                 lsp: false,
@@ -337,10 +405,15 @@ impl ToolSet {
                 grep: true,
                 write: false,
                 edit: false,
+                apply_patch: false,
                 bash: false,
                 subagent: true,
+                swarm: false,
+                board: false,
                 tasks: false,
                 ask_user: false,
+                memory: false,
+                git_read: true,
                 web_fetch: false,
                 web_search: false,
                 lsp: true,
@@ -348,6 +421,27 @@ impl ToolSet {
                 custom: false,
             },
             ToolPreset::ChatOnly => Self::empty(),
+            ToolPreset::All => Self {
+                read: true,
+                glob: true,
+                grep: true,
+                write: true,
+                edit: true,
+                apply_patch: true,
+                bash: true,
+                subagent: true,
+                swarm: true,
+                board: true,
+                tasks: true,
+                ask_user: true,
+                memory: true,
+                git_read: true,
+                web_fetch: true,
+                web_search: true,
+                lsp: true,
+                mcp: true,
+                custom: true,
+            },
         }
     }
 
@@ -358,10 +452,15 @@ impl ToolSet {
             ToolId::Grep => self.grep,
             ToolId::Write => self.write,
             ToolId::Edit => self.edit,
+            ToolId::ApplyPatch => self.apply_patch,
             ToolId::Bash => self.bash,
             ToolId::Subagent => self.subagent,
+            ToolId::Swarm => self.swarm,
+            ToolId::Board => self.board,
             ToolId::Tasks => self.tasks,
             ToolId::AskUser => self.ask_user,
+            ToolId::Memory => self.memory,
+            ToolId::GitRead => self.git_read,
             ToolId::WebFetch => self.web_fetch,
             ToolId::WebSearch => self.web_search,
             ToolId::Lsp => self.lsp,
@@ -377,10 +476,15 @@ impl ToolSet {
             ToolId::Grep => self.grep = enabled,
             ToolId::Write => self.write = enabled,
             ToolId::Edit => self.edit = enabled,
+            ToolId::ApplyPatch => self.apply_patch = enabled,
             ToolId::Bash => self.bash = enabled,
             ToolId::Subagent => self.subagent = enabled,
+            ToolId::Swarm => self.swarm = enabled,
+            ToolId::Board => self.board = enabled,
             ToolId::Tasks => self.tasks = enabled,
             ToolId::AskUser => self.ask_user = enabled,
+            ToolId::Memory => self.memory = enabled,
+            ToolId::GitRead => self.git_read = enabled,
             ToolId::WebFetch => self.web_fetch = enabled,
             ToolId::WebSearch => self.web_search = enabled,
             ToolId::Lsp => self.lsp = enabled,
@@ -403,9 +507,14 @@ impl ToolSet {
             && !self.grep
             && !self.write
             && !self.edit
+            && !self.apply_patch
             && !self.subagent
+            && !self.swarm
+            && !self.board
             && !self.tasks
             && !self.ask_user
+            && !self.memory
+            && !self.git_read
             && !self.web_fetch
             && !self.web_search
             && !self.lsp
@@ -420,10 +529,15 @@ impl ToolSet {
             && !self.grep
             && !self.write
             && !self.edit
+            && !self.apply_patch
             && !self.bash
             && !self.subagent
+            && !self.swarm
+            && !self.board
             && !self.tasks
             && !self.ask_user
+            && !self.memory
+            && !self.git_read
             && !self.web_fetch
             && !self.web_search
             && !self.lsp
@@ -433,12 +547,17 @@ impl ToolSet {
 
     /// Returns `true` when no file-mutating or shell-execution tools are enabled.
     pub const fn is_read_only(&self) -> bool {
-        !self.write && !self.edit && !self.bash
+        !self.write && !self.edit && !self.apply_patch && !self.bash
     }
 
-    /// Returns `true` when either `write` or `edit` is enabled.
+    /// Returns `true` when any file-editing tool (`write`, `edit`, or `apply_patch`) is enabled.
     pub const fn allows_edits(&self) -> bool {
-        self.write || self.edit
+        self.write || self.edit || self.apply_patch
+    }
+
+    /// Returns `true` when either `web_fetch` or `web_search` is enabled.
+    pub const fn has_web_tools(&self) -> bool {
+        self.web_fetch || self.web_search
     }
 
     /// Returns the matching built-in preset, or `None` when customized.
@@ -500,6 +619,11 @@ impl ToolSet {
         }
         let mut best_preset = ToolPreset::Default;
         let mut best_diff = usize::MAX;
+        let all = ToolSet::from_preset(ToolPreset::All);
+        assert_eq!(all.enabled_count(), ToolId::ALL.len());
+        assert!(all.has_web_tools() && all.apply_patch && all.swarm && all.board && all.memory && all.git_read);
+        assert_eq!(all.matching_preset(), Some(ToolPreset::All));
+
         for preset in ToolPreset::ALL {
             let base = Self::from_preset(preset);
             let diff = ToolId::ALL
@@ -632,9 +756,9 @@ impl ToolSetConfig {
     }
 
     /// Returns `true` when this config requests Minimal (bash-only) mode or enables network/external
-    /// tools (`web_fetch`, `web_search`, `mcp`, `custom`) beyond safe restrictive overrides.
+    /// tools (`web_fetch`, `web_search`, `mcp`, `custom`, `All`) beyond safe restrictive overrides.
     pub fn has_sensitive_project_settings(&self) -> bool {
-        if self.preset == Some(ToolPreset::Minimal) {
+        if matches!(self.preset, Some(ToolPreset::Minimal | ToolPreset::All)) {
             return true;
         }
         if self.enabled.iter().any(|name| {
@@ -687,6 +811,11 @@ mod tests {
         assert_eq!(chat.matching_preset(), Some(ToolPreset::ChatOnly));
         assert_eq!(ToolPreset::parse("none"), Some(ToolPreset::ChatOnly));
         assert_eq!(ToolPreset::parse("chat-only"), Some(ToolPreset::ChatOnly));
+
+        let all = ToolSet::from_preset(ToolPreset::All);
+        assert_eq!(all.enabled_count(), ToolId::ALL.len());
+        assert!(all.has_web_tools() && all.apply_patch && all.swarm && all.board && all.memory && all.git_read);
+        assert_eq!(all.matching_preset(), Some(ToolPreset::All));
 
         for preset in ToolPreset::ALL {
             let set = ToolSet::from_preset(preset);

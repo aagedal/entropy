@@ -652,6 +652,8 @@ fn default_subagent_handler_prefers_sequential_matches_runtime_profile() {
         max_duration_secs: None,
         lsp: None,
         capabilities: SubagentCapabilities::default(),
+        swarm_enabled: false,
+        board: None,
     };
     assert!(constrained_local.prefers_sequential());
     assert_eq!(constrained_local.max_concurrency(), 1);

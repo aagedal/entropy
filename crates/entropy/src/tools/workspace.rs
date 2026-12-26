@@ -179,6 +179,14 @@ impl FileReadTracker {
         self.dedup_window.store(window, Ordering::Relaxed);
     }
 
+    /// Removes any cached read state for `canonical_path` (e.g. after deleting or moving a file).
+    pub(crate) fn remove(&self, canonical_path: &Path) {
+        self.files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(canonical_path);
+    }
+
     /// Records the latest observed content fingerprint and invalidates cached read ranges for
     /// `canonical_path` (used after `edit` or empty-file reads).
     pub fn record(&self, canonical_path: &Path, bytes: &[u8]) {
@@ -948,6 +956,7 @@ impl Workspace {
             "grep" => ts.grep,
             "write" => self.edits && ts.write,
             "edit" => self.edits && ts.edit,
+            "apply_patch" => self.edits && ts.apply_patch,
             "bash" => self.runner.is_some() && ts.bash,
             "lsp" => self.lsp.is_some() && ts.lsp,
             _ => false,
@@ -1470,6 +1479,17 @@ impl Workspace {
                 ));
             }
         }
+        if self.edits && ts.apply_patch {
+            tools.push(tool(
+                "apply_patch",
+                "Apply a multi-file patch (`*** Begin Patch` with Add/Update/Delete File or unified diff) atomically.",
+                json!({
+                    "patch": { "type": "string", "description": "Patch text" },
+                    "dry_run": { "type": "boolean", "description": "Validate and preview without writing" }
+                }),
+                &["patch"],
+            ));
+        }
         if let Some(runner) = &self.runner
             && ts.bash
         {
@@ -1590,13 +1610,17 @@ impl Workspace {
             );
         }
         let ts = self.toolset.unwrap_or_default();
-        if matches!(name, "read" | "glob" | "grep" | "write" | "edit" | "bash" | "lsp")
+        if matches!(
+            name,
+            "read" | "glob" | "grep" | "write" | "edit" | "apply_patch" | "bash" | "lsp"
+        )
             && !match name {
                 "read" => ts.read,
                 "glob" => ts.glob,
                 "grep" => ts.grep,
                 "write" => ts.write,
                 "edit" => ts.edit,
+                "apply_patch" => ts.apply_patch,
                 "bash" => ts.bash,
                 "lsp" => ts.lsp,
                 _ => true,
@@ -1622,6 +1646,7 @@ impl Workspace {
             }
             "write" if self.edits && ts.write => self.write(&args).await,
             "edit" if self.edits && ts.edit => self.edit(&args).await,
+            "apply_patch" if self.edits && ts.apply_patch => self.apply_patch(&args).await,
             "bash" if self.runner.is_some() && ts.bash => {
                 self.bash_for_call(call_id, &args, cancel.clone(), on_output)
                     .await
@@ -3680,6 +3705,281 @@ impl Workspace {
             format!("Created {shown} ({final_lines} lines).")
         };
         Ok(msg)
+    }
+
+    async fn apply_patch(&self, args: &Value) -> Result<String, String> {
+        use super::apply_patch::{PatchOp, apply_hunks_to_text, parse_patch};
+
+        let raw_patch = args
+            .get("patch")
+            .and_then(Value::as_str)
+            .ok_or("Error: `apply_patch` requires a `patch` string.")?;
+        let dry_run = args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ops = parse_patch(raw_patch)?;
+
+        let resolver = Arc::clone(&self.resolver);
+        let ckpt = self.checkpoint.clone();
+        let tracker = Arc::clone(&self.read_tracker);
+        let outcome = tokio::task::spawn_blocking(move || {
+            enum PlannedOp {
+                Write {
+                    root: PathBuf,
+                    path: PathBuf,
+                    shown: String,
+                    before: Option<String>,
+                    after: String,
+                    is_new: bool,
+                },
+                Move {
+                    src_path: PathBuf,
+                    src_shown: String,
+                    dst_root: PathBuf,
+                    dst_path: PathBuf,
+                    dst_shown: String,
+                    before: String,
+                    after: String,
+                },
+                Delete {
+                    path: PathBuf,
+                    shown: String,
+                    before: String,
+                },
+            }
+
+            // Stage 1: Validate every path and compute all new file contents strictly in memory.
+            let mut planned: Vec<PlannedOp> = Vec::with_capacity(ops.len());
+            let mut virtual_files: HashMap<PathBuf, Option<String>> = HashMap::new();
+
+            for op in ops {
+                match op {
+                    PatchOp::Add { path, content } => {
+                        let (root, real, shown) = resolver.resolve_writable(&path)?;
+                        let exists = match virtual_files.get(&real) {
+                            Some(opt) => opt.is_some(),
+                            None => std::fs::symlink_metadata(&real).is_ok(),
+                        };
+                        if exists {
+                            return Err(format!(
+                                "Error: `*** Add File: {shown}` target already exists; use `*** Update File:` instead."
+                            ));
+                        }
+                        virtual_files.insert(real.clone(), Some(content.clone()));
+                        planned.push(PlannedOp::Write {
+                            root,
+                            path: real,
+                            shown,
+                            before: None,
+                            after: content,
+                            is_new: true,
+                        });
+                    }
+                    PatchOp::Delete { path } => {
+                        let (_root, real, shown) = resolver.resolve_writable(&path)?;
+                        let before = match virtual_files.get(&real) {
+                            Some(Some(s)) => s.clone(),
+                            Some(None) => {
+                                return Err(format!(
+                                    "Error: `*** Delete File: {shown}` file already deleted in patch."
+                                ));
+                            }
+                            None => crate::fs_util::read_bounded_utf8(
+                                &real,
+                                MAX_READ_FILE as usize,
+                                true,
+                            )
+                            .map_err(|e| format!("Error: cannot read `{shown}` for delete: {e}"))?,
+                        };
+                        virtual_files.insert(real.clone(), None);
+                        planned.push(PlannedOp::Delete {
+                            path: real,
+                            shown,
+                            before,
+                        });
+                    }
+                    PatchOp::Update {
+                        path,
+                        move_to,
+                        hunks,
+                    } => {
+                        let (src_root, src_real, src_shown) = resolver.resolve_writable(&path)?;
+                        let before = match virtual_files.get(&src_real) {
+                            Some(Some(s)) => s.clone(),
+                            Some(None) => {
+                                return Err(format!(
+                                    "Error: `*** Update File: {src_shown}` was deleted earlier in patch."
+                                ));
+                            }
+                            None => crate::fs_util::read_bounded_utf8(
+                                &src_real,
+                                MAX_READ_FILE as usize,
+                                true,
+                            )
+                            .map_err(|e| format!("Error: cannot read `{src_shown}`: {e}"))?,
+                        };
+                        let after = if hunks.is_empty() {
+                            before.clone()
+                        } else {
+                            apply_hunks_to_text(&src_shown, &before, &hunks)?
+                        };
+                        if let Some(dest) = move_to {
+                            let (dst_root, dst_real, dst_shown) = resolver.resolve_writable(&dest)?;
+                            virtual_files.insert(src_real.clone(), None);
+                            virtual_files.insert(dst_real.clone(), Some(after.clone()));
+                            planned.push(PlannedOp::Move {
+                                src_path: src_real,
+                                src_shown,
+                                dst_root,
+                                dst_path: dst_real,
+                                dst_shown,
+                                before,
+                                after,
+                            });
+                        } else {
+                            virtual_files.insert(src_real.clone(), Some(after.clone()));
+                            planned.push(PlannedOp::Write {
+                                root: src_root,
+                                path: src_real,
+                                shown: src_shown,
+                                before: Some(before),
+                                after,
+                                is_new: false,
+                            });
+                        }
+                    }
+                }
+            }
+
+            let mut summary_lines: Vec<String> = Vec::with_capacity(planned.len());
+            let mut diffs: Vec<String> = Vec::with_capacity(planned.len());
+            for p in &planned {
+                match p {
+                    PlannedOp::Write {
+                        shown,
+                        before,
+                        after,
+                        is_new,
+                        ..
+                    } => {
+                        let tag = if *is_new { "A" } else { "M" };
+                        summary_lines.push(format!("{tag} {shown}"));
+                        diffs.push(edit::unified_diff(
+                            shown,
+                            before.as_deref().unwrap_or(""),
+                            after,
+                            3,
+                            120,
+                        ));
+                    }
+                    PlannedOp::Move {
+                        src_shown,
+                        dst_shown,
+                        before,
+                        after,
+                        ..
+                    } => {
+                        summary_lines.push(format!("R {src_shown} -> {dst_shown}"));
+                        diffs.push(edit::unified_diff(dst_shown, before, after, 3, 120));
+                    }
+                    PlannedOp::Delete { shown, before, .. } => {
+                        summary_lines.push(format!("D {shown}"));
+                        diffs.push(edit::unified_diff(shown, before, "", 3, 120));
+                    }
+                }
+            }
+
+            if dry_run {
+                let mut preview = format!(
+                    "Dry run OK ({} file(s)):\n{}",
+                    summary_lines.len(),
+                    summary_lines.join("\n")
+                );
+                let combined_diff = diffs.join("\n");
+                if !combined_diff.trim().is_empty() {
+                    preview.push_str("\n\n");
+                    preview.push_str(&clip(&combined_diff, 4_000));
+                }
+                return Ok::<_, String>((preview, None));
+            }
+
+            // Stage 2: Commit all validated operations with checkpoints & read_tracker updates.
+            for p in planned {
+                match p {
+                    PlannedOp::Write {
+                        root,
+                        path,
+                        shown,
+                        after,
+                        is_new,
+                        ..
+                    } => {
+                        if let Some(c) = &ckpt {
+                            c.record_before_write(&path);
+                        }
+                        write_file_contained(&root, &path, after.as_bytes(), true)
+                            .map_err(|e| format!("Error writing `{shown}`: {e}"))?;
+                        if is_new {
+                            tracker.record_write(&path, after.as_bytes());
+                        } else {
+                            tracker.record(&path, after.as_bytes());
+                        }
+                    }
+                    PlannedOp::Move {
+                        src_path,
+                        src_shown,
+                        dst_root,
+                        dst_path,
+                        dst_shown,
+                        after,
+                        ..
+                    } => {
+                        if let Some(c) = &ckpt {
+                            c.record_before_write(&src_path);
+                            c.record_before_write(&dst_path);
+                        }
+                        write_file_contained(&dst_root, &dst_path, after.as_bytes(), true)
+                            .map_err(|e| format!("Error writing `{dst_shown}`: {e}"))?;
+                        if src_path != dst_path {
+                            std::fs::remove_file(&src_path).map_err(|e| {
+                                format!("Error removing moved source `{src_shown}`: {e}")
+                            })?;
+                            tracker.remove(&src_path);
+                        }
+                        tracker.record(&dst_path, after.as_bytes());
+                    }
+                    PlannedOp::Delete { path, shown, .. } => {
+                        if let Some(c) = &ckpt {
+                            c.record_before_write(&path);
+                        }
+                        std::fs::remove_file(&path)
+                            .map_err(|e| format!("Error deleting `{shown}`: {e}"))?;
+                        tracker.remove(&path);
+                    }
+                }
+            }
+
+            let msg = format!(
+                "Applied patch to {} file(s):\n{}",
+                summary_lines.len(),
+                summary_lines.join("\n")
+            );
+            let combined_diff = diffs.join("\n");
+            Ok((
+                msg,
+                (!combined_diff.trim().is_empty()).then_some(combined_diff),
+            ))
+        })
+        .await
+        .map_err(|e| format!("apply_patch task failed: {e}"))??;
+
+        let (msg, diff_opt) = outcome;
+        if let Some(diff) = diff_opt {
+            Ok(crate::attachments::encode_tool_with_display(&msg, &diff))
+        } else {
+            Ok(msg)
+        }
     }
 
     async fn edit(&self, args: &Value) -> Result<String, String> {

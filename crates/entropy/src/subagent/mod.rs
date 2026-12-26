@@ -856,6 +856,8 @@ async fn run_subagent_loop_with_capabilities_inner(
         lsp,
         caps,
         sessions,
+        None,
+        None,
     )
     .await;
     if let (Some(p), Some(u)) = (persistence, &usage) {
@@ -884,6 +886,70 @@ async fn run_subagent_loop_with_capabilities_inner(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn run_subagent_loop_with_swarm_inner(
+    project_name: &str,
+    parent_chat_id: &str,
+    folders: &[WorkspaceFolder],
+    endpoint: &ModelEndpoint,
+    model_label: &str,
+    req: &SubagentRequest,
+    parent_cancel: watch::Receiver<bool>,
+    subagent_cancel: watch::Receiver<bool>,
+    observer: Option<&dyn SubagentObserver>,
+    persistence: Option<&SubagentPersistence>,
+    sub_budget: SubagentBudget,
+    lsp: Option<Arc<LspManager>>,
+    caps: SubagentCapabilities,
+    sessions: Option<&SessionManager>,
+    board: Option<Arc<crate::tools::SwarmBoard>>,
+    steer_rx: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+) -> (String, Option<TokenUsage>) {
+    let started = Instant::now();
+    let (summary, usage) = run_subagent_loop_with_capabilities_body(
+        project_name,
+        parent_chat_id,
+        folders,
+        endpoint,
+        model_label,
+        req,
+        parent_cancel,
+        subagent_cancel,
+        observer,
+        persistence,
+        sub_budget,
+        lsp,
+        caps,
+        sessions,
+        board,
+        steer_rx,
+    )
+    .await;
+    if let (Some(p), Some(u)) = (persistence, &usage) {
+        let model = if endpoint.model.trim().is_empty() {
+            model_label.to_string()
+        } else {
+            endpoint.model.clone()
+        };
+        let _ = crate::usage_stats::UsageStore::for_chat_store(&p.store).record(
+            &crate::usage_stats::UsageDelta {
+                chat_id: format!("subagent:{}", req.id),
+                model,
+                endpoint_url: endpoint.completions_url.clone(),
+                turns: 1,
+                steps: 0,
+                tool_calls: 0,
+                prompt_tokens: u.prompt_tokens,
+                completion_tokens: u.completion_tokens,
+                cached_tokens: u.cached_tokens,
+                cache_write_tokens: u.cache_write_tokens,
+                llm_ms: started.elapsed().as_millis() as u64,
+            },
+        );
+    }
+    (summary, usage)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_subagent_loop_with_capabilities_body(
     project_name: &str,
     parent_chat_id: &str,
@@ -899,6 +965,8 @@ async fn run_subagent_loop_with_capabilities_body(
     lsp: Option<Arc<LspManager>>,
     caps: SubagentCapabilities,
     sessions: Option<&SessionManager>,
+    board: Option<Arc<crate::tools::SwarmBoard>>,
+    mut steer_rx: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
 ) -> (String, Option<TokenUsage>) {
     if *parent_cancel.borrow() {
         return (NOT_RUN.to_string(), None);
@@ -1407,7 +1475,14 @@ async fn run_subagent_loop_with_capabilities_body(
                 system_text.push_str(&extra_sections);
             }
         }
+        let board_provider = board.map(|b| {
+            crate::tools::BoardToolProvider::new(b, parent_chat_id, req.role.clone())
+        });
         let mut tools = workspace.definitions();
+        if let Some(ref bp) = board_provider {
+            use crate::tools::ToolProvider as _;
+            tools.extend(bp.definitions());
+        }
         let allow_nested_subagent = caps.effective_max_depth() >= 2;
         if allow_nested_subagent {
             tools.push(json!({
@@ -1475,6 +1550,29 @@ async fn run_subagent_loop_with_capabilities_body(
             }
             if *subagent_cancel.borrow() {
                 return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
+            }
+            if let Some(rx) = steer_rx.as_mut() {
+                let mut steers = Vec::new();
+                while let Ok(msg) = rx.try_recv() {
+                    let trimmed = msg.trim();
+                    if !trimmed.is_empty() {
+                        steers.push(trimmed.to_string());
+                    }
+                }
+                if !steers.is_empty() {
+                    let combined = format!("[Coordinator steer]\n{}", steers.join("\n"));
+                    let steer_msg = json!({ "role": "user", "content": combined });
+                    messages.push(steer_msg.clone());
+                    save_child_message(
+                        persistence,
+                        &mut child_chat,
+                        steer_msg,
+                        "running",
+                        None,
+                        started_at,
+                    )
+                    .await;
+                }
             }
             let mut active = context::active_messages_for_wire_slice(&messages, wire);
             let (prune_report, mut step_est_prompt) = context::apply_pruning_epoch_with_observed(
@@ -2473,6 +2571,14 @@ async fn run_subagent_loop_with_capabilities_body(
                                 }
                             }
                         }
+                    } else if sub_call.name == "board"
+                        && let Some(ref bp) = board_provider
+                    {
+                        use crate::tools::ToolProvider as _;
+                        let out = bp
+                            .run(&sub_call.name, &sub_call.arguments, tool_cancel_rx.clone(), None)
+                            .await;
+                        (true, out)
                     } else {
                         match prepare_subagent_tool_args(
                             sub_call,
@@ -3488,6 +3594,11 @@ pub struct DefaultSubagentHandler {
     pub lsp: Option<Arc<LspManager>>,
     /// Optional shell / worktree capabilities for `verify` and `worktree` sub-agent modes.
     pub capabilities: SubagentCapabilities,
+    /// When `true`, extends the `subagent` tool schema and runtime with async swarm controls
+    /// (`background`, `action: status|wait|steer|cancel`, `id`, `timeout`, `dry_run`).
+    pub swarm_enabled: bool,
+    /// Optional shared session coordination board exposed inside child sub-agents as `board`.
+    pub board: Option<Arc<crate::tools::SwarmBoard>>,
 }
 
 impl SubagentHandler for DefaultSubagentHandler {
@@ -3515,14 +3626,46 @@ impl SubagentHandler for DefaultSubagentHandler {
                 "apply_patch".into(),
                 json!({ "type": "string", "description": "Patch path" }),
             );
+            if self.swarm_enabled {
+                props.insert(
+                    "dry_run".into(),
+                    json!({ "type": "boolean", "description": "Check apply_patch only" }),
+                );
+            }
         }
-        let desc = match (self.capabilities.allow_worktree, self.capabilities.runner.is_some(), self.persistence.is_some()) {
-            (true, _, true) => "Delegate to an isolated sub-agent, resume, or apply a worktree patch.",
-            (true, _, false) => "Delegate to an isolated sub-agent, or apply a worktree patch.",
-            (false, true, true) => "Delegate read-only/verify task to an isolated sub-agent, or resume.",
-            (false, true, false) => "Delegate read-only/verify task to an isolated sub-agent.",
-            (false, false, true) => "Delegate read-only task to an isolated sub-agent, or resume.",
-            (false, false, false) => "Delegate read-only task to an isolated sub-agent.",
+        if self.swarm_enabled {
+            props.insert(
+                "background".into(),
+                json!({ "type": "boolean", "description": "Run async; return agent id" }),
+            );
+            props.insert(
+                "action".into(),
+                json!({ "type": "string", "enum": ["status", "wait", "steer", "cancel"] }),
+            );
+            props.insert(
+                "id".into(),
+                json!({ "type": "string", "description": "Agent id, or any/all for wait" }),
+            );
+            props.insert(
+                "timeout".into(),
+                json!({ "type": "integer", "description": "Wait timeout secs (default 60)" }),
+            );
+        }
+        let desc = if self.swarm_enabled {
+            "Delegate to an isolated sub-agent (sync or background), status/wait/steer/cancel workers, resume, or check/apply worktree patches."
+        } else {
+            match (
+                self.capabilities.allow_worktree,
+                self.capabilities.runner.is_some(),
+                self.persistence.is_some(),
+            ) {
+                (true, _, true) => "Delegate to an isolated sub-agent, resume, or apply a worktree patch.",
+                (true, _, false) => "Delegate to an isolated sub-agent, or apply a worktree patch.",
+                (false, true, true) => "Delegate read-only/verify task to an isolated sub-agent, or resume.",
+                (false, true, false) => "Delegate read-only/verify task to an isolated sub-agent.",
+                (false, false, true) => "Delegate read-only task to an isolated sub-agent, or resume.",
+                (false, false, false) => "Delegate read-only task to an isolated sub-agent.",
+            }
         };
         json!({
             "type": "function",
@@ -3553,10 +3696,152 @@ impl SubagentHandler for DefaultSubagentHandler {
         cancel: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
         Box::pin(async move {
-            let req = match SubagentRequest::from_call(&call) {
+            let parsed_obj = crate::wire::parse_tool_args_object(&call.arguments);
+            let action = parsed_obj
+                .as_ref()
+                .and_then(|v| v.get("action").and_then(Value::as_str))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+
+            // Swarm lifecycle control actions: status | wait | steer | cancel
+            if let Some(act) = action {
+                if !self.swarm_enabled {
+                    return "Error: async swarm controls (`action`) require the `swarm` tool to be enabled in `/tools`.".into();
+                }
+                let Some(sessions) = &self.sessions else {
+                    return "Error: background sub-agent management is unavailable in this session."
+                        .into();
+                };
+                let bg = sessions.background_subagents();
+                let target_id = parsed_obj
+                    .as_ref()
+                    .and_then(|v| v.get("id").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                return match act.as_str() {
+                    "status" => bg.status_report(&chat_id, target_id),
+                    "wait" => {
+                        let secs = parsed_obj
+                            .as_ref()
+                            .and_then(|v| v.get("timeout").and_then(Value::as_u64))
+                            .unwrap_or(60)
+                            .clamp(1, 600);
+                        bg.wait(&chat_id, target_id, Duration::from_secs(secs), cancel)
+                            .await
+                    }
+                    "steer" => {
+                        let Some(id) = target_id else {
+                            return "Error: `subagent(action=\"steer\")` requires `id`.".into();
+                        };
+                        let msg = parsed_obj
+                            .as_ref()
+                            .and_then(|v| v.get("prompt").and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let Some(msg) = msg else {
+                            return "Error: `subagent(action=\"steer\")` requires `prompt` (steering message).".into();
+                        };
+                        match bg.steer(&chat_id, id, msg) {
+                            Ok(ok) | Err(ok) => ok,
+                        }
+                    }
+                    "cancel" => {
+                        let Some(id) = target_id else {
+                            return "Error: `subagent(action=\"cancel\")` requires `id`.".into();
+                        };
+                        match bg.cancel(&chat_id, id) {
+                            Ok(ok) | Err(ok) => ok,
+                        }
+                    }
+                    other => format!(
+                        "Error: unsupported `subagent` action `{other}` (use status, wait, steer, or cancel)."
+                    ),
+                };
+            }
+
+            let is_background = parsed_obj
+                .as_ref()
+                .and_then(|v| v.get("background").and_then(Value::as_bool))
+                .unwrap_or(false);
+            let mut req = match SubagentRequest::from_call(&call) {
                 Ok(req) => req,
                 Err(msg) => return msg,
             };
+
+            let profile = crate::profile::RuntimeProfile::detect(&self.endpoint);
+            let mut sub_budget = SubagentBudget::for_profile(&profile, req.mode).with_overrides(
+                self.max_steps,
+                self.max_tokens,
+                self.max_duration_secs,
+            );
+            if let Some(req_steps) = req.max_steps {
+                let ceiling = self
+                    .max_steps
+                    .unwrap_or(profile.subagent_max_steps_ceiling)
+                    .max(1);
+                sub_budget.max_steps = req_steps.clamp(1, ceiling);
+            }
+
+            if is_background {
+                if !self.swarm_enabled {
+                    return "Error: `subagent(background: true)` requires the `swarm` tool to be enabled in `/tools`.".into();
+                }
+                let Some(sessions) = self.sessions.clone() else {
+                    return "Error: background sub-agents require an active session manager.".into();
+                };
+                let bg = sessions.background_subagents();
+                let (bg_id, steer_rx, own_cancel) =
+                    bg.register(&chat_id, &req.role, req.mode.label());
+                req.id = bg_id.clone();
+
+                let project_name = self.project_name.clone();
+                let folders = self.folders.clone();
+                let endpoint = self.endpoint.clone();
+                let observer = self.observer.clone();
+                let persistence = self.persistence.clone();
+                let lsp = self.lsp.clone();
+                let capabilities = self.capabilities.clone();
+                let board = self.board.clone();
+                let spawn_chat_id = chat_id.clone();
+                let spawn_id = bg_id.clone();
+                let bg_for_task = Arc::clone(&bg);
+                let sessions_for_task = Arc::clone(&sessions);
+                let (_never_tx, parent_rx) = watch::channel(false);
+
+                let role_label = req.role.clone();
+                let mode_label = req.mode.label();
+                let spawn_req = req;
+                tokio::spawn(async move {
+                    let _keep_tx = _never_tx;
+                    let (summary, _) = Box::pin(run_subagent_loop_with_swarm_inner(
+                        &project_name,
+                        &spawn_chat_id,
+                        &folders,
+                        &endpoint,
+                        &endpoint.model,
+                        &spawn_req,
+                        parent_rx,
+                        own_cancel.clone(),
+                        observer.as_deref(),
+                        persistence.as_ref(),
+                        sub_budget,
+                        lsp,
+                        capabilities,
+                        Some(sessions_for_task.as_ref()),
+                        board,
+                        Some(steer_rx),
+                    ))
+                    .await;
+                    let was_cancelled = *own_cancel.borrow();
+                    bg_for_task.finish(&spawn_chat_id, &spawn_id, summary, was_cancelled);
+                });
+
+                return format!(
+                    "Started background sub-agent `{bg_id}` (role={role_label}, mode={mode_label}). Use `subagent(action=\"status\"|\"wait\"|\"steer\"|\"cancel\", id=\"{bg_id}\")`."
+                );
+            }
+
             struct CancelCleanupGuard {
                 sessions: Option<Arc<SessionManager>>,
                 chat_id: String,
@@ -3590,20 +3875,7 @@ impl SubagentHandler for DefaultSubagentHandler {
                 chat_id: chat_id.clone(),
                 id: req.id.clone(),
             };
-            let profile = crate::profile::RuntimeProfile::detect(&self.endpoint);
-            let mut sub_budget = SubagentBudget::for_profile(&profile, req.mode).with_overrides(
-                self.max_steps,
-                self.max_tokens,
-                self.max_duration_secs,
-            );
-            if let Some(req_steps) = req.max_steps {
-                let ceiling = self
-                    .max_steps
-                    .unwrap_or(profile.subagent_max_steps_ceiling)
-                    .max(1);
-                sub_budget.max_steps = req_steps.clamp(1, ceiling);
-            }
-            Box::pin(run_subagent_loop_with_capabilities_inner(
+            Box::pin(run_subagent_loop_with_swarm_inner(
                 &self.project_name,
                 &chat_id,
                 &self.folders,
@@ -3618,6 +3890,8 @@ impl SubagentHandler for DefaultSubagentHandler {
                 self.lsp.clone(),
                 self.capabilities.clone(),
                 self.sessions.as_deref(),
+                self.board.clone(),
+                None,
             ))
             .await
             .0
