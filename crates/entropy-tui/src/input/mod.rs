@@ -7,6 +7,8 @@ mod vim_copy;
 
 #[cfg(test)]
 pub(crate) use actions::parse_mcp_prompt_cli_args;
+#[cfg(test)]
+pub(crate) use mouse::handle_overlay_mouse_scroll;
 pub(crate) use actions::{dispatch_action, parse_review_overrides, start_compact_task};
 pub(crate) use mouse::handle_mouse_event;
 pub(crate) use overlay_keys::handle_overlay_paste;
@@ -192,6 +194,7 @@ pub(crate) fn handle_key_event(
             }
             state.overlay_scroll = 0;
             state.confirm_delete_session = None;
+            state.pending_minimal_save = None;
             state.screen_selection = None;
             state.last_ctrl_c_at = None;
             return LoopEffect::None;
