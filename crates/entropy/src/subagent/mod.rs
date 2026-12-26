@@ -840,8 +840,7 @@ async fn run_subagent_loop_with_capabilities_inner(
     caps: SubagentCapabilities,
     sessions: Option<&SessionManager>,
 ) -> (String, Option<TokenUsage>) {
-    let started = Instant::now();
-    let (summary, usage) = run_subagent_loop_with_capabilities_body(
+    run_subagent_loop_with_capabilities_body(
         project_name,
         parent_chat_id,
         folders,
@@ -859,30 +858,7 @@ async fn run_subagent_loop_with_capabilities_inner(
         None,
         None,
     )
-    .await;
-    if let (Some(p), Some(u)) = (persistence, &usage) {
-        let model = if endpoint.model.trim().is_empty() {
-            model_label.to_string()
-        } else {
-            endpoint.model.clone()
-        };
-        let _ = crate::usage_stats::UsageStore::for_chat_store(&p.store).record(
-            &crate::usage_stats::UsageDelta {
-                chat_id: parent_chat_id.to_string(),
-                model,
-                endpoint_url: endpoint.completions_url.clone(),
-                turns: 1,
-                steps: 1,
-                tool_calls: 0,
-                prompt_tokens: u.prompt_tokens,
-                completion_tokens: u.completion_tokens,
-                cached_tokens: u.cached_tokens,
-                cache_write_tokens: u.cache_write_tokens,
-                llm_ms: started.elapsed().as_millis() as u64,
-            },
-        );
-    }
-    (summary, usage)
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -904,8 +880,7 @@ async fn run_subagent_loop_with_swarm_inner(
     board: Option<Arc<crate::tools::SwarmBoard>>,
     steer_rx: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
 ) -> (String, Option<TokenUsage>) {
-    let started = Instant::now();
-    let (summary, usage) = run_subagent_loop_with_capabilities_body(
+    run_subagent_loop_with_capabilities_body(
         project_name,
         parent_chat_id,
         folders,
@@ -923,30 +898,7 @@ async fn run_subagent_loop_with_swarm_inner(
         board,
         steer_rx,
     )
-    .await;
-    if let (Some(p), Some(u)) = (persistence, &usage) {
-        let model = if endpoint.model.trim().is_empty() {
-            model_label.to_string()
-        } else {
-            endpoint.model.clone()
-        };
-        let _ = crate::usage_stats::UsageStore::for_chat_store(&p.store).record(
-            &crate::usage_stats::UsageDelta {
-                chat_id: format!("subagent:{}", req.id),
-                model,
-                endpoint_url: endpoint.completions_url.clone(),
-                turns: 1,
-                steps: 0,
-                tool_calls: 0,
-                prompt_tokens: u.prompt_tokens,
-                completion_tokens: u.completion_tokens,
-                cached_tokens: u.cached_tokens,
-                cache_write_tokens: u.cache_write_tokens,
-                llm_ms: started.elapsed().as_millis() as u64,
-            },
-        );
-    }
-    (summary, usage)
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1397,6 +1349,13 @@ async fn run_subagent_loop_with_capabilities_body(
     // lifetime tokens across resumes.
     let mut run_usage = TokenUsage::default();
     let mut has_run_usage = false;
+    // Track this sub-agent's own non-nested LLM usage, step count, and LLM stream duration so
+    // `UsageStore` never double-counts nested children, never inflates `sessions` via synthetic
+    // `subagent:<id>` keys, and reports accurate `tok/s` rather than wall-clock tool time.
+    let mut own_usage = TokenUsage::default();
+    let mut has_own_usage = false;
+    let mut own_steps: u64 = 0;
+    let mut own_llm_ms: u64 = 0;
     let mut est_cumulative_tokens: u64 = 0;
     let inline_cap = subagent_inline_output_cap(endpoint.context_window);
     let mut saved_patch_path: Option<std::path::PathBuf> = None;
@@ -1614,6 +1573,7 @@ async fn run_subagent_loop_with_capabilities_body(
                             pruned_epochs,
                         });
                     }
+                    let llm_started = Instant::now();
                     let step_res = tokio::select! {
                         biased;
                         _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
@@ -1633,6 +1593,7 @@ async fn run_subagent_loop_with_capabilities_body(
                             observer,
                         ) => r,
                     };
+                    own_llm_ms = own_llm_ms.saturating_add(llm_started.elapsed().as_millis() as u64);
                     match step_res {
                         Ok(r) => break Some(r),
                         Err(err)
@@ -1665,6 +1626,17 @@ async fn run_subagent_loop_with_capabilities_body(
                 &mut has_run_usage,
                 observer,
             );
+            own_steps = own_steps.saturating_add(1);
+            if let Some(u) = reply.usage {
+                has_own_usage = true;
+                own_usage.prompt_tokens = own_usage.prompt_tokens.saturating_add(u.prompt_tokens);
+                own_usage.completion_tokens =
+                    own_usage.completion_tokens.saturating_add(u.completion_tokens);
+                own_usage.total_tokens = own_usage.total_tokens.saturating_add(u.total_tokens);
+                own_usage.cached_tokens = own_usage.cached_tokens.saturating_add(u.cached_tokens);
+                own_usage.cache_write_tokens =
+                    own_usage.cache_write_tokens.saturating_add(u.cache_write_tokens);
+            }
             if let Some(u) = reply.usage {
                 let ctx_used = u
                     .prompt_tokens
@@ -2830,6 +2802,7 @@ async fn run_subagent_loop_with_capabilities_body(
                         pruned_epochs,
                     });
                 }
+                let synth_started = Instant::now();
                 let synth_res = tokio::select! {
                     biased;
                     _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
@@ -2855,6 +2828,7 @@ async fn run_subagent_loop_with_capabilities_body(
                         observer,
                     ) => r,
                 };
+                own_llm_ms = own_llm_ms.saturating_add(synth_started.elapsed().as_millis() as u64);
                 match synth_res {
                     Ok(r) => {
                         if r.content.trim().is_empty()
@@ -2874,6 +2848,21 @@ async fn run_subagent_loop_with_capabilities_body(
                                 &mut has_run_usage,
                                 observer,
                             );
+                            own_steps = own_steps.saturating_add(1);
+                            if let Some(u) = r.usage {
+                                has_own_usage = true;
+                                own_usage.prompt_tokens =
+                                    own_usage.prompt_tokens.saturating_add(u.prompt_tokens);
+                                own_usage.completion_tokens =
+                                    own_usage.completion_tokens.saturating_add(u.completion_tokens);
+                                own_usage.total_tokens =
+                                    own_usage.total_tokens.saturating_add(u.total_tokens);
+                                own_usage.cached_tokens =
+                                    own_usage.cached_tokens.saturating_add(u.cached_tokens);
+                                own_usage.cache_write_tokens = own_usage
+                                    .cache_write_tokens
+                                    .saturating_add(u.cache_write_tokens);
+                            }
                             no_tools_fallback_used = true;
                             if matches!(
                                 wire,
@@ -2921,6 +2910,18 @@ async fn run_subagent_loop_with_capabilities_body(
             &mut has_run_usage,
             observer,
         );
+        own_steps = own_steps.saturating_add(1);
+        if let Some(u) = synth_reply.usage {
+            has_own_usage = true;
+            own_usage.prompt_tokens = own_usage.prompt_tokens.saturating_add(u.prompt_tokens);
+            own_usage.completion_tokens =
+                own_usage.completion_tokens.saturating_add(u.completion_tokens);
+            own_usage.total_tokens = own_usage.total_tokens.saturating_add(u.total_tokens);
+            own_usage.cached_tokens = own_usage.cached_tokens.saturating_add(u.cached_tokens);
+            own_usage.cache_write_tokens = own_usage
+                .cache_write_tokens
+                .saturating_add(u.cache_write_tokens);
+        }
         if let Some(u) = synth_reply.usage {
             let ctx_used = u
                 .prompt_tokens
@@ -3026,6 +3027,31 @@ async fn run_subagent_loop_with_capabilities_body(
     let final_usage = has_run_usage.then_some(run_usage);
     let persisted_usage =
         combine_persisted_usage(prior_usage, has_prior_usage, run_usage, has_run_usage);
+
+    if let Some(p) = persistence
+        && has_own_usage
+    {
+        let model = if endpoint.model.trim().is_empty() {
+            model_label.to_string()
+        } else {
+            endpoint.model.clone()
+        };
+        let _ = crate::usage_stats::UsageStore::for_chat_store(&p.store)
+            .record_async(crate::usage_stats::UsageDelta {
+                chat_id: parent_chat_id.to_string(),
+                model,
+                endpoint_url: endpoint.completions_url.clone(),
+                turns: 1,
+                steps: own_steps,
+                tool_calls: 0,
+                prompt_tokens: own_usage.prompt_tokens,
+                completion_tokens: own_usage.completion_tokens,
+                cached_tokens: own_usage.cached_tokens,
+                cache_write_tokens: own_usage.cache_write_tokens,
+                llm_ms: own_llm_ms,
+            })
+            .await;
+    }
 
     match outcome {
         Ok(SubagentOutcome::Completed(mut text)) => {
