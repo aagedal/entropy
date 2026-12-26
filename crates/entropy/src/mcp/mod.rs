@@ -2994,6 +2994,9 @@ pub struct McpManager {
     /// Replaces any stale startup-cached entries for those servers and keeps `live_statuses()`,
     /// `tool_count()`, `definitions()`, `handles()`, and resource/prompt lookups accurate.
     recovered_servers: std::sync::RwLock<HashMap<String, RecoveredServerData>>,
+    /// Per-server disabled tool names (remote or qualified), initialized from
+    /// `McpServerConfig::disabled_tools` and updatable live from the TUI without reconnecting.
+    disabled_tools: std::sync::RwLock<HashMap<String, HashSet<String>>>,
     /// Timestamp of the last automatic turn-start HTTP recovery attempt (cooldown gate).
     last_http_retry: std::sync::Mutex<Option<Instant>>,
     resources: Vec<McpResourceInfo>,
@@ -3293,6 +3296,17 @@ impl McpManager {
         let mut statuses = Vec::with_capacity(results.len());
         let mut cache_dirty = false;
 
+        let disabled_tools: HashMap<String, HashSet<String>> = server_configs
+            .iter()
+            .filter(|(_, cfg)| !cfg.disabled_tools.is_empty())
+            .map(|(name, cfg)| {
+                (
+                    name.clone(),
+                    cfg.disabled_tools.iter().cloned().collect::<HashSet<String>>(),
+                )
+            })
+            .collect();
+
         let mut used_tool_names: HashSet<String> = HashSet::new();
         for (name, remote_url, client_opt, mut server_tools, server_resources, server_prompts, mut status) in
             results
@@ -3327,6 +3341,7 @@ impl McpManager {
             }
             status.tools = server_tools
                 .iter()
+                .filter(|t| !Self::is_tool_disabled_in(&disabled_tools, t))
                 .map(|t| t.qualified_name.clone())
                 .collect();
             tools.extend(server_tools);
@@ -3351,6 +3366,7 @@ impl McpManager {
             cache_path: cache_path.map(Path::to_path_buf),
             tools,
             recovered_servers: std::sync::RwLock::new(HashMap::new()),
+            disabled_tools: std::sync::RwLock::new(disabled_tools),
             last_http_retry: std::sync::Mutex::new(None),
             resources,
             prompts,
@@ -3424,30 +3440,107 @@ impl McpManager {
         &self.statuses
     }
 
+    fn is_tool_disabled_in(
+        disabled: &HashMap<String, HashSet<String>>,
+        info: &McpToolInfo,
+    ) -> bool {
+        disabled.get(&info.server).is_some_and(|set| {
+            set.contains(&info.remote_name) || set.contains(&info.qualified_name)
+        })
+    }
+
+    /// Returns `true` when `info` is not disabled by per-server `disabled_tools`.
+    pub fn is_tool_enabled(&self, info: &McpToolInfo) -> bool {
+        let disabled = self
+            .disabled_tools
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        !Self::is_tool_disabled_in(&disabled, info)
+    }
+
+    /// Updates the live per-server disabled tool sets immediately without reconnecting servers.
+    pub fn set_disabled_tools(&self, next: HashMap<String, HashSet<String>>) {
+        let mut guard = self
+            .disabled_tools
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = next;
+    }
+
+    /// Constructs an offline [`McpManager`] populated with a static catalog snapshot (for tests).
+    #[doc(hidden)]
+    pub fn from_static_catalog(
+        server_configs: HashMap<String, McpServerConfig>,
+        tools: Vec<McpToolInfo>,
+        resources: Vec<McpResourceInfo>,
+        prompts: Vec<McpPromptInfo>,
+        statuses: Vec<McpServerStatus>,
+    ) -> Self {
+        let disabled_tools: HashMap<String, HashSet<String>> = server_configs
+            .iter()
+            .filter(|(_, cfg)| !cfg.disabled_tools.is_empty())
+            .map(|(name, cfg)| {
+                (
+                    name.clone(),
+                    cfg.disabled_tools.iter().cloned().collect::<HashSet<String>>(),
+                )
+            })
+            .collect();
+        Self {
+            clients: RwLock::new(HashMap::new()),
+            connect_locks: Mutex::new(HashMap::new()),
+            http_pool: None,
+            server_configs,
+            cwd: PathBuf::from("."),
+            extra_stripped_env: Arc::from(Vec::<String>::new()),
+            cache_path: None,
+            tools,
+            recovered_servers: std::sync::RwLock::new(HashMap::new()),
+            disabled_tools: std::sync::RwLock::new(disabled_tools),
+            last_http_retry: std::sync::Mutex::new(None),
+            resources,
+            prompts,
+            statuses,
+        }
+    }
+
     /// Returns server statuses updated with any remote HTTP MCP servers that recovered via
-    /// mid-session retries (`retry_failed_http_servers`).
+    /// mid-session retries (`retry_failed_http_servers`), reflecting currently enabled tool lists.
     pub fn live_statuses(&self) -> Vec<McpServerStatus> {
         let recovered = self
             .recovered_servers
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        if recovered.is_empty() {
-            return self.statuses.clone();
-        }
+        let disabled = self
+            .disabled_tools
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         self.statuses
             .iter()
             .map(|status| {
+                let mut updated = status.clone();
                 if let Some(rec) = recovered.get(&status.name) {
-                    let mut updated = status.clone();
                     updated.connected = true;
                     updated.error = None;
-                    updated.tools = rec.tools.iter().map(|t| t.qualified_name.clone()).collect();
+                    updated.tools = rec
+                        .tools
+                        .iter()
+                        .filter(|t| !Self::is_tool_disabled_in(&disabled, t))
+                        .map(|t| t.qualified_name.clone())
+                        .collect();
                     updated.resources = rec.resources.len();
                     updated.prompts = rec.prompts.len();
-                    updated
-                } else {
-                    status.clone()
+                } else if self.tools.iter().any(|t| t.server == status.name) {
+                    updated.tools = self
+                        .tools
+                        .iter()
+                        .filter(|t| {
+                            t.server == status.name && !Self::is_tool_disabled_in(&disabled, t)
+                        })
+                        .map(|t| t.qualified_name.clone())
+                        .collect();
                 }
+                updated
             })
             .collect()
     }
@@ -3456,14 +3549,19 @@ impl McpManager {
         &self.tools
     }
 
-    /// Returns the live tool catalog including any HTTP servers that recovered mid-session.
+    /// Returns ALL discovered tools across connected and recovered servers, including tools
+    /// currently disabled via `disabled_tools` (used by the `/mcp` management overlay).
+    pub fn all_live_tools(&self) -> Vec<McpToolInfo> {
+        self.merged_all_tools()
+    }
+
+    /// Returns the live **enabled** tool catalog including any HTTP servers that recovered mid-session.
     pub fn live_tools(&self) -> Vec<McpToolInfo> {
         self.merged_tools()
     }
 
-    /// Returns the merged live tool catalog: startup tools for non-recovered servers plus fresh
-    /// recovered tools for any HTTP server that reconnected after startup.
-    fn merged_tools(&self) -> Vec<McpToolInfo> {
+    /// Returns all discovered tools (enabled and disabled) across startup and recovered servers.
+    fn merged_all_tools(&self) -> Vec<McpToolInfo> {
         let recovered = self
             .recovered_servers
             .read()
@@ -3485,20 +3583,51 @@ impl McpManager {
         out
     }
 
+    /// Returns the merged live **enabled** tool catalog: startup tools for non-recovered servers
+    /// plus fresh recovered tools for any HTTP server that reconnected after startup, excluding
+    /// any tools disabled via `disabled_tools`.
+    fn merged_tools(&self) -> Vec<McpToolInfo> {
+        let all = self.merged_all_tools();
+        let disabled = self
+            .disabled_tools
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if disabled.is_empty() {
+            return all;
+        }
+        all.into_iter()
+            .filter(|t| !Self::is_tool_disabled_in(&disabled, t))
+            .collect()
+    }
+
     pub fn tool_count(&self) -> usize {
         let recovered = self
             .recovered_servers
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        if recovered.is_empty() {
+        let disabled = self
+            .disabled_tools
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if recovered.is_empty() && disabled.is_empty() {
             return self.tools.len();
         }
         let base_count = self
             .tools
             .iter()
-            .filter(|t| !recovered.contains_key(&t.server))
+            .filter(|t| {
+                !recovered.contains_key(&t.server) && !Self::is_tool_disabled_in(&disabled, t)
+            })
             .count();
-        let rec_count: usize = recovered.values().map(|r| r.tools.len()).sum();
+        let rec_count: usize = recovered
+            .values()
+            .map(|r| {
+                r.tools
+                    .iter()
+                    .filter(|t| !Self::is_tool_disabled_in(&disabled, t))
+                    .count()
+            })
+            .sum();
         base_count + rec_count
     }
 
@@ -3789,7 +3918,7 @@ impl McpManager {
 
     /// Returns true when MCP tools are exposed lazily via `mcp_discover` + `mcp_call`.
     pub fn is_lazy(&self) -> bool {
-        self.tools.len() > LAZY_MCP_THRESHOLD || self.has_failed_http_servers()
+        self.tool_count() > LAZY_MCP_THRESHOLD || self.has_failed_http_servers()
     }
 
     #[cfg(test)]
@@ -4130,14 +4259,6 @@ impl McpManager {
         if req.is_empty() {
             return None;
         }
-        let has_recovered = !self
-            .recovered_servers
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty();
-        if !has_recovered {
-            return resolve_tool_in_slice(&self.tools, req);
-        }
         let merged = self.merged_tools();
         resolve_tool_in_slice(&merged, req)
     }
@@ -4150,36 +4271,29 @@ impl McpManager {
         if req.is_empty() {
             return None;
         }
-        let has_recovered = !self
-            .recovered_servers
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty();
-        if !has_recovered {
-            if let Some(t) = self
-                .tools
-                .iter()
-                .find(|t| t.qualified_name.eq_ignore_ascii_case(req))
-            {
-                return Some(t.clone());
-            }
-        } else {
-            let merged = self.merged_tools();
-            if let Some(t) = merged
-                .iter()
-                .find(|t| t.qualified_name.eq_ignore_ascii_case(req))
-            {
-                return Some(t.clone());
-            }
-            if req.contains("__") || req.contains(':') || req.contains('/') {
-                return resolve_tool_in_slice(&merged, req);
-            }
-            return None;
+        let merged = self.merged_tools();
+        if let Some(t) = merged
+            .iter()
+            .find(|t| t.qualified_name.eq_ignore_ascii_case(req))
+        {
+            return Some(t.clone());
         }
         if req.contains("__") || req.contains(':') || req.contains('/') {
-            return self.resolve_tool(req);
+            return resolve_tool_in_slice(&merged, req);
         }
         None
+    }
+
+    fn is_disabled_tool_name(&self, requested: &str) -> bool {
+        let req = requested.trim();
+        if req.is_empty() {
+            return false;
+        }
+        let all = self.merged_all_tools();
+        if let Some(found) = resolve_tool_in_slice(&all, req) {
+            return !self.is_tool_enabled(&found);
+        }
+        false
     }
 }
 
@@ -4270,7 +4384,7 @@ impl ToolProvider for McpManager {
                 }),
             ]
         } else {
-            self.tools
+            self.merged_tools()
                 .iter()
                 .map(|t| {
                     let description = crate::tools::clip_inline(
@@ -4559,6 +4673,11 @@ impl ToolProvider for McpManager {
 
             let resolved = self.resolve_tool(&target_name);
             let Some(info) = resolved else {
+                if self.is_disabled_tool_name(&target_name) {
+                    return format!(
+                        "Error: MCP tool `{target_name}` is disabled by configuration."
+                    );
+                }
                 // One-shot retry for transiently offline HTTP MCP servers before failing.
                 let cancelled = tokio::select! {
                     biased;
@@ -4595,6 +4714,11 @@ impl ToolProvider for McpManager {
                             Err(e) => format!("Error: {e:#}"),
                         },
                     };
+                }
+                if self.is_disabled_tool_name(&target_name) {
+                    return format!(
+                        "Error: MCP tool `{target_name}` is disabled by configuration."
+                    );
                 }
                 return format!(
                     "Error: unknown MCP tool `{target_name}`. Use `mcp_discover` to inspect available tools."

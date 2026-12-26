@@ -40,6 +40,7 @@ fn fake_manager(count: usize) -> McpManager {
         cache_path: None,
         tools,
         recovered_servers: std::sync::RwLock::new(HashMap::new()),
+        disabled_tools: std::sync::RwLock::new(HashMap::new()),
         last_http_retry: std::sync::Mutex::new(None),
         resources: Vec::new(),
         prompts: Vec::new(),
@@ -656,6 +657,7 @@ fn validates_mcp_http_urls_and_bounds_definitions_and_list_outputs() {
             destructive_hint: None,
         }],
         recovered_servers: std::sync::RwLock::new(HashMap::new()),
+        disabled_tools: std::sync::RwLock::new(HashMap::new()),
         last_http_retry: std::sync::Mutex::new(None),
         resources: (0..40)
             .map(|i| McpResourceInfo {
@@ -2602,6 +2604,7 @@ done
         cache_path: None,
         tools: Vec::new(),
         recovered_servers: std::sync::RwLock::new(HashMap::new()),
+        disabled_tools: std::sync::RwLock::new(HashMap::new()),
         last_http_retry: std::sync::Mutex::new(None),
         resources: Vec::new(),
         prompts: Vec::new(),
@@ -3484,6 +3487,7 @@ fn resolve_resource_and_prompt_server_deduplicates_duplicate_entries_from_single
         cache_path: None,
         tools: Vec::new(),
         recovered_servers: std::sync::RwLock::new(HashMap::new()),
+        disabled_tools: std::sync::RwLock::new(HashMap::new()),
         last_http_retry: std::sync::Mutex::new(None),
         resources: vec![
             McpResourceInfo {
@@ -3672,4 +3676,130 @@ fn sse_parser_forwards_notifications_progress_to_output_callback() {
         "{streamed}"
     );
     assert!(streamed.contains("[progress 5/5 (100%)]\n"), "{streamed}");
+}
+
+#[tokio::test]
+async fn disabled_tools_filters_exposure_blocks_calls_and_updates_live_plus_toml_roundtrip() {
+    // 1. McpServerConfig TOML round-trip omits empty disabled_tools and preserves populated ones.
+    let default_cfg = McpServerConfig {
+        url: Some("https://example.test/mcp".into()),
+        ..Default::default()
+    };
+    let toml_empty = toml::to_string(&default_cfg).unwrap();
+    assert!(
+        !toml_empty.contains("disabled_tools"),
+        "empty disabled_tools should be omitted from TOML:\n{toml_empty}"
+    );
+
+    let mut configured = default_cfg.clone();
+    configured.disabled_tools = vec!["delete_repo".into(), "force_push".into()];
+    let toml_full = toml::to_string(&configured).unwrap();
+    assert!(toml_full.contains("disabled_tools"), "{toml_full}");
+    let roundtrip: McpServerConfig = toml::from_str(&toml_full).unwrap();
+    assert_eq!(roundtrip.disabled_tools, vec!["delete_repo", "force_push"]);
+
+    // 2. McpManager filters disabled tools from definitions, live_tools, tool_count,
+    //    discover_tools, handles, and live_statuses while keeping all_live_tools complete.
+    let mut configs = HashMap::new();
+    configs.insert(
+        "gh".into(),
+        McpServerConfig {
+            url: Some("https://api.githubcopilot.com/mcp".into()),
+            disabled_tools: vec!["delete_repo".into()],
+            ..Default::default()
+        },
+    );
+    let tools = vec![
+        McpToolInfo {
+            qualified_name: "mcp__gh__list_issues".into(),
+            server: "gh".into(),
+            remote_name: "list_issues".into(),
+            description: "List repository issues".into(),
+            input_schema: json!({"type": "object", "properties": {"repo": {"type": "string"}}}),
+            read_only_hint: Some(true),
+            destructive_hint: Some(false),
+        },
+        McpToolInfo {
+            qualified_name: "mcp__gh__delete_repo".into(),
+            server: "gh".into(),
+            remote_name: "delete_repo".into(),
+            description: "Permanently delete a repository".into(),
+            input_schema: json!({"type": "object", "properties": {"repo": {"type": "string"}}}),
+            read_only_hint: Some(false),
+            destructive_hint: Some(true),
+        },
+    ];
+    let statuses = vec![McpServerStatus {
+        name: "gh".into(),
+        command: "https://api.githubcopilot.com/mcp".into(),
+        connected: true,
+        tools: vec!["mcp__gh__list_issues".into()],
+        resources: 0,
+        prompts: 0,
+        protocol: Some("2025-03-26".into()),
+        error: None,
+    }];
+    let mgr = McpManager::from_static_catalog(configs, tools, Vec::new(), Vec::new(), statuses);
+
+    assert_eq!(mgr.all_live_tools().len(), 2);
+    assert_eq!(mgr.live_tools().len(), 1);
+    assert_eq!(mgr.live_tools()[0].remote_name, "list_issues");
+    assert_eq!(mgr.tool_count(), 1);
+    assert!(mgr.handles("mcp__gh__list_issues"));
+    assert!(!mgr.handles("mcp__gh__delete_repo"));
+
+    let defs = mgr.definitions();
+    let def_names: Vec<&str> = defs
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str())
+        .collect();
+    assert!(def_names.contains(&"mcp__gh__list_issues"), "{def_names:?}");
+    assert!(!def_names.contains(&"mcp__gh__delete_repo"), "{def_names:?}");
+
+    let discovered = mgr.discover_tools(&json!({}));
+    assert!(discovered.contains("mcp__gh__list_issues"), "{discovered}");
+    assert!(!discovered.contains("mcp__gh__delete_repo"), "{discovered}");
+
+    // 3. Direct call and mcp_call to a disabled tool both fail with a clear disabled error.
+    let (_tx, cancel_rx) = watch::channel(false);
+    let direct_err = mgr
+        .run("mcp__gh__delete_repo", "{}", cancel_rx.clone(), None)
+        .await;
+    assert!(
+        direct_err.contains("disabled by configuration"),
+        "expected disabled error for direct call: {direct_err}"
+    );
+    let proxy_err = mgr
+        .run(
+            "mcp_call",
+            r#"{"name":"mcp__gh__delete_repo","arguments":{}}"#,
+            cancel_rx,
+            None,
+        )
+        .await;
+    assert!(
+        proxy_err.contains("disabled by configuration"),
+        "expected disabled error for mcp_call: {proxy_err}"
+    );
+
+    // 4. Live set_disabled_tools immediately re-enables delete_repo and disables list_issues.
+    let mut next_disabled = HashMap::new();
+    let mut gh_set = HashSet::new();
+    gh_set.insert("list_issues".to_string());
+    next_disabled.insert("gh".to_string(), gh_set);
+    mgr.set_disabled_tools(next_disabled);
+
+    assert_eq!(mgr.tool_count(), 1);
+    assert!(!mgr.handles("mcp__gh__list_issues"));
+    assert!(mgr.handles("mcp__gh__delete_repo"));
+    let live_status = mgr.live_statuses();
+    assert_eq!(live_status[0].tools, vec!["mcp__gh__delete_repo"]);
+
+    // Clearing all disabled tools restores both tools in live_statuses and tool_count.
+    mgr.set_disabled_tools(HashMap::new());
+    assert_eq!(mgr.tool_count(), 2);
+    assert_eq!(
+        mgr.live_statuses()[0].tools,
+        vec!["mcp__gh__list_issues", "mcp__gh__delete_repo"]
+    );
 }

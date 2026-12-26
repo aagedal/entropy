@@ -2032,6 +2032,7 @@ fn parse_acp_mcp_server(item: &Value, idx: usize) -> Option<(String, McpServerCo
                     .map(str::to_string),
                 oauth: None,
                 trust_readonly_hints: false,
+                disabled_tools: Vec::new(),
                 enabled: true,
             },
         ));
@@ -2072,6 +2073,7 @@ fn parse_acp_mcp_server(item: &Value, idx: usize) -> Option<(String, McpServerCo
             protocol: None,
             oauth: None,
             trust_readonly_hints: false,
+            disabled_tools: Vec::new(),
             enabled: true,
         },
     ))
