@@ -32,6 +32,20 @@ pub(crate) fn dispatch_action(
         CommandAction::SendPrompt(prompt) => submit_user_message(state, prompt, tx),
         CommandAction::ContinueTurn => resume_interrupted_turn(state, tx),
         CommandAction::RefreshModels => spawn_model_refresh(state, tx),
+        CommandAction::RefreshExternalTools => {
+            if let Some(ext_spec) = state.connection.external_harness.as_deref().cloned() {
+                let ws = state.workspace_root.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let probe = crate::harness::probe_external_harness(&ext_spec, Some(&ws)).await;
+                    let _ = tx.send(TuiEvent::ExternalToolsLoaded {
+                        spec: ext_spec,
+                        tools: probe.tools,
+                        notify: true,
+                    });
+                });
+            }
+        }
         CommandAction::ProbeEndpoint { seq, request } => {
             let tx = tx.clone();
             tokio::spawn(async move {

@@ -16,7 +16,154 @@ use entropy::{
 };
 use serde_json::Value;
 
+use crate::harness::{ExternalToolInfo, ExternalToolSource};
+
 use super::AppState;
+
+/// Merged read-only tool entry displayed in `/tools` when an external CLI harness is active.
+#[derive(Debug, Clone)]
+pub struct ExternalToolEntry {
+    pub info: ExternalToolInfo,
+    pub observed_calls: usize,
+    pub last_args_sample: Option<String>,
+}
+
+/// Extracted human-readable instructions and parameter metadata for a single JSON tool schema.
+#[derive(Debug, Clone)]
+pub struct ParsedToolInstructions {
+    pub name: String,
+    pub description: Option<String>,
+    pub params: Vec<ParsedToolParam>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedToolParam {
+    pub name: String,
+    pub kind: String,
+    pub required: bool,
+    pub description: Option<String>,
+}
+
+/// Extracts human-readable instructions (`description`) and parameter descriptions from a canonical
+/// OpenAI-style or raw JSON-schema tool definition.
+pub fn extract_tool_instructions(def: &Value) -> ParsedToolInstructions {
+    let fn_obj = def.get("function").unwrap_or(def);
+    let name = fn_obj
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("tool")
+        .to_string();
+    let description = fn_obj
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let schema = fn_obj
+        .get("parameters")
+        .or_else(|| fn_obj.get("input_schema"))
+        .or_else(|| fn_obj.get("inputSchema"))
+        .unwrap_or(fn_obj);
+    let params = extract_schema_params(schema);
+    ParsedToolInstructions {
+        name,
+        description,
+        params,
+    }
+}
+
+/// Extracts parameter metadata from a JSON Schema `properties` + `required` object.
+pub fn extract_schema_params(schema: &Value) -> Vec<ParsedToolParam> {
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let required_set: std::collections::HashSet<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut keys: Vec<&String> = props.keys().collect();
+    keys.sort_by(|a, b| {
+        let ra = required_set.contains(a.as_str());
+        let rb = required_set.contains(b.as_str());
+        rb.cmp(&ra).then_with(|| a.cmp(b))
+    });
+    keys.into_iter()
+        .map(|k| {
+            let prop = &props[k];
+            let kind = if let Some(t) = prop.get("type").and_then(Value::as_str) {
+                t.to_string()
+            } else if let Some(arr) = prop.get("type").and_then(Value::as_array) {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            } else if prop.get("enum").is_some() {
+                "enum".to_string()
+            } else {
+                "any".to_string()
+            };
+            let description = prop
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            ParsedToolParam {
+                name: k.clone(),
+                kind,
+                required: required_set.contains(k.as_str()),
+                description,
+            }
+        })
+        .collect()
+}
+
+fn external_category_rank(category: &str) -> u8 {
+    if category == "Built-in" {
+        0
+    } else if category == "Agent Tools" {
+        1
+    } else if category.starts_with("MCP (") {
+        2
+    } else if category == "MCP Servers" {
+        3
+    } else if category == "Agent Commands" || category == "Slash Commands" {
+        4
+    } else if category == "Capabilities" {
+        5
+    } else if category == "Observed" {
+        6
+    } else {
+        7
+    }
+}
+
+fn external_tool_matches_observed(tool_name: &str, observed_name: &str) -> bool {
+    if tool_name.eq_ignore_ascii_case(observed_name) {
+        return true;
+    }
+    let t = tool_name.to_ascii_lowercase();
+    let o = observed_name.to_ascii_lowercase();
+    matches!(
+        (t.as_str(), o.as_str()),
+        ("commandexecution", "bash")
+            | ("bash", "commandexecution")
+            | ("filechange", "edit")
+            | ("edit", "filechange")
+            | ("multiedit", "edit")
+            | ("websearch", "web_search")
+            | ("web_search", "websearch")
+            | ("webfetch", "web_fetch")
+            | ("web_fetch", "webfetch")
+            | ("agent", "subagent")
+            | ("task", "subagent")
+            | ("askuserquestion", "ask_user")
+            | ("requestuserinput", "ask_user")
+    )
+}
 
 /// UI state for the `/tools` per-tool payload inspector sub-view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -565,5 +712,104 @@ impl AppState {
             prompt_lines,
             swarm_delta_tokens,
         }
+    }
+
+    /// Builds the ordered read-only tool snapshot for the active external CLI harness by merging
+    /// live/probed/catalog tools with any tool invocations observed in the current thread.
+    pub fn external_tools_snapshot(&self) -> Vec<ExternalToolEntry> {
+        let Some(spec) = self.connection.external_harness.as_deref() else {
+            return Vec::new();
+        };
+        let mut entries: Vec<ExternalToolEntry> = self
+            .external_harness
+            .tools_for(spec)
+            .into_iter()
+            .map(|info| ExternalToolEntry {
+                info,
+                observed_calls: 0,
+                last_args_sample: None,
+            })
+            .collect();
+
+        // Scan assistant tool calls in this thread to attach live call counts & argument samples,
+        // and surface any external tool that was invoked even if the harness didn't advertise it.
+        let mut observed_order: Vec<String> = Vec::new();
+        let mut observed_map: std::collections::HashMap<String, (usize, Option<String>)> =
+            std::collections::HashMap::new();
+        for msg in &self.chat.messages {
+            if msg["role"].as_str() != Some("assistant") {
+                continue;
+            }
+            if let Some(calls) = msg["tool_calls"].as_array() {
+                for call in calls {
+                    let Some(name) = call["function"]["name"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let args = call["function"]["arguments"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let entry = observed_map.entry(name.to_string()).or_insert_with(|| {
+                        observed_order.push(name.to_string());
+                        (0, None)
+                    });
+                    entry.0 += 1;
+                    if args.is_some() {
+                        entry.1 = args;
+                    }
+                }
+            }
+        }
+
+        for obs_name in observed_order {
+            let (count, sample) = observed_map.remove(&obs_name).unwrap_or((0, None));
+            if let Some(existing) = entries
+                .iter_mut()
+                .find(|e| external_tool_matches_observed(&e.info.name, &obs_name))
+            {
+                existing.observed_calls = existing.observed_calls.saturating_add(count);
+                if sample.is_some() {
+                    existing.last_args_sample = sample;
+                }
+            } else {
+                entries.push(ExternalToolEntry {
+                    info: ExternalToolInfo {
+                        name: obs_name.clone(),
+                        category: "Observed".to_string(),
+                        source: ExternalToolSource::Observed,
+                        summary: format!(
+                            "Invoked {count} time{} in this thread",
+                            if count == 1 { "" } else { "s" }
+                        ),
+                        instructions: Some(format!(
+                            "Tool `{obs_name}` was invoked by the external harness during this thread, but the harness protocol did not publish formal tool instructions or an input schema."
+                        )),
+                        instructions_from_harness: false,
+                        input_schema: None,
+                    },
+                    observed_calls: count,
+                    last_args_sample: sample,
+                });
+            }
+        }
+
+        entries.sort_by(|a, b| {
+            external_category_rank(&a.info.category)
+                .cmp(&external_category_rank(&b.info.category))
+                .then_with(|| a.info.category.cmp(&b.info.category))
+                .then_with(|| a.info.source.cmp(&b.info.source))
+                .then_with(|| {
+                    a.info
+                        .name
+                        .to_ascii_lowercase()
+                        .cmp(&b.info.name.to_ascii_lowercase())
+                })
+        });
+        entries
     }
 }

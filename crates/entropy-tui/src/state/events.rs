@@ -1,6 +1,5 @@
 //! Background event ingestion (`apply_event`), interactive approval replies, and turn steering.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use entropy::{HarnessEvent, SubagentEvent};
@@ -13,11 +12,11 @@ use super::{
 };
 
 /// Maximum rolling live/retained output retained per tracked foreground bash command (64 KiB).
-const MAX_TRACKED_BASH_OUTPUT_BYTES: usize = 64 * 1024;
+pub(super) const MAX_TRACKED_BASH_OUTPUT_BYTES: usize = 64 * 1024;
 /// Maximum number of foreground bash commands retained in TUI session history.
-const MAX_TRACKED_BASH_COMMANDS: usize = 64;
+pub(super) const MAX_TRACKED_BASH_COMMANDS: usize = 64;
 
-fn push_capped_utf8_tail(buf: &mut String, chunk: &str, cap_bytes: usize) {
+pub(super) fn push_capped_utf8_tail(buf: &mut String, chunk: &str, cap_bytes: usize) {
     buf.push_str(chunk);
     if buf.len() > cap_bytes {
         let mut cut = buf.len() - cap_bytes;
@@ -28,7 +27,7 @@ fn push_capped_utf8_tail(buf: &mut String, chunk: &str, cap_bytes: usize) {
     }
 }
 
-fn classify_bash_tool_result(text: &str) -> (BashCommandStatus, Option<String>) {
+pub(super) fn classify_bash_tool_result(text: &str) -> (BashCommandStatus, Option<String>) {
     let trimmed = text.trim();
     if trimmed.starts_with("Started background process ")
         || trimmed.contains("moved to background as `")
@@ -92,6 +91,23 @@ impl AppState {
     pub fn apply_event(&mut self, event: TuiEvent) {
         match event {
             TuiEvent::Harness { turn_id, event: he } => {
+                let event_chat = match &he {
+                    HarnessEvent::Message { chat, .. }
+                    | HarnessEvent::Delta { chat, .. }
+                    | HarnessEvent::ToolOutput { chat, .. }
+                    | HarnessEvent::Approval { chat, .. }
+                    | HarnessEvent::UserQuestion { chat, .. }
+                    | HarnessEvent::UserQuestionResolved { chat, .. }
+                    | HarnessEvent::Usage { chat, .. }
+                    | HarnessEvent::Metrics { chat, .. }
+                    | HarnessEvent::Notice { chat, .. }
+                    | HarnessEvent::Tasks { chat, .. }
+                    | HarnessEvent::State { chat, .. } => chat.as_str(),
+                };
+                if event_chat != self.chat.id {
+                    self.apply_background_harness_event(turn_id, he);
+                    return;
+                }
                 // Drop dying events emitted by a stopped prior turn after switching away and back
                 // to the same chat (`turn_id == 0` is reserved for synthetic/test events).
                 if turn_id != 0 && turn_id != self.active_turn_id {
@@ -352,7 +368,24 @@ impl AppState {
                 _ => {}
                 }
             }
-            TuiEvent::Subagent(se) => match se {
+            TuiEvent::Subagent(se) => {
+                let is_foreground = match &se {
+                    SubagentEvent::Started { parent_chat, .. } => parent_chat == &self.chat.id,
+                    SubagentEvent::StepStarted { id, .. }
+                    | SubagentEvent::StepFinished { id, .. }
+                    | SubagentEvent::Usage { id, .. }
+                    | SubagentEvent::Context { id, .. }
+                    | SubagentEvent::LiveText { id, .. }
+                    | SubagentEvent::LiveThinking { id, .. }
+                    | SubagentEvent::Completed { id, .. }
+                    | SubagentEvent::Cancelled { id, .. }
+                    | SubagentEvent::Failed { id, .. } => self.active_subagents.contains_key(id),
+                };
+                if !is_foreground && !self.background_threads.is_empty() {
+                    self.apply_background_subagent_event(se);
+                    return;
+                }
+                match se {
                 SubagentEvent::Started {
                     id,
                     parent_chat,
@@ -625,7 +658,8 @@ impl AppState {
                         self.record_subagent_usage(&id, u);
                     }
                 }
-            },
+                }
+            }
             TuiEvent::SkillsLoaded { seq, skills } => {
                 if seq == self.workspace_seq {
                     self.skills = skills;
@@ -749,6 +783,30 @@ impl AppState {
             }
             TuiEvent::Notice { message, is_error } => {
                 self.push_notice(message, is_error);
+            }
+            TuiEvent::ExternalToolsLoaded {
+                spec,
+                tools,
+                notify,
+            } => {
+                let live_count = tools
+                    .iter()
+                    .filter(|t| t.source == crate::harness::ExternalToolSource::Live)
+                    .count();
+                self.external_harness.record_tools(&spec, tools);
+                if notify {
+                    if live_count > 0 {
+                        self.set_toast(format!(
+                            "Discovered {live_count} live tool/capability entries from `{}`.",
+                            spec.command
+                        ));
+                    } else {
+                        self.set_info_toast(format!(
+                            "Updated tool reference for `{}` (send a prompt to capture live session tools).",
+                            spec.command
+                        ));
+                    }
+                }
             }
             TuiEvent::CacheWarmed {
                 seq,
@@ -1095,12 +1153,18 @@ impl AppState {
                 };
                 self.usage_size = conn.context_window;
                 let switched_ext = self.connection.external_harness != conn.external_harness;
-                self.connection = conn;
+                self.connection = conn.clone();
+                // Propagate initial resolved connection to any background threads still waiting to connect.
+                for bg in self.background_threads.values_mut() {
+                    if bg.connection.connecting {
+                        bg.connection = conn.clone();
+                        bg.usage_size = conn.context_window;
+                    }
+                }
                 if switched_ext {
-                    let rt = Arc::clone(&self.external_harness);
-                    tokio::spawn(async move {
-                        rt.shutdown_all().await;
-                    });
+                    // Only tear down warm subprocesses for the active chat so other running
+                    // external-harness threads continue uninterrupted.
+                    self.invalidate_external_harness_for_chat(&self.chat.id);
                 }
                 if !self.busy && self.welcome_anim_remaining == 0 && self.chat.messages.is_empty() {
                     self.tick = 0;
@@ -1448,7 +1512,9 @@ impl AppState {
                 name,
                 arguments,
             } => {
-                if (turn_id == 0 || turn_id == self.active_turn_id) && chat == self.chat.id {
+                if chat != self.chat.id {
+                    self.apply_background_approval_pending(turn_id, chat, call, name, arguments);
+                } else if turn_id == 0 || turn_id == self.active_turn_id {
                     self.exit_transcript_copy_mode();
                     self.pending_approval = Some(PendingApproval::new(
                         chat,
@@ -1485,8 +1551,9 @@ impl AppState {
                 call,
                 diff_preview,
             } => {
-                if (turn_id == 0 || turn_id == self.active_turn_id)
-                    && chat == self.chat.id
+                if chat != self.chat.id {
+                    self.apply_background_approval_diff(turn_id, chat, call, diff_preview);
+                } else if (turn_id == 0 || turn_id == self.active_turn_id)
                     && let Some(pending) = self.pending_approval.as_mut()
                     && pending.call == call
                 {
@@ -1606,6 +1673,16 @@ impl AppState {
                         self.push_notice(err, true);
                     }
                 } else {
+                    if self.apply_background_turn_finished(
+                        &turn_project_id,
+                        &chat_id,
+                        turn_id,
+                        error,
+                        checkpoint.clone(),
+                        finished_chat,
+                    ) {
+                        return;
+                    }
                     let deleted = self.sessions.is_deleted(&chat_id);
                     if let Some(ckpt) = checkpoint
                         && !deleted

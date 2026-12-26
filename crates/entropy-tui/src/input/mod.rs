@@ -61,6 +61,7 @@ pub(crate) enum AltShortcut {
     CopyPicker,
     VimCopy,
     StashDraft,
+    Threads,
     WordLeft,
     WordRight,
     DeleteWordBack,
@@ -89,6 +90,7 @@ pub(crate) fn match_alt_shortcut_with(
             KeyCode::F(4) => return Some(AltShortcut::RawScrollback),
             KeyCode::F(5) => return Some(AltShortcut::CopyPicker),
             KeyCode::F(8) => return Some(AltShortcut::VimCopy),
+            KeyCode::F(9) => return Some(AltShortcut::Threads),
             _ => {}
         }
     }
@@ -101,6 +103,7 @@ pub(crate) fn match_alt_shortcut_with(
             KeyCode::Char('c' | 'C') => return Some(AltShortcut::CopyPicker),
             KeyCode::Char('v' | 'V') => return Some(AltShortcut::VimCopy),
             KeyCode::Char('s' | 'S') => return Some(AltShortcut::StashDraft),
+            KeyCode::Char('t' | 'T') => return Some(AltShortcut::Threads),
             KeyCode::Left | KeyCode::Char('b' | 'B') => return Some(AltShortcut::WordLeft),
             KeyCode::Right | KeyCode::Char('f' | 'F') => return Some(AltShortcut::WordRight),
             KeyCode::Char('d' | 'D') => return Some(AltShortcut::DeleteWordForward),
@@ -122,6 +125,7 @@ pub(crate) fn match_alt_shortcut_with(
             KeyCode::Char('π' | '∏') => return Some(AltShortcut::Provider),
             KeyCode::Char('µ' | 'μ') => return Some(AltShortcut::Model),
             KeyCode::Char('®') => return Some(AltShortcut::RawScrollback),
+            KeyCode::Char('†') => return Some(AltShortcut::Threads),
             KeyCode::Char('∫') => return Some(AltShortcut::WordLeft),
             KeyCode::Char('ƒ') => return Some(AltShortcut::WordRight),
             KeyCode::Char('∂') => return Some(AltShortcut::DeleteWordForward),
@@ -283,8 +287,20 @@ pub(crate) fn handle_key_event(
         return handle_overlay_key(state, key, tx);
     }
 
-    // Pending `ask_user` structured clarification card takes precedence over approvals/copy/composer.
+    // Pending `ask_user` structured clarification card takes precedence over approvals/copy/composer,
+    // except `Opt+T` / `Alt+T` still lets the user jump to the Threads overview when not editing custom text.
     if state.pending_question.is_some() {
+        let editing_custom = state
+            .pending_question
+            .as_ref()
+            .is_some_and(|q| q.editing_custom);
+        if !editing_custom
+            && match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled())
+                == Some(AltShortcut::Threads)
+        {
+            state.open_threads_overlay();
+            return LoopEffect::None;
+        }
         return handle_pending_question_key(state, key);
     }
 
@@ -321,6 +337,13 @@ pub(crate) fn handle_key_event(
                 }
                 _ => {}
             }
+            return LoopEffect::None;
+        }
+        if state.approval_feedback.is_none()
+            && match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled())
+                == Some(AltShortcut::Threads)
+        {
+            state.open_threads_overlay();
             return LoopEffect::None;
         }
         if is_ctrl_shortcut(key.modifiers) {
@@ -455,6 +478,10 @@ pub(crate) fn handle_key_event(
             }
             AltShortcut::StashDraft => {
                 state.stash_or_pop_composer(false);
+                return LoopEffect::None;
+            }
+            AltShortcut::Threads => {
+                state.open_threads_overlay();
                 return LoopEffect::None;
             }
             AltShortcut::Provider => {

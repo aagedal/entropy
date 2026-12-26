@@ -74,6 +74,11 @@ pub const ALT_C_LABEL: &str = "Opt+C";
 pub const ALT_C_LABEL: &str = "Alt+C";
 
 #[cfg(target_os = "macos")]
+pub const ALT_T_LABEL: &str = "Opt+T";
+#[cfg(not(target_os = "macos"))]
+pub const ALT_T_LABEL: &str = "Alt+T";
+
+#[cfg(target_os = "macos")]
 pub const ALT_ENTER_LABEL: &str = "Opt+Enter";
 #[cfg(not(target_os = "macos"))]
 pub const ALT_ENTER_LABEL: &str = "Alt+Enter";
@@ -237,6 +242,11 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     let queued_height = if has_queued_strip { 1 } else { 0 };
     let update_strip_height = if state.update_progress.is_some() { 1 } else { 0 };
     let attach_height = if state.pending_images.is_empty() { 0 } else { 1 };
+    let threads_strip_height = if state.open_thread_count() > 1 && area.height >= 10 {
+        1
+    } else {
+        0
+    };
     let composer_inner_w = conv_col.width.saturating_sub(2).max(1) as usize;
     state.composer_width.set(composer_inner_w);
     let max_composer_lines = if area.height < 16 { 3 } else { 6 };
@@ -263,6 +273,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         + queued_height
         + update_strip_height
         + attach_height
+        + threads_strip_height
         + composer_height
         + 1;
     let max_approval_h = area.height.saturating_sub(fixed_chrome);
@@ -303,8 +314,9 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
             Constraint::Length(queued_height),        // 8: Queued prompt / steer / follow-up strip
             Constraint::Length(update_strip_height),  // 9: Live `/update` download/install progress bar
             Constraint::Length(attach_height),        // 10: Pending image chips (0 when none)
-            Constraint::Length(composer_height),      // 11: Multi-line composer
-            Constraint::Length(1),                    // 12: Bottom keybind footer
+            Constraint::Length(threads_strip_height), // 11: Multi-thread status bar (0 when 1 thread)
+            Constraint::Length(composer_height),      // 12: Multi-line composer
+            Constraint::Length(1),                    // 13: Bottom keybind footer
         ])
         .split(area);
 
@@ -408,9 +420,16 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     if !state.pending_images.is_empty() {
         draw_attachments_strip(frame, center_rect(chunks[10]), state);
     }
-    let composer_area = center_rect(chunks[11]);
+    if threads_strip_height > 0 {
+        let strip_rect = center_rect(chunks[11]);
+        state.threads_strip_rect.set(strip_rect);
+        draw_threads_strip(frame, strip_rect, state);
+    } else {
+        state.threads_strip_rect.set(Rect::default());
+    }
+    let composer_area = center_rect(chunks[12]);
     draw_composer(frame, composer_area, state, subagent_sidebar_active);
-    draw_footer(frame, chunks[12], state, !ongoing_commands.is_empty());
+    draw_footer(frame, chunks[13], state, !ongoing_commands.is_empty());
 
     let drew_slash = state.with_slash_suggestions(|suggestions| {
         if !suggestions.is_empty() {
@@ -2124,6 +2143,104 @@ fn draw_update_progress_strip(
     );
 }
 
+fn draw_threads_strip(frame: &mut Frame, area: Rect, state: &AppState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let counts = state.thread_counts();
+    if counts.total <= 1 {
+        return;
+    }
+    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+    let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+
+    if counts.asking > 0 {
+        spans.push(Span::styled(
+            "⚠ ",
+            Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+        ));
+    } else if counts.working > 0 {
+        spans.push(Span::styled(
+            format!("{spin} "),
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        spans.push(Span::styled("◈ ", Style::default().fg(c_muted())));
+    }
+
+    let compact = area.width < 84;
+    if compact {
+        spans.push(Span::styled(
+            format!("{} threads", counts.total),
+            Style::default()
+                .fg(c_surface_fg())
+                .add_modifier(Modifier::BOLD),
+        ));
+        if counts.working > 0 {
+            spans.push(Span::styled(
+                format!(" · {} working", counts.working),
+                Style::default().fg(c_accent()),
+            ));
+        }
+        if counts.asking > 0 {
+            spans.push(Span::styled(
+                format!(" · {} asking", counts.asking),
+                Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+            ));
+        }
+        if counts.idle > 0 {
+            spans.push(Span::styled(
+                format!(" · {} idle", counts.idle),
+                Style::default().fg(c_muted()),
+            ));
+        }
+        spans.push(Span::styled(" | ", Style::default().fg(c_border_subtle())));
+        spans.push(Span::styled(
+            ALT_T_LABEL,
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        spans.push(Span::styled(
+            format!("{} threads open.", counts.total),
+            Style::default()
+                .fg(c_surface_fg())
+                .add_modifier(Modifier::BOLD),
+        ));
+        if counts.working > 0 {
+            spans.push(Span::styled(
+                format!(" {} working.", counts.working),
+                Style::default().fg(c_accent()),
+            ));
+        }
+        if counts.asking > 0 {
+            spans.push(Span::styled(
+                format!(" {} asking for input.", counts.asking),
+                Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+            ));
+        }
+        if counts.idle > 0 {
+            spans.push(Span::styled(
+                format!(" {} idle.", counts.idle),
+                Style::default().fg(c_muted()),
+            ));
+        }
+        spans.push(Span::styled(" | Press ", Style::default().fg(c_border_subtle())));
+        spans.push(Span::styled(
+            ALT_T_LABEL,
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            " to show threads",
+            Style::default().fg(c_muted()),
+        ));
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(c_surface_bg())),
+        area,
+    );
+}
+
 fn draw_composer(
     frame: &mut Frame,
     area: Rect,
@@ -2716,6 +2833,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState, has_ongoing_comm
         push_hint(&mut left, ALT_M_LABEL, "model");
         push_hint(&mut left, "Ctrl+S", "sessions");
         if area.width >= 155 {
+            push_hint(&mut left, ALT_T_LABEL, "threads");
             push_hint(&mut left, "Ctrl+F", "find");
         }
     }

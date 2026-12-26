@@ -438,7 +438,12 @@ impl AppState {
 
     pub fn open_sessions_overlay(&mut self) {
         self.confirm_delete_session = None;
-        let items = self.store.list(&self.project_id);
+        let items: Vec<entropy::ChatSummary> = self
+            .store
+            .list(&self.project_id)
+            .into_iter()
+            .filter(|c| !c.archived)
+            .collect();
         self.session_tree_cache.borrow_mut().valid = false;
         let selected = build_session_tree(&items, "")
             .iter()
@@ -1138,7 +1143,8 @@ impl AppState {
         ts
     }
 
-    /// Opens the interactive `/tools` overlay pre-populated with the active toolset.
+    /// Opens the interactive `/tools` overlay pre-populated with the active toolset
+    /// (or in read-only inspection mode when an external CLI harness is active).
     pub fn open_tools_overlay(&mut self) {
         self.transcript_selection = None;
         self.overlay_scroll = 0;
@@ -1146,6 +1152,7 @@ impl AppState {
             draft: self.effective_toolset(),
             selected: 0,
             inspect: None,
+            read_only: self.connection.is_external_harness(),
         });
     }
 
@@ -2073,29 +2080,7 @@ impl AppState {
     }
 
     pub fn switch_to_session(&mut self, id: &str) {
-        if id == self.chat.id {
-            return;
-        }
-        match self.store.load(&self.project_id, id) {
-            Ok(loaded) => {
-                if self.busy {
-                    self.sessions.stop(&self.chat.id);
-                }
-                self.sessions.cancel_all_subagents_for_chat(&self.chat.id);
-                self.active_turn_id = self.active_turn_id.wrapping_add(1);
-                self.compact_seq = self.compact_seq.wrapping_add(1);
-                self.chat = loaded;
-                self.reset_transient_session_state(true, true);
-                self.emitted_message_count = 0;
-                self.busy = false;
-                self.hydrate_loaded_session();
-                self.scroll_to_bottom();
-                self.push_notice(format!("Resumed session \"{}\".", self.chat.title), false);
-            }
-            Err(err) => {
-                self.push_notice(format!("Couldn't open session: {err:#}"), true);
-            }
-        }
+        self.switch_to_thread_or_session(id);
     }
 
     /// Persists the active connection's provider/profile/endpoint/model choice to `path`

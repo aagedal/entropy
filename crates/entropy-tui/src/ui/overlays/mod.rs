@@ -4,6 +4,7 @@ mod agents_commands;
 mod mcp;
 mod stats_copy_diff;
 mod status_context;
+mod threads;
 mod tools;
 
 use ratatui::Frame;
@@ -39,7 +40,11 @@ use stats_copy_diff::{
     draw_shortcuts_overlay, draw_skill_detail_overlay, draw_stats_overlay,
 };
 use status_context::{draw_context_overlay, draw_status_overlay};
-use tools::{draw_tool_payload_inspector, draw_tools_overlay, draw_web_tools_confirm_overlay};
+use threads::draw_threads_overlay;
+use tools::{
+    draw_external_tool_inspector, draw_external_tools_overlay, draw_tool_payload_inspector,
+    draw_tools_overlay, draw_web_tools_confirm_overlay,
+};
 
 /// Surface style for elevated modal overlays (always sets BOTH `fg` and `bg` so `/theme light`
 /// on a dark terminal or `/theme dark` on a light terminal stays 100% readable).
@@ -85,6 +90,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         | Overlay::Status { .. }
         | Overlay::Context { .. }
         | Overlay::Stats { .. }
+        | Overlay::Threads { .. }
         | Overlay::Tools { .. }
         | Overlay::Mcp(_)
         | Overlay::Skills { detail_scroll: Some(_), .. } => centered_rect(88, 82, area),
@@ -208,6 +214,22 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             let mut list_state = ListState::default();
             list_state.select(Some((*selected).min(turns.len().saturating_sub(1))));
             frame.render_stateful_widget(list, popup, &mut list_state);
+        }
+        Overlay::Threads {
+            selected,
+            tab,
+            archived,
+            confirm_action,
+        } => {
+            draw_threads_overlay(
+                frame,
+                popup,
+                state,
+                *selected,
+                *tab,
+                archived,
+                confirm_action.as_ref(),
+            );
         }
         Overlay::Sessions {
             items,
@@ -1211,8 +1233,15 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             draft,
             selected,
             inspect,
+            read_only,
         } => {
-            if let Some(view) = inspect {
+            if *read_only {
+                if let Some(view) = inspect {
+                    draw_external_tool_inspector(frame, popup, state, *selected, *view);
+                } else {
+                    draw_external_tools_overlay(frame, popup, state, *selected);
+                }
+            } else if let Some(view) = inspect {
                 draw_tool_payload_inspector(frame, popup, state, *draft, *selected, *view);
             } else {
                 draw_tools_overlay(frame, popup, state, *draft, *selected);
@@ -1343,6 +1372,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 Line::default(),
                 Line::from(Span::styled("Sessions, History & Context", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD))),
                 help_row("/sessions", "Browse & filter hierarchical session tree"),
+                help_row("/threads", "Overview of open & archived threads (Opt+T / Alt+T)"),
                 help_row("/search [query]", "Full-text search across saved project sessions"),
                 help_row("/continue", "Resume an interrupted turn (replays safe read-only calls)"),
                 help_row("/tasks [clear]", "Show or clear the active session task checklist"),
@@ -1364,7 +1394,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/copy [bash|out|last|#]", "Pick & copy bash commands, outputs, code, or last reply"),
                 help_row("/attach · /detach", "Attach image to next message (or Ctrl+V) · clear"),
                 help_row("/think [level]", "Set reasoning budget: auto | off | low | medium | high"),
-                help_row("/tools · /thinking", "Toggle expanded tool output · reasoning blocks"),
+                help_row("/tools · /thinking", "Manage or inspect tools (read-only on external harnesses) · reasoning"),
                 help_row("/mcp [auth] · /skills", "Manage/toggle/add/OAuth MCP servers · browse SKILL.md"),
                 help_row("/import [skills] [src]", "Migrate MCP servers or skills (--apply / --adapt)"),
                 help_row("/entropy [full|loop|stop]", "Replay 3D animation, `full` hi-res loop, or toggle `loop`"),

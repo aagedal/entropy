@@ -95,6 +95,11 @@ pub(super) fn handle_overlay_key(
                 state.overlay = Some(overlay);
                 return LoopEffect::None;
             }
+            Overlay::Threads { confirm_action, .. } if confirm_action.is_some() => {
+                *confirm_action = None;
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
             Overlay::Mcp(mcp) if mcp.add_form.is_some() => {
                 mcp.add_form = None;
                 state.overlay = Some(overlay);
@@ -967,7 +972,149 @@ pub(super) fn handle_overlay_key(
             draft,
             selected,
             inspect,
+            read_only,
         } => {
+            if *read_only {
+                let ext_entries = state.external_tools_snapshot();
+                let total = ext_entries.len();
+                if *selected >= total && total > 0 {
+                    *selected = total - 1;
+                }
+                if let Some(view) = inspect.as_mut() {
+                    let max_scroll = state.overlay_max_scroll.get();
+                    if key.modifiers.contains(KeyModifiers::CONTROL) {
+                        match key.code {
+                            KeyCode::Char('u') | KeyCode::Char('U') => {
+                                view.scroll = view.scroll.min(max_scroll).saturating_sub(12);
+                            }
+                            KeyCode::Char('d') | KeyCode::Char('D') => {
+                                view.scroll = view.scroll.saturating_add(12).min(max_scroll);
+                            }
+                            _ => {}
+                        }
+                    } else if no_ctrl_alt {
+                        match key.code {
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                view.scroll = view.scroll.min(max_scroll).saturating_sub(1);
+                            }
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                view.scroll = view.scroll.saturating_add(1).min(max_scroll);
+                            }
+                            KeyCode::PageUp => {
+                                view.scroll = view.scroll.min(max_scroll).saturating_sub(12);
+                            }
+                            KeyCode::PageDown => {
+                                view.scroll = view.scroll.saturating_add(12).min(max_scroll);
+                            }
+                            KeyCode::Home | KeyCode::Char('g') => {
+                                view.scroll = 0;
+                            }
+                            KeyCode::End | KeyCode::Char('G') => {
+                                view.scroll = max_scroll;
+                            }
+                            KeyCode::Char('[') | KeyCode::Left | KeyCode::Char('h') if total > 0 => {
+                                *selected = if *selected == 0 {
+                                    total - 1
+                                } else {
+                                    *selected - 1
+                                };
+                                view.scroll = 0;
+                            }
+                            KeyCode::Char(']') | KeyCode::Right | KeyCode::Char('l') if total > 0 => {
+                                *selected = if *selected + 1 >= total {
+                                    0
+                                } else {
+                                    *selected + 1
+                                };
+                                view.scroll = 0;
+                            }
+                            KeyCode::Char('c') | KeyCode::Char('y') => {
+                                if let Some(entry) = ext_entries.get(*selected) {
+                                    let mut parts = Vec::new();
+                                    if let Some(inst) = &entry.info.instructions {
+                                        parts.push(inst.clone());
+                                    }
+                                    if let Some(schema) = &entry.info.input_schema
+                                        && let Ok(pretty) = serde_json::to_string_pretty(schema)
+                                    {
+                                        parts.push(pretty);
+                                    }
+                                    let text = parts.join("\n\n");
+                                    if text.is_empty() {
+                                        state.set_warn_toast(format!(
+                                            "No instructions or schema to copy for `{}`.",
+                                            entry.info.name
+                                        ));
+                                    } else {
+                                        let label = format!("{} instructions", entry.info.name);
+                                        state.overlay = Some(overlay);
+                                        return LoopEffect::CopyText { label, text };
+                                    }
+                                }
+                            }
+                            KeyCode::Backspace | KeyCode::Char('i') | KeyCode::Char('q') => {
+                                *inspect = None;
+                            }
+                            KeyCode::Char(' ') => {
+                                state.set_info_toast(format!(
+                                    "Read-only mode: tools are managed by {}.",
+                                    state.connection.source_label
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if no_ctrl_alt {
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') if total > 0 => {
+                            *selected = if *selected == 0 {
+                                total - 1
+                            } else {
+                                *selected - 1
+                            };
+                        }
+                        KeyCode::Down | KeyCode::Char('j') if total > 0 => {
+                            *selected = if *selected + 1 >= total {
+                                0
+                            } else {
+                                *selected + 1
+                            };
+                        }
+                        KeyCode::Enter | KeyCode::Char('i') | KeyCode::Char('v') if total > 0 => {
+                            *inspect = Some(crate::state::ToolInspectState {
+                                scroll: 0,
+                                show_canonical: false,
+                            });
+                        }
+                        KeyCode::Char('r') | KeyCode::Char('R') => {
+                            state.set_info_toast(format!(
+                                "Probing tools from {}…",
+                                state.connection.source_label
+                            ));
+                            state.overlay = Some(overlay);
+                            return dispatch_action(
+                                state,
+                                CommandAction::RefreshExternalTools,
+                                tx,
+                            );
+                        }
+                        KeyCode::Char(' ')
+                        | KeyCode::Char('1'..='6')
+                        | KeyCode::Char('m' | 'M' | 'p' | 'P' | 's' | 'S') => {
+                            state.set_info_toast(format!(
+                                "Read-only mode: tools are managed by {}.",
+                                state.connection.source_label
+                            ));
+                        }
+                        KeyCode::Char('q') => {
+                            return LoopEffect::None;
+                        }
+                        _ => {}
+                    }
+                }
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
             use entropy::{ToolId, ToolPreset};
             let total = ToolId::ALL.len();
             if let Some(view) = inspect.as_mut() {
@@ -2405,6 +2552,242 @@ pub(super) fn handle_overlay_key(
                     return LoopEffect::None;
                 }
                 _ => {}
+            }
+        }
+        Overlay::Threads {
+            selected,
+            tab,
+            archived,
+            confirm_action,
+        } => {
+            // Pressing `Opt+T` / `Alt+T` again closes the Threads overview cleanly.
+            if match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled())
+                == Some(AltShortcut::Threads)
+            {
+                return LoopEffect::None;
+            }
+            if is_ctrl_shortcut(key.modifiers) {
+                match key.code {
+                    KeyCode::Char('n') => {
+                        state.open_new_thread(true);
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('w') if *tab == 0 => {
+                        let open = state.open_thread_summaries();
+                        if let Some(item) = open.get((*selected).min(open.len().saturating_sub(1))) {
+                            let id = item.id.clone();
+                            let force = matches!(
+                                confirm_action,
+                                Some(crate::state::ThreadConfirmAction::Close(cid)) if cid == &id
+                            );
+                            match state.close_thread(&id, force) {
+                                Ok(title) => {
+                                    *confirm_action = None;
+                                    let new_len = state.open_thread_count();
+                                    if *selected >= new_len {
+                                        *selected = new_len.saturating_sub(1);
+                                    }
+                                    state.set_toast(format!("Closed thread `{title}`."));
+                                }
+                                Err("running") => {
+                                    *confirm_action =
+                                        Some(crate::state::ThreadConfirmAction::Close(id));
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        state.overlay = Some(overlay);
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('d') if *tab == 1 => {
+                        if let Some(item) = archived
+                            .get((*selected).min(archived.len().saturating_sub(1)))
+                            .cloned()
+                        {
+                            let confirmed = matches!(
+                                confirm_action,
+                                Some(crate::state::ThreadConfirmAction::DeleteArchived(cid))
+                                    if cid == &item.id
+                            );
+                            if confirmed {
+                                *confirm_action = None;
+                                state.sessions.stop_and_delete(&item.id);
+                                let _ = state.store.delete(&state.project_id, &item.id);
+                                *archived = state.archived_sessions();
+                                if *selected >= archived.len() {
+                                    *selected = archived.len().saturating_sub(1);
+                                }
+                                state.set_toast(format!("Deleted archived thread `{}`.", item.title));
+                            } else {
+                                *confirm_action =
+                                    Some(crate::state::ThreadConfirmAction::DeleteArchived(item.id));
+                            }
+                        }
+                        state.overlay = Some(overlay);
+                        return LoopEffect::None;
+                    }
+                    _ => {}
+                }
+            } else if no_ctrl_alt {
+                match key.code {
+                    KeyCode::Tab
+                    | KeyCode::BackTab
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Char('h' | 'l') => {
+                        *confirm_action = None;
+                        *tab = if *tab == 0 { 1 } else { 0 };
+                        if *tab == 1 {
+                            *archived = state.archived_sessions();
+                        }
+                        *selected = 0;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *confirm_action = None;
+                        let total = if *tab == 0 {
+                            state.open_thread_count()
+                        } else {
+                            archived.len()
+                        };
+                        if total > 0 {
+                            *selected = if *selected == 0 { total - 1 } else { *selected - 1 };
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *confirm_action = None;
+                        let total = if *tab == 0 {
+                            state.open_thread_count()
+                        } else {
+                            archived.len()
+                        };
+                        if total > 0 {
+                            *selected = if *selected + 1 >= total { 0 } else { *selected + 1 };
+                        }
+                    }
+                    KeyCode::Char('n' | 'N') => {
+                        state.open_new_thread(true);
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('q' | 'Q') => {
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char(d @ '1'..='9') if *tab == 0 => {
+                        *confirm_action = None;
+                        let idx = (d as u8 - b'1') as usize;
+                        let open = state.open_thread_summaries();
+                        if let Some(item) = open.get(idx) {
+                            let id = item.id.clone();
+                            state.switch_to_thread_or_session(&id);
+                            return LoopEffect::None;
+                        }
+                    }
+                    KeyCode::Enter if *tab == 0 => {
+                        *confirm_action = None;
+                        let open = state.open_thread_summaries();
+                        if let Some(item) = open.get((*selected).min(open.len().saturating_sub(1))) {
+                            let id = item.id.clone();
+                            state.switch_to_thread_or_session(&id);
+                        }
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('s' | 'S') if *tab == 0 => {
+                        *confirm_action = None;
+                        let open = state.open_thread_summaries();
+                        if let Some(item) = open.get((*selected).min(open.len().saturating_sub(1)))
+                            && !state.stop_thread(&item.id)
+                        {
+                            state.set_info_toast("Selected thread is already idle.");
+                        }
+                    }
+                    KeyCode::Char('c' | 'C' | 'x' | 'X') if *tab == 0 => {
+                        let open = state.open_thread_summaries();
+                        if let Some(item) = open.get((*selected).min(open.len().saturating_sub(1))) {
+                            let id = item.id.clone();
+                            let force = matches!(
+                                confirm_action,
+                                Some(crate::state::ThreadConfirmAction::Close(cid)) if cid == &id
+                            );
+                            match state.close_thread(&id, force) {
+                                Ok(title) => {
+                                    *confirm_action = None;
+                                    let new_len = state.open_thread_count();
+                                    if *selected >= new_len {
+                                        *selected = new_len.saturating_sub(1);
+                                    }
+                                    state.set_toast(format!("Closed thread `{title}`."));
+                                }
+                                Err("running") => {
+                                    *confirm_action =
+                                        Some(crate::state::ThreadConfirmAction::Close(id));
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    KeyCode::Char('a' | 'A') if *tab == 0 => {
+                        let open = state.open_thread_summaries();
+                        if let Some(item) = open.get((*selected).min(open.len().saturating_sub(1))) {
+                            let id = item.id.clone();
+                            let force = matches!(
+                                confirm_action,
+                                Some(crate::state::ThreadConfirmAction::Archive(cid)) if cid == &id
+                            );
+                            match state.archive_thread(&id, force) {
+                                Ok(title) => {
+                                    *confirm_action = None;
+                                    *archived = state.archived_sessions();
+                                    let new_len = state.open_thread_count();
+                                    if *selected >= new_len {
+                                        *selected = new_len.saturating_sub(1);
+                                    }
+                                    state.set_toast(format!("Archived thread `{title}`."));
+                                }
+                                Err("running") => {
+                                    *confirm_action =
+                                        Some(crate::state::ThreadConfirmAction::Archive(id));
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char('u' | 'U') if *tab == 1 => {
+                        *confirm_action = None;
+                        if let Some(item) = archived
+                            .get((*selected).min(archived.len().saturating_sub(1)))
+                            .cloned()
+                        {
+                            state.unarchive_and_open_thread(&item.id);
+                            state.set_toast(format!("Restored thread `{}`.", item.title));
+                            return LoopEffect::None;
+                        }
+                    }
+                    KeyCode::Char('d' | 'D') | KeyCode::Delete if *tab == 1 => {
+                        if let Some(item) = archived
+                            .get((*selected).min(archived.len().saturating_sub(1)))
+                            .cloned()
+                        {
+                            let confirmed = matches!(
+                                confirm_action,
+                                Some(crate::state::ThreadConfirmAction::DeleteArchived(cid))
+                                    if cid == &item.id
+                            );
+                            if confirmed {
+                                *confirm_action = None;
+                                state.sessions.stop_and_delete(&item.id);
+                                let _ = state.store.delete(&state.project_id, &item.id);
+                                *archived = state.archived_sessions();
+                                if *selected >= archived.len() {
+                                    *selected = archived.len().saturating_sub(1);
+                                }
+                                state.set_toast(format!("Deleted archived thread `{}`.", item.title));
+                            } else {
+                                *confirm_action =
+                                    Some(crate::state::ThreadConfirmAction::DeleteArchived(item.id));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         Overlay::Sessions {

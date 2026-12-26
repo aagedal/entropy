@@ -352,6 +352,7 @@ fn builds_hierarchical_session_tree_with_orphans_and_filtering() {
             parent_id: None,
             forked_at: None,
             message_count: 6,
+            archived: false,
         },
         ChatSummary {
             id: "child_a1".into(),
@@ -360,6 +361,7 @@ fn builds_hierarchical_session_tree_with_orphans_and_filtering() {
             parent_id: Some("root_a".into()),
             forked_at: Some(4),
             message_count: 10,
+            archived: false,
         },
         ChatSummary {
             id: "grandchild_a1".into(),
@@ -368,6 +370,7 @@ fn builds_hierarchical_session_tree_with_orphans_and_filtering() {
             parent_id: Some("child_a1".into()),
             forked_at: Some(8),
             message_count: 14,
+            archived: false,
         },
         ChatSummary {
             id: "root_b".into(),
@@ -376,6 +379,7 @@ fn builds_hierarchical_session_tree_with_orphans_and_filtering() {
             parent_id: None,
             forked_at: None,
             message_count: 2,
+            archived: false,
         },
         ChatSummary {
             id: "orphan_c".into(),
@@ -384,6 +388,7 @@ fn builds_hierarchical_session_tree_with_orphans_and_filtering() {
             parent_id: Some("deleted_parent".into()),
             forked_at: Some(2),
             message_count: 4,
+            archived: false,
         },
     ];
 

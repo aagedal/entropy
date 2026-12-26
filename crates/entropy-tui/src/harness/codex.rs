@@ -25,11 +25,109 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, mpsc, watch};
 
 use super::{
-    DEFAULT_EXTERNAL_CONTEXT_WINDOW, ExternalTurnRequest, build_harness_command,
-    emit_assistant_text, emit_assistant_tool_call, emit_tool_result, emit_turn_metrics,
-    format_stderr_tail, normalize_external_tool_call, persist_external_chat, read_bounded_line,
-    request_external_approval, spawn_stderr_collector,
+    DEFAULT_EXTERNAL_CONTEXT_WINDOW, ExternalToolInfo, ExternalToolSource, ExternalTurnRequest,
+    build_harness_command, emit_assistant_text, emit_assistant_tool_call, emit_tool_result,
+    emit_turn_metrics, format_stderr_tail, normalize_external_tool_call, persist_external_chat,
+    read_bounded_line, request_external_approval, spawn_stderr_collector,
 };
+
+/// Returns Codex CLI app-server built-in tool/capability entries.
+pub(crate) fn catalog_codex_tools(source: ExternalToolSource) -> Vec<ExternalToolInfo> {
+    let items: &[(&str, &str, &str)] = &[
+        (
+            "commandExecution",
+            "Run shell commands in the workspace",
+            "Executes shell commands under Codex CLI's configured sandbox and approval policy (`item/commandExecution/requestApproval` bridged into Entropy's approval bar).\n\nNote: Codex `app-server` manages built-in tool system prompts internally and does not expose their verbatim instructions over JSON-RPC.",
+        ),
+        (
+            "fileChange",
+            "Apply unified patches / file edits",
+            "Applies structured file edits/patches in the workspace (`item/fileChange/requestApproval` bridged into Entropy's approval bar).\n\nNote: Codex `app-server` manages built-in tool system prompts internally and does not expose their verbatim instructions over JSON-RPC.",
+        ),
+        (
+            "webSearch",
+            "Search the web via Codex built-in search",
+            "Performs web searches when enabled in Codex CLI configuration.",
+        ),
+        (
+            "requestUserInput",
+            "Ask structured clarifying questions",
+            "Prompts the user with multiple-choice or freeform clarification questions (`item/tool/requestUserInput` bridged into Entropy's clarification card).",
+        ),
+        (
+            "plan",
+            "Maintain step-by-step task plan",
+            "Publishes structured plan/task progress updates (`turn/plan/updated` synced into Entropy's task strip).",
+        ),
+        (
+            "mcpToolCall",
+            "Invoke configured Codex MCP server tools",
+            "Calls tools exposed by MCP servers configured in Codex CLI. Any live MCP tools discovered via `mcpServerStatus/list` are listed individually below with their verbatim instructions and JSON schemas.",
+        ),
+    ];
+    items
+        .iter()
+        .map(|&(name, summary, instructions)| ExternalToolInfo {
+            name: name.to_string(),
+            category: "Built-in".to_string(),
+            source,
+            summary: summary.to_string(),
+            instructions: Some(instructions.to_string()),
+            instructions_from_harness: false,
+            input_schema: None,
+        })
+        .collect()
+}
+
+/// Parses live MCP tool definitions (including verbatim descriptions & input schemas) from Codex
+/// app-server's `mcpServerStatus/list` RPC response.
+pub(crate) fn parse_codex_mcp_status_tools(res: &Value) -> Vec<ExternalToolInfo> {
+    let mut out = Vec::new();
+    let Some(servers) = res["data"].as_array() else {
+        return out;
+    };
+    for srv in servers {
+        let server_name = srv["name"].as_str().unwrap_or("mcp").trim();
+        if server_name.is_empty() {
+            continue;
+        }
+        let category = format!("MCP ({server_name})");
+        if let Some(tools_map) = srv["tools"].as_object() {
+            let mut keys: Vec<&String> = tools_map.keys().collect();
+            keys.sort();
+            for tool_key in keys {
+                let tool_val = &tools_map[tool_key];
+                let tool_name = tool_val["name"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(tool_key.as_str());
+                let desc = tool_val["description"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let schema = tool_val
+                    .get("inputSchema")
+                    .or_else(|| tool_val.get("input_schema"))
+                    .filter(|v| !v.is_null())
+                    .cloned();
+                let summary = desc
+                    .and_then(|d| d.lines().next())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("MCP tool on `{server_name}`"));
+                out.push(ExternalToolInfo {
+                    name: format!("mcp__{server_name}__{tool_name}"),
+                    category: category.clone(),
+                    source: ExternalToolSource::Live,
+                    summary,
+                    instructions: desc.map(str::to_string),
+                    instructions_from_harness: desc.is_some(),
+                    input_schema: schema,
+                });
+            }
+        }
+    }
+    out
+}
 
 pub(crate) fn fallback_codex_models() -> Vec<ModelInfo> {
     vec![ModelInfo {
@@ -80,13 +178,24 @@ fn codex_summary_value(summary: ReasoningSummary) -> Option<&'static str> {
     }
 }
 
-/// Probes available models from `codex app-server` via `initialize` + `model/list`.
+/// Probes available models and live tools (including MCP schemas) from `codex app-server`.
+pub(crate) async fn probe_codex(
+    spec: &ExternalHarnessSpec,
+    workspace_root: &Path,
+) -> anyhow::Result<(Vec<ModelInfo>, Option<String>, Vec<ExternalToolInfo>)> {
+    let mut proc = CodexClientProcess::spawn(spec, workspace_root).await?;
+    let (models, default_model) = proc.list_models().await?;
+    let tools = proc.list_tools().await;
+    Ok((models, default_model, tools))
+}
+
+#[cfg(test)]
 pub(crate) async fn probe_codex_models(
     spec: &ExternalHarnessSpec,
     workspace_root: &Path,
 ) -> anyhow::Result<(Vec<ModelInfo>, Option<String>)> {
-    let mut proc = CodexClientProcess::spawn(spec, workspace_root).await?;
-    proc.list_models().await
+    let (models, default_model, _) = probe_codex(spec, workspace_root).await?;
+    Ok((models, default_model))
 }
 
 /// Live `codex app-server --stdio` child process with an initialized JSON-RPC v2 connection.
@@ -262,6 +371,19 @@ impl CodexClientProcess {
             default_model = out.first().map(|m| m.id.clone());
         }
         Ok((out, default_model))
+    }
+
+    pub(crate) async fn list_tools(&mut self) -> Vec<ExternalToolInfo> {
+        let mut out = catalog_codex_tools(ExternalToolSource::Live);
+        if let Ok(Ok(res)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.call_simple("mcpServerStatus/list", json!({})),
+        )
+        .await
+        {
+            out.extend(parse_codex_mcp_status_tools(&res));
+        }
+        out
     }
 
     pub(crate) async fn compact_thread(&mut self, thread_id: &str) -> anyhow::Result<()> {

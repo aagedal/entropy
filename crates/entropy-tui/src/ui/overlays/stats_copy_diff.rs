@@ -13,7 +13,7 @@ use crate::state::{AppState, CopyFilterTab, CopyItem, CopyItemKind, truncate_inl
 use super::{draw_filter_bar, list_highlight_style, surface_style};
 use super::super::{
     ALT_ARROWS_COMPACT, ALT_ARROWS_LABEL, ALT_C_LABEL, ALT_ENTER_LABEL, ALT_M_LABEL, ALT_P_LABEL,
-    ALT_R_LABEL, blend_color, c_accent, c_accent_alt, c_badge_fg, c_border_focus, c_border_subtle,
+    ALT_R_LABEL, ALT_T_LABEL, blend_color, c_accent, c_accent_alt, c_badge_fg, c_border_focus, c_border_subtle,
     c_branch, c_code_bg, c_diff_add_bg, c_diff_del_bg, c_err, c_key_bg, c_muted, c_ok,
     c_surface_bg, c_surface_fg, c_user_bg, c_user_fg, c_warn,
 };
@@ -932,6 +932,7 @@ pub(super) fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &App
     let model_keys = format!("{ALT_M_LABEL} / F3");
     let raw_keys = format!("{ALT_R_LABEL} / F4");
     let copy_keys = format!("{ALT_C_LABEL} / F5");
+    let threads_keys = format!("{ALT_T_LABEL} / F9");
     let sections: &[(&str, &[(&str, &str)])] = &[
         (
             "Frequent & Modes",
@@ -939,6 +940,7 @@ pub(super) fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &App
                 ("Shift+Tab", "Toggle Plan (read-only) ↔ Build mode"),
                 (provider_keys.as_str(), "Switch local server, cloud API provider, or profile"),
                 (model_keys.as_str(), "Filter & switch active model"),
+                (threads_keys.as_str(), "Open multi-thread overview (switch, close, archive)"),
                 ("Ctrl+S", "Open hierarchical sessions tree"),
                 ("? / F1", "Open this keyboard shortcuts viewer (when input empty / anytime)"),
                 ("Remote Mac Opt", "Set `macos_option_shortcuts = true` in config.toml (or use F2–F5)"),

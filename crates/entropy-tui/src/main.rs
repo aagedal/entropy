@@ -2620,6 +2620,7 @@ async fn tui_event_loop<W: io::Write>(
             && (welcome_looping || state.welcome_anim_remaining > 0);
         let fast_animating = welcome_animating || entropy_overlay_animating;
         let needs_animation = state.busy
+            || state.has_working_background_threads()
             || state.connection.connecting
             || state.update_in_progress
             || fast_animating
@@ -3607,6 +3608,13 @@ pub(crate) fn spawn_model_refresh(state: &mut AppState, tx: &mpsc::UnboundedSend
         let tx = tx.clone();
         tokio::spawn(async move {
             let probe = crate::harness::probe_external_harness(&ext_spec, Some(&ws)).await;
+            if !probe.tools.is_empty() {
+                let _ = tx.send(TuiEvent::ExternalToolsLoaded {
+                    spec: ext_spec.clone(),
+                    tools: probe.tools,
+                    notify: false,
+                });
+            }
             let res = if probe.installed {
                 Ok(probe.models)
             } else {
@@ -3776,6 +3784,7 @@ pub(crate) fn submit_user_message(
     let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, &text));
 
     let images = std::mem::take(&mut state.pending_images);
+    state.ensure_chat_title_from_prompt(&text);
     let user_msg = build_user_message(&text, &images, None);
     state.chat.messages.push(user_msg);
 
@@ -3898,8 +3907,7 @@ fn launch_turn_task(
     cfg.max_steps = state.max_steps;
     cfg.ask_user = state.effective_toolset().ask_user;
 
-    state.active_turn_id = state.active_turn_id.wrapping_add(1).max(1);
-    let turn_id = state.active_turn_id;
+    let turn_id = state.allocate_turn_id();
     state.busy = true;
     state.busy_label = None;
     state.turn_started_at = Some(Instant::now());
@@ -4068,8 +4076,7 @@ fn launch_external_harness_turn_task(
     tx: &mpsc::UnboundedSender<TuiEvent>,
     save_before_run: bool,
 ) -> bool {
-    state.active_turn_id = state.active_turn_id.wrapping_add(1).max(1);
-    let turn_id = state.active_turn_id;
+    let turn_id = state.allocate_turn_id();
     state.busy = true;
     state.busy_label = None;
     state.turn_started_at = Some(Instant::now());

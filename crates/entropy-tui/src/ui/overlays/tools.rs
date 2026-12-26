@@ -409,7 +409,114 @@ pub(super) fn draw_tool_payload_inspector(
         Style::default().fg(c_border_subtle()),
     )));
 
-    // Section 1: Exact JSON tool definition(s) sent to the model
+    // Section 1: Human-readable Tool Instructions & Parameters
+    let parsed_instructions: Vec<crate::state::ParsedToolInstructions> = info
+        .canonical_definitions
+        .iter()
+        .map(crate::state::extract_tool_instructions)
+        .collect();
+    lines.push(Line::from(Span::styled(
+        " Tool Instructions",
+        Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+    )));
+    if parsed_instructions.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (No tool instructions produced for the current configuration.)",
+            Style::default().fg(c_muted()),
+        )));
+    } else {
+        for (idx_p, parsed) in parsed_instructions.iter().enumerate() {
+            if parsed_instructions.len() > 1 {
+                if idx_p > 0 {
+                    lines.push(Line::default());
+                }
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  [{}/{}] {}",
+                        idx_p + 1,
+                        parsed_instructions.len(),
+                        sanitize_terminal_text(&parsed.name)
+                    ),
+                    Style::default()
+                        .fg(c_accent_alt())
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
+            if let Some(desc) = &parsed.description {
+                for raw_para in desc.lines() {
+                    let clean = sanitize_terminal_text(raw_para);
+                    if clean.trim().is_empty() {
+                        lines.push(Line::default());
+                    } else {
+                        for wrapped in wrap_plain(&clean, text_width.saturating_sub(2).max(16)) {
+                            lines.push(Line::from(Span::styled(
+                                format!("  {wrapped}"),
+                                Style::default().fg(c_surface_fg()),
+                            )));
+                        }
+                    }
+                }
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "  (No description text in tool schema.)",
+                    Style::default().fg(c_muted()),
+                )));
+            }
+            if !parsed.params.is_empty() {
+                lines.push(Line::default());
+                lines.push(Line::from(Span::styled(
+                    "  Parameters:",
+                    Style::default()
+                        .fg(c_surface_fg())
+                        .add_modifier(Modifier::BOLD),
+                )));
+                for p in &parsed.params {
+                    let req_badge = if p.required { "*" } else { "" };
+                    let head = format!(
+                        "    • {}{} ({})",
+                        sanitize_terminal_text(&p.name),
+                        req_badge,
+                        sanitize_terminal_text(&p.kind)
+                    );
+                    if let Some(pdesc) = &p.description {
+                        let combined = format!("{head}: {}", sanitize_terminal_text(pdesc));
+                        for (w_i, wrapped) in
+                            wrap_plain(&combined, text_width.saturating_sub(2).max(16))
+                                .into_iter()
+                                .enumerate()
+                        {
+                            let prefix = if w_i == 0 { "" } else { "      " };
+                            lines.push(Line::from(Span::styled(
+                                format!("{prefix}{wrapped}"),
+                                Style::default().fg(if p.required {
+                                    c_surface_fg()
+                                } else {
+                                    c_muted()
+                                }),
+                            )));
+                        }
+                    } else {
+                        lines.push(Line::from(Span::styled(
+                            head,
+                            Style::default().fg(if p.required {
+                                c_surface_fg()
+                            } else {
+                                c_muted()
+                            }),
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "─".repeat(text_width),
+        Style::default().fg(c_border_subtle()),
+    )));
+
+    // Section 2: Exact JSON tool definition(s) sent to the model
     lines.push(Line::from(Span::styled(
         format!(
             " Tool Schema JSON ({})",
@@ -490,6 +597,456 @@ pub(super) fn draw_tool_payload_inspector(
                     wrapped,
                     Style::default().fg(c_surface_fg()),
                 )));
+            }
+        }
+    }
+
+    let visible_h = inner.height as usize;
+    let total_lines = lines.len();
+    let max_scroll = total_lines.saturating_sub(visible_h);
+    state.overlay_max_scroll.set(max_scroll);
+    let clamped_scroll = view.scroll.min(max_scroll);
+
+    let scroll_area = if total_lines > visible_h && inner.width > 2 {
+        let split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(inner);
+        super::super::render_scrollbar(frame, split[1], max_scroll, clamped_scroll, visible_h);
+        split[0]
+    } else {
+        inner
+    };
+
+    frame.render_widget(
+        Paragraph::new(lines).scroll((clamped_scroll as u16, 0)),
+        scroll_area,
+    );
+}
+
+pub(super) fn draw_external_tools_overlay(
+    frame: &mut Frame,
+    popup: Rect,
+    state: &AppState,
+    selected: usize,
+) {
+    use crate::harness::ExternalToolSource;
+
+    let entries = state.external_tools_snapshot();
+    let total = entries.len();
+    let live_count = entries
+        .iter()
+        .filter(|e| e.info.source == ExternalToolSource::Live)
+        .count();
+    let observed_total_calls: usize = entries.iter().map(|e| e.observed_calls).sum();
+    let source_label = sanitize_terminal_text(&state.connection.source_label);
+    let proto = state
+        .connection
+        .external_harness
+        .as_deref()
+        .map_or("external", |s| s.kind.protocol_label());
+    let cmd_display = state
+        .connection
+        .external_harness
+        .as_deref()
+        .map(|s| sanitize_terminal_text(&s.command_display()))
+        .unwrap_or_default();
+
+    let title = format!(
+        " Tools [READ-ONLY] — {source_label} ({proto}) · {total} tool{} ",
+        if total == 1 { "" } else { "s" }
+    );
+    let bottom_hint = if popup.width >= 96 {
+        " ↑↓ navigate · Enter/i inspect instructions · r refresh probe · Esc close "
+    } else if popup.width >= 68 {
+        " ↑↓ move · Enter/i inspect · r refresh · Esc close "
+    } else {
+        " ↑↓ · Enter/i · r · Esc "
+    };
+
+    let block = Block::default()
+        .title(Span::styled(
+            truncate_display(&title, popup.width.saturating_sub(2) as usize),
+            Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            truncate_display(bottom_hint, popup.width.saturating_sub(2) as usize),
+            Style::default().fg(c_muted()),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_warn()))
+        .style(surface_style());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(4), Constraint::Min(1)])
+        .split(inner);
+
+    let ext_badge = state
+        .connection
+        .external_harness_badge()
+        .unwrap_or_else(|| "EXT".to_string());
+    let discovery_status = if live_count > 0 {
+        format!("{live_count} live from harness")
+    } else {
+        "reference catalog (send a turn or press r to probe live)".to_string()
+    };
+    let obs_suffix = if observed_total_calls > 0 {
+        format!(
+            " · {observed_total_calls} call{} observed in thread",
+            if observed_total_calls == 1 { "" } else { "s" }
+        )
+    } else {
+        String::new()
+    };
+
+    let header_lines = vec![
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                format!(" {ext_badge} "),
+                Style::default()
+                    .fg(c_surface_fg())
+                    .bg(c_sel_bg())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                " READ-ONLY ",
+                Style::default()
+                    .fg(c_warn())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" · `{cmd_display}`"),
+                Style::default().fg(c_muted()),
+            ),
+        ]),
+        Line::from(Span::styled(
+            truncate_display(
+                &format!("  Status: {discovery_status}{obs_suffix}"),
+                chunks[0].width as usize,
+            ),
+            Style::default().fg(if live_count > 0 { c_ok() } else { c_surface_fg() }),
+        )),
+        Line::from(Span::styled(
+            truncate_display(
+                "  Tools are owned by the external harness (toggles disabled). Press Enter or i to inspect instructions.",
+                chunks[0].width as usize,
+            ),
+            Style::default().fg(c_muted()),
+        )),
+        Line::from(Span::styled(
+            "─".repeat(chunks[0].width as usize),
+            Style::default().fg(c_border_subtle()),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(header_lines), chunks[0]);
+
+    if entries.is_empty() {
+        frame.render_widget(
+            Paragraph::new("  No external harness tools discovered yet. Press `r` to probe.")
+                .style(Style::default().fg(c_muted())),
+            chunks[1],
+        );
+        return;
+    }
+
+    let inner_w = chunks[1].width.saturating_sub(4) as usize;
+    let mut items: Vec<ListItem<'static>> = Vec::new();
+    let mut tool_row_indices: Vec<usize> = Vec::with_capacity(entries.len());
+    let mut last_category: Option<&str> = None;
+
+    for entry in &entries {
+        if last_category != Some(entry.info.category.as_str()) {
+            last_category = Some(entry.info.category.as_str());
+            items.push(ListItem::new(Line::from(Span::styled(
+                format!("  {}", sanitize_terminal_text(&entry.info.category)),
+                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+            ))));
+        }
+        tool_row_indices.push(items.len());
+        let src_badge = format!("[{}]", entry.info.source.badge());
+        let src_col = match entry.info.source {
+            ExternalToolSource::Live => c_ok(),
+            ExternalToolSource::Observed => c_accent(),
+            ExternalToolSource::Catalog => c_muted(),
+        };
+        let mut tags = String::new();
+        if entry.observed_calls > 0 {
+            tags.push_str(&format!(" ({}x)", entry.observed_calls));
+        }
+        if entry.info.input_schema.is_some() {
+            tags.push_str(" [schema]");
+        } else if entry.info.instructions_from_harness {
+            tags.push_str(" [docs]");
+        }
+
+        let clean_name = sanitize_terminal_text(&entry.info.name);
+        let name_col_w = 30usize.min(inner_w / 3).max(12);
+        let shown_name = truncate_display(&clean_name, name_col_w);
+        let pad = name_col_w.saturating_sub(shown_name.chars().count());
+        let prefix_len = 2 + src_badge.len() + 1 + name_col_w + 2 + tags.len();
+        let avail_desc = inner_w.saturating_sub(prefix_len);
+        let desc = truncate_inline(&sanitize_terminal_text(&entry.info.summary), avail_desc);
+
+        let mut spans = vec![
+            Span::raw("  "),
+            Span::styled(src_badge, Style::default().fg(src_col)),
+            Span::raw(" "),
+            Span::styled(
+                format!("{shown_name}{}", " ".repeat(pad)),
+                Style::default()
+                    .fg(c_surface_fg())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(desc, Style::default().fg(c_surface_fg())),
+        ];
+        if !tags.is_empty() {
+            spans.push(Span::styled(tags, Style::default().fg(c_accent_alt())));
+        }
+        items.push(ListItem::new(Line::from(spans)));
+    }
+
+    let sel_idx = selected.min(entries.len().saturating_sub(1));
+    let visual_row = tool_row_indices.get(sel_idx).copied().unwrap_or(1);
+    let list = List::new(items)
+        .highlight_style(list_highlight_style())
+        .highlight_symbol("▸ ")
+        .scroll_padding(chunks[1].height as usize / 3);
+    let mut list_state = ListState::default();
+    list_state.select(Some(visual_row));
+    frame.render_stateful_widget(list, chunks[1], &mut list_state);
+}
+
+pub(super) fn draw_external_tool_inspector(
+    frame: &mut Frame,
+    popup: Rect,
+    state: &AppState,
+    selected: usize,
+    view: crate::state::ToolInspectState,
+) {
+    use crate::harness::ExternalToolSource;
+
+    let entries = state.external_tools_snapshot();
+    if entries.is_empty() {
+        draw_external_tools_overlay(frame, popup, state, 0);
+        return;
+    }
+    let idx = selected.min(entries.len().saturating_sub(1));
+    let entry = &entries[idx];
+    let clean_name = sanitize_terminal_text(&entry.info.name);
+    let source_label = sanitize_terminal_text(&state.connection.source_label);
+
+    let title = format!(
+        " Tool Instructions [READ-ONLY] · {clean_name} ({}/{}) ",
+        idx + 1,
+        entries.len(),
+    );
+    let bottom_hint = if popup.width >= 96 {
+        " ↑↓/PgUp/PgDn scroll · [ ] prev/next tool · c copy instructions/schema · Esc back "
+    } else if popup.width >= 68 {
+        " ↑↓ scroll · [ ] tool · c copy · Esc back "
+    } else {
+        " ↑↓ · [ ] · c · Esc "
+    };
+
+    let block = Block::default()
+        .title(Span::styled(
+            truncate_display(&title, popup.width.saturating_sub(2) as usize),
+            Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            truncate_display(bottom_hint, popup.width.saturating_sub(2) as usize),
+            Style::default().fg(c_muted()),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_warn()))
+        .style(surface_style());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let text_width = inner.width.saturating_sub(2).max(20) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    let src_col = match entry.info.source {
+        ExternalToolSource::Live => c_ok(),
+        ExternalToolSource::Observed => c_accent(),
+        ExternalToolSource::Catalog => c_muted(),
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(" {clean_name}"),
+            Style::default()
+                .fg(c_surface_fg())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            format!("[{}]", entry.info.source.detail_label()),
+            Style::default().fg(src_col).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            format!("[{}]", sanitize_terminal_text(&entry.info.category)),
+            Style::default().fg(c_accent_alt()),
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(
+        format!(
+            " Harness: {source_label} (read-only) · Observed calls in thread: {}",
+            entry.observed_calls
+        ),
+        Style::default().fg(c_muted()),
+    )));
+    lines.push(Line::from(Span::styled(
+        "─".repeat(text_width),
+        Style::default().fg(c_border_subtle()),
+    )));
+
+    // Section 1: Tool Instructions / Description
+    let inst_heading = if entry.info.instructions_from_harness {
+        " Tool Instructions (Verbatim from External Harness)"
+    } else {
+        " Tool Instructions & Capability Summary"
+    };
+    lines.push(Line::from(Span::styled(
+        inst_heading,
+        Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+    )));
+    if let Some(inst) = &entry.info.instructions {
+        for raw_para in inst.lines() {
+            let clean = sanitize_terminal_text(raw_para);
+            if clean.trim().is_empty() {
+                lines.push(Line::default());
+            } else {
+                for wrapped in wrap_plain(&clean, text_width.saturating_sub(2).max(16)) {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {wrapped}"),
+                        Style::default().fg(c_surface_fg()),
+                    )));
+                }
+            }
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            "  (No instructions published by this external harness for this tool.)",
+            Style::default().fg(c_muted()),
+        )));
+    }
+
+    // Section 2: Parameters & JSON Input Schema (if published by the harness)
+    if let Some(schema) = &entry.info.input_schema {
+        let params = crate::state::extract_schema_params(schema);
+        if !params.is_empty() {
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                " Parameters",
+                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+            )));
+            for p in &params {
+                let req = if p.required { "*" } else { "" };
+                let head = format!(
+                    "  • {}{} ({})",
+                    sanitize_terminal_text(&p.name),
+                    req,
+                    sanitize_terminal_text(&p.kind)
+                );
+                if let Some(pdesc) = &p.description {
+                    let combined = format!("{head}: {}", sanitize_terminal_text(pdesc));
+                    for (w_i, wrapped) in
+                        wrap_plain(&combined, text_width.saturating_sub(2).max(16))
+                            .into_iter()
+                            .enumerate()
+                    {
+                        let prefix = if w_i == 0 { "" } else { "    " };
+                        lines.push(Line::from(Span::styled(
+                            format!("{prefix}{wrapped}"),
+                            Style::default().fg(if p.required {
+                                c_surface_fg()
+                            } else {
+                                c_muted()
+                            }),
+                        )));
+                    }
+                } else {
+                    lines.push(Line::from(Span::styled(
+                        head,
+                        Style::default().fg(if p.required {
+                            c_surface_fg()
+                        } else {
+                            c_muted()
+                        }),
+                    )));
+                }
+            }
+        }
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "─".repeat(text_width),
+            Style::default().fg(c_border_subtle()),
+        )));
+        lines.push(Line::from(Span::styled(
+            " Input Schema / Protocol Metadata JSON",
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        )));
+        let pretty = serde_json::to_string_pretty(schema).unwrap_or_default();
+        let mut in_block_comment = false;
+        for raw_line in pretty.lines() {
+            let clean = sanitize_terminal_text(raw_line);
+            for wrapped in wrap_plain(&clean, text_width.saturating_sub(2).max(16)) {
+                let mut spans = vec![Span::raw("  ")];
+                spans.extend(crate::highlight::highlight_line_stateful(
+                    crate::highlight::Lang::Json,
+                    &wrapped,
+                    &mut in_block_comment,
+                ));
+                lines.push(Line::from(spans));
+            }
+        }
+    }
+
+    // Section 3: Observed call sample (if invoked during this thread)
+    if let Some(sample) = &entry.last_args_sample {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "─".repeat(text_width),
+            Style::default().fg(c_border_subtle()),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!(
+                " Latest Observed Arguments ({} call{} in thread)",
+                entry.observed_calls,
+                if entry.observed_calls == 1 { "" } else { "s" }
+            ),
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        )));
+        let formatted = serde_json::from_str::<serde_json::Value>(sample)
+            .ok()
+            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+            .unwrap_or_else(|| sample.clone());
+        let mut in_block_comment = false;
+        for raw_line in formatted.lines().take(60) {
+            let clean = sanitize_terminal_text(raw_line);
+            for wrapped in wrap_plain(&clean, text_width.saturating_sub(2).max(16)) {
+                let mut spans = vec![Span::raw("  ")];
+                spans.extend(crate::highlight::highlight_line_stateful(
+                    crate::highlight::Lang::Json,
+                    &wrapped,
+                    &mut in_block_comment,
+                ));
+                lines.push(Line::from(spans));
             }
         }
     }
