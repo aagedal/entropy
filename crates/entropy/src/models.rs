@@ -768,6 +768,245 @@ pub fn find_provider_preset(name: &str) -> Option<&'static ProviderPreset> {
     BUILTIN_PROVIDERS.iter().find(|p| p.id == canonical)
 }
 
+/// Transport driver used to delegate turns to an external CLI coding harness (so users can
+/// leverage CLI subscriptions such as Claude Pro/Max, ChatGPT Plus/Pro, or Gemini CLI while
+/// keeping the Entropy TUI frontend).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExternalHarnessKind {
+    /// Generic Agent Client Protocol (ACP v1) stdio JSON-RPC 2.0 agent.
+    Acp,
+    /// Native Claude Code CLI driver (`claude -p --input-format stream-json --output-format stream-json`).
+    ClaudeCode,
+    /// Native OpenAI Codex CLI driver (`codex app-server --stdio`).
+    Codex,
+}
+
+impl ExternalHarnessKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "acp" | "acp-v1" => Some(Self::Acp),
+            "claude-code" | "claude-cli" | "claude_code" => Some(Self::ClaudeCode),
+            "codex" | "codex-cli" | "codex-app-server" | "codex_cli" => Some(Self::Codex),
+            _ => None,
+        }
+    }
+
+    pub fn config_value(self) -> &'static str {
+        match self {
+            Self::Acp => "acp",
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+        }
+    }
+
+    pub fn protocol_label(self) -> &'static str {
+        match self {
+            Self::Acp => "ACP v1",
+            Self::ClaudeCode => "native driver",
+            Self::Codex => "app-server",
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::Acp => "ACP",
+            Self::ClaudeCode => "CLAUDE CLI",
+            Self::Codex => "CODEX CLI",
+        }
+    }
+}
+
+/// Resolved command and driver specification for spawning an external CLI harness backend.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalHarnessSpec {
+    pub kind: ExternalHarnessKind,
+    /// Executable name on `PATH` or absolute path (e.g. `"claude"`, `"codex"`, `"opencode"`).
+    pub command: String,
+    /// Additional CLI arguments passed to the harness subprocess.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Optional extra environment variables passed to the harness subprocess.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for ExternalHarnessSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env_keys: Vec<&String> = self.env.keys().collect();
+        f.debug_struct("ExternalHarnessSpec")
+            .field("kind", &self.kind)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env_keys", &env_keys)
+            .finish()
+    }
+}
+
+impl ExternalHarnessSpec {
+    /// Formats a human-readable command preview (`command arg1 arg2`).
+    pub fn command_display(&self) -> String {
+        if self.args.is_empty() {
+            self.command.clone()
+        } else {
+            format!("{} {}", self.command, self.args.join(" "))
+        }
+    }
+}
+
+/// Built-in external CLI harness preset selectable in `/provider`, `--provider`, or `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExternalHarnessPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub kind: ExternalHarnessKind,
+    pub command: &'static str,
+    pub args: &'static [&'static str],
+    pub auth_hint: &'static str,
+    pub default_model: Option<&'static str>,
+}
+
+impl ExternalHarnessPreset {
+    pub fn to_spec(self) -> ExternalHarnessSpec {
+        ExternalHarnessSpec {
+            kind: self.kind,
+            command: self.command.to_string(),
+            args: self.args.iter().map(|s| (*s).to_string()).collect(),
+            env: BTreeMap::new(),
+        }
+    }
+
+    pub fn is_installed(&self) -> bool {
+        find_binary_on_path(self.command).is_some()
+    }
+}
+
+/// Built-in external CLI harnesses (native drivers & first-party ACP v1 servers).
+pub const BUILTIN_HARNESS_PRESETS: &[ExternalHarnessPreset] = &[
+    ExternalHarnessPreset {
+        id: "claude-code",
+        label: "Claude Code CLI",
+        kind: ExternalHarnessKind::ClaudeCode,
+        command: "claude",
+        args: &[],
+        auth_hint: "Claude subscription (`claude login`)",
+        default_model: None,
+    },
+    ExternalHarnessPreset {
+        id: "codex",
+        label: "Codex CLI",
+        kind: ExternalHarnessKind::Codex,
+        command: "codex",
+        args: &["app-server", "--stdio"],
+        auth_hint: "ChatGPT subscription (`codex login`)",
+        default_model: None,
+    },
+    ExternalHarnessPreset {
+        id: "antigravity",
+        label: "Antigravity (agy)",
+        kind: ExternalHarnessKind::Acp,
+        command: "agy",
+        args: &["acp"],
+        auth_hint: "Google / Antigravity plan (`agy login`)",
+        default_model: None,
+    },
+    ExternalHarnessPreset {
+        id: "opencode",
+        label: "OpenCode (ACP)",
+        kind: ExternalHarnessKind::Acp,
+        command: "opencode",
+        args: &["acp"],
+        auth_hint: "OpenCode providers / subscriptions",
+        default_model: None,
+    },
+    ExternalHarnessPreset {
+        id: "gemini-cli",
+        label: "Gemini CLI (ACP)",
+        kind: ExternalHarnessKind::Acp,
+        command: "gemini",
+        args: &["--experimental-acp"],
+        auth_hint: "Google account (`gemini`)",
+        default_model: None,
+    },
+    ExternalHarnessPreset {
+        id: "claude-acp",
+        label: "Claude Code (ACP)",
+        kind: ExternalHarnessKind::Acp,
+        command: "claude-code-acp",
+        args: &[],
+        auth_hint: "Claude subscription via ACP bridge",
+        default_model: None,
+    },
+    ExternalHarnessPreset {
+        id: "codex-acp",
+        label: "Codex (ACP)",
+        kind: ExternalHarnessKind::Acp,
+        command: "codex-acp",
+        args: &[],
+        auth_hint: "ChatGPT subscription via ACP bridge",
+        default_model: None,
+    },
+];
+
+/// Looks up a built-in external CLI harness preset by canonical ID or alias (case-insensitive).
+pub fn find_harness_preset(name: &str) -> Option<&'static ExternalHarnessPreset> {
+    let key = name.trim().to_ascii_lowercase();
+    let canonical = match key.as_str() {
+        "claude-cli" | "claude_code" | "cc" => "claude-code",
+        "codex-cli" | "codex_cli" => "codex",
+        "agy" | "agy-acp" | "antigravity-acp" => "antigravity",
+        "opencode-acp" => "opencode",
+        "gemini-acp" | "gemini_cli" => "gemini-cli",
+        "claude-code-acp" => "claude-acp",
+        "codex-code-acp" => "codex-acp",
+        other => other,
+    };
+    BUILTIN_HARNESS_PRESETS.iter().find(|p| p.id == canonical)
+}
+
+/// Resolves an executable command name or explicit path on the current `PATH`.
+pub fn find_binary_on_path(command: &str) -> Option<std::path::PathBuf> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = std::path::Path::new(trimmed);
+    let is_executable = |p: &std::path::Path| -> bool {
+        let Ok(meta) = std::fs::metadata(p) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+        }
+        #[cfg(not(unix))]
+        {
+            meta.is_file()
+        }
+    };
+    if candidate.components().count() > 1 || candidate.is_absolute() {
+        return is_executable(candidate).then(|| candidate.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let full = dir.join(trimmed);
+        if is_executable(&full) {
+            return Some(full);
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{trimmed}.{ext}"));
+                if is_executable(&with_ext) {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Finds a built-in provider preset matching a normalized base URL, if any.
 pub fn find_provider_by_url(base_url: &str) -> Option<&'static ProviderPreset> {
     let norm = normalize_base_url(base_url).to_ascii_lowercase();

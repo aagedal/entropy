@@ -214,6 +214,11 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         width: conv_col.width,
         ..r
     };
+    let ext_banner_height = if state.connection.is_external_harness() && area.height >= 10 {
+        1
+    } else {
+        0
+    };
     let subagent_pill_height = if state.subagent_order.is_empty() || subagent_sidebar_active {
         0
     } else {
@@ -246,9 +251,10 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     };
     let composer_height = (composer_lines as u16) + 2;
 
-    // Reserve at least header(1) + min transcript(3) + composer + footer(1) + strips so
+    // Reserve at least header(1) + ext_banner + min transcript(3) + composer + footer(1) + strips so
     // the approval bar never collapses the composer/footer on short or `--inline` viewports.
     let fixed_chrome = 1u16
+        + ext_banner_height
         + 3
         + subagent_pill_height
         + command_pill_height
@@ -286,18 +292,19 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),                    // Top status bar
-            Constraint::Min(3),                       // Chat transcript viewport
-            Constraint::Length(subagent_pill_height), // Compact sub-agent status pill (0 when none)
-            Constraint::Length(command_pill_height),  // Compact ongoing-commands pill (0 when none)
-            Constraint::Length(tasks_strip_height),   // Compact task checklist bar (0 when none)
-            Constraint::Length(approval_height),      // Inline approval bar (0 when none)
-            Constraint::Length(search_bar_height),    // In-transcript search bar (`Ctrl+F`)
-            Constraint::Length(queued_height),        // Queued prompt / steer / follow-up strip
-            Constraint::Length(update_strip_height),  // Live `/update` download/install progress bar
-            Constraint::Length(attach_height),        // Pending image chips (0 when none)
-            Constraint::Length(composer_height),      // Multi-line composer
-            Constraint::Length(1),                    // Bottom keybind footer
+            Constraint::Length(1),                    // 0: Top status bar
+            Constraint::Length(ext_banner_height),    // 1: External harness notice strip (0 when native)
+            Constraint::Min(3),                       // 2: Chat transcript viewport
+            Constraint::Length(subagent_pill_height), // 3: Compact sub-agent status pill (0 when none)
+            Constraint::Length(command_pill_height),  // 4: Compact ongoing-commands pill (0 when none)
+            Constraint::Length(tasks_strip_height),   // 5: Compact task checklist bar (0 when none)
+            Constraint::Length(approval_height),      // 6: Inline approval bar (0 when none)
+            Constraint::Length(search_bar_height),    // 7: In-transcript search bar (`Ctrl+F`)
+            Constraint::Length(queued_height),        // 8: Queued prompt / steer / follow-up strip
+            Constraint::Length(update_strip_height),  // 9: Live `/update` download/install progress bar
+            Constraint::Length(attach_height),        // 10: Pending image chips (0 when none)
+            Constraint::Length(composer_height),      // 11: Multi-line composer
+            Constraint::Length(1),                    // 12: Bottom keybind footer
         ])
         .split(area);
 
@@ -307,6 +314,9 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         None
     };
     draw_header(frame, chunks[0], state, main_activity.as_ref());
+    if ext_banner_height > 0 {
+        draw_external_harness_banner(frame, chunks[1], state);
+    }
     // When side-by-side split-pane `/diff` or a docked right-hand sidebar (Sub-agents and/or
     // Commands) is active on a wide terminal, narrow the transcript viewport to the left side.
     let transcript_area = if split_diff_active {
@@ -318,7 +328,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         state.command_sidebar_rows.borrow_mut().clear();
         Rect {
             width: left_w,
-            ..chunks[1]
+            ..chunks[2]
         }
     } else if any_sidebar_active {
         let sidebar_w = (area.width / 3)
@@ -326,10 +336,10 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
             .min(area.width.saturating_sub(44));
         let left_w = area.width.saturating_sub(sidebar_w).max(20);
         let sidebar_area = Rect {
-            x: chunks[1].x + left_w,
-            y: chunks[1].y,
+            x: chunks[2].x + left_w,
+            y: chunks[2].y,
             width: sidebar_w,
-            height: chunks[1].height,
+            height: chunks[2].height,
         };
         if subagent_sidebar_active && command_sidebar_active {
             let split = Layout::default()
@@ -349,58 +359,58 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         }
         Rect {
             width: left_w,
-            ..chunks[1]
+            ..chunks[2]
         }
     } else {
         state.subagent_sidebar_rect.set(Rect::default());
         state.subagent_sidebar_rows.borrow_mut().clear();
         state.command_sidebar_rect.set(Rect::default());
         state.command_sidebar_rows.borrow_mut().clear();
-        center_rect(chunks[1])
+        center_rect(chunks[2])
     };
     draw_transcript(frame, transcript_area, state, main_activity.as_ref());
     if subagent_pill_height > 0 {
-        let pill_rect = center_rect(chunks[2]);
+        let pill_rect = center_rect(chunks[3]);
         state.subagent_pill_rect.set(pill_rect);
         draw_subagent_pill(frame, pill_rect, state);
     } else {
         state.subagent_pill_rect.set(Rect::default());
     }
     if command_pill_height > 0 {
-        let pill_rect = center_rect(chunks[3]);
+        let pill_rect = center_rect(chunks[4]);
         state.command_pill_rect.set(pill_rect);
         draw_commands_pill(frame, pill_rect, state, &ongoing_commands);
     } else {
         state.command_pill_rect.set(Rect::default());
     }
     if !state.chat.tasks.is_empty() {
-        draw_tasks_strip(frame, center_rect(chunks[4]), state);
+        draw_tasks_strip(frame, center_rect(chunks[5]), state);
     }
     if let Some(q) = &state.pending_question {
-        draw_question_card(frame, center_rect(chunks[5]), q);
+        draw_question_card(frame, center_rect(chunks[6]), q);
     } else if let Some(pending) = &state.pending_approval {
         draw_approval_bar(
             frame,
-            center_rect(chunks[5]),
+            center_rect(chunks[6]),
             pending,
             state.approval_feedback.as_deref(),
         );
     }
     if state.transcript_search.is_some() {
-        draw_transcript_search_bar(frame, center_rect(chunks[6]), state);
+        draw_transcript_search_bar(frame, center_rect(chunks[7]), state);
     }
     if has_queued_strip {
-        draw_queued_prompt_strip(frame, center_rect(chunks[7]), state);
+        draw_queued_prompt_strip(frame, center_rect(chunks[8]), state);
     }
     if let Some(upd) = state.update_progress.as_ref() {
-        draw_update_progress_strip(frame, center_rect(chunks[8]), upd, state.tick);
+        draw_update_progress_strip(frame, center_rect(chunks[9]), upd, state.tick);
     }
     if !state.pending_images.is_empty() {
-        draw_attachments_strip(frame, center_rect(chunks[9]), state);
+        draw_attachments_strip(frame, center_rect(chunks[10]), state);
     }
-    let composer_area = center_rect(chunks[10]);
+    let composer_area = center_rect(chunks[11]);
     draw_composer(frame, composer_area, state, subagent_sidebar_active);
-    draw_footer(frame, chunks[11], state, !ongoing_commands.is_empty());
+    draw_footer(frame, chunks[12], state, !ongoing_commands.is_empty());
 
     let drew_slash = state.with_slash_suggestions(|suggestions| {
         if !suggestions.is_empty() {
@@ -1273,6 +1283,53 @@ fn draw_commands_sidebar(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn draw_external_harness_banner(frame: &mut Frame, area: Rect, state: &AppState) {
+    let Some(ext) = state.connection.external_harness.as_ref() else {
+        return;
+    };
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let source = sanitize_terminal_text(&state.connection.source_label);
+    let proto = ext.kind.protocol_label();
+    let msg = if !state.connection.reachable && !state.connection.connecting {
+        format!(
+            "External harness `{}` not found on PATH · install/login or press {ALT_P_LABEL} (`/provider`) to switch",
+            sanitize_terminal_text(&ext.command),
+        )
+    } else if area.width >= 104 {
+        format!(
+            "External harness: {source} ({proto}) · Backend owns tools/context; some Entropy features unavailable · /status"
+        )
+    } else {
+        format!(
+            "External harness: {source} · Some Entropy features unavailable · /status"
+        )
+    };
+    let budget = (area.width as usize).saturating_sub(5).max(12);
+    let spans = vec![
+        Span::raw(" "),
+        Span::styled(
+            "⇄ ",
+            Style::default()
+                .fg(c_warn())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            truncate_display(&msg, budget),
+            Style::default().fg(if !state.connection.reachable && !state.connection.connecting {
+                c_err()
+            } else {
+                c_warn()
+            }),
+        ),
+    ];
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(c_surface_bg())),
+        area,
+    );
+}
+
 fn draw_header(
     frame: &mut Frame,
     area: Rect,
@@ -1295,6 +1352,17 @@ fn draw_header(
         ),
         Span::styled("ENTROPY", Style::default().fg(c_text_fg()).add_modifier(Modifier::BOLD)),
     ];
+
+    if let Some(ext_badge) = state.connection.external_harness_badge() {
+        left.push(Span::raw(" "));
+        left.push(Span::styled(
+            format!(" {ext_badge} "),
+            Style::default()
+                .fg(c_badge_fg())
+                .bg(c_warn())
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
 
     if state.plan_mode {
         left.push(Span::raw(" "));
@@ -1443,6 +1511,18 @@ fn draw_header(
             format!(" ({spin} {clean_source})"),
             Style::default().fg(c_accent()),
         )
+    } else if state.connection.is_external_harness() {
+        if state.connection.reachable {
+            Span::styled(
+                format!(" (external: {clean_source})"),
+                Style::default().fg(c_warn()),
+            )
+        } else {
+            Span::styled(
+                format!(" ({clean_source}: not installed)"),
+                Style::default().fg(c_err()).add_modifier(Modifier::BOLD),
+            )
+        }
     } else if state.connection.reachable {
         Span::styled(
             format!(" ({clean_source})"),

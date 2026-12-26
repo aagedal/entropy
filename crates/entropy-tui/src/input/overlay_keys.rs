@@ -2989,13 +2989,24 @@ pub(super) fn handle_overlay_key(
                                         }
                                     }
                                     crate::state::ProviderTarget::AddCustom
-                                    | crate::state::ProviderTarget::AutoLocal => {
-                                        *endpoint_editor = Some(Box::new(
-                                            crate::ui::CustomEndpointEditor::new_empty(
-                                                existing_names,
-                                                true,
-                                            ),
-                                        ));
+                                    | crate::state::ProviderTarget::AutoLocal
+                                    | crate::state::ProviderTarget::Harness(_) => {
+                                        if matches!(
+                                            opt.kind,
+                                            crate::state::ProviderTarget::Harness(_)
+                                        ) {
+                                            state.push_notice(
+                                                "Built-in external CLI harnesses can be customized in `config.toml` via `[profiles.<name>]` with `harness = \"acp\"|\"claude-code\"|\"codex\"` and `command = \"...\"` (`/config edit`).",
+                                                false,
+                                            );
+                                        } else {
+                                            *endpoint_editor = Some(Box::new(
+                                                crate::ui::CustomEndpointEditor::new_empty(
+                                                    existing_names,
+                                                    true,
+                                                ),
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -3045,8 +3056,10 @@ pub(super) fn handle_overlay_key(
                                     opt.kind,
                                     crate::state::ProviderTarget::AutoLocal
                                         | crate::state::ProviderTarget::AddCustom
+                                        | crate::state::ProviderTarget::Harness(_)
                                 )
                                 && opt.category != "Local"
+                                && opt.category != "Harness"
                             {
                                 let spec = ConnectionSpec::from_provider_target(
                                     &state.config,

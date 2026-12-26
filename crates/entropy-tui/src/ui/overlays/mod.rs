@@ -801,6 +801,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     Some(crate::state::ProviderTarget::AddCustom) => {
                         " Enter add custom endpoint · Esc close ".to_string()
                     }
+                    Some(crate::state::ProviderTarget::Harness(_)) => {
+                        " Enter switch (external CLI harness; some Entropy features unavailable) · Ctrl+S pin · Esc close ".to_string()
+                    }
                     Some(crate::state::ProviderTarget::Profile(_)) => {
                         " Enter switch · Ctrl+A add · Ctrl+E edit · Ctrl+D del · Ctrl+K key · Ctrl+S pin · Esc close ".to_string()
                     }
@@ -852,6 +855,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                         "Profile" => c_branch(),
                         "Custom" => c_accent(),
                         "Local" => c_ok(),
+                        "Harness" => c_warn(),
                         _ => c_accent_alt(),
                     };
                     let status_color = if p.category == "Custom" {

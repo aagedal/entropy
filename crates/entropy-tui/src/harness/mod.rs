@@ -1,0 +1,781 @@
+//! External CLI harness backends (ACP v1 client, native Claude Code CLI, and native Codex CLI).
+//!
+//! Lets users drive third-party subscription-backed coding CLIs through the Entropy TUI by
+//! translating each harness's structured stdio protocol into Entropy's standard [`HarnessEvent`]
+//! stream and canonical OpenAI transcript messages (`Chat.messages`).
+
+pub(crate) mod acp_client;
+pub(crate) mod claude;
+pub(crate) mod codex;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use entropy::{
+    ApprovalPolicy, Chat, ChatStore, EventSink, ExternalHarnessKind, ExternalHarnessSpec,
+    ExternalSessionMeta, HarnessEvent, ModelInfo, ReasoningEffort, ReasoningSummary, SandboxMode,
+    SessionManager, ToolCall, TurnMetrics, find_binary_on_path,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::Command;
+use tokio::sync::{Mutex, mpsc, watch};
+
+/// Maximum stderr lines retained from an external harness child process for error diagnostics.
+pub(crate) const MAX_STDERR_TAIL_LINES: usize = 24;
+/// Maximum line length accepted from an external harness stdout JSON stream (16 MiB).
+pub(crate) const MAX_HARNESS_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Default context window hint when an external harness does not report its context size yet.
+pub(crate) const DEFAULT_EXTERNAL_CONTEXT_WINDOW: u64 = 200_000;
+
+/// Result of probing an external CLI harness binary (and optionally discovering its models).
+#[derive(Debug, Clone)]
+pub struct ExternalProbeResult {
+    pub installed: bool,
+    pub models: Vec<ModelInfo>,
+    pub default_model: Option<String>,
+    pub warning: Option<String>,
+}
+
+/// Parameters passed to [`ExternalHarnessRuntime::run_turn`] for one user turn.
+pub struct ExternalTurnRequest {
+    pub spec: ExternalHarnessSpec,
+    pub provider_id: Option<String>,
+    pub workspace_root: PathBuf,
+    pub prompt: String,
+    pub model: Option<String>,
+    pub reasoning_effort: ReasoningEffort,
+    pub reasoning_summary: ReasoningSummary,
+    pub approvals: ApprovalPolicy,
+    pub sandbox: SandboxMode,
+    pub plan_mode: bool,
+    pub store: ChatStore,
+}
+
+/// Persistent process manager for warm external CLI harness sessions (ACP & Codex app-server),
+/// keyed by `(chat_id, spec, workspace_root)`.
+#[derive(Default)]
+pub struct ExternalHarnessRuntime {
+    acp_sessions: Mutex<HashMap<SessionKey, Arc<Mutex<acp_client::AcpClientProcess>>>>,
+    codex_sessions: Mutex<HashMap<SessionKey, Arc<Mutex<codex::CodexClientProcess>>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SessionKey {
+    chat_id: String,
+    kind: ExternalHarnessKind,
+    command: String,
+    args: Vec<String>,
+    workspace_root: PathBuf,
+}
+
+impl SessionKey {
+    fn new(chat_id: &str, spec: &ExternalHarnessSpec, workspace_root: &Path) -> Self {
+        Self {
+            chat_id: chat_id.to_string(),
+            kind: spec.kind,
+            command: spec.command.clone(),
+            args: spec.args.clone(),
+            workspace_root: workspace_root.to_path_buf(),
+        }
+    }
+}
+
+impl ExternalHarnessRuntime {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Tears down any warm external harness subprocesses associated with `chat_id`.
+    pub async fn invalidate_chat(&self, chat_id: &str) {
+        {
+            let mut guard = self.acp_sessions.lock().await;
+            guard.retain(|k, _| k.chat_id != chat_id);
+        }
+        {
+            let mut guard = self.codex_sessions.lock().await;
+            guard.retain(|k, _| k.chat_id != chat_id);
+        }
+    }
+
+    /// Tears down all warm external harness subprocesses (called on TUI exit or provider switch).
+    pub async fn shutdown_all(&self) {
+        self.acp_sessions.lock().await.clear();
+        self.codex_sessions.lock().await.clear();
+    }
+
+    /// Executes one user turn through the configured external CLI harness, emitting standard
+    /// [`HarnessEvent`] updates and persisting finalized messages + remote session metadata to `chat`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn(
+        &self,
+        sessions: &SessionManager,
+        sink: Arc<dyn EventSink>,
+        req: ExternalTurnRequest,
+        chat: &mut Chat,
+        stopped: watch::Receiver<bool>,
+        steer_rx: mpsc::UnboundedReceiver<Value>,
+        follow_up_rx: mpsc::UnboundedReceiver<Value>,
+    ) -> anyhow::Result<()> {
+        let chat_id = chat.id.clone();
+        sink.emit(HarnessEvent::State {
+            chat: chat_id.clone(),
+            busy: true,
+            error: None,
+        });
+
+        let result = match req.spec.kind {
+            ExternalHarnessKind::Acp => {
+                self.run_acp_turn(sessions, &sink, req, chat, stopped, steer_rx, follow_up_rx)
+                    .await
+            }
+            ExternalHarnessKind::ClaudeCode => {
+                claude::run_claude_turn(sessions, &sink, req, chat, stopped, steer_rx, follow_up_rx)
+                    .await
+            }
+            ExternalHarnessKind::Codex => {
+                self.run_codex_turn(sessions, &sink, req, chat, stopped, steer_rx, follow_up_rx)
+                    .await
+            }
+        };
+
+        chat_store_best_effort(&chat_id, &result, &sink);
+        result
+    }
+
+    /// Requests remote context compaction when supported by the active external harness (currently
+    /// native Codex `thread/compact/start`). Returns a status message on success.
+    pub async fn compact_session(
+        &self,
+        spec: &ExternalHarnessSpec,
+        workspace_root: &Path,
+        chat: &Chat,
+    ) -> anyhow::Result<String> {
+        match spec.kind {
+            ExternalHarnessKind::Codex => {
+                let Some(ext) = chat
+                    .external_session
+                    .as_ref()
+                    .filter(|s| s.kind == ExternalHarnessKind::Codex)
+                else {
+                    bail!("No active Codex session yet — send a prompt first before compacting.");
+                };
+                let key = SessionKey::new(&chat.id, spec, workspace_root);
+                let proc = self.get_or_spawn_codex(key, spec, workspace_root).await?;
+                let mut guard = proc.lock().await;
+                guard.compact_thread(&ext.session_id).await?;
+                Ok("Requested Codex remote thread compaction (`thread/compact/start`).".into())
+            }
+            ExternalHarnessKind::ClaudeCode => {
+                bail!(
+                    "Compaction is managed automatically by Claude Code CLI (send `/compact` only works on native Entropy or Codex CLI)."
+                )
+            }
+            ExternalHarnessKind::Acp => {
+                bail!(
+                    "Compaction is managed by the external ACP harness (ACP v1 does not expose a standard compact RPC)."
+                )
+            }
+        }
+    }
+
+    async fn get_or_spawn_acp(
+        &self,
+        key: SessionKey,
+        spec: &ExternalHarnessSpec,
+        workspace_root: &Path,
+    ) -> anyhow::Result<Arc<Mutex<acp_client::AcpClientProcess>>> {
+        let mut map = self.acp_sessions.lock().await;
+        if let Some(existing) = map.get(&key) {
+            let alive = {
+                let mut proc = existing.lock().await;
+                proc.is_alive()
+            };
+            if alive {
+                return Ok(Arc::clone(existing));
+            }
+            map.remove(&key);
+        }
+        let spawned = acp_client::AcpClientProcess::spawn(spec, workspace_root).await?;
+        let arc = Arc::new(Mutex::new(spawned));
+        map.insert(key, Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_acp_turn(
+        &self,
+        sessions: &SessionManager,
+        sink: &Arc<dyn EventSink>,
+        req: ExternalTurnRequest,
+        chat: &mut Chat,
+        stopped: watch::Receiver<bool>,
+        steer_rx: mpsc::UnboundedReceiver<Value>,
+        follow_up_rx: mpsc::UnboundedReceiver<Value>,
+    ) -> anyhow::Result<()> {
+        let key = SessionKey::new(&chat.id, &req.spec, &req.workspace_root);
+        let proc = self
+            .get_or_spawn_acp(key.clone(), &req.spec, &req.workspace_root)
+            .await?;
+        let res = {
+            let mut guard = proc.lock().await;
+            guard
+                .run_turn(sessions, sink, &req, chat, stopped, steer_rx, follow_up_rx)
+                .await
+        };
+        if res.is_err() {
+            let mut guard = proc.lock().await;
+            if !guard.is_alive() {
+                drop(guard);
+                self.acp_sessions.lock().await.remove(&key);
+            }
+        }
+        res
+    }
+
+    async fn get_or_spawn_codex(
+        &self,
+        key: SessionKey,
+        spec: &ExternalHarnessSpec,
+        workspace_root: &Path,
+    ) -> anyhow::Result<Arc<Mutex<codex::CodexClientProcess>>> {
+        let mut map = self.codex_sessions.lock().await;
+        if let Some(existing) = map.get(&key) {
+            let alive = {
+                let mut proc = existing.lock().await;
+                proc.is_alive()
+            };
+            if alive {
+                return Ok(Arc::clone(existing));
+            }
+            map.remove(&key);
+        }
+        let spawned = codex::CodexClientProcess::spawn(spec, workspace_root).await?;
+        let arc = Arc::new(Mutex::new(spawned));
+        map.insert(key, Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_codex_turn(
+        &self,
+        sessions: &SessionManager,
+        sink: &Arc<dyn EventSink>,
+        req: ExternalTurnRequest,
+        chat: &mut Chat,
+        stopped: watch::Receiver<bool>,
+        steer_rx: mpsc::UnboundedReceiver<Value>,
+        follow_up_rx: mpsc::UnboundedReceiver<Value>,
+    ) -> anyhow::Result<()> {
+        let key = SessionKey::new(&chat.id, &req.spec, &req.workspace_root);
+        let proc = self
+            .get_or_spawn_codex(key.clone(), &req.spec, &req.workspace_root)
+            .await?;
+        let res = {
+            let mut guard = proc.lock().await;
+            guard
+                .run_turn(sessions, sink, &req, chat, stopped, steer_rx, follow_up_rx)
+                .await
+        };
+        if res.is_err() {
+            let mut guard = proc.lock().await;
+            if !guard.is_alive() {
+                drop(guard);
+                self.codex_sessions.lock().await.remove(&key);
+            }
+        }
+        res
+    }
+}
+
+fn chat_store_best_effort(chat_id: &str, result: &anyhow::Result<()>, sink: &Arc<dyn EventSink>) {
+    sink.emit(HarnessEvent::State {
+        chat: chat_id.to_string(),
+        busy: false,
+        error: result.as_ref().err().map(|e| format!("{e:#}")),
+    });
+}
+
+/// Probes whether an external harness binary is installed and discovers its available models.
+pub async fn probe_external_harness(
+    spec: &ExternalHarnessSpec,
+    workspace_root: Option<&Path>,
+) -> ExternalProbeResult {
+    let resolved = find_binary_on_path(&spec.command);
+    if resolved.is_none() {
+        return ExternalProbeResult {
+            installed: false,
+            models: Vec::new(),
+            default_model: None,
+            warning: Some(format!(
+                "External harness binary `{}` was not found on PATH. Install it and sign in before sending prompts.",
+                spec.command
+            )),
+        };
+    }
+
+    match spec.kind {
+        ExternalHarnessKind::ClaudeCode => {
+            let models = claude::builtin_claude_models();
+            ExternalProbeResult {
+                installed: true,
+                models,
+                default_model: Some("default".to_string()),
+                warning: None,
+            }
+        }
+        ExternalHarnessKind::Codex => {
+            let cwd = workspace_root
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            match tokio::time::timeout(
+                Duration::from_secs(6),
+                codex::probe_codex_models(spec, &cwd),
+            )
+            .await
+            {
+                Ok(Ok((models, default_model))) if !models.is_empty() => ExternalProbeResult {
+                    installed: true,
+                    models,
+                    default_model,
+                    warning: None,
+                },
+                Ok(Ok(_)) => ExternalProbeResult {
+                    installed: true,
+                    models: codex::fallback_codex_models(),
+                    default_model: Some("default".to_string()),
+                    warning: None,
+                },
+                Ok(Err(err)) => ExternalProbeResult {
+                    installed: true,
+                    models: codex::fallback_codex_models(),
+                    default_model: Some("default".to_string()),
+                    warning: Some(format!(
+                        "Codex CLI found, but model probe failed ({err:#}); using CLI default."
+                    )),
+                },
+                Err(_) => ExternalProbeResult {
+                    installed: true,
+                    models: codex::fallback_codex_models(),
+                    default_model: Some("default".to_string()),
+                    warning: None,
+                },
+            }
+        }
+        ExternalHarnessKind::Acp => {
+            let cwd = workspace_root
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let fallback_models = || {
+                vec![ModelInfo {
+                    id: "default".to_string(),
+                    context_window: None,
+                    max_context_window: None,
+                    label: Some("harness default".to_string()),
+                    load_status: None,
+                    rank: None,
+                }]
+            };
+            match tokio::time::timeout(
+                Duration::from_secs(6),
+                acp_client::probe_acp_models(spec, &cwd),
+            )
+            .await
+            {
+                Ok(Ok((models, default_model))) if !models.is_empty() => ExternalProbeResult {
+                    installed: true,
+                    models,
+                    default_model,
+                    warning: None,
+                },
+                _ => ExternalProbeResult {
+                    installed: true,
+                    models: fallback_models(),
+                    default_model: Some("default".to_string()),
+                    warning: None,
+                },
+            }
+        }
+    }
+}
+
+/// Resolves once `*rx` becomes `true`, dropping the non-`Send` `watch::Ref` immediately so
+/// callers remain `Send` across `tokio::select!` arms.
+pub(crate) async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Builds a `tokio::process::Command` for spawning an external harness subprocess with piped stdio
+/// and `kill_on_drop(true)`.
+pub(crate) fn build_harness_command(
+    spec: &ExternalHarnessSpec,
+    extra_args: &[String],
+    workspace_root: &Path,
+) -> Command {
+    let mut cmd = Command::new(&spec.command);
+    cmd.args(&spec.args);
+    cmd.args(extra_args);
+    cmd.current_dir(workspace_root);
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+/// Spawns a background reader that captures the trailing stderr lines of a child process.
+pub(crate) fn spawn_stderr_collector<R: AsyncRead + Unpin + Send + 'static>(
+    stderr: R,
+) -> Arc<Mutex<VecDeque<String>>> {
+    let tail = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_TAIL_LINES)));
+    let tail_bg = Arc::clone(&tail);
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut guard = tail_bg.lock().await;
+            if guard.len() >= MAX_STDERR_TAIL_LINES {
+                guard.pop_front();
+            }
+            guard.push_back(trimmed.to_string());
+        }
+    });
+    tail
+}
+
+/// Formats the captured stderr tail for inclusion in an error message.
+pub(crate) async fn format_stderr_tail(tail: &Arc<Mutex<VecDeque<String>>>) -> String {
+    let guard = tail.lock().await;
+    if guard.is_empty() {
+        String::new()
+    } else {
+        let joined: Vec<&str> = guard.iter().map(String::as_str).collect();
+        format!("\nStderr:\n{}", joined.join("\n"))
+    }
+}
+
+/// Reads a single newline-delimited UTF-8 line with a hard byte ceiling (`MAX_HARNESS_LINE_BYTES`).
+pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> anyhow::Result<Option<String>> {
+    buf.clear();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .context("reading external harness stdout")?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > MAX_HARNESS_LINE_BYTES {
+                bail!("external harness emitted a single line exceeding {MAX_HARNESS_LINE_BYTES} bytes");
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let n = available.len();
+        if buf.len().saturating_add(n) > MAX_HARNESS_LINE_BYTES {
+            bail!("external harness emitted a single line exceeding {MAX_HARNESS_LINE_BYTES} bytes");
+        }
+        buf.extend_from_slice(available);
+        reader.consume(n);
+    }
+    let line = String::from_utf8_lossy(buf).trim_end_matches(['\r', '\n']).to_string();
+    Ok(Some(line))
+}
+
+/// Extracts plain text from a canonical Entropy OpenAI-format user message JSON value.
+pub(crate) fn extract_prompt_text_from_message(msg: &Value) -> String {
+    match &msg["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| {
+                if p["type"].as_str() == Some("text") {
+                    p["text"].as_str()
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Normalizes an external harness tool name & arguments into Entropy's familiar tool card names
+/// (`bash`, `read`, `edit`, `write`, `glob`, `grep`, etc.) so Entropy's transcript cards, live
+/// command tracker, and approval diff previews work out of the box.
+pub(crate) fn normalize_external_tool_call(
+    raw_name: &str,
+    raw_args: &Value,
+) -> (String, String) {
+    let lower = raw_name.trim().to_ascii_lowercase();
+    let canonical_name = match lower.as_str() {
+        "bash" | "shell" | "execute" | "exec" | "commandexecution" | "command_execution"
+        | "run_command" | "run_shell_command" | "terminal" => "bash".to_string(),
+        "read" | "read_file" | "readfile" | "view_file" | "fs_read" => "read".to_string(),
+        "edit" | "str_replace" | "edit_file" | "apply_patch" | "filechange" | "file_change"
+        | "multiedit" | "multi_edit" => "edit".to_string(),
+        "write" | "write_file" | "writefile" | "create_file" => "write".to_string(),
+        "glob" | "find_files" | "list_files" | "ls" => "glob".to_string(),
+        "grep" | "search" | "ripgrep" | "grep_search" | "code_search" => "grep".to_string(),
+        "websearch" | "web_search" => "web_search".to_string(),
+        "webfetch" | "web_fetch" => "web_fetch".to_string(),
+        _ => raw_name.trim().to_string(),
+    };
+
+    // Normalize common argument keys so Entropy's tool card summarizer & bash tracker recognize them.
+    let normalized_args = if canonical_name == "bash" {
+        if let Some(obj) = raw_args.as_object() {
+            let cmd = obj
+                .get("command")
+                .or_else(|| obj.get("cmd"))
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Array(arr) => Some(
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ),
+                    _ => None,
+                });
+            if let Some(command) = cmd {
+                let mut m = serde_json::Map::new();
+                m.insert("command".into(), Value::String(command));
+                if let Some(cwd) = obj.get("cwd").or_else(|| obj.get("workdir")).and_then(Value::as_str) {
+                    m.insert("cwd".into(), Value::String(cwd.to_string()));
+                }
+                if let Some(desc) = obj.get("description").and_then(Value::as_str) {
+                    m.insert("description".into(), Value::String(desc.to_string()));
+                }
+                Value::Object(m)
+            } else {
+                raw_args.clone()
+            }
+        } else if let Some(s) = raw_args.as_str() {
+            json!({ "command": s })
+        } else {
+            raw_args.clone()
+        }
+    } else if matches!(canonical_name.as_str(), "read" | "edit" | "write") {
+        if let Some(obj) = raw_args.as_object() {
+            let mut m = obj.clone();
+            if !m.contains_key("path")
+                && let Some(fp) = obj
+                    .get("file_path")
+                    .or_else(|| obj.get("filePath"))
+                    .or_else(|| obj.get("file"))
+                    .or_else(|| obj.get("target_file"))
+                    .cloned()
+            {
+                m.insert("path".into(), fp);
+            }
+            if canonical_name == "edit"
+                && !m.contains_key("old")
+                && let Some(old) = obj.get("old_string").or_else(|| obj.get("oldText")).cloned()
+            {
+                m.insert("old".into(), old);
+            }
+            if canonical_name == "edit"
+                && !m.contains_key("new")
+                && let Some(new) = obj.get("new_string").or_else(|| obj.get("newText")).cloned()
+            {
+                m.insert("new".into(), new);
+            }
+            Value::Object(m)
+        } else {
+            raw_args.clone()
+        }
+    } else {
+        raw_args.clone()
+    };
+
+    let args_str = match &normalized_args {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| "{}".into()),
+    };
+    (canonical_name, args_str)
+}
+
+/// Emits and records an assistant message announcing a tool call so Entropy's transcript renders
+/// the live tool card immediately.
+pub(crate) fn emit_assistant_tool_call(
+    sink: &Arc<dyn EventSink>,
+    chat: &mut Chat,
+    call_id: &str,
+    tool_name: &str,
+    arguments: &str,
+    leading_text: Option<&str>,
+    leading_reasoning: Option<&str>,
+) {
+    let mut msg = json!({
+        "role": "assistant",
+        "content": leading_text.unwrap_or(""),
+        "tool_calls": [{
+            "id": call_id,
+            "type": "function",
+            "function": {
+                "name": tool_name,
+                "arguments": arguments,
+            }
+        }]
+    });
+    if let Some(r) = leading_reasoning.filter(|s| !s.trim().is_empty()) {
+        msg["reasoning_content"] = Value::String(r.to_string());
+    }
+    chat.messages.push(msg.clone());
+    sink.emit(HarnessEvent::Message {
+        chat: chat.id.clone(),
+        message: msg,
+    });
+}
+
+/// Emits and records a `role: "tool"` completion result matching a prior `call_id`.
+pub(crate) fn emit_tool_result(
+    sink: &Arc<dyn EventSink>,
+    chat: &mut Chat,
+    call_id: &str,
+    tool_name: &str,
+    content: String,
+) {
+    let msg = json!({
+        "role": "tool",
+        "tool_call_id": call_id,
+        "name": tool_name,
+        "content": content,
+    });
+    chat.messages.push(msg.clone());
+    sink.emit(HarnessEvent::Message {
+        chat: chat.id.clone(),
+        message: msg,
+    });
+}
+
+/// Emits and records a final assistant text message (with optional reasoning block).
+pub(crate) fn emit_assistant_text(
+    sink: &Arc<dyn EventSink>,
+    chat: &mut Chat,
+    content: &str,
+    reasoning: Option<&str>,
+) {
+    if content.trim().is_empty() && reasoning.is_none_or(|r| r.trim().is_empty()) {
+        return;
+    }
+    let mut msg = json!({
+        "role": "assistant",
+        "content": content,
+    });
+    if let Some(r) = reasoning.filter(|s| !s.trim().is_empty()) {
+        msg["reasoning_content"] = Value::String(r.to_string());
+    }
+    chat.messages.push(msg.clone());
+    sink.emit(HarnessEvent::Message {
+        chat: chat.id.clone(),
+        message: msg,
+    });
+}
+
+/// Persists updated `external_session` metadata onto `chat` and flushes to disk asynchronously.
+pub(crate) async fn persist_external_chat(
+    store: &ChatStore,
+    chat: &mut Chat,
+    kind: ExternalHarnessKind,
+    provider: Option<&str>,
+    session_id: Option<&str>,
+) {
+    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+        chat.external_session = Some(ExternalSessionMeta {
+            kind,
+            provider: provider.map(str::to_string),
+            session_id: sid.to_string(),
+        });
+    }
+    let _ = store.save_async(chat).await;
+}
+
+/// Helper to bridge an external permission request into Entropy's `SessionManager::wait_approval`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn request_external_approval(
+    sessions: &SessionManager,
+    sink: &Arc<dyn EventSink>,
+    chat_id: &str,
+    call_id: &str,
+    tool_name: &str,
+    arguments: &str,
+    approvals: ApprovalPolicy,
+    stopped: &mut watch::Receiver<bool>,
+) -> bool {
+    if approvals == ApprovalPolicy::Never || sessions.is_auto_allow_session_for_chat(chat_id) {
+        return true;
+    }
+    let call = ToolCall {
+        id: call_id.to_string(),
+        name: tool_name.to_string(),
+        arguments: arguments.to_string(),
+    };
+    sessions
+        .wait_approval(sink.as_ref(), chat_id, &call, stopped)
+        .await
+}
+
+/// Helper to emit final [`HarnessEvent::Metrics`] after an external turn completes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_turn_metrics(
+    sink: &Arc<dyn EventSink>,
+    chat_id: &str,
+    elapsed_ms: u64,
+    tool_calls: usize,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cached_tokens: u64,
+    cache_write_tokens: u64,
+    estimated_cost_usd: Option<f64>,
+) {
+    sink.emit(HarnessEvent::Metrics {
+        chat: chat_id.to_string(),
+        metrics: TurnMetrics {
+            steps: 1,
+            tool_calls,
+            elapsed_ms,
+            llm_ms: elapsed_ms,
+            tool_ms: 0,
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens,
+            cache_write_tokens,
+            estimated_cost_usd,
+        },
+    });
+}

@@ -104,6 +104,7 @@ async fn rpc_handles_prompt_interactive_approval_replay_and_state() {
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
@@ -250,6 +251,7 @@ async fn rpc_continue_resumes_interrupted_turn_and_undo_restores_checkpoint() {
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
@@ -360,6 +362,7 @@ async fn rpc_parity_commands_cover_mode_model_fork_rewind_context_and_mcp() {
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
@@ -566,6 +569,7 @@ async fn rpc_worktree_patches_list_apply_and_discard() {
             connecting: false,
             auto_detected: false,
             startup_warning: None,
+            external_harness: None,
         },
         config: EntropyConfig::default(),
         approvals: ApprovalPolicy::Never,
@@ -671,6 +675,7 @@ async fn rpc_exits_cleanly_on_stdout_broken_pipe() {
             connecting: false,
             auto_detected: false,
             startup_warning: None,
+            external_harness: None,
         },
         config: EntropyConfig::default(),
         approvals: ApprovalPolicy::Commands,
@@ -755,6 +760,7 @@ async fn rpc_compact_does_not_block_stop_and_tightening_approvals_clears_overrid
             connecting: false,
             auto_detected: false,
             startup_warning: None,
+            external_harness: None,
         },
         config: EntropyConfig::default(),
         approvals: ApprovalPolicy::Never,
@@ -900,6 +906,7 @@ async fn rpc_broken_stdout_cancels_active_turn_instead_of_bypassing_cleanup() {
             connecting: false,
             auto_detected: false,
             startup_warning: None,
+            external_harness: None,
         },
         config: EntropyConfig::default(),
         approvals: ApprovalPolicy::Never,
@@ -1103,6 +1110,7 @@ async fn rpc_mcp_read_resource_and_get_prompt_respect_runtime_mode_and_sandbox()
             connecting: false,
             auto_detected: false,
             startup_warning: None,
+            external_harness: None,
         },
         config: entropy_cfg,
         approvals: ApprovalPolicy::Never,
@@ -1247,6 +1255,7 @@ async fn rpc_mcp_read_resource_and_get_prompt_respect_runtime_mode_and_sandbox()
             connecting: false,
             auto_detected: false,
             startup_warning: None,
+            external_harness: None,
         },
         config: mixed_cfg,
         approvals: ApprovalPolicy::Never,
@@ -1354,6 +1363,7 @@ async fn rpc_set_mode_and_set_sandbox_do_not_block_stdin_loop_on_slow_mcp_connec
             connecting: false,
             auto_detected: false,
             startup_warning: None,
+            external_harness: None,
         },
         config: entropy_cfg,
         approvals: ApprovalPolicy::Never,
@@ -1495,6 +1505,7 @@ async fn rpc_quit_cancels_inflight_side_chat_without_stalling() {
             connecting: false,
             auto_detected: false,
             startup_warning: None,
+            external_harness: None,
         },
         config: EntropyConfig::default(),
         approvals: ApprovalPolicy::Never,

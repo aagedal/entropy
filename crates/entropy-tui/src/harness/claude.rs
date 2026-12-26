@@ -1,0 +1,612 @@
+//! Native Claude Code CLI driver (`claude -p --input-format stream-json --output-format stream-json`).
+//!
+//! Invokes the user's installed `claude` CLI directly (preserving their Claude Pro/Max or Team
+//! subscription login via `claude login`), supports multi-turn `--resume <session_id>`, streams
+//! text & thinking deltas, normalizes Claude tool_use/tool_result blocks into Entropy tool cards,
+//! and bridges interactive permission `control_request` prompts into Entropy's approval modal.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, bail};
+use entropy::{
+    ApprovalPolicy, Chat, EventSink, ExternalHarnessKind, HarnessEvent, ModelInfo, ReasoningEffort,
+    SessionManager,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, watch};
+
+use super::{
+    DEFAULT_EXTERNAL_CONTEXT_WINDOW, ExternalTurnRequest, build_harness_command,
+    emit_assistant_text, emit_assistant_tool_call, emit_tool_result, emit_turn_metrics,
+    format_stderr_tail, normalize_external_tool_call, persist_external_chat, read_bounded_line,
+    request_external_approval, spawn_stderr_collector,
+};
+
+/// Built-in model aliases selectable in Entropy's `/model` picker for Claude Code CLI.
+pub(crate) fn builtin_claude_models() -> Vec<ModelInfo> {
+    vec![
+        ModelInfo {
+            id: "default".into(),
+            context_window: Some(200_000),
+            max_context_window: None,
+            label: Some("Claude CLI default".into()),
+            load_status: None,
+            rank: None,
+        },
+        ModelInfo {
+            id: "sonnet".into(),
+            context_window: Some(200_000),
+            max_context_window: None,
+            label: Some("Claude Sonnet (latest)".into()),
+            load_status: None,
+            rank: None,
+        },
+        ModelInfo {
+            id: "opus".into(),
+            context_window: Some(200_000),
+            max_context_window: None,
+            label: Some("Claude Opus (latest)".into()),
+            load_status: None,
+            rank: None,
+        },
+        ModelInfo {
+            id: "haiku".into(),
+            context_window: Some(200_000),
+            max_context_window: None,
+            label: Some("Claude Haiku (latest)".into()),
+            load_status: None,
+            rank: None,
+        },
+    ]
+}
+
+fn claude_permission_mode(plan_mode: bool, approvals: ApprovalPolicy) -> &'static str {
+    if plan_mode {
+        "plan"
+    } else {
+        match approvals {
+            ApprovalPolicy::Never => "bypassPermissions",
+            ApprovalPolicy::Commands => "acceptEdits",
+            ApprovalPolicy::Everything => "default",
+        }
+    }
+}
+
+fn claude_effort_arg(effort: ReasoningEffort) -> Option<&'static str> {
+    match effort {
+        ReasoningEffort::Auto | ReasoningEffort::Off => None,
+        ReasoningEffort::Low => Some("low"),
+        ReasoningEffort::Medium => Some("medium"),
+        ReasoningEffort::High => Some("high"),
+        ReasoningEffort::XHigh => Some("max"),
+    }
+}
+
+/// Runs a single user turn through the native Claude Code CLI in bidirectional `stream-json` mode.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_claude_turn(
+    sessions: &SessionManager,
+    sink: &Arc<dyn EventSink>,
+    req: ExternalTurnRequest,
+    chat: &mut Chat,
+    mut stopped: watch::Receiver<bool>,
+    mut steer_rx: mpsc::UnboundedReceiver<Value>,
+    _follow_up_rx: mpsc::UnboundedReceiver<Value>,
+) -> anyhow::Result<()> {
+    let started = Instant::now();
+
+    let mut extra_args = vec![
+        "-p".to_string(),
+        "--input-format".to_string(),
+        "stream-json".to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--verbose".to_string(),
+        "--include-partial-messages".to_string(),
+        "--permission-mode".to_string(),
+        claude_permission_mode(req.plan_mode, req.approvals).to_string(),
+    ];
+    if req.approvals != ApprovalPolicy::Never {
+        extra_args.push("--permission-prompts".to_string());
+        extra_args.push("host".to_string());
+    }
+    if let Some(model) = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+    {
+        extra_args.push("--model".to_string());
+        extra_args.push(model.to_string());
+    }
+    if let Some(effort) = claude_effort_arg(req.reasoning_effort) {
+        extra_args.push("--effort".to_string());
+        extra_args.push(effort.to_string());
+    }
+    if let Some(saved) = chat
+        .external_session
+        .as_ref()
+        .filter(|s| s.kind == ExternalHarnessKind::ClaudeCode && !s.session_id.trim().is_empty())
+    {
+        extra_args.push("--resume".to_string());
+        extra_args.push(saved.session_id.clone());
+    }
+
+    let mut cmd = build_harness_command(&req.spec, &extra_args, &req.workspace_root);
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "failed to spawn Claude Code CLI `{}` (is `claude` installed and logged in?)",
+            req.spec.command
+        )
+    })?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("Claude Code CLI missing stdin pipe")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("Claude Code CLI missing stdout pipe")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("Claude Code CLI missing stderr pipe")?;
+    let stderr_tail = spawn_stderr_collector(stderr);
+    let mut reader = BufReader::new(stdout);
+    let mut line_buf = Vec::with_capacity(8192);
+
+    // Send the user prompt as a stream-json user message envelope.
+    let user_envelope = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": req.prompt,
+        }
+    });
+    let mut payload = serde_json::to_string(&user_envelope)?;
+    payload.push('\n');
+    stdin
+        .write_all(payload.as_bytes())
+        .await
+        .context("writing user prompt to Claude Code CLI")?;
+    stdin.flush().await.ok();
+
+    let mut remote_session_id = chat
+        .external_session
+        .as_ref()
+        .filter(|s| s.kind == ExternalHarnessKind::ClaudeCode)
+        .map(|s| s.session_id.clone());
+    let mut streaming_text = String::new();
+    let mut streaming_thinking = String::new();
+    let mut emitted_tools: HashMap<String, String> = HashMap::new();
+    let mut completed_tools: HashMap<String, bool> = HashMap::new();
+    let mut tool_calls_count: usize = 0;
+    let mut last_final_text: Option<String> = None;
+    let mut prompt_tokens: u64 = 0;
+    let mut completion_tokens: u64 = 0;
+    let mut cached_tokens: u64 = 0;
+    let mut cache_write_tokens: u64 = 0;
+    let mut total_cost_usd: Option<f64> = None;
+    let mut context_window: u64 = DEFAULT_EXTERNAL_CONTEXT_WINDOW;
+    let mut cancel_sent = false;
+    let mut result_error: Option<String> = None;
+
+    loop {
+        let next_line = tokio::select! {
+            biased;
+            _ = super::wait_cancelled(&mut stopped), if !cancel_sent => {
+                cancel_sent = true;
+                let interrupt = json!({
+                    "type": "control_request",
+                    "request_id": "entropy-interrupt",
+                    "request": { "subtype": "interrupt" }
+                });
+                if let Ok(mut s) = serde_json::to_string(&interrupt) {
+                    s.push('\n');
+                    let _ = stdin.write_all(s.as_bytes()).await;
+                    let _ = stdin.flush().await;
+                }
+                let _ = child.start_kill();
+                break;
+            }
+            Some(steer_msg) = steer_rx.recv() => {
+                let steer_text = super::extract_prompt_text_from_message(&steer_msg);
+                if !steer_text.trim().is_empty() {
+                    let steer_env = json!({
+                        "type": "user",
+                        "message": { "role": "user", "content": steer_text }
+                    });
+                    if let Ok(mut s) = serde_json::to_string(&steer_env) {
+                        s.push('\n');
+                        let _ = stdin.write_all(s.as_bytes()).await;
+                        let _ = stdin.flush().await;
+                    }
+                }
+                continue;
+            }
+            line_res = read_bounded_line(&mut reader, &mut line_buf) => line_res?,
+        };
+
+        let Some(line) = next_line else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        if let Some(sid) = ev["session_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        {
+            remote_session_id = Some(sid.to_string());
+        }
+
+        match ev["type"].as_str().unwrap_or("") {
+            "system" => {
+                if ev["subtype"].as_str() == Some("init")
+                    && let Some(model) = ev["model"].as_str()
+                    && let Some(ctx) = entropy::infer_context_window(model)
+                {
+                    context_window = ctx;
+                }
+            }
+            "stream_event" => {
+                let inner = &ev["event"];
+                match inner["type"].as_str().unwrap_or("") {
+                    "content_block_delta" => {
+                        let delta = &inner["delta"];
+                        match delta["type"].as_str().unwrap_or("") {
+                            "text_delta" => {
+                                if let Some(t) = delta["text"].as_str() {
+                                    streaming_text.push_str(t);
+                                    sink.emit(HarnessEvent::Delta {
+                                        chat: chat.id.clone(),
+                                        content: streaming_text.clone(),
+                                        reasoning: streaming_thinking.clone(),
+                                    });
+                                }
+                            }
+                            "thinking_delta" => {
+                                if let Some(t) = delta["thinking"].as_str() {
+                                    streaming_thinking.push_str(t);
+                                    sink.emit(HarnessEvent::Delta {
+                                        chat: chat.id.clone(),
+                                        content: streaming_text.clone(),
+                                        reasoning: streaming_thinking.clone(),
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    "message_start" => {
+                        let u = &inner["message"]["usage"];
+                        if let Some(inp) = u["input_tokens"].as_u64() {
+                            let cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                            let cache_create =
+                                u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                            let total_in = inp.saturating_add(cache_read).saturating_add(cache_create);
+                            if total_in > 0 {
+                                prompt_tokens = total_in;
+                                cached_tokens = cache_read;
+                                cache_write_tokens = cache_create;
+                                sink.emit(HarnessEvent::Usage {
+                                    chat: chat.id.clone(),
+                                    used: total_in,
+                                    size: context_window,
+                                    prompt: total_in,
+                                    completion: completion_tokens,
+                                    cached: cache_read,
+                                    cache_write: cache_create,
+                                    estimated: false,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "assistant" => {
+                let blocks = ev["message"]["content"].as_array();
+                let mut text_parts = Vec::new();
+                let mut think_parts = Vec::new();
+                let mut new_tool_uses: Vec<(String, String, Value)> = Vec::new();
+
+                if let Some(arr) = blocks {
+                    for b in arr {
+                        match b["type"].as_str().unwrap_or("") {
+                            "text" => {
+                                if let Some(t) = b["text"].as_str()
+                                    && !t.is_empty()
+                                {
+                                    text_parts.push(t.to_string());
+                                }
+                            }
+                            "thinking" => {
+                                if let Some(t) = b["thinking"].as_str()
+                                    && !t.is_empty()
+                                {
+                                    think_parts.push(t.to_string());
+                                }
+                            }
+                            "tool_use" => {
+                                let id = b["id"]
+                                    .as_str()
+                                    .unwrap_or("claude-tool")
+                                    .to_string();
+                                let name = b["name"].as_str().unwrap_or("tool").to_string();
+                                let input = b.get("input").cloned().unwrap_or_else(|| json!({}));
+                                if !emitted_tools.contains_key(&id) {
+                                    new_tool_uses.push((id, name, input));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                let combined_text = if !text_parts.is_empty() {
+                    text_parts.join("")
+                } else {
+                    streaming_text.clone()
+                };
+                let combined_think = if !think_parts.is_empty() {
+                    think_parts.join("\n")
+                } else {
+                    streaming_thinking.clone()
+                };
+
+                if !new_tool_uses.is_empty() {
+                    for (idx, (id, raw_name, input)) in new_tool_uses.into_iter().enumerate() {
+                        let (norm_name, args_str) = normalize_external_tool_call(&raw_name, &input);
+                        let lead_t = (idx == 0 && !combined_text.is_empty())
+                            .then_some(combined_text.as_str());
+                        let lead_r = (idx == 0 && !combined_think.is_empty())
+                            .then_some(combined_think.as_str());
+                        emit_assistant_tool_call(
+                            sink, chat, &id, &norm_name, &args_str, lead_t, lead_r,
+                        );
+                        emitted_tools.insert(id, norm_name);
+                        tool_calls_count += 1;
+                    }
+                    streaming_text.clear();
+                    streaming_thinking.clear();
+                    last_final_text = None;
+                } else if !combined_text.is_empty() || !combined_think.is_empty() {
+                    emit_assistant_text(
+                        sink,
+                        chat,
+                        &combined_text,
+                        (!combined_think.is_empty()).then_some(combined_think.as_str()),
+                    );
+                    last_final_text = Some(combined_text);
+                    streaming_text.clear();
+                    streaming_thinking.clear();
+                }
+            }
+            "user" => {
+                if let Some(arr) = ev["message"]["content"].as_array() {
+                    for b in arr {
+                        if b["type"].as_str() == Some("tool_result") {
+                            let call_id = b["tool_use_id"]
+                                .as_str()
+                                .unwrap_or("claude-tool")
+                                .to_string();
+                            if completed_tools.contains_key(&call_id) {
+                                continue;
+                            }
+                            let tool_name = emitted_tools
+                                .get(&call_id)
+                                .cloned()
+                                .unwrap_or_else(|| "tool".into());
+                            let content = extract_claude_tool_result(&b["content"]);
+                            let is_err = b["is_error"].as_bool().unwrap_or(false);
+                            let body = if is_err && !content.starts_with("Error:") {
+                                format!("Error: {content}")
+                            } else {
+                                content
+                            };
+                            emit_tool_result(sink, chat, &call_id, &tool_name, body);
+                            completed_tools.insert(call_id, true);
+                        }
+                    }
+                }
+            }
+            "control_request" => {
+                let request_id = ev["request_id"].as_str().unwrap_or("").to_string();
+                let req_body = &ev["request"];
+                if req_body["subtype"].as_str() == Some("can_use_tool") {
+                    let raw_name = req_body["tool_name"].as_str().unwrap_or("tool");
+                    let input = req_body.get("input").cloned().unwrap_or_else(|| json!({}));
+                    let (norm_name, args_str) = normalize_external_tool_call(raw_name, &input);
+                    let call_id = format!("claude-perm-{request_id}");
+                    let allowed = request_external_approval(
+                        sessions,
+                        sink,
+                        &chat.id,
+                        &call_id,
+                        &norm_name,
+                        &args_str,
+                        req.approvals,
+                        &mut stopped,
+                    )
+                    .await;
+                    let response = if allowed {
+                        json!({
+                            "type": "control_response",
+                            "response": {
+                                "subtype": "success",
+                                "request_id": request_id,
+                                "response": {
+                                    "behavior": "allow",
+                                    "updatedInput": input,
+                                }
+                            }
+                        })
+                    } else {
+                        json!({
+                            "type": "control_response",
+                            "response": {
+                                "subtype": "success",
+                                "request_id": request_id,
+                                "response": {
+                                    "behavior": "deny",
+                                    "message": "The user declined this tool call in Entropy TUI."
+                                }
+                            }
+                        })
+                    };
+                    if let Ok(mut s) = serde_json::to_string(&response) {
+                        s.push('\n');
+                        let _ = stdin.write_all(s.as_bytes()).await;
+                        let _ = stdin.flush().await;
+                    }
+                }
+            }
+            "result" => {
+                if let Some(u) = ev.get("usage").and_then(Value::as_object) {
+                    let inp = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cr = u
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cw = u
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let tot_in = inp.saturating_add(cr).saturating_add(cw);
+                    if tot_in > 0 {
+                        prompt_tokens = tot_in;
+                    }
+                    if out > 0 {
+                        completion_tokens = out;
+                    }
+                    cached_tokens = cr;
+                    cache_write_tokens = cw;
+                }
+                if let Some(cost) = ev["total_cost_usd"].as_f64() {
+                    total_cost_usd = Some(cost);
+                }
+                if ev["is_error"].as_bool().unwrap_or(false) {
+                    let err_text = ev["result"]
+                        .as_str()
+                        .or_else(|| ev["errors"].as_array().and_then(|a| a.first()).and_then(Value::as_str))
+                        .unwrap_or("Claude Code CLI returned an error");
+                    result_error = Some(err_text.to_string());
+                } else if last_final_text.is_none()
+                    && streaming_text.is_empty()
+                    && let Some(res_text) = ev["result"].as_str().filter(|s| !s.trim().is_empty())
+                {
+                    emit_assistant_text(sink, chat, res_text, None);
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // Close stdin cleanly so `claude -p` exits promptly after emitting its `result` event.
+    drop(stdin);
+    let exit_status = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait())
+        .await
+        .ok()
+        .and_then(Result::ok);
+
+    // Settle any emitted tool_use without a tool_result (e.g. if cancelled mid-tool).
+    for (call_id, name) in emitted_tools {
+        if !completed_tools.contains_key(&call_id) {
+            emit_tool_result(
+                sink,
+                chat,
+                &call_id,
+                &name,
+                if cancel_sent {
+                    "(cancelled)".into()
+                } else {
+                    "(completed)".into()
+                },
+            );
+        }
+    }
+    if !streaming_text.is_empty() || !streaming_thinking.is_empty() {
+        emit_assistant_text(
+            sink,
+            chat,
+            &streaming_text,
+            (!streaming_thinking.is_empty()).then_some(streaming_thinking.as_str()),
+        );
+    }
+
+    if prompt_tokens > 0 {
+        sink.emit(HarnessEvent::Usage {
+            chat: chat.id.clone(),
+            used: prompt_tokens,
+            size: context_window,
+            prompt: prompt_tokens,
+            completion: completion_tokens,
+            cached: cached_tokens,
+            cache_write: cache_write_tokens,
+            estimated: false,
+        });
+    }
+    emit_turn_metrics(
+        sink,
+        &chat.id,
+        started.elapsed().as_millis() as u64,
+        tool_calls_count,
+        prompt_tokens,
+        completion_tokens,
+        cached_tokens,
+        cache_write_tokens,
+        total_cost_usd,
+    );
+    persist_external_chat(
+        &req.store,
+        chat,
+        ExternalHarnessKind::ClaudeCode,
+        req.provider_id.as_deref(),
+        remote_session_id.as_deref(),
+    )
+    .await;
+
+    if let Some(err) = result_error {
+        bail!("Claude Code CLI error: {err}");
+    }
+    if !cancel_sent
+        && let Some(status) = exit_status
+        && !status.success()
+        && last_final_text.is_none()
+        && streaming_text.is_empty()
+    {
+        let tail = format_stderr_tail(&stderr_tail).await;
+        bail!("Claude Code CLI exited with {status}{tail}");
+    }
+    Ok(())
+}
+
+fn extract_claude_tool_result(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| {
+                if item["type"].as_str() == Some("text") {
+                    item["text"].as_str().map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}

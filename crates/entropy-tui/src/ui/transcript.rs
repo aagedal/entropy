@@ -2426,6 +2426,42 @@ fn render_welcome_card(out: &mut Vec<Line<'static>>, state: &AppState, width: us
                 Style::default().fg(c_accent()),
             ),
         ]
+    } else if let Some(ext) = state.connection.external_harness.as_ref() {
+        if state.connection.reachable {
+            vec![
+                Span::styled("Harness    ", Style::default().fg(c_muted())),
+                Span::styled(
+                    truncate_display(
+                        &format!(
+                            "⇄ {} ({}) · {}",
+                            state.connection.source_label,
+                            ext.kind.protocol_label(),
+                            if state.connection.model.is_empty() {
+                                "default"
+                            } else {
+                                &state.connection.model
+                            }
+                        ),
+                        card_inner.saturating_sub(11),
+                    ),
+                    Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+                ),
+            ]
+        } else {
+            vec![
+                Span::styled("Harness    ", Style::default().fg(c_muted())),
+                Span::styled(
+                    truncate_display(
+                        &format!(
+                            "`{}` not found on PATH — install it or press {ALT_P_LABEL} (`/provider`)",
+                            ext.command
+                        ),
+                        card_inner.saturating_sub(11),
+                    ),
+                    Style::default().fg(c_err()),
+                ),
+            ]
+        }
     } else if state.connection.reachable {
         vec![
             Span::styled("Backend    ", Style::default().fg(c_muted())),
@@ -2457,6 +2493,18 @@ fn render_welcome_card(out: &mut Vec<Line<'static>>, state: &AppState, width: us
 
     let ws_display = shorten_home_path(&state.workspace_root);
     body.push(backend_line);
+    if state.connection.is_external_harness() {
+        body.push(vec![
+            Span::styled("Notice     ", Style::default().fg(c_muted())),
+            Span::styled(
+                truncate_display(
+                    "External CLI backend (uses your CLI login) — /tools, /minimal, /mcp, /oracle & Entropy sandbox don't apply",
+                    card_inner.saturating_sub(11),
+                ),
+                Style::default().fg(c_warn()),
+            ),
+        ]);
+    }
     body.push(vec![
         Span::styled("Workspace  ", Style::default().fg(c_muted())),
         Span::styled(

@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use crate::checkpoint::TurnCheckpoint;
 use crate::context::PruneState;
 use crate::engine::ToolCall;
+use crate::models::ExternalHarnessKind;
 use crate::tools::ReplayPolicy;
 
 /// Maximum number of per-turn file checkpoints persisted per chat.
@@ -320,6 +321,17 @@ pub struct SubagentMeta {
     pub last_context_tokens: Option<u64>,
 }
 
+/// Remote session metadata persisted on a [`Chat`] when turns were run through an external CLI
+/// harness (ACP, Claude Code CLI, or Codex CLI), allowing `/resume` to reattach to the harness's
+/// native session/thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalSessionMeta {
+    pub kind: ExternalHarnessKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    pub session_id: String,
+}
+
 /// One conversation with the agent about a project, as the model sees it (OpenAI messages,
 /// without the system prompt, which is made fresh for each request).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -341,6 +353,9 @@ pub struct Chat {
     /// header prefix fast-path identifies top-level chats without scanning multi-MB transcripts.
     #[serde(default)]
     pub subagent: Option<SubagentMeta>,
+    /// Optional external CLI harness session handle for resuming remote ACP/Claude/Codex sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_session: Option<ExternalSessionMeta>,
     /// Shared task checklist tracked via the `tasks` tool (persisted & preserved across compaction).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<TaskItem>,
@@ -1181,6 +1196,7 @@ impl Chat {
             parent_id: None,
             forked_at: None,
             subagent: None,
+            external_session: None,
             tasks: Vec::new(),
             goal: None,
             session_cost_usd: 0.0,

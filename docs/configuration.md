@@ -77,8 +77,32 @@ All custom endpoints are stored as standard `[profiles.<name>]` entries in `~/.c
 | **Local** (auto-probed in parallel) | `superviser` (`:8787`), `llama-server` (`:8080`), `lmstudio` (`:1234`), `ollama` (`:11434`), `omlx` (`:8000`), `unsloth` (`:8888`) | Agent Superviser local API key is read automatically. |
 | **Cloud** (native wire adapters) | `openai` (Responses API), `anthropic` (Messages API), `gemini` (`streamGenerateContent`) | Automatic prompt caching / signed thinking blocks where supported. |
 | **Cloud** (OpenAI-compatible) | `openrouter`, `deepseek`, `groq`, `cerebras`, `xai`, `mistral`, `moonshot` (`kimi`), `zai` (`glm`/`zhipu`), `minimax`, `dashscope` (`qwen`), `together`, `fireworks`, `nvidia` (`nim`), `sambanova`, `deepinfra`, `nebius`, `huggingface` (`hf`), `vercel` (`ai-gateway`), `github-models`, `chutes`, `venice`, `baseten`, `ollama-cloud` | Reads standard `<PROVIDER>_API_KEY` env vars (and common aliases such as `GOOGLE_API_KEY`, `KIMI_API_KEY`, `ZHIPU_API_KEY`, `QWEN_API_KEY`, `HUGGINGFACE_HUB_TOKEN`) automatically. |
+| **External CLI Harnesses** (uses your CLI subscription) | `claude-code` (`claude`), `codex` (`codex app-server`), `antigravity` / `agy` (`agy acp`), `opencode` (`opencode acp`), `gemini-cli` (`gemini --experimental-acp`), `claude-acp`, `codex-acp` | Delegates turns to an installed external CLI over native drivers (`claude` stream-json, `codex app-server`) or ACP v1 stdio. |
 
-Per-profile options also include `base_url`, `wire`, `api_key_env`, `context_window`, `reasoning_effort`, `first_step_effort`, `reasoning_summary`, `verbosity` (`"auto"` | `"low"` | `"medium"` | `"high"`), `cache_warming` (`"off"` | `"idle"`), `stream_idle_timeout_secs`, `temperature`, `top_p`, `minimal_context`, `[profiles.<name>.toolset]`, `[profiles.<name>.extra_body]`, and `[profiles.<name>.headers]` (for custom gateway/proxy headers such as `cf-aig-authorization`, `OpenAI-Organization`, `anthropic-beta`, `Helicone-Auth`, `HTTP-Referer`, or `X-Title`).
+### External CLI Harness Backends (Subscriptions via Entropy TUI)
+
+You can drive external subscription-backed CLI coding harnesses through the Entropy TUI without configuring API keys in Entropy — authentication uses your existing CLI login (`claude login`, `codex login`, `gemini`, `opencode`, etc.).
+
+- **Switch interactively**: Press `Opt+P` / `Alt+P` (`/provider`) and select any entry under **`[Harness]`**, or run:
+  ```sh
+  entropy --provider claude-code
+  entropy --provider codex
+  entropy --provider agy
+  entropy --provider opencode
+  entropy --provider gemini-cli
+  ```
+- **Custom ACP or CLI harness profile** in `~/.config/entropy/config.toml` (trust-gated when placed in a project's `.entropy/config.toml`):
+  ```toml
+  [profiles.goose]
+  harness = "acp"        # "acp" | "claude-code" | "codex"
+  command = "goose"
+  args = ["acp"]
+  model = "default"
+  env = { GOOSE_MODE = "auto" }
+  ```
+- **Clear TUI indication & feature differences**: Whenever an external CLI harness is active, Entropy shows an `EXT · <HARNESS>` badge in the top bar, a persistent `⇄ External harness` banner strip, a welcome-card notice, and external-backend details in `/status`. Tools, context pruning/compaction, MCP/LSP servers, and sandboxing are owned by the external CLI; Entropy-native features such as `/tools` presets, `/minimal`, `/btw`, `/oracle`, `/review`, and idle cache warming are unavailable while an external harness is active (visual toggles like `/tools expand`, themes, diff/copy/vim, approvals, and git checkpoints continue to work).
+
+Per-profile options also include `base_url`, `wire`, `api_key_env`, `context_window`, `reasoning_effort`, `first_step_effort`, `reasoning_summary`, `verbosity` (`"auto"` | `"low"` | `"medium"` | `"high"`), `cache_warming` (`"off"` | `"idle"`), `stream_idle_timeout_secs`, `temperature`, `top_p`, `minimal_context`, `[profiles.<name>.toolset]`, `[profiles.<name>.extra_body]`, `[profiles.<name>.headers]`, and external CLI harness fields (`harness`, `command`, `args`, `env`).
 
 ---
 

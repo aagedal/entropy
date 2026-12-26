@@ -1404,6 +1404,7 @@ pub enum ProviderTarget {
     AddCustom,
     AutoLocal,
     Preset(&'static str),
+    Harness(&'static str),
 }
 
 /// One selectable entry in the `/provider` switcher overlay (profiles, local servers, cloud APIs).

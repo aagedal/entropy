@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::models::{
-    CacheWarmingMode, ReasoningEffort, ReasoningSummary, RequestOverrides, WireProtocol,
-    find_provider_by_url, find_provider_preset,
+    CacheWarmingMode, ExternalHarnessKind, ExternalHarnessSpec, ReasoningEffort, ReasoningSummary,
+    RequestOverrides, WireProtocol, find_harness_preset, find_provider_by_url,
+    find_provider_preset,
 };
 
 /// Default maximum column width for the main conversation area (transcript, banners, and prompt
@@ -166,6 +167,20 @@ pub struct ProfileConfig {
     /// Optional per-profile toolset preset and per-tool overrides (`[profiles.<name>.toolset]`).
     #[serde(default, skip_serializing_if = "crate::tools::ToolSetConfig::is_empty")]
     pub toolset: crate::tools::ToolSetConfig,
+    /// Optional external CLI harness backend (`"acp"`, `"claude-code"`, `"codex"`).
+    /// When set (or when `provider` names a built-in external harness preset), Entropy delegates
+    /// turns to the external CLI subprocess instead of running its native HTTP LLM loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<ExternalHarnessKind>,
+    /// Executable command for an external CLI harness profile (e.g. `"claude"`, `"codex"`, `"goose"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Extra CLI arguments passed when spawning an external CLI harness profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Extra environment variables passed to an external CLI harness subprocess.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 impl ProfileConfig {
@@ -206,6 +221,53 @@ impl ProfileConfig {
             Self::infer_wire_for_target(self.provider.as_deref(), self.base_url.as_deref())
         })
     }
+
+    /// Resolves this profile into an [`ExternalHarnessSpec`] if it targets an external CLI harness
+    /// (via `harness = ...`, `command = ...`, or `provider = "<builtin-harness>"`).
+    pub fn external_harness_spec(&self) -> Option<ExternalHarnessSpec> {
+        let preset = self
+            .provider
+            .as_deref()
+            .and_then(find_harness_preset);
+        let kind = self.harness.or_else(|| preset.map(|p| p.kind))?;
+        let command = self
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| preset.map(|p| p.command.to_string()))
+            .or_else(|| match kind {
+                ExternalHarnessKind::ClaudeCode => Some("claude".to_string()),
+                ExternalHarnessKind::Codex => Some("codex".to_string()),
+                ExternalHarnessKind::Acp => None,
+            })?;
+        let args = if !self.args.is_empty() {
+            self.args.clone()
+        } else if let Some(p) = preset {
+            p.args.iter().map(|s| (*s).to_string()).collect()
+        } else if kind == ExternalHarnessKind::Codex {
+            vec!["app-server".to_string(), "--stdio".to_string()]
+        } else {
+            Vec::new()
+        };
+        Some(ExternalHarnessSpec {
+            kind,
+            command,
+            args,
+            env: self.env.clone(),
+        })
+    }
+
+    /// Returns `true` when this profile delegates turns to an external CLI harness.
+    pub fn is_external_harness(&self) -> bool {
+        self.harness.is_some()
+            || self
+                .provider
+                .as_deref()
+                .and_then(find_harness_preset)
+                .is_some()
+    }
 }
 
 /// Effective endpoint settings resolved from config, active profile, and provider preset.
@@ -231,6 +293,8 @@ pub struct ResolvedEndpointConfig {
     pub stream_idle_timeout_secs: Option<u64>,
     pub minimal_context: Option<bool>,
     pub request_overrides: RequestOverrides,
+    /// When set, turns are delegated to this external CLI harness subprocess instead of HTTP APIs.
+    pub external_harness: Option<ExternalHarnessSpec>,
 }
 
 /// Optional per-mode model/profile pinning (`[modes]` in `config.toml`), enabling Aider/Roo-style
@@ -376,6 +440,10 @@ impl std::fmt::Debug for ProfileConfig {
             .field("header_keys", &self.headers.keys().collect::<Vec<_>>())
             .field("minimal_context", &self.minimal_context)
             .field("toolset", &self.toolset)
+            .field("harness", &self.harness)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -400,6 +468,7 @@ impl std::fmt::Debug for ResolvedEndpointConfig {
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
             .field("minimal_context", &self.minimal_context)
             .field("request_overrides", &self.request_overrides)
+            .field("external_harness", &self.external_harness)
             .finish()
     }
 }

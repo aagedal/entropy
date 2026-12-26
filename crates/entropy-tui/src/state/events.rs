@@ -1,5 +1,6 @@
 //! Background event ingestion (`apply_event`), interactive approval replies, and turn steering.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use entropy::{HarnessEvent, SubagentEvent};
@@ -1065,8 +1066,26 @@ impl AppState {
                 self.idle_warm_count = 0;
                 let was_warning = conn.startup_warning.clone();
                 let reachable = conn.reachable;
-                let had_prior = !self.connection.base_url.is_empty() || !self.chat.messages.is_empty();
-                let summary = if reachable && !conn.model.is_empty() {
+                let had_prior = !self.connection.base_url.is_empty()
+                    || self.connection.is_external_harness()
+                    || !self.chat.messages.is_empty();
+                let summary = if let Some(ext) = &conn.external_harness {
+                    if reachable {
+                        Some(format!(
+                            "Switched to external CLI harness: {} ({} · `{}`). Tools, context, and compaction are managed by the external CLI; some Entropy features are unavailable.",
+                            conn.source_label,
+                            ext.kind.protocol_label(),
+                            ext.command_display(),
+                        ))
+                    } else {
+                        was_warning.or_else(|| {
+                            Some(format!(
+                                "External harness `{}` is not installed or not on PATH.",
+                                ext.command
+                            ))
+                        })
+                    }
+                } else if reachable && !conn.model.is_empty() {
                     Some(format!(
                         "Connected to {} ({}) · model `{}`.",
                         conn.source_label, conn.base_url, conn.model
@@ -1075,7 +1094,14 @@ impl AppState {
                     was_warning.or_else(|| Some(format!("Updated endpoint to {}.", conn.base_url)))
                 };
                 self.usage_size = conn.context_window;
+                let switched_ext = self.connection.external_harness != conn.external_harness;
                 self.connection = conn;
+                if switched_ext {
+                    let rt = Arc::clone(&self.external_harness);
+                    tokio::spawn(async move {
+                        rt.shutdown_all().await;
+                    });
+                }
                 if !self.busy && self.welcome_anim_remaining == 0 && self.chat.messages.is_empty() {
                     self.tick = 0;
                 }

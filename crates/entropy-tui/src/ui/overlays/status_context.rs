@@ -135,6 +135,49 @@ pub(super) fn draw_status_overlay(
                     state.connection.reasoning_summary.config_value(),
                 ),
             };
+            if let Some(ext) = state.connection.external_harness.as_ref() {
+                lines.push(section_hdr("External CLI Harness Backend"));
+                lines.push(kv_hint(
+                    "Harness",
+                    format!(
+                        "⇄ {} ({})",
+                        sanitize_terminal_text(&state.connection.source_label),
+                        ext.kind.protocol_label()
+                    ),
+                    c_warn(),
+                    &provider_hint,
+                ));
+                lines.push(kv(
+                    "Command",
+                    ext.command_display(),
+                    if state.connection.reachable { c_ok() } else { c_err() },
+                ));
+                lines.push(kv_hint(
+                    "Model",
+                    if state.connection.model.is_empty() {
+                        "default (CLI managed)".into()
+                    } else {
+                        sanitize_terminal_text(&state.connection.model)
+                    },
+                    c_accent_alt(),
+                    &model_hint,
+                ));
+                lines.push(kv(
+                    "Remote session",
+                    state
+                        .chat
+                        .external_session
+                        .as_ref()
+                        .map(|s| s.session_id.clone())
+                        .unwrap_or_else(|| "(starts on first prompt)".into()),
+                    c_muted(),
+                ));
+                lines.push(kv(
+                    "Feature note",
+                    "Tools, context pruning, MCP/LSP & sandbox run in the external CLI; /tools, /minimal, /btw, /oracle & cache warming are unavailable.".into(),
+                    c_warn(),
+                ));
+            } else {
             lines.push(section_hdr("Endpoint & Model"));
             lines.push(kv_hint(
                 "Provider / Source",
@@ -204,6 +247,7 @@ pub(super) fn draw_status_overlay(
                 },
                 "config.toml: cache_warming = \"idle\"|\"off\" ([e])",
             ));
+            }
             if let Some(rl) = entropy::latest_endpoint_rate_limit(&ep.completions_url) {
                 let summary = rl.summary_line();
                 if !summary.is_empty() {
@@ -299,6 +343,19 @@ pub(super) fn draw_status_overlay(
             ));
         }
         1 => {
+            if let Some(ext) = state.connection.external_harness.as_ref() {
+                lines.push(section_hdr("External Harness Context Notice"));
+                lines.push(kv(
+                    "Managed by",
+                    format!(
+                        "{} ({}) — Entropy's Stage 1/2 pruning & prompt breakdown are inactive",
+                        sanitize_terminal_text(&state.connection.source_label),
+                        ext.kind.protocol_label(),
+                    ),
+                    c_warn(),
+                ));
+                lines.push(Line::default());
+            }
             let bd = state.cached_context_breakdown();
             let bar_w = (chunks[1].width as usize).saturating_sub(4).max(20);
             lines.push(section_hdr("Context Window & Compaction"));
@@ -447,6 +504,19 @@ pub(super) fn draw_status_overlay(
             }
         }
         2 => {
+            if let Some(ext) = state.connection.external_harness.as_ref() {
+                lines.push(section_hdr("External Harness Security Notice"));
+                lines.push(kv(
+                    "Enforcement",
+                    format!(
+                        "Delegated to {} ({}) — Entropy forwards approval & sandbox intent best-effort",
+                        sanitize_terminal_text(&state.connection.source_label),
+                        ext.kind.protocol_label(),
+                    ),
+                    c_warn(),
+                ));
+                lines.push(Line::default());
+            }
             let approval_str = match state.effective_approvals() {
                 entropy::ApprovalPolicy::Commands => "commands (ask shell; auto-allow safe reads)",
                 entropy::ApprovalPolicy::Everything => "everything (ask edits + shell)",
@@ -552,6 +622,19 @@ pub(super) fn draw_status_overlay(
             }
         }
         _ => {
+            if let Some(ext) = state.connection.external_harness.as_ref() {
+                lines.push(section_hdr("External Harness Tools & Extensions Notice"));
+                lines.push(kv(
+                    "Owned by",
+                    format!(
+                        "{} ({}) — Entropy's tool presets, MCP & LSP integrations are not used for turns",
+                        sanitize_terminal_text(&state.connection.source_label),
+                        ext.kind.protocol_label(),
+                    ),
+                    c_warn(),
+                ));
+                lines.push(Line::default());
+            }
             let active_ts = state.effective_toolset();
             let minimal_active =
                 active_ts.is_bash_only() && state.capabilities.bash && state.capabilities.edits;

@@ -54,6 +54,7 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
     let mut state = AppState::new(
         root.clone(),
@@ -844,6 +845,7 @@ fn renders_status_overlay_split_diff_and_router_model_badges() {
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
     let mut state = AppState::new(
         root.clone(),
@@ -951,6 +953,7 @@ fn inline_viewport_popups_shortcuts_scroll_skills_sanitization_and_cjk_approval_
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
     let mut state = AppState::new(
         root.clone(),
@@ -1559,6 +1562,7 @@ fn welcome_crest_fractional_context_gauge_live_flair_and_steer_order() {
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
     let mut state = AppState::new(
         root.clone(),
@@ -1944,6 +1948,7 @@ fn launch_screen_animates_across_ticks_and_caches_diff_and_cow_sanitizer() {
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
     let mut state = AppState::new(
         root.clone(),
@@ -2664,6 +2669,7 @@ fn subagent_sidebar_on_wide_screen_narrow_pill_distinct_color_and_main_agent_act
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
     let mut state = AppState::new(
         tmp.clone(),
@@ -2850,6 +2856,7 @@ fn context_overlay_renders_stacked_bar_breakdown_and_goal_header_badge() {
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
     let mut state = AppState::new(
         tmp.clone(),
@@ -2947,6 +2954,7 @@ fn slash_popup_and_list_overlays_center_selection_with_context_above_and_below()
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
     let mut state = AppState::new(
         tmp.clone(),
@@ -3687,6 +3695,7 @@ fn commands_sidebar_on_wide_screen_narrow_pill_stacked_and_expanded_overlay() {
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
     let mut state = AppState::new(
         tmp.clone(),
@@ -4839,6 +4848,7 @@ fn entropy_overlay_renders_3d_braille_and_paused_caption() {
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
     let mut state = AppState::new(
         root.clone(),
@@ -4966,6 +4976,7 @@ fn stats_overlay_renders_overview_model_list_detail_and_cost_prompt() {
         connecting: false,
         auto_detected: false,
         startup_warning: None,
+        external_harness: None,
     };
     let mut state = AppState::new(
         root.clone(),
