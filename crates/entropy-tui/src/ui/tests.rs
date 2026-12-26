@@ -4363,20 +4363,20 @@ fn review_regression_approval_full_preview_user_bg_fold_notices_and_clear_rewind
         "user-backgrounded command must classify as Backgrounded"
     );
 
-    // 3. `/clear` clears `FileReadTracker`, and `compute_context_breakdown` honors `max_tokens`.
+    // 3. `/clear` clears the active chat's `FileReadTracker`, and `compute_context_breakdown` honors `max_tokens`.
     state
         .sessions
-        .file_tracker()
+        .file_tracker_for_chat(&state.chat.id)
         .record(&tmp.join("a.rs"), b"fn a() {}\n");
-    assert!(!state.sessions.file_tracker().is_empty());
+    assert!(!state.sessions.file_tracker_for_chat(&state.chat.id).is_empty());
     state.chat.messages = vec![
         serde_json::json!({"role": "user", "content": "first"}),
         serde_json::json!({"role": "assistant", "content": "done"}),
     ];
     let _ = state.handle_slash_command("/clear");
     assert!(
-        state.sessions.file_tracker().is_empty(),
-        "`/clear` must clear FileReadTracker"
+        state.sessions.file_tracker_for_chat(&state.chat.id).is_empty(),
+        "`/clear` must clear the active chat's FileReadTracker"
     );
     state.connection.wire = entropy::WireProtocol::AnthropicMessages;
     state.connection.context_window = 1_000_000;
@@ -6443,19 +6443,32 @@ fn multi_thread_archive_preserves_disk_state_close_clears_draft_and_tools_overla
         panic!("expected Tools overlay");
     }
 
-    // 5. `/clear` must preserve shared file_tracker fingerprints while background threads exist.
+    // 5. `/clear` clears ONLY the active thread's per-chat `FileReadTracker` while preserving
+    //    parked background threads' file fingerprints.
     let tracked_file = root.join("sample.rs");
     let content = b"fn main() {}\n";
     std::fs::write(&tracked_file, content).unwrap();
+    let fg_id = state.chat.id.clone();
     state
         .sessions
-        .file_tracker()
+        .file_tracker_for_chat(&fg_id)
+        .record(&tracked_file, content);
+    state
+        .sessions
+        .file_tracker_for_chat(&new_id)
         .record(&tracked_file, content);
     state.chat.messages.push(json!({ "role": "user", "content": "msg" }));
     let _ = state.handle_slash_command("/clear");
     assert!(
-        state.sessions.file_tracker().is_fresh(&tracked_file, content),
-        "/clear must keep shared file_tracker fingerprints while background threads are open"
+        state.sessions.file_tracker_for_chat(&fg_id).is_empty(),
+        "/clear must clear the active thread's own file_tracker even while background threads are open"
+    );
+    assert!(
+        !state
+            .sessions
+            .file_tracker_for_chat(&new_id)
+            .is_fresh(&tracked_file, b"externally modified\n"),
+        "/clear on foreground must preserve parked background thread's file_tracker fingerprints"
     );
 
     let _ = std::fs::remove_dir_all(&root);

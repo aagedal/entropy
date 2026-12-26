@@ -334,7 +334,7 @@ pub(super) async fn try_handle_acp_slash_command(
         }
         "clear" => {
             sess.chat.clear_context();
-            sess.sessions.file_tracker().clear();
+            sess.sessions.clear_file_tracker_for_chat(&sess.chat.id);
             let _ = cfg.store.save(&mut sess.chat);
             emit_text_chunk(
                 writer,
@@ -556,7 +556,7 @@ pub(super) async fn try_handle_acp_slash_command(
             let sid = session_id.to_string();
             let writer = writer.clone();
             let internal_tx = internal_tx.clone();
-            let file_tracker = sess.sessions.file_tracker();
+            let file_tracker = sess.sessions.file_tracker_for_chat(&sess.chat.id);
             tokio::spawn(async move {
                 struct CompactPanicGuard {
                     internal_tx: mpsc::UnboundedSender<InternalEvent>,

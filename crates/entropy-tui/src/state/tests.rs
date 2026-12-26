@@ -4980,3 +4980,269 @@ fn ctrl_c_clears_pending_minimal_save_and_mcp_paste_and_worktree_scroll_and_chec
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn per_thread_isolation_for_file_tracker_approvals_and_persistent_runner() {
+    let mut state = test_state();
+    state.persistent_shell = true;
+    let id_a = state.chat.id.clone();
+
+    // Seed Thread A with messages, file_tracker fingerprint, per-chat approvals, and persistent runner.
+    let file = state.workspace_root.join("shared.rs");
+    std::fs::write(&file, b"fn a() {}\n").unwrap();
+    state
+        .sessions
+        .file_tracker_for_chat(&id_a)
+        .record(&file, b"fn a() {}\n");
+    state.sessions.allow_command_prefix_for_chat(&id_a, "cargo test");
+    state.sessions.set_auto_allow_session_for_chat(&id_a, true);
+    let _ = state.persistent_shell_runner();
+    let runner_a = state
+        .persistent_runner
+        .as_ref()
+        .map(|(_, r)| Arc::clone(r))
+        .expect("Thread A should have a persistent runner");
+    let weak_runner_a = Arc::downgrade(&runner_a);
+    state
+        .chat
+        .messages
+        .push(serde_json::json!({ "role": "user", "content": "thread A prompt" }));
+
+    // Open Thread B (parks Thread A).
+    state.open_new_thread(true);
+    let id_b = state.chat.id.clone();
+    assert_ne!(id_a, id_b);
+    assert!(
+        state.persistent_runner.is_none(),
+        "new Thread B must not inherit Thread A's persistent shell runner"
+    );
+    assert!(
+        !state.sessions.is_auto_allow_session_for_chat(&id_b),
+        "new Thread B must not inherit Thread A's auto-allow override"
+    );
+    assert!(
+        state.sessions.session_allowed_prefixes_for_chat(&id_b).is_empty(),
+        "new Thread B must not inherit Thread A's command prefix overrides"
+    );
+
+    // Seed Thread B with its own file tracker, approvals, and persistent runner.
+    state
+        .sessions
+        .file_tracker_for_chat(&id_b)
+        .record(&file, b"fn a() {}\n");
+    state.sessions.allow_command_prefix_for_chat(&id_b, "git status");
+    state.sessions.set_auto_allow_session_for_chat(&id_b, true);
+    let _ = state.persistent_shell_runner();
+    let runner_b = state
+        .persistent_runner
+        .as_ref()
+        .map(|(_, r)| Arc::clone(r))
+        .expect("Thread B should have its own persistent runner");
+    assert!(
+        !Arc::ptr_eq(&runner_a, &runner_b),
+        "Thread A and Thread B must use distinct PersistentShellRunner instances"
+    );
+    state
+        .chat
+        .messages
+        .push(serde_json::json!({ "role": "user", "content": "thread B prompt" }));
+
+    // `/clear`, `/approvals reset`, and `reset_transient_session_state` on Thread B must reset
+    // Thread B without touching parked Thread A.
+    let _ = state.handle_slash_command("/clear");
+    assert!(state.sessions.file_tracker_for_chat(&id_b).is_empty());
+    assert!(
+        !state
+            .sessions
+            .file_tracker_for_chat(&id_a)
+            .is_fresh(&file, b"mutated"),
+        "Thread A's file_tracker must stay intact after `/clear` on Thread B"
+    );
+
+    let _ = state.handle_slash_command("/approvals reset");
+    assert!(!state.sessions.is_auto_allow_session_for_chat(&id_b));
+    assert!(state.sessions.session_allowed_prefixes_for_chat(&id_b).is_empty());
+    assert!(state.sessions.is_auto_allow_session_for_chat(&id_a));
+    assert_eq!(
+        state.sessions.session_allowed_prefixes_for_chat(&id_a),
+        vec!["cargo test"]
+    );
+
+    state.reset_transient_session_state(false, false);
+    assert!(state.persistent_runner.is_none());
+    assert!(
+        state
+            .background_threads
+            .get(&id_a)
+            .and_then(|bg| bg.persistent_runner.as_ref())
+            .is_some_and(|(_, r)| Arc::ptr_eq(r, &runner_a)),
+        "reset_transient_session_state on Thread B must preserve parked Thread A's runner"
+    );
+
+    // Switching back to Thread A restores the exact same PersistentShellRunner.
+    state.switch_to_thread_or_session(&id_a);
+    assert!(
+        state
+            .persistent_runner
+            .as_ref()
+            .is_some_and(|(_, r)| Arc::ptr_eq(r, &runner_a))
+    );
+
+    // Closing Thread A frees its file tracker, approvals, and drops its PersistentShellRunner.
+    drop(runner_a);
+    drop(runner_b);
+    assert!(state.close_thread(&id_a, true).is_ok());
+    assert!(state.sessions.file_tracker_for_chat(&id_a).is_empty());
+    assert!(!state.sessions.is_auto_allow_session_for_chat(&id_a));
+    assert!(state.sessions.session_allowed_prefixes_for_chat(&id_a).is_empty());
+    assert!(
+        weak_runner_a.upgrade().is_none(),
+        "closing Thread A must drop its PersistentShellRunner immediately"
+    );
+
+    // Switching workspace drops all persistent runners, file trackers, and session approvals.
+    let _ = state.persistent_shell_runner();
+    let weak_runner_b = Arc::downgrade(&state.persistent_runner.as_ref().unwrap().1);
+    let other_ws = state.workspace_root.join("other-ws");
+    std::fs::create_dir_all(&other_ws).unwrap();
+    let _ = state.change_workspace_with_store(other_ws.to_str().unwrap(), None);
+    assert!(
+        weak_runner_b.upgrade().is_none(),
+        "workspace switch must drop all persistent shell runners"
+    );
+
+    let _ = std::fs::remove_dir_all(
+        state
+            .workspace_root
+            .parent()
+            .unwrap_or(&state.workspace_root),
+    );
+}
+
+#[test]
+fn stale_turn_finished_does_not_report_accepted_file_mutation() {
+    let mut state = test_state();
+    let project_id = state.project_id.clone();
+    let fg_id = state.chat.id.clone();
+
+    // 1. Foreground turn #1 mutates files -> accepted TurnFinished reports mutation = true.
+    let t1 = state.allocate_turn_id();
+    state.busy = true;
+    state.turn_may_have_mutated_files = true;
+    let out = state.apply_event_with_outcome(TuiEvent::TurnFinished {
+        project_id: project_id.clone(),
+        chat_id: fg_id.clone(),
+        turn_id: t1,
+        error: None,
+        checkpoint: None,
+        chat: None,
+    });
+    assert!(out.accepted_turn_mutated_files);
+    assert!(state.last_turn_may_have_mutated_files);
+    assert!(!state.busy);
+
+    // 2. Idle foreground thread still has `last_turn_may_have_mutated_files == true`,
+    //    but stale TurnFinished events (wrong turn_id, wrong project_id, or duplicate turn_id)
+    //    must NOT trigger another workspace refresh.
+    let stale_tid = state.apply_event_with_outcome(TuiEvent::TurnFinished {
+        project_id: project_id.clone(),
+        chat_id: fg_id.clone(),
+        turn_id: t1 + 99,
+        error: None,
+        checkpoint: None,
+        chat: None,
+    });
+    assert!(!stale_tid.accepted_turn_mutated_files);
+
+    let stale_proj = state.apply_event_with_outcome(TuiEvent::TurnFinished {
+        project_id: "other-project".into(),
+        chat_id: fg_id.clone(),
+        turn_id: t1,
+        error: None,
+        checkpoint: None,
+        chat: None,
+    });
+    assert!(!stale_proj.accepted_turn_mutated_files);
+
+    let dup_turn = state.apply_event_with_outcome(TuiEvent::TurnFinished {
+        project_id: project_id.clone(),
+        chat_id: fg_id.clone(),
+        turn_id: t1,
+        error: None,
+        checkpoint: None,
+        chat: None,
+    });
+    assert!(!dup_turn.accepted_turn_mutated_files);
+
+    // 3. Turn #2 is read-only; a stale TurnFinished from turn #1 must be rejected and not end turn #2,
+    //    and accepting turn #2 must report accepted_turn_mutated_files == false.
+    state.last_turn_may_have_mutated_files = true;
+    let t2 = state.allocate_turn_id();
+    state.busy = true;
+    state.turn_may_have_mutated_files = false;
+    let stale_during_t2 = state.apply_event_with_outcome(TuiEvent::TurnFinished {
+        project_id: project_id.clone(),
+        chat_id: fg_id.clone(),
+        turn_id: t1,
+        error: None,
+        checkpoint: None,
+        chat: None,
+    });
+    assert!(!stale_during_t2.accepted_turn_mutated_files);
+    assert!(state.busy, "stale TurnFinished must not end active turn #2");
+
+    let ro_t2 = state.apply_event_with_outcome(TuiEvent::TurnFinished {
+        project_id: project_id.clone(),
+        chat_id: fg_id.clone(),
+        turn_id: t2,
+        error: None,
+        checkpoint: None,
+        chat: None,
+    });
+    assert!(!ro_t2.accepted_turn_mutated_files);
+    assert!(!state.busy);
+
+    // 4. Parked background thread: accepted mutating TurnFinished reports true,
+    //    while subsequent stale TurnFinished (mismatched turn_id / project_id) reports false.
+    let bg_turn = state.allocate_turn_id();
+    state.busy = true;
+    state.turn_may_have_mutated_files = true;
+    state.open_new_thread(true);
+    let bg_accepted = state.apply_event_with_outcome(TuiEvent::TurnFinished {
+        project_id: project_id.clone(),
+        chat_id: fg_id.clone(),
+        turn_id: bg_turn,
+        error: None,
+        checkpoint: None,
+        chat: None,
+    });
+    assert!(bg_accepted.accepted_turn_mutated_files);
+    assert!(
+        state
+            .background_threads
+            .get(&fg_id)
+            .is_some_and(|bg| bg.last_turn_may_have_mutated_files)
+    );
+
+    let bg_stale_tid = state.apply_event_with_outcome(TuiEvent::TurnFinished {
+        project_id: project_id.clone(),
+        chat_id: fg_id.clone(),
+        turn_id: bg_turn + 50,
+        error: None,
+        checkpoint: None,
+        chat: None,
+    });
+    assert!(!bg_stale_tid.accepted_turn_mutated_files);
+
+    let bg_stale_proj = state.apply_event_with_outcome(TuiEvent::TurnFinished {
+        project_id: "wrong-proj".into(),
+        chat_id: fg_id.clone(),
+        turn_id: bg_turn,
+        error: None,
+        checkpoint: None,
+        chat: None,
+    });
+    assert!(!bg_stale_proj.accepted_turn_mutated_files);
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

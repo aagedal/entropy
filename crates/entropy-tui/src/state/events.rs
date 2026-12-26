@@ -6,7 +6,7 @@ use entropy::{HarnessEvent, SubagentEvent};
 use serde_json::json;
 
 use super::{
-    ActiveSubagent, AppState, BashCommandStatus, MAX_PERSISTED_CHECKPOINTS,
+    ActiveSubagent, AppState, ApplyEventOutcome, BashCommandStatus, MAX_PERSISTED_CHECKPOINTS,
     MAX_SUBAGENT_STEP_OUTPUT_BYTES, Overlay, PendingApproval, SubagentStep, TrackedBashCommand,
     TuiEvent, compute_approval_diff_preview_with_rules, filtered_models, truncate_inline,
 };
@@ -89,6 +89,18 @@ pub(super) fn classify_bash_tool_result(text: &str) -> (BashCommandStatus, Optio
 impl AppState {
     /// Applies a `TuiEvent` from background tasks.
     pub fn apply_event(&mut self, event: TuiEvent) {
+        let _ = self.apply_event_with_outcome(event);
+    }
+
+    /// Applies a `TuiEvent` from background tasks and returns structured outcome flags
+    /// (such as whether an accepted `TurnFinished` may have mutated workspace files).
+    pub fn apply_event_with_outcome(&mut self, event: TuiEvent) -> ApplyEventOutcome {
+        let mut outcome = ApplyEventOutcome::default();
+        self.apply_event_inner(event, &mut outcome);
+        outcome
+    }
+
+    fn apply_event_inner(&mut self, event: TuiEvent, outcome: &mut ApplyEventOutcome) {
         match event {
             TuiEvent::Harness { turn_id, event: he } => {
                 let event_chat = match &he {
@@ -1323,8 +1335,7 @@ impl AppState {
                             self.exit_transcript_copy_mode();
                             self.invalidate_transcript_cache();
                         }
-                        self.sessions.file_tracker().clear_read_ranges();
-                        self.sessions.file_tracker().clear_loaded_instructions();
+                        self.sessions.clear_file_tracker_caches_for_chat(&chat_id);
                         self.usage_used = 0;
                         self.usage_cached = 0;
                         self.usage_cache_write = 0;
@@ -1336,6 +1347,27 @@ impl AppState {
                     Err(e) => {
                         self.push_notice(format!("Compaction failed: {e}"), true);
                     }
+                }
+            }
+            TuiEvent::ExternalCompactFinished {
+                seq,
+                chat_id,
+                result,
+            } => {
+                if chat_id != self.chat.id {
+                    self.apply_background_external_compact_finished(seq, &chat_id, result);
+                    return;
+                }
+                if seq != self.compact_seq {
+                    return;
+                }
+                self.busy = false;
+                self.busy_label = None;
+                self.turn_started_at = None;
+                self.step_started_at = None;
+                match result {
+                    Ok(msg) => self.push_notice(msg, false),
+                    Err(e) => self.push_notice(e, true),
                 }
             }
             TuiEvent::HandoffFinished {
@@ -1356,6 +1388,7 @@ impl AppState {
                 self.step_started_at = None;
                 match result {
                     Ok(handoff) => {
+                        self.clear_chat_runtime_state(&source_chat_id);
                         self.chat = handoff.chat;
                         self.sync_active_thread_registration();
                         self.reset_transient_session_state(true, true);
@@ -1625,8 +1658,9 @@ impl AppState {
                     self.approval_feedback = None;
                     self.pending_question = None;
                     let used_subagent = std::mem::take(&mut self.turn_used_subagent);
-                    self.last_turn_may_have_mutated_files =
-                        std::mem::take(&mut self.turn_may_have_mutated_files);
+                    let mutated = std::mem::take(&mut self.turn_may_have_mutated_files);
+                    self.last_turn_may_have_mutated_files = mutated;
+                    outcome.accepted_turn_mutated_files = mutated;
                     if let Some(ckpt) = checkpoint {
                         self.checkpoints.push(ckpt);
                         if self.checkpoints.len() > MAX_PERSISTED_CHECKPOINTS {
@@ -1704,7 +1738,7 @@ impl AppState {
                         self.push_notice(err, true);
                     }
                 } else {
-                    if self.apply_background_turn_finished(
+                    if let Some(mutated) = self.apply_background_turn_finished(
                         &turn_project_id,
                         &chat_id,
                         turn_id,
@@ -1712,6 +1746,7 @@ impl AppState {
                         checkpoint.clone(),
                         finished_chat,
                     ) {
+                        outcome.accepted_turn_mutated_files = mutated;
                         return;
                     }
                     let deleted = self.sessions.is_deleted(&chat_id);

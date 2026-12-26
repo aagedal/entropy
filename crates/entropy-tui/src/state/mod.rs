@@ -34,21 +34,22 @@ pub(crate) use helpers::{
     canonicalize_workspace_path, mutate_global_config_file, parse_mcp_command_line,
 };
 pub use threads::{BackgroundThread, ThreadStatus};
+pub(crate) use threads::{ensure_title_from_prompt, restore_queued_prompt_to_bg_draft};
 pub use tools_inspect::{
     ParsedToolInstructions, ToolInspectState, extract_schema_params, extract_tool_instructions,
 };
 pub use tree::{build_session_tree, filtered_models, filtered_providers};
 pub use types::{
-    ActiveSubagent, AgentDetailView, BashCommandStatus, CliConfigOverrides, CommandAction,
-    CommandDetailView, CommandViewItem, MainAgentActivity, McpAddForm, McpOverlayState,
-    McpServerDetailView, NoticeEntry, Overlay, PendingApproval, PendingQuestionState,
-    PendingWorkspaceTrust, ProviderApiKeyPrompt, ProviderOption, ProviderTarget, QueuedPrompt,
-    RewindTurn, ScreenSelection, SelectionMode, SelectionPoint, SlashSuggestion, StatsCostPrompt,
-    SubagentStep, ThreadConfirmAction, ToastKind, ToolSaveTarget, ToolVisibility, TrackedBashCommand,
-    TranscriptCopyMode, TranscriptRowAction, TranscriptSearch, TranscriptSelection, TuiEvent,
-    TuiEventSink, TuiSubagentObserver, UpdateProgressState, VimVisualKind, WorkspaceCapabilities,
-    WorktreeSessionEntry, compute_approval_diff_preview_with_rules,
-    compute_approval_full_preview_with_rules,
+    ActiveSubagent, AgentDetailView, ApplyEventOutcome, BashCommandStatus, CliConfigOverrides,
+    CommandAction, CommandDetailView, CommandViewItem, MainAgentActivity, McpAddForm,
+    McpOverlayState, McpServerDetailView, NoticeEntry, Overlay, PendingApproval,
+    PendingQuestionState, PendingWorkspaceTrust, ProviderApiKeyPrompt, ProviderOption,
+    ProviderTarget, QueuedPrompt, RewindTurn, ScreenSelection, SelectionMode, SelectionPoint,
+    SlashSuggestion, StatsCostPrompt, SubagentStep, ThreadConfirmAction, ToastKind, ToolSaveTarget,
+    ToolVisibility, TrackedBashCommand, TranscriptCopyMode, TranscriptRowAction, TranscriptSearch,
+    TranscriptSelection, TuiEvent, TuiEventSink, TuiSubagentObserver, UpdateProgressState,
+    VimVisualKind, WorkspaceCapabilities, WorktreeSessionEntry,
+    compute_approval_diff_preview_with_rules, compute_approval_full_preview_with_rules,
 };
 #[cfg(test)]
 pub use types::{DeltaCoalescer, compute_approval_diff_preview, compute_approval_full_preview};
@@ -691,11 +692,31 @@ impl AppState {
         };
     }
 
-    pub fn effective_approvals(&self) -> ApprovalPolicy {
-        if self.sessions.is_auto_allow_session_for_chat(&self.chat.id) {
+    pub fn effective_approvals_for_chat(&self, chat_id: &str) -> ApprovalPolicy {
+        if self.sessions.is_auto_allow_session_for_chat(chat_id) {
             ApprovalPolicy::Never
         } else {
             self.approvals
+        }
+    }
+
+    pub fn effective_approvals(&self) -> ApprovalPolicy {
+        self.effective_approvals_for_chat(&self.chat.id)
+    }
+
+    /// Clears chat-scoped runtime state (`FileReadTracker` and session approval overrides) for
+    /// `chat_id` without affecting any other open thread.
+    pub(crate) fn clear_chat_runtime_state(&self, chat_id: &str) {
+        self.sessions.clear_file_tracker_for_chat(chat_id);
+        self.sessions.clear_session_approvals_for_chat(chat_id);
+    }
+
+    /// Drops persistent shell runners across the foreground thread and all parked background
+    /// threads (call when sandbox mode/paths, permissions, or workspace root changes).
+    pub(crate) fn clear_all_persistent_runners(&mut self) {
+        self.persistent_runner = None;
+        for bg in self.background_threads.values_mut() {
+            bg.persistent_runner = None;
         }
     }
 
@@ -725,8 +746,9 @@ impl AppState {
         }
     }
 
-    /// Returns (creating if needed) a session-scoped [`entropy::PersistentShellRunner`] matching
-    /// the current sandbox mode so `cwd` and exported env persist across multiple turns.
+    /// Returns (creating if needed) a thread-scoped [`entropy::PersistentShellRunner`] matching
+    /// the current sandbox mode so `cwd` and exported env persist across multiple turns for the
+    /// foreground thread.
     pub fn persistent_shell_runner(&mut self) -> Arc<dyn entropy::CommandRunner> {
         if let Some((mode, runner)) = &self.persistent_runner
             && *mode == self.sandbox
@@ -737,6 +759,29 @@ impl AppState {
             crate::build_persistent_shell_runner(&self.workspace_root, self.sandbox, &self.config);
         self.persistent_runner = Some((self.sandbox, wrapped.clone()));
         wrapped
+    }
+
+    /// Returns (creating if needed) a thread-scoped [`entropy::PersistentShellRunner`] for
+    /// `chat_id` (foreground or parked background thread).
+    pub fn persistent_shell_runner_for_chat(&mut self, chat_id: &str) -> Arc<dyn entropy::CommandRunner> {
+        if chat_id == self.chat.id {
+            return self.persistent_shell_runner();
+        }
+        if let Some(bg) = self.background_threads.get_mut(chat_id) {
+            if let Some((mode, runner)) = &bg.persistent_runner
+                && *mode == self.sandbox
+            {
+                return runner.clone();
+            }
+            let wrapped = crate::build_persistent_shell_runner(
+                &self.workspace_root,
+                self.sandbox,
+                &self.config,
+            );
+            bg.persistent_runner = Some((self.sandbox, wrapped.clone()));
+            return wrapped;
+        }
+        crate::build_persistent_shell_runner(&self.workspace_root, self.sandbox, &self.config)
     }
 
     /// Applies CLI flags (`--plan` and `--max-steps`) while preserving `build_capabilities` so
@@ -1129,8 +1174,8 @@ impl AppState {
                 self.approvals = prev;
             }
         }
-        // Rebuild persistent runner on next turn so updated sandbox_writable_paths/mode apply.
-        self.persistent_runner = None;
+        // Rebuild persistent runners on next turn so updated sandbox_writable_paths/mode apply.
+        self.clear_all_persistent_runners();
         self.post_edit_check = post_edit_check;
         self.lsp_manager = lsp_manager;
         self.workspace_trust = WorkspaceTrustStatus::Trusted {
@@ -2072,11 +2117,9 @@ impl AppState {
             self.checkpoints.clear();
         }
         self.redo_checkpoints.clear();
-        if self.background_threads.is_empty() {
-            self.sessions.file_tracker().clear();
-            self.sessions.clear_session_approvals();
-            self.persistent_runner = None;
-        }
+        let active_chat_id = self.chat.id.clone();
+        self.clear_chat_runtime_state(&active_chat_id);
+        self.persistent_runner = None;
         self.cache_warm_in_flight = false;
         self.warm_seq = self.warm_seq.wrapping_add(1);
         self.welcome_anim_remaining = 0;
@@ -2204,7 +2247,7 @@ impl AppState {
 
         // Stop any background bash processes and discard persistent shell state bound to the old directory.
         self.sessions.background_processes().stop_all();
-        self.persistent_runner = None;
+        self.clear_all_persistent_runners();
         self.worktree_info = None;
 
         // Capture old endpoint spec before switching so we know whether the new repo's trusted
@@ -2370,7 +2413,8 @@ impl AppState {
         self.mcp_manager = None;
         self.mcp_pending = None;
         self.mcp_statuses.clear();
-        self.sessions.set_auto_allow_session(false);
+        self.sessions.clear_all_file_trackers();
+        self.sessions.clear_session_approvals();
 
         // Start a fresh session for the new project and discard all state from the old workspace.
         self.background_threads.clear();

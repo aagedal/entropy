@@ -506,8 +506,7 @@ where
                                     } else if let Ok(reloaded) = cfg.store.load(&project_id, &chat_id) {
                                         chat = reloaded;
                                     }
-                                    sessions.file_tracker().clear_read_ranges();
-                                    sessions.file_tracker().clear_loaded_instructions();
+                                    sessions.clear_file_tracker_caches_for_chat(&chat_id);
                                 }
                                 write_ok(&writer, req_id, json!({"compacted": true, "summary": summary})).await;
                             }
@@ -1076,7 +1075,7 @@ where
                                 checkpoints = cfg.store.load_checkpoints(&project_id, &chat.id);
                                 redo_checkpoints.clear();
                                 persistent_runner = None;
-                                sessions.file_tracker().clear();
+                                sessions.clear_all_file_trackers();
                                 sessions.clear_session_approvals();
                                 *metrics_state.lock().unwrap_or_else(|e| e.into_inner()) =
                                     (chat.id.clone(), None, TurnMetrics::default());
@@ -1107,7 +1106,7 @@ where
                         checkpoints.clear();
                         redo_checkpoints.clear();
                         persistent_runner = None;
-                        sessions.file_tracker().clear();
+                        sessions.clear_all_file_trackers();
                         sessions.clear_session_approvals();
                         *metrics_state.lock().unwrap_or_else(|e| e.into_inner()) =
                             (chat.id.clone(), None, TurnMetrics::default());
@@ -1121,7 +1120,7 @@ where
                         }
                         chat.clear_context();
                         let _ = cfg.store.save(&mut chat);
-                        sessions.file_tracker().clear();
+                        sessions.clear_file_tracker_for_chat(&chat.id);
                         write_ok(
                             &writer,
                             req_id,
@@ -1240,7 +1239,7 @@ where
                                 checkpoints.clear();
                                 redo_checkpoints.clear();
                                 persistent_runner = None;
-                                sessions.file_tracker().clear();
+                                sessions.clear_all_file_trackers();
                                 sessions.clear_session_approvals();
                                 *metrics_state.lock().unwrap_or_else(|e| e.into_inner()) =
                                     (chat.id.clone(), None, TurnMetrics::default());
@@ -1274,7 +1273,7 @@ where
                                     checkpoints.clear();
                                     redo_checkpoints.clear();
                                     persistent_runner = None;
-                                    sessions.file_tracker().clear();
+                                    sessions.clear_all_file_trackers();
                                     sessions.clear_session_approvals();
                                     *metrics_state.lock().unwrap_or_else(|e| e.into_inner()) =
                                         (chat.id.clone(), None, TurnMetrics::default());
@@ -1450,7 +1449,7 @@ where
                         }
                         redo_checkpoints.clear();
                         persistent_runner = None;
-                        sessions.file_tracker().clear();
+                        sessions.clear_file_tracker_for_chat(&chat.id);
                         let _ = cfg.store.save_checkpoints(&project_id, &chat.id, &checkpoints);
                         write_ok(
                             &writer,

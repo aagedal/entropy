@@ -1336,43 +1336,17 @@ fn split_mcp_prompt_tokens(input: &str) -> Vec<String> {
     out
 }
 
-/// Spawns an asynchronous `/compact` task for the active chat, guarded by `SessionManager` and
-/// `compact_seq` cancellation/staleness protection.
+/// Spawns an asynchronous `/compact` task for the active foreground chat, guarded by
+/// `SessionManager` and `compact_seq` cancellation/staleness protection.
 pub(crate) fn start_compact_task(
     state: &mut AppState,
     focus: Option<String>,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
-    if let Some(ext_spec) = state.connection.external_harness.as_deref().cloned() {
-        let rt = state.external_harness.clone();
-        let ws = state.workspace_root.clone();
-        let chat = state.chat.clone();
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            match rt.compact_session(&ext_spec, &ws, &chat).await {
-                Ok(msg) => {
-                    let _ = tx.send(TuiEvent::Notice {
-                        message: msg,
-                        is_error: false,
-                    });
-                }
-                Err(err) => {
-                    let _ = tx.send(TuiEvent::Notice {
-                        message: format!("{err:#}"),
-                        is_error: true,
-                    });
-                }
-            }
-        });
-        return;
-    }
-    let store = state.store.clone();
-    let endpoint = state.connection.endpoint();
-    let compaction_cfg = state.config.compaction.clone();
-    let mut chat = state.chat.clone();
+    let chat = state.chat.clone();
     let chat_id = chat.id.clone();
     let sessions = state.sessions.clone();
-    let (mut stopped, _steer_rx, _follow_up_rx) =
+    let (stopped, _steer_rx, _follow_up_rx) =
         match sessions.begin_turn(&chat_id, &state.project_id) {
             Ok(t) => t,
             Err(e) => {
@@ -1384,7 +1358,133 @@ pub(crate) fn start_compact_task(
     state.busy_label = Some("compacting…".into());
     state.turn_started_at = Some(std::time::Instant::now());
     let seq = state.allocate_compact_seq();
-    let tx = tx.clone();
+    spawn_compact_task_for_chat(
+        state.store.clone(),
+        sessions,
+        state.external_harness.clone(),
+        state.workspace_root.clone(),
+        state.connection.clone(),
+        state.config.compaction.clone(),
+        chat,
+        focus,
+        seq,
+        stopped,
+        tx.clone(),
+    );
+}
+
+/// Spawns an asynchronous `/compact` task for a parked background thread without disturbing
+/// foreground `active_turn_id` / `compact_seq`. Returns `true` if the task was started.
+pub(crate) fn start_background_compact_task(
+    state: &mut AppState,
+    chat_id: &str,
+    focus: Option<String>,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) -> bool {
+    let Some((chat, conn)) = state
+        .background_threads
+        .get(chat_id)
+        .map(|bg| (bg.chat.clone(), bg.connection.clone()))
+    else {
+        return false;
+    };
+    let sessions = state.sessions.clone();
+    let (stopped, _steer_rx, _follow_up_rx) =
+        match sessions.begin_turn(chat_id, &state.project_id) {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(bg) = state.background_threads.get_mut(chat_id) {
+                    bg.push_notice(format!("Cannot compact right now: {e:#}"), true);
+                    bg.unread = true;
+                }
+                return false;
+            }
+        };
+    let seq = state.next_unique_compact_seq();
+    if let Some(bg) = state.background_threads.get_mut(chat_id) {
+        bg.busy = true;
+        bg.busy_label = Some("compacting…".into());
+        bg.turn_started_at = Some(std::time::Instant::now());
+        bg.compact_seq = seq;
+        if bg.last_error.is_none() {
+            bg.unread = false;
+        }
+    }
+    spawn_compact_task_for_chat(
+        state.store.clone(),
+        sessions,
+        state.external_harness.clone(),
+        state.workspace_root.clone(),
+        conn,
+        state.config.compaction.clone(),
+        chat,
+        focus,
+        seq,
+        stopped,
+        tx.clone(),
+    );
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_compact_task_for_chat(
+    store: entropy::ChatStore,
+    sessions: std::sync::Arc<entropy::SessionManager>,
+    external_harness: std::sync::Arc<crate::harness::ExternalHarnessRuntime>,
+    workspace_root: std::path::PathBuf,
+    connection: crate::connect::Connection,
+    compaction_cfg: entropy::CompactionConfig,
+    mut chat: entropy::Chat,
+    focus: Option<String>,
+    seq: u64,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+    tx: mpsc::UnboundedSender<TuiEvent>,
+) {
+    let chat_id = chat.id.clone();
+    if let Some(ext_spec) = connection.external_harness.as_deref().cloned() {
+        tokio::spawn(async move {
+            struct ExtCompactGuard {
+                sessions: std::sync::Arc<entropy::SessionManager>,
+                seq: u64,
+                chat_id: String,
+                tx: Option<mpsc::UnboundedSender<TuiEvent>>,
+            }
+            impl Drop for ExtCompactGuard {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.tx.take() {
+                        self.sessions.end_turn(&self.chat_id);
+                        let _ = tx.send(TuiEvent::ExternalCompactFinished {
+                            seq: self.seq,
+                            chat_id: self.chat_id.clone(),
+                            result: Err("internal error: compaction task panicked".into()),
+                        });
+                    }
+                }
+            }
+            let mut guard = ExtCompactGuard {
+                sessions: sessions.clone(),
+                seq,
+                chat_id: chat_id.clone(),
+                tx: Some(tx.clone()),
+            };
+            let res = tokio::select! {
+                r = external_harness.compact_session(&ext_spec, &workspace_root, &chat) => {
+                    r.map_err(|e| format!("{e:#}"))
+                }
+                _ = stopped.wait_for(|s| *s) => Err("Compaction cancelled.".into()),
+            };
+            sessions.end_turn(&chat_id);
+            guard.tx = None;
+            let _ = tx.send(TuiEvent::ExternalCompactFinished {
+                seq,
+                chat_id,
+                result: res,
+            });
+        });
+        return;
+    }
+
+    let endpoint = connection.endpoint();
     tokio::spawn(async move {
         struct CompactTaskGuard {
             sessions: std::sync::Arc<entropy::SessionManager>,
@@ -1410,7 +1510,6 @@ pub(crate) fn start_compact_task(
             chat_id: chat_id.clone(),
             tx: Some(tx.clone()),
         };
-        let compaction_cfg = compaction_cfg.clone();
         let res = tokio::select! {
             r = compact_chat_with_config(&store, &endpoint, &mut chat, 4, focus.as_deref(), &compaction_cfg) => {
                 r.map_err(|e| format!("{e:#}"))

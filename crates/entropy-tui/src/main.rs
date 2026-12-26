@@ -1740,10 +1740,13 @@ pub(crate) fn build_turn_config_with_host(
         workspace = workspace.with_allowed_read_files(discovered_skills.iter().map(|s| s.path.clone()));
     }
     if let Some(sess) = &sessions {
-        sess.file_tracker()
-            .set_dedup_window(runtime_profile.read_dedup_window);
+        let tracker = match host.chat_id.as_deref() {
+            Some(cid) => sess.file_tracker_for_chat(cid),
+            None => sess.file_tracker(),
+        };
+        tracker.set_dedup_window(runtime_profile.read_dedup_window);
         workspace = workspace
-            .with_read_tracker(sess.file_tracker())
+            .with_read_tracker(tracker)
             .with_background_processes(sess.background_processes());
     }
     if let Some(ckpt) = checkpoint {
@@ -2892,6 +2895,9 @@ async fn tui_event_loop<W: io::Write>(
                 if stream_closed {
                     break;
                 }
+                if !state.should_quit {
+                    flush_queued_work(&mut state, &tx);
+                }
             }
             Some(ev) = rx.recv() => {
                 dirty = true;
@@ -2911,87 +2917,35 @@ async fn tui_event_loop<W: io::Write>(
                             | TuiEvent::UpdateProgress(entropy::UpdateProgress::Downloading { .. })
                     )
                 };
-                if !is_streaming_chunk(&ev) {
-                    urgent_draw = true;
-                }
-                let mut refresh_git = matches!(
-                    &ev,
-                    TuiEvent::ShellFinished { seq, .. } if *seq == state.workspace_seq
-                ) || matches!(
-                    &ev,
-                    TuiEvent::PatchApplied { workspace_seq, .. }
-                        if *workspace_seq == state.workspace_seq
-                );
-                let finished_turn_chat = match &ev {
-                    TuiEvent::TurnFinished { chat_id, .. } => Some(chat_id.clone()),
-                    _ => None,
-                };
-                if matches!(&ev, TuiEvent::FilesIndexed { seq, .. } if *seq == state.workspace_seq) {
-                    ws_refresh_in_flight = false;
-                    if ws_refresh_dirty {
-                        ws_refresh_dirty = false;
-                        refresh_git = true;
-                    }
-                }
-                let was_busy = state.busy;
                 let was_minimal = state.minimal_context;
-                let mut check_queued = matches!(
-                    &ev,
-                    TuiEvent::Connected { seq, .. } if *seq == state.connect_seq
-                ) || matches!(
-                    &ev,
-                    TuiEvent::McpPromptResolved { seq, .. } if *seq == state.mcp_seq
-                );
-                let mut reconnect_mcp = matches!(
-                    &ev,
-                    TuiEvent::McpAuthSucceeded { seq } if *seq == state.workspace_seq
-                );
-                state.apply_event(ev);
-                if let Some(cid) = finished_turn_chat {
-                    let mutated = if cid == state.chat.id {
-                        state.last_turn_may_have_mutated_files
-                    } else {
-                        state
-                            .background_threads
-                            .get(&cid)
-                            .is_some_and(|bg| bg.last_turn_may_have_mutated_files)
-                    };
-                    if mutated {
-                        refresh_git = true;
-                    }
-                }
+                let mut refresh_git = false;
+                let mut reconnect_mcp = false;
+                let mut current_ev = Some(ev);
                 // Cap per-tick draining so high-volume ToolOutput/Delta bursts never starve
                 // user input (Esc / Ctrl+C) or terminal redraws.
                 let mut drained = 0usize;
-                while drained < 256
-                    && let Ok(next) = rx.try_recv()
-                {
-                    drained += 1;
-                    if !is_streaming_chunk(&next) {
+                while let Some(ev) = current_ev.take() {
+                    if !is_streaming_chunk(&ev) {
                         urgent_draw = true;
                     }
                     if matches!(
-                        &next,
+                        &ev,
                         TuiEvent::McpAuthSucceeded { seq } if *seq == state.workspace_seq
                     ) {
                         reconnect_mcp = true;
                     }
                     if matches!(
-                        &next,
+                        &ev,
                         TuiEvent::ShellFinished { seq, .. } if *seq == state.workspace_seq
                     ) || matches!(
-                        &next,
+                        &ev,
                         TuiEvent::PatchApplied { workspace_seq, .. }
                             if *workspace_seq == state.workspace_seq
                     ) {
                         refresh_git = true;
                     }
-                    let next_turn_chat = match &next {
-                        TuiEvent::TurnFinished { chat_id, .. } => Some(chat_id.clone()),
-                        _ => None,
-                    };
                     if matches!(
-                        &next,
+                        &ev,
                         TuiEvent::FilesIndexed { seq, .. } if *seq == state.workspace_seq
                     ) {
                         ws_refresh_in_flight = false;
@@ -3000,28 +2954,15 @@ async fn tui_event_loop<W: io::Write>(
                             refresh_git = true;
                         }
                     }
-                    if matches!(
-                        &next,
-                        TuiEvent::Connected { seq, .. } if *seq == state.connect_seq
-                    ) || matches!(
-                        &next,
-                        TuiEvent::McpPromptResolved { seq, .. } if *seq == state.mcp_seq
-                    ) {
-                        check_queued = true;
+                    let outcome = state.apply_event_with_outcome(ev);
+                    if outcome.accepted_turn_mutated_files {
+                        refresh_git = true;
                     }
-                    state.apply_event(next);
-                    if let Some(cid) = next_turn_chat {
-                        let mutated = if cid == state.chat.id {
-                            state.last_turn_may_have_mutated_files
-                        } else {
-                            state
-                                .background_threads
-                                .get(&cid)
-                                .is_some_and(|bg| bg.last_turn_may_have_mutated_files)
-                        };
-                        if mutated {
-                            refresh_git = true;
-                        }
+                    if drained < 256
+                        && let Ok(next) = rx.try_recv()
+                    {
+                        drained += 1;
+                        current_ev = Some(next);
                     }
                 }
                 if state.minimal_context != was_minimal && !state.config.mcp.is_empty() {
@@ -3046,31 +2987,7 @@ async fn tui_event_loop<W: io::Write>(
                         });
                     }
                 }
-                if was_busy && !state.busy {
-                    if let Some(focus) = state.queued_compact.take() {
-                        if state.connection.is_ready() {
-                            if focus.is_some() {
-                                state.push_notice(
-                                    "Running queued `/compact` with custom focus…",
-                                    false,
-                                );
-                            } else {
-                                state.push_notice("Running queued `/compact`…", false);
-                            }
-                            input::start_compact_task(&mut state, focus, &tx);
-                        } else {
-                            state.push_notice(
-                                "Skipped queued `/compact` — model backend is not ready.",
-                                true,
-                            );
-                        }
-                    } else if state.queued_prompt.is_some() {
-                        check_queued = true;
-                    }
-                }
-                if check_queued && !state.busy {
-                    flush_queued_prompt(&mut state, &tx);
-                }
+                flush_queued_work(&mut state, &tx);
                 if reconnect_mcp {
                     spawn_mcp_connect_with_pending(&mut state, &tx);
                 }
@@ -3681,6 +3598,178 @@ pub(crate) fn spawn_model_refresh(state: &mut AppState, tx: &mpsc::UnboundedSend
     });
 }
 
+/// Flushes pending `queued_compact` (first) or `queued_prompt` (second) on both the active
+/// foreground thread and any idle, connected parked background threads (in deterministic
+/// `open_thread_order` order).
+pub(crate) fn flush_queued_work(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
+    // 1. Active foreground thread.
+    if !state.busy
+        && !state.connection.connecting
+        && state.pending_approval.is_none()
+        && state.pending_question.is_none()
+    {
+        if let Some(focus) = state.queued_compact.take() {
+            if state.connection.is_ready() && !state.connection.missing_required_key() {
+                if focus.is_some() {
+                    state.push_notice("Running queued `/compact` with custom focus…", false);
+                } else {
+                    state.push_notice("Running queued `/compact`…", false);
+                }
+                input::start_compact_task(state, focus, tx);
+            } else {
+                state.push_notice(
+                    "Skipped queued `/compact` — model backend is not ready.",
+                    true,
+                );
+            }
+        }
+        if !state.busy && state.queued_prompt.is_some() {
+            flush_queued_prompt(state, tx);
+        }
+    }
+
+    // 2. Parked background threads (ordered deterministically by `open_thread_order`, followed by
+    //    any stray keys sorted lexicographically).
+    let mut bg_ids: Vec<String> = state
+        .open_thread_order
+        .iter()
+        .filter(|id| id.as_str() != state.chat.id.as_str())
+        .filter(|id| background_thread_ready_to_flush(state, id))
+        .cloned()
+        .collect();
+    let mut extras: Vec<String> = state
+        .background_threads
+        .keys()
+        .filter(|id| !bg_ids.iter().any(|seen| seen == *id))
+        .filter(|id| background_thread_ready_to_flush(state, id))
+        .cloned()
+        .collect();
+    extras.sort();
+    bg_ids.extend(extras);
+
+    if bg_ids.is_empty() {
+        return;
+    }
+
+    let mut started_single: Option<(String, &'static str)> = None;
+    let mut started_count = 0usize;
+    let mut warn_toast: Option<String> = None;
+
+    for bg_id in bg_ids {
+        let title = state
+            .background_threads
+            .get(&bg_id)
+            .map(|bg| crate::state::truncate_inline(&bg.chat.title, 28))
+            .unwrap_or_else(|| "thread".into());
+        let is_ready = state
+            .background_threads
+            .get(&bg_id)
+            .is_some_and(|bg| bg.connection.is_ready() && !bg.connection.missing_required_key());
+
+        let queued_compact = state
+            .background_threads
+            .get_mut(&bg_id)
+            .and_then(|bg| bg.queued_compact.take());
+        if let Some(focus) = queued_compact {
+            if is_ready {
+                if let Some(bg) = state.background_threads.get_mut(&bg_id) {
+                    let msg = if focus.is_some() {
+                        "Running queued `/compact` with custom focus…"
+                    } else {
+                        "Running queued `/compact`…"
+                    };
+                    bg.push_notice(msg.into(), false);
+                }
+                if input::start_background_compact_task(state, &bg_id, focus, tx) {
+                    started_count += 1;
+                    started_single = Some((title.clone(), "queued `/compact`"));
+                    continue;
+                }
+                warn_toast = Some(format!(
+                    "Thread \"{title}\" couldn't start queued `/compact` · press {} to view",
+                    ui::ALT_T_LABEL
+                ));
+            } else {
+                if let Some(bg) = state.background_threads.get_mut(&bg_id) {
+                    bg.push_notice(
+                        "Skipped queued `/compact` — model backend is not ready.".into(),
+                        true,
+                    );
+                    bg.unread = true;
+                }
+                warn_toast = Some(format!(
+                    "Thread \"{title}\" skipped queued `/compact` (backend not ready)"
+                ));
+            }
+        }
+
+        let still_idle = state
+            .background_threads
+            .get(&bg_id)
+            .is_some_and(|bg| !bg.busy);
+        if !still_idle {
+            continue;
+        }
+        let queued_prompt = state
+            .background_threads
+            .get_mut(&bg_id)
+            .and_then(|bg| bg.queued_prompt.take());
+        let Some(queued) = queued_prompt else {
+            continue;
+        };
+        if is_ready {
+            if submit_background_user_message(state, &bg_id, queued, tx) {
+                let updated_title = state
+                    .background_threads
+                    .get(&bg_id)
+                    .map(|bg| crate::state::truncate_inline(&bg.chat.title, 28))
+                    .unwrap_or(title);
+                started_count += 1;
+                started_single = Some((updated_title, "queued prompt"));
+            } else {
+                warn_toast = Some(format!(
+                    "Thread \"{title}\" couldn't start queued prompt · press {} to view",
+                    ui::ALT_T_LABEL
+                ));
+            }
+        } else {
+            if let Some(bg) = state.background_threads.get_mut(&bg_id) {
+                crate::state::restore_queued_prompt_to_bg_draft(bg, queued);
+                bg.push_notice(
+                    "Backend isn't ready yet — your queued prompt was restored to the composer."
+                        .into(),
+                    false,
+                );
+                bg.unread = true;
+            }
+            warn_toast = Some(format!(
+                "Thread \"{title}\" couldn't run queued prompt (backend not ready)"
+            ));
+        }
+    }
+
+    if let Some(warn) = warn_toast {
+        state.set_warn_toast(warn);
+    } else if started_count > 1 {
+        state.set_info_toast(format!(
+            "Started queued work on {started_count} background threads · press {} to view",
+            ui::ALT_T_LABEL
+        ));
+    } else if let Some((title, what)) = started_single {
+        state.set_info_toast(format!("Thread \"{title}\" started {what}…"));
+    }
+}
+
+fn background_thread_ready_to_flush(state: &AppState, chat_id: &str) -> bool {
+    state.background_threads.get(chat_id).is_some_and(|bg| {
+        !bg.busy
+            && !bg.connection.connecting
+            && bg.pending_approval.is_none()
+            && bg.pending_question.is_none()
+            && (bg.queued_compact.is_some() || bg.queued_prompt.is_some())
+    })
+}
+
 /// Automatically sends a queued startup prompt once background backend discovery finishes,
 /// or restores the draft cleanly back into the composer if no model became ready.
 fn flush_queued_prompt(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
@@ -3721,6 +3810,72 @@ fn flush_queued_prompt(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent
             false,
         );
     }
+}
+
+fn submit_background_user_message(
+    state: &mut AppState,
+    chat_id: &str,
+    queued: QueuedPrompt,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) -> bool {
+    let (stopped, steer_rx, follow_up_rx) =
+        match state.sessions.begin_turn(chat_id, &state.project_id) {
+            Ok(chans) => chans,
+            Err(e) => {
+                if let Some(bg) = state.background_threads.get_mut(chat_id) {
+                    crate::state::restore_queued_prompt_to_bg_draft(bg, queued);
+                    bg.push_notice(format!("{e:#}"), true);
+                    bg.unread = true;
+                }
+                return false;
+            }
+        };
+
+    let (turn_message_index, images) = {
+        let Some(bg) = state.background_threads.get_mut(chat_id) else {
+            state.sessions.end_turn(chat_id);
+            return false;
+        };
+        let mut images = queued.images;
+        if !bg.pending_images.is_empty() {
+            images.append(&mut bg.pending_images);
+        }
+        let idx = bg.chat.messages.len();
+        crate::state::ensure_title_from_prompt(&mut bg.chat, &queued.text);
+        let user_msg = build_user_message(&queued.text, &images, None);
+        bg.chat.messages.push(user_msg);
+        (idx, images)
+    };
+    let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, &queued.text));
+
+    if !launch_background_turn_task(
+        state,
+        chat_id,
+        stopped,
+        steer_rx,
+        follow_up_rx,
+        checkpoint,
+        tx,
+        true,
+    ) {
+        if let Some(bg) = state.background_threads.get_mut(chat_id) {
+            bg.chat.messages.pop();
+            let max_idx = bg.chat.messages.len();
+            for notice in &mut bg.notices {
+                notice.after_message = notice.after_message.min(max_idx);
+            }
+            crate::state::restore_queued_prompt_to_bg_draft(
+                bg,
+                QueuedPrompt {
+                    text: queued.text,
+                    images,
+                },
+            );
+            bg.unread = true;
+        }
+        return false;
+    }
+    true
 }
 
 pub(crate) fn submit_user_message(
@@ -3943,17 +4098,197 @@ fn launch_turn_task(
     state.live_tool_output_gen = state.live_tool_output_gen.wrapping_add(1);
     state.scroll_to_bottom();
 
-    let sessions = state.sessions.clone();
-    let store = state.store.clone();
-    let workspace_root = state.workspace_root.clone();
-    let git_checkpoints_enabled = state.config.git_checkpoints_enabled();
-    let lsp_for_at_expand = state.lsp_manager.clone();
     let at_expand_masker = build_config_secret_masker(&state.config, Some(&cfg.endpoint));
-    let mut chat_clone = state.chat.clone();
-    let project_id = state.project_id.clone();
-    let chat_id = chat_clone.id.clone();
-    let tx = tx.clone();
+    spawn_native_turn_task(
+        cfg,
+        state.sessions.clone(),
+        state.store.clone(),
+        state.workspace_root.clone(),
+        state.config.git_checkpoints_enabled(),
+        state.lsp_manager.clone(),
+        at_expand_masker,
+        state.chat.clone(),
+        state.project_id.clone(),
+        turn_id,
+        stopped,
+        steer_rx,
+        follow_up_rx,
+        checkpoint,
+        tx.clone(),
+        save_before_run,
+    );
+    true
+}
 
+#[allow(clippy::too_many_arguments)]
+fn launch_background_turn_task(
+    state: &mut AppState,
+    chat_id: &str,
+    stopped: tokio::sync::watch::Receiver<bool>,
+    steer_rx: mpsc::UnboundedReceiver<serde_json::Value>,
+    follow_up_rx: mpsc::UnboundedReceiver<serde_json::Value>,
+    checkpoint: Arc<CheckpointRecorder>,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+    save_before_run: bool,
+) -> bool {
+    let Some((bg_conn, bg_chat)) = state
+        .background_threads
+        .get(chat_id)
+        .map(|bg| (bg.connection.clone(), bg.chat.clone()))
+    else {
+        state.sessions.end_turn(chat_id);
+        return false;
+    };
+
+    if let Some(ext_spec) = bg_conn.external_harness.as_deref().cloned() {
+        let turn_id = state.next_unique_turn_id();
+        if let Some(bg) = state.background_threads.get_mut(chat_id) {
+            bg.active_turn_id = turn_id;
+            bg.busy = true;
+            bg.busy_label = None;
+            bg.turn_started_at = Some(Instant::now());
+            bg.step_started_at = None;
+            bg.streaming_content.clear();
+            bg.streaming_reasoning.clear();
+            bg.live_tool_outputs.clear();
+            if bg.last_error.is_none() {
+                bg.unread = false;
+            }
+        }
+        let provider_id = bg_conn.profile.clone().or_else(|| bg_conn.provider.clone());
+        let model = (!bg_conn.model.trim().is_empty()).then(|| bg_conn.model.clone());
+        spawn_external_harness_turn_task(
+            ext_spec,
+            state.sessions.clone(),
+            state.external_harness.clone(),
+            state.store.clone(),
+            state.workspace_root.clone(),
+            state.config.git_checkpoints_enabled(),
+            state.config.permissions.path_boundary_rules(),
+            provider_id,
+            model,
+            bg_conn.reasoning_effort,
+            bg_conn.reasoning_summary,
+            state.effective_approvals_for_chat(chat_id),
+            state.sandbox,
+            state.plan_mode,
+            bg_chat,
+            state.project_id.clone(),
+            turn_id,
+            stopped,
+            steer_rx,
+            follow_up_rx,
+            checkpoint,
+            tx.clone(),
+            save_before_run,
+        );
+        return true;
+    }
+
+    let workspace_trusted = state.is_workspace_trusted();
+    let runner = state
+        .persistent_shell
+        .then(|| state.persistent_shell_runner_for_chat(chat_id));
+    let host = TurnHostOverrides {
+        host_fs: None,
+        runner,
+        external_runner: false,
+        workspace_trusted,
+        goal: bg_chat.goal.clone(),
+        pending_mcp: state.mcp_pending.clone(),
+        minimal_context: state.minimal_context,
+        toolset: Some(state.effective_toolset()),
+        chat_id: Some(chat_id.to_string()),
+    };
+    let mut cfg = match build_turn_config_with_host(
+        &state.project_name,
+        &state.project_id,
+        &state.workspace_root,
+        state.store.clone(),
+        &bg_conn,
+        &state.config,
+        state.post_edit_check.as_deref(),
+        state.mcp_manager.clone(),
+        state.lsp_manager.clone(),
+        &state.skills,
+        state.approvals,
+        state.sandbox,
+        state.capabilities,
+        Some(state.sessions.clone()),
+        Some(checkpoint.clone()),
+        Some(tx.clone()),
+        false,
+        host,
+    ) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            state.sessions.end_turn(chat_id);
+            if let Some(bg) = state.background_threads.get_mut(chat_id) {
+                bg.push_notice(format!("Couldn't initialize workspace: {e:#}"), true);
+            }
+            return false;
+        }
+    };
+    cfg.max_steps = state.max_steps;
+    cfg.ask_user = state.effective_toolset().ask_user;
+
+    let turn_id = state.next_unique_turn_id();
+    if let Some(bg) = state.background_threads.get_mut(chat_id) {
+        bg.active_turn_id = turn_id;
+        bg.busy = true;
+        bg.busy_label = None;
+        bg.turn_started_at = Some(Instant::now());
+        bg.step_started_at = None;
+        bg.streaming_content.clear();
+        bg.streaming_reasoning.clear();
+        bg.live_tool_outputs.clear();
+        if bg.last_error.is_none() {
+            bg.unread = false;
+        }
+    }
+
+    let at_expand_masker = build_config_secret_masker(&state.config, Some(&cfg.endpoint));
+    spawn_native_turn_task(
+        cfg,
+        state.sessions.clone(),
+        state.store.clone(),
+        state.workspace_root.clone(),
+        state.config.git_checkpoints_enabled(),
+        state.lsp_manager.clone(),
+        at_expand_masker,
+        bg_chat,
+        state.project_id.clone(),
+        turn_id,
+        stopped,
+        steer_rx,
+        follow_up_rx,
+        checkpoint,
+        tx.clone(),
+        save_before_run,
+    );
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_native_turn_task(
+    cfg: TurnConfig,
+    sessions: Arc<SessionManager>,
+    store: ChatStore,
+    workspace_root: PathBuf,
+    git_checkpoints_enabled: bool,
+    lsp_for_at_expand: Option<Arc<LspManager>>,
+    at_expand_masker: entropy::SecretMasker,
+    mut chat_clone: Chat,
+    project_id: String,
+    turn_id: u64,
+    stopped: tokio::sync::watch::Receiver<bool>,
+    steer_rx: mpsc::UnboundedReceiver<serde_json::Value>,
+    follow_up_rx: mpsc::UnboundedReceiver<serde_json::Value>,
+    checkpoint: Arc<CheckpointRecorder>,
+    tx: mpsc::UnboundedSender<TuiEvent>,
+    save_before_run: bool,
+) {
+    let chat_id = chat_clone.id.clone();
     tokio::spawn(async move {
         struct TuiTurnGuard {
             sessions: Arc<SessionManager>,
@@ -4088,7 +4423,6 @@ fn launch_turn_task(
             chat: Some(Box::new(chat_clone)),
         });
     });
-    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4112,28 +4446,67 @@ fn launch_external_harness_turn_task(
     state.live_tool_output_gen = state.live_tool_output_gen.wrapping_add(1);
     state.scroll_to_bottom();
 
-    let sessions = state.sessions.clone();
-    let runtime = state.external_harness.clone();
-    let store = state.store.clone();
-    let workspace_root = state.workspace_root.clone();
-    let git_checkpoints_enabled = state.config.git_checkpoints_enabled();
-    let path_rules = state.config.permissions.path_boundary_rules();
     let provider_id = state
         .connection
         .profile
         .clone()
         .or_else(|| state.connection.provider.clone());
     let model = (!state.connection.model.trim().is_empty()).then(|| state.connection.model.clone());
-    let reasoning_effort = state.connection.reasoning_effort;
-    let reasoning_summary = state.connection.reasoning_summary;
-    let approvals = state.effective_approvals();
-    let sandbox = state.sandbox;
-    let plan_mode = state.plan_mode;
-    let mut chat_clone = state.chat.clone();
-    let project_id = state.project_id.clone();
-    let chat_id = chat_clone.id.clone();
-    let tx = tx.clone();
+    spawn_external_harness_turn_task(
+        ext_spec,
+        state.sessions.clone(),
+        state.external_harness.clone(),
+        state.store.clone(),
+        state.workspace_root.clone(),
+        state.config.git_checkpoints_enabled(),
+        state.config.permissions.path_boundary_rules(),
+        provider_id,
+        model,
+        state.connection.reasoning_effort,
+        state.connection.reasoning_summary,
+        state.effective_approvals(),
+        state.sandbox,
+        state.plan_mode,
+        state.chat.clone(),
+        state.project_id.clone(),
+        turn_id,
+        stopped,
+        steer_rx,
+        follow_up_rx,
+        checkpoint,
+        tx.clone(),
+        save_before_run,
+    );
+    true
+}
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_external_harness_turn_task(
+    ext_spec: entropy::ExternalHarnessSpec,
+    sessions: Arc<SessionManager>,
+    runtime: Arc<crate::harness::ExternalHarnessRuntime>,
+    store: ChatStore,
+    workspace_root: PathBuf,
+    git_checkpoints_enabled: bool,
+    path_rules: entropy::PathBoundaryRules,
+    provider_id: Option<String>,
+    model: Option<String>,
+    reasoning_effort: ReasoningEffort,
+    reasoning_summary: entropy::ReasoningSummary,
+    approvals: ApprovalPolicy,
+    sandbox: SandboxMode,
+    plan_mode: bool,
+    mut chat_clone: Chat,
+    project_id: String,
+    turn_id: u64,
+    stopped: tokio::sync::watch::Receiver<bool>,
+    steer_rx: mpsc::UnboundedReceiver<serde_json::Value>,
+    follow_up_rx: mpsc::UnboundedReceiver<serde_json::Value>,
+    checkpoint: Arc<CheckpointRecorder>,
+    tx: mpsc::UnboundedSender<TuiEvent>,
+    save_before_run: bool,
+) {
+    let chat_id = chat_clone.id.clone();
     tokio::spawn(async move {
         struct ExtTurnGuard {
             sessions: Arc<SessionManager>,
@@ -4241,7 +4614,6 @@ fn launch_external_harness_turn_task(
             chat: Some(Box::new(chat_clone)),
         });
     });
-    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
