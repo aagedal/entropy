@@ -169,8 +169,18 @@ pub fn highlight_line_stateful(
     }
 
     let bytes = line.as_bytes();
-    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(8);
     let mut i = 0usize;
+    let uses_slash_line_comment = matches!(
+        lang,
+        Lang::Rust | Lang::JsTs | Lang::Go | Lang::CCpp | Lang::Java | Lang::Swift | Lang::Json | Lang::Generic
+    );
+    let uses_hash_comment = matches!(
+        lang,
+        Lang::Python | Lang::Toml | Lang::Yaml | Lang::Shell | Lang::Ruby | Lang::Dockerfile | Lang::Generic
+    );
+    let uses_hash_special = uses_hash_comment || matches!(lang, Lang::Rust | Lang::CCpp);
+    let uses_at_special = matches!(lang, Lang::Python | Lang::Java | Lang::Swift);
 
     while i < bytes.len() {
         // Active multi-line `/* ... */` block comment continuation MUST run before line comments
@@ -353,16 +363,23 @@ pub fn highlight_line_stateful(
         let start = i;
         while i < bytes.len() {
             let b = bytes[i];
-            if b.is_ascii_alphanumeric()
-                || matches!(b, b'_' | b'"' | b'\'' | b'`' | b'#' | b'@' | b'/' | b'-')
-            {
+            let is_stop = b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'"' | b'\'' | b'`')
+                || (b == b'#' && uses_hash_special)
+                || (b == b'@' && uses_at_special)
+                || (b == b'/'
+                    && i + 1 < bytes.len()
+                    && ((uses_slash_line_comment && bytes[i + 1] == b'/')
+                        || (supports_c_block_comment && bytes[i + 1] == b'*')))
+                || (b == b'-' && lang == Lang::Sql && i + 1 < bytes.len() && bytes[i + 1] == b'-');
+            if is_stop {
                 if i > start {
                     break;
                 }
                 i += 1;
                 break;
             }
-            if b.is_ascii() {
+            if b < 0x80 {
                 i += 1;
             } else {
                 let ch = line[i..].chars().next().unwrap();
@@ -454,13 +471,44 @@ fn classify_word(t: crate::ui::theme::Theme, lang: Lang, word: &str, trailing: &
                 | "case" | "esac" | "export" | "local" | "return" | "exit" | "echo" | "cd"
                 | "cargo" | "git"
         ),
-        Lang::Sql => [
-            "SELECT", "FROM", "WHERE", "JOIN", "LEFT", "RIGHT", "INNER", "ON", "GROUP",
-            "ORDER", "BY", "LIMIT", "INSERT", "INTO", "VALUES", "UPDATE", "SET",
-            "DELETE", "CREATE", "TABLE", "AND", "OR", "NOT", "AS", "DISTINCT",
-        ]
-        .iter()
-        .any(|kw| word.eq_ignore_ascii_case(kw)),
+        Lang::Sql => {
+            if word.len() <= 10 && word.is_ascii() {
+                let mut upper = [0u8; 10];
+                for (dst, &b) in upper.iter_mut().zip(word.as_bytes()) {
+                    *dst = b.to_ascii_uppercase();
+                }
+                matches!(
+                    &upper[..word.len()],
+                    b"SELECT"
+                        | b"FROM"
+                        | b"WHERE"
+                        | b"JOIN"
+                        | b"LEFT"
+                        | b"RIGHT"
+                        | b"INNER"
+                        | b"ON"
+                        | b"GROUP"
+                        | b"ORDER"
+                        | b"BY"
+                        | b"LIMIT"
+                        | b"INSERT"
+                        | b"INTO"
+                        | b"VALUES"
+                        | b"UPDATE"
+                        | b"SET"
+                        | b"DELETE"
+                        | b"CREATE"
+                        | b"TABLE"
+                        | b"AND"
+                        | b"OR"
+                        | b"NOT"
+                        | b"AS"
+                        | b"DISTINCT"
+                )
+            } else {
+                false
+            }
+        }
         Lang::Generic => matches!(
             word,
             "fn" | "def" | "function" | "let" | "const" | "var" | "if" | "else" | "for" | "while"

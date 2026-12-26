@@ -9,9 +9,11 @@ use ratatui::text::Span;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::format::{sanitize_terminal_text, sanitize_terminal_text_cow};
+use super::format::{
+    clean_ascii_width, display_width_fast, sanitize_terminal_text, sanitize_terminal_text_cow,
+};
 use super::{
-    c_accent, c_accent_alt, c_border_subtle, c_code_bg, c_code_fg, c_muted, c_ok, c_text_fg,
+    c_accent, c_accent_alt, c_border_subtle, c_muted, c_ok, c_text_fg,
 };
 
 /// Splits `s` identically to `str::lines()` while returning `(line, next_byte_offset, terminated_by_nl)`.
@@ -101,15 +103,18 @@ pub(super) fn parse_markdown_block_step(
         let clean = sanitize_terminal_text_cow(raw_line);
         let highlighted =
             crate::highlight::highlight_line_stateful(*code_lang, &clean, in_block_comment);
-        let wrapped_rows = wrap_highlighted_code_spans(&highlighted, code_w);
-        let bg_style = Style::default().bg(c_code_bg());
+        let wrapped_rows = wrap_highlighted_code_spans(highlighted, code_w);
+        let t = super::theme();
+        let bg_style = Style::default().bg(t.code_bg);
+        let gutter_style = Style::default().fg(t.muted).bg(t.code_bg);
         for (chunk_idx, row_spans) in wrapped_rows.into_iter().enumerate() {
             let gutter = if chunk_idx == 0 { "│ " } else { "↳ " };
-            let mut spans = vec![Span::styled(
-                gutter,
-                Style::default().fg(c_muted()).bg(c_code_bg()),
-            )];
-            let used: usize = row_spans.iter().map(|s| s.content.width()).sum();
+            let used: usize = row_spans
+                .iter()
+                .map(|s| display_width_fast(&s.content))
+                .sum();
+            let mut spans = Vec::with_capacity(row_spans.len() + 2);
+            spans.push(Span::styled(gutter, gutter_style));
             spans.extend(row_spans);
             if used < code_w {
                 spans.push(Span::styled(" ".repeat(code_w - used), bg_style));
@@ -250,7 +255,7 @@ pub(super) fn parse_markdown_block_step(
 pub(super) fn render_markdown_rows(text: &str, width: usize) -> Vec<Vec<Span<'static>>> {
     let width = width.max(12);
     let raw_lines: Vec<&str> = text.lines().collect();
-    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut rows: Vec<Vec<Span<'static>>> = Vec::with_capacity(raw_lines.len());
     let mut active_fence: Option<(char, usize)> = None;
     let mut code_lang = crate::highlight::Lang::Generic;
     let mut in_block_comment = false;
@@ -334,18 +339,56 @@ pub(super) fn wrap_with_continuation_prefix(
 /// Splits syntax-highlighted code spans into `max_width`-column visual rows while preserving
 /// span styles seamlessly across soft-wrapped continuation lines.
 fn wrap_highlighted_code_spans(
-    spans: &[Span<'static>],
+    spans: Vec<Span<'static>>,
     max_width: usize,
 ) -> Vec<Vec<Span<'static>>> {
     let max_width = max_width.max(8);
+    if spans.is_empty() {
+        return vec![vec![]];
+    }
+    // Fast path: >90% of code lines fit within `max_width` — return `spans` directly with zero
+    // grapheme segmentation and zero string reallocations.
+    let total_w: usize = spans.iter().map(|s| display_width_fast(&s.content)).sum();
+    if total_w <= max_width {
+        return vec![spans];
+    }
+
     let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
     let mut cur_row: Vec<Span<'static>> = Vec::new();
     let mut cur_w = 0usize;
 
     for span in spans {
         let style = span.style;
+        let text = span.content.as_ref();
+        if let Some(w) = clean_ascii_width(text) {
+            // Pure printable ASCII fast path: slice directly at column boundaries without
+            // grapheme segmentation.
+            if cur_w + w <= max_width {
+                cur_row.push(span);
+                cur_w += w;
+                continue;
+            }
+            let mut offset = 0usize;
+            while offset < text.len() {
+                let avail = max_width.saturating_sub(cur_w);
+                if avail == 0 {
+                    rows.push(std::mem::take(&mut cur_row));
+                    cur_w = 0;
+                    continue;
+                }
+                let take = avail.min(text.len() - offset);
+                cur_row.push(Span::styled(text[offset..offset + take].to_string(), style));
+                cur_w += take;
+                offset += take;
+                if offset < text.len() {
+                    rows.push(std::mem::take(&mut cur_row));
+                    cur_w = 0;
+                }
+            }
+            continue;
+        }
         let mut seg = String::new();
-        for g in span.content.graphemes(true) {
+        for g in text.graphemes(true) {
             let gw = g.width();
             if cur_w + gw > max_width && (cur_w > 0 || !seg.is_empty()) {
                 if !seg.is_empty() {
@@ -631,14 +674,71 @@ fn render_gfm_table(rows: &mut Vec<Vec<Span<'static>>>, table: &[Vec<String>], w
     }
 }
 
-/// Precomputed O(L) closing-delimiter index for a single Markdown line so inline parsing never
+#[inline]
+fn prev_is_whitespace(line: &str, bytes: &[u8], pos: usize) -> bool {
+    if pos == 0 {
+        return false;
+    }
+    let b = bytes[pos - 1];
+    if b < 0x80 {
+        b.is_ascii_whitespace()
+    } else {
+        line[..pos].chars().next_back().is_some_and(char::is_whitespace)
+    }
+}
+
+#[inline]
+fn prev_is_alphanumeric(line: &str, bytes: &[u8], pos: usize) -> bool {
+    if pos == 0 {
+        return false;
+    }
+    let b = bytes[pos - 1];
+    if b < 0x80 {
+        b.is_ascii_alphanumeric()
+    } else {
+        line[..pos].chars().next_back().is_some_and(char::is_alphanumeric)
+    }
+}
+
+#[inline]
+fn next_is_whitespace(line: &str, bytes: &[u8], pos: usize) -> bool {
+    if pos >= bytes.len() {
+        return false;
+    }
+    let b = bytes[pos];
+    if b < 0x80 {
+        b.is_ascii_whitespace()
+    } else {
+        line[pos..].chars().next().is_some_and(char::is_whitespace)
+    }
+}
+
+#[inline]
+fn next_is_alphanumeric(line: &str, bytes: &[u8], pos: usize) -> bool {
+    if pos >= bytes.len() {
+        return false;
+    }
+    let b = bytes[pos];
+    if b < 0x80 {
+        b.is_ascii_alphanumeric()
+    } else {
+        line[pos..].chars().next().is_some_and(char::is_alphanumeric)
+    }
+}
+
+#[inline]
+fn is_md_escapable_byte(b: u8) -> bool {
+    matches!(b, b'*' | b'_' | b'`' | b'~' | b'\\' | b'[' | b']' | b'|')
+}
+
+/// Precomputed O(L) byte-offset closing-delimiter index for a single Markdown line so inline
+/// parsing never allocates `Vec<char>`, avoids `HashMap` allocations on normal lines, and never
 /// degrades to O(L²) on lines with thousands of unclosed `_`, `*`, `~`, or backticks.
 struct InlineDelimIndex {
-    /// Maps each opening backtick-run start index to the index immediately after its matching
-    /// closing backtick run (only present for backtick runs that have a closing match).
-    backtick_close_after: HashMap<usize, usize>,
+    /// Sorted `(opening_backtick_byte, close_after_byte)` pairs for matched backtick runs.
+    backtick_pairs: Vec<(usize, usize)>,
     /// Contiguous segments separated by unclosed backtick runs, storing the largest valid closing
-    /// position for each delimiter kind (`**`, `~~`, `*`, `_`) within `[start, end)`.
+    /// byte position for each delimiter kind (`**`, `~~`, `*`, `_`) within `[start, end)`.
     segments: Vec<InlineDelimSegment>,
 }
 
@@ -652,54 +752,75 @@ struct InlineDelimSegment {
 }
 
 impl InlineDelimIndex {
-    fn build(chars: &[char]) -> Self {
-        let len = chars.len();
+    fn build(line: &str, bytes: &[u8], has_backtick: bool) -> Self {
+        let len = bytes.len();
         // 1. Collect all backtick runs `(start, run_len)` and link each run to the next run of the
-        //    same length in one O(L) reverse pass.
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        let mut i = 0usize;
-        while i < len {
-            if chars[i] == '`' {
-                let mut count = 1usize;
-                while i + count < len && chars[i + count] == '`' {
-                    count += 1;
-                }
-                runs.push((i, count));
-                i += count;
-            } else {
-                i += 1;
-            }
-        }
-        let mut backtick_close_after: HashMap<usize, usize> = HashMap::new();
-        if !runs.is_empty() {
-            let mut next_by_len: HashMap<usize, usize> = HashMap::new();
-            for &(start, count) in runs.iter().rev() {
-                let mut bs = 0usize;
-                while bs < start && chars[start - 1 - bs] == '\\' {
-                    bs += 1;
-                }
-                let escaped_opener = bs % 2 == 1;
-                if !escaped_opener {
-                    if let Some(&close_end) = next_by_len.get(&count) {
-                        backtick_close_after.insert(start, close_end);
+        //    same length in one O(L) reverse pass using stack slots for lengths 1..=8.
+        let mut backtick_pairs: Vec<(usize, usize)> = Vec::new();
+        if has_backtick {
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            let mut i = 0usize;
+            while i < len {
+                if bytes[i] == b'`' {
+                    let mut count = 1usize;
+                    while i + count < len && bytes[i + count] == b'`' {
+                        count += 1;
                     }
-                } else if count > 1
-                    && let Some(&close_end) = next_by_len.get(&(count - 1))
-                {
-                    // `\` consumes the first backtick outside inline code, leaving `count - 1`
-                    // unescaped backticks starting at `start + 1`.
-                    backtick_close_after.insert(start + 1, close_end);
+                    runs.push((i, count));
+                    i += count;
+                } else {
+                    i += 1;
                 }
-                // Backslashes are literal inside inline code spans, so every run can still close
-                // an earlier opening run of the same length (e.g. `` `foo\` ``).
-                next_by_len.insert(count, start + count);
+            }
+            if !runs.is_empty() {
+                // `0` means "none" because every `start + count >= 1`.
+                let mut next_small = [0usize; 9];
+                let mut next_large: Option<HashMap<usize, usize>> = None;
+                let get_next = |count: usize,
+                                small: &[usize; 9],
+                                large: &Option<HashMap<usize, usize>>|
+                 -> Option<usize> {
+                    if count < small.len() {
+                        (small[count] != 0).then_some(small[count])
+                    } else {
+                        large.as_ref().and_then(|m| m.get(&count).copied())
+                    }
+                };
+                for &(start, count) in runs.iter().rev() {
+                    let mut bs = 0usize;
+                    while bs < start && bytes[start - 1 - bs] == b'\\' {
+                        bs += 1;
+                    }
+                    let escaped_opener = bs % 2 == 1;
+                    if !escaped_opener {
+                        if let Some(close_end) = get_next(count, &next_small, &next_large) {
+                            backtick_pairs.push((start, close_end));
+                        }
+                    } else if count > 1
+                        && let Some(close_end) = get_next(count - 1, &next_small, &next_large)
+                    {
+                        // `\` consumes the first backtick outside inline code, leaving `count - 1`
+                        // unescaped backticks starting at `start + 1`.
+                        backtick_pairs.push((start + 1, close_end));
+                    }
+                    // Backslashes are literal inside inline code spans, so every run can still close
+                    // an earlier opening run of the same length (e.g. `` `foo\` ``).
+                    if count < next_small.len() {
+                        next_small[count] = start + count;
+                    } else {
+                        next_large
+                            .get_or_insert_with(HashMap::new)
+                            .insert(count, start + count);
+                    }
+                }
+                backtick_pairs.reverse();
             }
         }
 
-        // 2. One O(L) forward pass skipping matched backtick spans and backslash escapes,
+        // 2. One O(L) forward byte pass skipping matched backtick spans and backslash escapes,
         //    splitting segments at unclosed backticks and recording the last valid closing
-        //    position of each delimiter per segment.
-        let mut segments: Vec<InlineDelimSegment> = Vec::new();
+        //    byte position of each delimiter per segment.
+        let mut segments: Vec<InlineDelimSegment> = Vec::with_capacity(1);
         let mut cur = InlineDelimSegment {
             end: len,
             last_bold: 0,
@@ -707,27 +828,28 @@ impl InlineDelimIndex {
             last_star: 0,
             last_under: 0,
         };
+        let mut bt_cursor = 0usize;
         let mut j = 0usize;
         while j < len {
-            let ch = chars[j];
-            if ch == '\\'
-                && j + 1 < len
-                && matches!(chars[j + 1], '*' | '_' | '`' | '~' | '\\' | '[' | ']' | '|')
-            {
+            let b = bytes[j];
+            if b == b'\\' && j + 1 < len && is_md_escapable_byte(bytes[j + 1]) {
                 j += 2;
                 continue;
             }
-            if ch == '`' {
-                if let Some(&after) = backtick_close_after.get(&j) {
-                    j = after;
+            if b == b'`' {
+                while bt_cursor < backtick_pairs.len() && backtick_pairs[bt_cursor].0 < j {
+                    bt_cursor += 1;
+                }
+                if bt_cursor < backtick_pairs.len() && backtick_pairs[bt_cursor].0 == j {
+                    j = backtick_pairs[bt_cursor].1;
+                    bt_cursor += 1;
                     continue;
                 }
-                // Unclosed backtick ends the current lookahead segment (matching `skip_backtick_span`
-                // returning `None`).
+                // Unclosed backtick ends the current lookahead segment.
                 cur.end = j;
                 segments.push(cur);
                 let mut ticks = 1usize;
-                while j + ticks < len && chars[j + ticks] == '`' {
+                while j + ticks < len && bytes[j + ticks] == b'`' {
                     ticks += 1;
                 }
                 j += ticks;
@@ -740,12 +862,12 @@ impl InlineDelimIndex {
                 };
                 continue;
             }
-            if ch == '*' {
+            if b == b'*' {
                 let mut run_len = 1usize;
-                while j + run_len < len && chars[j + run_len] == '*' {
+                while j + run_len < len && bytes[j + run_len] == b'*' {
                     run_len += 1;
                 }
-                if j > 0 && !chars[j - 1].is_whitespace() {
+                if j > 0 && !prev_is_whitespace(line, bytes, j) {
                     if run_len >= 2 {
                         cur.last_bold = j + run_len - 2;
                     }
@@ -758,21 +880,21 @@ impl InlineDelimIndex {
                 j += run_len;
                 continue;
             }
-            if ch == '~' {
+            if b == b'~' {
                 let mut run_len = 1usize;
-                while j + run_len < len && chars[j + run_len] == '~' {
+                while j + run_len < len && bytes[j + run_len] == b'~' {
                     run_len += 1;
                 }
-                if j > 0 && !chars[j - 1].is_whitespace() && run_len >= 2 {
+                if j > 0 && !prev_is_whitespace(line, bytes, j) && run_len >= 2 {
                     cur.last_strike = j + run_len - 2;
                 }
                 j += run_len;
                 continue;
             }
-            if j > 0
-                && !chars[j - 1].is_whitespace()
-                && ch == '_'
-                && !(j + 1 < len && chars[j + 1].is_alphanumeric())
+            if b == b'_'
+                && j > 0
+                && !prev_is_whitespace(line, bytes, j)
+                && !next_is_alphanumeric(line, bytes, j + 1)
             {
                 cur.last_under = j;
             }
@@ -782,14 +904,20 @@ impl InlineDelimIndex {
         segments.push(cur);
 
         Self {
-            backtick_close_after,
+            backtick_pairs,
             segments,
         }
     }
 
     #[inline]
-    fn has_closing_backticks(&self, opening_pos: usize) -> bool {
-        self.backtick_close_after.contains_key(&opening_pos)
+    fn has_closing_backticks(&self, bt_cursor: &mut usize, opening_pos: usize) -> bool {
+        while *bt_cursor < self.backtick_pairs.len()
+            && self.backtick_pairs[*bt_cursor].0 < opening_pos
+        {
+            *bt_cursor += 1;
+        }
+        *bt_cursor < self.backtick_pairs.len()
+            && self.backtick_pairs[*bt_cursor].0 == opening_pos
     }
 
     #[inline]
@@ -802,33 +930,74 @@ impl InlineDelimIndex {
 }
 
 /// Parses inline Markdown spans (`**bold**`, `*italic*`, `_italic_`, `~~strike~~`, `` `code` ``,
-/// and `[label](url)`) using `base_style` BEFORE wrapping, in guaranteed O(L) time.
+/// and `[label](url)`) using `base_style` BEFORE wrapping, in guaranteed O(L) time directly over
+/// UTF-8 bytes without allocating `Vec<char>` or `HashMap`s.
 pub(super) fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec<Span<'static>> {
-    // Fast path: plain prose lines without any inline Markdown markers skip `Vec<char>` allocation.
-    if !line
-        .bytes()
-        .any(|b| matches!(b, b'`' | b'*' | b'_' | b'~' | b'[' | b'\\'))
-    {
-        if line.is_empty() {
-            return Vec::new();
+    if line.is_empty() {
+        return Vec::new();
+    }
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+
+    // Fast path: single byte scan skips index construction for plain prose, snake_case identifiers,
+    // array indices `arr[0]`, and Windows paths without any active Markdown formatting delimiters.
+    let mut has_backtick = false;
+    let mut has_active_marker = false;
+    let mut seen_open_bracket = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'`' => {
+                has_backtick = true;
+                has_active_marker = true;
+            }
+            b'*' | b'~' => {
+                has_active_marker = true;
+            }
+            b'_' => {
+                if !(prev_is_alphanumeric(line, bytes, idx)
+                    && next_is_alphanumeric(line, bytes, idx + 1))
+                {
+                    has_active_marker = true;
+                }
+            }
+            b'[' => {
+                seen_open_bracket = true;
+            }
+            b']' if seen_open_bracket && idx + 1 < len && bytes[idx + 1] == b'(' => {
+                has_active_marker = true;
+            }
+            b'\\' if idx + 1 < len && is_md_escapable_byte(bytes[idx + 1]) => {
+                has_active_marker = true;
+            }
+            _ => {}
         }
+    }
+    if !has_active_marker {
         return vec![Span::styled(line.to_string(), base_style)];
     }
-    let mut spans: Vec<Span<'static>> = Vec::new();
+
+    let t = super::theme();
+    let code_style = Style::default().fg(t.code_fg).bg(t.code_bg);
+    let link_label_style = Style::default()
+        .fg(t.accent_alt)
+        .add_modifier(Modifier::UNDERLINED);
+    let link_url_style = Style::default().fg(t.muted);
+
+    let delim_index = InlineDelimIndex::build(line, bytes, has_backtick);
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(4);
     let mut buf = String::new();
-    let chars: Vec<char> = line.chars().collect();
-    let len = chars.len();
-    let delim_index = InlineDelimIndex::build(&chars);
     let mut seg_cursor = 0usize;
+    let mut bt_cursor = 0usize;
     let mut i = 0usize;
+    let mut plain_start = 0usize;
     let mut in_code = false;
     let mut in_bold = false;
-    let mut italic_delim: Option<char> = None;
+    let mut italic_delim: Option<u8> = None;
     let mut in_strike = false;
 
     let current_style = |in_code: bool, in_bold: bool, in_italic: bool, in_strike: bool| {
         if in_code {
-            return Style::default().fg(c_code_fg()).bg(c_code_bg());
+            return code_style;
         }
         let mut s = base_style;
         if in_bold {
@@ -843,8 +1012,18 @@ pub(super) fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec
         s
     };
 
-    let flush = |spans: &mut Vec<Span<'static>>, buf: &mut String, style: Style| {
-        if !buf.is_empty() {
+    let flush = |spans: &mut Vec<Span<'static>>,
+                 buf: &mut String,
+                 plain_slice: &str,
+                 style: Style| {
+        if buf.is_empty() {
+            if !plain_slice.is_empty() {
+                spans.push(Span::styled(plain_slice.to_string(), style));
+            }
+        } else {
+            if !plain_slice.is_empty() {
+                buf.push_str(plain_slice);
+            }
             spans.push(Span::styled(std::mem::take(buf), style));
         }
     };
@@ -853,172 +1032,240 @@ pub(super) fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec
     let mut no_link_paren_before = 0usize;
 
     while i < len {
-        let ch = chars[i];
+        let b = bytes[i];
+        // Skip non-marker bytes in bulk (UTF-8 continuation bytes are >= 0x80 and never match).
+        if !matches!(b, b'\\' | b'`' | b'[' | b'*' | b'~' | b'_') {
+            i += 1;
+            continue;
+        }
         // Backslash escape outside inline code (`\*`, `\_`, `` \` ``, `\\`, `\[`, `\~`).
-        if !in_code
-            && ch == '\\'
-            && i + 1 < len
-            && matches!(chars[i + 1], '*' | '_' | '`' | '~' | '\\' | '[' | ']' | '|')
-        {
-            buf.push(chars[i + 1]);
+        if !in_code && b == b'\\' && i + 1 < len && is_md_escapable_byte(bytes[i + 1]) {
+            if i > plain_start {
+                buf.push_str(&line[plain_start..i]);
+            }
+            buf.push(bytes[i + 1] as char);
             i += 2;
+            plain_start = i;
             continue;
         }
         // Inline code spans (supports single `` `...` `` and double `` ``...`` `` backticks, O(1) lookup).
-        if ch == '`' {
+        if b == b'`' {
             let mut ticks = 1usize;
-            while i + ticks < len && chars[i + ticks] == '`' {
+            while i + ticks < len && bytes[i + ticks] == b'`' {
                 ticks += 1;
             }
             if in_code {
                 if ticks == code_delim_len {
-                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, italic_delim.is_some(), in_strike));
+                    flush(
+                        &mut spans,
+                        &mut buf,
+                        &line[plain_start..i],
+                        current_style(in_code, in_bold, italic_delim.is_some(), in_strike),
+                    );
                     in_code = false;
                     code_delim_len = 0;
                     i += ticks;
+                    plain_start = i;
                     continue;
                 }
-            } else if delim_index.has_closing_backticks(i) {
-                flush(&mut spans, &mut buf, current_style(in_code, in_bold, italic_delim.is_some(), in_strike));
+            } else if delim_index.has_closing_backticks(&mut bt_cursor, i) {
+                flush(
+                    &mut spans,
+                    &mut buf,
+                    &line[plain_start..i],
+                    current_style(in_code, in_bold, italic_delim.is_some(), in_strike),
+                );
                 in_code = true;
                 code_delim_len = ticks;
                 i += ticks;
+                plain_start = i;
                 continue;
-            }
-            for _ in 0..ticks {
-                buf.push('`');
             }
             i += ticks;
             continue;
         }
         if !in_code {
             // Markdown link: `[label](url)` (with furthest-failed `)` bound to guarantee O(L))
-            if ch == '['
+            if b == b'['
                 && let Some((label, url, next_i)) =
-                    try_parse_md_link(&chars, i, &mut no_link_paren_before)
+                    try_parse_md_link_bytes(line, bytes, i, &mut no_link_paren_before)
             {
-                flush(&mut spans, &mut buf, current_style(in_code, in_bold, italic_delim.is_some(), in_strike));
-                spans.push(Span::styled(
-                    label,
-                    Style::default()
-                        .fg(c_accent_alt())
-                        .add_modifier(Modifier::UNDERLINED),
-                ));
+                flush(
+                    &mut spans,
+                    &mut buf,
+                    &line[plain_start..i],
+                    current_style(in_code, in_bold, italic_delim.is_some(), in_strike),
+                );
+                spans.push(Span::styled(label.to_string(), link_label_style));
                 if !url.is_empty() {
-                    spans.push(Span::styled(format!(" ({url})"), Style::default().fg(c_muted())));
+                    spans.push(Span::styled(format!(" ({url})"), link_url_style));
                 }
                 i = next_i;
+                plain_start = i;
                 continue;
             }
             // Bold `**...**` (require closing `**` when opening so `glob **/*.rs` stays literal).
-            if ch == '*' && i + 1 < len && chars[i + 1] == '*' {
+            if b == b'*' && i + 1 < len && bytes[i + 1] == b'*' {
                 let start = i + 2;
-                let can_close = i > 0 && !chars[i - 1].is_whitespace();
+                let can_close = i > 0 && !prev_is_whitespace(line, bytes, i);
                 if in_bold {
                     if can_close {
-                        flush(&mut spans, &mut buf, current_style(in_code, in_bold, italic_delim.is_some(), in_strike));
+                        flush(
+                            &mut spans,
+                            &mut buf,
+                            &line[plain_start..i],
+                            current_style(in_code, in_bold, italic_delim.is_some(), in_strike),
+                        );
                         in_bold = false;
-                    } else {
-                        buf.push_str("**");
+                        i += 2;
+                        plain_start = i;
+                        continue;
                     }
                 } else if start < len
-                    && !chars[start].is_whitespace()
+                    && !next_is_whitespace(line, bytes, start)
                     && delim_index.segment_for(&mut seg_cursor, start).last_bold > start
                 {
-                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, italic_delim.is_some(), in_strike));
+                    flush(
+                        &mut spans,
+                        &mut buf,
+                        &line[plain_start..i],
+                        current_style(in_code, in_bold, italic_delim.is_some(), in_strike),
+                    );
                     in_bold = true;
-                } else {
-                    buf.push_str("**");
+                    i += 2;
+                    plain_start = i;
+                    continue;
                 }
                 i += 2;
                 continue;
             }
             // Strikethrough `~~...~~`
-            if ch == '~' && i + 1 < len && chars[i + 1] == '~' {
+            if b == b'~' && i + 1 < len && bytes[i + 1] == b'~' {
                 let start = i + 2;
-                let can_close = i > 0 && !chars[i - 1].is_whitespace();
+                let can_close = i > 0 && !prev_is_whitespace(line, bytes, i);
                 if in_strike {
                     if can_close {
-                        flush(&mut spans, &mut buf, current_style(in_code, in_bold, italic_delim.is_some(), in_strike));
+                        flush(
+                            &mut spans,
+                            &mut buf,
+                            &line[plain_start..i],
+                            current_style(in_code, in_bold, italic_delim.is_some(), in_strike),
+                        );
                         in_strike = false;
-                    } else {
-                        buf.push_str("~~");
+                        i += 2;
+                        plain_start = i;
+                        continue;
                     }
                 } else if start < len
-                    && !chars[start].is_whitespace()
+                    && !next_is_whitespace(line, bytes, start)
                     && delim_index.segment_for(&mut seg_cursor, start).last_strike > start
                 {
-                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, italic_delim.is_some(), in_strike));
+                    flush(
+                        &mut spans,
+                        &mut buf,
+                        &line[plain_start..i],
+                        current_style(in_code, in_bold, italic_delim.is_some(), in_strike),
+                    );
                     in_strike = true;
-                } else {
-                    buf.push_str("~~");
+                    i += 2;
+                    plain_start = i;
+                    continue;
                 }
                 i += 2;
                 continue;
             }
             // Italic `*...*` (only close a matching `*` span on a non-whitespace-preceded `*`).
-            if ch == '*' {
+            if b == b'*' {
                 let start = i + 1;
-                let can_close = i > 0 && !chars[i - 1].is_whitespace();
-                if italic_delim == Some('*') && can_close {
-                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, true, in_strike));
+                let can_close = i > 0 && !prev_is_whitespace(line, bytes, i);
+                if italic_delim == Some(b'*') && can_close {
+                    flush(
+                        &mut spans,
+                        &mut buf,
+                        &line[plain_start..i],
+                        current_style(in_code, in_bold, true, in_strike),
+                    );
                     italic_delim = None;
                     i += 1;
+                    plain_start = i;
                     continue;
                 } else if italic_delim.is_none()
                     && start < len
-                    && !chars[start].is_whitespace()
+                    && !next_is_whitespace(line, bytes, start)
                     && delim_index.segment_for(&mut seg_cursor, start).last_star > start
                 {
-                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, false, in_strike));
-                    italic_delim = Some('*');
+                    flush(
+                        &mut spans,
+                        &mut buf,
+                        &line[plain_start..i],
+                        current_style(in_code, in_bold, false, in_strike),
+                    );
+                    italic_delim = Some(b'*');
                     i += 1;
+                    plain_start = i;
                     continue;
                 }
             }
-            if ch == '_' {
-                let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
-                let next_alnum = i + 1 < len && chars[i + 1].is_alphanumeric();
-                let can_close = i > 0 && !chars[i - 1].is_whitespace();
+            if b == b'_' {
+                let prev_alnum = prev_is_alphanumeric(line, bytes, i);
+                let next_alnum = next_is_alphanumeric(line, bytes, i + 1);
+                let can_close = i > 0 && !prev_is_whitespace(line, bytes, i);
                 let start = i + 1;
-                if italic_delim == Some('_') && !next_alnum && can_close {
-                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, true, in_strike));
+                if italic_delim == Some(b'_') && !next_alnum && can_close {
+                    flush(
+                        &mut spans,
+                        &mut buf,
+                        &line[plain_start..i],
+                        current_style(in_code, in_bold, true, in_strike),
+                    );
                     italic_delim = None;
                     i += 1;
+                    plain_start = i;
                     continue;
                 } else if italic_delim.is_none()
                     && !prev_alnum
                     && start < len
-                    && !chars[start].is_whitespace()
+                    && !next_is_whitespace(line, bytes, start)
                     && delim_index.segment_for(&mut seg_cursor, start).last_under > start
                 {
-                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, false, in_strike));
-                    italic_delim = Some('_');
+                    flush(
+                        &mut spans,
+                        &mut buf,
+                        &line[plain_start..i],
+                        current_style(in_code, in_bold, false, in_strike),
+                    );
+                    italic_delim = Some(b'_');
                     i += 1;
+                    plain_start = i;
                     continue;
                 }
             }
         }
-        buf.push(ch);
         i += 1;
     }
-    flush(&mut spans, &mut buf, current_style(in_code, in_bold, italic_delim.is_some(), in_strike));
+    flush(
+        &mut spans,
+        &mut buf,
+        &line[plain_start..len],
+        current_style(in_code, in_bold, italic_delim.is_some(), in_strike),
+    );
     spans
 }
 
-fn try_parse_md_link(
-    chars: &[char],
+fn try_parse_md_link_bytes<'a>(
+    line: &'a str,
+    bytes: &[u8],
     start: usize,
     no_paren_before: &mut usize,
-) -> Option<(String, String, usize)> {
+) -> Option<(&'a str, &'a str, usize)> {
     let mut j = start + 1;
-    while j < chars.len() && chars[j] != ']' {
-        if chars[j] == '[' || chars[j] == '\n' {
+    while j < bytes.len() && bytes[j] != b']' {
+        if bytes[j] == b'[' || bytes[j] == b'\n' {
             return None;
         }
         j += 1;
     }
-    if j >= chars.len() || j == start + 1 || j + 1 >= chars.len() || chars[j + 1] != '(' {
+    if j >= bytes.len() || j == start + 1 || j + 1 >= bytes.len() || bytes[j + 1] != b'(' {
         return None;
     }
     let url_start = j + 2;
@@ -1028,25 +1275,34 @@ fn try_parse_md_link(
         return None;
     }
     let mut k = url_start;
-    while k < chars.len() && chars[k] != ')' {
-        if chars[k].is_whitespace() {
-            *no_paren_before = (*no_paren_before).max(k);
-            return None;
+    while k < bytes.len() && bytes[k] != b')' {
+        let b = bytes[k];
+        if b < 0x80 {
+            if b.is_ascii_whitespace() {
+                *no_paren_before = (*no_paren_before).max(k);
+                return None;
+            }
+            k += 1;
+        } else {
+            let ch = line[k..].chars().next()?;
+            if ch.is_whitespace() {
+                *no_paren_before = (*no_paren_before).max(k);
+                return None;
+            }
+            k += ch.len_utf8();
         }
-        k += 1;
     }
-    if k >= chars.len() {
+    if k >= bytes.len() {
         // Reached end of line without any `)`; no subsequent `[` on this line can find a `)` either.
-        *no_paren_before = chars.len();
+        *no_paren_before = bytes.len();
         return None;
     }
-    let label: String = chars[start + 1..j].iter().collect();
-    let url: String = chars[url_start..k].iter().collect();
-    Some((label, url, k + 1))
+    Some((&line[start + 1..j], &line[url_start..k], k + 1))
 }
 
 /// Wraps an already-styled span sequence cleanly at word boundaries (falling back to grapheme
-/// splits for long unbroken tokens) without losing inline styles across wrapped lines.
+/// splits for long unbroken tokens) without losing inline styles across wrapped lines and without
+/// per-word `String` heap allocations.
 fn wrap_styled_spans(spans: &[Span<'static>], max_width: usize) -> Vec<Vec<Span<'static>>> {
     use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -1055,14 +1311,21 @@ fn wrap_styled_spans(spans: &[Span<'static>], max_width: usize) -> Vec<Vec<Span<
         return vec![vec![]];
     }
 
-    // Fast path: sanitize spans once and measure display width; when the entire line already fits
-    // (the common case during streaming & resizes), skip per-word tokenization & double sanitization.
+    // Fast path: sanitize spans once (zero-copy for printable ASCII) and measure display width;
+    // when the entire line already fits, skip word tokenization completely.
     let mut sanitized_total_w = 0usize;
     let mut needs_wrap = false;
     let mut leading_ws_only = true;
-    let mut cleaned_spans: Vec<(std::borrow::Cow<'_, str>, Style)> = Vec::with_capacity(spans.len());
+    let mut cleaned_spans: Vec<(std::borrow::Cow<'_, str>, Style, bool)> =
+        Vec::with_capacity(spans.len());
     for span in spans {
-        let clean = sanitize_terminal_text_cow(&span.content);
+        let (clean, is_clean_ascii) = if clean_ascii_width(&span.content).is_some() {
+            (std::borrow::Cow::Borrowed(span.content.as_ref()), true)
+        } else {
+            let c = sanitize_terminal_text_cow(&span.content);
+            let ascii = clean_ascii_width(&c).is_some();
+            (c, ascii)
+        };
         let effective = if leading_ws_only {
             let trimmed = clean.trim_start();
             if !trimmed.is_empty() {
@@ -1072,8 +1335,12 @@ fn wrap_styled_spans(spans: &[Span<'static>], max_width: usize) -> Vec<Vec<Span<
         } else {
             clean.as_ref()
         };
-        sanitized_total_w += effective.width();
-        cleaned_spans.push((clean, span.style));
+        sanitized_total_w += if is_clean_ascii {
+            effective.len()
+        } else {
+            effective.width()
+        };
+        cleaned_spans.push((clean, span.style, is_clean_ascii));
         if sanitized_total_w > max_width {
             needs_wrap = true;
             break;
@@ -1082,7 +1349,7 @@ fn wrap_styled_spans(spans: &[Span<'static>], max_width: usize) -> Vec<Vec<Span<
     if !needs_wrap {
         let mut row: Vec<Span<'static>> = Vec::with_capacity(cleaned_spans.len());
         let mut stripping_leading = true;
-        for (clean, style) in cleaned_spans {
+        for (clean, style, _) in cleaned_spans {
             let slice = if stripping_leading {
                 let trimmed = clean.trim_start();
                 if trimmed.is_empty() {
@@ -1107,84 +1374,138 @@ fn wrap_styled_spans(spans: &[Span<'static>], max_width: usize) -> Vec<Vec<Span<
         return vec![row];
     }
 
-    // Tokenize into styled chunks split on whitespace runs so word wrapping preserves styles.
-    let mut pieces: Vec<(String, Style, bool)> = Vec::new();
-    for span in spans {
-        let clean = sanitize_terminal_text_cow(&span.content);
-        let mut cur = String::new();
-        let mut cur_ws: Option<bool> = None;
-        for ch in clean.chars() {
-            let is_ws = ch.is_whitespace();
-            if cur_ws.is_some_and(|prev| prev != is_ws) && !cur.is_empty() {
-                pieces.push((std::mem::take(&mut cur), span.style, cur_ws.unwrap()));
-            }
-            cur.push(ch);
-            cur_ws = Some(is_ws);
-        }
-        if !cur.is_empty() {
-            pieces.push((cur, span.style, cur_ws.unwrap_or(false)));
-        }
+    // Finish sanitizing the remaining spans (beyond the break point) once so wrapping slices
+    // borrowed `&str` chunks directly with ZERO per-word `String` heap allocations.
+    for span in &spans[cleaned_spans.len()..] {
+        let (clean, is_clean_ascii) = if clean_ascii_width(&span.content).is_some() {
+            (std::borrow::Cow::Borrowed(span.content.as_ref()), true)
+        } else {
+            let c = sanitize_terminal_text_cow(&span.content);
+            let ascii = clean_ascii_width(&c).is_some();
+            (c, ascii)
+        };
+        cleaned_spans.push((clean, span.style, is_clean_ascii));
     }
 
     let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
     let mut cur_row: Vec<Span<'static>> = Vec::new();
     let mut cur_w = 0usize;
 
-    let push_styled = |row: &mut Vec<Span<'static>>, text: String, style: Style| {
+    let push_styled = |row: &mut Vec<Span<'static>>, text: &str, style: Style| {
         if text.is_empty() {
             return;
         }
         if let Some(last) = row.last_mut()
             && last.style == style
         {
-            last.content.to_mut().push_str(&text);
+            last.content.to_mut().push_str(text);
         } else {
-            row.push(Span::styled(text, style));
+            row.push(Span::styled(text.to_string(), style));
         }
     };
 
-    for (piece, style, is_ws) in pieces {
-        let pw = piece.width();
+    let mut emit_piece = |piece: &str, style: Style, is_ws: bool, is_clean_ascii: bool| {
+        let pw = if is_clean_ascii {
+            piece.len()
+        } else {
+            piece.width()
+        };
         if is_ws && cur_row.is_empty() {
-            continue;
+            return;
         }
         if cur_w + pw <= max_width {
             push_styled(&mut cur_row, piece, style);
             cur_w += pw;
-            continue;
+            return;
         }
         if is_ws {
             rows.push(std::mem::take(&mut cur_row));
             cur_w = 0;
-            continue;
+            return;
         }
         if !cur_row.is_empty() && pw <= max_width {
             rows.push(std::mem::take(&mut cur_row));
             push_styled(&mut cur_row, piece, style);
             cur_w = pw;
-            continue;
+            return;
         }
-        // Long word exceeding `max_width`: split by Unicode grapheme cluster display width
-        // so ZWJ emoji and combining marks are never torn across lines.
+        // Long word exceeding `max_width`: slice ASCII directly, or split by Unicode grapheme
+        // cluster display width so ZWJ emoji and combining marks are never torn across lines.
         if !cur_row.is_empty() {
             rows.push(std::mem::take(&mut cur_row));
             cur_w = 0;
         }
-        let mut chunk = String::new();
+        if is_clean_ascii {
+            let mut off = 0usize;
+            while off < piece.len() {
+                let take = max_width.min(piece.len() - off);
+                let chunk = &piece[off..off + take];
+                off += take;
+                push_styled(&mut cur_row, chunk, style);
+                if off < piece.len() {
+                    rows.push(std::mem::take(&mut cur_row));
+                    cur_w = 0;
+                } else {
+                    cur_w = take;
+                }
+            }
+            return;
+        }
+        let mut chunk_start = 0usize;
+        let mut chunk_end = 0usize;
         let mut chunk_w = 0usize;
-        for g in piece.graphemes(true) {
+        for (bi, g) in piece.grapheme_indices(true) {
             let gw = g.width();
-            if chunk_w + gw > max_width && !chunk.is_empty() {
-                push_styled(&mut cur_row, std::mem::take(&mut chunk), style);
+            if chunk_w + gw > max_width && chunk_end > chunk_start {
+                push_styled(&mut cur_row, &piece[chunk_start..chunk_end], style);
                 rows.push(std::mem::take(&mut cur_row));
+                chunk_start = bi;
                 chunk_w = 0;
             }
-            chunk.push_str(g);
+            chunk_end = bi + g.len();
             chunk_w += gw;
         }
-        if !chunk.is_empty() {
-            push_styled(&mut cur_row, chunk, style);
+        if chunk_end > chunk_start {
+            push_styled(&mut cur_row, &piece[chunk_start..chunk_end], style);
             cur_w = chunk_w;
+        }
+    };
+
+    for (clean, style, is_clean_ascii) in &cleaned_spans {
+        let s = clean.as_ref();
+        if s.is_empty() {
+            continue;
+        }
+        if *is_clean_ascii {
+            let bytes = s.as_bytes();
+            let mut pos = 0usize;
+            while pos < bytes.len() {
+                let is_ws = bytes[pos] == b' ';
+                let start = pos;
+                pos += 1;
+                while pos < bytes.len() && (bytes[pos] == b' ') == is_ws {
+                    pos += 1;
+                }
+                emit_piece(&s[start..pos], *style, is_ws, true);
+            }
+        } else {
+            let mut run_start = 0usize;
+            let mut run_ws: Option<bool> = None;
+            for (bi, ch) in s.char_indices() {
+                let is_ws = ch.is_whitespace();
+                if let Some(prev_ws) = run_ws
+                    && prev_ws != is_ws
+                {
+                    emit_piece(&s[run_start..bi], *style, prev_ws, false);
+                    run_start = bi;
+                }
+                run_ws = Some(is_ws);
+            }
+            if let Some(prev_ws) = run_ws
+                && run_start < s.len()
+            {
+                emit_piece(&s[run_start..], *style, prev_ws, false);
+            }
         }
     }
 
