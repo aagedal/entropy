@@ -973,6 +973,26 @@ pub(crate) fn handle_key_event(
     LoopEffect::None
 }
 
+fn advance_or_submit_pending_question(state: &mut AppState) {
+    let next_unanswered = state.pending_question.as_ref().and_then(|q| {
+        let len = q.questions.len();
+        if len <= 1 {
+            return None;
+        }
+        (1..=len)
+            .map(|off| (q.current_q + off) % len)
+            .find(|&idx| !q.question_has_answer(idx))
+    });
+    if let Some(next_idx) = next_unanswered {
+        if let Some(q) = state.pending_question.as_mut() {
+            q.current_q = next_idx;
+            q.option_cursor = 0;
+        }
+    } else {
+        state.submit_pending_question();
+    }
+}
+
 fn handle_pending_question_key(state: &mut AppState, key: KeyEvent) -> LoopEffect {
     let Some(q) = state.pending_question.as_mut() else {
         return LoopEffect::None;
@@ -994,12 +1014,7 @@ fn handle_pending_question_key(state: &mut AppState, key: KeyEvent) -> LoopEffec
                 {
                     sel.clear();
                 }
-                if q.current_q + 1 < q.questions.len() {
-                    q.current_q += 1;
-                    q.option_cursor = 0;
-                } else {
-                    state.submit_pending_question();
-                }
+                advance_or_submit_pending_question(state);
             }
             KeyCode::Backspace => {
                 if let Some(buf) = q.custom_answers.get_mut(q.current_q) {
@@ -1097,12 +1112,7 @@ fn handle_pending_question_key(state: &mut AppState, key: KeyEvent) -> LoopEffec
                         if let Some(custom) = q.custom_answers.get_mut(q.current_q) {
                             custom.clear();
                         }
-                        if q.current_q + 1 < q.questions.len() {
-                            q.current_q += 1;
-                            q.option_cursor = 0;
-                        } else {
-                            state.submit_pending_question();
-                        }
+                        advance_or_submit_pending_question(state);
                     }
                 }
             }
@@ -1124,12 +1134,7 @@ fn handle_pending_question_key(state: &mut AppState, key: KeyEvent) -> LoopEffec
                 {
                     sel.push(q.option_cursor);
                 }
-                if q.current_q + 1 < q.questions.len() {
-                    q.current_q += 1;
-                    q.option_cursor = 0;
-                } else {
-                    state.submit_pending_question();
-                }
+                advance_or_submit_pending_question(state);
             }
         }
         _ => {}

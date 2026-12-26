@@ -226,6 +226,7 @@ pub struct ResolvedEndpointConfig {
     pub reasoning_effort: Option<ReasoningEffort>,
     pub first_step_effort: Option<ReasoningEffort>,
     pub reasoning_summary: Option<ReasoningSummary>,
+    pub verbosity: Option<crate::models::TextVerbosity>,
     pub cache_warming: Option<CacheWarmingMode>,
     pub stream_idle_timeout_secs: Option<u64>,
     pub minimal_context: Option<bool>,

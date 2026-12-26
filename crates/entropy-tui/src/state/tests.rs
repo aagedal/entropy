@@ -4599,3 +4599,148 @@ fn tools_overlay_payload_inspector_shows_wire_schema_prompt_lines_and_navigation
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn verbosity_cli_override_beats_profile_and_vim_copy_mode_pauses_auto_follow_above_pill() {
+    let mut cfg = EntropyConfig::default();
+    cfg.profiles.insert(
+        "p1".into(),
+        entropy::ProfileConfig {
+            provider: Some("openai".into()),
+            verbosity: Some(entropy::TextVerbosity::High),
+            reasoning_summary: Some(entropy::ReasoningSummary::Detailed),
+            ..Default::default()
+        },
+    );
+    let cli_ov = CliConfigOverrides {
+        verbosity: Some(entropy::TextVerbosity::Low),
+        reasoning_summary: Some(entropy::ReasoningSummary::Concise),
+        ..Default::default()
+    };
+    cli_ov.apply(&mut cfg);
+    let mut conn = crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    conn.profile = Some("p1".into());
+    assert_eq!(
+        conn.endpoint_for_config(&cfg).text_verbosity,
+        entropy::TextVerbosity::Low,
+        "--verbosity CLI override must beat [profiles.<name>].verbosity"
+    );
+    assert_eq!(
+        cfg.resolve_endpoint(Some("p1"), None).reasoning_summary,
+        Some(entropy::ReasoningSummary::Concise)
+    );
+
+    let root = std::env::temp_dir().join(format!(
+        "entropy-vim-copy-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut state = AppState::new(
+        root.clone(),
+        entropy::ChatStore::at(root.join("chats")),
+        conn,
+        cfg,
+        entropy::ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        entropy::Chat::new("pvim"),
+    );
+    state.transcript_total_lines.set(50);
+    state.transcript_scroll_top.set(40);
+    state.transcript_viewport.set(ratatui::layout::Rect::new(0, 0, 80, 10));
+    state.auto_follow = true;
+    state.enter_transcript_copy_mode();
+    assert!(
+        !state.auto_follow,
+        "entering Vim copy mode must pause auto_follow"
+    );
+    let mode = state.transcript_copy_mode.expect("copy mode active");
+    assert_eq!(
+        mode.cursor.line, 48,
+        "initial cursor must sit above the bottom VIM COPY pill row (40 + 9 - 1 = 48)"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ask_user_out_of_order_tab_advances_to_unanswered_before_submitting() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let root = std::env::temp_dir().join(format!(
+        "entropy-ask-tab-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut state = AppState::new(
+        root.clone(),
+        entropy::ChatStore::at(root.join("chats")),
+        crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default()),
+        EntropyConfig::default(),
+        entropy::ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        entropy::Chat::new("pask"),
+    );
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    state.pending_question = Some(PendingQuestionState::new(
+        state.chat.id.clone(),
+        "req-1".into(),
+        vec![
+            entropy::UserQuestionItem {
+                question: "First?".into(),
+                options: vec!["A".into(), "B".into()],
+                multi_select: false,
+            },
+            entropy::UserQuestionItem {
+                question: "Second?".into(),
+                options: vec!["C".into(), "D".into()],
+                multi_select: false,
+            },
+        ],
+    ));
+    // Press Tab to jump to Q2 first, then press '1' to pick "C" on Q2.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(state.pending_question.as_ref().unwrap().current_q, 1);
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+        &tx,
+    );
+    // Must wrap to unanswered Q1 instead of submitting with Q1 empty!
+    let q = state
+        .pending_question
+        .as_ref()
+        .expect("card must stay open until Q1 is answered");
+    assert_eq!(q.current_q, 0);
+    assert!(q.question_has_answer(1));
+    assert!(!q.question_has_answer(0));
+
+    // Answering Q1 now completes all questions and submits the card.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(
+        state.pending_question.is_none(),
+        "card should submit once all questions are answered"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

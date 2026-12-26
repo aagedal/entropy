@@ -16,7 +16,7 @@
 
 ## Sessions, Navigation & Checkpoints
 
-- **Tree-view session navigator (`/sessions`)** & **cross-session full-text search (`/search`)**: Search across titles, messages, tool outputs, and compaction summaries.
+- **Tree-view session navigator (`/sessions`)** & **cross-session full-text search (`/search`)**: Search across titles, messages, tool outputs, and compaction summaries; press `Tab` inside `/sessions` to switch to linked git worktrees.
 - **Resume, fork, clear, export & handoff**:
   - `/continue` (or `-c`): Resume the latest workspace session with crash-safe tool reconciliation (`--session <ID>` also falls back and forks cleanly if a session's original workspace directory was moved or deleted).
   - `/clear`: Reset model context in-thread while keeping full scrollback history.
@@ -28,14 +28,16 @@
   - `/undo`, `/redo`, and `Esc×2` (`/rewind`).
 - **Workspace switching (`/cd <dir>`)**: Switch project directories mid-session with directory autocomplete and full security-boundary isolation (resets workspace trust, approvals, and workspace-scoped MCP/LSP servers).
 - **Inspect & copy**:
-  - `/status`: Tabbed status overview with quick hotkeys (`[p]` provider, `[m]` model, `[t]` theme, `[e]` edit config with live hot-reload).
+  - `/status`: Tabbed status overview with quick hotkeys (`[p]` provider, `[m]` model, `[t]` theme, `[e]` edit config with live hot-reload) plus live provider rate-limit telemetry.
+  - `/stats [csv|json|cost]`: Inspect persistent per-model token usage, API/local cost estimates, and export CSV/JSON summaries.
   - `/doctor` (or CLI `entropy --doctor`): Deterministic workspace audit (instruction bloat, emphatic anti-patterns, unprotected `.env*` files, duplicate memory notes, trust & Stop gate health).
   - `/btw <question>`: Quick tool-free side question using the current session context without adding to chat history.
+  - **Structured clarification cards (`ask_user`)**: Interactive single/multi-select + custom `"Other…"` prompts above the composer when the model needs a user decision (`Tab`/`Shift+Tab` between questions, `Space`/`1`–`6` select, `Enter` advance/submit, `Esc` skip).
   - `/tools [default|lean|minimal|read-only|chat-only|all-tools|all|errors|none|zen|expand <id>]`: Open the interactive Tools & Presets overlay (toggle tools, switch presets, press `i` on any tool to inspect the exact active wire-protocol JSON schema, token/byte cost, and gated system-prompt guidance, `f` to compare wire vs. canonical schema, `c` to copy JSON), or filter transcript tool visibility (including Zen mode).
   - `/fold [all|none|N]`: Fold completed multi-step turns into clickable summary banners while preserving user prompts and final replies.
   - `/stash [pop]` & `/sidebar [show|hide]` (`F7`): Stash/restore composer drafts and collapse/restore docked right-hand sidebars.
   - `/context`: Stacked-bar token breakdown modal (with `[` / `]` / `a` or `/context <size|auto>` for capability-bounded context window overrides).
-  - `/copy` (`Alt+C` / `F5`) & mouse drag/double/triple-click selection for copying messages, code blocks, or tool outputs.
+  - `/copy` (`Alt+C` / `F5`), keyboard-only Vim transcript copy mode (`Alt+V` / `F8` / `/select` with `hjkl`/`wb`/`v`/`V`/`y`), & mouse drag/double/triple-click selection for copying messages, code blocks, or tool outputs.
   - `/width <cols|auto|off>`: Adjust the main conversation column width cap (defaults to `120` cols on wide terminals; `/width off` for full width); `/update [check|<tag>|--force]`: Check for or install verified releases.
   - `--inline`: Launch in inline viewport mode preserving native terminal scrollback (`Opt+R` / `Alt+R` / `F4` opens a plain native-scrollback dump in alt-screen mode or toggles borderless raw mode under `--inline`).
 
@@ -44,7 +46,7 @@
 ## Git & GitHub Workflow
 
 - Header badge shows current branch and dirty state.
-- `/diff`: Side-by-side split-pane diff viewer.
+- `/diff [turn [N]|last|args]`: Side-by-side split-pane working-tree diff viewer or per-turn checkpoint diff (`/diff turn [N]`, `/diff last`).
 - `/review [staged|base] [focus]`: Isolated read-only sub-agent code review (zero base prompt cost).
 - `/commit [msg]`: Commit changes (drafts a commit message with the active model when omitted).
 - `/push`, `/pr [--draft] [title]`, and `/git`: Push branches, draft/open GitHub PRs, and run quick git helpers.
@@ -59,7 +61,7 @@
 - **Custom Markdown agents (`/agent`) & advisor (`/oracle <question>`)**: Define project (`.entropy/agents/*.md`) or global custom agent personas, or query a dedicated `[oracle]` model without switching your active session model.
 - **MCP prompt slash commands (`/<server>:<prompt> [args]`)**: Connected MCP servers exposing prompts automatically appear in `/` autocomplete with zero base prompt tokens.
 - **Multimodal input**: Attach images via `--image <PATH>`, `/attach`, drag-and-drop, or `Ctrl+V` clipboard paste across all 4 wire adapters (oversized images are automatically downscaled to a `2048px` long edge by default; disable with `image_auto_resize = false`, `image_max_dimension = 0`, or `--no-image-resize`).
-- **Context mentions**: Type `@` in the composer for fuzzy workspace file autocomplete plus `@diff`, `@staged`, `@problems`, and `@git:<ref>`.
+- **Context mentions**: Type `@` in the composer for fuzzy workspace file autocomplete, `@path#start-end` line-range pins, plus `@diff`, `@staged`, `@problems`, and `@git:<ref>`.
 
 ---
 
@@ -85,5 +87,6 @@
 | `Ctrl+R` | Reverse prompt history search |
 | `Ctrl+V` | Paste clipboard image |
 | `Alt+C` / `F5` | Open `/copy` picker |
+| `Alt+V` / `F8` | Enter keyboard-only Vim transcript copy/browse mode (`/select`) |
 | `Esc` *(while busy)* | Stop turn (restores last prompt into empty composer for quick edit if no files mutated yet) |
 | `Esc×2` | Rewind to an earlier turn checkpoint (`/rewind`) |

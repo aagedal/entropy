@@ -388,6 +388,16 @@ impl AppState {
         if sandbox_changed {
             self.persistent_runner = None;
         }
+        let active_model =
+            (!self.connection.model.trim().is_empty()).then_some(self.connection.model.as_str());
+        let next_toolset = if let Some(cli_ts) = self.cli_overrides.toolset {
+            cli_ts
+        } else {
+            merged.effective_toolset(self.connection.profile.as_deref(), active_model)
+        };
+        if !self.toolset_user_override {
+            self.toolset = next_toolset;
+        }
         self.config = merged;
         self.slash_suggest_cache.borrow_mut().valid = false;
         let was_trusted = self.is_workspace_trusted();

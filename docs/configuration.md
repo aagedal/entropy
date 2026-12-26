@@ -2,7 +2,7 @@
 
 Entropy loads global settings from `~/.config/entropy/config.toml` and optional per-project overrides from `<workspace>/.entropy/config.toml`.
 
-Security-sensitive settings in a repository's `.entropy/config.toml` (MCP/LSP servers, hooks, custom tools, `post_edit_check`, `done_check`, `git_checkpoints = true`, `minimal_context`, `[modes]`, `[oracle]`, `[web_search]`, `[extra_body]`, `[headers]`, approvals/sandbox overrides, custom endpoints, or `stream_idle_timeout_secs` outside `30..=600`) are withheld until you approve the workspace with `/trust` or `--trust-workspace`.
+Security-sensitive settings in a repository's `.entropy/config.toml` (MCP/LSP servers, hooks, custom tools, `post_edit_check`, `done_check`, `worktree_setup_command`, `git_checkpoints = true`, `minimal_context`, `[toolset]` / `[model_tools]` widening or bash-only overrides, `[modes]`, `[oracle]`, `[web_search]`, `[extra_body]`, `[headers]`, approvals/sandbox overrides, custom endpoints, or `stream_idle_timeout_secs` outside `30..=600`) are withheld until you approve the workspace with `/trust` or `--trust-workspace`.
 
 ---
 
@@ -78,7 +78,7 @@ All custom endpoints are stored as standard `[profiles.<name>]` entries in `~/.c
 | **Cloud** (native wire adapters) | `openai` (Responses API), `anthropic` (Messages API), `gemini` (`streamGenerateContent`) | Automatic prompt caching / signed thinking blocks where supported. |
 | **Cloud** (OpenAI-compatible) | `openrouter`, `deepseek`, `groq`, `cerebras`, `xai`, `mistral`, `moonshot` (`kimi`), `zai` (`glm`/`zhipu`), `minimax`, `dashscope` (`qwen`), `together`, `fireworks`, `nvidia` (`nim`), `sambanova`, `deepinfra`, `nebius`, `huggingface` (`hf`), `vercel` (`ai-gateway`), `github-models`, `chutes`, `venice`, `baseten`, `ollama-cloud` | Reads standard `<PROVIDER>_API_KEY` env vars (and common aliases such as `GOOGLE_API_KEY`, `KIMI_API_KEY`, `ZHIPU_API_KEY`, `QWEN_API_KEY`, `HUGGINGFACE_HUB_TOKEN`) automatically. |
 
-Per-profile options also include `base_url`, `wire`, `api_key_env`, `context_window`, `reasoning_effort`, `first_step_effort`, `reasoning_summary`, `cache_warming` (`"off"` | `"idle"`), `stream_idle_timeout_secs`, `temperature`, `top_p`, `minimal_context`, `[profiles.<name>.extra_body]`, and `[profiles.<name>.headers]` (for custom gateway/proxy headers such as `cf-aig-authorization`, `OpenAI-Organization`, `anthropic-beta`, `Helicone-Auth`, `HTTP-Referer`, or `X-Title`).
+Per-profile options also include `base_url`, `wire`, `api_key_env`, `context_window`, `reasoning_effort`, `first_step_effort`, `reasoning_summary`, `verbosity` (`"auto"` | `"low"` | `"medium"` | `"high"`), `cache_warming` (`"off"` | `"idle"`), `stream_idle_timeout_secs`, `temperature`, `top_p`, `minimal_context`, `[profiles.<name>.toolset]`, `[profiles.<name>.extra_body]`, and `[profiles.<name>.headers]` (for custom gateway/proxy headers such as `cf-aig-authorization`, `OpenAI-Organization`, `anthropic-beta`, `Helicone-Auth`, `HTTP-Referer`, or `X-Title`).
 
 ---
 
@@ -171,7 +171,7 @@ enabled = false          # set true to enable by default
 provider = "duckduckgo"  # duckduckgo | searxng | firecrawl | kagi | brave | tavily | exa
 ```
 
-Additional top-level options: `edit_mode` (`"replace"` | `"hashline"`), `minimal_context` (`true`/`false`, also supported per `[profiles.<name>]`), `resource_meter` (`true`/`false`, defaults to `true` — appends a compact `[ctx: ...]` footer to the final tool result of each step with zero KV-cache impact), `max_bash_timeout_secs` (default `600`, clamped `1..=3600`), `idle_background_secs` (default `15`; `0` disables), `foreground_background_secs` (default `30`; `0` disables early promotion), `persistent_shell` (`true`/`false`), `auto_load_skills` (`true`/`false`, defaults to `false`), `git_checkpoints` (`true`/`false`, defaults to `false`), `done_check` (`"auto"` | `"off"` | shell command), `post_edit_check_timeout_secs` (default `15`), `web_fetch` (`true`/`false`), `show_thinking` (`true`/`false`), `expand_tools` (`true`/`false`), `theme` (preset name or custom theme slug), `auto_update_check` (`true`/`false`), `image_auto_resize` (`true`/`false`, defaults to `true`), `image_max_dimension` (max long-edge pixels, defaults to `2048`; set `0` or `image_auto_resize = false` to disable), `macos_option_shortcuts` (`true`/`false`), and `max_conversation_width` (columns; defaults to `120`, set `0` for unbounded full width).
+Additional top-level options: `edit_mode` (`"replace"` | `"hashline"`), `ask_user` (`true`/`false`, defaults to `true` in interactive TUI/RPC sessions), `reasoning_summary` (`"auto"` | `"concise"` | `"detailed"` | `"off"`), `verbosity` (`"auto"` | `"low"` | `"medium"` | `"high"`), `[toolset]` & `[model_tools."<model>"]` (custom tool presets and enable/disable lists), `minimal_context` (`true`/`false`, also supported per `[profiles.<name>]`), `resource_meter` (`true`/`false`, defaults to `true` — appends a compact `[ctx: ...]` footer to the final tool result of each step with zero KV-cache impact), `max_bash_timeout_secs` (default `600`, clamped `1..=3600`), `idle_background_secs` (default `15`; `0` disables), `foreground_background_secs` (default `30`; `0` disables early promotion), `persistent_shell` (`true`/`false`), `auto_load_skills` (`true`/`false`, defaults to `false`), `git_checkpoints` (`true`/`false`, defaults to `false`), `worktree_setup_command` (trust-gated one-shot command run in freshly created `--worktree` checkouts) & `worktree_setup_timeout_secs` (default `120`), `done_check` (`"auto"` | `"off"` | shell command), `post_edit_check_timeout_secs` (default `15`), `web_fetch` (`true`/`false`), `[model_pricing."<model>"]` (optional custom/local per-1M token pricing for `/stats`), `show_thinking` (`true`/`false`), `expand_tools` (`true`/`false`), `welcome_animation_loop` (`true`/`false`), `theme` (preset name or custom theme slug), `auto_update_check` (`true`/`false`), `image_auto_resize` (`true`/`false`, defaults to `true`), `image_max_dimension` (max long-edge pixels, defaults to `2048`; set `0` or `image_auto_resize = false` to disable), `macos_option_shortcuts` (`true`/`false`), and `max_conversation_width` (columns; defaults to `120`, set `0` for unbounded full width).
 
 ---
 
@@ -226,6 +226,10 @@ Remote Streamable HTTP MCP servers also support OAuth 2.0 (`client_credentials` 
 | `-m, --model <ID>` | `ENTROPY_MODEL` | Model ID (auto-selected from `/v1/models` when omitted). |
 | `--context <TOKENS>` | `ENTROPY_CONTEXT_WINDOW` | Context window override. |
 | `--think <LEVEL>` | `ENTROPY_THINK` | Reasoning budget: `auto`, `off`, `low`, `medium`, `high`, `xhigh`. |
+| `--reasoning-summary <MODE>` | `ENTROPY_REASONING_SUMMARY` | Reasoning summary detail: `auto`, `concise`, `detailed`, `off`. |
+| `--verbosity <LEVEL>` | `ENTROPY_VERBOSITY` | Output & OpenAI Responses `text.verbosity` level: `auto`, `low`, `medium`, `high`. |
+| `--tool-preset <PRESET>` | — | Toolset preset override: `default`, `lean`, `minimal`, `read-only`, `chat-only`, `all-tools`. |
+| `--tools <SPEC>` | — | Comma-separated tool overrides (e.g. `+web_search,-ask_user`). |
 | `--stream-idle-timeout <SECS>` | `ENTROPY_STREAM_IDLE_TIMEOUT_SECS` | Idle timeout waiting for headers/SSE chunks (`0` disables; default `300`). |
 | `--approvals <POLICY>` | — | `commands`, `everything`, or `never`. |
 | `--sandbox [MODE]` | — | `workspace` (default when passed), `workspace-net`, or `off`. |

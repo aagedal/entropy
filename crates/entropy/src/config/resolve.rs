@@ -111,6 +111,9 @@ impl EntropyConfig {
         if let Some(summary) = self.reasoning_summary {
             out.reasoning_summary = Some(summary);
         }
+        if let Some(verbosity) = self.verbosity {
+            out.verbosity = Some(verbosity);
+        }
         if let Some(warming) = self.cache_warming {
             out.cache_warming = Some(warming);
         }
@@ -374,11 +377,13 @@ fn finalize_resolved_endpoint(
                 parent.reasoning_summary
             }
         }),
-        text_verbosity: if different_endpoint {
-            crate::models::TextVerbosity::default()
-        } else {
-            parent.text_verbosity
-        },
+        text_verbosity: resolved.verbosity.unwrap_or_else(|| {
+            if different_endpoint {
+                crate::models::TextVerbosity::default()
+            } else {
+                parent.text_verbosity
+            }
+        }),
         wire: resolved_wire.or_else(|| (!switched_base).then(|| parent.wire_protocol())),
         stream_idle_timeout_secs: resolved.stream_idle_timeout_secs.or_else(|| {
             (!different_endpoint)
@@ -410,6 +415,9 @@ fn finalize_resolved_endpoint(
         }
         if let Some(summary) = self.reasoning_summary {
             out.reasoning_summary = Some(summary);
+        }
+        if let Some(verbosity) = self.verbosity {
+            out.verbosity = Some(verbosity);
         }
         if let Some(warming) = self.cache_warming {
             out.cache_warming = Some(warming);
@@ -529,6 +537,9 @@ fn apply_profile(out: &mut ResolvedEndpointConfig, prof: &ProfileConfig, name: &
     }
     if let Some(summary) = prof.reasoning_summary {
         out.reasoning_summary = Some(summary);
+    }
+    if let Some(verbosity) = prof.verbosity {
+        out.verbosity = Some(verbosity);
     }
     if let Some(warming) = prof.cache_warming {
         out.cache_warming = Some(warming);
