@@ -117,7 +117,7 @@ fn find_enclosing_git_root(start: &Path) -> Option<PathBuf> {
 /// untrusted or sandbox-modified `.git/config` (e.g. `core.fsmonitor`, hooks, LFS filters,
 /// external diff) can never execute arbitrary commands outside the OS sandbox or inherit
 /// provider API keys / terminal tokens.
-fn hardened_git_tokio_command(git_root: &Path) -> tokio::process::Command {
+pub(crate) fn hardened_git_tokio_command(git_root: &Path) -> tokio::process::Command {
     #[cfg(windows)]
     let dev_null = "NUL";
     #[cfg(not(windows))]

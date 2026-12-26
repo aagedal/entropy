@@ -3,7 +3,7 @@
 
 mod edit_bash_tools;
 mod fs_tools;
-mod git_snapshot;
+pub(crate) mod git_snapshot;
 mod path_resolver;
 mod read_tracker;
 #[cfg(test)]
@@ -928,7 +928,10 @@ impl Workspace {
             }
             "write" if self.edits && ts.write => self.write(&args).await,
             "edit" if self.edits && ts.edit => self.edit(&args).await,
-            "apply_patch" if self.edits && ts.apply_patch => self.apply_patch(&args).await,
+            "apply_patch" if self.edits && ts.apply_patch => {
+                self.apply_patch_for_call(call_id, &args, defer_post_edit, cancel.clone())
+                    .await
+            }
             "bash" if self.runner.is_some() && ts.bash => {
                 self.bash_for_call(call_id, &args, cancel.clone(), on_output)
                     .await
@@ -1092,9 +1095,21 @@ impl Workspace {
             })
             .await
             .unwrap_or_default();
+            // When running inside an IDE/ACP host with unsaved editor buffers, install temporary
+            // LSP buffer overrides from `HostFileSystem` so post-edit diagnostics inspect the
+            // newly written in-memory buffer rather than stale on-disk contents.
+            let mut host_lsp_guards = Vec::new();
+            if let Some(host_fs) = &self.host_fs {
+                for p in &resolved {
+                    if let Ok(Some(text)) = host_fs.read_text_file(p).await {
+                        host_lsp_guards.push(lsp.scoped_buffer_override(p, text));
+                    }
+                }
+            }
             if let Some(lsp_diag) = lsp.diagnostics_for_paths(&resolved, cancel.clone()).await {
                 combined.push_str(&lsp_diag);
             }
+            drop(host_lsp_guards);
         }
 
         if let (Some(checker), Some(runner)) = (self.post_edit_check.as_ref(), self.runner.as_ref()) {

@@ -162,6 +162,39 @@ impl BackgroundSubagentManager {
         count
     }
 
+    /// Cancels and removes all background sub-agent entries belonging to a deleted chat.
+    pub fn cancel_and_prune_for_chat(&self, chat_id: &str) -> usize {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = 0usize;
+        guard.retain(|_, entry| {
+            if entry.chat_id == chat_id {
+                if entry.status == BackgroundSubagentStatus::Running
+                    && entry.cancel_tx.send(true).is_ok()
+                {
+                    count += 1;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        drop(guard);
+        self.notify.notify_waiters();
+        count
+    }
+
+    /// Prunes already-delivered entries for `chat_id` once no background sub-agents remain running
+    /// so long-running sessions do not accumulate unbounded sub-agent outputs in RAM.
+    pub fn prune_delivered_if_idle(&self, chat_id: &str) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let any_running = guard
+            .values()
+            .any(|e| e.chat_id == chat_id && e.status == BackgroundSubagentStatus::Running);
+        if !any_running {
+            guard.retain(|_, e| !(e.chat_id == chat_id && e.delivered));
+        }
+    }
+
     pub fn cancel_all(&self) -> usize {
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 0usize;
@@ -234,7 +267,11 @@ impl BackgroundSubagentManager {
             .unwrap_or("any");
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            // Pin and register the waiter BEFORE locking `self.entries` so a `finish()` ->
+            // `notify_waiters()` call racing between lock release and `select!` is never lost.
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
                 if mode.eq_ignore_ascii_case("any") {
@@ -487,6 +524,7 @@ impl SessionManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|k, _| !k.starts_with(&sub_prefix));
+        self.background_subagents.prune_delivered_if_idle(chat_id);
     }
 
     /// Queues a steering user message into an already-running turn (Pi-style steering).
@@ -651,6 +689,8 @@ impl SessionManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, entry| entry.request.chat != chat);
+        self.cancel_all_subagents_for_chat(chat);
+        self.background_subagents.cancel_and_prune_for_chat(chat);
     }
 
     pub fn stop_project(&self, project: &str) {
@@ -679,6 +719,10 @@ impl SessionManager {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|_, entry| !removed_chats.iter().any(|c| c == &entry.request.chat));
+            for chat in &removed_chats {
+                self.cancel_all_subagents_for_chat(chat);
+                self.background_subagents.cancel_and_prune_for_chat(chat);
+            }
         }
     }
 
@@ -876,8 +920,15 @@ impl SessionManager {
             questions,
         });
         tokio::select! {
-            ans = rx => ans.unwrap_or_else(|_| r#"{"skipped":true}"#.to_string()),
+            biased;
             _ = crate::wait_cancelled(stopped) => r#"{"cancelled":true}"#.to_string(),
+            ans = rx => ans.unwrap_or_else(|_| {
+                if *stopped.borrow() {
+                    r#"{"cancelled":true}"#.to_string()
+                } else {
+                    r#"{"skipped":true}"#.to_string()
+                }
+            }),
         }
     }
 
@@ -987,10 +1038,6 @@ impl SessionManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(chat);
-        self.pending_questions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, entry| entry.request.chat != chat);
     }
 
     /// Grants a session-scoped `bash` command prefix override (e.g. `"cargo fmt"`, `"git add"`).

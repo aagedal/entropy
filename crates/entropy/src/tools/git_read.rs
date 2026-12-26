@@ -16,6 +16,8 @@ use super::{OutputCallback, ReplayPolicy, ToolProvider, clip};
 
 const GIT_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_GIT_READ_MAX_CHARS: usize = 16_000;
+const MAX_GIT_READ_STDOUT_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_GIT_READ_STDERR_BYTES: u64 = 64 * 1024;
 const MAX_GIT_LOG_LIMIT: usize = 50;
 const DEFAULT_GIT_LOG_LIMIT: usize = 15;
 
@@ -41,7 +43,11 @@ impl GitReadProvider {
         self
     }
 
-    fn validate_workspace_path(&self, raw_path: &str) -> Result<String, String> {
+    fn validate_workspace_path(
+        workspace_root: &Path,
+        path_rules: &PathBoundaryRules,
+        raw_path: &str,
+    ) -> Result<String, String> {
         let trimmed = raw_path.trim();
         if trimmed.is_empty() {
             return Err("Error: `path` cannot be empty.".into());
@@ -49,33 +55,22 @@ impl GitReadProvider {
         if trimmed.starts_with('-') {
             return Err("Error: `path` cannot start with `-`.".into());
         }
-        let canon_root = std::fs::canonicalize(&self.workspace_root)
-            .unwrap_or_else(|_| self.workspace_root.clone());
+        let canon_root = std::fs::canonicalize(workspace_root)
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
         let candidate = Path::new(trimmed);
         let joined = if candidate.is_absolute() {
             candidate.to_path_buf()
         } else {
             canon_root.join(candidate)
         };
-        // Reject `..` components that escape workspace root.
-        let mut normalized = PathBuf::new();
-        for comp in joined.components() {
-            match comp {
-                std::path::Component::ParentDir => {
-                    if !normalized.pop() {
-                        return Err("Error: path escapes the workspace folder.".into());
-                    }
-                }
-                std::path::Component::CurDir => {}
-                other => normalized.push(other.as_os_str()),
-            }
-        }
-        let resolved = std::fs::canonicalize(&normalized).unwrap_or(normalized);
+        let Some(resolved) = crate::fs_util::resolve_real_path(&joined) else {
+            return Err("Error: path escapes or cannot be resolved inside the workspace folder.".into());
+        };
         if !resolved.starts_with(&canon_root) {
             return Err("Error: path is outside the workspace folder.".into());
         }
-        let roots = [canon_root.clone()];
-        if self.path_rules.is_hidden(&resolved, &roots) {
+        let roots = [canon_root.clone(), workspace_root.to_path_buf()];
+        if path_rules.is_hidden(&resolved, &roots) || path_rules.is_hidden(&joined, &roots) {
             return Err(format!(
                 "Error: `{trimmed}` is blocked by a configured hidden path rule."
             ));
@@ -92,13 +87,19 @@ impl GitReadProvider {
         }
     }
 
-    fn filter_hidden_lines(&self, op: &str, text: String) -> String {
-        if self.path_rules.hidden_paths.is_empty() {
+    fn filter_hidden_lines(
+        workspace_root: &Path,
+        path_rules: &PathBoundaryRules,
+        op: &str,
+        ws_prefix: Option<&str>,
+        text: String,
+    ) -> String {
+        if path_rules.hidden_paths.is_empty() {
             return text;
         }
-        let canon_root = std::fs::canonicalize(&self.workspace_root)
-            .unwrap_or_else(|_| self.workspace_root.clone());
-        let roots = [canon_root.clone()];
+        let canon_root = std::fs::canonicalize(workspace_root)
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        let roots = [canon_root.clone(), workspace_root.to_path_buf()];
         match op {
             "status" => text
                 .lines()
@@ -112,34 +113,12 @@ impl GitReadProvider {
                     if target.is_empty() {
                         return true;
                     }
-                    !self.path_rules.is_hidden(&canon_root.join(target), &roots)
+                    !path_rules.is_hidden(&canon_root.join(target), &roots)
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
             "diff" | "show" => {
-                let mut out = String::with_capacity(text.len());
-                let mut skipping = false;
-                for line in text.lines() {
-                    if let Some(rest) = line.strip_prefix("diff --git ") {
-                        skipping = rest.split_whitespace().any(|tok| {
-                            let rel = tok
-                                .trim_matches('"')
-                                .strip_prefix("a/")
-                                .or_else(|| tok.trim_matches('"').strip_prefix("b/"))
-                                .unwrap_or(tok.trim_matches('"'));
-                            self.path_rules.is_hidden(&canon_root.join(rel), &roots)
-                        });
-                        if skipping {
-                            out.push_str("[hidden path diff omitted]\n");
-                            continue;
-                        }
-                    }
-                    if !skipping {
-                        out.push_str(line);
-                        out.push('\n');
-                    }
-                }
-                out
+                crate::git::filter_git_diff_hidden_paths_with_prefix(&text, path_rules, ws_prefix)
             }
             _ => text,
         }
@@ -209,10 +188,20 @@ impl ToolProvider for GitReadProvider {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(p) => match self.validate_workspace_path(p) {
-                    Ok(rel) => Some(rel),
-                    Err(e) => return e,
-                },
+                Some(p) => {
+                    let ws_root = self.workspace_root.clone();
+                    let rules = self.path_rules.clone();
+                    let raw_p = p.to_string();
+                    match tokio::task::spawn_blocking(move || {
+                        Self::validate_workspace_path(&ws_root, &rules, &raw_p)
+                    })
+                    .await
+                    {
+                        Ok(Ok(rel)) => Some(rel),
+                        Ok(Err(e)) => return e,
+                        Err(e) => return format!("Error: failed to validate path: {e}"),
+                    }
+                }
                 None => None,
             };
             let rev = match args
@@ -249,7 +238,12 @@ impl ToolProvider for GitReadProvider {
                     }
                 }
                 "diff" => {
-                    git_args.push("diff".into());
+                    git_args.extend([
+                        "diff".into(),
+                        "--no-ext-diff".into(),
+                        "--no-textconv".into(),
+                        "--no-color".into(),
+                    ]);
                     if staged {
                         git_args.push("--staged".into());
                     }
@@ -277,7 +271,14 @@ impl ToolProvider for GitReadProvider {
                     }
                 }
                 "show" => {
-                    git_args.extend(["show".into(), "--stat".into(), "--patch".into()]);
+                    git_args.extend([
+                        "show".into(),
+                        "--no-ext-diff".into(),
+                        "--no-textconv".into(),
+                        "--no-color".into(),
+                        "--stat=10000,10000".into(),
+                        "--patch".into(),
+                    ]);
                     git_args.push(rev.unwrap_or_else(|| "HEAD".into()));
                     if let Some(p) = rel_path {
                         git_args.push("--".into());
@@ -302,38 +303,116 @@ impl ToolProvider for GitReadProvider {
                 }
             }
 
-            let mut std_cmd = std::process::Command::new("git");
-            std_cmd
-                .current_dir(&self.workspace_root)
-                .args(&git_args)
+            // Neutralize any custom `filter.<name>.*` drivers in `.git/config` before running
+            // host-side `git`, and compute repo-relative prefix for hidden-path diff filtering.
+            let prep_root = self.workspace_root.clone();
+            let need_filter_override = matches!(op.as_str(), "status" | "diff" | "show" | "blame");
+            let filter_args = if need_filter_override {
+                match tokio::task::spawn_blocking(move || {
+                    crate::checkpoint::collect_git_filter_override_args(&prep_root)
+                })
+                .await
+                {
+                    Ok(Ok(args)) => args,
+                    Ok(Err(e)) => {
+                        return format!("Error: failed to inspect git config safely: {e}");
+                    }
+                    Err(e) => return format!("Error: failed to prepare git inspection: {e}"),
+                }
+            } else {
+                Vec::new()
+            };
+            let ws_prefix = if !self.path_rules.hidden_paths.is_empty()
+                && matches!(op.as_str(), "diff" | "show")
+            {
+                crate::git::repo_root_for(&self.workspace_root)
+                    .await
+                    .and_then(|repo| {
+                        crate::git::workspace_repo_rel_prefix(&self.workspace_root, &repo)
+                    })
+            } else {
+                None
+            };
+
+            let mut cmd =
+                super::workspace::git_snapshot::hardened_git_tokio_command(&self.workspace_root);
+            if !filter_args.is_empty() {
+                cmd.args(&filter_args);
+            }
+            cmd.args(&git_args)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
-            super::apply_noninteractive_git_ssh_env(&mut std_cmd);
-            let mut cmd = tokio::process::Command::from(std_cmd);
-            cmd.kill_on_drop(true);
+            super::apply_noninteractive_git_ssh_env(cmd.as_std_mut());
 
-            let child = match cmd.spawn() {
+            let mut child = match super::spawn_tokio_command(&mut cmd) {
                 Ok(c) => c,
                 Err(e) => return format!("Error: failed to spawn `git`: {e}"),
             };
+            let pid = child.id();
+            let mut stdout_pipe = child.stdout.take();
+            let mut stderr_pipe = child.stderr.take();
+            let out_task = tokio::spawn(async move {
+                use tokio::io::AsyncReadExt as _;
+                let mut buf = Vec::new();
+                if let Some(ref mut pipe) = stdout_pipe {
+                    let _ = pipe
+                        .take(MAX_GIT_READ_STDOUT_BYTES)
+                        .read_to_end(&mut buf)
+                        .await;
+                }
+                buf
+            });
+            let err_task = tokio::spawn(async move {
+                use tokio::io::AsyncReadExt as _;
+                let mut buf = Vec::new();
+                if let Some(ref mut pipe) = stderr_pipe {
+                    let _ = pipe
+                        .take(MAX_GIT_READ_STDERR_BYTES)
+                        .read_to_end(&mut buf)
+                        .await;
+                }
+                buf
+            });
+
             let mut cancel_rx = cancel;
-            let output = tokio::select! {
+            let status = tokio::select! {
                 biased;
                 _ = crate::wait_cancelled(&mut cancel_rx) => {
+                    super::kill_process_group_async(pid).await;
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    out_task.abort();
+                    err_task.abort();
                     return "Stopped by user.".into();
                 }
-                res = tokio::time::timeout(GIT_READ_TIMEOUT, child.wait_with_output()) => {
+                res = tokio::time::timeout(GIT_READ_TIMEOUT, child.wait()) => {
                     match res {
-                        Ok(Ok(out)) => out,
-                        Ok(Err(e)) => return format!("Error: `git` failed: {e}"),
-                        Err(_) => return "Error: `git_read` timed out after 15s.".into(),
+                        Ok(Ok(st)) => st,
+                        Ok(Err(e)) => {
+                            super::kill_process_group_async(pid).await;
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            out_task.abort();
+                            err_task.abort();
+                            return format!("Error: `git` failed: {e}");
+                        }
+                        Err(_) => {
+                            super::kill_process_group_async(pid).await;
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            out_task.abort();
+                            err_task.abort();
+                            return "Error: `git_read` timed out after 15s.".into();
+                        }
                     }
                 }
             };
-            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            if !output.status.success() {
+            let stdout_bytes = out_task.await.unwrap_or_default();
+            let stderr_bytes = err_task.await.unwrap_or_default();
+            let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+            let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+            if !status.success() {
                 let err_msg = stderr.trim();
                 return format!(
                     "Error: git {} failed: {}",
@@ -341,7 +420,14 @@ impl ToolProvider for GitReadProvider {
                     if err_msg.is_empty() { "non-zero exit" } else { err_msg }
                 );
             }
-            let filtered = self.filter_hidden_lines(&op, stdout);
+            let ws_root = self.workspace_root.clone();
+            let rules = self.path_rules.clone();
+            let op_clone = op.clone();
+            let filtered = tokio::task::spawn_blocking(move || {
+                Self::filter_hidden_lines(&ws_root, &rules, &op_clone, ws_prefix.as_deref(), stdout)
+            })
+            .await
+            .unwrap_or_default();
             let trimmed = filtered.trim();
             if trimmed.is_empty() {
                 format!("(no git {op} output)")
@@ -411,9 +497,23 @@ mod tests {
         assert!(hidden_err.contains("hidden path rule"), "{hidden_err}");
 
         let bad_ref = provider
-            .run("git_read", r#"{"op":"log","rev":"--exec=echo"}"#, rx, None)
+            .run("git_read", r#"{"op":"log","rev":"--exec=echo"}"#, rx.clone(), None)
             .await;
         assert!(bad_ref.contains("unsafe or invalid git ref"), "{bad_ref}");
+
+        // `git show` must filter hidden paths from BOTH `--stat` and `--patch`, and
+        // `diff.external` configured in `.git/config` must be neutralized.
+        run_git(&["add", "-f", ".env"]);
+        run_git(&["commit", "-q", "-m", "add secret"]);
+        run_git(&["config", "diff.external", "false"]);
+        let show_out = provider
+            .run("git_read", r#"{"op":"show","rev":"HEAD"}"#, rx, None)
+            .await;
+        assert!(!show_out.contains("SECRET=1"), "hidden diff leaked: {show_out}");
+        assert!(
+            !show_out.lines().any(|l| l.contains(".env") && l.contains('|')),
+            "hidden --stat line leaked: {show_out}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

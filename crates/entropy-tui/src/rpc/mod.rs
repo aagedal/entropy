@@ -670,12 +670,19 @@ where
                             let ws_root = cfg.workspace_root.clone();
                             let lsp_opt = lsp_manager.clone();
                             let path_rules = cfg.config.permissions.path_boundary_rules();
+                            let ep_opt = cfg
+                                .connection
+                                .is_ready()
+                                .then(|| cfg.connection.endpoint_for_config(&cfg.config));
+                            let masker =
+                                crate::build_config_secret_masker(&cfg.config, ep_opt.as_ref());
                             tokio::task::spawn_blocking(move || {
-                                entropy::expand_special_at_mentions_with_rules(
+                                entropy::expand_special_at_mentions_with_rules_and_masker(
                                     &raw,
                                     &ws_root,
                                     lsp_opt.as_deref(),
                                     &path_rules,
+                                    Some(&masker),
                                 )
                             })
                             .await
@@ -915,6 +922,7 @@ where
                                 "checkpoints": checkpoints.len(),
                                 "dangling_tool_calls": chat.active_dangling_tool_calls().len(),
                                 "pending_approvals": sessions.pending_approvals(&chat.id),
+                                "pending_questions": sessions.pending_user_questions(&chat.id),
                                 "tasks": chat.tasks,
                                 "last_turn_metrics": last_metrics,
                                 "session_metrics": session_metrics,
@@ -994,8 +1002,14 @@ where
                         let system_tokens = context::estimate_value_tokens(&system_val);
                         let message_tokens: u64 =
                             active.iter().map(context::estimate_value_tokens).sum();
+                        let eff_toolset = cfg.config.effective_toolset(
+                            cfg.connection.profile.as_deref(),
+                            Some(cfg.connection.model.as_str()),
+                        );
                         let tool_tokens: u64 = if minimal_context {
                             90
+                        } else if eff_toolset == entropy::ToolSet::from_preset(entropy::ToolPreset::ChatOnly) {
+                            0
                         } else {
                             (if plan_mode { 360 } else { 620 })
                                 + mcp_manager.as_ref().map_or(0, |m| {
@@ -2250,7 +2264,11 @@ fn spawn_rpc_turn(
         }
     };
     turn_cfg.max_steps = cfg.max_steps.clamp(1, MAX_STEPS * 4);
-    turn_cfg.ask_user = cfg.config.ask_user.unwrap_or(true);
+    let eff_toolset = cfg.config.effective_toolset(
+        cfg.connection.profile.as_deref(),
+        Some(cfg.connection.model.as_str()),
+    );
+    turn_cfg.ask_user = eff_toolset.ask_user;
 
     let mut chat_clone = chat.clone();
     let chat_id = chat_clone.id.clone();

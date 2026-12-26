@@ -3277,14 +3277,20 @@ pub async fn run_process_streaming(
     while !(out_done && err_done) {
         tokio::select! {
             biased;
-            res = stdout.read(&mut out_buf), if !out_done => match res {
-                Ok(0) | Err(_) => out_done = true,
-                Ok(n) => capture.push_stream(OutputStream::Stdout, &out_buf[..n], &on_output),
-            },
-            res = stderr.read(&mut err_buf), if !err_done => match res {
-                Ok(0) | Err(_) => err_done = true,
-                Ok(n) => capture.push_stream(OutputStream::Stderr, &err_buf[..n], &on_output),
-            },
+            _ = wait_cancelled(&mut cancel) => {
+                capture.flush_stream(&on_output);
+                kill_process_group_async(group_guard.0.take()).await;
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+                return Err("the user stopped the command".to_string());
+            }
+            _ = &mut deadline => {
+                capture.flush_stream(&on_output);
+                kill_process_group_async(group_guard.0.take()).await;
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+                return Err(capture.format_timeout_err(timeout));
+            }
             _ = exit_poll.tick() => {
                 #[cfg(unix)]
                 let child_exited = child_has_exited_unreaped(group_guard.0);
@@ -3309,25 +3315,20 @@ pub async fn run_process_streaming(
                         &on_output,
                         &mut group_guard,
                         &mut reaped_status,
+                        &mut cancel,
                     )
                     .await;
                     break;
                 }
             }
-            _ = &mut deadline => {
-                capture.flush_stream(&on_output);
-                kill_process_group_async(group_guard.0.take()).await;
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
-                return Err(capture.format_timeout_err(timeout));
-            }
-            _ = wait_cancelled(&mut cancel) => {
-                capture.flush_stream(&on_output);
-                kill_process_group_async(group_guard.0.take()).await;
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
-                return Err("the user stopped the command".to_string());
-            }
+            res = stdout.read(&mut out_buf), if !out_done => match res {
+                Ok(0) | Err(_) => out_done = true,
+                Ok(n) => capture.push_stream(OutputStream::Stdout, &out_buf[..n], &on_output),
+            },
+            res = stderr.read(&mut err_buf), if !err_done => match res {
+                Ok(0) | Err(_) => err_done = true,
+                Ok(n) => capture.push_stream(OutputStream::Stderr, &err_buf[..n], &on_output),
+            },
         }
     }
     capture.flush_stream(&on_output);
@@ -3395,13 +3396,19 @@ async fn drain_and_reap_exited_child(
     on_output: &Option<OutputCallback>,
     group_guard: &mut GroupGuard,
     reaped_status: &mut Option<std::process::ExitStatus>,
+    cancel: &mut watch::Receiver<bool>,
 ) {
     let max_total_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
     let drain_deadline = tokio::time::sleep(Duration::from_millis(50));
     tokio::pin!(drain_deadline);
     while !(*out_done && *err_done) {
+        if *cancel.borrow() || tokio::time::Instant::now() >= max_total_deadline {
+            break;
+        }
         tokio::select! {
             biased;
+            _ = wait_cancelled(cancel) => break,
+            _ = &mut drain_deadline => break,
             res = stdout.read(out_buf), if !*out_done => match res {
                 Ok(0) | Err(_) => *out_done = true,
                 Ok(n) => {
@@ -3420,7 +3427,6 @@ async fn drain_and_reap_exited_child(
                     drain_deadline.as_mut().reset(next);
                 }
             },
-            _ = &mut drain_deadline => break,
         }
     }
     if !(*out_done && *err_done) {
@@ -3490,61 +3496,19 @@ async fn run_process_or_background(
     while !(out_done && err_done) {
         tokio::select! {
             biased;
-            res = stdout.read(&mut out_buf), if !out_done => match res {
-                Ok(0) | Err(_) => out_done = true,
-                Ok(n) => {
-                    if idle_armed {
-                        idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
-                    }
-                    capture.push_stream(OutputStream::Stdout, &out_buf[..n], &on_output);
-                }
-            },
-            res = stderr.read(&mut err_buf), if !err_done => match res {
-                Ok(0) | Err(_) => err_done = true,
-                Ok(n) => {
-                    if idle_armed {
-                        idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
-                    }
-                    capture.push_stream(OutputStream::Stderr, &err_buf[..n], &on_output);
-                }
-            },
-            _ = exit_poll.tick() => {
-                #[cfg(unix)]
-                let child_exited = child_has_exited_unreaped(group_guard.0);
-                #[cfg(not(unix))]
-                let child_exited = if let Ok(Some(status)) = child.try_wait() {
-                    reaped_status = Some(status);
-                    group_guard.0 = None;
-                    true
-                } else {
-                    false
-                };
-                if child_exited {
-                    drain_and_reap_exited_child(
-                        &mut child,
-                        &mut stdout,
-                        &mut stderr,
-                        &mut out_buf,
-                        &mut err_buf,
-                        &mut out_done,
-                        &mut err_done,
-                        &mut capture,
-                        &on_output,
-                        &mut group_guard,
-                        &mut reaped_status,
-                    )
-                    .await;
-                    break;
-                }
+            _ = wait_cancelled(&mut cancel) => {
+                capture.flush_stream(&on_output);
+                kill_process_group_async(group_guard.0.take()).await;
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+                return Err("the user stopped the command".to_string());
             }
-            _ = &mut idle_deadline, if idle_armed => {
+            _ = bg_req_rx.changed() => {
                 #[cfg(unix)]
                 let child_exited = child_has_exited_unreaped(group_guard.0);
                 #[cfg(not(unix))]
                 let child_exited = if let Ok(Some(status)) = child.try_wait() {
                     reaped_status = Some(status);
-                    // On non-Unix targets `try_wait` reaps the process immediately, so Windows
-                    // may recycle the PID; disarm `group_guard` so we never `taskkill` a reused PID.
                     group_guard.0 = None;
                     true
                 } else {
@@ -3563,6 +3527,7 @@ async fn run_process_or_background(
                         &on_output,
                         &mut group_guard,
                         &mut reaped_status,
+                        &mut cancel,
                     )
                     .await;
                     break;
@@ -3572,9 +3537,6 @@ async fn run_process_or_background(
                     let seed = capture.seed_bytes();
                     let total = capture.total;
                     let partial_output = capture.format_output();
-                    // Disarm `group_guard` and any persistent-shell state absorption BEFORE
-                    // transferring ownership to `bg_manager` so an immediate background exit
-                    // can never race and overwrite live foreground cwd/env.
                     group_guard.0 = None;
                     if let Some(flag) = disarm_on_background {
                         flag.store(false, std::sync::atomic::Ordering::Release);
@@ -3593,16 +3555,13 @@ async fn run_process_or_background(
                         started_at,
                         cleanup_guard.take(),
                     );
-                    return Ok(ForegroundOutcome::AutoBackgrounded {
+                    return Ok(ForegroundOutcome::UserBackgrounded {
                         bg_id,
                         pid: bg_pid,
-                        idle_secs: idle_timeout.as_secs(),
                         partial_output,
                     });
                 }
-                // Background manager at capacity; stay in foreground until `timeout`.
-                idle_armed = false;
-            },
+            }
             _ = &mut deadline => {
                 // If the process is still running and we have a free background slot, migrate it
                 // cleanly into `BackgroundProcessManager` instead of killing active builds/tests.
@@ -3629,6 +3588,7 @@ async fn run_process_or_background(
                         &on_output,
                         &mut group_guard,
                         &mut reaped_status,
+                        &mut cancel,
                     )
                     .await;
                     break;
@@ -3669,7 +3629,74 @@ async fn run_process_or_background(
                 let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
                 return Err(capture.format_timeout_err(timeout));
             }
-            _ = bg_req_rx.changed() => {
+            _ = &mut idle_deadline, if idle_armed => {
+                #[cfg(unix)]
+                let child_exited = child_has_exited_unreaped(group_guard.0);
+                #[cfg(not(unix))]
+                let child_exited = if let Ok(Some(status)) = child.try_wait() {
+                    reaped_status = Some(status);
+                    // On non-Unix targets `try_wait` reaps the process immediately, so Windows
+                    // may recycle the PID; disarm `group_guard` so we never `taskkill` a reused PID.
+                    group_guard.0 = None;
+                    true
+                } else {
+                    false
+                };
+                if child_exited {
+                    drain_and_reap_exited_child(
+                        &mut child,
+                        &mut stdout,
+                        &mut stderr,
+                        &mut out_buf,
+                        &mut err_buf,
+                        &mut out_done,
+                        &mut err_done,
+                        &mut capture,
+                        &on_output,
+                        &mut group_guard,
+                        &mut reaped_status,
+                        &mut cancel,
+                    )
+                    .await;
+                    break;
+                }
+                if let Ok(slot) = bg_manager.reserve_slot() {
+                    capture.flush_stream(&on_output);
+                    let seed = capture.seed_bytes();
+                    let total = capture.total;
+                    let partial_output = capture.format_output();
+                    // Disarm `group_guard` and any persistent-shell state absorption BEFORE
+                    // transferring ownership to `bg_manager` so an immediate background exit
+                    // can never race and overwrite live foreground cwd/env.
+                    group_guard.0 = None;
+                    if let Some(flag) = disarm_on_background {
+                        flag.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                    let (bg_id, bg_pid, _) = bg_manager.register_and_monitor(
+                        slot,
+                        command_label,
+                        child,
+                        stdout,
+                        stderr,
+                        out_done,
+                        err_done,
+                        seed,
+                        total,
+                        total,
+                        started_at,
+                        cleanup_guard.take(),
+                    );
+                    return Ok(ForegroundOutcome::AutoBackgrounded {
+                        bg_id,
+                        pid: bg_pid,
+                        idle_secs: idle_timeout.as_secs(),
+                        partial_output,
+                    });
+                }
+                // Background manager at capacity; stay in foreground until `timeout`.
+                idle_armed = false;
+            }
+            _ = exit_poll.tick() => {
                 #[cfg(unix)]
                 let child_exited = child_has_exited_unreaped(group_guard.0);
                 #[cfg(not(unix))]
@@ -3693,47 +3720,30 @@ async fn run_process_or_background(
                         &on_output,
                         &mut group_guard,
                         &mut reaped_status,
+                        &mut cancel,
                     )
                     .await;
                     break;
                 }
-                if let Ok(slot) = bg_manager.reserve_slot() {
-                    capture.flush_stream(&on_output);
-                    let seed = capture.seed_bytes();
-                    let total = capture.total;
-                    let partial_output = capture.format_output();
-                    group_guard.0 = None;
-                    if let Some(flag) = disarm_on_background {
-                        flag.store(false, std::sync::atomic::Ordering::Release);
+            }
+            res = stdout.read(&mut out_buf), if !out_done => match res {
+                Ok(0) | Err(_) => out_done = true,
+                Ok(n) => {
+                    if idle_armed {
+                        idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                     }
-                    let (bg_id, bg_pid, _) = bg_manager.register_and_monitor(
-                        slot,
-                        command_label,
-                        child,
-                        stdout,
-                        stderr,
-                        out_done,
-                        err_done,
-                        seed,
-                        total,
-                        total,
-                        started_at,
-                        cleanup_guard.take(),
-                    );
-                    return Ok(ForegroundOutcome::UserBackgrounded {
-                        bg_id,
-                        pid: bg_pid,
-                        partial_output,
-                    });
+                    capture.push_stream(OutputStream::Stdout, &out_buf[..n], &on_output);
                 }
-            }
-            _ = wait_cancelled(&mut cancel) => {
-                capture.flush_stream(&on_output);
-                kill_process_group_async(group_guard.0.take()).await;
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
-                return Err("the user stopped the command".to_string());
-            }
+            },
+            res = stderr.read(&mut err_buf), if !err_done => match res {
+                Ok(0) | Err(_) => err_done = true,
+                Ok(n) => {
+                    if idle_armed {
+                        idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                    }
+                    capture.push_stream(OutputStream::Stderr, &err_buf[..n], &on_output);
+                }
+            },
         }
     }
     capture.flush_stream(&on_output);

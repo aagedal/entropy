@@ -5153,3 +5153,19 @@ async fn workspace_apply_patch_is_atomic_supports_dry_run_and_enforces_path_rule
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn flooding_stdout_does_not_starve_process_timeout() {
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args(["-c", "while true; do printf 'spamspamspamspamspamspamspamspam\\n'; done"]);
+    let (_tx, cancel) = tokio::sync::watch::channel(false);
+    let started = std::time::Instant::now();
+    let res = run_process_streaming(cmd, std::time::Duration::from_millis(250), cancel, None).await;
+    let elapsed = started.elapsed();
+    assert!(res.is_err(), "expected timeout error, got {res:?}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "flooding stdout starved deadline: took {elapsed:?}"
+    );
+}

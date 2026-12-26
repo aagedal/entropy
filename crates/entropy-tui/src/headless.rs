@@ -197,6 +197,7 @@ impl JsonlSink {
         &self,
         chat_id: &str,
         connection: &connect::Connection,
+        verbosity: entropy::TextVerbosity,
         elapsed: Duration,
         error: Option<&str>,
     ) {
@@ -223,6 +224,7 @@ impl JsonlSink {
                 "wire": connection.wire.label(),
                 "reasoning_effort": connection.reasoning_effort.config_value(),
                 "reasoning_summary": connection.reasoning_summary.config_value(),
+                "verbosity": verbosity.config_value(),
                 "context_window": connection.context_window,
                 "steps": stats.steps,
                 "tool_calls": stats.tool_calls,
@@ -350,10 +352,17 @@ pub(crate) async fn run_headless_with_jsonl_sink(
 ) -> anyhow::Result<()> {
     let started_at = Instant::now();
     let chat_id = chat.id.clone();
+    let verbosity = connection.endpoint_for_config(&config).text_verbosity;
     let emit_early_err = |err: anyhow::Error| -> anyhow::Error {
         if let Some(js) = &jsonl_sink {
             let msg = format!("{err:#}");
-            js.emit_summary(&chat_id, &connection, started_at.elapsed(), Some(&msg));
+            js.emit_summary(
+                &chat_id,
+                &connection,
+                verbosity,
+                started_at.elapsed(),
+                Some(&msg),
+            );
             js.finish();
             io::stdout().flush().ok();
         }
@@ -366,7 +375,13 @@ pub(crate) async fn run_headless_with_jsonl_sink(
             .clone()
             .unwrap_or_else(|| "No model configured. Pass --url and --model.".into());
         if let Some(js) = &jsonl_sink {
-            js.emit_summary(&chat_id, &connection, started_at.elapsed(), Some(&msg));
+            js.emit_summary(
+                &chat_id,
+                &connection,
+                verbosity,
+                started_at.elapsed(),
+                Some(&msg),
+            );
             js.finish();
             io::stdout().flush().ok();
         }
@@ -441,13 +456,16 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         let ws_root = workspace_root.clone();
         let lsp_opt = lsp.clone();
         let path_rules = config.permissions.path_boundary_rules();
+        let ep_opt = connection.is_ready().then(|| connection.endpoint_for_config(&config));
+        let masker = crate::build_config_secret_masker(&config, ep_opt.as_ref());
         tokio::select! {
             res = tokio::task::spawn_blocking(move || {
-                entropy::expand_special_at_mentions_with_rules(
+                entropy::expand_special_at_mentions_with_rules_and_masker(
                     &raw,
                     &ws_root,
                     lsp_opt.as_deref(),
                     &path_rules,
+                    Some(&masker),
                 )
             }) => {
                 if let Ok(expanded) = res {
@@ -538,7 +556,6 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     };
     cfg.max_steps = max_steps;
 
-    let verbosity = config.verbosity.unwrap_or_default();
     let sink: Arc<dyn EventSink> = match &jsonl_sink {
         Some(js) => js.clone(),
         None => Arc::new(StdoutSink { verbosity }),
@@ -566,7 +583,13 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     }
     if let Some(js) = &jsonl_sink {
         let err_msg = res.as_ref().err().map(|e| format!("{e:#}"));
-        js.emit_summary(&chat_id, &connection, started_at.elapsed(), err_msg.as_deref());
+        js.emit_summary(
+            &chat_id,
+            &connection,
+            verbosity,
+            started_at.elapsed(),
+            err_msg.as_deref(),
+        );
         js.finish();
     }
     io::stdout().flush().ok();

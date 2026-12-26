@@ -857,21 +857,27 @@ async fn run_turn_inner(
                     "finished turn"
                 );
             }
-            let _ = crate::usage_stats::UsageStore::for_chat_store(&self.store).record(
-                &crate::usage_stats::UsageDelta {
-                    chat_id: self.chat_id.clone(),
-                    model: self.model.clone(),
-                    endpoint_url: self.completions_url.clone(),
-                    turns: 1,
-                    steps: self.steps as u64,
-                    tool_calls: self.tool_calls as u64,
-                    prompt_tokens: self.prompt_tokens,
-                    completion_tokens: self.completion_tokens,
-                    cached_tokens: self.cached_tokens,
-                    cache_write_tokens: self.cache_write_tokens,
-                    llm_ms: self.llm_ms,
-                },
-            );
+            let usage_store = crate::usage_stats::UsageStore::for_chat_store(&self.store);
+            let usage_delta = crate::usage_stats::UsageDelta {
+                chat_id: self.chat_id.clone(),
+                model: self.model.clone(),
+                endpoint_url: self.completions_url.clone(),
+                turns: 1,
+                steps: self.steps as u64,
+                tool_calls: self.tool_calls as u64,
+                prompt_tokens: self.prompt_tokens,
+                completion_tokens: self.completion_tokens,
+                cached_tokens: self.cached_tokens,
+                cache_write_tokens: self.cache_write_tokens,
+                llm_ms: self.llm_ms,
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = usage_store.record(&usage_delta);
+                });
+            } else {
+                let _ = usage_store.record(&usage_delta);
+            }
             self.sink.emit(HarnessEvent::Metrics {
                 chat: self.chat_id.clone(),
                 metrics,
@@ -2702,6 +2708,10 @@ async fn run_turn_inner(
             let call_path = extract_tool_path(&call.arguments);
             let is_lsp_mutating =
                 call.name == "lsp" && crate::lsp::is_lsp_mutating_args(&call.arguments);
+            let is_apply_patch_mutating = call.name == "apply_patch"
+                && !crate::wire::parse_tool_args_object(&call.arguments)
+                    .and_then(|v| v.get("dry_run").and_then(Value::as_bool))
+                    .unwrap_or(false);
             let is_edit_call = matches!(call.name.as_str(), "write" | "edit");
             let next_is_edit = reply
                 .calls
@@ -2982,26 +2992,26 @@ async fn run_turn_inner(
                 }
             };
 
-            // Always consume recorded multi-file LSP edit paths for this call so entries never
-            // linger in `Workspace::lsp_edit_paths` when `PostEdit` hooks are disabled.
-            let lsp_touched_paths = if is_lsp_mutating {
+            // Always consume recorded multi-file LSP / apply_patch edit paths for this call so
+            // entries never linger in `Workspace::lsp_edit_paths` when `PostEdit` hooks are disabled.
+            let multi_edit_touched_paths = if is_lsp_mutating || is_apply_patch_mutating {
                 cfg.workspace.take_lsp_edit_paths_for_call(&call.id)
             } else {
                 Vec::new()
             };
 
-            // Run `post-edit` hooks for mutating `lsp` calls (`rename`, applied `code_action`).
-            // Multi-file `post_edit_check` / LSP diagnostics already ran inside `Workspace` over
-            // every file touched by the `WorkspaceEdit`.
+            // Run `post-edit` hooks for mutating `lsp` / `apply_patch` calls. Multi-file
+            // `post_edit_check` / LSP diagnostics already ran inside `Workspace` over every file
+            // touched by the batch.
             if executed
-                && is_lsp_mutating
+                && (is_lsp_mutating || is_apply_patch_mutating)
                 && !result.starts_with("Error:")
                 && !*stopped.borrow()
                 && let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PostEdit)
             {
-                let hook_paths: Vec<String> = if !lsp_touched_paths.is_empty() {
-                    lsp_touched_paths
+                let hook_paths: Vec<String> = if !multi_edit_touched_paths.is_empty() {
+                    multi_edit_touched_paths
                 } else {
                     call_path.iter().cloned().collect()
                 };
@@ -3021,6 +3031,7 @@ async fn run_turn_inner(
             if executed && !result.starts_with("Error:") {
                 let is_mutating_builtin = is_edit_call
                     || is_lsp_mutating
+                    || is_apply_patch_mutating
                     || call.name == "bash"
                     || (call.name == "subagent"
                         && extract_subagent_apply_patch_path(&call.arguments).is_some());

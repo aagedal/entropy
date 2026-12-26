@@ -491,7 +491,7 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                 && mouse.row >= cmd_pill.y
                 && mouse.row < cmd_pill.y.saturating_add(cmd_pill.height)
             {
-                state.transcript_selection = None;
+                state.exit_transcript_copy_mode();
                 state.open_commands_overlay();
                 return MouseEffect::Redraw;
             }
@@ -501,6 +501,10 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                 && mouse.row >= vp.y
                 && mouse.row < vp.y.saturating_add(vp.height);
             if !inside_transcript {
+                if state.transcript_copy_mode.is_some() {
+                    state.exit_transcript_copy_mode();
+                    return MouseEffect::Redraw;
+                }
                 if state.transcript_selection.take().is_some() {
                     return MouseEffect::Redraw;
                 }

@@ -135,8 +135,8 @@ pub use mcp::{
     load_or_refresh_stored_token, refresh_oauth_token, register_oauth_client,
 };
 pub use mentions::{
-    expand_special_at_mentions, expand_special_at_mentions_with_rules, has_special_at_mentions,
-    is_safe_git_ref,
+    expand_special_at_mentions, expand_special_at_mentions_with_rules,
+    expand_special_at_mentions_with_rules_and_masker, has_special_at_mentions, is_safe_git_ref,
 };
 pub use models::{
     BUILTIN_PROVIDERS, CacheWarmingMode, ModelInfo, ModelLoadStatus, ModelPricing, ProviderPreset,

@@ -93,7 +93,13 @@ fn jsonl_sink_filters_deltas_and_emits_real_usage_summary() {
         context_window: Some(65_536),
         ..Default::default()
     });
-    sink.emit_summary("c1", &conn, Duration::from_millis(420), None);
+    sink.emit_summary(
+        "c1",
+        &conn,
+        entropy::TextVerbosity::Auto,
+        Duration::from_millis(420),
+        None,
+    );
 
     let raw = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
     let lines: Vec<serde_json::Value> = raw

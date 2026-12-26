@@ -221,6 +221,28 @@ fn strip_diff_prefix(raw: &str) -> String {
         .to_string()
 }
 
+fn parse_unified_hunk_counts(rest: &str) -> Option<(usize, usize)> {
+    let header_range = rest.split_once("@@")?.0.trim();
+    let mut old_count = None;
+    let mut new_count = None;
+    for tok in header_range.split_whitespace() {
+        if let Some(old_spec) = tok.strip_prefix('-') {
+            let cnt = old_spec
+                .split_once(',')
+                .and_then(|(_, c)| c.parse::<usize>().ok())
+                .unwrap_or(1);
+            old_count = Some(cnt);
+        } else if let Some(new_spec) = tok.strip_prefix('+') {
+            let cnt = new_spec
+                .split_once(',')
+                .and_then(|(_, c)| c.parse::<usize>().ok())
+                .unwrap_or(1);
+            new_count = Some(cnt);
+        }
+    }
+    Some((old_count?, new_count?))
+}
+
 fn parse_unified_diff(text: &str) -> Result<Vec<PatchOp>, String> {
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0usize;
@@ -247,9 +269,20 @@ fn parse_unified_diff(text: &str) -> Result<Vec<PatchOp>, String> {
         let mut cur_lines: Vec<HunkLine> = Vec::new();
         let mut cur_header: Option<String> = None;
         let mut in_hunk = false;
+        let mut hunk_rem: Option<(usize, usize)> = None;
         while i < lines.len() {
             let l = lines[i];
-            if l.starts_with("diff --git ") || l.starts_with("--- ") {
+            if l.starts_with("diff --git ") {
+                break;
+            }
+            // Only treat `--- ` as the start of a new file header when we are not inside an active
+            // hunk with remaining expected lines (otherwise a removed line starting with `-- `,
+            // such as a SQL/Lua/Haskell comment or YAML `--- `, would prematurely break the hunk).
+            let still_in_counted_hunk = hunk_rem.is_some_and(|(o, n)| o > 0 || n > 0);
+            if l.starts_with("--- ")
+                && !still_in_counted_hunk
+                && lines.get(i + 1).is_some_and(|n| n.starts_with("+++ "))
+            {
                 break;
             }
             if l.starts_with("\\ No newline at end of file") {
@@ -264,6 +297,7 @@ fn parse_unified_diff(text: &str) -> Result<Vec<PatchOp>, String> {
                     });
                 }
                 in_hunk = true;
+                hunk_rem = parse_unified_hunk_counts(rest);
                 let after = rest
                     .split_once("@@")
                     .map(|(_, trailing)| trailing.trim())
@@ -271,14 +305,28 @@ fn parse_unified_diff(text: &str) -> Result<Vec<PatchOp>, String> {
                 cur_header = (!after.is_empty()).then(|| after.to_string());
             } else if let Some(rest) = l.strip_prefix(' ') {
                 in_hunk = true;
+                if let Some((o, n)) = &mut hunk_rem {
+                    *o = o.saturating_sub(1);
+                    *n = n.saturating_sub(1);
+                }
                 cur_lines.push(HunkLine::Context(rest.to_string()));
             } else if let Some(rest) = l.strip_prefix('-') {
                 in_hunk = true;
+                if let Some((o, _)) = &mut hunk_rem {
+                    *o = o.saturating_sub(1);
+                }
                 cur_lines.push(HunkLine::Remove(rest.to_string()));
             } else if let Some(rest) = l.strip_prefix('+') {
                 in_hunk = true;
+                if let Some((_, n)) = &mut hunk_rem {
+                    *n = n.saturating_sub(1);
+                }
                 cur_lines.push(HunkLine::Add(rest.to_string()));
             } else if l.is_empty() && in_hunk {
+                if let Some((o, n)) = &mut hunk_rem {
+                    *o = o.saturating_sub(1);
+                    *n = n.saturating_sub(1);
+                }
                 cur_lines.push(HunkLine::Context(String::new()));
             } else if !in_hunk {
                 // Skip git metadata lines (index, mode, etc.)
@@ -331,6 +379,9 @@ pub fn apply_hunks_to_text(
     hunks: &[PatchHunk],
 ) -> Result<String, String> {
     let had_trailing_nl = original.ends_with('\n');
+    let crlf_count = original.matches("\r\n").count();
+    let lf_count = original.matches('\n').count().saturating_sub(crlf_count);
+    let eol = if crlf_count > lf_count { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = if original.is_empty() {
         Vec::new()
     } else {
@@ -405,9 +456,9 @@ pub fn apply_hunks_to_text(
         search_from = pos + new_len;
     }
 
-    let mut out = lines.join("\n");
+    let mut out = lines.join(eol);
     if (had_trailing_nl || !out.is_empty()) && !out.ends_with('\n') && !lines.is_empty() {
-        out.push('\n');
+        out.push_str(eol);
     }
     Ok(out)
 }
@@ -508,6 +559,29 @@ mod tests {
             PatchOp::Update { path, hunks, .. } => {
                 let res = apply_hunks_to_text(path, "alpha\nbeta\ngamma\n", hunks).unwrap();
                 assert_eq!(res, "alpha\nBETA\ngamma\n");
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unified_diff_handles_removed_double_dash_lines_and_preserves_crlf() {
+        let diff = "\
+--- a/query.sql
++++ b/query.sql
+@@ -1,3 +1,3 @@
+ SELECT 1;
+--- old comment
++-- new comment
+ SELECT 2;
+";
+        let ops = parse_patch(diff).unwrap();
+        assert_eq!(ops.len(), 1);
+        match &ops[0] {
+            PatchOp::Update { path, hunks, .. } => {
+                let crlf_orig = "SELECT 1;\r\n-- old comment\r\nSELECT 2;\r\n";
+                let res = apply_hunks_to_text(path, crlf_orig, hunks).unwrap();
+                assert_eq!(res, "SELECT 1;\r\n-- new comment\r\nSELECT 2;\r\n");
             }
             other => panic!("expected Update, got {other:?}"),
         }

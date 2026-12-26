@@ -112,6 +112,8 @@ pub struct UsageLedger {
     #[serde(default = "default_ledger_version")]
     pub version: u32,
     #[serde(default)]
+    pub backfilled: bool,
+    #[serde(default)]
     pub models: BTreeMap<String, ModelUsageRecord>,
 }
 
@@ -123,12 +125,51 @@ impl Default for UsageLedger {
     fn default() -> Self {
         Self {
             version: LEDGER_VERSION,
+            backfilled: false,
             models: BTreeMap::new(),
         }
     }
 }
 
 impl UsageLedger {
+    /// Merges cumulative counters from `other` (e.g. a historical chat-store backfill) into `self`.
+    pub fn merge_from(&mut self, other: &UsageLedger) {
+        for (key, src) in &other.models {
+            let entry = self
+                .models
+                .entry(key.clone())
+                .or_insert_with(|| ModelUsageRecord {
+                    model: src.model.clone(),
+                    is_local: src.is_local,
+                    provider: src.provider.clone(),
+                    first_used_at: src.first_used_at,
+                    last_used_at: src.last_used_at,
+                    ..Default::default()
+                });
+            entry.sessions = entry.sessions.saturating_add(src.sessions);
+            entry.turns = entry.turns.saturating_add(src.turns);
+            entry.steps = entry.steps.saturating_add(src.steps);
+            entry.tool_calls = entry.tool_calls.saturating_add(src.tool_calls);
+            entry.prompt_tokens = entry.prompt_tokens.saturating_add(src.prompt_tokens);
+            entry.completion_tokens = entry
+                .completion_tokens
+                .saturating_add(src.completion_tokens);
+            entry.cached_tokens = entry.cached_tokens.saturating_add(src.cached_tokens);
+            entry.cache_write_tokens = entry
+                .cache_write_tokens
+                .saturating_add(src.cache_write_tokens);
+            entry.llm_ms = entry.llm_ms.saturating_add(src.llm_ms);
+            if src.first_used_at > 0
+                && (entry.first_used_at == 0 || src.first_used_at < entry.first_used_at)
+            {
+                entry.first_used_at = src.first_used_at;
+            }
+            if src.last_used_at > entry.last_used_at {
+                entry.last_used_at = src.last_used_at;
+            }
+        }
+    }
+
     /// Applies one completed turn or sub-agent usage delta to the ledger.
     pub fn record(&mut self, delta: &UsageDelta, now_unix: u64) {
         if delta.is_empty() {
@@ -618,18 +659,46 @@ impl UsageStore {
     }
 
     /// Loads the ledger, performing a one-time best-effort backfill from existing chats in `store`
-    /// if `usage_stats.json` does not yet exist.
+    /// if `usage_stats.json` does not yet exist (or has not yet been backfilled). Never overwrites
+    /// an existing unreadable/corrupt ledger file and never writes without holding the file lock.
     pub fn load_or_backfill(&self, store: &ChatStore) -> UsageLedger {
         let gate = usage_write_gate(&self.path);
         let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
-        let _flock = self.acquire_file_lock();
-        if self.path.exists()
-            && let Ok(ledger) = self.load_unlocked()
-        {
-            return ledger;
+        let flock = self.acquire_file_lock();
+        if self.path.exists() {
+            match self.load_unlocked() {
+                Ok(mut ledger) => {
+                    if !ledger.backfilled {
+                        let cutoff = ledger
+                            .models
+                            .values()
+                            .filter(|m| m.first_used_at > 0)
+                            .map(|m| m.first_used_at)
+                            .min();
+                        let hist = backfill_from_chat_store(store, cutoff);
+                        if !hist.models.is_empty() {
+                            ledger.merge_from(&hist);
+                        }
+                        ledger.backfilled = true;
+                        if flock.is_ok() {
+                            let _ = self.save_unlocked(&ledger);
+                        }
+                    }
+                    return ledger;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %self.path.display(),
+                        error = %err,
+                        "usage_stats ledger unreadable/corrupt; refusing to overwrite existing file"
+                    );
+                    return UsageLedger::default();
+                }
+            }
         }
-        let backfilled = backfill_from_chat_store(store);
-        if !backfilled.models.is_empty() {
+        let mut backfilled = backfill_from_chat_store(store, None);
+        backfilled.backfilled = true;
+        if flock.is_ok() && !backfilled.models.is_empty() {
             let _ = self.save_unlocked(&backfilled);
         }
         backfilled
@@ -646,6 +715,18 @@ impl UsageStore {
         let mut ledger = self.load_unlocked()?;
         ledger.record(delta, now_unix_secs());
         self.save_unlocked(&ledger)
+    }
+
+    /// Async wrapper around [`Self::record`] that offloads file locking, JSON I/O, and `fsync`
+    /// onto Tokio's blocking pool so async worker threads are never stalled.
+    pub async fn record_async(&self, delta: UsageDelta) -> anyhow::Result<()> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.record(&delta))
+            .await
+            .context("usage stats record task panicked")?
     }
 
     fn acquire_file_lock(&self) -> anyhow::Result<std::fs::File> {
@@ -708,8 +789,10 @@ fn usage_write_gate(path: &Path) -> Arc<Mutex<()>> {
 }
 
 /// Scans persisted chat JSON files once to seed initial stats for users upgrading from earlier
-/// versions before `usage_stats.json` existed.
-fn backfill_from_chat_store(store: &ChatStore) -> UsageLedger {
+/// versions before `usage_stats.json` existed. When `before_unix` is `Some(cutoff)`, skips chats
+/// updated at or after `cutoff` so post-upgrade turns already recorded in the ledger are never
+/// double-counted.
+fn backfill_from_chat_store(store: &ChatStore, before_unix: Option<u64>) -> UsageLedger {
     #[derive(Deserialize)]
     struct MinimalChatUsage {
         #[serde(default)]
@@ -745,6 +828,14 @@ fn backfill_from_chat_store(store: &ChatStore) -> UsageLedger {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
+            // Skip multi-MB `<id>.checkpoints.json` sidecar files instead of reading them into RAM.
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".checkpoints.json"))
+            {
+                continue;
+            }
             let Ok(raw) = std::fs::read_to_string(&path) else {
                 continue;
             };
@@ -756,6 +847,11 @@ fn backfill_from_chat_store(store: &ChatStore) -> UsageLedger {
             } else {
                 chat.created
             };
+            if let Some(cutoff) = before_unix
+                && ts >= cutoff
+            {
+                continue;
+            }
             if let Some(sub) = chat.subagent {
                 let pt = sub.prompt_tokens.unwrap_or(0);
                 let ct = sub.completion_tokens.unwrap_or(0);
@@ -1031,6 +1127,15 @@ mod tests {
         });
         assert!(res.is_err(), "corrupt ledger must return Err instead of wiping");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not valid json");
+
+        // `load_or_backfill` must likewise refuse to overwrite a corrupt ledger file.
+        let chat_store = ChatStore::at(dir.join("chats"));
+        let _loaded = store.load_or_backfill(&chat_store);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{not valid json",
+            "load_or_backfill must not overwrite corrupt ledger"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

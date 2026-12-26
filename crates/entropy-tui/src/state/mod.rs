@@ -1058,7 +1058,17 @@ impl AppState {
             .as_ref()
             .map(|s| s.profile.as_deref())
             .unwrap_or(self.connection.profile.as_deref());
+        let effective_model = connect
+            .as_ref()
+            .and_then(|s| s.model.as_deref())
+            .or((!self.connection.model.trim().is_empty()).then_some(self.connection.model.as_str()));
+        let next_toolset = if let Some(cli_ts) = pending.cli_overrides.toolset {
+            cli_ts
+        } else {
+            merged.effective_toolset(effective_profile, effective_model)
+        };
         let next_minimal_context = (pending.cli_overrides.minimal_context
+            || next_toolset.is_bash_only()
             || merged.effective_minimal_context_for_active_profile(effective_profile))
             && self.capabilities.bash
             && self.capabilities.edits
@@ -1072,6 +1082,9 @@ impl AppState {
             );
         }
         self.config = merged;
+        if !self.toolset_user_override {
+            self.toolset = next_toolset;
+        }
         self.slash_suggest_cache.borrow_mut().valid = false;
         let approvals_specified = pending.cli_overrides.approvals.is_some()
             || pending.project_config.approval_policy().is_some();
@@ -1610,12 +1623,25 @@ impl AppState {
             return;
         }
         let top = self.transcript_scroll_top.get();
-        let vis = self.transcript_viewport.get().height as usize;
-        let initial_line = if vis > 0 {
-            top.saturating_add(vis.saturating_sub(1)).min(total.saturating_sub(1))
+        let vp = self.transcript_viewport.get();
+        let vis = vp.height as usize;
+        // Reserve the bottom row when the floating `VIM COPY` pill is rendered so the initial
+        // cursor never lands obscured underneath the pill.
+        let usable_vis = if vp.width >= 24 && vis >= 2 {
+            vis - 1
+        } else {
+            vis
+        };
+        let initial_line = if usable_vis > 0 {
+            top.saturating_add(usable_vis.saturating_sub(1))
+                .min(total.saturating_sub(1))
         } else {
             total.saturating_sub(1)
         };
+        // Pause auto-follow so live streaming output does not yank the viewport away while
+        // navigating or selecting in Vim copy mode.
+        self.auto_follow = false;
+        self.scroll_top_anchor.set(Some(top));
         self.transcript_selection = None;
         self.transcript_copy_mode = Some(TranscriptCopyMode::new(initial_line));
         self.sync_copy_mode_selection();
@@ -1643,14 +1669,20 @@ impl AppState {
         self.transcript_copy_mode = Some(mode);
         self.transcript_selection = mode.selection();
 
-        // Keep cursor line inside the visible transcript viewport.
-        let vis = (self.transcript_viewport.get().height as usize).max(1);
+        // Keep cursor line inside the visible transcript viewport above the `VIM COPY` pill.
+        let vp = self.transcript_viewport.get();
+        let vis = (vp.height as usize).max(1);
+        let usable_vis = if vp.width >= 24 && vis >= 2 {
+            vis - 1
+        } else {
+            vis
+        };
         let max_scroll = total.saturating_sub(vis);
         let cur_top = self.transcript_scroll_top.get();
         let new_top = if mode.cursor.line < cur_top {
             Some(mode.cursor.line)
-        } else if mode.cursor.line >= cur_top.saturating_add(vis) {
-            Some(mode.cursor.line.saturating_add(1).saturating_sub(vis))
+        } else if mode.cursor.line >= cur_top.saturating_add(usable_vis) {
+            Some(mode.cursor.line.saturating_add(1).saturating_sub(usable_vis))
         } else {
             None
         };
@@ -1659,8 +1691,8 @@ impl AppState {
             self.scroll_top_anchor.set(Some(clamped));
             self.transcript_scroll_top.set(clamped);
             self.scroll_from_bottom = max_scroll.saturating_sub(clamped);
-            self.auto_follow = self.scroll_from_bottom == 0;
         }
+        self.auto_follow = false;
     }
 
     /// Registers a left-button click at `(col, row)` and returns the click streak (`1`, `2`, or `3`).
@@ -2293,12 +2325,28 @@ impl AppState {
         }
 
         let reconnect_mcp = !new_config.mcp.is_empty();
+        let next_profile = connect
+            .as_ref()
+            .and_then(|s| s.profile.as_deref())
+            .or(self.connection.profile.as_deref());
+        let next_model = connect
+            .as_ref()
+            .and_then(|s| s.model.as_deref())
+            .or((!self.connection.model.trim().is_empty()).then_some(self.connection.model.as_str()));
+        let next_toolset = if let Some(cli_ts) = self.cli_overrides.toolset {
+            cli_ts
+        } else {
+            new_config.effective_toolset(next_profile, next_model)
+        };
         self.config = new_config;
         self.workspace_trust = loaded.trust;
         self.pending_trust = new_pending_trust;
         self.approvals = next_approvals;
         self.sandbox = next_sandbox;
         self.persistent_shell = self.config.persistent_shell.unwrap_or(false);
+        self.toolset = next_toolset;
+        self.toolset_user_override = false;
+        self.saved_toolset_before_minimal = None;
         self.minimal_context = next_minimal;
         self.minimal_context_user_override = None;
         self.was_minimal_before_plan = false;

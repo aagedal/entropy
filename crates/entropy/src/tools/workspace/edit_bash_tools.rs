@@ -919,7 +919,13 @@ impl Workspace {
         Ok(msg)
     }
 
-    pub(super) async fn apply_patch(&self, args: &Value) -> Result<String, String> {
+    pub(super) async fn apply_patch_for_call(
+        &self,
+        call_id: &str,
+        args: &Value,
+        defer_post_edit: bool,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<String, String> {
         use super::super::apply_patch::{PatchOp, apply_hunks_to_text, parse_patch};
 
         let raw_patch = args
@@ -932,46 +938,104 @@ impl Workspace {
             .unwrap_or(false);
         let ops = parse_patch(raw_patch)?;
 
-        let resolver = Arc::clone(&self.resolver);
-        let ckpt = self.checkpoint.clone();
-        let tracker = Arc::clone(&self.read_tracker);
-        let outcome = tokio::task::spawn_blocking(move || {
-            enum PlannedOp {
-                Write {
-                    root: PathBuf,
-                    path: PathBuf,
-                    shown: String,
-                    before: Option<String>,
-                    after: String,
-                    is_new: bool,
-                },
-                Move {
-                    src_path: PathBuf,
-                    src_shown: String,
-                    dst_root: PathBuf,
-                    dst_path: PathBuf,
-                    dst_shown: String,
-                    before: String,
-                    after: String,
-                },
-                Delete {
-                    path: PathBuf,
-                    shown: String,
-                    before: String,
-                },
-            }
+        enum PlannedOp {
+            Write {
+                root: PathBuf,
+                path: PathBuf,
+                shown: String,
+                before: Option<String>,
+                after: String,
+                is_new: bool,
+            },
+            Move {
+                src_root: PathBuf,
+                src_path: PathBuf,
+                src_shown: String,
+                dst_root: PathBuf,
+                dst_path: PathBuf,
+                dst_shown: String,
+                before: String,
+                after: String,
+            },
+            Delete {
+                root: PathBuf,
+                path: PathBuf,
+                shown: String,
+                before: String,
+            },
+        }
 
-            // Stage 1: Validate every path and compute all new file contents strictly in memory.
+        // Pre-read host editor buffers when running in an ACP/IDE session so Stage 1 validates
+        // against live unsaved buffers.
+        let mut host_buffers: HashMap<PathBuf, String> = HashMap::new();
+        if let Some(host_fs) = &self.host_fs {
+            let resolver_ref = Arc::clone(&self.resolver);
+            let raw_paths: Vec<String> = ops
+                .iter()
+                .flat_map(|op| match op {
+                    PatchOp::Add { path, .. } | PatchOp::Delete { path } => vec![path.clone()],
+                    PatchOp::Update { path, move_to, .. } => {
+                        let mut v = vec![path.clone()];
+                        if let Some(m) = move_to {
+                            v.push(m.clone());
+                        }
+                        v
+                    }
+                })
+                .collect();
+            let resolved_paths: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
+                raw_paths
+                    .iter()
+                    .filter_map(|p| resolver_ref.resolve_writable(p).ok().map(|(_, real, _)| real))
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+            for p in resolved_paths {
+                if !host_buffers.contains_key(&p)
+                    && let Ok(Some(text)) = host_fs.read_text_file(&p).await
+                {
+                    host_buffers.insert(p, text);
+                }
+            }
+        }
+
+        let resolver = Arc::clone(&self.resolver);
+        let tracker = Arc::clone(&self.read_tracker);
+        let stage1 = tokio::task::spawn_blocking(move || {
+            let reject_leaf_symlink = |raw: &str| -> Result<(), String> {
+                let p = Path::new(raw);
+                let candidate = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    resolver.main().join(p)
+                };
+                if std::fs::symlink_metadata(&candidate)
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    return Err(format!(
+                        "Error: `{raw}` is a symlink; refusing to modify or delete through a symlink."
+                    ));
+                }
+                Ok(())
+            };
+
+            // Stage 1: Validate every path, symlink safety, freshness, and compute all new file
+            // contents strictly in memory.
             let mut planned: Vec<PlannedOp> = Vec::with_capacity(ops.len());
             let mut virtual_files: HashMap<PathBuf, Option<String>> = HashMap::new();
 
             for op in ops {
                 match op {
                     PatchOp::Add { path, content } => {
+                        reject_leaf_symlink(&path)?;
                         let (root, real, shown) = resolver.resolve_writable(&path)?;
                         let exists = match virtual_files.get(&real) {
                             Some(opt) => opt.is_some(),
-                            None => std::fs::symlink_metadata(&real).is_ok(),
+                            None => {
+                                host_buffers.contains_key(&real)
+                                    || std::fs::symlink_metadata(&real).is_ok()
+                            }
                         };
                         if exists {
                             return Err(format!(
@@ -989,7 +1053,8 @@ impl Workspace {
                         });
                     }
                     PatchOp::Delete { path } => {
-                        let (_root, real, shown) = resolver.resolve_writable(&path)?;
+                        reject_leaf_symlink(&path)?;
+                        let (root, real, shown) = resolver.resolve_writable(&path)?;
                         let before = match virtual_files.get(&real) {
                             Some(Some(s)) => s.clone(),
                             Some(None) => {
@@ -997,15 +1062,30 @@ impl Workspace {
                                     "Error: `*** Delete File: {shown}` file already deleted in patch."
                                 ));
                             }
-                            None => crate::fs_util::read_bounded_utf8(
-                                &real,
-                                MAX_READ_FILE as usize,
-                                true,
-                            )
-                            .map_err(|e| format!("Error: cannot read `{shown}` for delete: {e}"))?,
+                            None => {
+                                let text = if let Some(h) = host_buffers.get(&real) {
+                                    h.clone()
+                                } else {
+                                    crate::fs_util::read_bounded_utf8(
+                                        &real,
+                                        MAX_READ_FILE as usize,
+                                        true,
+                                    )
+                                    .map_err(|e| {
+                                        format!("Error: cannot read `{shown}` for delete: {e}")
+                                    })?
+                                };
+                                if !tracker.is_fresh(&real, text.as_bytes()) {
+                                    return Err(format!(
+                                        "Error: `{shown}` changed on disk since you last read it. Call `read` on `{shown}` first to refresh it before patching."
+                                    ));
+                                }
+                                text
+                            }
                         };
                         virtual_files.insert(real.clone(), None);
                         planned.push(PlannedOp::Delete {
+                            root,
                             path: real,
                             shown,
                             before,
@@ -1016,6 +1096,7 @@ impl Workspace {
                         move_to,
                         hunks,
                     } => {
+                        reject_leaf_symlink(&path)?;
                         let (src_root, src_real, src_shown) = resolver.resolve_writable(&path)?;
                         let before = match virtual_files.get(&src_real) {
                             Some(Some(s)) => s.clone(),
@@ -1024,12 +1105,24 @@ impl Workspace {
                                     "Error: `*** Update File: {src_shown}` was deleted earlier in patch."
                                 ));
                             }
-                            None => crate::fs_util::read_bounded_utf8(
-                                &src_real,
-                                MAX_READ_FILE as usize,
-                                true,
-                            )
-                            .map_err(|e| format!("Error: cannot read `{src_shown}`: {e}"))?,
+                            None => {
+                                let text = if let Some(h) = host_buffers.get(&src_real) {
+                                    h.clone()
+                                } else {
+                                    crate::fs_util::read_bounded_utf8(
+                                        &src_real,
+                                        MAX_READ_FILE as usize,
+                                        true,
+                                    )
+                                    .map_err(|e| format!("Error: cannot read `{src_shown}`: {e}"))?
+                                };
+                                if !tracker.is_fresh(&src_real, text.as_bytes()) {
+                                    return Err(format!(
+                                        "Error: `{src_shown}` changed on disk since you last read it. Call `read` on `{src_shown}` first to refresh it before patching."
+                                    ));
+                                }
+                                text
+                            }
                         };
                         let after = if hunks.is_empty() {
                             before.clone()
@@ -1037,10 +1130,26 @@ impl Workspace {
                             apply_hunks_to_text(&src_shown, &before, &hunks)?
                         };
                         if let Some(dest) = move_to {
+                            reject_leaf_symlink(&dest)?;
                             let (dst_root, dst_real, dst_shown) = resolver.resolve_writable(&dest)?;
+                            if dst_real != src_real {
+                                let dst_exists = match virtual_files.get(&dst_real) {
+                                    Some(opt) => opt.is_some(),
+                                    None => {
+                                        host_buffers.contains_key(&dst_real)
+                                            || std::fs::symlink_metadata(&dst_real).is_ok()
+                                    }
+                                };
+                                if dst_exists {
+                                    return Err(format!(
+                                        "Error: `*** Move to: {dst_shown}` destination already exists."
+                                    ));
+                                }
+                            }
                             virtual_files.insert(src_real.clone(), None);
                             virtual_files.insert(dst_real.clone(), Some(after.clone()));
                             planned.push(PlannedOp::Move {
+                                src_root,
                                 src_path: src_real,
                                 src_shown,
                                 dst_root,
@@ -1066,6 +1175,7 @@ impl Workspace {
 
             let mut summary_lines: Vec<String> = Vec::with_capacity(planned.len());
             let mut diffs: Vec<String> = Vec::with_capacity(planned.len());
+            let mut touched_shown: Vec<String> = Vec::with_capacity(planned.len());
             for p in &planned {
                 match p {
                     PlannedOp::Write {
@@ -1077,6 +1187,7 @@ impl Workspace {
                     } => {
                         let tag = if *is_new { "A" } else { "M" };
                         summary_lines.push(format!("{tag} {shown}"));
+                        touched_shown.push(shown.clone());
                         diffs.push(edit::unified_diff(
                             shown,
                             before.as_deref().unwrap_or(""),
@@ -1093,6 +1204,7 @@ impl Workspace {
                         ..
                     } => {
                         summary_lines.push(format!("R {src_shown} -> {dst_shown}"));
+                        touched_shown.push(dst_shown.clone());
                         diffs.push(edit::unified_diff(dst_shown, before, after, 3, 120));
                     }
                     PlannedOp::Delete { shown, before, .. } => {
@@ -1102,93 +1214,310 @@ impl Workspace {
                 }
             }
 
-            if dry_run {
-                let mut preview = format!(
-                    "Dry run OK ({} file(s)):\n{}",
-                    summary_lines.len(),
-                    summary_lines.join("\n")
-                );
-                let combined_diff = diffs.join("\n");
-                if !combined_diff.trim().is_empty() {
-                    preview.push_str("\n\n");
-                    preview.push_str(&clip(&combined_diff, 4_000));
-                }
-                return Ok::<_, String>((preview, None));
-            }
-
-            // Stage 2: Commit all validated operations with checkpoints & read_tracker updates.
-            for p in planned {
-                match p {
-                    PlannedOp::Write {
-                        root,
-                        path,
-                        shown,
-                        after,
-                        is_new,
-                        ..
-                    } => {
-                        if let Some(c) = &ckpt {
-                            c.record_before_write(&path);
-                        }
-                        write_file_contained(&root, &path, after.as_bytes(), true)
-                            .map_err(|e| format!("Error writing `{shown}`: {e}"))?;
-                        if is_new {
-                            tracker.record_write(&path, after.as_bytes());
-                        } else {
-                            tracker.record(&path, after.as_bytes());
-                        }
-                    }
-                    PlannedOp::Move {
-                        src_path,
-                        src_shown,
-                        dst_root,
-                        dst_path,
-                        dst_shown,
-                        after,
-                        ..
-                    } => {
-                        if let Some(c) = &ckpt {
-                            c.record_before_write(&src_path);
-                            c.record_before_write(&dst_path);
-                        }
-                        write_file_contained(&dst_root, &dst_path, after.as_bytes(), true)
-                            .map_err(|e| format!("Error writing `{dst_shown}`: {e}"))?;
-                        if src_path != dst_path {
-                            std::fs::remove_file(&src_path).map_err(|e| {
-                                format!("Error removing moved source `{src_shown}`: {e}")
-                            })?;
-                            tracker.remove(&src_path);
-                        }
-                        tracker.record(&dst_path, after.as_bytes());
-                    }
-                    PlannedOp::Delete { path, shown, .. } => {
-                        if let Some(c) = &ckpt {
-                            c.record_before_write(&path);
-                        }
-                        std::fs::remove_file(&path)
-                            .map_err(|e| format!("Error deleting `{shown}`: {e}"))?;
-                        tracker.remove(&path);
-                    }
-                }
-            }
-
-            let msg = format!(
-                "Applied patch to {} file(s):\n{}",
-                summary_lines.len(),
-                summary_lines.join("\n")
-            );
-            let combined_diff = diffs.join("\n");
-            Ok((
-                msg,
-                (!combined_diff.trim().is_empty()).then_some(combined_diff),
-            ))
+            Ok::<_, String>((planned, summary_lines, diffs, touched_shown))
         })
         .await
         .map_err(|e| format!("apply_patch task failed: {e}"))??;
 
-        let (msg, diff_opt) = outcome;
-        if let Some(diff) = diff_opt {
-            Ok(crate::attachments::encode_tool_with_display(&msg, &diff))
+        let (planned, summary_lines, diffs, touched_shown) = stage1;
+
+        if dry_run {
+            let mut preview = format!(
+                "Dry run OK ({} file(s)):\n{}",
+                summary_lines.len(),
+                summary_lines.join("\n")
+            );
+            let combined_diff = diffs.join("\n");
+            if !combined_diff.trim().is_empty() {
+                preview.push_str("\n\n");
+                preview.push_str(&clip(&combined_diff, 4_000));
+            }
+            return Ok(preview);
+        }
+
+        // Stage 2: Commit validated operations with checkpoints, HostFileSystem support, and
+        // reverse-order rollback on mid-batch failure.
+        let mut applied_indices: Vec<usize> = Vec::with_capacity(planned.len());
+        let mut commit_err: Option<String> = None;
+
+        for (idx, p) in planned.iter().enumerate() {
+            let step_res: Result<(), String> = match p {
+                PlannedOp::Write {
+                    root,
+                    path,
+                    shown,
+                    after,
+                    is_new,
+                    ..
+                } => {
+                    if let Some(c) = &self.checkpoint {
+                        c.record_before_write(path);
+                    }
+                    let wrote_via_host = if let Some(host_fs) = &self.host_fs {
+                        host_fs
+                            .write_text_file(path, after)
+                            .await
+                            .map_err(|e| format!("Error writing `{shown}`: {e}"))?
+                    } else {
+                        false
+                    };
+                    if !wrote_via_host {
+                        let root_c = root.clone();
+                        let path_c = path.clone();
+                        let shown_c = shown.clone();
+                        let bytes = after.as_bytes().to_vec();
+                        tokio::task::spawn_blocking(move || {
+                            write_file_contained(&root_c, &path_c, &bytes, true)
+                                .map_err(|e| format!("Error writing `{shown_c}`: {e}"))
+                        })
+                        .await
+                        .map_err(|e| format!("apply_patch write task failed: {e}"))??;
+                    }
+                    if *is_new {
+                        self.read_tracker.record_write(path, after.as_bytes());
+                    } else {
+                        self.read_tracker.record(path, after.as_bytes());
+                    }
+                    Ok(())
+                }
+                PlannedOp::Move {
+                    src_path,
+                    src_shown,
+                    dst_root,
+                    dst_path,
+                    dst_shown,
+                    after,
+                    ..
+                } => {
+                    if let Some(c) = &self.checkpoint {
+                        c.record_before_write(src_path);
+                        c.record_before_write(dst_path);
+                    }
+                    let wrote_via_host = if let Some(host_fs) = &self.host_fs {
+                        host_fs
+                            .write_text_file(dst_path, after)
+                            .await
+                            .map_err(|e| format!("Error writing `{dst_shown}`: {e}"))?
+                    } else {
+                        false
+                    };
+                    if !wrote_via_host {
+                        let root_c = dst_root.clone();
+                        let path_c = dst_path.clone();
+                        let shown_c = dst_shown.clone();
+                        let bytes = after.as_bytes().to_vec();
+                        tokio::task::spawn_blocking(move || {
+                            write_file_contained(&root_c, &path_c, &bytes, true)
+                                .map_err(|e| format!("Error writing `{shown_c}`: {e}"))
+                        })
+                        .await
+                        .map_err(|e| format!("apply_patch move write task failed: {e}"))??;
+                    }
+                    if src_path != dst_path {
+                        let src_c = src_path.clone();
+                        let src_s = src_shown.clone();
+                        if let Err(e) = tokio::task::spawn_blocking(move || {
+                            std::fs::remove_file(&src_c)
+                                .map_err(|e| format!("Error removing moved source `{src_s}`: {e}"))
+                        })
+                        .await
+                        .map_err(|e| format!("apply_patch move delete task failed: {e}"))
+                        .and_then(|r| r)
+                        {
+                            // Best-effort undo of the newly created destination file before
+                            // cascading rollback of earlier ops.
+                            let _ = std::fs::remove_file(dst_path);
+                            Err(e)
+                        } else {
+                            self.read_tracker.remove(src_path);
+                            self.read_tracker.record(dst_path, after.as_bytes());
+                            Ok(())
+                        }
+                    } else {
+                        self.read_tracker.record(dst_path, after.as_bytes());
+                        Ok(())
+                    }
+                }
+                PlannedOp::Delete { path, shown, .. } => {
+                    if let Some(c) = &self.checkpoint {
+                        c.record_before_write(path);
+                    }
+                    let path_c = path.clone();
+                    let shown_c = shown.clone();
+                    tokio::task::spawn_blocking(move || {
+                        std::fs::remove_file(&path_c)
+                            .map_err(|e| format!("Error deleting `{shown_c}`: {e}"))
+                    })
+                    .await
+                    .map_err(|e| format!("apply_patch delete task failed: {e}"))??;
+                    self.read_tracker.remove(path);
+                    Ok(())
+                }
+            };
+            match step_res {
+                Ok(()) => applied_indices.push(idx),
+                Err(e) => {
+                    commit_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = commit_err {
+            let mut rollback_errors = Vec::new();
+            for &prev_idx in applied_indices.iter().rev() {
+                let rb: Result<(), String> = match &planned[prev_idx] {
+                    PlannedOp::Write {
+                        root,
+                        path,
+                        shown,
+                        before,
+                        is_new,
+                        ..
+                    } => {
+                        if *is_new {
+                            let p = path.clone();
+                            let s = shown.clone();
+                            let r = tokio::task::spawn_blocking(move || {
+                                std::fs::remove_file(&p)
+                                    .map_err(|e| format!("rollback remove `{s}`: {e}"))
+                            })
+                            .await
+                            .map_err(|e| format!("rollback task failed: {e}"))
+                            .and_then(|r| r);
+                            if r.is_ok() {
+                                self.read_tracker.remove(path);
+                            }
+                            r
+                        } else if let Some(prev) = before {
+                            let restored_host = if let Some(host_fs) = &self.host_fs {
+                                host_fs
+                                    .write_text_file(path, prev)
+                                    .await
+                                    .map_err(|e| format!("rollback `{shown}`: {e}"))?
+                            } else {
+                                false
+                            };
+                            if !restored_host {
+                                let root_c = root.clone();
+                                let path_c = path.clone();
+                                let shown_c = shown.clone();
+                                let bytes = prev.as_bytes().to_vec();
+                                tokio::task::spawn_blocking(move || {
+                                    write_file_contained(&root_c, &path_c, &bytes, true)
+                                        .map_err(|e| format!("rollback `{shown_c}`: {e}"))
+                                })
+                                .await
+                                .map_err(|e| format!("rollback task failed: {e}"))??;
+                            }
+                            self.read_tracker.record(path, prev.as_bytes());
+                            Ok(())
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    PlannedOp::Move {
+                        src_root,
+                        src_path,
+                        src_shown,
+                        dst_path,
+                        dst_shown,
+                        before,
+                        ..
+                    } => {
+                        let restored_host = if let Some(host_fs) = &self.host_fs {
+                            host_fs
+                                .write_text_file(src_path, before)
+                                .await
+                                .map_err(|e| format!("rollback `{src_shown}`: {e}"))?
+                        } else {
+                            false
+                        };
+                        if !restored_host {
+                            let root_c = src_root.clone();
+                            let path_c = src_path.clone();
+                            let shown_c = src_shown.clone();
+                            let bytes = before.as_bytes().to_vec();
+                            tokio::task::spawn_blocking(move || {
+                                write_file_contained(&root_c, &path_c, &bytes, true)
+                                    .map_err(|e| format!("rollback `{shown_c}`: {e}"))
+                            })
+                            .await
+                            .map_err(|e| format!("rollback task failed: {e}"))??;
+                        }
+                        if dst_path != src_path {
+                            let dp = dst_path.clone();
+                            let ds = dst_shown.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                std::fs::remove_file(&dp)
+                                    .map_err(|e| format!("rollback remove `{ds}`: {e}"))
+                            })
+                            .await;
+                            self.read_tracker.remove(dst_path);
+                        }
+                        self.read_tracker.record(src_path, before.as_bytes());
+                        Ok(())
+                    }
+                    PlannedOp::Delete {
+                        root,
+                        path,
+                        shown,
+                        before,
+                    } => {
+                        let root_c = root.clone();
+                        let path_c = path.clone();
+                        let shown_c = shown.clone();
+                        let bytes = before.as_bytes().to_vec();
+                        tokio::task::spawn_blocking(move || {
+                            write_file_contained(&root_c, &path_c, &bytes, true)
+                                .map_err(|e| format!("rollback `{shown_c}`: {e}"))
+                        })
+                        .await
+                        .map_err(|e| format!("rollback task failed: {e}"))??;
+                        self.read_tracker.record(path, before.as_bytes());
+                        Ok(())
+                    }
+                };
+                if let Err(rb_err) = rb {
+                    rollback_errors.push(rb_err);
+                }
+            }
+            if !rollback_errors.is_empty() {
+                return Err(format!(
+                    "{err} (rollback errors: {})",
+                    rollback_errors.join("; ")
+                ));
+            }
+            if !applied_indices.is_empty() {
+                return Err(format!(
+                    "{err} (rolled back {} previously applied op(s))",
+                    applied_indices.len()
+                ));
+            }
+            return Err(err);
+        }
+
+        if !call_id.is_empty() && !touched_shown.is_empty() {
+            self.lsp_edit_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(call_id.to_string(), touched_shown.clone());
+        }
+
+        let mut msg = format!(
+            "Applied patch to {} file(s):\n{}",
+            summary_lines.len(),
+            summary_lines.join("\n")
+        );
+        if !defer_post_edit
+            && !touched_shown.is_empty()
+            && let Some(tail) = self.run_post_edit_check_batch(&touched_shown, cancel).await
+        {
+            msg.push_str(&tail);
+        }
+        let combined_diff = diffs.join("\n");
+        if !combined_diff.trim().is_empty() {
+            Ok(crate::attachments::encode_tool_with_display(&msg, &combined_diff))
         } else {
             Ok(msg)
         }

@@ -1035,7 +1035,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("agents", "", "Inspect, navigate, or cancel sub-agents (Ctrl+A)", false),
     ("commands", "", "Inspect ongoing & recent bash commands and live output (Ctrl+B / F6)", false),
     ("agent", "[name] [task]", "List or run custom Markdown subagent roles (.entropy/agents/*.md)", true),
-    ("diff", "[args]", "Show colored working-tree git diff", false),
+    ("diff", "[turn [N]|last|args]", "Show working-tree git diff or per-turn checkpoint diff", false),
     ("review", "[staged|base] [focus]", "Run isolated read-only code review on git diff", false),
     ("oracle", "<question>", "Consult configured [oracle] advisor (read-only second opinion)", true),
     ("btw", "<question>", "Ask a quick tool-free side question without polluting chat history", true),

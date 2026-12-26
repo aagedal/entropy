@@ -1315,12 +1315,18 @@ async fn handle_client_message(
                 let ws_root = sess.cwd.clone();
                 let lsp_opt = sess.lsp_manager.clone();
                 let path_rules = sess.config.permissions.path_boundary_rules();
+                let ep_opt = sess
+                    .connection
+                    .is_ready()
+                    .then(|| sess.connection.endpoint_for_config(&sess.config));
+                let masker = crate::build_config_secret_masker(&sess.config, ep_opt.as_ref());
                 if let Ok(expanded) = tokio::task::spawn_blocking(move || {
-                    entropy::expand_special_at_mentions_with_rules(
+                    entropy::expand_special_at_mentions_with_rules_and_masker(
                         &raw,
                         &ws_root,
                         lsp_opt.as_deref(),
                         &path_rules,
+                        Some(&masker),
                     )
                 })
                 .await

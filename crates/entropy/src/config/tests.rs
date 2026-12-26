@@ -2082,4 +2082,38 @@ enabled = ["web_search"]
     assert!(sens_split.safe.toolset.is_empty());
     assert!(!sens_split.safe.model_tools.contains_key("m1"));
     assert!(sens_split.sensitive_items.len() >= 2);
+
+    // Split `[toolset]` + `[model_tools]` composing to bash-only must be trust-gated, and
+    // enabling write/exec tools or `preset = "default"` in a project config must be trust-gated.
+    let split_minimal: EntropyConfig = toml::from_str(
+        r#"
+[toolset]
+preset = "lean"
+disabled = ["read", "write"]
+
+[model_tools."qwen3"]
+disabled = ["edit"]
+"#,
+    )
+    .unwrap();
+    let split_res = split_minimal.split_safe_and_sensitive();
+    assert!(
+        !split_res.safe.model_tools.contains_key("qwen3"),
+        "split [toolset]+[model_tools] composing to bash-only must require workspace trust"
+    );
+    assert!(
+        !split_res.sensitive_items.is_empty(),
+        "expected sensitive warning for composed bash-only model_tools"
+    );
+
+    let widen_proj: EntropyConfig = toml::from_str(
+        r#"
+[toolset]
+preset = "default"
+"#,
+    )
+    .unwrap();
+    let widen_res = widen_proj.split_safe_and_sensitive();
+    assert!(widen_res.safe.toolset.is_empty());
+    assert!(!widen_res.sensitive_items.is_empty());
 }

@@ -4220,3 +4220,56 @@ fn hardens_script_wrapper_bundled_short_flags_and_git_config_allowlist() {
         );
     }
 }
+
+#[test]
+fn piped_and_process_substituted_echo_printf_into_shell_are_inspected() {
+    let rules = ApprovalRules {
+        hidden_paths: vec![".env".into()],
+        ..Default::default()
+    };
+    for cmd in [
+        "echo 'rm -rf /' | sh",
+        "printf 'sudo id\\n' | bash",
+        "bash <(echo 'git push --force')",
+        "echo -e 'rm -rf /\\n' | zsh",
+    ] {
+        let args = json!({ "command": cmd }).to_string();
+        assert!(
+            matches!(
+                rules.evaluate("bash", &args, ApprovalPolicy::Never, None, &[], &[], false),
+                ApprovalDecision::Deny { .. }
+            ),
+            "expected Deny for `{cmd}`"
+        );
+    }
+
+    // Non-/tmp recursive rm and destructive infra commands piped to shell must require approval
+    // even under ApprovalPolicy::Never with ask_on_recursive_rm.
+    let minimal_rules = ApprovalRules {
+        ask_on_recursive_rm: true,
+        ..Default::default()
+    };
+    for cmd in [
+        "echo 'rm -rf src' | sh",
+        "sh <(echo 'rm -rf src')",
+        "printf '%s %s\\n' terraform destroy | sh",
+    ] {
+        let args = json!({ "command": cmd }).to_string();
+        assert!(
+            matches!(
+                minimal_rules.evaluate("bash", &args, ApprovalPolicy::Never, None, &[], &[], false),
+                ApprovalDecision::Ask | ApprovalDecision::Deny { .. }
+            ),
+            "expected Ask/Deny for `{cmd}`"
+        );
+    }
+
+    assert!(rules.bash_command_touches_hidden_path("bash <(echo 'cat .env')", None));
+
+    // Plain `echo` without a shell sink must NOT false-positive.
+    let safe_echo = json!({ "command": "echo 'rm -rf /'" }).to_string();
+    assert_eq!(
+        rules.evaluate("bash", &safe_echo, ApprovalPolicy::Never, None, &[], &[], false),
+        ApprovalDecision::Allow
+    );
+}

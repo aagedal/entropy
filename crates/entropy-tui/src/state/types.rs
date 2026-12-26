@@ -314,9 +314,15 @@ impl CliConfigOverrides {
         }
         if let Some(rs) = self.reasoning_summary {
             cfg.reasoning_summary = Some(rs);
+            for prof in cfg.profiles.values_mut() {
+                prof.reasoning_summary = Some(rs);
+            }
         }
         if let Some(v) = self.verbosity {
             cfg.verbosity = Some(v);
+            for prof in cfg.profiles.values_mut() {
+                prof.verbosity = Some(v);
+            }
         }
         if self.web_fetch {
             cfg.web_fetch = Some(true);
