@@ -1408,10 +1408,16 @@ impl McpManager {
     }
 
     /// Returns true when at least one configured remote HTTP server failed to connect at startup
-    /// so `mcp_discover` / `mcp_call` can lazily retry and recover its tools mid-session.
+    /// and has not yet recovered mid-session, so `mcp_discover` / `mcp_call` can lazily retry and
+    /// recover its tools.
     fn has_failed_http_servers(&self) -> bool {
+        let recovered = self
+            .recovered_servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         self.statuses.iter().any(|s| {
             !s.connected
+                && !recovered.contains_key(&s.name)
                 && self
                     .server_configs
                     .get(&s.name)

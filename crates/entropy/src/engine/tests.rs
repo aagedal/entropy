@@ -4761,3 +4761,57 @@ async fn ask_user_tool_emits_question_waits_for_answer_and_respects_gating() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn session_stop_and_delete_cancels_background_subagents_and_preserves_ask_user_on_approval_clear() {
+    let sessions = Arc::new(SessionManager::new());
+
+    // 1. Background sub-agents are cancelled and pruned on `stop_and_delete`.
+    let bg = sessions.background_subagents();
+    let (bg_id, _steer_rx, cancel_rx) = bg.register("chat-del", "worker", "read_only");
+    assert!(!*cancel_rx.borrow());
+    sessions.stop_and_delete("chat-del");
+    assert!(*cancel_rx.borrow(), "stop_and_delete must cancel background sub-agents");
+    assert!(
+        bg.status_report("chat-del", Some(&bg_id)).contains("unknown"),
+        "stop_and_delete must prune background sub-agent entries"
+    );
+
+    // 2. `clear_session_approvals_for_chat` must NOT dismiss a live `ask_user` prompt.
+    struct NoopSink;
+    impl EventSink for NoopSink {
+        fn emit(&self, _event: HarnessEvent) {}
+    }
+    let sessions_q = Arc::clone(&sessions);
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let wait_task = tokio::spawn(async move {
+        sessions_q
+            .wait_user_question(
+                &NoopSink,
+                "chat-q",
+                vec![UserQuestionItem {
+                    question: "Pick one".into(),
+                    options: vec!["A".into(), "B".into()],
+                    multi_select: false,
+                }],
+                &mut stop_rx,
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(sessions.pending_user_questions("chat-q").len(), 1);
+    sessions.clear_session_approvals_for_chat("chat-q");
+    assert_eq!(
+        sessions.pending_user_questions("chat-q").len(),
+        1,
+        "clearing approval overrides must not abort an active ask_user prompt"
+    );
+
+    // 3. Simultaneous stop + drop resolves deterministically to `{"cancelled":true}`.
+    let _ = stop_tx.send(true);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), wait_task)
+        .await
+        .expect("wait_user_question must exit promptly")
+        .unwrap();
+    assert_eq!(result, r#"{"cancelled":true}"#);
+}

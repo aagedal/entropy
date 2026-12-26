@@ -396,12 +396,18 @@ impl StdioProcess {
             }
         }
 
-        // Long-running `tools/call` requests reset their idle deadline on each
-        // `notifications/progress` frame, bounded overall by `MCP_TOOL_CALL_TIMEOUT`.
+        let read_timeout = if method == "tools/call" {
+            MCP_TOOL_CALL_TIMEOUT
+        } else {
+            MCP_REQUEST_TIMEOUT
+        };
+
+        // Long-running `tools/call` requests honor `MCP_TOOL_CALL_TIMEOUT` (300s) regardless of
+        // whether the server emits `notifications/progress`, while still draining progress frames
+        // when a progress token is attached.
         if let Some((_, notify)) = progress_notify {
-            let hard_deadline = tokio::time::Instant::now() + MCP_TOOL_CALL_TIMEOUT;
+            let hard_deadline = tokio::time::Instant::now() + read_timeout;
             loop {
-                let step_deadline = (tokio::time::Instant::now() + MCP_REQUEST_TIMEOUT).min(hard_deadline);
                 tokio::select! {
                     biased;
                     res = &mut rx => {
@@ -423,11 +429,11 @@ impl StdioProcess {
                         if tokio::time::Instant::now() >= hard_deadline {
                             return Err(StdioError::Timeout(anyhow::anyhow!(
                                 "MCP request `{method}` exceeded {}s maximum duration",
-                                MCP_TOOL_CALL_TIMEOUT.as_secs()
+                                read_timeout.as_secs()
                             )));
                         }
                     }
-                    _ = tokio::time::sleep_until(step_deadline) => {
+                    _ = tokio::time::sleep_until(hard_deadline) => {
                         return Err(StdioError::Timeout(anyhow::anyhow!(
                             "MCP request `{method}` timed out"
                         )));
@@ -436,7 +442,8 @@ impl StdioProcess {
             }
         }
 
-        match tokio::time::timeout_at(write_deadline, rx).await {
+        let read_deadline = tokio::time::Instant::now() + read_timeout;
+        match tokio::time::timeout_at(read_deadline, rx).await {
             Ok(Ok(res)) => {
                 guard.send_cancel_on_drop = false;
                 res

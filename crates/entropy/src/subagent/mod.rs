@@ -3813,7 +3813,31 @@ impl SubagentHandler for DefaultSubagentHandler {
                 let mode_label = req.mode.label();
                 let spawn_req = req;
                 tokio::spawn(async move {
+                    struct BgFinishGuard {
+                        sessions: Arc<SessionManager>,
+                        chat_id: String,
+                        id: String,
+                        armed: bool,
+                    }
+                    impl Drop for BgFinishGuard {
+                        fn drop(&mut self) {
+                            if self.armed {
+                                self.sessions.background_subagents().finish(
+                                    &self.chat_id,
+                                    &self.id,
+                                    "Sub-agent terminated unexpectedly.".into(),
+                                    true,
+                                );
+                            }
+                        }
+                    }
                     let _keep_tx = _never_tx;
+                    let mut finish_guard = BgFinishGuard {
+                        sessions: Arc::clone(&sessions_for_task),
+                        chat_id: spawn_chat_id.clone(),
+                        id: spawn_id.clone(),
+                        armed: true,
+                    };
                     let (summary, _) = Box::pin(run_subagent_loop_with_swarm_inner(
                         &project_name,
                         &spawn_chat_id,
@@ -3834,6 +3858,7 @@ impl SubagentHandler for DefaultSubagentHandler {
                     ))
                     .await;
                     let was_cancelled = *own_cancel.borrow();
+                    finish_guard.armed = false;
                     bg_for_task.finish(&spawn_chat_id, &spawn_id, summary, was_cancelled);
                 });
 

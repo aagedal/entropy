@@ -728,12 +728,18 @@ impl HttpMcpClient {
             .unwrap_or("")
             .to_ascii_lowercase();
 
+        let sse_timeout = if method == "tools/call" {
+            MCP_TOOL_CALL_TIMEOUT
+        } else {
+            MCP_REQUEST_TIMEOUT
+        };
         let parsed_result = if content_type.contains("text/event-stream") {
             read_mcp_sse_stream(
                 resp,
                 id,
                 &self.name,
                 is_init && !self.has_explicit_protocol,
+                sse_timeout,
                 on_progress,
             )
             .await?
@@ -1169,13 +1175,15 @@ async fn read_mcp_sse_stream(
     expected_id: u64,
     server_name: &str,
     allow_stateless_fallback: bool,
+    stream_timeout: Duration,
     on_progress: Option<&OutputCallback>,
 ) -> Result<Value, HttpMcpError> {
     let mut stream = resp.bytes_stream();
     let mut parser = McpSseParser::new(expected_id, allow_stateless_fallback);
+    let hard_deadline = tokio::time::Instant::now() + stream_timeout;
 
     loop {
-        let next_chunk = tokio::time::timeout(MCP_REQUEST_TIMEOUT, stream.next())
+        let next_chunk = tokio::time::timeout_at(hard_deadline, stream.next())
             .await
             .map_err(|_| {
                 HttpMcpError::Other(anyhow::anyhow!(
