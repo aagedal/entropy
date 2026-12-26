@@ -403,6 +403,13 @@ pub fn path_matches_rule(rel_posix: &str, rule: &str) -> bool {
         return glob_match_ci(&prefix_glob, rel);
     }
 
+    // Recursive directory rules ending in `/**` (e.g. `secrets/**`, `tests/**`, `**/secrets/**`)
+    // match both the directory itself and any descendant, keeping Linux Bubblewrap/Landlock and
+    // git status filtering consistent with `matching_hidden_dir_rule` and macOS Seatbelt.
+    if let Some(prefix) = norm_rule.strip_suffix("/**") {
+        return glob_match_ci(prefix, rel) || glob_match_ci(norm_rule, rel);
+    }
+
     // File / glob rule without `/`: matches full relative path OR any basename segment (e.g.
     // `.env`, `.env.*`, `*.pem`, `CODEOWNERS` match both at root and inside subdirectories).
     if !norm_rule.contains('/') {
@@ -857,5 +864,14 @@ mod tests {
         let long_pat = format!("{}/**/*.txt", "a".repeat(70));
         let long_txt = format!("{}/sub/file.txt", "a".repeat(70));
         assert!(glob_match_ci(&long_pat, &long_txt));
+
+        // `/**` rules match both the directory itself and descendants while remaining root-anchored.
+        assert!(path_matches_rule("secrets", "secrets/**"));
+        assert!(path_matches_rule("secrets/key.pem", "secrets/**"));
+        assert!(!path_matches_rule("secrets_public", "secrets/**"));
+        assert!(!path_matches_rule("nested/secrets", "secrets/**"));
+        assert!(path_matches_rule("nested/secrets", "**/secrets/**"));
+        assert!(path_matches_rule("nested/secrets/k", "**/secrets/**"));
+        assert!(path_matches_rule("tests", "tests/**"));
     }
 }

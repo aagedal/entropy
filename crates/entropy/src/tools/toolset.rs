@@ -619,10 +619,6 @@ impl ToolSet {
         }
         let mut best_preset = ToolPreset::Default;
         let mut best_diff = usize::MAX;
-        let all = ToolSet::from_preset(ToolPreset::All);
-        assert_eq!(all.enabled_count(), ToolId::ALL.len());
-        assert!(all.has_web_tools() && all.apply_patch && all.swarm && all.board && all.memory && all.git_read);
-        assert_eq!(all.matching_preset(), Some(ToolPreset::All));
 
         for preset in ToolPreset::ALL {
             let base = Self::from_preset(preset);
@@ -789,6 +785,29 @@ impl ToolSetConfig {
             } else if !self.disabled.contains(&name) {
                 self.disabled.push(name);
             }
+        }
+    }
+
+    /// Converts an untrusted project [`ToolSetConfig`] into a pure `disabled`-only mask (no
+    /// `preset`, no `enabled`) containing every tool that `other` would disable.
+    ///
+    /// Layering the returned mask via [`Self::merge_over`] can only *narrow* an existing base,
+    /// profile, or model toolset and can never overwrite a restrictive profile (e.g. `read-only` or
+    /// `chat-only`) with a materialized preset.
+    pub fn restrictive_disable_mask(&self) -> Self {
+        if self.is_empty() {
+            return Self::default();
+        }
+        let allowed = self.resolve_over(ToolSet::from_preset(ToolPreset::All));
+        let disabled = ToolId::ALL
+            .into_iter()
+            .filter(|&id| !allowed.is_enabled(id))
+            .map(|id| id.as_str().to_string())
+            .collect();
+        Self {
+            preset: None,
+            enabled: Vec::new(),
+            disabled,
         }
     }
 

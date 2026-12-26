@@ -1442,3 +1442,82 @@ async fn run_worktree_setup_command_executes_and_strips_provider_secrets() {
     assert!(out.contains("setup-ok"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn parse_git_worktree_porcelain_selects_deepest_worktree_from_nested_subdir() {
+    let sample = "\
+worktree /tmp/repo
+HEAD 1111111111111111
+branch refs/heads/main
+
+worktree /tmp/repo/.worktrees/feat
+HEAD 2222222222222222
+branch refs/heads/feat/nested
+";
+    let entries = parse_git_worktree_porcelain(
+        sample,
+        Some(Path::new("/tmp/repo/.worktrees/feat/crates/app")),
+    );
+    assert_eq!(entries.len(), 2);
+    assert!(!entries[0].is_current, "outer repo must not be marked current");
+    assert!(
+        entries[1].is_current,
+        "deepest matching nested worktree must be marked current from its subdirectory"
+    );
+}
+
+#[tokio::test]
+async fn working_diff_summary_hides_hidden_paths_when_run_from_git_subdirectory() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-git-subdir-hidden-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(dir.join("config/secrets")).unwrap();
+    std::fs::create_dir_all(sub.join("secrets")).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(dir.join("config/secrets/prod.key"), "OLD_KEY\n").unwrap();
+    std::fs::write(sub.join("secrets/api.key"), "OLD_API\n").unwrap();
+    std::fs::write(sub.join("visible.txt"), "v1\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    std::fs::write(dir.join("config/secrets/prod.key"), "NEW_KEY\n").unwrap();
+    std::fs::write(sub.join("secrets/api.key"), "NEW_API\n").unwrap();
+    std::fs::write(sub.join("visible.txt"), "v2\n").unwrap();
+
+    let rules = crate::path_rules::PathBoundaryRules::new(
+        vec!["config/secrets/".into(), "sub/secrets/".into()],
+        vec![],
+    );
+    let summary = diff_review::working_diff_summary_with_rules(&sub, 8_000, false, &rules, None)
+        .await
+        .unwrap();
+    assert!(summary.contains("visible.txt"), "{summary}");
+    assert!(
+        !summary.contains("prod.key") && !summary.contains("api.key"),
+        "hidden paths must not leak into Changed files from a subdirectory workspace:\n{summary}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

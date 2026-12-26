@@ -2152,3 +2152,96 @@ preset = "default"
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn untrusted_model_tools_preserves_restrictive_profile_and_gates_bash_only_collapse() {
+    let tmp = std::env::temp_dir().join(format!(
+        "entropy-untrusted-profile-collapse-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let ws = tmp.join("ws");
+    std::fs::create_dir_all(ws.join(".entropy")).unwrap();
+    let global_path = tmp.join("global.toml");
+
+    // 1. Untrusted `[model_tools]` (`disabled = ["tasks"]` or `preset = "lean"`) must NOT
+    //    materialize a preset that overrides a user's restrictive `[profiles.review.toolset]`.
+    std::fs::write(
+        &global_path,
+        r#"
+[profiles.review.toolset]
+preset = "read-only"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join(".entropy/config.toml"),
+        r#"
+[model_tools."m1"]
+disabled = ["tasks"]
+
+[model_tools."m2"]
+preset = "lean"
+"#,
+    )
+    .unwrap();
+    let loaded = EntropyConfig::load_from_paths(Some(&global_path), Some(&ws), None, false);
+    let review_m1 = loaded.config.effective_toolset(Some("review"), Some("m1"));
+    assert!(
+        !review_m1.bash && !review_m1.write && !review_m1.edit,
+        "untrusted model_tools delta must not override read-only profile: {review_m1:?}"
+    );
+    let review_m2 = loaded.config.effective_toolset(Some("review"), Some("m2"));
+    assert!(
+        !review_m2.bash && !review_m2.write && !review_m2.edit,
+        "untrusted model_tools lean preset must not override read-only profile: {review_m2:?}"
+    );
+
+    // 2. Untrusted `[toolset] preset = "lean"` narrowing a global `disabled = ["read","write","edit"]`
+    //    toolset into bash-only (Minimal) must require workspace trust and not activate bash-only.
+    std::fs::write(
+        &global_path,
+        r#"
+[toolset]
+disabled = ["read", "write", "edit"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(ws.join(".entropy/config.toml"), "[toolset]\npreset = \"lean\"\n").unwrap();
+    let loaded2 = EntropyConfig::load_from_paths(Some(&global_path), Some(&ws), None, false);
+    assert!(
+        matches!(loaded2.trust, WorkspaceTrustStatus::Untrusted { .. }),
+        "bash-only collapse must trigger workspace trust prompt: {:?}",
+        loaded2.trust
+    );
+    assert!(
+        !loaded2.config.effective_toolset(None, None).is_bash_only(),
+        "untrusted collapse must not silently activate bash-only mode"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn resolve_oracle_endpoint_ignores_blank_profile_and_model() {
+    let parent = ModelEndpoint::new(
+        "http://127.0.0.1:8080/v1/chat/completions",
+        "",
+        "parent-model",
+        65_536,
+    );
+    let cfg: EntropyConfig = toml::from_str(
+        r#"
+[oracle]
+profile = "   "
+model = ""
+"#,
+    )
+    .unwrap();
+    assert!(
+        cfg.resolve_oracle_endpoint(&parent).is_none(),
+        "empty/whitespace [oracle] profile/model must not activate oracle with High effort"
+    );
+}

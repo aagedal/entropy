@@ -940,13 +940,28 @@ pub fn parse_git_worktree_porcelain(output: &str, current_root: Option<&Path>) -
         }
     }
     flush(&mut entries, &mut path, &mut branch, &mut head_short, &mut is_bare);
-    // Prefer exact match if a nested path matched multiple entries.
-    if let Some(ref cur) = canon_current
-        && entries.iter().filter(|e| e.is_current).count() > 1
-    {
+    // Prefer the deepest (longest matching prefix) worktree when a nested worktree (or a
+    // subdirectory inside one) matched multiple ancestor entries.
+    if canon_current.is_some() && entries.iter().filter(|e| e.is_current).count() > 1 {
+        let best_depth = entries
+            .iter()
+            .filter(|e| e.is_current)
+            .map(|e| {
+                std::fs::canonicalize(&e.path)
+                    .unwrap_or_else(|_| e.path.clone())
+                    .components()
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
         for e in &mut entries {
-            let canon_wt = std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone());
-            e.is_current = &canon_wt == cur;
+            if e.is_current {
+                let depth = std::fs::canonicalize(&e.path)
+                    .unwrap_or_else(|_| e.path.clone())
+                    .components()
+                    .count();
+                e.is_current = depth == best_depth;
+            }
         }
     }
     entries.retain(|e| !e.is_bare);
