@@ -1230,6 +1230,7 @@ async fn run_turn_inner(
         cfg.max_steps
     };
     let mut follow_up_extensions = 0usize;
+    let mut saved_unacted_steers = 0usize;
 
     while next_step < effective_max_steps {
         let step = next_step;
@@ -1901,15 +1902,18 @@ async fn run_turn_inner(
         if reply.calls.is_empty() {
             // Drain any steering message first, then handle single-shot mid-text/cut-thought
             // truncation recovery, short-intent-without-action nudge, then queued follow-ups.
-            if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx).await? > 0
-            {
+            let drained_steers =
+                drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx).await?;
+            if drained_steers > 0 {
                 recovery.reset_on_user_input(wire, &mut doom_guard);
-                if next_step >= effective_max_steps
-                    && follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
-                {
-                    effective_max_steps = effective_max_steps.saturating_add(1);
-                    follow_up_extensions += 1;
-                    final_step_nudged = false;
+                if next_step >= effective_max_steps {
+                    if follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS {
+                        effective_max_steps = effective_max_steps.saturating_add(1);
+                        follow_up_extensions += 1;
+                        final_step_nudged = false;
+                    } else {
+                        saved_unacted_steers += drained_steers;
+                    }
                 }
                 continue;
             }
@@ -3181,11 +3185,21 @@ async fn run_turn_inner(
         }
 
         // Persist any mid-batch steering messages immediately after the tool results.
-        let had_steers = !pending_steers.is_empty();
+        let steer_count = pending_steers.len();
+        let had_steers = steer_count > 0;
         if had_steers {
             recovery.reset_on_user_input(wire, &mut doom_guard);
             append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, pending_steers)
                 .await?;
+            if next_step >= effective_max_steps && !*stopped.borrow() {
+                if follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS {
+                    effective_max_steps = effective_max_steps.saturating_add(1);
+                    follow_up_extensions += 1;
+                    final_step_nudged = false;
+                } else {
+                    saved_unacted_steers += steer_count;
+                }
+            }
         }
         let batch_ms = tool_batch_started.elapsed().as_millis() as u64;
         metrics_guard.tool_ms += batch_ms;
@@ -3254,7 +3268,7 @@ async fn run_turn_inner(
 
     // Atomically drain and close steer/follow-up channels before exiting on step-limit exhaustion
     // so any accepted follow-up message is persisted to the chat instead of silently dropped.
-    let mut saved_queued = 0usize;
+    let mut saved_queued = saved_unacted_steers;
     loop {
         let more = sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx);
         if more.is_empty() {
