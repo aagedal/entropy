@@ -263,6 +263,31 @@ fn tokenize_segment_quote_aware(seg: &str) -> Vec<(String, bool)> {
                 }
             }
         }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            has_token = true;
+            match crate::approval::scan_dollar_paren_end(seg, i + 2, 0) {
+                crate::approval::ScanParenResult::Closed(end_j) => {
+                    cur.push_str(&seg[i..end_j]);
+                    i = end_j;
+                    continue;
+                }
+                crate::approval::ScanParenResult::Unclosed
+                | crate::approval::ScanParenResult::DepthExceeded => {
+                    cur.push_str(&seg[i..]);
+                    break;
+                }
+            }
+        }
+        if b == b'`' {
+            has_token = true;
+            if let Some(end_j) = crate::approval::scan_backtick_end(bytes, i + 1) {
+                cur.push_str(&seg[i..end_j]);
+                i = end_j;
+                continue;
+            }
+            cur.push_str(&seg[i..]);
+            break;
+        }
         // Emit unquoted output redirection operators (`&>>`, `&>`, `>>`, `>|`, `>&`, `>`) as
         // separate unquoted tokens so `pwn>/etc/crontab` and `>"/etc/crontab"` parse cleanly.
         if b == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
@@ -609,6 +634,29 @@ fn split_shell_segments(cmd: &str) -> Vec<(Option<&'static str>, String)> {
                     break;
                 }
             }
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            match crate::approval::scan_dollar_paren_end(cmd, i + 2, 0) {
+                crate::approval::ScanParenResult::Closed(end_j) => {
+                    cur.push_str(&cmd[i..end_j]);
+                    i = end_j;
+                    continue;
+                }
+                crate::approval::ScanParenResult::Unclosed
+                | crate::approval::ScanParenResult::DepthExceeded => {
+                    cur.push_str(&cmd[i..]);
+                    break;
+                }
+            }
+        }
+        if b == b'`' {
+            if let Some(end_j) = crate::approval::scan_backtick_end(bytes, i + 1) {
+                cur.push_str(&cmd[i..end_j]);
+                i = end_j;
+                continue;
+            }
+            cur.push_str(&cmd[i..]);
+            break;
         }
         match b {
             b'\'' => {
@@ -1220,5 +1268,30 @@ mod tests {
                 "expected recursive delete warning for `{cmd}`, got {exp:?}"
             );
         }
+    }
+
+    #[test]
+    fn explain_preserves_unquoted_command_substitutions_without_top_level_splitting() {
+        let segs = split_shell_segments("x=$(ls | head -1)");
+        assert_eq!(
+            segs.len(),
+            1,
+            "pipe inside unquoted `$(...)` must not split top-level segments: {segs:?}"
+        );
+        let bt_segs = split_shell_segments("x=`ls | head -1`");
+        assert_eq!(
+            bt_segs.len(),
+            1,
+            "pipe inside unquoted backticks must not split top-level segments: {bt_segs:?}"
+        );
+        let toks = tokenize_segment_quote_aware("echo $(ls > /tmp/out)");
+        assert_eq!(
+            toks,
+            vec![
+                ("echo".to_string(), false),
+                ("$(ls > /tmp/out)".to_string(), false),
+            ],
+            "redirect inside unquoted `$(...)` must not leak into outer segment tokens"
+        );
     }
 }

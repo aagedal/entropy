@@ -325,12 +325,47 @@ impl ToolProvider for GitReadProvider {
                     if let Some(r) = rev {
                         git_args.push(r);
                     }
-                    if let Some(p) = rel_path {
-                        git_args.push("--".into());
-                        git_args.push(p);
-                    }
+                    git_args.push("--".into());
+                    git_args.push(rel_path.unwrap_or_else(|| ".".into()));
                 }
                 "show" => {
+                    let target_rev = rev.unwrap_or_else(|| "HEAD".into());
+                    let endpoints: Vec<&str> = if let Some((a, b)) = target_rev.split_once("...") {
+                        [a, b].into_iter().filter(|s| !s.is_empty()).collect()
+                    } else if let Some((a, b)) = target_rev.split_once("..") {
+                        [a, b].into_iter().filter(|s| !s.is_empty()).collect()
+                    } else {
+                        vec![target_rev.as_str()]
+                    };
+                    if endpoints.is_empty() {
+                        return format!("Error: unsafe or invalid git ref `{target_rev}`.");
+                    }
+                    for ep in endpoints {
+                        let commit_spec = format!("{ep}^{{commit}}");
+                        let mut verify_cmd =
+                            super::workspace::git_snapshot::hardened_git_tokio_command(
+                                &self.workspace_root,
+                            );
+                        verify_cmd
+                            .args(["rev-parse", "--verify", "--quiet", &commit_spec])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null());
+                        super::apply_noninteractive_git_ssh_env(verify_cmd.as_std_mut());
+                        let verified = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            verify_cmd.status(),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .is_some_and(|st| st.success());
+                        if !verified {
+                            return format!(
+                                "Error: `git_read(op=\"show\")` requires a valid commit revision or commit range (`{target_rev}` does not resolve to a commit; raw blob and tree objects are not allowed)."
+                            );
+                        }
+                    }
                     git_args.extend([
                         "show".into(),
                         "--no-ext-diff".into(),
@@ -339,7 +374,7 @@ impl ToolProvider for GitReadProvider {
                         "--stat=10000,10000".into(),
                         "--patch".into(),
                     ]);
-                    git_args.push(rev.unwrap_or_else(|| "HEAD".into()));
+                    git_args.push(target_rev);
                     git_args.push("--".into());
                     git_args.push(rel_path.unwrap_or_else(|| ".".into()));
                 }
@@ -707,7 +742,7 @@ mod tests {
 
         // 2. diff.mnemonicPrefix=true must not bypass hidden_paths filtering.
         let diff_out = provider
-            .run("git_read", r#"{"op":"diff"}"#, rx, None)
+            .run("git_read", r#"{"op":"diff"}"#, rx.clone(), None)
             .await;
         assert!(diff_out.contains("inside_v2"), "{diff_out}");
         assert!(
@@ -732,6 +767,75 @@ mod tests {
             .expect_err("unnormalized path referencing hidden symlink must be blocked");
             assert!(err.contains("hidden path"), "{err}");
         }
+
+        // 4. `show` must reject raw blob/tree OIDs that ignore `-- <path>` and bypass hidden_paths.
+        let blob_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(["rev-parse", "HEAD:sub/config/secret.txt"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let show_blob = provider
+            .run(
+                "git_read",
+                &serde_json::json!({ "op": "show", "rev": blob_oid }).to_string(),
+                rx.clone(),
+                None,
+            )
+            .await;
+        assert!(
+            show_blob.contains("Error:") && !show_blob.contains("topsecret"),
+            "git_read(show) must reject blob OIDs: {show_blob}"
+        );
+
+        let tree_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(["rev-parse", "HEAD^{tree}"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let show_tree = provider
+            .run(
+                "git_read",
+                &serde_json::json!({ "op": "show", "rev": tree_oid }).to_string(),
+                rx.clone(),
+                None,
+            )
+            .await;
+        assert!(
+            show_tree.contains("Error:") && !show_tree.contains("sibling"),
+            "git_read(show) must reject tree OIDs: {show_tree}"
+        );
+
+        // 5. `log` without explicit `path` must stay scoped to the workspace subdirectory.
+        std::fs::write(dir.join("sibling/out.txt"), "sibling_only_commit\n").unwrap();
+        let _ = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(["add", "sibling/out.txt"])
+            .status()
+            .unwrap();
+        let _ = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(["commit", "-m", "SIBLING_ONLY_COMMIT_MSG"])
+            .status()
+            .unwrap();
+        let log_out = provider
+            .run("git_read", r#"{"op":"log"}"#, rx, None)
+            .await;
+        assert!(
+            !log_out.contains("SIBLING_ONLY_COMMIT_MSG"),
+            "git_read(log) must not include commits outside subdirectory workspace: {log_out}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

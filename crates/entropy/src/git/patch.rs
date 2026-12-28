@@ -128,7 +128,7 @@ fn collect_patch_header_paths(
             .map(|r| ("a/", r))
             .or_else(|| line.strip_prefix("+++ ").map(|r| ("b/", r)))
         {
-            let path_part = rest.split('\t').next().unwrap_or(rest).trim();
+            let path_part = rest.split('\t').next().unwrap_or(rest);
             let unescaped = crate::subagent::unescape_git_diff_path(path_part);
             let stripped = unescaped.strip_prefix(prefix).unwrap_or(&unescaped);
             if !stripped.is_empty() && stripped != "/dev/null" {

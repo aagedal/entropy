@@ -224,7 +224,11 @@ fn is_valid_github_slug(s: &str) -> bool {
 }
 
 fn parse_github_owner_repo(raw: &str) -> Option<(&str, &str)> {
-    let trimmed = raw.trim().trim_end_matches(".git").trim_end_matches('/');
+    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = trimmed
+        .strip_suffix(".git")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
     let (owner, repo) = trimmed.split_once('/')?;
     if repo.contains('/') {
         return None;
@@ -4271,6 +4275,19 @@ mod tests {
         assert_eq!(
             SkillImportSource::parse_in("owner/nonexistent-repo-xyz", Some(&ws)),
             Some(SkillImportSource::GitRepo("owner/nonexistent-repo-xyz".into()))
+        );
+        // Trailing slash after `.git` must strip `.git` before normalizing / building tarball URLs.
+        assert_eq!(
+            parse_github_owner_repo("owner/repo.git/"),
+            Some(("owner", "repo"))
+        );
+        assert_eq!(
+            extract_github_https_owner_repo("https://github.com/owner/repo.git/"),
+            Some(("owner", "repo"))
+        );
+        assert_eq!(
+            normalize_and_validate_git_url("github:owner/repo.git/").unwrap(),
+            "https://github.com/owner/repo.git"
         );
         let _ = std::fs::remove_dir_all(&ws);
     }

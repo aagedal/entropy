@@ -1032,6 +1032,7 @@ pub async fn run_worktree_setup_command(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .env_remove("OSC7577_TOKEN")
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
@@ -1043,6 +1044,17 @@ pub async fn run_worktree_setup_command(
     let mut child = crate::tools::spawn_tokio_command(&mut cmd)
         .with_context(|| format!("starting worktree setup command `{trimmed}`"))?;
     let pid = child.id();
+
+    struct ProcessGroupKillGuard(Option<u32>);
+    impl Drop for ProcessGroupKillGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                crate::tools::kill_process_group(Some(pid));
+            }
+        }
+    }
+    let mut pg_guard = ProcessGroupKillGuard(pid);
+
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     const MAX_SETUP_OUTPUT: usize = 128 * 1024;
@@ -1070,25 +1082,64 @@ pub async fn run_worktree_setup_command(
         buf
     }
 
-    let out_task = tokio::spawn(read_bounded_and_drain(stdout_pipe, MAX_SETUP_OUTPUT));
-    let err_task = tokio::spawn(read_bounded_and_drain(stderr_pipe, MAX_SETUP_OUTPUT));
+    struct AbortOnDrop(Option<tokio::task::JoinHandle<Vec<u8>>>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if let Some(h) = self.0.take() {
+                h.abort();
+            }
+        }
+    }
+
+    let mut out_task = AbortOnDrop(Some(tokio::spawn(read_bounded_and_drain(
+        stdout_pipe,
+        MAX_SETUP_OUTPUT,
+    ))));
+    let mut err_task = AbortOnDrop(Some(tokio::spawn(read_bounded_and_drain(
+        stderr_pipe,
+        MAX_SETUP_OUTPUT,
+    ))));
 
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(res) => res.context("waiting for worktree setup command")?,
         Err(_) => {
+            pg_guard.0 = None;
             crate::tools::kill_process_group_async(pid).await;
             let _ = child.kill().await;
             let _ = child.wait().await;
-            out_task.abort();
-            err_task.abort();
+            if let Some(h) = out_task.0.take() {
+                h.abort();
+            }
+            if let Some(h) = err_task.0.take() {
+                h.abort();
+            }
             bail!(
                 "worktree_setup_command timed out after {}s",
                 timeout.as_secs()
             );
         }
     };
-    let stdout = out_task.await.unwrap_or_default();
-    let stderr = err_task.await.unwrap_or_default();
+
+    // Bound post-exit pipe draining so a background grandchild inheriting stdout/stderr cannot
+    // hang setup indefinitely after the direct shell exits.
+    let drain_grace = Duration::from_millis(250);
+    let mut out_handle = out_task.0.take().unwrap();
+    let mut err_handle = err_task.0.take().unwrap();
+    let (stdout, stderr) = match tokio::time::timeout(drain_grace, async {
+        tokio::join!(&mut out_handle, &mut err_handle)
+    })
+    .await
+    {
+        Ok((o, e)) => (o.unwrap_or_default(), e.unwrap_or_default()),
+        Err(_) => {
+            pg_guard.0 = None;
+            crate::tools::kill_process_group_async(pid).await;
+            out_handle.abort();
+            err_handle.abort();
+            (Vec::new(), Vec::new())
+        }
+    };
+    pg_guard.0 = None;
     let mut combined = String::new();
     let out_s = String::from_utf8_lossy(&stdout);
     let err_s = String::from_utf8_lossy(&stderr);
