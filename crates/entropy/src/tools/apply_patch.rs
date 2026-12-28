@@ -26,6 +26,9 @@ pub enum PatchOp {
 pub struct PatchHunk {
     /// Optional anchor header text after `@@` (e.g. `fn foo()`).
     pub header: Option<String>,
+    /// Optional old-file starting line number from unified-diff `@@ -start,count +... @@` headers
+    /// (used to anchor pure-insertion hunks instead of appending to EOF).
+    pub old_start: Option<usize>,
     pub lines: Vec<HunkLine>,
 }
 
@@ -169,6 +172,7 @@ fn parse_structured_patch(text: &str) -> Result<Vec<PatchOp>, String> {
                     if in_hunk && !cur_lines.is_empty() {
                         hunks.push(PatchHunk {
                             header: cur_header.take(),
+                            old_start: None,
                             lines: std::mem::take(&mut cur_lines),
                         });
                     }
@@ -196,6 +200,7 @@ fn parse_structured_patch(text: &str) -> Result<Vec<PatchOp>, String> {
             if in_hunk && !cur_lines.is_empty() {
                 hunks.push(PatchHunk {
                     header: cur_header,
+                    old_start: None,
                     lines: cur_lines,
                 });
             }
@@ -233,16 +238,19 @@ fn strip_diff_prefix(raw: &str) -> String {
         .to_string()
 }
 
-fn parse_unified_hunk_counts(rest: &str) -> Option<(usize, usize)> {
+fn parse_unified_hunk_header(rest: &str) -> Option<(usize, usize, usize)> {
     let header_range = rest.split_once("@@")?.0.trim();
+    let mut old_start = None;
     let mut old_count = None;
     let mut new_count = None;
     for tok in header_range.split_whitespace() {
         if let Some(old_spec) = tok.strip_prefix('-') {
-            let cnt = old_spec
-                .split_once(',')
-                .and_then(|(_, c)| c.parse::<usize>().ok())
-                .unwrap_or(1);
+            let (start_str, cnt_opt) = match old_spec.split_once(',') {
+                Some((s, c)) => (s, Some(c)),
+                None => (old_spec, None),
+            };
+            old_start = start_str.parse::<usize>().ok();
+            let cnt = cnt_opt.and_then(|c| c.parse::<usize>().ok()).unwrap_or(1);
             old_count = Some(cnt);
         } else if let Some(new_spec) = tok.strip_prefix('+') {
             let cnt = new_spec
@@ -252,7 +260,7 @@ fn parse_unified_hunk_counts(rest: &str) -> Option<(usize, usize)> {
             new_count = Some(cnt);
         }
     }
-    Some((old_count?, new_count?))
+    Some((old_start?, old_count?, new_count?))
 }
 
 fn parse_unified_diff(text: &str) -> Result<Vec<PatchOp>, String> {
@@ -280,6 +288,7 @@ fn parse_unified_diff(text: &str) -> Result<Vec<PatchOp>, String> {
         let mut hunks = Vec::new();
         let mut cur_lines: Vec<HunkLine> = Vec::new();
         let mut cur_header: Option<String> = None;
+        let mut cur_old_start: Option<usize> = None;
         let mut in_hunk = false;
         let mut hunk_rem: Option<(usize, usize)> = None;
         while i < lines.len() {
@@ -305,11 +314,18 @@ fn parse_unified_diff(text: &str) -> Result<Vec<PatchOp>, String> {
                 if in_hunk && !cur_lines.is_empty() {
                     hunks.push(PatchHunk {
                         header: cur_header.take(),
+                        old_start: cur_old_start.take(),
                         lines: std::mem::take(&mut cur_lines),
                     });
                 }
                 in_hunk = true;
-                hunk_rem = parse_unified_hunk_counts(rest);
+                if let Some((old_start, o, n)) = parse_unified_hunk_header(rest) {
+                    cur_old_start = Some(old_start);
+                    hunk_rem = Some((o, n));
+                } else {
+                    cur_old_start = None;
+                    hunk_rem = None;
+                }
                 let after = rest
                     .split_once("@@")
                     .map(|(_, trailing)| trailing.trim())
@@ -354,6 +370,7 @@ fn parse_unified_diff(text: &str) -> Result<Vec<PatchOp>, String> {
         if in_hunk && !cur_lines.is_empty() {
             hunks.push(PatchHunk {
                 header: cur_header,
+                old_start: cur_old_start,
                 lines: cur_lines,
             });
         }
@@ -405,6 +422,7 @@ pub fn apply_hunks_to_text(
     };
 
     let mut search_from = 0usize;
+    let mut line_delta: isize = 0;
     for (hidx, hunk) in hunks.iter().enumerate() {
         let old_seq: Vec<&str> = hunk
             .lines
@@ -424,8 +442,13 @@ pub fn apply_hunks_to_text(
             .collect();
 
         if old_seq.is_empty() {
-            // Pure insertion hunk: insert after optional header match or at end of file.
-            let insert_at = if let Some(hdr) = hunk.header.as_deref() {
+            // Pure insertion hunk:
+            // - For unified diffs (`@@ -K,0 +... @@`), `old_start == K` is the exact 0-based
+            //   insertion index in the original file (`0` = BOF, `K` = after 1-based line `K`).
+            // - For structured patches without line numbers, insert after header match or at EOF.
+            let insert_at = if let Some(old_start) = hunk.old_start {
+                (old_start as isize + line_delta).clamp(0, lines.len() as isize) as usize
+            } else if let Some(hdr) = hunk.header.as_deref() {
                 lines[search_from..]
                     .iter()
                     .position(|l| l.contains(hdr))
@@ -436,6 +459,7 @@ pub fn apply_hunks_to_text(
             };
             let new_len = new_seq.len();
             lines.splice(insert_at..insert_at, new_seq);
+            line_delta += new_len as isize;
             search_from = insert_at + new_len;
             continue;
         }
@@ -470,6 +494,7 @@ pub fn apply_hunks_to_text(
 
         let new_len = new_seq.len();
         lines.splice(pos..(pos + old_seq.len()), new_seq);
+        line_delta += new_len as isize - old_seq.len() as isize;
         search_from = pos + new_len;
     }
 
@@ -709,6 +734,29 @@ mod tests {
         match &ops[1] {
             PatchOp::Update { path, hunks, .. } => {
                 assert_eq!(apply_hunks_to_text(path, "old2\nkeep2\n", hunks).unwrap(), "new2\nkeep2\n");
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unified_diff_pure_insertion_hunks_respect_old_start_line_numbers() {
+        // Zero-context unified diff (`git diff -U0`) inserting a header at BOF (`-0,0`)
+        // and another line after line 2 (`-2,0`).
+        let patch = "\
+--- a/f.txt
++++ b/f.txt
+@@ -0,0 +1,1 @@
++HEADER
+@@ -2,0 +4,1 @@
++MIDDLE
+";
+        let ops = parse_patch(patch).unwrap();
+        assert_eq!(ops.len(), 1);
+        match &ops[0] {
+            PatchOp::Update { path, hunks, .. } => {
+                let res = apply_hunks_to_text(path, "a\nb\nc\n", hunks).unwrap();
+                assert_eq!(res, "HEADER\na\nb\nMIDDLE\nc\n");
             }
             other => panic!("expected Update, got {other:?}"),
         }

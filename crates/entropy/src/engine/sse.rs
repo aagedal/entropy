@@ -1166,12 +1166,21 @@ fn apply_openai_tool_call_delta(
                     }
                     None => wire_idx,
                 };
+                let has_incoming_args = match &args {
+                    Some(OpenAiSseToolArgs::Str(s)) => !s.is_empty(),
+                    Some(OpenAiSseToolArgs::Obj(_)) => true,
+                    Some(OpenAiSseToolArgs::Other) | None => false,
+                };
                 let starts_new_unnamed_call = mapped < calls.len()
                     && !calls[mapped].name.is_empty()
                     && incoming_name.is_some_and(|n| {
-                        slot_has_complete_json_args(&calls[mapped])
-                            || (n != calls[mapped].name.as_str()
-                                && !calls[mapped].arguments.is_empty())
+                        let redundant_trailing = !calls[mapped].id.is_empty()
+                            && n == calls[mapped].name.as_str()
+                            && !has_incoming_args;
+                        !redundant_trailing
+                            && (slot_has_complete_json_args(&calls[mapped])
+                                || (n != calls[mapped].name.as_str()
+                                    && !calls[mapped].arguments.is_empty()))
                     });
                 if starts_new_unnamed_call {
                     if calls.len() > 256 {
@@ -1200,11 +1209,20 @@ fn apply_openai_tool_call_delta(
                 }
             } else if !has_new_id && !calls.is_empty() {
                 let last_idx = calls.len() - 1;
+                let has_incoming_args = match &args {
+                    Some(OpenAiSseToolArgs::Str(s)) => !s.is_empty(),
+                    Some(OpenAiSseToolArgs::Obj(_)) => true,
+                    Some(OpenAiSseToolArgs::Other) | None => false,
+                };
                 let starts_new_unnamed_call = !calls[last_idx].name.is_empty()
                     && incoming_name.is_some_and(|n| {
-                        slot_has_complete_json_args(&calls[last_idx])
-                            || (n != calls[last_idx].name.as_str()
-                                && !calls[last_idx].arguments.is_empty())
+                        let redundant_trailing = !calls[last_idx].id.is_empty()
+                            && n == calls[last_idx].name.as_str()
+                            && !has_incoming_args;
+                        !redundant_trailing
+                            && (slot_has_complete_json_args(&calls[last_idx])
+                                || (n != calls[last_idx].name.as_str()
+                                    && !calls[last_idx].arguments.is_empty()))
                     });
                 if starts_new_unnamed_call {
                     if calls.len() > 256 {
@@ -1271,157 +1289,22 @@ fn read_delta_with_state(
     }
     for part in delta["tool_calls"].as_array().into_iter().flatten() {
         let new_id = part["id"].as_str().filter(|s| !s.is_empty());
-        let has_new_id = new_id.is_some();
         let incoming_name = part["function"]["name"]
             .as_str()
             .filter(|s| !s.is_empty());
-        let slot_has_complete_json_args = |slot: &ToolCall| -> bool {
-            let trimmed = slot.arguments.trim();
-            !trimmed.is_empty()
-                && trimmed.starts_with('{')
-                && trimmed.ends_with('}')
-                && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
+        let args = match &part["function"]["arguments"] {
+            Value::String(s) => Some(OpenAiSseToolArgs::Str(std::borrow::Cow::Borrowed(s.as_str()))),
+            Value::Object(_) => Some(OpenAiSseToolArgs::Obj(part["function"]["arguments"].clone())),
+            _ => None,
         };
-        let index = match part["index"].as_u64() {
-            Some(i) if i <= 256 => {
-                let wire_idx = i as usize;
-                // Some OpenAI-compatible gateways (e.g., Gemini OpenAI-compat, Ollama/proxies)
-                // reuse `index: 0` across multiple distinct tool calls. Track `wire_idx -> slot`
-                // so continuation chunks (whether they omit or repeat `id`) land on the right call.
-                if let Some(id) = new_id {
-                    if let Some(existing) = calls.iter().position(|c| c.id == id) {
-                        state.index_to_slot.insert(wire_idx, existing);
-                        existing
-                    } else {
-                        let mapped = state.index_to_slot.get(&wire_idx).copied().unwrap_or(wire_idx);
-                        let claimed_by_other_wire = !state.index_to_slot.contains_key(&wire_idx)
-                            && (state.redirected_slots.contains(&mapped)
-                                || state.index_to_slot.values().any(|&s| s == mapped));
-                        let slot_already_occupied = mapped < calls.len()
-                            && (claimed_by_other_wire
-                                || (!calls[mapped].id.is_empty() && calls[mapped].id != id)
-                                || (calls[mapped].id.is_empty()
-                                    && !calls[mapped].name.is_empty()
-                                    && (incoming_name
-                                        .is_some_and(|n| n != calls[mapped].name.as_str())
-                                        || (incoming_name.is_some()
-                                            && slot_has_complete_json_args(&calls[mapped])))));
-                        if slot_already_occupied {
-                            if calls.len() > 256 {
-                                continue;
-                            }
-                            let new_slot = calls.len();
-                            state.index_to_slot.insert(wire_idx, new_slot);
-                            if new_slot != wire_idx {
-                                state.redirected_slots.insert(new_slot);
-                            }
-                            new_slot
-                        } else {
-                            state.index_to_slot.insert(wire_idx, mapped);
-                            mapped
-                        }
-                    }
-                } else {
-                    let mapped = match state.index_to_slot.get(&wire_idx).copied() {
-                        Some(slot) => slot,
-                        None if wire_idx < calls.len()
-                            && (state.redirected_slots.contains(&wire_idx)
-                                || state.index_to_slot.values().any(|&s| s == wire_idx)) =>
-                        {
-                            // Slot `wire_idx` was already claimed by an earlier redirected wire
-                            // index; allocate a fresh slot so a new unnamed call doesn't collide
-                            // and concatenate tool names.
-                            if calls.len() > 256 {
-                                continue;
-                            }
-                            let new_slot = calls.len();
-                            state.index_to_slot.insert(wire_idx, new_slot);
-                            if new_slot != wire_idx {
-                                state.redirected_slots.insert(new_slot);
-                            }
-                            new_slot
-                        }
-                        None => wire_idx,
-                    };
-                    // Even when a gateway omits `id` entirely and reuses `index: 0`, a chunk
-                    // carrying a new `function.name` after the current slot already has a
-                    // complete JSON arguments object (or a different name with arguments) begins
-                    // a distinct tool call rather than concatenating onto the previous one.
-                    let starts_new_unnamed_call = mapped < calls.len()
-                        && !calls[mapped].name.is_empty()
-                        && incoming_name.is_some_and(|n| {
-                            slot_has_complete_json_args(&calls[mapped])
-                                || (n != calls[mapped].name.as_str()
-                                    && !calls[mapped].arguments.is_empty())
-                        });
-                    if starts_new_unnamed_call {
-                        if calls.len() > 256 {
-                            continue;
-                        }
-                        let new_slot = calls.len();
-                        state.index_to_slot.insert(wire_idx, new_slot);
-                        if new_slot != wire_idx {
-                            state.redirected_slots.insert(new_slot);
-                        }
-                        new_slot
-                    } else {
-                        mapped
-                    }
-                }
-            }
-            Some(_) => continue,
-            None => {
-                if let Some(id) = new_id {
-                    if let Some(existing) = calls.iter().position(|c| c.id == id) {
-                        existing
-                    } else if calls.len() <= 256 {
-                        calls.len()
-                    } else {
-                        continue;
-                    }
-                } else if !has_new_id && !calls.is_empty() {
-                    let last_idx = calls.len() - 1;
-                    let starts_new_unnamed_call = !calls[last_idx].name.is_empty()
-                        && incoming_name.is_some_and(|n| {
-                            slot_has_complete_json_args(&calls[last_idx])
-                                || (n != calls[last_idx].name.as_str()
-                                    && !calls[last_idx].arguments.is_empty())
-                        });
-                    if starts_new_unnamed_call {
-                        if calls.len() > 256 {
-                            continue;
-                        }
-                        calls.len()
-                    } else {
-                        last_idx
-                    }
-                } else if calls.len() <= 256 {
-                    calls.len()
-                } else {
-                    continue;
-                }
-            }
-        };
-        if calls.len() <= index {
-            calls.resize(index + 1, ToolCall::default());
-        }
-        let call = &mut calls[index];
-        if let Some(id) = new_id {
-            call.id = id.to_string();
-        }
-        if let Some(name) = part["function"]["name"].as_str()
-            && !name.is_empty()
-            && (call.name.is_empty() || call.name != name)
-        {
-            call.name.push_str(name);
-        }
-        match &part["function"]["arguments"] {
-            Value::String(arguments) => call.arguments.push_str(arguments),
-            Value::Object(_) if call.arguments.trim().is_empty() => {
-                call.arguments = part["function"]["arguments"].to_string();
-            }
-            _ => {}
-        }
+        apply_openai_tool_call_delta(
+            part["index"].as_u64(),
+            new_id,
+            incoming_name,
+            args,
+            calls,
+            state,
+        );
     }
 }
 
@@ -1641,6 +1524,25 @@ mod tests {
         assert!(!crate::wire::is_valid_json_object(r#"{"path":"unterminated"#));
         let valid_large = format!(r#"{{"path":"big.rs","content":"{}"}}"#, "a".repeat(64 * 1024));
         assert_eq!(crate::wire::repair_tool_arguments(&valid_large), valid_large);
+    }
+
+    #[test]
+    fn openai_sse_trailing_repeated_name_chunk_does_not_spawn_duplicate_call() {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        let mut state = OpenAiStreamState::default();
+
+        // Chunk 1 delivers a complete ID'd tool call with complete JSON arguments `{}`.
+        let ev1 = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"tasks","arguments":"{}"}}]}}]}"#;
+        // Chunk 2 is a redundant trailing proxy chunk omitting `id`, repeating `name`, with empty args.
+        let ev2 = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"tasks","arguments":""}}]}}]}"#;
+        consume_sse_event_with_state(ev1, &mut reply, &mut calls, &mut state).unwrap();
+        consume_sse_event_with_state(ev2, &mut reply, &mut calls, &mut state).unwrap();
+
+        assert_eq!(calls.len(), 1, "must not spawn phantom duplicate call: {calls:?}");
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].name, "tasks");
+        assert_eq!(calls[0].arguments, "{}");
     }
 }
 

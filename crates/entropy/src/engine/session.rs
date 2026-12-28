@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::bail;
 use serde_json::Value;
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
 use crate::tools::{BackgroundProcessManager, FileReadTracker, SwarmBoard};
 use super::{EventSink, HarnessEvent, PendingUserQuestion, ToolCall, UserQuestionItem};
@@ -43,11 +43,16 @@ struct BackgroundSubagentEntry {
     cancel_tx: watch::Sender<bool>,
 }
 
+/// Maximum completed background sub-agent entries retained per chat so `status`-only polling
+/// cannot accumulate unbounded outputs in RAM.
+const MAX_RETAINED_DONE_BG_SUBAGENTS_PER_CHAT: usize = 32;
+
 /// Manages asynchronous background sub-agents spawned via `subagent(background: true)` so a
 /// coordinator can poll `status`, `wait` (`any`/`all`/`<id>`), `steer` mid-flight, or `cancel`.
 #[derive(Default)]
 pub struct BackgroundSubagentManager {
     entries: Mutex<HashMap<String, BackgroundSubagentEntry>>,
+    semaphores: Mutex<HashMap<String, (usize, Arc<Semaphore>)>>,
     notify: Arc<Notify>,
     seq: AtomicU64,
 }
@@ -95,6 +100,30 @@ impl BackgroundSubagentManager {
         (id, steer_rx, cancel_rx)
     }
 
+    /// Returns a per-chat concurrency semaphore sized to `max_concurrency` (rebuilt if the
+    /// configured limit changes).
+    pub(crate) fn concurrency_semaphore(&self, chat_id: &str, max_concurrency: usize) -> Arc<Semaphore> {
+        let limit = max_concurrency.max(1);
+        let mut guard = self.semaphores.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cur_limit, sem)) = guard.get(chat_id)
+            && *cur_limit == limit
+        {
+            return Arc::clone(sem);
+        }
+        let sem = Arc::new(Semaphore::new(limit));
+        guard.insert(chat_id.to_string(), (limit, Arc::clone(&sem)));
+        sem
+    }
+
+    /// Returns the number of currently running background sub-agents for `chat_id`.
+    pub(crate) fn running_count_for_chat(&self, chat_id: &str) -> usize {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .filter(|e| e.chat_id == chat_id && e.status == BackgroundSubagentStatus::Running)
+            .count()
+    }
+
     /// Marks a background sub-agent completed/cancelled and wakes any `wait` calls.
     pub fn finish(&self, chat_id: &str, id: &str, output: String, cancelled: bool) {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -105,6 +134,22 @@ impl BackgroundSubagentManager {
                 BackgroundSubagentStatus::Done
             };
             entry.output = Some(output);
+        }
+        // Evict oldest completed entries for this chat if past the retention cap so unwaited
+        // `status`-only background workers cannot accumulate unbounded outputs in RAM.
+        let mut completed: Vec<(Instant, String)> = guard
+            .iter()
+            .filter(|(_, e)| {
+                e.chat_id == chat_id && e.status != BackgroundSubagentStatus::Running
+            })
+            .map(|(k, e)| (e.started_at, k.clone()))
+            .collect();
+        if completed.len() > MAX_RETAINED_DONE_BG_SUBAGENTS_PER_CHAT {
+            completed.sort_by_key(|(t, _)| *t);
+            let excess = completed.len() - MAX_RETAINED_DONE_BG_SUBAGENTS_PER_CHAT;
+            for (_, key) in completed.into_iter().take(excess) {
+                guard.remove(&key);
+            }
         }
         drop(guard);
         self.notify.notify_waiters();
@@ -265,6 +310,10 @@ impl BackgroundSubagentManager {
             }
         });
         drop(guard);
+        self.semaphores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(chat_id);
         self.notify.notify_waiters();
         count
     }

@@ -113,7 +113,7 @@ pub fn build_responses_request_with_options(
                 }
             }
         }
-        if reasoning_effort != ReasoningEffort::Off {
+        if body.pointer("/reasoning/effort").and_then(Value::as_str) != Some("none") {
             body["include"] = json!(["reasoning.encrypted_content"]);
         }
     }

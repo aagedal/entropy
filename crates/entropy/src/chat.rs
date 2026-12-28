@@ -1152,7 +1152,12 @@ impl ChatStore {
         {
             let gate = chat_write_gate(&main_path);
             let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
-            std::fs::remove_file(&main_path)?;
+            let had_pending_write = gate.next_seq.load(std::sync::atomic::Ordering::Acquire) > 1;
+            match std::fs::remove_file(&main_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && had_pending_write => {}
+                Err(e) => return Err(e.into()),
+            }
             guard.deleted = true;
             guard.archived_override = false;
             guard.unarchived_before_seq = 0;
