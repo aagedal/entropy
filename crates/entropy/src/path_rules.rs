@@ -428,6 +428,47 @@ pub fn path_matches_rule(rel_posix: &str, rule: &str) -> bool {
     glob_match_ci(norm_rule, rel)
 }
 
+/// Returns `true` when `rel_posix` matches an **exact** strict ancestor directory of a
+/// multi-segment `rule` (e.g. `.github` for `.github/workflows/`, `a` or `a/b` for `a/b/c/`,
+/// `packages` or `packages/*` for `packages/*/workflows/`), mirroring macOS Seatbelt's
+/// `file-write-unlink` ancestor protection.
+///
+/// Sibling paths inside the ancestor directory (e.g. `.github/ISSUE_TEMPLATE.md`) return `false`.
+pub fn path_matches_strict_ancestor_of_rule(rel_posix: &str, rule: &str) -> bool {
+    let norm_cow: std::borrow::Cow<'_, str> = if is_already_normalized_rule(rule) {
+        std::borrow::Cow::Borrowed(rule)
+    } else {
+        let Some(norm) = normalize_path_rule(rule) else {
+            return false;
+        };
+        std::borrow::Cow::Owned(norm)
+    };
+    let norm_rule = norm_cow.as_ref();
+    let rel = rel_posix.trim_matches('/');
+    if rel.is_empty() {
+        return false;
+    }
+    let trimmed = norm_rule.trim_matches('/');
+    let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() <= 1 {
+        return false;
+    }
+    let mut prefix = String::new();
+    for seg in &segs[..segs.len() - 1] {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        if *seg == "**" {
+            continue;
+        }
+        if glob_match_ci(&prefix, rel) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Strips `root` from `path` using filesystem-appropriate prefix comparison (case-insensitive on
 /// macOS/Windows, and treating macOS `/private/{tmp,var,etc}` and `/{tmp,var,etc}` as equivalent)
 /// and returns the resulting relative path with POSIX `/` separators.

@@ -1713,11 +1713,13 @@ pub(super) fn acp_effective_toolset(
     caps: WorkspaceCapabilities,
     in_plan: bool,
 ) -> entropy::ToolSet {
-    if in_plan {
-        return entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly);
-    }
     let model = (!connection.model.trim().is_empty()).then_some(connection.model.as_str());
-    let mut ts = config.effective_toolset(connection.profile.as_deref(), model);
+    let base = config.effective_toolset(connection.profile.as_deref(), model);
+    let mut ts = if in_plan {
+        base.for_plan_mode()
+    } else {
+        base
+    };
     if !caps.edits {
         ts.write = false;
         ts.edit = false;

@@ -398,11 +398,24 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     let active_model =
         (!connection.model.trim().is_empty()).then_some(connection.model.as_str());
     let in_plan = !capabilities.edits && !capabilities.bash;
-    let effective_toolset = if in_plan {
-        entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly)
+    let base_toolset = config.effective_toolset(connection.profile.as_deref(), active_model);
+    let mut effective_toolset = if in_plan {
+        base_toolset.for_plan_mode()
     } else {
-        config.effective_toolset(connection.profile.as_deref(), active_model)
+        base_toolset
     };
+    if !capabilities.edits {
+        effective_toolset.write = false;
+        effective_toolset.edit = false;
+        effective_toolset.apply_patch = false;
+    }
+    if !capabilities.bash {
+        effective_toolset.bash = false;
+    }
+    if !capabilities.subagents {
+        effective_toolset.subagent = false;
+        effective_toolset.swarm = false;
+    }
     let minimal_context =
         effective_toolset.is_bash_only() && capabilities.bash && capabilities.edits;
     let sessions = Arc::new(SessionManager::new());

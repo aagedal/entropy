@@ -27,12 +27,13 @@ impl ApprovalRules {
         if self.hidden_paths.is_empty() {
             return false;
         }
-        bash_command_touches_path_rules_depth(&self.hidden_paths, command, cwd, 0)
+        bash_command_touches_path_rules_depth(&self.hidden_paths, command, cwd, 0, false)
     }
 
     /// Returns `true` when `permissions.write_protected_paths` is configured without OS sandbox
     /// enforcement, `command` is not strictly a built-in read-only inspection command/pipeline,
-    /// and `command` (or its `cwd`) references any write-protected path or unquoted shell glob.
+    /// and `command` (or its `cwd`) references any write-protected path, exact strict ancestor
+    /// directory of a multi-segment write-protected rule, or unquoted shell glob.
     pub(super) fn bash_command_mutates_write_protected_path(&self, command: &str, cwd: Option<&str>) -> bool {
         if self.write_protected_paths.is_empty() || self.sandbox_enforces_path_rules {
             return false;
@@ -40,7 +41,7 @@ impl ApprovalRules {
         if is_builtin_readonly_only_command(command) {
             return false;
         }
-        bash_command_touches_path_rules_depth(&self.write_protected_paths, command, cwd, 0)
+        bash_command_touches_path_rules_depth(&self.write_protected_paths, command, cwd, 0, true)
             || bash_command_has_unquoted_glob_depth(command, 0)
     }
 
@@ -91,6 +92,7 @@ impl ApprovalRules {
                         cmd,
                         cwd,
                         0,
+                        true,
                     ) || bash_command_has_unquoted_glob_depth(cmd, 0))
                 {
                     return Some(
@@ -624,6 +626,7 @@ fn bash_command_touches_path_rules_depth(
     command: &str,
     cwd: Option<&str>,
     depth: usize,
+    include_strict_ancestors: bool,
 ) -> bool {
     if depth > 4 {
         return true;
@@ -667,41 +670,62 @@ fn bash_command_touches_path_rules_depth(
         posix == ".." || posix.starts_with("../")
     };
     let is_abs_or_parent = |raw: &str| -> bool { is_abs(raw) || is_parent_rel(raw) };
-    let matches_norm = |rel: &str| -> bool {
+    let matches_norm = |rel: &str, check_ancestors: bool| -> bool {
         !rel.is_empty()
-            && rules
-                .iter()
-                .any(|rule| crate::path_rules::path_matches_rule(rel, rule))
+            && rules.iter().any(|rule| {
+                crate::path_rules::path_matches_rule(rel, rule)
+                    || (check_ancestors
+                        && crate::path_rules::path_matches_strict_ancestor_of_rule(rel, rule))
+            })
     };
-    let matches_norm_or_suffix = |rel: &str, check_suffixes: bool| -> bool {
-        if matches_norm(rel) {
-            return true;
-        }
-        if check_suffixes {
-            let mut rest = rel;
-            while let Some((_, tail)) = rest.split_once('/') {
-                if matches_norm(tail) {
-                    return true;
-                }
-                rest = tail;
+    let matches_norm_or_suffix =
+        |rel: &str, check_suffixes: bool, check_ancestors: bool| -> bool {
+            if matches_norm(rel, check_ancestors) {
+                return true;
             }
-        }
-        false
-    };
-    let matches_hidden = |candidate: &str, base_dir: Option<&str>, base_abs_or_parent: bool| -> bool {
+            if check_suffixes {
+                let mut rest = rel;
+                while let Some((_, tail)) = rest.split_once('/') {
+                    if matches_norm(tail, check_ancestors) {
+                        return true;
+                    }
+                    rest = tail;
+                }
+            }
+            false
+        };
+    let matches_hidden = |candidate: &str,
+                          base_dir: Option<&str>,
+                          base_abs_or_parent: bool,
+                          check_ancestors: bool|
+     -> bool {
+        let cleaned = candidate
+            .trim()
+            .trim_matches(['"', '\'', '`', '(', ')', '{', '}', ',', ';']);
         let cand_abs = is_abs(candidate);
         let cand_abs_or_parent = cand_abs || is_parent_rel(candidate);
         let rel = normalize_candidate(candidate);
-        if matches_norm_or_suffix(&rel, cand_abs_or_parent) {
+        if matches_norm_or_suffix(&rel, cand_abs_or_parent, check_ancestors) {
             return true;
         }
         if let Some(dir) = base_dir
             && !dir.is_empty()
-            && !rel.is_empty()
             && !cand_abs
         {
-            let joined = normalize_candidate(&format!("{dir}/{rel}"));
-            if matches_norm_or_suffix(&joined, base_abs_or_parent || is_parent_rel(&joined)) {
+            if !rel.is_empty() {
+                let joined = normalize_candidate(&format!("{dir}/{rel}"));
+                if matches_norm_or_suffix(
+                    &joined,
+                    base_abs_or_parent || is_parent_rel(&joined),
+                    check_ancestors,
+                ) {
+                    return true;
+                }
+            } else if !cleaned.is_empty()
+                && matches_norm_or_suffix(dir, base_abs_or_parent, check_ancestors)
+            {
+                // Candidate normalized to `.` (e.g. `.`, `./`, `sub/..`), resolving to `base_dir`
+                // itself (e.g. `cd .github && chmod 000 .` or `env -C .github rm -rf .`).
                 return true;
             }
         }
@@ -713,7 +737,7 @@ fn bash_command_touches_path_rules_depth(
     let mut prev_cwd: Option<(Option<String>, bool)> = None;
     let mut cwd_stack: Vec<(Option<String>, bool)> = Vec::new();
     if let Some(dir) = effective_cwd.as_deref()
-        && matches_norm_or_suffix(dir, effective_cwd_abs_or_parent)
+        && matches_norm_or_suffix(dir, effective_cwd_abs_or_parent, false)
     {
         return true;
     }
@@ -729,8 +753,13 @@ fn bash_command_touches_path_rules_depth(
     }
     let pipe_slices: Vec<&[String]> = pipe_tokens.iter().map(Vec::as_slice).collect();
     for piped in extract_piped_echo_printf_commands(command, &pipe_slices) {
-        if bash_command_touches_path_rules_depth(rules, &piped, effective_cwd.as_deref(), depth + 1)
-        {
+        if bash_command_touches_path_rules_depth(
+            rules,
+            &piped,
+            effective_cwd.as_deref(),
+            depth + 1,
+            include_strict_ancestors,
+        ) {
             return true;
         }
     }
@@ -765,7 +794,7 @@ fn bash_command_touches_path_rules_depth(
                             };
                             let c_abs_or_parent =
                                 c_abs || seg_cwd_abs_or_parent || is_parent_rel(&c_dir);
-                            if matches_norm_or_suffix(&c_dir, c_abs_or_parent) {
+                            if matches_norm_or_suffix(&c_dir, c_abs_or_parent, false) {
                                 return true;
                             }
                         }
@@ -782,7 +811,7 @@ fn bash_command_touches_path_rules_depth(
             };
             let next_abs_or_parent =
                 target_abs || seg_cwd_abs_or_parent || is_parent_rel(&next_dir);
-            if matches_norm_or_suffix(&next_dir, next_abs_or_parent) {
+            if matches_norm_or_suffix(&next_dir, next_abs_or_parent, false) {
                 return true;
             }
             seg_cwd_abs_or_parent = !next_dir.is_empty() && next_abs_or_parent;
@@ -791,9 +820,11 @@ fn bash_command_touches_path_rules_depth(
         // Track `cd <dir>`, `pushd <dir>`, and `popd` across chained segments (e.g.
         // `cd config && rg . secrets.json`, `pushd config && cat secrets.json`,
         // `cd -- -secrets && cat key`).
+        let mut is_dir_change = false;
         if let Some(first) = orig_tokens.first() {
             let first_base = normalize_cmd_basename(first);
             if first_base == "cd" || first_base == "pushd" {
+                is_dir_change = true;
                 if let Some(target) = extract_cd_or_pushd_target(orig_tokens) {
                     if target.contains('{') && target.contains('}') {
                         match expand_brace_candidates(target, 64, 4) {
@@ -809,7 +840,7 @@ fn bash_command_touches_path_rules_depth(
                                     };
                                     let c_abs_or_parent =
                                         c_abs || seg_cwd_abs_or_parent || is_parent_rel(&c_dir);
-                                    if matches_norm_or_suffix(&c_dir, c_abs_or_parent) {
+                                    if matches_norm_or_suffix(&c_dir, c_abs_or_parent, false) {
                                         return true;
                                     }
                                 }
@@ -831,7 +862,7 @@ fn bash_command_touches_path_rules_depth(
                     };
                     let next_abs_or_parent =
                         target_abs || seg_cwd_abs_or_parent || is_parent_rel(&next_dir);
-                    if matches_norm_or_suffix(&next_dir, next_abs_or_parent) {
+                    if matches_norm_or_suffix(&next_dir, next_abs_or_parent, false) {
                         return true;
                     }
                     if first_base == "pushd" {
@@ -853,36 +884,50 @@ fn bash_command_touches_path_rules_depth(
                     seg_cwd = effective_cwd.clone();
                     seg_cwd_abs_or_parent = effective_cwd_abs_or_parent;
                 }
-            } else if first_base == "popd"
-                && let Some((prev, prev_abs)) = cwd_stack.pop()
-            {
-                effective_cwd = prev;
-                effective_cwd_abs_or_parent = prev_abs;
-                seg_cwd = effective_cwd.clone();
-                seg_cwd_abs_or_parent = effective_cwd_abs_or_parent;
+            } else if first_base == "popd" {
+                is_dir_change = true;
+                if let Some((prev, prev_abs)) = cwd_stack.pop() {
+                    effective_cwd = prev;
+                    effective_cwd_abs_or_parent = prev_abs;
+                    seg_cwd = effective_cwd.clone();
+                    seg_cwd_abs_or_parent = effective_cwd_abs_or_parent;
+                }
             }
         }
         let herestring_tokens: Vec<String> = herestrings
             .iter()
             .flat_map(|h| shell_split_unquote(h))
             .collect();
-        for tok in tokens
+        for (tok, check_ancestors) in tokens[..stripped_start]
             .iter()
-            .chain(redir_targets.iter())
-            .chain(herestring_tokens.iter())
+            .map(|t| (t, false))
+            .chain(
+                orig_tokens
+                    .iter()
+                    .map(|t| (t, include_strict_ancestors && !is_dir_change)),
+            )
+            .chain(
+                redir_targets
+                    .iter()
+                    .map(|t| (t, include_strict_ancestors)),
+            )
+            .chain(
+                herestring_tokens
+                    .iter()
+                    .map(|t| (t, include_strict_ancestors)),
+            )
         {
             let check_with_braces = |cand: &str, base_dir: Option<&str>| -> bool {
-                if matches_hidden(cand, base_dir, seg_cwd_abs_or_parent) {
+                if matches_hidden(cand, base_dir, seg_cwd_abs_or_parent, check_ancestors) {
                     return true;
                 }
                 if cand.contains('{') && cand.contains('}') {
                     match expand_brace_candidates(cand, 64, 4) {
                         None => return true,
                         Some(expanded) => {
-                            if expanded
-                                .iter()
-                                .any(|c| matches_hidden(c, base_dir, seg_cwd_abs_or_parent))
-                            {
+                            if expanded.iter().any(|c| {
+                                matches_hidden(c, base_dir, seg_cwd_abs_or_parent, check_ancestors)
+                            }) {
                                 return true;
                             }
                         }
@@ -957,23 +1002,24 @@ fn bash_command_touches_path_rules_depth(
             }
         }
         let mut nested = extract_embedded_shell_commands(orig_tokens, &herestrings);
-            if let Some(idx) = xargs_command_start(orig_tokens) {
-                nested.push(reconstruct_shell_command(&orig_tokens[idx..]));
-            }
-            nested.extend(find_exec_commands(orig_tokens, lower_slice));
-            for embedded in nested {
-                if bash_command_touches_path_rules_depth(
-                    rules,
-                    &embedded,
-                    seg_cwd.as_deref(),
-                    depth + 1,
-                ) {
-                    return true;
-                }
+        if let Some(idx) = xargs_command_start(orig_tokens) {
+            nested.push(reconstruct_shell_command(&orig_tokens[idx..]));
+        }
+        nested.extend(find_exec_commands(orig_tokens, lower_slice));
+        for embedded in nested {
+            if bash_command_touches_path_rules_depth(
+                rules,
+                &embedded,
+                seg_cwd.as_deref(),
+                depth + 1,
+                include_strict_ancestors,
+            ) {
+                return true;
             }
         }
-        false
     }
+    false
+}
 
 impl ApprovalRules {
 

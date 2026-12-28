@@ -496,24 +496,35 @@ impl CodexClientProcess {
         let approval_policy = codex_approval_policy(req.approvals);
 
         if let Some(tid) = self.active_thread_id.clone() {
-            if self.applied_sandbox == Some(sandbox) {
+            if chat
+                .external_session
+                .as_ref()
+                .is_some_and(|s| s.kind == ExternalHarnessKind::Codex && s.session_id == tid)
+            {
+                if self.applied_sandbox == Some(sandbox) {
+                    return Ok(tid);
+                }
+                // Sandbox or plan-mode policy changed on a warm thread: re-apply via `thread/resume`
+                // so switching into `/plan` (read-only) or `/sandbox workspace` takes effect.
+                let mut params = json!({
+                    "threadId": tid,
+                    "cwd": cwd,
+                    "approvalPolicy": approval_policy,
+                    "sandbox": sandbox,
+                });
+                if let Some(m) = model {
+                    params["model"] = Value::String(m.to_string());
+                }
+                self.call_simple_cancellable("thread/resume", params, Some(stopped))
+                    .await?;
+                self.applied_sandbox = Some(sandbox);
                 return Ok(tid);
             }
-            // Sandbox or plan-mode policy changed on a warm thread: re-apply via `thread/resume`
-            // so switching into `/plan` (read-only) or `/sandbox workspace` takes effect.
-            let mut params = json!({
-                "threadId": tid,
-                "cwd": cwd,
-                "approvalPolicy": approval_policy,
-                "sandbox": sandbox,
-            });
-            if let Some(m) = model {
-                params["model"] = Value::String(m.to_string());
-            }
-            self.call_simple_cancellable("thread/resume", params, Some(stopped))
-                .await?;
-            self.applied_sandbox = Some(sandbox);
-            return Ok(tid);
+            // Close the race between async `/clear` or in-place rewind invalidation and a new
+            // turn starting on a still-warm process: drop cached thread state so we resume the
+            // chat's current thread (if any) or start a fresh `thread/start`.
+            self.active_thread_id = None;
+            self.applied_sandbox = None;
         }
 
         if let Some(saved) = chat

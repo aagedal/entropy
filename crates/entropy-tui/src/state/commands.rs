@@ -1834,7 +1834,8 @@ impl AppState {
                             let target = Some(first);
                             let api_key = parts.next();
                             let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key)
-                                .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
+                                .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs)
+                                .with_workspace_root(self.workspace_root.clone());
                             self.connection.connecting = true;
                             self.pin_after_connect = false;
                             self.persist_after_connect = true;
@@ -2773,7 +2774,8 @@ impl AppState {
                 let target = parts.next();
                 let api_key = parts.next();
                 let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key)
-                    .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
+                    .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs)
+                    .with_workspace_root(self.workspace_root.clone());
                 self.connection.connecting = true;
                 self.pin_after_connect = false;
                 self.persist_after_connect = true;
@@ -3877,7 +3879,8 @@ impl AppState {
             &self.config,
             &super::ProviderTarget::Profile(name.clone()),
         )
-        .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
+        .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs)
+        .with_workspace_root(self.workspace_root.clone());
         self.connection.connecting = true;
         self.pin_after_connect = false;
         self.persist_after_connect = true;

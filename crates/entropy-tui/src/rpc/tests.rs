@@ -1289,6 +1289,7 @@ async fn rpc_mcp_read_resource_and_get_prompt_respect_runtime_mode_and_sandbox()
     let (internal_tx, _internal_rx) = mpsc::unbounded_channel();
     sync_rpc_mcp_manager(
         &unit_cfg,
+        false,
         &mut active_cfgs,
         &mut mgr_opt,
         &mut pending_opt,
@@ -1563,4 +1564,53 @@ async fn rpc_quit_cancels_inflight_side_chat_without_stalling() {
 
     accept_task.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rpc_effective_toolset_intersects_plan_mode_with_base_except_minimal() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-rpc-plan-ts-{}",
+        std::process::id()
+    ));
+    let store = ChatStore::at(dir.join("chats"));
+    let conn = Connection::pending(&crate::connect::ConnectionSpec::default());
+    let mut cfg = RpcConfig {
+        workspace_root: dir,
+        store,
+        connection: conn,
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Commands,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: false,
+            bash: false,
+            subagents: true,
+        },
+        start_in_plan_mode: true,
+        initial_chat: Chat::new("p"),
+        max_steps: 4,
+        include_deltas: false,
+        workspace_trusted: false,
+    };
+
+    // ChatOnly stays 0 tools in Plan mode.
+    cfg.config.toolset = entropy::ToolSet::from_preset(entropy::ToolPreset::ChatOnly).to_config();
+    assert!(rpc_effective_toolset(&cfg, true).is_empty());
+
+    // `--tools read` stays `read`-only in Plan mode.
+    cfg.config.toolset = entropy::ToolSet::parse_cli_spec("read", entropy::ToolSet::default())
+        .unwrap()
+        .to_config();
+    let read_only = rpc_effective_toolset(&cfg, true);
+    assert!(read_only.read);
+    assert_eq!(read_only.enabled_count(), 1);
+
+    // Minimal falls back to ReadOnly in Plan mode (respecting subagents capability).
+    cfg.config.toolset = entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal).to_config();
+    assert_eq!(
+        rpc_effective_toolset(&cfg, true),
+        entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly)
+    );
+    cfg.capabilities.subagents = false;
+    assert!(!rpc_effective_toolset(&cfg, true).subagent);
 }

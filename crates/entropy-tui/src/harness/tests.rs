@@ -1504,3 +1504,260 @@ async fn bounded_line_reader_cancel_safe_during_oversized_drain_and_exact_limit(
     assert_eq!(next, "next-valid");
     writer_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn warm_acp_process_creates_fresh_session_when_chat_external_session_is_cleared() {
+    let script = r#"
+import json, os, sys
+
+pid = os.getpid()
+session_counter = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0", "id": mid,
+            "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+        }), flush=True)
+    elif method == "session/new":
+        session_counter += 1
+        print(json.dumps({
+            "jsonrpc": "2.0", "id": mid,
+            "result": {"sessionId": f"acp-sess-{session_counter}"}
+        }), flush=True)
+    elif method in ("session/set_model", "session/set_mode"):
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
+    elif method == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        print(json.dumps({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": sid, "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"reply:{pid}:{sid}"}
+            }}
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0", "id": mid,
+            "result": {"stopReason": "end_turn"}
+        }), flush=True)
+"#;
+
+    let dir = temp_dir("acp-clear-race");
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("proj");
+    let sessions = Arc::new(SessionManager::new());
+    let sink = Arc::new(RecordingSink::default());
+    let runtime = ExternalHarnessRuntime::new();
+
+    let make_req = |prompt: &str| ExternalTurnRequest {
+        spec: ExternalHarnessSpec {
+            kind: ExternalHarnessKind::Acp,
+            command: python_bin(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: BTreeMap::new(),
+        },
+        provider_id: Some("mock-acp".into()),
+        workspace_root: dir.clone(),
+        prompt: prompt.into(),
+        model: Some("model-a".into()),
+        reasoning_effort: ReasoningEffort::Auto,
+        reasoning_summary: ReasoningSummary::Auto,
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        plan_mode: false,
+        store: store.clone(),
+    };
+
+    // Turn 1 starts session 1 on a warm ACP process.
+    let (_s1, stop_rx1) = watch::channel(false);
+    let (_st1, steer_rx1) = mpsc::unbounded_channel();
+    let (_f1, fu_rx1) = mpsc::unbounded_channel();
+    runtime
+        .run_turn(&sessions, sink.clone(), make_req("one"), &mut chat, stop_rx1, steer_rx1, fu_rx1)
+        .await
+        .expect("ACP turn 1 should succeed");
+    assert_eq!(
+        chat.external_session.as_ref().map(|s| s.session_id.as_str()),
+        Some("acp-sess-1")
+    );
+
+    // Turn 2 with unchanged `chat.external_session` must reuse the warm session (`acp-sess-1`).
+    let (_s2, stop_rx2) = watch::channel(false);
+    let (_st2, steer_rx2) = mpsc::unbounded_channel();
+    let (_f2, fu_rx2) = mpsc::unbounded_channel();
+    runtime
+        .run_turn(&sessions, sink.clone(), make_req("two"), &mut chat, stop_rx2, steer_rx2, fu_rx2)
+        .await
+        .expect("ACP turn 2 should succeed");
+    assert_eq!(
+        chat.external_session.as_ref().map(|s| s.session_id.as_str()),
+        Some("acp-sess-1")
+    );
+
+    // Simulate `/clear` or in-place rewind clearing `chat.external_session` WITHOUT awaiting
+    // `runtime.invalidate_chat(...)`: turn 3 must call `session/new` instead of reusing `acp-sess-1`.
+    chat.external_session = None;
+    let (_s3, stop_rx3) = watch::channel(false);
+    let (_st3, steer_rx3) = mpsc::unbounded_channel();
+    let (_f3, fu_rx3) = mpsc::unbounded_channel();
+    runtime
+        .run_turn(&sessions, sink.clone(), make_req("three"), &mut chat, stop_rx3, steer_rx3, fu_rx3)
+        .await
+        .expect("ACP turn 3 after clear should succeed");
+    assert_eq!(
+        chat.external_session.as_ref().map(|s| s.session_id.as_str()),
+        Some("acp-sess-2")
+    );
+    let replies: Vec<&str> = chat
+        .messages
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(replies.len(), 3, "expected 3 assistant replies: {replies:?}");
+    let pid1 = replies[0].split(':').nth(1).unwrap();
+    assert_eq!(replies[0], format!("reply:{pid1}:acp-sess-1"));
+    assert_eq!(replies[1], format!("reply:{pid1}:acp-sess-1"));
+    assert_eq!(
+        replies[2],
+        format!("reply:{pid1}:acp-sess-2"),
+        "expected turn 3 to stay on the same warm ACP process while creating fresh acp-sess-2"
+    );
+
+    runtime.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn warm_codex_process_creates_fresh_thread_when_chat_external_session_is_cleared() {
+    let script = r#"
+import json, os, sys
+
+pid = os.getpid()
+thread_counter = 0
+turn_counter = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"userAgent": "codex-mock"}}), flush=True)
+    elif method == "initialized":
+        continue
+    elif method == "mcpServerStatus/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"data": []}}), flush=True)
+    elif method == "thread/start":
+        thread_counter += 1
+        print(json.dumps({
+            "jsonrpc": "2.0", "id": mid,
+            "result": {"thread": {"id": f"codex-thr-{thread_counter}"}}
+        }), flush=True)
+    elif method == "turn/start":
+        turn_counter += 1
+        tid = msg["params"]["threadId"]
+        turn_id = f"turn-{turn_counter}"
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": turn_id}}}), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0", "method": "item/completed",
+            "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 1, "item": {
+                "type": "agentMessage", "id": f"m-{turn_counter}", "text": f"reply:{pid}:{tid}"
+            }}
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0", "method": "turn/completed",
+            "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}
+        }), flush=True)
+"#;
+
+    let dir = temp_dir("codex-clear-race");
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("proj");
+    let sessions = Arc::new(SessionManager::new());
+    let sink = Arc::new(RecordingSink::default());
+    let runtime = ExternalHarnessRuntime::new();
+
+    let make_req = |prompt: &str| ExternalTurnRequest {
+        spec: ExternalHarnessSpec {
+            kind: ExternalHarnessKind::Codex,
+            command: python_bin(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: BTreeMap::new(),
+        },
+        provider_id: Some("codex".into()),
+        workspace_root: dir.clone(),
+        prompt: prompt.into(),
+        model: Some("gpt-5.3-codex".into()),
+        reasoning_effort: ReasoningEffort::Auto,
+        reasoning_summary: ReasoningSummary::Auto,
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Workspace,
+        plan_mode: false,
+        store: store.clone(),
+    };
+
+    // Turn 1 starts thread 1 on a warm Codex process.
+    let (_s1, stop_rx1) = watch::channel(false);
+    let (_st1, steer_rx1) = mpsc::unbounded_channel();
+    let (_f1, fu_rx1) = mpsc::unbounded_channel();
+    runtime
+        .run_turn(&sessions, sink.clone(), make_req("one"), &mut chat, stop_rx1, steer_rx1, fu_rx1)
+        .await
+        .expect("Codex turn 1 should succeed");
+    assert_eq!(
+        chat.external_session.as_ref().map(|s| s.session_id.as_str()),
+        Some("codex-thr-1")
+    );
+
+    // Turn 2 with unchanged `chat.external_session` reuses warm `codex-thr-1`.
+    let (_s2, stop_rx2) = watch::channel(false);
+    let (_st2, steer_rx2) = mpsc::unbounded_channel();
+    let (_f2, fu_rx2) = mpsc::unbounded_channel();
+    runtime
+        .run_turn(&sessions, sink.clone(), make_req("two"), &mut chat, stop_rx2, steer_rx2, fu_rx2)
+        .await
+        .expect("Codex turn 2 should succeed");
+    assert_eq!(
+        chat.external_session.as_ref().map(|s| s.session_id.as_str()),
+        Some("codex-thr-1")
+    );
+
+    // Clear `chat.external_session` without awaiting `invalidate_chat`: turn 3 must start a fresh thread.
+    chat.external_session = None;
+    let (_s3, stop_rx3) = watch::channel(false);
+    let (_st3, steer_rx3) = mpsc::unbounded_channel();
+    let (_f3, fu_rx3) = mpsc::unbounded_channel();
+    runtime
+        .run_turn(&sessions, sink.clone(), make_req("three"), &mut chat, stop_rx3, steer_rx3, fu_rx3)
+        .await
+        .expect("Codex turn 3 after clear should succeed");
+    assert_eq!(
+        chat.external_session.as_ref().map(|s| s.session_id.as_str()),
+        Some("codex-thr-2")
+    );
+    let replies: Vec<&str> = chat
+        .messages
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(replies.len(), 3, "expected 3 assistant replies: {replies:?}");
+    let pid1 = replies[0].split(':').nth(1).unwrap();
+    assert_eq!(replies[0], format!("reply:{pid1}:codex-thr-1"));
+    assert_eq!(replies[1], format!("reply:{pid1}:codex-thr-1"));
+    assert_eq!(
+        replies[2],
+        format!("reply:{pid1}:codex-thr-2"),
+        "expected turn 3 to stay on the same warm Codex process while creating fresh codex-thr-2"
+    );
+
+    runtime.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
