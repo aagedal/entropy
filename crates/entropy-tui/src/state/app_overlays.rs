@@ -1538,7 +1538,7 @@ impl AppState {
     /// Removes a configured MCP server from the active session and (when not in test) from
     /// global `~/.config/entropy/config.toml`.
     pub fn remove_mcp_server(&mut self, name: &str) -> Result<(), String> {
-        if self.config.mcp.remove(name).is_none() {
+        if !self.config.mcp.contains_key(name) {
             return Err(format!("MCP server `{name}` is not in config."));
         }
         if !cfg!(test)
@@ -1548,6 +1548,7 @@ impl AppState {
                 global.mcp.remove(name);
             })?;
         }
+        self.config.mcp.remove(name);
         self.push_notice(format!("Removed MCP server `{name}`. Reconnecting…"), false);
         self.set_toast(format!("Removed MCP `{name}`"));
         Ok(())
@@ -1805,12 +1806,6 @@ impl AppState {
     /// Saves `ts` as the default `[toolset]` in global `~/.config/entropy/config.toml`.
     pub fn save_toolset_global(&mut self, ts: entropy::ToolSet) -> Result<(), String> {
         let cfg_ts = ts.to_config();
-        self.config.toolset = cfg_ts.clone();
-        if ts.is_bash_only() {
-            self.config.minimal_context = Some(true);
-        } else if self.config.minimal_context == Some(true) {
-            self.config.minimal_context = None;
-        }
         if !cfg!(test)
             && let Some(path) = EntropyConfig::global_path()
         {
@@ -1823,6 +1818,12 @@ impl AppState {
                 }
             })?;
         }
+        self.config.toolset = cfg_ts;
+        if ts.is_bash_only() {
+            self.config.minimal_context = Some(true);
+        } else if self.config.minimal_context == Some(true) {
+            self.config.minimal_context = None;
+        }
         Ok(())
     }
 
@@ -1833,17 +1834,6 @@ impl AppState {
             return Err("No active model selected.".into());
         }
         let cfg_ts = ts.to_config();
-        let stale: Vec<String> = self
-            .config
-            .model_tools
-            .keys()
-            .filter(|k| k.trim().eq_ignore_ascii_case(&key))
-            .cloned()
-            .collect();
-        for k in stale {
-            self.config.model_tools.remove(&k);
-        }
-        self.config.model_tools.insert(key.clone(), cfg_ts.clone());
         if !cfg!(test)
             && let Some(path) = EntropyConfig::global_path()
         {
@@ -1860,6 +1850,17 @@ impl AppState {
                 global.model_tools.insert(key.clone(), cfg_ts.clone());
             })?;
         }
+        let stale: Vec<String> = self
+            .config
+            .model_tools
+            .keys()
+            .filter(|k| k.trim().eq_ignore_ascii_case(&key))
+            .cloned()
+            .collect();
+        for k in stale {
+            self.config.model_tools.remove(&k);
+        }
+        self.config.model_tools.insert(key.clone(), cfg_ts);
         Ok(key)
     }
 
@@ -1903,6 +1904,82 @@ impl AppState {
     /// Synchronizes `toolset` and `minimal_context` (plus approval policy) when the active profile
     /// or model changes.
     pub(crate) fn sync_minimal_context_for_active_profile(&mut self) {
+        self.sync_minimal_context_for_active_profile_inner(true);
+    }
+
+    /// Like [`Self::sync_minimal_context_for_active_profile`] without pushing transcript notices,
+    /// used when switching foreground/background threads so profile-specific toolset and approval
+    /// policies stay isolated without spamming notices on every tab switch.
+    pub(crate) fn sync_minimal_context_for_active_profile_quiet(&mut self) {
+        self.sync_minimal_context_for_active_profile_inner(false);
+    }
+
+    /// Resolves `(toolset, minimal_context, approvals)` for launching a background thread turn
+    /// against `conn` so a foreground thread's profile-scoped Minimal mode (`ApprovalPolicy::Never`)
+    /// or custom `[model_tools]` never leaks into a sibling background thread.
+    pub(crate) fn resolved_turn_policy_for_connection(
+        &self,
+        conn: &crate::Connection,
+    ) -> (entropy::ToolSet, bool, ApprovalPolicy) {
+        let base_approvals = if self.minimal_context {
+            self.saved_approvals_before_minimal.unwrap_or(self.approvals)
+        } else {
+            self.approvals
+        };
+        if self.plan_mode {
+            return (
+                entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly),
+                false,
+                base_approvals,
+            );
+        }
+        if self.cli_overrides.minimal_context {
+            return (
+                entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal),
+                true,
+                self.approvals,
+            );
+        }
+        if let Some(ts) = self.cli_overrides.toolset {
+            let min = ts.is_bash_only();
+            let pol = if min && self.cli_overrides.approvals.is_none() {
+                ApprovalPolicy::Never
+            } else {
+                base_approvals
+            };
+            return (ts, min, pol);
+        }
+        if !self.capabilities.bash || !self.capabilities.edits {
+            return (self.effective_toolset(), false, base_approvals);
+        }
+        let active_model = (!conn.model.trim().is_empty()).then_some(conn.model.as_str());
+        let model_explicit = active_model
+            .and_then(|m| self.config.lookup_model_toolset(m))
+            .is_some_and(|t| !t.is_empty());
+        let profile_explicit = conn
+            .profile
+            .as_deref()
+            .and_then(|name| self.config.profiles.get(name))
+            .is_some_and(|p| p.minimal_context.is_some() || !p.toolset.is_empty());
+        if (self.minimal_context_user_override.is_some() || self.toolset_user_override)
+            && !profile_explicit
+            && !model_explicit
+        {
+            return (self.effective_toolset(), self.minimal_context, self.approvals);
+        }
+        let resolved = self
+            .config
+            .effective_toolset(conn.profile.as_deref(), active_model);
+        let min = resolved.is_bash_only();
+        let pol = if min && self.cli_overrides.approvals.is_none() {
+            ApprovalPolicy::Never
+        } else {
+            base_approvals
+        };
+        (resolved, min, pol)
+    }
+
+    fn sync_minimal_context_for_active_profile_inner(&mut self, emit_notice: bool) {
         if self.cli_overrides.minimal_context || self.cli_overrides.toolset.is_some() || self.plan_mode {
             return;
         }
@@ -1948,18 +2025,20 @@ impl AppState {
             if self.cli_overrides.approvals.is_none() {
                 self.approvals = ApprovalPolicy::Never;
             }
-            let approvals_note = match self.effective_approvals() {
-                ApprovalPolicy::Never => "approvals OFF",
-                ApprovalPolicy::Commands => "approvals: commands",
-                ApprovalPolicy::Everything => "approvals: everything",
-            };
-            self.push_notice(
-                format!(
-                    "Minimal context mode ON via {source_label} (bash-only, {approvals_note}; catastrophic commands & non-/tmp `rm -rf` remain guarded). Use `/minimal off` or `/tools` to restore full tools."
-                ),
-                true,
-            );
-            self.set_warn_toast("Minimal context ON (bash-only)");
+            if emit_notice {
+                let approvals_note = match self.effective_approvals() {
+                    ApprovalPolicy::Never => "approvals OFF",
+                    ApprovalPolicy::Commands => "approvals: commands",
+                    ApprovalPolicy::Everything => "approvals: everything",
+                };
+                self.push_notice(
+                    format!(
+                        "Minimal context mode ON via {source_label} (bash-only, {approvals_note}; catastrophic commands & non-/tmp `rm -rf` remain guarded). Use `/minimal off` or `/tools` to restore full tools."
+                    ),
+                    true,
+                );
+                self.set_warn_toast("Minimal context ON (bash-only)");
+            }
         } else if !target && self.minimal_context {
             self.minimal_context = false;
             if self.cli_overrides.approvals.is_none()
@@ -1970,20 +2049,22 @@ impl AppState {
                     self.sessions.set_auto_allow_session(false);
                 }
             }
-            let policy_label = match self.effective_approvals() {
-                ApprovalPolicy::Commands => "commands",
-                ApprovalPolicy::Everything => "everything",
-                ApprovalPolicy::Never => "never",
-            };
-            self.push_notice(
-                format!(
-                    "Minimal context mode OFF via {source_label} — restored {} toolset and approvals (`{policy_label}`).",
-                    resolved.preset_label()
-                ),
-                false,
-            );
-            self.set_toast(format!("Tools: {}", resolved.preset_label()));
-        } else if resolved != prev_toolset && (model_explicit || profile_explicit) {
+            if emit_notice {
+                let policy_label = match self.effective_approvals() {
+                    ApprovalPolicy::Commands => "commands",
+                    ApprovalPolicy::Everything => "everything",
+                    ApprovalPolicy::Never => "never",
+                };
+                self.push_notice(
+                    format!(
+                        "Minimal context mode OFF via {source_label} — restored {} toolset and approvals (`{policy_label}`).",
+                        resolved.preset_label()
+                    ),
+                    false,
+                );
+                self.set_toast(format!("Tools: {}", resolved.preset_label()));
+            }
+        } else if emit_notice && resolved != prev_toolset && (model_explicit || profile_explicit) {
             self.push_notice(
                 format!(
                     "Loaded {} toolset via {source_label} ({} tools).",
@@ -2117,15 +2198,23 @@ impl AppState {
     /// Persists the active connection's provider/profile/endpoint/model choice to `path`
     /// without touching unrelated global settings and refusing to clobber malformed TOML or
     /// write a project-only profile reference into global config.
+    #[cfg(test)]
     pub fn persist_provider_settings_to(&self, path: &Path) -> Result<(), String> {
+        Self::persist_provider_settings_for_to(&self.connection, path)
+    }
+
+    fn persist_provider_settings_for_to(
+        conn: &crate::Connection,
+        path: &Path,
+    ) -> Result<(), String> {
         mutate_global_config_file(path, |global| {
-            if let Some(profile) = self.connection.profile.as_deref()
+            if let Some(profile) = conn.profile.as_deref()
                 && !global.profiles.contains_key(profile)
                 && entropy::find_provider_preset(profile).is_none()
             {
                 return;
             }
-            commands::apply_connection_to_config(&self.connection, global);
+            commands::apply_connection_to_config(conn, global);
         })
     }
 
@@ -2142,12 +2231,17 @@ impl AppState {
 
     /// Persists the active connection's API key into `path`. Returns `Ok(true)` when written,
     /// or `Ok(false)` when connected to a project-only profile absent from global config.
+    #[cfg(test)]
     pub fn persist_global_api_key_to(&self, path: &Path) -> Result<bool, String> {
-        let key = self.connection.api_key.trim().to_string();
+        Self::persist_global_api_key_for_to(&self.connection, path)
+    }
+
+    fn persist_global_api_key_for_to(conn: &crate::Connection, path: &Path) -> Result<bool, String> {
+        let key = conn.api_key.trim().to_string();
         if key.is_empty() {
             return Ok(false);
         }
-        if let Some(profile_name) = self.connection.profile.as_deref() {
+        if let Some(profile_name) = conn.profile.as_deref() {
             let mut found = false;
             mutate_global_config_file(path, |global| {
                 if let Some(prof) = global.profiles.get_mut(profile_name) {
@@ -2167,18 +2261,23 @@ impl AppState {
     /// Persists the active provider's API key to private global `~/.config/entropy/config.toml`
     /// (`0600`) when explicitly requested by the user in the `/provider` API key dialog.
     pub(crate) fn persist_global_api_key(&mut self) {
-        let key = self.connection.api_key.trim().to_string();
+        let conn = self.connection.clone();
+        self.persist_global_api_key_for(&conn);
+    }
+
+    pub(crate) fn persist_global_api_key_for(&mut self, conn: &crate::Connection) {
+        let key = conn.api_key.trim().to_string();
         if key.is_empty() {
             return;
         }
-        if let Some(profile_name) = self.connection.profile.clone() {
+        if let Some(profile_name) = conn.profile.clone() {
             if let Some(prof) = self.config.profiles.get_mut(&profile_name) {
                 prof.api_key = Some(key.clone());
             }
             if !cfg!(test)
                 && let Some(path) = EntropyConfig::global_path()
             {
-                match self.persist_global_api_key_to(&path) {
+                match Self::persist_global_api_key_for_to(conn, &path) {
                     Ok(true) => {}
                     Ok(false) => {
                         self.push_notice(
@@ -2204,7 +2303,7 @@ impl AppState {
             self.config.api_key = Some(key.clone());
             if !cfg!(test)
                 && let Some(path) = EntropyConfig::global_path()
-                && let Err(err) = self.persist_global_api_key_to(&path)
+                && let Err(err) = Self::persist_global_api_key_for_to(conn, &path)
             {
                 self.push_notice(
                     format!(
@@ -2220,10 +2319,15 @@ impl AppState {
     /// Persists the active provider settings to `~/.config/entropy/config.toml` and keeps
     /// `self.config` in sync in memory.
     pub(crate) fn persist_provider_settings(&mut self) {
-        commands::apply_connection_to_config(&self.connection, &mut self.config);
+        let conn = self.connection.clone();
+        self.persist_provider_settings_for(&conn);
+    }
+
+    pub(crate) fn persist_provider_settings_for(&mut self, conn: &crate::Connection) {
+        commands::apply_connection_to_config(conn, &mut self.config);
         if !cfg!(test)
             && let Some(path) = EntropyConfig::global_path()
-            && let Err(err) = self.persist_provider_settings_to(&path)
+            && let Err(err) = Self::persist_provider_settings_for_to(conn, &path)
         {
             self.push_notice(
                 format!(

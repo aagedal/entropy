@@ -878,13 +878,37 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    if let Some(cmd_to_check) = cli.policy_check {
+    if let Some(cmd_to_check) = cli.policy_check.clone() {
         let loaded = EntropyConfig::load_with_trust(
             Some(&raw_workspace_root),
             trust_store_path.as_deref(),
             cli.trust_workspace,
         );
-        let config = loaded.config;
+        let mut config = loaded.config;
+        let cli_toolset = resolve_cli_toolset(&cli, &config)?;
+        if cli.web_fetch {
+            config.web_fetch = Some(true);
+        }
+        if cli.web_search {
+            config.web_search.enabled = Some(true);
+        }
+        if cli.minimal {
+            config.minimal_context = Some(true);
+            config.toolset = entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal).to_config();
+            for prof in config.profiles.values_mut() {
+                prof.minimal_context = None;
+                prof.toolset = entropy::ToolSetConfig::default();
+            }
+            config.model_tools.clear();
+        } else if let Some(ts) = cli_toolset {
+            config.toolset = ts.to_config();
+            config.minimal_context = ts.is_bash_only().then_some(true);
+            for prof in config.profiles.values_mut() {
+                prof.minimal_context = None;
+                prof.toolset = entropy::ToolSetConfig::default();
+            }
+            config.model_tools.clear();
+        }
         let spec = ConnectionSpec::from_cli_and_config(
             &config,
             cli.profile.clone(),
@@ -912,7 +936,12 @@ async fn main() -> anyhow::Result<()> {
             .map(ApprovalPolicy::from)
             .or_else(|| config.approval_policy())
             .unwrap_or(ApprovalPolicy::Commands);
-        let policy = if minimal_active && cli.approvals.is_none() {
+        let untrusted_pending = matches!(loaded.trust, entropy::WorkspaceTrustStatus::Untrusted { .. });
+        let cli_forced_minimal = cli.minimal || cli_toolset.is_some_and(|t| t.is_bash_only());
+        let policy = if minimal_active
+            && cli.approvals.is_none()
+            && (cli_forced_minimal || !untrusted_pending)
+        {
             ApprovalPolicy::Never
         } else {
             base_policy
@@ -1038,7 +1067,7 @@ async fn main() -> anyhow::Result<()> {
         )?
     };
 
-    let custom_chats_dir = cli.chats_dir.map(|dir| {
+    let custom_chats_dir = cli.chats_dir.clone().map(|dir| {
         if dir.is_absolute() {
             state::canonicalize_workspace_path(&dir).unwrap_or(dir)
         } else {
@@ -1101,30 +1130,7 @@ async fn main() -> anyhow::Result<()> {
     {
         let _ = crate::ui::set_theme_by_name(saved_theme);
     }
-    let cli_toolset: Option<entropy::ToolSet> = if let Some(preset) = cli.tool_preset {
-        Some(entropy::ToolSet::from_preset(preset.into()))
-    } else if let Some(ref raw_tools) = cli.tools {
-        let base_spec = ConnectionSpec::from_cli_and_config(
-            &config,
-            cli.profile.clone(),
-            cli.provider.clone(),
-            cli.url.clone(),
-            cli.api_key.clone(),
-            cli.model.clone(),
-            cli.context,
-            cli.think.map(Into::into),
-        );
-        let base = config.effective_toolset(
-            base_spec.profile.as_deref(),
-            base_spec.model.as_deref(),
-        );
-        Some(
-            entropy::ToolSet::parse_cli_spec(raw_tools, base)
-                .map_err(|e| anyhow::anyhow!("{e}"))?,
-        )
-    } else {
-        None
-    };
+    let cli_toolset: Option<entropy::ToolSet> = resolve_cli_toolset(&cli, &config)?;
     let cli_overrides = CliConfigOverrides {
         profile: cli.profile.clone(),
         provider: cli.provider.clone(),
@@ -1173,7 +1179,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(ApprovalPolicy::Commands);
     let approvals: ApprovalPolicy = if minimal_active
         && cli.approvals.is_none()
-        && (cli.minimal || !untrusted_pending)
+        && (cli.minimal || cli_toolset.is_some_and(|t| t.is_bash_only()) || !untrusted_pending)
     {
         ApprovalPolicy::Never
     } else {
@@ -2728,7 +2734,16 @@ async fn tui_event_loop<W: io::Write>(
                             if key.kind == KeyEventKind::Press {
                                 urgent_draw = true;
                             }
-                            match handle_key_event(&mut state, key, &tx) {
+                            let prev_minimal_key = state.minimal_context;
+                            let prev_mcp_seq_key = state.mcp_seq;
+                            let key_effect = handle_key_event(&mut state, key, &tx);
+                            if state.minimal_context != prev_minimal_key
+                                && state.mcp_seq == prev_mcp_seq_key
+                                && !matches!(key_effect, LoopEffect::EditConfig)
+                            {
+                                spawn_mcp_connect_with_pending(&mut state, &tx);
+                            }
+                            match key_effect {
                                 LoopEffect::None => {}
                                 LoopEffect::OpenEditor => {
                                     drop(term_events);
@@ -4232,6 +4247,8 @@ fn launch_background_turn_task(
     let runner = state
         .persistent_shell
         .then(|| state.persistent_shell_runner_for_chat(chat_id));
+    let (bg_toolset, bg_minimal_context, bg_approvals) =
+        state.resolved_turn_policy_for_connection(&bg_conn);
     let host = TurnHostOverrides {
         host_fs: None,
         runner,
@@ -4239,8 +4256,8 @@ fn launch_background_turn_task(
         workspace_trusted,
         goal: bg_chat.goal.clone(),
         pending_mcp: state.mcp_pending.clone(),
-        minimal_context: state.minimal_context,
-        toolset: Some(state.effective_toolset()),
+        minimal_context: bg_minimal_context,
+        toolset: Some(bg_toolset),
         chat_id: Some(chat_id.to_string()),
     };
     let mut cfg = match build_turn_config_with_host(
@@ -4254,7 +4271,7 @@ fn launch_background_turn_task(
         state.mcp_manager.clone(),
         state.lsp_manager.clone(),
         &state.skills,
-        state.approvals,
+        bg_approvals,
         state.sandbox,
         state.capabilities,
         Some(state.sessions.clone()),
@@ -4828,6 +4845,63 @@ pub(crate) fn remove_profile_cli_from(
         cfg.save_file(path)?;
     }
     Ok(removed)
+}
+
+/// Resolves `--tool-preset` or `--tools` from CLI flags while preserving explicit `--web-fetch`
+/// and `--web-search` flags (unless explicitly negated via `-web_fetch` / `-web_search` in `--tools`).
+pub(crate) fn resolve_cli_toolset(
+    cli: &Cli,
+    config: &EntropyConfig,
+) -> anyhow::Result<Option<entropy::ToolSet>> {
+    if let Some(preset) = cli.tool_preset {
+        let mut ts = entropy::ToolSet::from_preset(preset.into());
+        if cli.web_fetch {
+            ts.web_fetch = true;
+        }
+        if cli.web_search {
+            ts.web_search = true;
+        }
+        return Ok(Some(ts));
+    }
+    if let Some(ref raw_tools) = cli.tools {
+        let base_spec = ConnectionSpec::from_cli_and_config(
+            config,
+            cli.profile.clone(),
+            cli.provider.clone(),
+            cli.url.clone(),
+            cli.api_key.clone(),
+            cli.model.clone(),
+            cli.context,
+            cli.think.map(Into::into),
+        );
+        let mut base = config.effective_toolset(
+            base_spec.profile.as_deref(),
+            base_spec.model.as_deref(),
+        );
+        if cli.web_fetch {
+            base.web_fetch = true;
+        }
+        if cli.web_search {
+            base.web_search = true;
+        }
+        let mut ts = entropy::ToolSet::parse_cli_spec(raw_tools, base)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let negates = |target: entropy::ToolId| -> bool {
+            raw_tools.split(',').map(str::trim).any(|part| {
+                part.strip_prefix('-')
+                    .and_then(entropy::ToolId::parse)
+                    == Some(target)
+            })
+        };
+        if cli.web_fetch && !negates(entropy::ToolId::WebFetch) {
+            ts.web_fetch = true;
+        }
+        if cli.web_search && !negates(entropy::ToolId::WebSearch) {
+            ts.web_search = true;
+        }
+        return Ok(Some(ts));
+    }
+    Ok(None)
 }
 
 /// Resolves the initial workspace directory from CLI `[DIR]`, falling back gracefully to the
