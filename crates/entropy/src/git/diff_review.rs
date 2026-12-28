@@ -512,7 +512,37 @@ pub(crate) fn filter_git_diff_hidden_paths_for_patch(
         }
     };
 
+    let is_commit_boundary_line = |line: &str| -> bool {
+        let Some(rest) = line.strip_prefix("commit ") else {
+            return false;
+        };
+        let rest = rest.trim_end_matches(['\r', '\n']);
+        let sha = rest
+            .split(|c: char| c.is_ascii_whitespace() || c == '(')
+            .next()
+            .unwrap_or("");
+        sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+
     for line in diff.split_inclusive('\n') {
+        if seen_diff && is_commit_boundary_line(line) {
+            flush_git_header(
+                &mut in_git_header,
+                &mut header_buf,
+                &mut pending_diff_git,
+                &mut header_had_explicit,
+                &mut header_hidden,
+                &mut header_seen,
+                &mut header_paths,
+                &mut skipping,
+                &mut suppressed,
+                &mut out,
+            );
+            seen_diff = false;
+            skipping = false;
+            preamble.push_str(line);
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("diff --git ") {
             flush_git_header(
                 &mut in_git_header,

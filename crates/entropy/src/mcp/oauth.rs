@@ -1335,6 +1335,11 @@ fn parse_token_response(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("OAuth token response missing `access_token`"))?
         .to_string();
+    if reqwest::header::HeaderValue::from_str(&format!("Bearer {access_token}")).is_err() {
+        anyhow::bail!(
+            "OAuth token response returned an invalid `access_token` containing disallowed header characters"
+        );
+    }
     let refresh_token = val["refresh_token"]
         .as_str()
         .map(str::trim)

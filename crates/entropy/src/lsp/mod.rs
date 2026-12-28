@@ -1013,15 +1013,15 @@ impl LspClient {
         let uri = path_to_file_uri(&canonical);
 
         // Prime `uri_key_cache` when the caller passed a symlinked or unnormalized path so
-        // `reader_task` hits the cache without blocking syscalls.
+        // `reader_task` hits the cache without blocking syscalls. Strip Windows verbatim prefixes
+        // so primed keys stay aligned with `normalize_uri_key_cached`.
         let norm_input = lexical_normalize_path(path);
+        let canonical_key = strip_windows_verbatim_prefix(&canonical)
+            .to_string_lossy()
+            .into_owned();
         if norm_input != canonical {
             let raw_uri = path_to_file_uri(&norm_input);
-            cache_uri_key(
-                &self.shared,
-                &raw_uri,
-                canonical.to_string_lossy().into_owned(),
-            );
+            cache_uri_key(&self.shared, &raw_uri, canonical_key);
         }
 
         // Acquire only a per-URI lock across metadata/open/read/notify so concurrent callers on
@@ -2843,23 +2843,15 @@ fn normalize_uri_key_cached(shared: &LspShared, uri: &str) -> String {
         let stripped_norm = strip_windows_verbatim_prefix(&normalized);
         let stripped_canon = strip_windows_verbatim_prefix(&shared.canon_workspace_root);
         if normalized.starts_with(&shared.canon_workspace_root) {
-            normalized.to_string_lossy().into_owned()
+            stripped_norm.to_string_lossy().into_owned()
         } else if let Ok(rel) = stripped_norm.strip_prefix(&stripped_canon) {
-            shared
-                .canon_workspace_root
-                .join(rel)
-                .to_string_lossy()
-                .into_owned()
+            stripped_canon.join(rel).to_string_lossy().into_owned()
         } else if let Some(raw_root) = shared.raw_workspace_root.as_ref()
             && let Ok(rel) = stripped_norm.strip_prefix(strip_windows_verbatim_prefix(raw_root))
         {
-            shared
-                .canon_workspace_root
-                .join(rel)
-                .to_string_lossy()
-                .into_owned()
+            stripped_canon.join(rel).to_string_lossy().into_owned()
         } else {
-            normalized.to_string_lossy().into_owned()
+            stripped_norm.to_string_lossy().into_owned()
         }
     } else {
         uri.to_string()
@@ -3521,12 +3513,14 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
         && path_str.as_bytes()[0] == b'/'
         && path_str.as_bytes()[1].is_ascii_alphabetic()
         && path_str.as_bytes()[2] == b':'
+        && (path_str.len() == 3 || path_str.as_bytes()[3] == b'/')
     {
-        let drive_path = path_str[1..].replace('/', "\\");
-        if drive_path.len() == 2 {
-            format!("{drive_path}\\")
+        let drive = (path_str.as_bytes()[1].to_ascii_uppercase()) as char;
+        let rest = path_str[3..].replace('/', "\\");
+        if rest.is_empty() {
+            format!("{drive}:\\")
         } else {
-            drive_path
+            format!("{drive}:{rest}")
         }
     } else {
         path_str

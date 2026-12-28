@@ -567,10 +567,14 @@ impl HttpMcpClient {
         let sent_token = self
             .resolve_auth_token(force_refresh_auth, failed_token)
             .await?;
-        if let Some(ref token) = sent_token
-            && let Ok(mut auth_val) =
-                reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
-        {
+        if let Some(ref token) = sent_token {
+            let mut auth_val = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "MCP server `{}` resolved an invalid bearer/OAuth token for HTTP Authorization header",
+                        self.name
+                    )
+                })?;
             auth_val.set_sensitive(true);
             headers.insert(reqwest::header::AUTHORIZATION, auth_val);
         }
@@ -909,6 +913,11 @@ async fn fetch_oauth_client_credentials(
         .filter(|s| !s.is_empty())
         .context("OAuth token response missing `access_token`")?
         .to_string();
+    if reqwest::header::HeaderValue::from_str(&format!("Bearer {access_token}")).is_err() {
+        bail!(
+            "OAuth token endpoint for MCP server `{server_name}` returned an invalid `access_token` containing disallowed header characters"
+        );
+    }
     const MAX_OAUTH_TTL_SECS: u64 = 365 * 86_400;
     let expires_in = parsed["expires_in"]
         .as_u64()

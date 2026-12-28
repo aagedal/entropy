@@ -1578,7 +1578,8 @@ async fn run_subagent_loop_with_capabilities_body(
                     }
                 }
                 if !steers.is_empty() {
-                    let combined = format!("[Coordinator steer]\n{}", steers.join("\n"));
+                    let masked_body = secret_masker.mask(&steers.join("\n")).into_owned();
+                    let combined = format!("[Coordinator steer]\n{masked_body}");
                     let steer_msg = json!({ "role": "user", "content": combined });
                     messages.push(steer_msg.clone());
                     if wire == crate::WireProtocol::OpenAiCompletions {
@@ -1856,7 +1857,8 @@ async fn run_subagent_loop_with_capabilities_body(
                 if step + 1 < max_steps {
                     let late_steers = try_close_or_drain_bg_steers(sessions, &mut steer_rx);
                     if !late_steers.is_empty() {
-                        let combined = format!("[Coordinator steer]\n{}", late_steers.join("\n"));
+                        let masked_body = secret_masker.mask(&late_steers.join("\n")).into_owned();
+                        let combined = format!("[Coordinator steer]\n{masked_body}");
                         let steer_msg = json!({ "role": "user", "content": combined });
                         messages.push(steer_msg.clone());
                         if wire == crate::WireProtocol::OpenAiCompletions {
@@ -1945,7 +1947,8 @@ async fn run_subagent_loop_with_capabilities_body(
                     if step + 1 < max_steps {
                         let late_steers = try_close_or_drain_bg_steers(sessions, &mut steer_rx);
                         if !late_steers.is_empty() {
-                            let combined = format!("[Coordinator steer]\n{}", late_steers.join("\n"));
+                            let masked_body = secret_masker.mask(&late_steers.join("\n")).into_owned();
+                            let combined = format!("[Coordinator steer]\n{masked_body}");
                             let steer_msg = json!({ "role": "user", "content": combined });
                             messages.push(steer_msg.clone());
                             if wire == crate::WireProtocol::OpenAiCompletions {
@@ -2092,7 +2095,8 @@ async fn run_subagent_loop_with_capabilities_body(
                 if step + 1 < max_steps {
                     let late_steers = try_close_or_drain_bg_steers(sessions, &mut steer_rx);
                     if !late_steers.is_empty() {
-                        let combined = format!("[Coordinator steer]\n{}", late_steers.join("\n"));
+                        let masked_body = secret_masker.mask(&late_steers.join("\n")).into_owned();
+                        let combined = format!("[Coordinator steer]\n{masked_body}");
                         let steer_msg = json!({ "role": "user", "content": combined });
                         messages.push(steer_msg.clone());
                         if wire == crate::WireProtocol::OpenAiCompletions {
@@ -2899,7 +2903,8 @@ async fn run_subagent_loop_with_capabilities_body(
         }
         let late_steers = close_and_drain_bg_steers(sessions, &mut steer_rx);
         if !late_steers.is_empty() {
-            let combined = format!("[Coordinator steer]\n{}", late_steers.join("\n"));
+            let masked_body = secret_masker.mask(&late_steers.join("\n")).into_owned();
+            let combined = format!("[Coordinator steer]\n{masked_body}");
             let steer_msg = json!({ "role": "user", "content": combined });
             messages.push(steer_msg.clone());
             save_child_message(

@@ -966,6 +966,15 @@ pub fn find_harness_preset(name: &str) -> Option<&'static ExternalHarnessPreset>
 
 /// Resolves an executable command name or explicit path on the current `PATH`.
 pub fn find_binary_on_path(command: &str) -> Option<std::path::PathBuf> {
+    let path_var = std::env::var_os("PATH");
+    find_binary_in_path_env_for_platform(command, path_var.as_deref(), cfg!(windows))
+}
+
+fn find_binary_in_path_env_for_platform(
+    command: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    windows: bool,
+) -> Option<std::path::PathBuf> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return None;
@@ -975,6 +984,9 @@ pub fn find_binary_on_path(command: &str) -> Option<std::path::PathBuf> {
         let Ok(meta) = std::fs::metadata(p) else {
             return false;
         };
+        if windows {
+            return meta.is_file();
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -988,19 +1000,33 @@ pub fn find_binary_on_path(command: &str) -> Option<std::path::PathBuf> {
     if candidate.components().count() > 1 || candidate.is_absolute() {
         return is_executable(candidate).then(|| candidate.to_path_buf());
     }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let full = dir.join(trimmed);
-        if is_executable(&full) {
-            return Some(full);
+    let path_var = path_var?;
+    for dir in std::env::split_paths(path_var) {
+        if !dir.is_absolute() {
+            continue;
         }
-        #[cfg(windows)]
-        {
-            for ext in ["exe", "cmd", "bat"] {
-                let with_ext = dir.join(format!("{trimmed}.{ext}"));
-                if is_executable(&with_ext) {
-                    return Some(with_ext);
+        if windows {
+            // On Windows, `npm install -g` creates both an extensionless POSIX `#!/bin/sh` shim
+            // (e.g. `claude`) and a `.cmd` wrapper. Prefer explicit extensions when `trimmed` has
+            // one; otherwise probe standard Windows executable extensions first so we don't return
+            // an un-executable POSIX shell shim.
+            if candidate.extension().is_some() {
+                let full = dir.join(trimmed);
+                if is_executable(&full) {
+                    return Some(full);
                 }
+            } else {
+                for ext in ["exe", "cmd", "bat", "com"] {
+                    let with_ext = dir.join(format!("{trimmed}.{ext}"));
+                    if is_executable(&with_ext) {
+                        return Some(with_ext);
+                    }
+                }
+            }
+        } else {
+            let full = dir.join(trimmed);
+            if is_executable(&full) {
+                return Some(full);
             }
         }
     }
@@ -2929,5 +2955,39 @@ mod tests {
             !full.contains("supersecret_pass") && !full.contains("AIzaLeakMe"),
             "models fetch error leaked URL credentials/query: {full}"
         );
+    }
+
+    #[test]
+    fn find_binary_in_path_skips_relative_entries_and_prefers_windows_extensions() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-find-bin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bin_dir = base.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        // Simulate npm global install: extensionless POSIX shim + `.cmd` wrapper.
+        std::fs::write(bin_dir.join("claude"), "#!/bin/sh\n").unwrap();
+        std::fs::write(bin_dir.join("claude.cmd"), "@echo off\n").unwrap();
+
+        let path_env = std::env::join_paths([std::path::Path::new("."), bin_dir.as_path()]).unwrap();
+        let win_found = find_binary_in_path_env_for_platform("claude", Some(&path_env), true);
+        assert_eq!(
+            win_found,
+            Some(bin_dir.join("claude.cmd")),
+            "Windows lookup must skip extensionless POSIX shim and find .cmd"
+        );
+
+        // Relative-only PATH must not resolve files from CWD.
+        let rel_only = std::ffi::OsString::from(".");
+        assert_eq!(
+            find_binary_in_path_env_for_platform("Cargo.toml", Some(&rel_only), true),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

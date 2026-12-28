@@ -1521,3 +1521,63 @@ async fn working_diff_summary_hides_hidden_paths_when_run_from_git_subdirectory(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn filter_git_diff_multi_commit_show_filters_second_commit_stat_and_preserves_headers() {
+    let multi = "\
+commit 1111111111111111111111111111111111111111
+Author: Test <test@example.com>
+Date:   Mon Jan 1 00:00:00 2026 +0000
+
+    first commit
+
+ .env | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/.env b/.env
+--- a/.env
++++ b/.env
+@@ -1 +1 @@
+-OLD=1
++SECRET=1
+commit 2222222222222222222222222222222222222222
+Author: Test <test@example.com>
+Date:   Tue Jan 2 00:00:00 2026 +0000
+
+    second commit
+
+ .env       | 2 ++
+ src/lib.rs | 1 +
+ 2 files changed, 3 insertions(+)
+
+diff --git a/.env b/.env
+--- a/.env
++++ b/.env
+@@ -1 +1,2 @@
+ SECRET=1
++SECRET2=2
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1 @@
+-fn a() {}
++fn a() { 1; }
+";
+    let rules = crate::path_rules::PathBoundaryRules {
+        hidden_paths: vec![".env".into()],
+        write_protected_paths: vec![],
+    };
+    let (filtered, suppressed) =
+        diff_review::filter_git_diff_hidden_paths_for_patch(multi, &rules, None);
+    assert_eq!(suppressed, 2);
+    assert!(
+        filtered.contains("commit 2222222222222222222222222222222222222222")
+            && filtered.contains("second commit")
+            && filtered.contains("src/lib.rs"),
+        "second commit header and visible stat/diff must be preserved:\n{filtered}"
+    );
+    assert!(
+        !filtered.contains(".env") && !filtered.contains("SECRET"),
+        "hidden .env stat/diff lines must be stripped across all commits:\n{filtered}"
+    );
+}

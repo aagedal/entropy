@@ -259,25 +259,15 @@ pub fn audit_workspace(
     let mut project_mem: Option<String> = None;
 
     if !has_system_override {
-        for rel in ["AGENTS.md", "CLAUDE.md"] {
-            let p = workspace_root.join(rel);
-            if let Some(raw) = crate::prompt::read_contained_no_symlink_file(
-                workspace_root,
-                &p,
-                hidden_filter,
-            ) {
-                let trimmed = raw.trim();
-                if !trimmed.is_empty() {
-                    let clipped = crate::tools::clip(trimmed, 8_000);
-                    sources.push(AuditSourceSummary {
-                        label: rel.to_string(),
-                        approx_tokens: approx_tokens(&clipped),
-                        chars: clipped.chars().count(),
-                    });
-                    instruction_texts.push((rel.to_string(), trimmed.to_string()));
-                    break;
-                }
-            }
+        for (label, clipped, trimmed) in
+            crate::prompt::collect_project_instruction_files(workspace_root, &path_rules)
+        {
+            sources.push(AuditSourceSummary {
+                label: label.clone(),
+                approx_tokens: approx_tokens(&clipped),
+                chars: clipped.chars().count(),
+            });
+            instruction_texts.push((label, trimmed));
         }
         if workspace_trusted {
             for rel in [".entropy/APPEND_SYSTEM.md", ".pi/APPEND_SYSTEM.md"] {
@@ -605,6 +595,45 @@ mod tests {
             !md.contains("emphatic/ALL-CAPS"),
             "symlinked AGENTS.md should not be followed: {md}"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audit_workspace_includes_enclosing_git_root_agents_md() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-doctor-monorepo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pkg = base.join("packages").join("web");
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            base.join("AGENTS.md"),
+            "Run `cargo test` from the workspace root before finishing.\n",
+        )
+        .unwrap();
+
+        let report = audit_workspace(
+            "web",
+            &pkg,
+            32_768,
+            &EntropyConfig::default(),
+            &WorkspaceTrustStatus::NoProjectConfig,
+        );
+        assert!(
+            report
+                .sources
+                .iter()
+                .any(|s| s.label.contains("repo root: AGENTS.md")),
+            "expected repo-root AGENTS.md in doctor sources: {:?}",
+            report.sources
+        );
+        assert!(report.total_instruction_tokens > 0);
 
         let _ = std::fs::remove_dir_all(&base);
     }

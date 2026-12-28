@@ -1375,13 +1375,15 @@ fn append_override_guards(
     }
 }
 
-fn append_project_instructions(
+/// Collects the ordered `(label, clipped_text, full_trimmed_text)` project instruction files
+/// (`AGENTS.md` / `CLAUDE.md`) loaded along the enclosing-Git-root -> `main` chain, enforcing the
+/// shared `MAX_INSTRUCTIONS` budget, symlink containment, and `hidden_paths` rules.
+pub(crate) fn collect_project_instruction_files(
     main: &Path,
     path_rules: &crate::path_rules::PathBoundaryRules,
-    prompt: &mut String,
-) {
+) -> Vec<(String, String, String)> {
     let Ok(canon_main) = std::fs::canonicalize(main) else {
-        return;
+        return Vec::new();
     };
     // When launched inside a subdirectory of a Git repository, walk top-down from the Git root to
     // `main` so repo-wide `AGENTS.md`/`CLAUDE.md` rules apply alongside package-level ones.
@@ -1405,6 +1407,7 @@ fn append_project_instructions(
         _ => (canon_main.clone(), vec![canon_main.clone()]),
     };
 
+    let mut out = Vec::new();
     let mut remaining = MAX_INSTRUCTIONS;
     let mut seen_files = std::collections::HashSet::new();
     for dir in dirs {
@@ -1450,12 +1453,23 @@ fn append_project_instructions(
                     } else {
                         name.to_string()
                     };
-                    prompt.push_str(&format!("\nProject instructions ({label}):\n\n{clipped}\n"));
                     remaining = remaining.saturating_sub(clipped.chars().count());
+                    out.push((label, clipped, trimmed.to_string()));
                     break;
                 }
             }
         }
+    }
+    out
+}
+
+fn append_project_instructions(
+    main: &Path,
+    path_rules: &crate::path_rules::PathBoundaryRules,
+    prompt: &mut String,
+) {
+    for (label, clipped, _) in collect_project_instruction_files(main, path_rules) {
+        prompt.push_str(&format!("\nProject instructions ({label}):\n\n{clipped}\n"));
     }
 }
 
