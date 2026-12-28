@@ -558,7 +558,19 @@ impl AcpClientProcess {
         stopped: &mut watch::Receiver<bool>,
     ) -> anyhow::Result<String> {
         if let Some(sid) = self.active_session_id.clone() {
-            return Ok(sid);
+            if chat
+                .external_session
+                .as_ref()
+                .is_some_and(|s| s.kind == ExternalHarnessKind::Acp && s.session_id == sid)
+            {
+                return Ok(sid);
+            }
+            // Close the race between async `/clear` or in-place rewind invalidation and a new
+            // turn starting on a still-warm process: drop cached session state so we resume the
+            // chat's current session (if any) or start a fresh `session/new`.
+            self.active_session_id = None;
+            self.applied_model = None;
+            self.applied_mode = None;
         }
         let cwd = req.workspace_root.to_string_lossy().to_string();
 
