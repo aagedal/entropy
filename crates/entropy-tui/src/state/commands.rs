@@ -2470,11 +2470,8 @@ impl AppState {
                 }
                 self.chat.clear_context();
                 if self.chat.external_session.take().is_some() {
-                    let rt = Arc::clone(&self.external_harness);
                     let cid = self.chat.id.clone();
-                    tokio::spawn(async move {
-                        rt.invalidate_chat(&cid).await;
-                    });
+                    self.invalidate_external_harness_for_chat(&cid);
                 }
                 self.transcript_selection = None;
                 self.queued_compact = None;

@@ -2377,6 +2377,7 @@ fn is_repeatable_key(key: &crossterm::event::KeyEvent) -> bool {
 
 #[cfg(unix)]
 struct TermSignals {
+    sigint: Option<tokio::signal::unix::Signal>,
     sigterm: Option<tokio::signal::unix::Signal>,
     sighup: Option<tokio::signal::unix::Signal>,
 }
@@ -2389,6 +2390,8 @@ impl TermSignals {
         #[cfg(unix)]
         {
             Self {
+                sigint: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                    .ok(),
                 sigterm: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                     .ok(),
                 sighup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok(),
@@ -2403,6 +2406,13 @@ impl TermSignals {
     async fn wait(&mut self) {
         #[cfg(unix)]
         {
+            let int = async {
+                if let Some(s) = self.sigint.as_mut() {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             let term = async {
                 if let Some(s) = self.sigterm.as_mut() {
                     let _ = s.recv().await;
@@ -2418,13 +2428,16 @@ impl TermSignals {
                 }
             };
             tokio::select! {
+                _ = int => {}
                 _ = term => {}
                 _ = hup => {}
             }
         }
         #[cfg(not(unix))]
         {
-            std::future::pending::<()>().await
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
         }
     }
 }

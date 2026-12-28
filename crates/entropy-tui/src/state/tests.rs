@@ -5246,3 +5246,97 @@ fn stale_turn_finished_does_not_report_accepted_file_mutation() {
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn background_thread_receives_review_oracle_agent_btw_and_patch_results() {
+    let mut state = test_state();
+    let ws_seq = state.workspace_seq;
+    let thread_a = state.chat.id.clone();
+
+    state.apply_event(TuiEvent::Subagent(SubagentEvent::Started {
+        id: "sub-1".into(),
+        parent_chat: thread_a.clone(),
+        child_chat: None,
+        role: "coder".into(),
+        title: "edit".into(),
+        model_label: "local".into(),
+        prompt: "edit".into(),
+    }));
+    state
+        .active_subagents
+        .get_mut("sub-1")
+        .unwrap()
+        .patch_status = Some("applying…".into());
+
+    state.open_new_thread(true);
+    assert_ne!(state.chat.id, thread_a);
+
+    state.apply_event(TuiEvent::PatchApplied {
+        workspace_seq: ws_seq,
+        chat_id: thread_a.clone(),
+        subagent_id: "sub-1".into(),
+        result: Ok("Applied 1 file".into()),
+    });
+    state.apply_event(TuiEvent::SideChatFinished {
+        chat_id: thread_a.clone(),
+        workspace_seq: ws_seq,
+        question: "what port?".into(),
+        result: Ok("8080".into()),
+    });
+    state.apply_event(TuiEvent::ReviewFinished {
+        chat_id: thread_a.clone(),
+        label: "HEAD".into(),
+        result: Ok("Looks good.".into()),
+    });
+    state.apply_event(TuiEvent::OracleFinished {
+        chat_id: thread_a.clone(),
+        question: "arch?".into(),
+        model_label: "pro".into(),
+        result: Ok("Use Arc.".into()),
+    });
+    state.apply_event(TuiEvent::CustomAgentFinished {
+        chat_id: thread_a.clone(),
+        agent_name: "sec".into(),
+        task: "audit".into(),
+        result: Ok("All clean.".into()),
+    });
+
+    let bg = state
+        .background_threads
+        .get(&thread_a)
+        .expect("Thread A should remain parked");
+    assert!(bg.unread);
+    assert_eq!(
+        bg.active_subagents
+            .get("sub-1")
+            .and_then(|s| s.patch_status.as_deref()),
+        Some("applied")
+    );
+    assert!(
+        bg.notices.iter().any(|n| n.text.contains("8080")),
+        "SideChatFinished notice must be preserved on background thread"
+    );
+    assert!(
+        bg.chat
+            .messages
+            .iter()
+            .any(|m| m["content"].as_str() == Some("Looks good.")),
+        "ReviewFinished message must be persisted on background thread"
+    );
+    assert!(
+        bg.chat
+            .messages
+            .iter()
+            .any(|m| m["content"].as_str() == Some("Use Arc.")),
+        "OracleFinished message must be persisted on background thread"
+    );
+    assert!(
+        bg.chat
+            .messages
+            .iter()
+            .any(|m| m["content"].as_str() == Some("All clean.")),
+        "CustomAgentFinished message must be persisted on background thread"
+    );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

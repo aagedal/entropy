@@ -724,7 +724,34 @@ impl AppState {
                 subagent_id,
                 result,
             } => {
-                if workspace_seq != self.workspace_seq || chat_id != self.chat.id {
+                if workspace_seq != self.workspace_seq {
+                    return;
+                }
+                if chat_id != self.chat.id {
+                    if let Some(bg) = self.background_threads.get_mut(&chat_id) {
+                        let title = bg.chat.title.clone();
+                        match result {
+                            Ok(summary) => {
+                                if let Some(sub) = bg.active_subagents.get_mut(&subagent_id) {
+                                    sub.patch_status = Some("applied".into());
+                                    sub.refresh_patch_exists();
+                                }
+                                bg.push_notice(summary, false);
+                                bg.unread = true;
+                                self.set_info_toast(format!("Patch applied in `{title}`."));
+                            }
+                            Err(err) => {
+                                if let Some(sub) = bg.active_subagents.get_mut(&subagent_id)
+                                    && sub.patch_status.as_deref() == Some("applying…")
+                                {
+                                    sub.patch_status = None;
+                                }
+                                bg.push_notice(format!("Apply patch failed: {err}"), true);
+                                bg.unread = true;
+                                self.set_warn_toast(format!("Patch apply failed in `{title}`."));
+                            }
+                        }
+                    }
                     return;
                 }
                 match result {
@@ -1114,7 +1141,25 @@ impl AppState {
                 question,
                 result,
             } => {
-                if chat_id != self.chat.id || workspace_seq != self.workspace_seq {
+                if workspace_seq != self.workspace_seq {
+                    return;
+                }
+                if chat_id != self.chat.id {
+                    if let Some(bg) = self.background_threads.get_mut(&chat_id) {
+                        let title = bg.chat.title.clone();
+                        match result {
+                            Ok(answer) => {
+                                bg.push_notice(format!("[btw] {question}\n\n{answer}"), false);
+                                bg.unread = true;
+                                self.set_info_toast(format!("[btw] reply ready in `{title}`."));
+                            }
+                            Err(err) => {
+                                bg.push_notice(format!("[btw] Failed: {err}"), true);
+                                bg.unread = true;
+                                self.set_warn_toast(format!("[btw] failed in `{title}`."));
+                            }
+                        }
+                    }
                     return;
                 }
                 match result {
@@ -1419,6 +1464,36 @@ impl AppState {
                 result,
             } => {
                 if chat_id != self.chat.id {
+                    if let Some(bg) = self.background_threads.get_mut(&chat_id) {
+                        let title = bg.chat.title.clone();
+                        match result {
+                            Ok(report) => {
+                                if !bg.busy {
+                                    bg.chat.messages.push(json!({
+                                        "role": "user",
+                                        "content": format!("/review ({label})")
+                                    }));
+                                    bg.chat.messages.push(json!({
+                                        "role": "assistant",
+                                        "content": report
+                                    }));
+                                    if bg.chat.title.is_empty() || bg.chat.title == "New chat" {
+                                        bg.chat.title = format!("Review {label}");
+                                    }
+                                    let _ = self.store.save(&mut bg.chat);
+                                } else {
+                                    bg.push_notice(format!("Review ({label}):\n{report}"), false);
+                                }
+                                bg.unread = true;
+                                self.set_info_toast(format!("Review finished in `{title}`."));
+                            }
+                            Err(e) => {
+                                bg.push_notice(format!("Review failed: {e}"), true);
+                                bg.unread = true;
+                                self.set_warn_toast(format!("Review failed in `{title}`."));
+                            }
+                        }
+                    }
                     return;
                 }
                 self.load_persisted_subagents();
@@ -1454,6 +1529,36 @@ impl AppState {
                 result,
             } => {
                 if chat_id != self.chat.id {
+                    if let Some(bg) = self.background_threads.get_mut(&chat_id) {
+                        let title = bg.chat.title.clone();
+                        match result {
+                            Ok(advice) => {
+                                if !bg.busy {
+                                    bg.chat.messages.push(json!({
+                                        "role": "user",
+                                        "content": format!("/oracle ({model_label}): {question}")
+                                    }));
+                                    bg.chat.messages.push(json!({
+                                        "role": "assistant",
+                                        "content": advice
+                                    }));
+                                    let _ = self.store.save(&mut bg.chat);
+                                } else {
+                                    bg.push_notice(
+                                        format!("Oracle ({model_label}):\n{advice}"),
+                                        false,
+                                    );
+                                }
+                                bg.unread = true;
+                                self.set_info_toast(format!("Oracle reply ready in `{title}`."));
+                            }
+                            Err(e) => {
+                                bg.push_notice(format!("Oracle consultation failed: {e}"), true);
+                                bg.unread = true;
+                                self.set_warn_toast(format!("Oracle failed in `{title}`."));
+                            }
+                        }
+                    }
                     return;
                 }
                 self.load_persisted_subagents();
@@ -1489,6 +1594,40 @@ impl AppState {
                 result,
             } => {
                 if chat_id != self.chat.id {
+                    if let Some(bg) = self.background_threads.get_mut(&chat_id) {
+                        let title = bg.chat.title.clone();
+                        match result {
+                            Ok(report) => {
+                                if !bg.busy {
+                                    bg.chat.messages.push(json!({
+                                        "role": "user",
+                                        "content": format!("/agent {agent_name}: {task}")
+                                    }));
+                                    bg.chat.messages.push(json!({
+                                        "role": "assistant",
+                                        "content": report
+                                    }));
+                                    let _ = self.store.save(&mut bg.chat);
+                                } else {
+                                    bg.push_notice(
+                                        format!("Agent `{agent_name}`:\n{report}"),
+                                        false,
+                                    );
+                                }
+                                bg.unread = true;
+                                self.set_info_toast(format!(
+                                    "Agent `{agent_name}` finished in `{title}`."
+                                ));
+                            }
+                            Err(e) => {
+                                bg.push_notice(format!("Agent `{agent_name}` failed: {e}"), true);
+                                bg.unread = true;
+                                self.set_warn_toast(format!(
+                                    "Agent `{agent_name}` failed in `{title}`."
+                                ));
+                            }
+                        }
+                    }
                     return;
                 }
                 self.load_persisted_subagents();

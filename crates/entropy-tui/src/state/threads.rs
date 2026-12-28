@@ -1036,6 +1036,12 @@ impl AppState {
                 {
                     bg.live_tool_outputs.remove(id);
                     if let Some(started) = bg.tool_started_at.remove(id) {
+                        const MAX_TRACKED_TOOL_DURATIONS: usize = 2_000;
+                        if bg.tool_durations_ms.len() >= MAX_TRACKED_TOOL_DURATIONS
+                            && !bg.tool_durations_ms.contains_key(id)
+                        {
+                            bg.tool_durations_ms.clear();
+                        }
                         bg.tool_durations_ms
                             .insert(id.to_string(), started.elapsed().as_millis() as u64);
                     }

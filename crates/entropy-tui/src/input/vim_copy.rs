@@ -10,7 +10,6 @@ use super::{LoopEffect, is_ctrl_shortcut};
 /// link/file opening (`Enter`/`o`) inside the transcript viewport.
 pub(super) fn handle_vim_copy_mode_key(state: &mut AppState, key: KeyEvent) -> LoopEffect {
     use crate::state::VimVisualKind;
-    use unicode_width::UnicodeWidthStr as _;
 
     let Some(mut mode) = state.transcript_copy_mode else {
         return LoopEffect::None;
@@ -23,18 +22,10 @@ pub(super) fn handle_vim_copy_mode_key(state: &mut AppState, key: KeyEvent) -> L
     let half_page = (state.transcript_viewport.get().height as usize / 2).max(1);
     let max_line = total.saturating_sub(1);
 
-    let line_width = |state: &AppState, abs_line: usize| -> usize {
-        crate::ui::extract_transcript_line(state, abs_line)
-            .map(|s| s.width())
-            .unwrap_or(0)
-    };
     let clamp_col = |state: &AppState, line: usize, col: usize| -> usize {
-        let w = line_width(state, line);
-        if w == 0 {
-            0
-        } else {
-            col.min(w - 1)
-        }
+        crate::ui::extract_transcript_line(state, line)
+            .map(|s| snap_to_grapheme_start(&s, col))
+            .unwrap_or(0)
     };
 
     if is_ctrl_shortcut(key.modifiers) {
@@ -108,7 +99,9 @@ pub(super) fn handle_vim_copy_mode_key(state: &mut AppState, key: KeyEvent) -> L
             mode.cursor.col = 0;
         }
         KeyCode::Char('$') | KeyCode::End => {
-            mode.cursor.col = line_width(state, mode.cursor.line).saturating_sub(1);
+            mode.cursor.col = crate::ui::extract_transcript_line(state, mode.cursor.line)
+                .map(|s| last_grapheme_col(&s))
+                .unwrap_or(0);
         }
         KeyCode::Char('g') => {
             mode.cursor.line = 0;
@@ -209,15 +202,39 @@ pub(super) fn handle_vim_copy_mode_key(state: &mut AppState, key: KeyEvent) -> L
     LoopEffect::None
 }
 
-fn next_word_col(line: &str, cur_col: usize) -> usize {
-    use unicode_width::UnicodeWidthChar as _;
+fn grapheme_columns(line: &str) -> Vec<(usize, bool)> {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    use unicode_width::UnicodeWidthStr as _;
+
     let mut cols: Vec<(usize, bool)> = Vec::new();
     let mut c = 0usize;
-    for ch in line.chars() {
-        let w = ch.width().unwrap_or(0);
-        cols.push((c, ch.is_whitespace()));
+    for g in line.graphemes(true) {
+        let w = g.width();
+        if w == 0 {
+            continue;
+        }
+        let is_ws = g.chars().all(char::is_whitespace);
+        cols.push((c, is_ws));
         c += w;
     }
+    cols
+}
+
+fn last_grapheme_col(line: &str) -> usize {
+    grapheme_columns(line).last().map_or(0, |(col, _)| *col)
+}
+
+fn snap_to_grapheme_start(line: &str, col: usize) -> usize {
+    let cols = grapheme_columns(line);
+    if cols.is_empty() {
+        return 0;
+    }
+    let idx = cols.partition_point(|(c, _)| *c <= col).saturating_sub(1);
+    cols[idx].0
+}
+
+fn next_word_col(line: &str, cur_col: usize) -> usize {
+    let cols = grapheme_columns(line);
     if cols.is_empty() {
         return 0;
     }
@@ -236,14 +253,7 @@ fn next_word_col(line: &str, cur_col: usize) -> usize {
 }
 
 fn prev_word_col(line: &str, cur_col: usize) -> usize {
-    use unicode_width::UnicodeWidthChar as _;
-    let mut cols: Vec<(usize, bool)> = Vec::new();
-    let mut c = 0usize;
-    for ch in line.chars() {
-        let w = ch.width().unwrap_or(0);
-        cols.push((c, ch.is_whitespace()));
-        c += w;
-    }
+    let cols = grapheme_columns(line);
     if cols.is_empty() || cur_col == 0 {
         return 0;
     }
@@ -296,4 +306,24 @@ fn prev_grapheme_col(line: &str, cur_col: usize) -> usize {
         col += gw;
     }
     prev_start
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_cjk_and_zwj_emoji_cursor_snap_and_word_motion() {
+        // "你好": '你' occupies [0, 2), '好' occupies [2, 4).
+        // `$` / clamp must land on col 2 (start of '好'), so `h` moves directly to col 0.
+        assert_eq!(last_grapheme_col("你好"), 2);
+        assert_eq!(snap_to_grapheme_start("你好", 3), 2);
+        assert_eq!(snap_to_grapheme_start("你好", 99), 2);
+        assert_eq!(prev_grapheme_col("你好", last_grapheme_col("你好")), 0);
+
+        // ZWJ emoji occupies 2 rendered columns, followed by space (col 2) and "next" (col 3).
+        let line = "👨‍👩‍👧‍👦 next";
+        assert_eq!(next_word_col(line, 0), 3);
+        assert_eq!(prev_word_col(line, 3), 0);
+    }
 }

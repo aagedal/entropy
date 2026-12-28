@@ -260,15 +260,55 @@ pub struct CachedSessionRow {
     pub orphaned_branch: bool,
 }
 
+fn fnv1a_hash_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn session_items_fingerprint(items: &[ChatSummary]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    h = fnv1a_hash_bytes(h, &(items.len() as u64).to_le_bytes());
+    for s in items {
+        h = fnv1a_hash_bytes(h, s.id.as_bytes());
+        h = fnv1a_hash_bytes(h, &[0xff]);
+        h = fnv1a_hash_bytes(h, s.title.as_bytes());
+        h = fnv1a_hash_bytes(h, &s.updated.to_le_bytes());
+        h = fnv1a_hash_bytes(h, &[u8::from(s.archived)]);
+        if let Some(p) = s.parent_id.as_deref() {
+            h = fnv1a_hash_bytes(h, p.as_bytes());
+        }
+        h = fnv1a_hash_bytes(h, &[0xfe]);
+    }
+    h
+}
+
+fn copy_items_fingerprint(items: &[CopyItem]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    h = fnv1a_hash_bytes(h, &(items.len() as u64).to_le_bytes());
+    for item in items {
+        h = fnv1a_hash_bytes(h, &[item.kind as u8]);
+        h = fnv1a_hash_bytes(h, item.badge.as_bytes());
+        h = fnv1a_hash_bytes(h, &[0xff]);
+        h = fnv1a_hash_bytes(h, item.summary.as_bytes());
+        h = fnv1a_hash_bytes(h, &(item.content.len() as u64).to_le_bytes());
+        let cb = item.content.as_bytes();
+        let head = &cb[..cb.len().min(32)];
+        let tail = &cb[cb.len().saturating_sub(32)..];
+        h = fnv1a_hash_bytes(h, head);
+        h = fnv1a_hash_bytes(h, tail);
+    }
+    h
+}
+
 /// Cached hierarchical session tree for `Overlay::Sessions`.
 #[derive(Debug, Default)]
 pub struct SessionTreeCache {
     pub valid: bool,
-    pub items_ptr: usize,
+    pub items_hash: u64,
     pub items_len: usize,
-    pub first_id: String,
-    pub last_id: String,
-    pub first_updated: u64,
     pub filter: String,
     pub rows: Vec<CachedSessionRow>,
 }
@@ -276,17 +316,11 @@ pub struct SessionTreeCache {
 impl SessionTreeCache {
     /// Refreshes the cached session tree only when `items` or `filter` has changed.
     pub fn ensure(&mut self, items: &[ChatSummary], filter: &str) {
-        let items_ptr = items.as_ptr() as usize;
+        let items_hash = session_items_fingerprint(items);
         let items_len = items.len();
-        let first_id = items.first().map(|s| s.id.as_str()).unwrap_or("");
-        let last_id = items.last().map(|s| s.id.as_str()).unwrap_or("");
-        let first_updated = items.first().map(|s| s.updated).unwrap_or(0);
         let hit = self.valid
-            && self.items_ptr == items_ptr
+            && self.items_hash == items_hash
             && self.items_len == items_len
-            && self.first_id == first_id
-            && self.last_id == last_id
-            && self.first_updated == first_updated
             && self.filter == filter;
         if hit {
             return;
@@ -310,13 +344,8 @@ impl SessionTreeCache {
             })
             .collect();
         self.valid = true;
-        self.items_ptr = items_ptr;
+        self.items_hash = items_hash;
         self.items_len = items_len;
-        self.first_id.clear();
-        self.first_id.push_str(first_id);
-        self.last_id.clear();
-        self.last_id.push_str(last_id);
-        self.first_updated = first_updated;
         self.filter.clear();
         self.filter.push_str(filter);
     }
@@ -433,7 +462,7 @@ impl SkillDetailCache {
 #[derive(Debug, Default)]
 pub struct CopyFilterCache {
     pub valid: bool,
-    pub items_ptr: usize,
+    pub items_hash: u64,
     pub items_len: usize,
     pub tab: CopyFilterTab,
     pub filter: String,
@@ -447,16 +476,16 @@ impl CopyFilterCache {
         tab: CopyFilterTab,
         filter: &str,
     ) -> &'a [usize] {
-        let ptr = items.as_ptr() as usize;
+        let hash = copy_items_fingerprint(items);
         if !(self.valid
-            && self.items_ptr == ptr
+            && self.items_hash == hash
             && self.items_len == items.len()
             && self.tab == tab
             && self.filter == filter)
         {
             self.indices = filtered_copy_indices(items, tab, filter);
             self.valid = true;
-            self.items_ptr = ptr;
+            self.items_hash = hash;
             self.items_len = items.len();
             self.tab = tab;
             self.filter.clear();
