@@ -2,8 +2,9 @@
 //! parameter-expansion scanning, segment splitting, and command-prefix helpers.
 
 use super::dangerous::{
-    env_flag_takes_value, extract_embedded_shell_commands, find_env_split_string_flag,
-    flock_flag_takes_value, is_shell_binary_base, xargs_command_start,
+    env_flag_takes_value, expand_brace_candidates, extract_embedded_shell_commands,
+    find_env_split_string_flag, flock_flag_takes_value, is_shell_binary_base,
+    xargs_command_start,
 };
 
 pub(crate) fn extract_inline_command_substitutions(input: &str) -> Vec<String> {
@@ -1244,7 +1245,9 @@ pub(super) fn strip_env_and_wrappers(tokens: &[String]) -> &[String] {
                     ) && scan < tokens.len()
                     {
                         scan += 1;
-                    } else if arg == "-t" && scan + 2 <= tokens.len() {
+                    } else if bundled_short_flag_consumes_next(arg, b"adeFkpqr", b"t")
+                        && scan + 2 <= tokens.len()
+                    {
                         // On BSD/macOS `-t <seconds>` takes a separate value operand.
                         let next_tok = tokens[scan].as_str();
                         if next_tok.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
@@ -1330,11 +1333,165 @@ pub(super) fn split_shell_segments_checked_for_platform(input: &str, windows_cmd
         if let Some(excised) = excise_non_path_param_expansions(seg)
             && excised != *seg
         {
+            let (expanded_excised, overflow) = expand_unquoted_brace_words(&excised);
+            if overflow {
+                depth_exceeded = true;
+            }
+            if let Some(exp) = expanded_excised
+                && exp != excised
+            {
+                extra.push(exp);
+            }
             extra.push(excised);
+        }
+        let (expanded, overflow) = expand_unquoted_brace_words(seg);
+        if overflow {
+            depth_exceeded = true;
+        }
+        if let Some(exp) = expanded
+            && exp != *seg
+        {
+            extra.push(exp);
         }
     }
     out.extend(extra);
     (out, depth_exceeded)
+}
+
+/// Expands unquoted Bash/Zsh brace-expansion words (e.g. `{rm,-rf,/}`, `{sudo,id}`, `rm {-rf,/}`,
+/// `rm -{r,f} /`) into space-separated words so hard-deny, destructive-command, and path checks
+/// see the expanded argv tokens. Quoted/escaped braces and `${...}` parameter expansions are left
+/// untouched. Returns `(Some(expanded), false)` when any word expanded, or `(_, true)` when the
+/// leading command word itself exceeded the brace-expansion cap (fail closed).
+fn expand_unquoted_brace_words(seg: &str) -> (Option<String>, bool) {
+    if !seg.contains('{') || !seg.contains('}') {
+        return (None, false);
+    }
+    let bytes = seg.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut word_index = 0usize;
+    let mut total_expanded = 0usize;
+    let mut changed = false;
+    let mut command_overflow = false;
+
+    while i < len {
+        if bytes[i].is_ascii_whitespace() {
+            let ws_start = i;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            out.push_str(&seg[ws_start..i]);
+            continue;
+        }
+
+        let word_start = i;
+        let mut in_single = false;
+        let mut in_ansi_single = false;
+        let mut ansi_escaped = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let mut has_unquoted_brace = false;
+
+        while i < len {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if in_ansi_single {
+                if ansi_escaped {
+                    ansi_escaped = false;
+                } else if b == b'\\' {
+                    ansi_escaped = true;
+                } else if b == b'\'' {
+                    in_ansi_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_single {
+                if b == b'\'' {
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_double {
+                if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b.is_ascii_whitespace() {
+                break;
+            }
+            if b == b'\\' {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if b == b'$' && i + 1 < len && bytes[i + 1] == b'\'' {
+                in_ansi_single = true;
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_double = true;
+                i += 1;
+                continue;
+            }
+            if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+                if let ScanParenResult::Closed(end_j) =
+                    scan_dollar_brace_end(seg, i + 2, 0, false, None)
+                {
+                    i = end_j;
+                    continue;
+                }
+                i += 2;
+                continue;
+            }
+            if b == b'{' {
+                has_unquoted_brace = true;
+            }
+            i += 1;
+        }
+
+        let word = &seg[word_start..i];
+        if has_unquoted_brace && word != "{" {
+            match expand_brace_candidates(word, 64, 4) {
+                Some(cands) if cands.len() > 1 && total_expanded + cands.len() <= 256 => {
+                    total_expanded += cands.len();
+                    out.push_str(&cands.join(" "));
+                    changed = true;
+                }
+                Some(_) => {
+                    out.push_str(word);
+                }
+                None => {
+                    if word_index == 0 {
+                        command_overflow = true;
+                    }
+                    out.push_str(word);
+                }
+            }
+        } else {
+            out.push_str(word);
+        }
+        word_index += 1;
+    }
+
+    (changed.then_some(out), command_overflow)
 }
 
 /// Returns `true` when the remainder of the shell token following `/` at `slash_idx` contains at
@@ -1376,12 +1533,13 @@ fn has_literal_subpath_after_slash(seg: &str, slash_idx: usize, in_double: bool)
     })
 }
 
-/// Returns a copy of `seg` with unquoted/double-quoted `${...}` parameter expansions excised when
-/// they do not start a path prefix like `${TMPDIR}/...`. Prevents unset parameter expansions
-/// (`r${x}m -rf /`, `su${x}do id`, `rm -${x}rf /`, `rm -rf /${x}`, `rm -rf ${x}/`) from defeating
-/// hard-deny rules without flagging safe `${TMPDIR}/var` paths.
+/// Returns a copy of `seg` with unquoted/double-quoted `${...}` and `$var` parameter expansions
+/// excised when they do not start a path prefix like `${TMPDIR}/...` or `$TMPDIR/...`. Prevents
+/// unset parameter expansions (`r${x}m -rf /`, `su${x}do id`, `rm -${x}rf /`, `rm -rf /${x}`,
+/// `rm -rf ${x}/`, `rm -rf $x/`, `rm -rf "$x/"`, `rm -rf $x/*`) from defeating hard-deny rules
+/// without flagging safe `${TMPDIR}/var` or `$TMPDIR/var` paths.
 fn excise_non_path_param_expansions(seg: &str) -> Option<String> {
-    if !seg.contains("${") {
+    if !seg.contains('$') {
         return None;
     }
     let bytes = seg.as_bytes();
@@ -1450,25 +1608,47 @@ fn excise_non_path_param_expansions(seg: &str) -> Option<String> {
             i += 1;
             continue;
         }
-        if b == b'$'
-            && i + 1 < len
-            && bytes[i + 1] == b'{'
-            && let ScanParenResult::Closed(end_j) =
-                scan_dollar_brace_end(seg, i + 2, 0, in_double, None)
-        {
-            let at_token_start = i == 0
-                || bytes[i - 1].is_ascii_whitespace()
-                || (in_double
-                    && i >= 1
-                    && bytes[i - 1] == b'"'
-                    && (i == 1 || bytes[i - 2].is_ascii_whitespace()));
-            let followed_by_safe_subpath = end_j < len
-                && bytes[end_j] == b'/'
-                && has_literal_subpath_after_slash(seg, end_j, in_double);
-            if !(at_token_start && followed_by_safe_subpath) {
-                changed = true;
-                i = end_j;
-                continue;
+        if b == b'$' && i + 1 < len {
+            let param_end = if bytes[i + 1] == b'{' {
+                match scan_dollar_brace_end(seg, i + 2, 0, in_double, None) {
+                    ScanParenResult::Closed(end_j) => Some(end_j),
+                    _ => None,
+                }
+            } else if bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_' {
+                let mut end_j = i + 2;
+                while end_j < len
+                    && (bytes[end_j].is_ascii_alphanumeric() || bytes[end_j] == b'_')
+                {
+                    end_j += 1;
+                }
+                Some(end_j)
+            } else if bytes[i + 1].is_ascii_digit()
+                || matches!(bytes[i + 1], b'*' | b'@' | b'#' | b'?' | b'-' | b'$' | b'!')
+            {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(end_j) = param_end {
+                let at_token_start = i == 0
+                    || bytes[i - 1].is_ascii_whitespace()
+                    || (in_double
+                        && i >= 1
+                        && bytes[i - 1] == b'"'
+                        && (i == 1 || bytes[i - 2].is_ascii_whitespace()));
+                let followed_by_safe_subpath = (end_j < len
+                    && bytes[end_j] == b'/'
+                    && has_literal_subpath_after_slash(seg, end_j, in_double))
+                    || (in_double
+                        && end_j + 1 < len
+                        && bytes[end_j] == b'"'
+                        && bytes[end_j + 1] == b'/'
+                        && has_literal_subpath_after_slash(seg, end_j + 1, false));
+                if !(at_token_start && followed_by_safe_subpath) {
+                    changed = true;
+                    i = end_j;
+                    continue;
+                }
             }
         }
         let ch = seg[i..].chars().next()?;
@@ -1498,7 +1678,7 @@ fn unescape_backtick_body(raw: &str, in_double_quotes: bool) -> String {
 }
 
 /// Finds the byte index immediately past the closing unescaped backtick starting at `inner_start`.
-fn scan_backtick_end(bytes: &[u8], inner_start: usize) -> Option<usize> {
+pub(crate) fn scan_backtick_end(bytes: &[u8], inner_start: usize) -> Option<usize> {
     let len = bytes.len();
     let mut j = inner_start;
     let mut esc = false;
@@ -1731,6 +1911,20 @@ fn tokens_invoke_shell_depth(tokens: &[String], depth: usize) -> bool {
 fn segment_invokes_shell(seg: &str) -> bool {
     let raw_tokens = shell_split_unquote_for_deny(seg);
     tokens_invoke_shell(&raw_tokens)
+}
+
+/// Returns `true` when a segment has no command tokens of its own (e.g. `" <<'EOF'"` or
+/// `" <<< '...'"` attached after `)` or `}`) or starts with a compound-command closing keyword
+/// (`fi`, `done`, `esac`). Used to detect heredocs and here-strings redirected into a compound
+/// command whose body invokes a shell (e.g. `(sh) <<'EOF'`, `{ sh; } <<< '...'`,
+/// `if true; then sh; fi <<'EOF'`).
+fn segment_is_compound_closer(seg: Option<&str>) -> bool {
+    let Some(s) = seg else {
+        return true;
+    };
+    let raw_tokens = shell_split_unquote_for_deny(s);
+    let stripped = strip_env_and_wrappers(&raw_tokens);
+    stripped.is_empty() || matches!(stripped[0].as_str(), "fi" | "done" | "esac")
 }
 
 /// Scans an unquoted POSIX heredoc body for command substitutions (`$(...)` and `` `...` ``).
@@ -1984,7 +2178,7 @@ pub(crate) fn scan_dollar_brace_end(
 /// index immediately after the matching closing `)`. Handles nested `$(...)` inside double quotes,
 /// `${...}` parameter expansions, nested backticks, comments, heredocs, and `case ... in <pat>) ... ;; esac`
 /// pattern parens.
-fn scan_dollar_paren_end(input: &str, inner_start: usize, depth: usize) -> ScanParenResult {
+pub(crate) fn scan_dollar_paren_end(input: &str, inner_start: usize, depth: usize) -> ScanParenResult {
     if depth > 8 {
         return ScanParenResult::DepthExceeded;
     }
@@ -2343,6 +2537,7 @@ fn split_shell_segments_into_inner(
     }
     let bytes = input.as_bytes();
     let len = bytes.len();
+    let start_out_len = out.len();
     let mut i = 0usize;
     let mut seg_start = 0usize;
     let mut in_single = false;
@@ -2661,7 +2856,10 @@ fn split_shell_segments_into_inner(
             }
             for hd in &mut pending_heredocs {
                 if !hd.owner_finished {
-                    if seg.is_some_and(segment_invokes_shell) {
+                    if seg.is_some_and(segment_invokes_shell)
+                        || (segment_is_compound_closer(seg)
+                            && out[start_out_len..].iter().any(|p| segment_invokes_shell(p)))
+                    {
                         hd.owner_is_shell = true;
                     }
                     hd.owner_finished = true;
@@ -2737,7 +2935,10 @@ fn split_shell_segments_into_inner(
                 }
                 for hd in &mut pending_heredocs {
                     if !hd.owner_finished {
-                        if seg.is_some_and(segment_invokes_shell) {
+                        if seg.is_some_and(segment_invokes_shell)
+                            || (segment_is_compound_closer(seg)
+                                && out[start_out_len..].iter().any(|p| segment_invokes_shell(p)))
+                        {
                             hd.owner_is_shell = true;
                         }
                         hd.owner_finished = true;
@@ -2984,7 +3185,10 @@ fn split_shell_segments_into_inner(
                 }
                 for hd in &mut pending_heredocs {
                     if !hd.owner_finished {
-                        if seg.is_some_and(segment_invokes_shell) {
+                        if seg.is_some_and(segment_invokes_shell)
+                            || (segment_is_compound_closer(seg)
+                                && out[start_out_len..].iter().any(|p| segment_invokes_shell(p)))
+                        {
                             hd.owner_is_shell = true;
                         }
                         hd.owner_finished = true;
@@ -3038,6 +3242,26 @@ fn split_shell_segments_into_inner(
     );
     if in_single || in_ansi_single || in_double {
         *depth_exceeded = true;
+    }
+    // Compound-command here-strings such as `(sh) <<< 'rm -rf /'`, `{ sh; } <<< 'rm -rf /'`, or
+    // `if true; then sh; fi <<< 'rm -rf /'` attach `<<<` to an empty or closer-keyword segment
+    // (`fi`/`done`/`esac`) separate from the shell segment inside the compound body.
+    if out[start_out_len..].iter().any(|s| segment_invokes_shell(s)) {
+        for s in &out[start_out_len..] {
+            if !s.contains("<<<") {
+                continue;
+            }
+            let (raw_tokens, herestrings) = shell_split_unquote_for_deny_with_herestrings(s);
+            if herestrings.is_empty() {
+                continue;
+            }
+            let stripped = strip_env_and_wrappers(&raw_tokens);
+            if stripped.is_empty() || matches!(stripped[0].as_str(), "fi" | "done" | "esac") {
+                for hs in herestrings {
+                    embedded.push((hs, true));
+                }
+            }
+        }
     }
     for (sub, sub_in_shell) in &embedded {
         split_shell_segments_into_inner(

@@ -378,6 +378,7 @@ impl StdioProcess {
                 return Err(StdioError::TransportWrite(anyhow::anyhow!("{err}")));
             }
             Ok(Ok(Err(StdioWriteAckError::Timeout))) => {
+                guard.send_cancel_on_drop = false;
                 return Err(StdioError::Timeout(anyhow::anyhow!(
                     "MCP request `{method}` write timed out"
                 )));
@@ -759,26 +760,26 @@ impl StdioMcpClient {
                     }
                     Ok(Err(err)) => {
                         let msg = err.to_string();
-                        if let Some(ack) = item.ack {
-                            let _ = ack.send(Err(StdioWriteAckError::Io(msg.clone())));
-                        }
                         tracing::debug!(
                             server = %writer_shared.server_name,
                             error = %msg,
                             "MCP stdio stdin write failed"
                         );
-                        mark_stdio_dead(&writer_shared, StdioDeadReason::WriteIo(msg));
+                        mark_stdio_dead(&writer_shared, StdioDeadReason::WriteIo(msg.clone()));
+                        if let Some(ack) = item.ack {
+                            let _ = ack.send(Err(StdioWriteAckError::Io(msg)));
+                        }
                         break;
                     }
                     Err(_) => {
-                        if let Some(ack) = item.ack {
-                            let _ = ack.send(Err(StdioWriteAckError::Timeout));
-                        }
                         tracing::debug!(
                             server = %writer_shared.server_name,
                             "MCP stdio stdin write timed out"
                         );
                         mark_stdio_dead(&writer_shared, StdioDeadReason::WriteTimeout);
+                        if let Some(ack) = item.ack {
+                            let _ = ack.send(Err(StdioWriteAckError::Timeout));
+                        }
                         break;
                     }
                 }

@@ -432,7 +432,7 @@ impl ExternalHarnessRuntime {
         let proc = self
             .get_or_spawn_acp(key.clone(), &req.spec, &req.workspace_root)
             .await?;
-        let res = {
+        let (res, alive) = {
             let mut guard = proc.lock().await;
             let turn_res = guard
                 .run_turn(sessions, sink, &req, chat, stopped, steer_rx, follow_up_rx)
@@ -441,12 +441,13 @@ impl ExternalHarnessRuntime {
             if !discovered.is_empty() {
                 self.record_tools(&req.spec, discovered);
             }
-            turn_res
+            let alive = guard.is_alive();
+            (turn_res, alive)
         };
-        if res.is_err() {
-            // Evict the warm process on any turn error (timeout, stream desync, line overflow,
-            // cancel during RPC, or child death) so subsequent turns respawn cleanly and resume
-            // via `chat.external_session`.
+        if res.is_err() || !alive {
+            // Evict the warm process on any turn error, force-kill, or transport taint (timeout,
+            // stream desync, line overflow, cancel during RPC, or child death) so subsequent turns
+            // respawn cleanly and resume via `chat.external_session`.
             let mut map = self.acp_sessions.lock().await;
             if map
                 .get(&key)
@@ -522,22 +523,26 @@ impl ExternalHarnessRuntime {
         let proc = self
             .get_or_spawn_codex(key.clone(), &req.spec, &req.workspace_root)
             .await?;
-        let res = {
+        let (res, alive) = {
             let mut guard = proc.lock().await;
             let turn_res = guard
                 .run_turn(sessions, sink, &req, chat, stopped, steer_rx, follow_up_rx)
                 .await;
-            if turn_res.is_ok() && guard.is_alive() && !self.has_live_tools(&req.spec) {
-                let tools = guard.list_tools().await;
-                if !tools.is_empty() {
-                    self.record_tools(&req.spec, tools);
-                }
+            if turn_res.is_ok()
+                && guard.is_alive()
+                && !self.has_live_tools(&req.spec)
+                && let Ok(tools) = guard.list_tools().await
+                && !tools.is_empty()
+            {
+                self.record_tools(&req.spec, tools);
             }
-            turn_res
+            let alive = guard.is_alive();
+            (turn_res, alive)
         };
-        if res.is_err() {
-            // Evict the warm process on any turn error so subsequent turns respawn cleanly and
-            // resume via `chat.external_session` instead of inheriting a desynchronized stdout.
+        if res.is_err() || !alive {
+            // Evict the warm process on any turn error, force-kill, or transport taint so
+            // subsequent turns respawn cleanly and resume via `chat.external_session` instead of
+            // inheriting a desynchronized stdout.
             let mut map = self.codex_sessions.lock().await;
             if map
                 .get(&key)
@@ -823,6 +828,7 @@ pub(crate) struct BoundedLineReader<R> {
     reader: R,
     buf: Vec<u8>,
     max_bytes: usize,
+    overflowed: bool,
 }
 
 impl<R: tokio::io::AsyncBufRead + Unpin> BoundedLineReader<R> {
@@ -831,6 +837,7 @@ impl<R: tokio::io::AsyncBufRead + Unpin> BoundedLineReader<R> {
             reader,
             buf: Vec::with_capacity(8192),
             max_bytes,
+            overflowed: false,
         }
     }
 
@@ -842,6 +849,14 @@ impl<R: tokio::io::AsyncBufRead + Unpin> BoundedLineReader<R> {
                 .await
                 .context("reading external harness stdout")?;
             if available.is_empty() {
+                if self.overflowed {
+                    self.overflowed = false;
+                    self.buf.clear();
+                    bail!(
+                        "external harness emitted a single line exceeding {} bytes",
+                        self.max_bytes
+                    );
+                }
                 if self.buf.is_empty() {
                     return Ok(None);
                 }
@@ -849,7 +864,16 @@ impl<R: tokio::io::AsyncBufRead + Unpin> BoundedLineReader<R> {
             }
             if let Some(pos) = available.iter().position(|&b| b == b'\n') {
                 let take = pos + 1;
-                if self.buf.len().saturating_add(take) > self.max_bytes {
+                if self.overflowed {
+                    self.reader.consume(take);
+                    self.overflowed = false;
+                    self.buf.clear();
+                    bail!(
+                        "external harness emitted a single line exceeding {} bytes",
+                        self.max_bytes
+                    );
+                }
+                if self.buf.len().saturating_add(pos) > self.max_bytes {
                     self.reader.consume(take);
                     self.buf.clear();
                     bail!(
@@ -857,32 +881,20 @@ impl<R: tokio::io::AsyncBufRead + Unpin> BoundedLineReader<R> {
                         self.max_bytes
                     );
                 }
-                self.buf.extend_from_slice(&available[..take]);
+                self.buf.extend_from_slice(&available[..pos]);
                 self.reader.consume(take);
                 break;
             }
             let n = available.len();
-            if self.buf.len().saturating_add(n) > self.max_bytes {
+            if self.overflowed {
                 self.reader.consume(n);
+                continue;
+            }
+            if self.buf.len().saturating_add(n) > self.max_bytes {
                 self.buf.clear();
-                // Drain the remainder of the oversized line through '\n' or EOF so the stream
-                // stays frame-aligned if the reader is ever inspected again.
-                loop {
-                    let rem = self.reader.fill_buf().await?;
-                    if rem.is_empty() {
-                        break;
-                    }
-                    if let Some(pos) = rem.iter().position(|&b| b == b'\n') {
-                        self.reader.consume(pos + 1);
-                        break;
-                    }
-                    let rem_len = rem.len();
-                    self.reader.consume(rem_len);
-                }
-                bail!(
-                    "external harness emitted a single line exceeding {} bytes",
-                    self.max_bytes
-                );
+                self.overflowed = true;
+                self.reader.consume(n);
+                continue;
             }
             self.buf.extend_from_slice(available);
             self.reader.consume(n);

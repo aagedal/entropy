@@ -89,6 +89,21 @@ pub(crate) const MAX_CACHED_TRANSCRIPT_MESSAGES: usize = 2_000;
 pub(crate) const MAX_CACHED_TRANSCRIPT_LINES: usize = 100_000;
 
 /// Complete state of the Entropy TUI.
+/// Per-connection persistence intent captured when a `Connect` action is dispatched so
+/// background-thread completions apply their own pin/save intent and never leak across threads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ConnectPersistIntent {
+    pub pin: bool,
+    pub persist_provider: bool,
+    pub persist_api_key: bool,
+}
+
+impl ConnectPersistIntent {
+    pub(crate) fn any(self) -> bool {
+        self.pin || self.persist_provider || self.persist_api_key
+    }
+}
+
 pub struct AppState {
     pub workspace_root: PathBuf,
     /// Previous workspace directory before the most recent `/cd`, enabling `/cd -`.
@@ -288,6 +303,7 @@ pub struct AppState {
     pub models_seq: u64,
     pub(crate) thread_connect_seq: HashMap<String, u64>,
     pub(crate) thread_models_seq: HashMap<String, u64>,
+    pub(crate) pending_connect_persist: HashMap<u64, ConnectPersistIntent>,
     pub endpoint_probe_seq: u64,
     pub mcp_seq: u64,
     pub compact_seq: u64,
@@ -557,6 +573,7 @@ impl AppState {
             models_seq: 0,
             thread_connect_seq: HashMap::new(),
             thread_models_seq: HashMap::new(),
+            pending_connect_persist: HashMap::new(),
             endpoint_probe_seq: 0,
             mcp_seq: 0,
             compact_seq: 0,
@@ -2383,20 +2400,20 @@ impl AppState {
         self.pin_after_connect = false;
         self.persist_after_connect = false;
         self.persist_api_key_after_connect = false;
+        self.pending_connect_persist.clear();
         self.connect_seq = self.connect_seq.wrapping_add(1);
         self.models_seq = self.models_seq.wrapping_add(1);
         self.active_turn_id = self.active_turn_id.wrapping_add(1);
 
-        // When keeping the same endpoint connection, replace per-workspace request/endpoint
-        // overrides cleanly from `new_config` so Workspace A's trusted headers/overrides never bleed.
-        if connect.is_none() {
-            self.connection.apply_config_overrides(
-                &new_config,
-                self.cli_overrides.stream_idle_timeout_secs,
-                false,
-                false,
-            );
-        }
+        // Always replace per-workspace request/endpoint overrides cleanly from `new_config` so
+        // Workspace A's trusted headers/overrides never bleed into Workspace B (even while a new
+        // endpoint connection is resolving).
+        self.connection.apply_config_overrides(
+            &new_config,
+            self.cli_overrides.stream_idle_timeout_secs,
+            false,
+            false,
+        );
 
         let reconnect_mcp = !new_config.mcp.is_empty();
         self.config = new_config;

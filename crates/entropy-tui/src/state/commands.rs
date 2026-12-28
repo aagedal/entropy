@@ -448,6 +448,15 @@ impl AppState {
 
     /// Lower-level variant of [`Self::save_project_config`] accepting an explicit trust store path (for tests).
     pub fn save_project_config_with_store(&mut self, trust_store_path: Option<&Path>) {
+        let conn = self.connection.clone();
+        self.save_project_config_for(&conn, trust_store_path);
+    }
+
+    pub(crate) fn save_project_config_for(
+        &mut self,
+        conn: &crate::Connection,
+        trust_store_path: Option<&Path>,
+    ) {
         let path = EntropyConfig::project_path(&self.workspace_root);
         // Never silently auto-trust an untrusted `.entropy/config.toml` that contains withheld
         // sensitive settings (hooks, MCP, tools, approvals, sandbox, etc.).
@@ -500,10 +509,10 @@ impl AppState {
         } else {
             EntropyConfig::default()
         };
-        if !self.connection.reachable
-            && self.connection.profile.is_none()
-            && self.connection.provider.is_none()
-            && self.connection.base_url.trim().is_empty()
+        if !conn.reachable
+            && conn.profile.is_none()
+            && conn.provider.is_none()
+            && conn.base_url.trim().is_empty()
         {
             self.push_notice(
                 "No endpoint connected to pin. Connect to a server or pick a preset in `/provider` first.",
@@ -511,14 +520,14 @@ impl AppState {
             );
             return;
         }
-        let endpoint_changed = if self.connection.profile.is_some() {
-            proj.profile != self.connection.profile
-        } else if self.connection.provider.is_some() {
-            proj.profile.is_some() || proj.provider != self.connection.provider
+        let endpoint_changed = if conn.profile.is_some() {
+            proj.profile != conn.profile
+        } else if conn.provider.is_some() {
+            proj.profile.is_some() || proj.provider != conn.provider
         } else {
             proj.profile.is_some()
                 || proj.provider.is_some()
-                || proj.base_url.as_deref() != Some(self.connection.base_url.as_str())
+                || proj.base_url.as_deref() != Some(conn.base_url.as_str())
         };
         // Clear previous endpoint overrides so the newly pinned target is unambiguous.
         proj.profile = None;
@@ -532,44 +541,44 @@ impl AppState {
             proj.extra_body.clear();
         }
 
-        if let Some(profile) = &self.connection.profile {
+        if let Some(profile) = &conn.profile {
             proj.profile = Some(profile.clone());
-        } else if let Some(provider) = &self.connection.provider {
+        } else if let Some(provider) = &conn.provider {
             proj.provider = Some(provider.clone());
             proj.wire = entropy::ProfileConfig::wire_override_for_target(
-                self.connection.wire,
+                conn.wire,
                 Some(provider.as_str()),
                 None,
             );
-            if let Some(env) = &self.connection.api_key_env {
+            if let Some(env) = &conn.api_key_env {
                 proj.api_key_env = Some(env.clone());
             }
-        } else if !self.connection.base_url.is_empty() {
-            proj.base_url = Some(self.connection.base_url.clone());
+        } else if !conn.base_url.is_empty() {
+            proj.base_url = Some(conn.base_url.clone());
             proj.wire = entropy::ProfileConfig::wire_override_for_target(
-                self.connection.wire,
+                conn.wire,
                 None,
-                Some(self.connection.base_url.as_str()),
+                Some(conn.base_url.as_str()),
             );
-            if let Some(env) = &self.connection.api_key_env {
+            if let Some(env) = &conn.api_key_env {
                 proj.api_key_env = Some(env.clone());
             }
         }
-        if !self.connection.model.is_empty() {
-            proj.model = Some(self.connection.model.clone());
+        if !conn.model.is_empty() {
+            proj.model = Some(conn.model.clone());
         } else {
             proj.model = None;
         }
-        if !self.connection.connecting {
-            proj.context_window = Some(self.connection.context_window);
+        if !conn.connecting {
+            proj.context_window = Some(conn.context_window);
         }
-        if self.connection.reasoning_effort != ReasoningEffort::Auto {
-            proj.reasoning_effort = Some(self.connection.reasoning_effort);
+        if conn.reasoning_effort != ReasoningEffort::Auto {
+            proj.reasoning_effort = Some(conn.reasoning_effort);
         } else {
             proj.reasoning_effort = None;
         }
-        if self.connection.reasoning_summary != ReasoningSummary::Auto {
-            proj.reasoning_summary = Some(self.connection.reasoning_summary);
+        if conn.reasoning_summary != ReasoningSummary::Auto {
+            proj.reasoning_summary = Some(conn.reasoning_summary);
         } else {
             proj.reasoning_summary = None;
         }
@@ -2287,35 +2296,60 @@ impl AppState {
                             self.config.web_search.enabled = Some(true);
                         }
                         self.toolset.web_search = true;
+                        self.toolset_user_override = true;
                         let prov = self.config.web_search.effective_provider();
+                        let suppressed_note = if self.plan_mode {
+                            " Note: currently suppressed while `/plan` mode is active (run `/plan off` to expose `web_search`)."
+                        } else if self.minimal_context {
+                            " Note: currently suppressed while `/minimal` mode is active (run `/minimal off` to expose `web_search`)."
+                        } else {
+                            ""
+                        };
                         if prov == entropy::WebSearchProviderKind::DuckDuckGo {
                             self.push_notice(
-                                "Web search enabled (provider: duckduckgo, zero-key default). Note: you can configure other providers (`searxng`, `firecrawl`, `kagi`, `brave`, `tavily`, `exa`) under `[web_search]` in `~/.config/entropy/config.toml`.",
-                                false,
+                                format!(
+                                    "Web search enabled (provider: duckduckgo, zero-key default).{suppressed_note} Note: you can configure other providers (`searxng`, `firecrawl`, `kagi`, `brave`, `tavily`, `exa`) under `[web_search]` in `~/.config/entropy/config.toml`."
+                                ),
+                                !suppressed_note.is_empty(),
                             );
                         } else {
                             self.push_notice(
                                 format!(
-                                    "Web search enabled (provider: {}). You can adjust provider URLs/keys under `[web_search]` in `~/.config/entropy/config.toml`.",
+                                    "Web search enabled (provider: {}).{suppressed_note} You can adjust provider URLs/keys under `[web_search]` in `~/.config/entropy/config.toml`.",
                                     prov.as_str()
                                 ),
-                                false,
+                                !suppressed_note.is_empty(),
                             );
                         }
                     }
                     "off" | "disable" => {
                         self.config.web_search.enabled = Some(false);
                         self.toolset.web_search = false;
+                        self.toolset_user_override = true;
                         self.push_notice(
                             "Web search disabled (0 tool schema tokens).",
                             false,
                         );
                     }
                     "" | "status" | "show" => {
-                        let enabled = self.config.web_search.is_enabled();
+                        let effective_enabled = self.effective_toolset().web_search;
+                        let configured_enabled =
+                            self.toolset.web_search || self.config.web_search.is_enabled();
                         let prov = self.config.web_search.effective_provider();
-                        let state_str = if !enabled {
-                            "off (run `/web-search on` to enable)".to_string()
+                        let state_str = if !effective_enabled {
+                            if configured_enabled && self.plan_mode {
+                                format!(
+                                    "suppressed by `/plan` mode (configured provider: {}; run `/plan off` to expose)",
+                                    prov.as_str()
+                                )
+                            } else if configured_enabled && self.minimal_context {
+                                format!(
+                                    "suppressed by `/minimal` mode (configured provider: {}; run `/minimal off` to expose)",
+                                    prov.as_str()
+                                )
+                            } else {
+                                "off (run `/web-search on` to enable)".to_string()
+                            }
                         } else if !self.sandbox.allows_network() {
                             format!(
                                 "blocked by offline sandbox (`--sandbox workspace`; configured provider: {})",

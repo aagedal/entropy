@@ -186,7 +186,10 @@ pub(crate) async fn probe_codex(
 ) -> anyhow::Result<(Vec<ModelInfo>, Option<String>, Vec<ExternalToolInfo>)> {
     let mut proc = CodexClientProcess::spawn(spec, workspace_root).await?;
     let (models, default_model) = proc.list_models().await?;
-    let tools = proc.list_tools().await;
+    let tools = proc
+        .list_tools()
+        .await
+        .unwrap_or_else(|_| catalog_codex_tools(ExternalToolSource::Catalog));
     Ok((models, default_model, tools))
 }
 
@@ -208,6 +211,9 @@ pub(crate) struct CodexClientProcess {
     next_id: u64,
     active_thread_id: Option<String>,
     applied_sandbox: Option<&'static str>,
+    /// Set once the transport is desynchronized (timeout, cancel mid-RPC, EOF, line overflow, or
+    /// cancel-grace force-kill) so warm-pool callers evict the process immediately.
+    tainted: bool,
 }
 
 impl Drop for CodexClientProcess {
@@ -260,13 +266,14 @@ impl CodexClientProcess {
             next_id: 1,
             active_thread_id: None,
             applied_sandbox: None,
+            tainted: false,
         };
         proc.initialize().await?;
         Ok(proc)
     }
 
     pub(crate) fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        !self.tainted && matches!(self.child.try_wait(), Ok(None))
     }
 
     async fn send_json(&mut self, msg: &Value) -> anyhow::Result<()> {
@@ -298,13 +305,18 @@ impl CodexClientProcess {
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.send_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        }))
-        .await?;
+        if let Err(e) = self
+            .send_json(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .await
+        {
+            self.tainted = true;
+            return Err(e);
+        }
 
         let deadline = tokio::time::Instant::now() + HARNESS_RPC_TIMEOUT;
         loop {
@@ -317,18 +329,27 @@ impl CodexClientProcess {
                         std::future::pending::<()>().await;
                     }
                 } => {
+                    self.tainted = true;
                     bail!("cancelled while waiting for Codex `{method}`");
                 }
                 _ = tokio::time::sleep_until(deadline) => {
+                    self.tainted = true;
                     let tail = format_stderr_tail(&self.stderr_tail).await;
                     bail!("Codex app-server timed out waiting for `{method}`{tail}");
                 }
                 res = self.stdout.next_line() => {
-                    let Some(line) = res? else {
-                        let tail = format_stderr_tail(&self.stderr_tail).await;
-                        bail!("Codex app-server closed stdout while waiting for `{method}`{tail}");
-                    };
-                    line
+                    match res {
+                        Ok(Some(line)) => line,
+                        Ok(None) => {
+                            self.tainted = true;
+                            let tail = format_stderr_tail(&self.stderr_tail).await;
+                            bail!("Codex app-server closed stdout while waiting for `{method}`{tail}");
+                        }
+                        Err(e) => {
+                            self.tainted = true;
+                            return Err(e);
+                        }
+                    }
                 }
             };
             let trimmed = line.trim();
@@ -427,17 +448,29 @@ impl CodexClientProcess {
         Ok((out, default_model))
     }
 
-    pub(crate) async fn list_tools(&mut self) -> Vec<ExternalToolInfo> {
+    pub(crate) async fn list_tools(&mut self) -> anyhow::Result<Vec<ExternalToolInfo>> {
         let mut out = catalog_codex_tools(ExternalToolSource::Live);
-        if let Ok(Ok(res)) = tokio::time::timeout(
+        match tokio::time::timeout(
             std::time::Duration::from_secs(2),
             self.call_simple("mcpServerStatus/list", json!({})),
         )
         .await
         {
-            out.extend(parse_codex_mcp_status_tools(&res));
+            Ok(Ok(res)) => {
+                out.extend(parse_codex_mcp_status_tools(&res));
+                Ok(out)
+            }
+            // Server replied cleanly with a JSON-RPC error (e.g. `-32601` MethodNotFound on older
+            // Codex versions): stream stays synchronized and built-in live tools are authoritative.
+            Ok(Err(_)) if !self.tainted => Ok(out),
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                // Dropping `call_simple` mid-flight leaves an unanswered RPC on stdout, so taint
+                // the process for eviction and avoid suppressing future MCP discovery.
+                self.tainted = true;
+                bail!("Codex app-server timed out waiting for `mcpServerStatus/list`");
+            }
         }
-        out
     }
 
     pub(crate) async fn compact_thread(&mut self, thread_id: &str) -> anyhow::Result<()> {
@@ -497,14 +530,17 @@ impl CodexClientProcess {
             if let Some(m) = model {
                 params["model"] = Value::String(m.to_string());
             }
-            if self
+            match self
                 .call_simple_cancellable("thread/resume", params, Some(stopped))
                 .await
-                .is_ok()
             {
-                self.active_thread_id = Some(saved.session_id.clone());
-                self.applied_sandbox = Some(sandbox);
-                return Ok(saved.session_id.clone());
+                Ok(_) => {
+                    self.active_thread_id = Some(saved.session_id.clone());
+                    self.applied_sandbox = Some(sandbox);
+                    return Ok(saved.session_id.clone());
+                }
+                Err(e) if self.tainted => return Err(e),
+                Err(_) => {}
             }
             if *stopped.borrow() {
                 bail!("cancelled");
@@ -624,6 +660,7 @@ impl CodexClientProcess {
                         std::future::pending::<()>().await;
                     }
                 }, if cancel_deadline.is_some() => {
+                    self.tainted = true;
                     entropy::tools::kill_process_group(self.child.id());
                     let _ = self.child.start_kill();
                     break;

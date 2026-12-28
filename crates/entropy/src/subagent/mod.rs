@@ -1854,7 +1854,8 @@ async fn run_subagent_loop_with_capabilities_body(
                 // Before completing, atomically drain any mid-flight coordinator steers or close
                 // `steer_rx` under the manager lock so acknowledged steers are never dropped
                 // during teardown or on the final step.
-                if step + 1 < max_steps {
+                let mut saved_late_steers = 0usize;
+                if can_retry {
                     let late_steers = try_close_or_drain_bg_steers(sessions, &mut steer_rx);
                     if !late_steers.is_empty() {
                         let masked_body = secret_masker.mask(&late_steers.join("\n")).into_owned();
@@ -1881,9 +1882,30 @@ async fn run_subagent_loop_with_capabilities_body(
                         continue;
                     }
                 } else {
-                    close_bg_steers(sessions, &mut steer_rx);
+                    let late_steers = close_and_drain_bg_steers(sessions, &mut steer_rx);
+                    if !late_steers.is_empty() {
+                        saved_late_steers = late_steers.len();
+                        let masked_body = secret_masker.mask(&late_steers.join("\n")).into_owned();
+                        let combined = format!("[Coordinator steer]\n{masked_body}");
+                        let steer_msg = json!({ "role": "user", "content": combined });
+                        messages.push(steer_msg.clone());
+                        save_child_message(
+                            persistence,
+                            &mut child_chat,
+                            steer_msg,
+                            "running",
+                            combine_persisted_usage(
+                                prior_usage,
+                                has_prior_usage,
+                                run_usage,
+                                has_run_usage,
+                            ),
+                            started_at,
+                        )
+                        .await;
+                    }
                 }
-                let base = if trimmed.is_empty() {
+                let mut base = if trimmed.is_empty() {
                         format!(
                             "Sub-agent stopped early after a degenerate repetition loop ({}).",
                             abort.summary()
@@ -1894,6 +1916,13 @@ async fn run_subagent_loop_with_capabilities_body(
                             abort.summary()
                         )
                     };
+                if saved_late_steers > 0 {
+                    base.push_str(&format!(
+                        "\n\n[Note: {saved_late_steers} late coordinator steer{} arrived at the sub-agent limit and {} saved for resume.]",
+                        if saved_late_steers == 1 { "" } else { "s" },
+                        if saved_late_steers == 1 { "was" } else { "were" },
+                    ));
+                }
                     workspace
                         .stop_background_processes_and_wait(Duration::from_secs(2))
                         .await;
@@ -1944,7 +1973,8 @@ async fn run_subagent_loop_with_capabilities_body(
                         .await;
                         continue;
                     }
-                    if step + 1 < max_steps {
+                    let mut saved_late_steers = 0usize;
+                    if can_retry {
                         let late_steers = try_close_or_drain_bg_steers(sessions, &mut steer_rx);
                         if !late_steers.is_empty() {
                             let masked_body = secret_masker.mask(&late_steers.join("\n")).into_owned();
@@ -1971,9 +2001,38 @@ async fn run_subagent_loop_with_capabilities_body(
                             continue;
                         }
                     } else {
-                        close_bg_steers(sessions, &mut steer_rx);
+                        let late_steers = close_and_drain_bg_steers(sessions, &mut steer_rx);
+                        if !late_steers.is_empty() {
+                            saved_late_steers = late_steers.len();
+                            let masked_body =
+                                secret_masker.mask(&late_steers.join("\n")).into_owned();
+                            let combined = format!("[Coordinator steer]\n{masked_body}");
+                            let steer_msg = json!({ "role": "user", "content": combined });
+                            messages.push(steer_msg.clone());
+                            save_child_message(
+                                persistence,
+                                &mut child_chat,
+                                steer_msg,
+                                "running",
+                                combine_persisted_usage(
+                                    prior_usage,
+                                    has_prior_usage,
+                                    run_usage,
+                                    has_run_usage,
+                                ),
+                                started_at,
+                            )
+                            .await;
+                        }
                     }
-                    let base = "Sub-agent response was truncated at the token limit before producing a final summary.".to_string();
+                    let mut base = "Sub-agent response was truncated at the token limit before producing a final summary.".to_string();
+                    if saved_late_steers > 0 {
+                        base.push_str(&format!(
+                            "\n\n[Note: {saved_late_steers} late coordinator steer{} arrived at the sub-agent limit and {} saved for resume.]",
+                            if saved_late_steers == 1 { "" } else { "s" },
+                            if saved_late_steers == 1 { "was" } else { "were" },
+                        ));
+                    }
                     workspace
                         .stop_background_processes_and_wait(Duration::from_secs(2))
                         .await;
@@ -2092,7 +2151,8 @@ async fn run_subagent_loop_with_capabilities_body(
                 // Before completing, atomically drain any mid-flight coordinator steers or close
                 // `steer_rx` under the manager lock so acknowledged steers are never dropped
                 // during teardown or on the final step.
-                if step + 1 < max_steps {
+                let mut saved_late_steers = 0usize;
+                if can_retry {
                     let late_steers = try_close_or_drain_bg_steers(sessions, &mut steer_rx);
                     if !late_steers.is_empty() {
                         let masked_body = secret_masker.mask(&late_steers.join("\n")).into_owned();
@@ -2119,9 +2179,30 @@ async fn run_subagent_loop_with_capabilities_body(
                         continue;
                     }
                 } else {
-                    close_bg_steers(sessions, &mut steer_rx);
+                    let late_steers = close_and_drain_bg_steers(sessions, &mut steer_rx);
+                    if !late_steers.is_empty() {
+                        saved_late_steers = late_steers.len();
+                        let masked_body = secret_masker.mask(&late_steers.join("\n")).into_owned();
+                        let combined = format!("[Coordinator steer]\n{masked_body}");
+                        let steer_msg = json!({ "role": "user", "content": combined });
+                        messages.push(steer_msg.clone());
+                        save_child_message(
+                            persistence,
+                            &mut child_chat,
+                            steer_msg,
+                            "running",
+                            combine_persisted_usage(
+                                prior_usage,
+                                has_prior_usage,
+                                run_usage,
+                                has_run_usage,
+                            ),
+                            started_at,
+                        )
+                        .await;
+                    }
                 }
-                let base = if trimmed.is_empty() {
+                let mut base = if trimmed.is_empty() {
                     if reply.is_thinking_only_stop() {
                         "Sub-agent stopped after reasoning without producing a final summary."
                             .to_string()
@@ -2135,6 +2216,13 @@ async fn run_subagent_loop_with_capabilities_body(
                 } else {
                     trimmed.to_string()
                 };
+                if saved_late_steers > 0 {
+                    base.push_str(&format!(
+                        "\n\n[Note: {saved_late_steers} late coordinator steer{} arrived at the sub-agent limit and {} saved for resume.]",
+                        if saved_late_steers == 1 { "" } else { "s" },
+                        if saved_late_steers == 1 { "was" } else { "were" },
+                    ));
+                }
                 workspace
                     .stop_background_processes_and_wait(Duration::from_secs(2))
                     .await;

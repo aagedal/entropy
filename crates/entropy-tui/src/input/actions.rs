@@ -76,7 +76,17 @@ pub(crate) fn dispatch_action(
             state.models_seq = state.models_seq.wrapping_add(1);
             let seq = state.connect_seq;
             let chat_id = state.chat.id.clone();
-            state.thread_connect_seq.insert(chat_id.clone(), seq);
+            if let Some(prev_seq) = state.thread_connect_seq.insert(chat_id.clone(), seq) {
+                state.pending_connect_persist.remove(&prev_seq);
+            }
+            let intent = crate::state::ConnectPersistIntent {
+                pin: std::mem::take(&mut state.pin_after_connect),
+                persist_provider: std::mem::take(&mut state.persist_after_connect),
+                persist_api_key: std::mem::take(&mut state.persist_api_key_after_connect),
+            };
+            if intent.any() {
+                state.pending_connect_persist.insert(seq, intent);
+            }
             state
                 .thread_models_seq
                 .insert(chat_id.clone(), state.models_seq);
@@ -96,7 +106,17 @@ pub(crate) fn dispatch_action(
             state.models_seq = state.models_seq.wrapping_add(1);
             let seq = state.connect_seq;
             let chat_id = state.chat.id.clone();
-            state.thread_connect_seq.insert(chat_id.clone(), seq);
+            if let Some(prev_seq) = state.thread_connect_seq.insert(chat_id.clone(), seq) {
+                state.pending_connect_persist.remove(&prev_seq);
+            }
+            let intent = crate::state::ConnectPersistIntent {
+                pin: std::mem::take(&mut state.pin_after_connect),
+                persist_provider: std::mem::take(&mut state.persist_after_connect),
+                persist_api_key: std::mem::take(&mut state.persist_api_key_after_connect),
+            };
+            if intent.any() {
+                state.pending_connect_persist.insert(seq, intent);
+            }
             state
                 .thread_models_seq
                 .insert(chat_id.clone(), state.models_seq);

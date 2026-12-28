@@ -395,6 +395,11 @@ fn parse_unified_diff(text: &str) -> Result<Vec<PatchOp>, String> {
             ops.push(PatchOp::Delete { path: old_path });
         } else {
             let move_to = (old_path != new_path).then_some(new_path);
+            if hunks.is_empty() && move_to.is_none() {
+                return Err(format!(
+                    "unified diff update for `{old_path}` contains no hunks"
+                ));
+            }
             ops.push(PatchOp::Update {
                 path: old_path,
                 move_to,
@@ -844,5 +849,16 @@ fn b() {
             }
             other => panic!("expected Update, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn unified_diff_without_hunks_or_rename_is_rejected() {
+        let hunkless = "\
+--- a/f.rs
++++ b/f.rs
+Binary files a/f.rs and b/f.rs differ
+";
+        let err = parse_patch(hunkless).expect_err("hunkless unified diff update must be rejected");
+        assert!(err.to_string().contains("no hunks"), "{err}");
     }
 }

@@ -1225,6 +1225,10 @@ pub(super) fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool
                     || t == "-f"
                     || t == "--file"
                     || t.starts_with("--file=")
+                    || t == "--in"
+                    || t.starts_with("--in=")
+                    || t == "--in0"
+                    || t.starts_with("--in0=")
                     || t == "-L"
                     || t == "--follow"
                     || (t.starts_with('-')

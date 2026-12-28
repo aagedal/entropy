@@ -1461,3 +1461,46 @@ sys.exit(2)
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn bounded_line_reader_cancel_safe_during_oversized_drain_and_exact_limit() {
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    let (mut writer, reader) = tokio::io::duplex(64);
+    let mut lr = super::BoundedLineReader::new(BufReader::new(reader), 16);
+
+    let writer_task = tokio::spawn(async move {
+        // 1. Exact `max_bytes` line (16 bytes + `\n`) must succeed.
+        writer.write_all(b"0123456789abcdef\n").await.unwrap();
+        writer.flush().await.unwrap();
+        // 2. Oversized line delivered in two chunks so the reader is cancelled mid-drain.
+        writer.write_all(b"AAAAAAAAAAAAAAAAAAAA").await.unwrap();
+        writer.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        writer.write_all(b"TAIL_OF_OVERSIZED\nnext-valid\n").await.unwrap();
+        writer.flush().await.unwrap();
+    });
+
+    let exact = lr.next_line().await.unwrap().unwrap();
+    assert_eq!(exact, "0123456789abcdef");
+
+    // Cancel `next_line` mid-drain of the oversized line, then call `next_line` again:
+    // it must still return an overflow error (NOT `"TAIL_OF_OVERSIZED"`), and the
+    // following call must read `"next-valid"` cleanly.
+    let mut cancelled = false;
+    let err = loop {
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)), if !cancelled => {
+                cancelled = true;
+                continue;
+            }
+            res = lr.next_line() => break res.expect_err("oversized line must fail after cancel"),
+        }
+    };
+    assert!(cancelled);
+    assert!(err.to_string().contains("exceeding 16 bytes"), "{err}");
+
+    let next = lr.next_line().await.unwrap().unwrap();
+    assert_eq!(next, "next-valid");
+    writer_task.await.unwrap();
+}

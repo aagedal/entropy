@@ -1581,3 +1581,34 @@ diff --git a/src/lib.rs b/src/lib.rs
         "hidden .env stat/diff lines must be stripped across all commits:\n{filtered}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worktree_setup_command_does_not_hang_on_orphaned_stdout_holder() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-wt-setup-bg-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let started = std::time::Instant::now();
+    let res = worktree::run_worktree_setup_command(
+        &dir,
+        "sleep 30 & echo setup-ok",
+        std::time::Duration::from_secs(5),
+        &[],
+    )
+    .await;
+    assert!(res.is_ok(), "setup command should succeed: {res:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "setup command must not hang waiting for background grandchild holding stdout (elapsed {:?})",
+        started.elapsed()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

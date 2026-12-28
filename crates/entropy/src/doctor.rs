@@ -480,13 +480,36 @@ pub fn audit_workspace(
     if !has_stop_hook
         && let Some(detected) = detect_post_edit_check(workspace_root)
     {
-        findings.push(AuditFinding {
-            severity: AuditSeverity::Tip,
-            category: "Verification",
-            title: "No blocking Stop verification gate configured".into(),
-            detail: format!("Detected project verifier `{detected}`."),
-            suggestion: Some("Set `done_check = \"auto\"` (or a test command) in config.toml so failing checks loop back before finishing.".into()),
-        });
+        if config
+            .done_check
+            .as_deref()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"))
+            && !workspace_trusted
+        {
+            findings.push(AuditFinding {
+                severity: AuditSeverity::Tip,
+                category: "Verification",
+                title: "`done_check = \"auto\"` is paused until workspace is trusted".into(),
+                detail: format!(
+                    "Detected project verifier `{detected}`, but auto-detected Stop checks are skipped on untrusted workspaces."
+                ),
+                suggestion: Some(
+                    "Run `/trust` (or pass `--trust-workspace`) to enable auto-detected Stop verification."
+                        .into(),
+                ),
+            });
+        } else {
+            findings.push(AuditFinding {
+                severity: AuditSeverity::Tip,
+                category: "Verification",
+                title: "No blocking Stop verification gate configured".into(),
+                detail: format!("Detected project verifier `{detected}`."),
+                suggestion: Some(
+                    "Set `done_check = \"auto\"` (or a test command) in config.toml so failing checks loop back before finishing."
+                        .into(),
+                ),
+            });
+        }
     }
     if trust.is_untrusted() {
         findings.push(AuditFinding {
@@ -634,6 +657,43 @@ mod tests {
             report.sources
         );
         assert!(report.total_instruction_tokens > 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audit_workspace_notes_paused_auto_done_check_on_untrusted_workspace() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-doctor-auto-done-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+        let cfg = EntropyConfig {
+            done_check: Some("auto".into()),
+            ..Default::default()
+        };
+        let report = audit_workspace(
+            "demo",
+            &base,
+            32_768,
+            &cfg,
+            &WorkspaceTrustStatus::NoProjectConfig,
+        );
+        let verif = report
+            .findings
+            .iter()
+            .find(|f| f.category == "Verification")
+            .expect("expected Verification finding");
+        assert!(
+            verif.title.contains("paused until workspace is trusted"),
+            "expected paused-until-trusted tip, got: {verif:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

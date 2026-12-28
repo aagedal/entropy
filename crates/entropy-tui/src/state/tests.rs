@@ -1060,15 +1060,21 @@ async fn slash_enter_alt_enter_provider_ctrl_s_and_rewind_reset_behave_cleanly()
     assert!(!state.pin_after_connect);
 
     // 4b. `Ctrl+S` on a concrete preset does not overwrite `state.connection` with an unresolved stub;
-    //     instead it sets `pin_after_connect` to pin once resolved.
+    //     instead it records a per-seq pin intent to pin once resolved without leaking bare flags.
     state.open_providers_overlay();
     if let Some(Overlay::Providers { items, selected, .. }) = &mut state.overlay {
         *selected = items.iter().position(|p| p.target == "openrouter").unwrap();
     }
     crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL), &tx);
     assert_eq!(state.connection.base_url, prev_url);
-    assert!(state.pin_after_connect);
-    state.pin_after_connect = false;
+    assert!(
+        state
+            .pending_connect_persist
+            .get(&state.connect_seq)
+            .is_some_and(|i| i.pin)
+    );
+    assert!(!state.pin_after_connect);
+    state.pending_connect_persist.remove(&state.connect_seq);
 
     // 5. `Alt+Enter` during `/compact` (busy without active follow_up channel) keeps composer text.
     state.overlay = None;
@@ -5502,6 +5508,177 @@ fn multi_thread_connection_events_composer_undo_state_race_rewind_and_followup_i
     assert!(
         state.chat.external_session.is_none(),
         "in-place rewind must clear chat.external_session"
+    );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn multi_thread_connect_persist_profile_toolset_and_web_search_status_stay_isolated() {
+    let mut state = test_state();
+
+    // Configure two profiles: `minprof` (minimal_context = true) and `fullprof` (default tools).
+    state.config.profiles.insert(
+        "minprof".into(),
+        entropy::ProfileConfig {
+            provider: Some("ollama".into()),
+            model: Some("qwen3-min".into()),
+            minimal_context: Some(true),
+            ..Default::default()
+        },
+    );
+    state.config.profiles.insert(
+        "fullprof".into(),
+        entropy::ProfileConfig {
+            provider: Some("ollama".into()),
+            model: Some("qwen3-full".into()),
+            ..Default::default()
+        },
+    );
+
+    // 1. Thread A connects to `minprof` (activating minimal_context & ApprovalPolicy::Never).
+    let thread_a = state.chat.id.clone();
+    state.chat.messages.push(serde_json::json!({ "role": "user", "content": "thread a" }));
+    state.approvals = ApprovalPolicy::Commands;
+    state.connection = Connection {
+        profile: Some("minprof".into()),
+        provider: Some("ollama".into()),
+        model: "qwen3-min".into(),
+        base_url: "http://127.0.0.1:11434/v1".into(),
+        reachable: true,
+        ..state.connection.clone()
+    };
+    state.sync_minimal_context_for_active_profile();
+    assert!(state.minimal_context);
+    assert_eq!(state.approvals, ApprovalPolicy::Never);
+    assert!(state.toolset.is_bash_only());
+
+    // Open Thread B and connect it to `fullprof`.
+    state.open_new_thread(true);
+    let thread_b = state.chat.id.clone();
+    assert_ne!(thread_a, thread_b);
+    state.chat.messages.push(serde_json::json!({ "role": "user", "content": "thread b" }));
+    state.connection = Connection {
+        profile: Some("fullprof".into()),
+        provider: Some("ollama".into()),
+        model: "qwen3-full".into(),
+        base_url: "http://127.0.0.1:11434/v1".into(),
+        reachable: true,
+        ..state.connection.clone()
+    };
+    state.sync_minimal_context_for_active_profile();
+    assert!(!state.minimal_context);
+    assert_eq!(state.approvals, ApprovalPolicy::Commands);
+    assert!(!state.toolset.is_bash_only());
+
+    // Background turn policy for Thread A while Thread B is foreground must resolve Thread A's profile.
+    let bg_a_conn = state
+        .background_threads
+        .get(&thread_a)
+        .unwrap()
+        .connection
+        .clone();
+    let (bg_ts, bg_min, bg_pol) = state.resolved_turn_policy_for_connection(&bg_a_conn);
+    assert!(bg_min);
+    assert!(bg_ts.is_bash_only());
+    assert_eq!(bg_pol, ApprovalPolicy::Never);
+
+    // Switching foreground back to Thread A restores minimal_context & ApprovalPolicy::Never,
+    // and switching back to Thread B restores full toolset & ApprovalPolicy::Commands.
+    state.switch_to_thread_or_session(&thread_a);
+    assert_eq!(state.chat.id, thread_a);
+    assert!(state.minimal_context);
+    assert_eq!(state.approvals, ApprovalPolicy::Never);
+    assert!(state.toolset.is_bash_only());
+
+    // Background turn policy for Thread B while Thread A is foreground must NOT inherit Never!
+    let bg_b_conn = state
+        .background_threads
+        .get(&thread_b)
+        .unwrap()
+        .connection
+        .clone();
+    let (bg_ts_b, bg_min_b, bg_pol_b) = state.resolved_turn_policy_for_connection(&bg_b_conn);
+    assert!(!bg_min_b);
+    assert!(!bg_ts_b.is_bash_only());
+    assert_eq!(bg_pol_b, ApprovalPolicy::Commands);
+
+    state.switch_to_thread_or_session(&thread_b);
+    assert_eq!(state.chat.id, thread_b);
+    assert!(!state.minimal_context);
+    assert_eq!(state.approvals, ApprovalPolicy::Commands);
+    assert!(!state.toolset.is_bash_only());
+
+    // 2. Per-seq connect persistence intent must execute for a background thread and never leak
+    //    into the foreground thread.
+    let seq_a = state.connect_seq.wrapping_add(10);
+    state.thread_connect_seq.insert(thread_a.clone(), seq_a);
+    state.pending_connect_persist.insert(
+        seq_a,
+        ConnectPersistIntent {
+            pin: true,
+            persist_provider: false,
+            persist_api_key: false,
+        },
+    );
+    let bg_conn_updated = Connection {
+        profile: Some("minprof".into()),
+        provider: Some("ollama".into()),
+        model: "qwen3-pinned".into(),
+        base_url: "http://127.0.0.1:11434/v1".into(),
+        reachable: true,
+        ..state.connection.clone()
+    };
+    state.apply_event(TuiEvent::Connected {
+        seq: seq_a,
+        chat_id: Some(thread_a.clone()),
+        connection: bg_conn_updated,
+    });
+    assert!(
+        !state.pending_connect_persist.contains_key(&seq_a),
+        "background Connected must consume its per-seq persistence intent"
+    );
+    let pinned_path = entropy::EntropyConfig::project_path(&state.workspace_root);
+    let pinned = entropy::EntropyConfig::load_file(&pinned_path)
+        .expect("background thread pin intent must write .entropy/config.toml");
+    assert_eq!(pinned.model.as_deref(), Some("qwen3-pinned"));
+
+    // 3. `/web-search status` must reflect `effective_toolset().web_search` and `/plan` suppression.
+    state.toolset.web_search = true;
+    state.config.web_search.enabled = Some(false);
+    state.notices.clear();
+    let _ = state.handle_slash_command("/web-search status");
+    assert!(
+        state
+            .notices
+            .last()
+            .is_some_and(|n| n.text.contains("Web search: on")),
+        "status must reflect effective_toolset().web_search when enabled via /tools: {:?}",
+        state.notices
+    );
+
+    state.plan_mode = true;
+    state.notices.clear();
+    let _ = state.handle_slash_command("/web-search status");
+    assert!(
+        state
+            .notices
+            .last()
+            .is_some_and(|n| n.text.contains("suppressed by `/plan`")),
+        "status must report /plan suppression: {:?}",
+        state.notices
+    );
+
+    state.notices.clear();
+    let _ = state.handle_slash_command("/web-search on");
+    assert!(state.toolset_user_override);
+    assert!(
+        state
+            .notices
+            .last()
+            .is_some_and(|n| n.text.contains("currently suppressed while `/plan`")),
+        "/web-search on must note /plan suppression: {:?}",
+        state.notices
     );
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);

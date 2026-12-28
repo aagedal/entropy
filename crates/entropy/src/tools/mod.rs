@@ -96,8 +96,11 @@ pub fn kind_for_args(name: &str, raw_args: &str) -> Kind {
         return Kind::Reads;
     }
     if name == "memory" {
-        let op = crate::wire::parse_tool_args_object(raw_args)
-            .and_then(|v| v.get("op").and_then(serde_json::Value::as_str).map(str::to_ascii_lowercase));
+        let op = crate::wire::parse_tool_args_object(raw_args).and_then(|v| {
+            v.get("op")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+        });
         if matches!(op.as_deref(), Some("add" | "remove")) {
             return Kind::Changes;
         }
@@ -794,9 +797,13 @@ fn compute_omitted_line_span(
     if total_lines <= 1 {
         return None;
     }
+    let head_ends_at_newline = text.as_bytes().get(head_end_byte) == Some(&b'\n');
+    if head_ends_at_newline && tail_start_byte <= head_end_byte.saturating_add(1) {
+        return None;
+    }
     let head = &text[..head_end_byte];
     let head_newlines = head.bytes().filter(|&b| b == b'\n').count();
-    let start_line = (head_newlines + 1).min(total_lines);
+    let start_line = (head_newlines + if head_ends_at_newline { 2 } else { 1 }).min(total_lines);
     let mid_newlines = text[head_end_byte..tail_start_byte.max(head_end_byte)]
         .bytes()
         .filter(|&b| b == b'\n')
@@ -931,6 +938,36 @@ mod registry_unit_tests {
         let cjk = format!("{}\n{}\n{}", "日本語".repeat(15), "中".repeat(40), "文".repeat(30));
         let clipped_cjk = clip(&cjk, 40);
         assert!(clipped_cjk.contains("chars omitted"), "{clipped_cjk}");
+    }
+
+    #[test]
+    fn omitted_line_span_excludes_complete_head_line_and_memory_op_trims_whitespace() {
+        let multiline: String = (1..=40)
+            .map(|i| format!("compiler diagnostic line {i:02}: ok\n"))
+            .collect();
+        let clipped = clip(&multiline, 260);
+        let (head_part, rest) = clipped.split_once("\n… [").unwrap();
+        let head_line_count = head_part.lines().count();
+        let (banner, tail_part) = rest.split_once("] …\n").unwrap();
+        let expected_start = head_line_count + 1;
+        let expected_end = 40 - tail_part.lines().count();
+        assert!(
+            banner.contains(&format!("(lines {expected_start}–{expected_end})")),
+            "omitted line span should start after the last printed head line ({expected_start}–{expected_end}): {banner:?}"
+        );
+
+        assert_eq!(
+            kind_for_args("memory", r#"{"op": " add ", "note": "remember"}"#),
+            Kind::Changes
+        );
+        assert_eq!(
+            kind_for_args("memory", r#"{"op": "  remove\t", "note": "old"}"#),
+            Kind::Changes
+        );
+        assert_eq!(
+            kind_for_args("memory", r#"{"op": " list "}"#),
+            Kind::Reads
+        );
     }
 }
 

@@ -512,6 +512,9 @@ impl AppState {
             unread: false,
         };
         self.background_threads.insert(parked_id, bg);
+        self.pin_after_connect = false;
+        self.persist_after_connect = false;
+        self.persist_api_key_after_connect = false;
         self.clear_foreground_ephemeral_ui();
     }
 
@@ -570,6 +573,7 @@ impl AppState {
         self.composer.reset_for_context_switch(&bg.composer_draft);
         self.on_composer_edited();
         self.clear_foreground_ephemeral_ui();
+        self.sync_minimal_context_for_active_profile_quiet();
         self.sync_active_thread_registration();
         // If this idle thread has an interrupted dangling tool call (e.g. from disk before it was
         // parked) and no `/continue` hint yet, surface the recovery notice just like a fresh resume.

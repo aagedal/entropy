@@ -361,6 +361,12 @@ impl TurnCheckpoint {
                     repo_root.display()
                 );
             }
+            if git_root_matching_workspace(&canon_repo).is_none() {
+                anyhow::bail!(
+                    "refusing to diff git checkpoint: `{}` is not a git repository root",
+                    repo_root.display()
+                );
+            }
             let next_tree = following.iter().find_map(|n| {
                 let same_repo = n
                     .git_repo_root

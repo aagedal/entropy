@@ -29,7 +29,8 @@ pub use self::shell_parse::{
 };
 pub(crate) use self::dangerous::contains_non_tmp_recursive_rm;
 pub(crate) use self::shell_parse::{
-    ScanParenResult, extract_inline_command_substitutions, scan_dollar_brace_end,
+    ScanParenResult, extract_inline_command_substitutions, scan_backtick_end,
+    scan_dollar_brace_end, scan_dollar_paren_end,
 };
 
 use self::dangerous::*;

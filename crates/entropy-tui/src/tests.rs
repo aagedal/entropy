@@ -1970,8 +1970,15 @@ async fn provider_picker_prompts_for_missing_api_key_inline_with_masking_and_pas
     let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
     assert!(state.overlay.is_none());
     assert!(state.connection.connecting);
-    assert!(state.persist_after_connect);
-    assert!(state.persist_api_key_after_connect);
+    let intent = state
+        .pending_connect_persist
+        .get(&state.connect_seq)
+        .copied()
+        .expect("expected per-seq persist intent");
+    assert!(intent.persist_provider);
+    assert!(intent.persist_api_key);
+    assert!(!state.persist_after_connect);
+    assert!(!state.persist_api_key_after_connect);
     assert!(
         state
             .notices
@@ -4551,4 +4558,30 @@ FOO = "bar"
     assert_eq!(prof.base_url.as_deref(), Some("http://127.0.0.1:8001/v1"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_cli_toolset_preserves_web_fetch_and_web_search_flags() {
+    use clap::Parser;
+
+    let cfg = EntropyConfig::default();
+
+    // --tool-preset lean --web-fetch --web-search must enable both web tools.
+    let cli = Cli::try_parse_from(["entropy", "--tool-preset", "lean", "--web-fetch", "--web-search"])
+        .unwrap();
+    let ts = resolve_cli_toolset(&cli, &cfg).unwrap().expect("toolset");
+    assert!(ts.web_fetch, "--web-fetch must survive --tool-preset lean");
+    assert!(ts.web_search, "--web-search must survive --tool-preset lean");
+    assert!(ts.read && ts.bash && !ts.subagent);
+
+    // --tools +lsp --web-fetch must enable both lsp and web_fetch.
+    let cli2 = Cli::try_parse_from(["entropy", "--tools", "+lsp", "--web-fetch"]).unwrap();
+    let ts2 = resolve_cli_toolset(&cli2, &cfg).unwrap().expect("toolset");
+    assert!(ts2.lsp);
+    assert!(ts2.web_fetch, "--web-fetch must survive --tools +lsp");
+
+    // Explicit negation `-web_fetch` in `--tools` still wins.
+    let cli3 = Cli::try_parse_from(["entropy", "--tools=-web_fetch", "--web-fetch"]).unwrap();
+    let ts3 = resolve_cli_toolset(&cli3, &cfg).unwrap().expect("toolset");
+    assert!(!ts3.web_fetch, "explicit -web_fetch must negate web_fetch");
 }

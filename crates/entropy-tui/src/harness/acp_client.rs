@@ -342,6 +342,9 @@ pub(crate) struct AcpClientProcess {
     init_result: Value,
     session_result: Value,
     advertised_commands: Vec<Value>,
+    /// Set once the transport is desynchronized (timeout, cancel mid-RPC, EOF, line overflow, or
+    /// cancel-grace force-kill) so warm-pool callers evict the process immediately.
+    tainted: bool,
 }
 
 impl Drop for AcpClientProcess {
@@ -396,6 +399,7 @@ impl AcpClientProcess {
             init_result: Value::Null,
             session_result: Value::Null,
             advertised_commands: Vec::new(),
+            tainted: false,
         };
         proc.initialize().await?;
         Ok(proc)
@@ -406,7 +410,7 @@ impl AcpClientProcess {
     }
 
     pub(crate) fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        !self.tainted && matches!(self.child.try_wait(), Ok(None))
     }
 
     async fn send_json(&mut self, msg: &Value) -> anyhow::Result<()> {
@@ -438,13 +442,18 @@ impl AcpClientProcess {
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.send_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        }))
-        .await?;
+        if let Err(e) = self
+            .send_json(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .await
+        {
+            self.tainted = true;
+            return Err(e);
+        }
 
         let deadline = tokio::time::Instant::now() + HARNESS_RPC_TIMEOUT;
         loop {
@@ -457,18 +466,27 @@ impl AcpClientProcess {
                         std::future::pending::<()>().await;
                     }
                 } => {
+                    self.tainted = true;
                     bail!("cancelled while waiting for ACP `{method}`");
                 }
                 _ = tokio::time::sleep_until(deadline) => {
+                    self.tainted = true;
                     let tail = format_stderr_tail(&self.stderr_tail).await;
                     bail!("ACP harness timed out waiting for `{method}`{tail}");
                 }
                 res = self.stdout.next_line() => {
-                    let Some(line) = res? else {
-                        let tail = format_stderr_tail(&self.stderr_tail).await;
-                        bail!("ACP harness closed stdout while waiting for `{method}`{tail}");
-                    };
-                    line
+                    match res {
+                        Ok(Some(line)) => line,
+                        Ok(None) => {
+                            self.tainted = true;
+                            let tail = format_stderr_tail(&self.stderr_tail).await;
+                            bail!("ACP harness closed stdout while waiting for `{method}`{tail}");
+                        }
+                        Err(e) => {
+                            self.tainted = true;
+                            return Err(e);
+                        }
+                    }
                 }
             };
             let trimmed = line.trim();
@@ -551,7 +569,7 @@ impl AcpClientProcess {
             .filter(|s| s.kind == ExternalHarnessKind::Acp && !s.session_id.trim().is_empty())
         {
             if self.supports_resume_session {
-                if self
+                match self
                     .call_simple_cancellable(
                         "session/resume",
                         json!({
@@ -562,13 +580,16 @@ impl AcpClientProcess {
                         Some(stopped),
                     )
                     .await
-                    .is_ok()
                 {
-                    self.active_session_id = Some(saved.session_id.clone());
-                    return Ok(saved.session_id.clone());
+                    Ok(_) => {
+                        self.active_session_id = Some(saved.session_id.clone());
+                        return Ok(saved.session_id.clone());
+                    }
+                    Err(e) if self.tainted => return Err(e),
+                    Err(_) => {}
                 }
-            } else if self.supports_load_session
-                && self
+            } else if self.supports_load_session {
+                match self
                     .call_simple_cancellable(
                         "session/load",
                         json!({
@@ -579,10 +600,14 @@ impl AcpClientProcess {
                         Some(stopped),
                     )
                     .await
-                    .is_ok()
-            {
-                self.active_session_id = Some(saved.session_id.clone());
-                return Ok(saved.session_id.clone());
+                {
+                    Ok(_) => {
+                        self.active_session_id = Some(saved.session_id.clone());
+                        return Ok(saved.session_id.clone());
+                    }
+                    Err(e) if self.tainted => return Err(e),
+                    Err(_) => {}
+                }
             }
             if *stopped.borrow() {
                 bail!("cancelled");
@@ -623,23 +648,32 @@ impl AcpClientProcess {
         let started = Instant::now();
         let session_id = self.ensure_session(req, chat, &mut stopped).await?;
 
-        // Apply optional model / plan-mode changes best-effort.
+        // Apply optional model / plan-mode changes best-effort; still propagate transport/timeout
+        // failures and honour cancellation (leaving `self.tainted = true` so the pool evicts).
         if let Some(model) = req
             .model
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
             && self.applied_model.as_deref() != Some(model)
-            && self
+        {
+            match self
                 .call_simple_cancellable(
                     "session/set_model",
                     json!({ "sessionId": session_id, "modelId": model }),
                     Some(&mut stopped),
                 )
                 .await
-                .is_ok()
-        {
-            self.applied_model = Some(model.to_string());
+            {
+                Ok(_) => self.applied_model = Some(model.to_string()),
+                Err(e) if self.tainted => {
+                    if *stopped.borrow() {
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
+                Err(_) => {}
+            }
         }
         let target_mode = if req.plan_mode { "plan" } else { "build" };
         if self.applied_mode.as_deref() != Some(target_mode) {
@@ -653,6 +687,12 @@ impl AcpClientProcess {
             {
                 Ok(_) => {
                     self.applied_mode = Some(target_mode.to_string());
+                }
+                Err(e) if self.tainted => {
+                    if *stopped.borrow() {
+                        return Ok(());
+                    }
+                    return Err(e);
                 }
                 Err(_) if req.plan_mode && !*stopped.borrow() => {
                     sink.emit(HarnessEvent::Notice {
@@ -721,6 +761,7 @@ impl AcpClientProcess {
                         std::future::pending::<()>().await;
                     }
                 }, if cancel_deadline.is_some() => {
+                    self.tainted = true;
                     entropy::tools::kill_process_group(self.child.id());
                     let _ = self.child.start_kill();
                     break;

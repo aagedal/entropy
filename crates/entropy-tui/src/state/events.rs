@@ -1260,6 +1260,7 @@ impl AppState {
                         return;
                     }
                     if target_chat_id != &self.chat.id {
+                        let seq_intent = self.pending_connect_persist.remove(&seq);
                         let Some(bg) = self.background_threads.get_mut(target_chat_id) else {
                             return;
                         };
@@ -1298,7 +1299,7 @@ impl AppState {
                         };
                         let switched_ext = bg.connection.external_harness != conn.external_harness;
                         bg.usage_size = conn.context_window;
-                        bg.connection = conn;
+                        bg.connection = conn.clone();
                         if let Some(msg) = summary
                             && (!reachable || had_prior || bg.connection.startup_warning.is_some())
                         {
@@ -1306,6 +1307,23 @@ impl AppState {
                         }
                         if switched_ext {
                             self.invalidate_external_harness_for_chat(target_chat_id);
+                        }
+                        if let Some(intent) = seq_intent {
+                            if intent.pin && conn.reachable && !conn.model.is_empty() {
+                                let trust_path = entropy::WorkspaceTrustStore::default_path();
+                                self.save_project_config_for(&conn, trust_path.as_deref());
+                            }
+                            if intent.persist_provider
+                                && (conn.auto_detected
+                                    || conn.reachable
+                                    || conn.profile.is_some()
+                                    || conn.provider.is_some())
+                            {
+                                self.persist_provider_settings_for(&conn);
+                            }
+                            if intent.persist_api_key && conn.reachable {
+                                self.persist_global_api_key_for(&conn);
+                            }
                         }
                         return;
                     }
@@ -1417,22 +1435,24 @@ impl AppState {
                 {
                     self.push_notice(msg, !reachable);
                 }
-                if self.pin_after_connect {
-                    self.pin_after_connect = false;
-                    if self.connection.reachable && !self.connection.model.is_empty() {
-                        self.save_project_config();
-                    }
+                let intent = self
+                    .pending_connect_persist
+                    .remove(&seq)
+                    .unwrap_or_else(|| super::ConnectPersistIntent {
+                        pin: std::mem::take(&mut self.pin_after_connect),
+                        persist_provider: std::mem::take(&mut self.persist_after_connect),
+                        persist_api_key: std::mem::take(&mut self.persist_api_key_after_connect),
+                    });
+                if intent.pin && self.connection.reachable && !self.connection.model.is_empty() {
+                    self.save_project_config();
                 }
-                let save_api_key = std::mem::take(&mut self.persist_api_key_after_connect);
-                if self.persist_after_connect {
-                    self.persist_after_connect = false;
-                    if self.connection.auto_detected
+                if intent.persist_provider
+                    && (self.connection.auto_detected
                         || self.connection.reachable
                         || self.connection.profile.is_some()
-                        || self.connection.provider.is_some()
-                    {
-                        self.persist_provider_settings();
-                    }
+                        || self.connection.provider.is_some())
+                {
+                    self.persist_provider_settings();
                 }
                 self.sync_minimal_context_for_active_profile();
                 if switched_ext && !self.connection.is_external_harness() {
@@ -1441,7 +1461,7 @@ impl AppState {
                         *draft = effective;
                     }
                 }
-                if save_api_key && self.connection.reachable {
+                if intent.persist_api_key && self.connection.reachable {
                     self.persist_global_api_key();
                 }
             }
