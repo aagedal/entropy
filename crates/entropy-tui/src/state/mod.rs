@@ -416,7 +416,7 @@ impl AppState {
         let toolset = if minimal_context {
             entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal)
         } else if plan_mode {
-            entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly)
+            initial_toolset.for_plan_mode()
         } else {
             initial_toolset
         };

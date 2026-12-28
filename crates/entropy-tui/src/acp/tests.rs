@@ -3469,3 +3469,40 @@ async fn acp_sink_and_replay_emit_reasoning_content_fallback() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn acp_effective_toolset_intersects_plan_mode_with_base_except_minimal() {
+    let conn = Connection::pending(&crate::connect::ConnectionSpec::default());
+    let caps = WorkspaceCapabilities {
+        edits: false,
+        bash: false,
+        subagents: true,
+    };
+
+    // ChatOnly stays 0 tools in Plan mode.
+    let mut cfg = EntropyConfig {
+        toolset: entropy::ToolSet::from_preset(entropy::ToolPreset::ChatOnly).to_config(),
+        ..Default::default()
+    };
+    assert!(acp_effective_toolset(&cfg, &conn, caps, true).is_empty());
+
+    // `--tools read` stays `read`-only in Plan mode.
+    cfg.toolset = entropy::ToolSet::parse_cli_spec("read", entropy::ToolSet::default())
+        .unwrap()
+        .to_config();
+    let read_only = acp_effective_toolset(&cfg, &conn, caps, true);
+    assert!(read_only.read);
+    assert_eq!(read_only.enabled_count(), 1);
+
+    // Minimal falls back to ReadOnly in Plan mode (still honoring `!caps.subagents`).
+    cfg.toolset = entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal).to_config();
+    assert_eq!(
+        acp_effective_toolset(&cfg, &conn, caps, true),
+        entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly)
+    );
+    let no_sub = WorkspaceCapabilities {
+        subagents: false,
+        ..caps
+    };
+    assert!(!acp_effective_toolset(&cfg, &conn, no_sub, true).subagent);
+}

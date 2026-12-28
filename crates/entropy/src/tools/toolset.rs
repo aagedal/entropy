@@ -560,6 +560,41 @@ impl ToolSet {
         self.web_fetch || self.web_search
     }
 
+    /// Narrows a base toolset for read-only Plan mode (or `--no-edits --no-bash`).
+    ///
+    /// - If `self` is bash-only ([`ToolPreset::Minimal`]), falls back to [`ToolPreset::ReadOnly`]
+    ///   so Plan mode remains useful when starting from Minimal mode.
+    /// - Otherwise, intersects `self` with [`ToolPreset::ReadOnly`] (bitwise AND of each tool
+    ///   flag) so stricter toolsets like [`ToolPreset::ChatOnly`] or `--tools read` stay narrowed
+    ///   instead of widening to all read-only tools.
+    pub const fn for_plan_mode(self) -> Self {
+        let ro = Self::from_preset(ToolPreset::ReadOnly);
+        if self.is_bash_only() {
+            return ro;
+        }
+        Self {
+            read: self.read && ro.read,
+            glob: self.glob && ro.glob,
+            grep: self.grep && ro.grep,
+            write: self.write && ro.write,
+            edit: self.edit && ro.edit,
+            apply_patch: self.apply_patch && ro.apply_patch,
+            bash: self.bash && ro.bash,
+            subagent: self.subagent && ro.subagent,
+            swarm: self.swarm && ro.swarm,
+            board: self.board && ro.board,
+            tasks: self.tasks && ro.tasks,
+            ask_user: self.ask_user && ro.ask_user,
+            memory: self.memory && ro.memory,
+            git_read: self.git_read && ro.git_read,
+            web_fetch: self.web_fetch && ro.web_fetch,
+            web_search: self.web_search && ro.web_search,
+            lsp: self.lsp && ro.lsp,
+            mcp: self.mcp && ro.mcp,
+            custom: self.custom && ro.custom,
+        }
+    }
+
     /// Returns the matching built-in preset, or `None` when customized.
     pub fn matching_preset(&self) -> Option<ToolPreset> {
         ToolPreset::ALL
@@ -955,5 +990,57 @@ mod tests {
         assert_eq!(none.enabled_count(), 0);
 
         assert!(ToolSet::parse_cli_spec("not_a_tool", ToolSet::default()).is_err());
+    }
+
+    #[test]
+    fn for_plan_mode_intersects_with_read_only_except_minimal_fallback() {
+        let ro = ToolSet::from_preset(ToolPreset::ReadOnly);
+
+        // ChatOnly stays 0 tools.
+        let chat = ToolSet::from_preset(ToolPreset::ChatOnly).for_plan_mode();
+        assert!(chat.is_empty());
+        assert_eq!(chat.enabled_count(), 0);
+
+        // `--tools read` stays `read`-only instead of widening to all read-only tools.
+        let read_only_single = ToolSet::parse_cli_spec("read", ToolSet::default())
+            .unwrap()
+            .for_plan_mode();
+        assert!(read_only_single.read);
+        assert_eq!(read_only_single.enabled_count(), 1);
+        assert!(!read_only_single.glob && !read_only_single.grep && !read_only_single.subagent);
+
+        // Minimal (bash-only) falls back to ReadOnly so Plan mode remains useful.
+        let minimal = ToolSet::from_preset(ToolPreset::Minimal).for_plan_mode();
+        assert_eq!(minimal, ro);
+
+        // Default intersects with ReadOnly (`git_read` was disabled in Default, so it stays off).
+        let default_plan = ToolSet::from_preset(ToolPreset::Default).for_plan_mode();
+        assert!(default_plan.is_read_only());
+        assert!(
+            default_plan.read
+                && default_plan.glob
+                && default_plan.grep
+                && default_plan.subagent
+                && default_plan.lsp
+        );
+        assert!(
+            !default_plan.git_read
+                && !default_plan.write
+                && !default_plan.edit
+                && !default_plan.bash
+                && !default_plan.tasks
+                && !default_plan.ask_user
+                && !default_plan.mcp
+                && !default_plan.custom
+        );
+
+        // Lean (`read, write, edit, bash`) intersects down to `read` only.
+        let lean_plan = ToolSet::from_preset(ToolPreset::Lean).for_plan_mode();
+        assert!(lean_plan.read);
+        assert_eq!(lean_plan.enabled_count(), 1);
+
+        // All intersects down to full ReadOnly preset.
+        let all_plan = ToolSet::from_preset(ToolPreset::All).for_plan_mode();
+        assert_eq!(all_plan, ro);
     }
 }

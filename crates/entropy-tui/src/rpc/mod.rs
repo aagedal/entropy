@@ -265,8 +265,8 @@ where
         };
     }
 
-    let initial_ts = rpc_effective_toolset(&cfg);
-    let initial_minimal = rpc_minimal_context(&cfg);
+    let initial_ts = rpc_effective_toolset(&cfg, plan_mode);
+    let initial_minimal = rpc_minimal_context(&cfg, plan_mode);
     let mut mcp_active_configs: std::collections::BTreeMap<String, entropy::McpServerConfig> =
         std::collections::BTreeMap::new();
     let mut mcp_manager: Option<Arc<McpManager>> = None;
@@ -440,6 +440,7 @@ where
     // so slow/hung MCP servers never block `ready` emission or stdin command handling.
     sync_rpc_mcp_manager(
         &cfg,
+        plan_mode,
         &mut mcp_active_configs,
         &mut mcp_manager,
         &mut mcp_pending,
@@ -892,7 +893,7 @@ where
                     RpcCommand::State => {
                         let (_, last_metrics, session_metrics) =
                             metrics_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        let minimal_context = rpc_minimal_context(&cfg);
+                        let minimal_context = rpc_minimal_context(&cfg, plan_mode);
                         write_ok(
                             &writer,
                             req_id,
@@ -936,12 +937,8 @@ where
                             &budget,
                             &chat.prune_state,
                         );
-                        let eff_toolset = if plan_mode {
-                            entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly)
-                        } else {
-                            rpc_effective_toolset(&cfg)
-                        };
-                        let minimal_context = rpc_minimal_context(&cfg);
+                        let eff_toolset = rpc_effective_toolset(&cfg, plan_mode);
+                        let minimal_context = rpc_minimal_context(&cfg, plan_mode);
                         let discovered_skills = if minimal_context {
                             Vec::new()
                         } else {
@@ -1547,6 +1544,7 @@ where
                                 cfg.capabilities.bash = false;
                                 sync_rpc_mcp_manager(
                                     &cfg,
+                                    plan_mode,
                                     &mut mcp_active_configs,
                                     &mut mcp_manager,
                                     &mut mcp_pending,
@@ -1578,13 +1576,14 @@ where
                                 cfg.capabilities = build_capabilities;
                                 sync_rpc_mcp_manager(
                                     &cfg,
+                                    plan_mode,
                                     &mut mcp_active_configs,
                                     &mut mcp_manager,
                                     &mut mcp_pending,
                                     &mcp_sync_gen,
                                     &internal_tx,
                                 );
-                                let minimal_context = rpc_minimal_context(&cfg);
+                                let minimal_context = rpc_minimal_context(&cfg, plan_mode);
                                 write_ok(
                                     &writer,
                                     req_id,
@@ -1634,6 +1633,7 @@ where
                             .unwrap_or(cfg.connection.context_window);
                         sync_rpc_mcp_manager(
                             &cfg,
+                            plan_mode,
                             &mut mcp_active_configs,
                             &mut mcp_manager,
                             &mut mcp_pending,
@@ -1703,6 +1703,7 @@ where
                         cfg.sandbox = parsed;
                         sync_rpc_mcp_manager(
                             &cfg,
+                            plan_mode,
                             &mut mcp_active_configs,
                             &mut mcp_manager,
                             &mut mcp_pending,
@@ -2211,11 +2212,7 @@ fn spawn_rpc_turn(
     ));
     let git_checkpoints_enabled = cfg.config.git_checkpoints_enabled();
     let workspace_root_for_ckpt = cfg.workspace_root.clone();
-    let eff_toolset = if plan_mode {
-        entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly)
-    } else {
-        rpc_effective_toolset(cfg)
-    };
+    let eff_toolset = rpc_effective_toolset(cfg, plan_mode);
     let minimal_context =
         cfg.capabilities.bash && cfg.capabilities.edits && eff_toolset.is_bash_only();
     let discovered_skills = if minimal_context {
@@ -2332,11 +2329,16 @@ fn spawn_rpc_turn(
     Ok(())
 }
 
-fn rpc_effective_toolset(cfg: &RpcConfig) -> entropy::ToolSet {
+fn rpc_effective_toolset(cfg: &RpcConfig, plan_mode: bool) -> entropy::ToolSet {
     let model = (!cfg.connection.model.trim().is_empty()).then_some(cfg.connection.model.as_str());
-    let mut ts = cfg
+    let base = cfg
         .config
         .effective_toolset(cfg.connection.profile.as_deref(), model);
+    let mut ts = if plan_mode {
+        base.for_plan_mode()
+    } else {
+        base
+    };
     if !cfg.capabilities.edits {
         ts.write = false;
         ts.edit = false;
@@ -2352,20 +2354,24 @@ fn rpc_effective_toolset(cfg: &RpcConfig) -> entropy::ToolSet {
     ts
 }
 
-fn rpc_minimal_context(cfg: &RpcConfig) -> bool {
-    cfg.capabilities.bash && cfg.capabilities.edits && rpc_effective_toolset(cfg).is_bash_only()
+fn rpc_minimal_context(cfg: &RpcConfig, plan_mode: bool) -> bool {
+    !plan_mode
+        && cfg.capabilities.bash
+        && cfg.capabilities.edits
+        && rpc_effective_toolset(cfg, false).is_bash_only()
 }
 
 fn sync_rpc_mcp_manager(
     cfg: &RpcConfig,
+    plan_mode: bool,
     active_configs: &mut std::collections::BTreeMap<String, entropy::McpServerConfig>,
     mcp_manager: &mut Option<Arc<McpManager>>,
     mcp_pending: &mut Option<Arc<entropy::PendingMcpProvider>>,
     mcp_sync_gen: &Arc<AtomicU64>,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
 ) {
-    let eff_toolset = rpc_effective_toolset(cfg);
-    let minimal_context = rpc_minimal_context(cfg);
+    let eff_toolset = rpc_effective_toolset(cfg, plan_mode);
+    let minimal_context = rpc_minimal_context(cfg, plan_mode);
     let next = if minimal_context || !eff_toolset.mcp {
         std::collections::BTreeMap::new()
     } else {

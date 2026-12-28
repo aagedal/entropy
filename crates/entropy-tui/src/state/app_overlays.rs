@@ -1153,7 +1153,7 @@ impl AppState {
     /// Returns the effective [`entropy::ToolSet`] after enforcing Plan mode and hard capability bounds.
     pub fn effective_toolset(&self) -> entropy::ToolSet {
         let mut ts = if self.plan_mode {
-            entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly)
+            self.toolset.for_plan_mode()
         } else if self.minimal_context && self.capabilities.bash && self.capabilities.edits {
             entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal)
         } else {
@@ -1927,11 +1927,36 @@ impl AppState {
             self.approvals
         };
         if self.plan_mode {
-            return (
-                entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly),
-                false,
-                base_approvals,
-            );
+            let base = if self.cli_overrides.minimal_context {
+                entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal)
+            } else if let Some(ts) = self.cli_overrides.toolset {
+                ts
+            } else {
+                let active_model = (!conn.model.trim().is_empty()).then_some(conn.model.as_str());
+                let model_explicit = active_model
+                    .and_then(|m| self.config.lookup_model_toolset(m))
+                    .is_some_and(|t| !t.is_empty());
+                let profile_explicit = conn
+                    .profile
+                    .as_deref()
+                    .and_then(|name| self.config.profiles.get(name))
+                    .is_some_and(|p| p.minimal_context.is_some() || !p.toolset.is_empty());
+                if (self.minimal_context_user_override.is_some() || self.toolset_user_override)
+                    && !profile_explicit
+                    && !model_explicit
+                {
+                    self.toolset
+                } else {
+                    self.config
+                        .effective_toolset(conn.profile.as_deref(), active_model)
+                }
+            };
+            let mut ts = base.for_plan_mode();
+            if !self.capabilities.subagents {
+                ts.subagent = false;
+                ts.swarm = false;
+            }
+            return (ts, false, base_approvals);
         }
         if self.cli_overrides.minimal_context {
             return (
