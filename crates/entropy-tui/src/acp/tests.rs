@@ -3394,3 +3394,78 @@ async fn acp_sink_preserves_trailing_text_when_middle_tags_stripped_shorten_fina
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn acp_sink_and_replay_emit_reasoning_content_fallback() {
+    use entropy::{EventSink, HarnessEvent};
+
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-acp-reasoning-content-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (closed_tx, _closed_rx) = watch::channel(false);
+    let (writer, _closed_rx2, writer_done) =
+        AsyncFrameWriter::spawn(Box::new(SharedBuffer(out_buf.clone())), 256, closed_tx);
+    let sessions = Arc::new(SessionManager::new());
+    let pending_reqs = Arc::new(Mutex::new(HashMap::new()));
+    let next_id = Arc::new(AtomicU64::new(1));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (acp_sink, flusher) = sink::AcpEventSink::new(
+        "s_rc".into(),
+        dir.clone(),
+        writer.clone(),
+        sessions,
+        pending_reqs,
+        next_id,
+        cancelled,
+    );
+
+    acp_sink.emit(HarnessEvent::Message {
+        chat: "s_rc".into(),
+        message: json!({
+            "role": "assistant",
+            "reasoning_content": "live thought via reasoning_content",
+            "content": "live answer"
+        }),
+    });
+    drop(acp_sink);
+    let _ = flusher.await;
+
+    sink::replay_chat_history(
+        &writer,
+        "s_rc",
+        &dir,
+        &[json!({
+            "role": "assistant",
+            "reasoning_content": "replayed thought via reasoning_content",
+            "content": "replayed answer"
+        })],
+    )
+    .await;
+
+    drop(writer);
+    let _ = writer_done.await;
+
+    let emitted = read_emitted_json(&out_buf);
+    let thoughts: Vec<&str> = emitted
+        .iter()
+        .filter(|m| m.get("method").and_then(Value::as_str) == Some("session/update"))
+        .map(|m| &m["params"]["update"])
+        .filter(|u| u["sessionUpdate"] == "agent_thought_chunk")
+        .filter_map(|u| u["content"]["text"].as_str())
+        .collect();
+    assert!(
+        thoughts.contains(&"live thought via reasoning_content"),
+        "expected live reasoning_content thought chunk: {thoughts:?}"
+    );
+    assert!(
+        thoughts.contains(&"replayed thought via reasoning_content"),
+        "expected replayed reasoning_content thought chunk: {thoughts:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

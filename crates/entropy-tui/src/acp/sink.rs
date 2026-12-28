@@ -384,7 +384,11 @@ impl EventSink for AcpEventSink {
                 match message.get("role").and_then(Value::as_str) {
                     Some("assistant") => {
                         let mut cur = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(reasoning) = message.get("reasoning").and_then(Value::as_str) {
+                        if let Some(reasoning) = message
+                            .get("reasoning")
+                            .or_else(|| message.get("reasoning_content"))
+                            .and_then(Value::as_str)
+                        {
                             let tail = cur.reasoning.unemitted_tail_for_final(reasoning);
                             self.enqueue_durable_text("agent_thought_chunk", tail);
                         }
@@ -810,7 +814,10 @@ pub(super) async fn replay_chat_history(
                 }
             }
             Some("assistant") => {
-                if let Some(reasoning) = msg.get("reasoning").and_then(Value::as_str)
+                if let Some(reasoning) = msg
+                    .get("reasoning")
+                    .or_else(|| msg.get("reasoning_content"))
+                    .and_then(Value::as_str)
                     && !reasoning.is_empty()
                 {
                     emit_text_chunk(writer, session_id, "agent_thought_chunk", reasoning).await;
