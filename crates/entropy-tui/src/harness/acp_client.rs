@@ -20,10 +20,11 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, mpsc, watch};
 
 use super::{
-    DEFAULT_EXTERNAL_CONTEXT_WINDOW, ExternalToolInfo, ExternalToolSource, ExternalTurnRequest,
+    BoundedLineReader, DEFAULT_EXTERNAL_CONTEXT_WINDOW, ExternalToolInfo, ExternalToolSource,
+    ExternalTurnRequest, HARNESS_CANCEL_GRACE, HARNESS_RPC_TIMEOUT, MAX_HARNESS_LINE_BYTES,
     build_harness_command, emit_assistant_text, emit_assistant_tool_call, emit_tool_result,
     emit_turn_metrics, format_stderr_tail, normalize_external_tool_call, persist_external_chat,
-    read_bounded_line, request_external_approval, spawn_stderr_collector,
+    request_external_approval, spawn_stderr_collector,
 };
 
 const ACP_PROTOCOL_VERSION: u32 = 1;
@@ -330,7 +331,7 @@ pub(crate) fn parse_acp_session_models(res: &Value) -> (Vec<ModelInfo>, Option<S
 pub(crate) struct AcpClientProcess {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdout: BoundedLineReader<BufReader<ChildStdout>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     next_id: u64,
     active_session_id: Option<String>,
@@ -341,7 +342,12 @@ pub(crate) struct AcpClientProcess {
     init_result: Value,
     session_result: Value,
     advertised_commands: Vec<Value>,
-    line_buf: Vec<u8>,
+}
+
+impl Drop for AcpClientProcess {
+    fn drop(&mut self) {
+        entropy::tools::kill_process_group(self.child.id());
+    }
 }
 
 struct TrackedAcpTool {
@@ -379,7 +385,7 @@ impl AcpClientProcess {
         let mut proc = Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            stdout: BoundedLineReader::new(BufReader::new(stdout), MAX_HARNESS_LINE_BYTES),
             stderr_tail,
             next_id: 1,
             active_session_id: None,
@@ -390,7 +396,6 @@ impl AcpClientProcess {
             init_result: Value::Null,
             session_result: Value::Null,
             advertised_commands: Vec::new(),
-            line_buf: Vec::with_capacity(8192),
         };
         proc.initialize().await?;
         Ok(proc)
@@ -419,6 +424,18 @@ impl AcpClientProcess {
     }
 
     async fn call_simple(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
+        self.call_simple_cancellable(method, params, None).await
+    }
+
+    async fn call_simple_cancellable(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut stopped: Option<&mut watch::Receiver<bool>>,
+    ) -> anyhow::Result<Value> {
+        if stopped.as_ref().is_some_and(|s| *s.borrow()) {
+            bail!("cancelled");
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.send_json(&json!({
@@ -429,10 +446,30 @@ impl AcpClientProcess {
         }))
         .await?;
 
+        let deadline = tokio::time::Instant::now() + HARNESS_RPC_TIMEOUT;
         loop {
-            let Some(line) = read_bounded_line(&mut self.stdout, &mut self.line_buf).await? else {
-                let tail = format_stderr_tail(&self.stderr_tail).await;
-                bail!("ACP harness closed stdout while waiting for `{method}`{tail}");
+            let line = tokio::select! {
+                biased;
+                _ = async {
+                    if let Some(ref mut s) = stopped {
+                        super::wait_cancelled(s).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    bail!("cancelled while waiting for ACP `{method}`");
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    let tail = format_stderr_tail(&self.stderr_tail).await;
+                    bail!("ACP harness timed out waiting for `{method}`{tail}");
+                }
+                res = self.stdout.next_line() => {
+                    let Some(line) = res? else {
+                        let tail = format_stderr_tail(&self.stderr_tail).await;
+                        bail!("ACP harness closed stdout while waiting for `{method}`{tail}");
+                    };
+                    line
+                }
             };
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -441,33 +478,34 @@ impl AcpClientProcess {
             let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                 continue;
             };
+            // Handle notifications and reverse requests BEFORE matching response IDs so a
+            // server-initiated request sharing our numeric ID cannot be mistaken for our reply.
+            if val.get("method").is_some() {
+                if val["method"].as_str() == Some("session/update") {
+                    let upd = &val["params"]["update"];
+                    if upd["sessionUpdate"].as_str() == Some("available_commands_update")
+                        && let Some(cmds) = upd["availableCommands"].as_array()
+                    {
+                        self.advertised_commands = cmds.clone();
+                    }
+                }
+                if let Some(req_id) = val.get("id").cloned() {
+                    let _ = self
+                        .send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": { "code": -32601, "message": "method not supported during setup" }
+                        }))
+                        .await;
+                }
+                continue;
+            }
             if val.get("id").and_then(Value::as_u64) == Some(id) {
-                if let Some(err) = val.get("error") {
+                if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
                     let msg = err["message"].as_str().unwrap_or("ACP error");
                     bail!("ACP `{method}` failed: {msg}");
                 }
                 return Ok(val.get("result").cloned().unwrap_or(Value::Null));
-            }
-            // Capture `available_commands_update` notifications emitted during session setup.
-            if val["method"].as_str() == Some("session/update") {
-                let upd = &val["params"]["update"];
-                if upd["sessionUpdate"].as_str() == Some("available_commands_update")
-                    && let Some(cmds) = upd["availableCommands"].as_array()
-                {
-                    self.advertised_commands = cmds.clone();
-                }
-            }
-            // Reject unexpected reverse requests during setup cleanly.
-            if let Some(req_id) = val.get("id").cloned()
-                && val.get("method").is_some()
-            {
-                let _ = self
-                    .send_json(&json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": { "code": -32601, "message": "method not supported during setup" }
-                    }))
-                    .await;
             }
         }
     }
@@ -499,6 +537,7 @@ impl AcpClientProcess {
         &mut self,
         req: &ExternalTurnRequest,
         chat: &Chat,
+        stopped: &mut watch::Receiver<bool>,
     ) -> anyhow::Result<String> {
         if let Some(sid) = self.active_session_id.clone() {
             return Ok(sid);
@@ -513,13 +552,14 @@ impl AcpClientProcess {
         {
             if self.supports_resume_session {
                 if self
-                    .call_simple(
+                    .call_simple_cancellable(
                         "session/resume",
                         json!({
                             "sessionId": saved.session_id,
                             "cwd": cwd,
                             "mcpServers": [],
                         }),
+                        Some(stopped),
                     )
                     .await
                     .is_ok()
@@ -529,13 +569,14 @@ impl AcpClientProcess {
                 }
             } else if self.supports_load_session
                 && self
-                    .call_simple(
+                    .call_simple_cancellable(
                         "session/load",
                         json!({
                             "sessionId": saved.session_id,
                             "cwd": cwd,
                             "mcpServers": [],
                         }),
+                        Some(stopped),
                     )
                     .await
                     .is_ok()
@@ -543,15 +584,19 @@ impl AcpClientProcess {
                 self.active_session_id = Some(saved.session_id.clone());
                 return Ok(saved.session_id.clone());
             }
+            if *stopped.borrow() {
+                bail!("cancelled");
+            }
         }
 
         let res = self
-            .call_simple(
+            .call_simple_cancellable(
                 "session/new",
                 json!({
                     "cwd": cwd,
                     "mcpServers": [],
                 }),
+                Some(stopped),
             )
             .await?;
         self.session_result = res.clone();
@@ -576,7 +621,7 @@ impl AcpClientProcess {
         _follow_up_rx: mpsc::UnboundedReceiver<Value>,
     ) -> anyhow::Result<()> {
         let started = Instant::now();
-        let session_id = self.ensure_session(req, chat).await?;
+        let session_id = self.ensure_session(req, chat, &mut stopped).await?;
 
         // Apply optional model / plan-mode changes best-effort.
         if let Some(model) = req
@@ -586,9 +631,10 @@ impl AcpClientProcess {
             .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
             && self.applied_model.as_deref() != Some(model)
             && self
-                .call_simple(
+                .call_simple_cancellable(
                     "session/set_model",
                     json!({ "sessionId": session_id, "modelId": model }),
+                    Some(&mut stopped),
                 )
                 .await
                 .is_ok()
@@ -598,14 +644,18 @@ impl AcpClientProcess {
         let target_mode = if req.plan_mode { "plan" } else { "build" };
         if self.applied_mode.as_deref() != Some(target_mode)
             && self
-                .call_simple(
+                .call_simple_cancellable(
                     "session/set_mode",
                     json!({ "sessionId": session_id, "modeId": target_mode }),
+                    Some(&mut stopped),
                 )
                 .await
                 .is_ok()
         {
             self.applied_mode = Some(target_mode.to_string());
+        }
+        if *stopped.borrow() {
+            return Ok(());
         }
 
         persist_external_chat(
@@ -635,6 +685,7 @@ impl AcpClientProcess {
         let mut tracked_tools: HashMap<String, TrackedAcpTool> = HashMap::new();
         let mut tool_calls_count: usize = 0;
         let mut cancel_sent = false;
+        let mut cancel_deadline: Option<tokio::time::Instant> = None;
         let mut usage_used: u64 = 0;
         let mut usage_size: u64 = DEFAULT_EXTERNAL_CONTEXT_WINDOW;
 
@@ -643,6 +694,7 @@ impl AcpClientProcess {
                 biased;
                 _ = super::wait_cancelled(&mut stopped), if !cancel_sent => {
                     cancel_sent = true;
+                    cancel_deadline = Some(tokio::time::Instant::now() + HARNESS_CANCEL_GRACE);
                     let _ = self.send_json(&json!({
                         "jsonrpc": "2.0",
                         "method": "session/cancel",
@@ -650,11 +702,25 @@ impl AcpClientProcess {
                     })).await;
                     continue;
                 }
+                _ = async {
+                    if let Some(dl) = cancel_deadline {
+                        tokio::time::sleep_until(dl).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if cancel_deadline.is_some() => {
+                    entropy::tools::kill_process_group(self.child.id());
+                    let _ = self.child.start_kill();
+                    break;
+                }
                 Some(steer_msg) = steer_rx.recv() => {
                     let steer_text = super::extract_prompt_text_from_message(&steer_msg);
                     if !steer_text.trim().is_empty() {
+                        let steer_id = self.next_id;
+                        self.next_id += 1;
                         let _ = self.send_json(&json!({
                             "jsonrpc": "2.0",
+                            "id": steer_id,
                             "method": "session/prompt",
                             "params": {
                                 "sessionId": session_id,
@@ -665,7 +731,7 @@ impl AcpClientProcess {
                     }
                     continue;
                 }
-                line_res = read_bounded_line(&mut self.stdout, &mut self.line_buf) => line_res?,
+                line_res = self.stdout.next_line() => line_res?,
             };
 
             let Some(line) = next_line else {
@@ -684,8 +750,12 @@ impl AcpClientProcess {
             };
 
             // 1. Response to our `session/prompt` request -> turn finished.
-            if msg.get("id").and_then(Value::as_u64) == Some(prompt_id) {
-                if let Some(err) = msg.get("error") {
+            // Check `method.is_none()` first so a server-initiated reverse request sharing
+            // `prompt_id` in its own ID namespace cannot prematurely end the turn.
+            if msg.get("method").is_none()
+                && msg.get("id").and_then(Value::as_u64) == Some(prompt_id)
+            {
+                if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
                     let emsg = err["message"].as_str().unwrap_or("ACP prompt error");
                     if !cancel_sent {
                         bail!("ACP prompt failed: {emsg}");

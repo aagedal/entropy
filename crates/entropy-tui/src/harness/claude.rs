@@ -19,10 +19,11 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    DEFAULT_EXTERNAL_CONTEXT_WINDOW, ExternalHarnessRuntime, ExternalToolInfo, ExternalToolSource,
-    ExternalTurnRequest, build_harness_command, emit_assistant_text, emit_assistant_tool_call,
-    emit_tool_result, emit_turn_metrics, format_stderr_tail, normalize_external_tool_call,
-    persist_external_chat, read_bounded_line, request_external_approval, spawn_stderr_collector,
+    BoundedLineReader, DEFAULT_EXTERNAL_CONTEXT_WINDOW, ExternalHarnessRuntime, ExternalToolInfo,
+    ExternalToolSource, ExternalTurnRequest, MAX_HARNESS_LINE_BYTES, build_harness_command,
+    emit_assistant_text, emit_assistant_tool_call, emit_tool_result, emit_turn_metrics,
+    format_stderr_tail, normalize_external_tool_call, persist_external_chat,
+    request_external_approval, spawn_stderr_collector,
 };
 
 fn claude_builtin_summary(name: &str) -> (&'static str, &'static str) {
@@ -373,8 +374,14 @@ pub(crate) async fn run_claude_turn(
         .take()
         .context("Claude Code CLI missing stderr pipe")?;
     let stderr_tail = spawn_stderr_collector(stderr);
-    let mut reader = BufReader::new(stdout);
-    let mut line_buf = Vec::with_capacity(8192);
+    let mut reader = BoundedLineReader::new(BufReader::new(stdout), MAX_HARNESS_LINE_BYTES);
+    struct ChildGroupGuard(Option<u32>);
+    impl Drop for ChildGroupGuard {
+        fn drop(&mut self) {
+            entropy::tools::kill_process_group(self.0);
+        }
+    }
+    let mut _group_guard = ChildGroupGuard(child.id());
 
     // Send the user prompt as a stream-json user message envelope.
     let user_envelope = json!({
@@ -427,6 +434,7 @@ pub(crate) async fn run_claude_turn(
                     let _ = stdin.write_all(s.as_bytes()).await;
                     let _ = stdin.flush().await;
                 }
+                entropy::tools::kill_process_group(child.id());
                 let _ = child.start_kill();
                 break;
             }
@@ -445,7 +453,7 @@ pub(crate) async fn run_claude_turn(
                 }
                 continue;
             }
-            line_res = read_bounded_line(&mut reader, &mut line_buf) => line_res?,
+            line_res = reader.next_line() => line_res?,
         };
 
         let Some(line) = next_line else {
@@ -742,6 +750,12 @@ pub(crate) async fn run_claude_turn(
         .await
         .ok()
         .and_then(Result::ok);
+    if exit_status.is_some() {
+        _group_guard.0 = None;
+    } else {
+        entropy::tools::kill_process_group(_group_guard.0.take());
+        let _ = child.start_kill();
+    }
 
     // Settle any emitted tool_use without a tool_result (e.g. if cancelled mid-tool).
     for (call_id, name) in emitted_tools {

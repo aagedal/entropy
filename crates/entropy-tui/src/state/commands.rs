@@ -2026,6 +2026,16 @@ impl AppState {
                     );
                     return CommandAction::None;
                 }
+                if agent.profile.is_none() && self.connection.is_external_harness() {
+                    self.push_notice(
+                        format!(
+                            "`/agent {}` uses Entropy's native sub-agent engine and is unavailable with external CLI harness `{}` (set `profile:` in the agent definition or switch to a native model).",
+                            agent.name, self.connection.source_label
+                        ),
+                        true,
+                    );
+                    return CommandAction::None;
+                }
                 if !self.connection.is_ready() {
                     self.push_notice("No model selected. Run `/model` or `/provider` first.", true);
                     return CommandAction::None;
@@ -2057,6 +2067,16 @@ impl AppState {
             "learn" => {
                 if self.busy {
                     self.push_notice("Wait for the current turn to finish before running `/learn`.", true);
+                    return CommandAction::None;
+                }
+                if self.connection.is_external_harness() {
+                    self.push_notice(
+                        format!(
+                            "`/learn` uses Entropy's native LLM client and is unavailable with external CLI harness `{}`.",
+                            self.connection.source_label
+                        ),
+                        true,
+                    );
                     return CommandAction::None;
                 }
                 if !self.connection.is_ready() {
@@ -2629,6 +2649,16 @@ impl AppState {
             "handoff" => {
                 if self.busy {
                     self.push_notice("Wait for the current turn to finish before handing off.", true);
+                    return CommandAction::None;
+                }
+                if self.connection.is_external_harness() {
+                    self.push_notice(
+                        format!(
+                            "`/handoff` uses Entropy's native LLM client and is unavailable with external CLI harness `{}`.",
+                            self.connection.source_label
+                        ),
+                        true,
+                    );
                     return CommandAction::None;
                 }
                 if !self.connection.is_ready() {

@@ -25,10 +25,11 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, mpsc, watch};
 
 use super::{
-    DEFAULT_EXTERNAL_CONTEXT_WINDOW, ExternalToolInfo, ExternalToolSource, ExternalTurnRequest,
+    BoundedLineReader, DEFAULT_EXTERNAL_CONTEXT_WINDOW, ExternalToolInfo, ExternalToolSource,
+    ExternalTurnRequest, HARNESS_CANCEL_GRACE, HARNESS_RPC_TIMEOUT, MAX_HARNESS_LINE_BYTES,
     build_harness_command, emit_assistant_text, emit_assistant_tool_call, emit_tool_result,
     emit_turn_metrics, format_stderr_tail, normalize_external_tool_call, persist_external_chat,
-    read_bounded_line, request_external_approval, spawn_stderr_collector,
+    request_external_approval, spawn_stderr_collector,
 };
 
 /// Returns Codex CLI app-server built-in tool/capability entries.
@@ -202,11 +203,17 @@ pub(crate) async fn probe_codex_models(
 pub(crate) struct CodexClientProcess {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdout: BoundedLineReader<BufReader<ChildStdout>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     next_id: u64,
     active_thread_id: Option<String>,
-    line_buf: Vec<u8>,
+    applied_sandbox: Option<&'static str>,
+}
+
+impl Drop for CodexClientProcess {
+    fn drop(&mut self) {
+        entropy::tools::kill_process_group(self.child.id());
+    }
 }
 
 struct TrackedCodexTool {
@@ -248,11 +255,11 @@ impl CodexClientProcess {
         let mut proc = Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            stdout: BoundedLineReader::new(BufReader::new(stdout), MAX_HARNESS_LINE_BYTES),
             stderr_tail,
             next_id: 1,
             active_thread_id: None,
-            line_buf: Vec::with_capacity(8192),
+            applied_sandbox: None,
         };
         proc.initialize().await?;
         Ok(proc)
@@ -277,6 +284,18 @@ impl CodexClientProcess {
     }
 
     async fn call_simple(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
+        self.call_simple_cancellable(method, params, None).await
+    }
+
+    async fn call_simple_cancellable(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut stopped: Option<&mut watch::Receiver<bool>>,
+    ) -> anyhow::Result<Value> {
+        if stopped.as_ref().is_some_and(|s| *s.borrow()) {
+            bail!("cancelled");
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.send_json(&json!({
@@ -287,10 +306,30 @@ impl CodexClientProcess {
         }))
         .await?;
 
+        let deadline = tokio::time::Instant::now() + HARNESS_RPC_TIMEOUT;
         loop {
-            let Some(line) = read_bounded_line(&mut self.stdout, &mut self.line_buf).await? else {
-                let tail = format_stderr_tail(&self.stderr_tail).await;
-                bail!("Codex app-server closed stdout while waiting for `{method}`{tail}");
+            let line = tokio::select! {
+                biased;
+                _ = async {
+                    if let Some(ref mut s) = stopped {
+                        super::wait_cancelled(s).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    bail!("cancelled while waiting for Codex `{method}`");
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    let tail = format_stderr_tail(&self.stderr_tail).await;
+                    bail!("Codex app-server timed out waiting for `{method}`{tail}");
+                }
+                res = self.stdout.next_line() => {
+                    let Some(line) = res? else {
+                        let tail = format_stderr_tail(&self.stderr_tail).await;
+                        bail!("Codex app-server closed stdout while waiting for `{method}`{tail}");
+                    };
+                    line
+                }
             };
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -299,8 +338,23 @@ impl CodexClientProcess {
             let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                 continue;
             };
+            // Handle notifications and reverse requests BEFORE matching response IDs so a
+            // server-initiated request sharing our numeric ID cannot be mistaken for our reply,
+            // and reply `-32601` to reverse requests during setup to avoid deadlocks.
+            if val.get("method").is_some() {
+                if let Some(req_id) = val.get("id").cloned() {
+                    let _ = self
+                        .send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": { "code": -32601, "message": "method not supported during setup" }
+                        }))
+                        .await;
+                }
+                continue;
+            }
             if val.get("id").and_then(Value::as_u64) == Some(id) {
-                if let Some(err) = val.get("error") {
+                if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
                     let msg = err["message"].as_str().unwrap_or("Codex RPC error");
                     bail!("Codex `{method}` failed: {msg}");
                 }
@@ -397,10 +451,9 @@ impl CodexClientProcess {
         &mut self,
         req: &ExternalTurnRequest,
         chat: &Chat,
+        stopped: &mut watch::Receiver<bool>,
     ) -> anyhow::Result<String> {
-        if let Some(tid) = self.active_thread_id.clone() {
-            return Ok(tid);
-        }
+        let sandbox = codex_sandbox_mode(req.plan_mode, req.sandbox);
         let cwd = req.workspace_root.to_string_lossy().to_string();
         let model = req
             .model
@@ -408,7 +461,27 @@ impl CodexClientProcess {
             .map(str::trim)
             .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
         let approval_policy = codex_approval_policy(req.approvals);
-        let sandbox = codex_sandbox_mode(req.plan_mode, req.sandbox);
+
+        if let Some(tid) = self.active_thread_id.clone() {
+            if self.applied_sandbox == Some(sandbox) {
+                return Ok(tid);
+            }
+            // Sandbox or plan-mode policy changed on a warm thread: re-apply via `thread/resume`
+            // so switching into `/plan` (read-only) or `/sandbox workspace` takes effect.
+            let mut params = json!({
+                "threadId": tid,
+                "cwd": cwd,
+                "approvalPolicy": approval_policy,
+                "sandbox": sandbox,
+            });
+            if let Some(m) = model {
+                params["model"] = Value::String(m.to_string());
+            }
+            self.call_simple_cancellable("thread/resume", params, Some(stopped))
+                .await?;
+            self.applied_sandbox = Some(sandbox);
+            return Ok(tid);
+        }
 
         if let Some(saved) = chat
             .external_session
@@ -424,9 +497,17 @@ impl CodexClientProcess {
             if let Some(m) = model {
                 params["model"] = Value::String(m.to_string());
             }
-            if self.call_simple("thread/resume", params).await.is_ok() {
+            if self
+                .call_simple_cancellable("thread/resume", params, Some(stopped))
+                .await
+                .is_ok()
+            {
                 self.active_thread_id = Some(saved.session_id.clone());
+                self.applied_sandbox = Some(sandbox);
                 return Ok(saved.session_id.clone());
+            }
+            if *stopped.borrow() {
+                bail!("cancelled");
             }
         }
 
@@ -438,13 +519,16 @@ impl CodexClientProcess {
         if let Some(m) = model {
             params["model"] = Value::String(m.to_string());
         }
-        let res = self.call_simple("thread/start", params).await?;
+        let res = self
+            .call_simple_cancellable("thread/start", params, Some(stopped))
+            .await?;
         let tid = res["thread"]["id"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .context("Codex `thread/start` did not return `thread.id`")?
             .to_string();
         self.active_thread_id = Some(tid.clone());
+        self.applied_sandbox = Some(sandbox);
         Ok(tid)
     }
 
@@ -460,7 +544,7 @@ impl CodexClientProcess {
         _follow_up_rx: mpsc::UnboundedReceiver<Value>,
     ) -> anyhow::Result<()> {
         let started = Instant::now();
-        let thread_id = self.ensure_thread(req, chat).await?;
+        let thread_id = self.ensure_thread(req, chat, &mut stopped).await?;
 
         persist_external_chat(
             &req.store,
@@ -492,7 +576,9 @@ impl CodexClientProcess {
             turn_params["summary"] = Value::String(summary.to_string());
         }
 
-        let start_res = self.call_simple("turn/start", turn_params).await?;
+        let start_res = self
+            .call_simple_cancellable("turn/start", turn_params, Some(&mut stopped))
+            .await?;
         let mut active_turn_id = start_res["turn"]["id"].as_str().map(str::to_string);
 
         let mut streaming_text = String::new();
@@ -505,6 +591,8 @@ impl CodexClientProcess {
         let mut cache_write_tokens: u64 = 0;
         let mut context_window: u64 = DEFAULT_EXTERNAL_CONTEXT_WINDOW;
         let mut cancel_sent = false;
+        let mut interrupt_sent = false;
+        let mut cancel_deadline: Option<tokio::time::Instant> = None;
         let mut turn_error: Option<String> = None;
 
         loop {
@@ -512,7 +600,9 @@ impl CodexClientProcess {
                 biased;
                 _ = super::wait_cancelled(&mut stopped), if !cancel_sent => {
                     cancel_sent = true;
+                    cancel_deadline = Some(tokio::time::Instant::now() + HARNESS_CANCEL_GRACE);
                     if let Some(tid) = active_turn_id.as_deref() {
+                        interrupt_sent = true;
                         let req_id = self.next_id;
                         self.next_id += 1;
                         let _ = self.send_json(&json!({
@@ -526,6 +616,17 @@ impl CodexClientProcess {
                         })).await;
                     }
                     continue;
+                }
+                _ = async {
+                    if let Some(dl) = cancel_deadline {
+                        tokio::time::sleep_until(dl).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if cancel_deadline.is_some() => {
+                    entropy::tools::kill_process_group(self.child.id());
+                    let _ = self.child.start_kill();
+                    break;
                 }
                 Some(steer_msg) = steer_rx.recv() => {
                     let steer_text = super::extract_prompt_text_from_message(&steer_msg);
@@ -547,7 +648,7 @@ impl CodexClientProcess {
                     }
                     continue;
                 }
-                line_res = read_bounded_line(&mut self.stdout, &mut self.line_buf) => line_res?,
+                line_res = self.stdout.next_line() => line_res?,
             };
 
             let Some(line) = next_line else {
@@ -677,6 +778,22 @@ impl CodexClientProcess {
                 "turn/started" => {
                     if let Some(tid) = params["turn"]["id"].as_str() {
                         active_turn_id = Some(tid.to_string());
+                        if cancel_sent && !interrupt_sent {
+                            interrupt_sent = true;
+                            let req_id = self.next_id;
+                            self.next_id += 1;
+                            let _ = self
+                                .send_json(&json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "method": "turn/interrupt",
+                                    "params": {
+                                        "threadId": thread_id,
+                                        "turnId": tid,
+                                    }
+                                }))
+                                .await;
+                        }
                     }
                 }
                 "item/agentMessage/delta" | "item/plan/delta" => {

@@ -1580,6 +1580,12 @@ pub(crate) fn build_turn_config_with_host(
     non_interactive: bool,
     host: TurnHostOverrides,
 ) -> anyhow::Result<TurnConfig> {
+    if connection.is_external_harness() {
+        anyhow::bail!(
+            "External CLI harness `{}` is currently only supported in interactive TUI mode; select a native API profile or pass `--url`/`--model` for headless, ACP, or RPC mode.",
+            connection.source_label
+        );
+    }
     let folders = vec![WorkspaceFolder {
         path: workspace_root.clone(),
         writable: capabilities.edits,

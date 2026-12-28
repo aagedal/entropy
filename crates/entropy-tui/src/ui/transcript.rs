@@ -3009,6 +3009,18 @@ fn push_centered_divider(out: &mut Vec<Line<'static>>, text: &str, width: usize,
     ]));
 }
 
+/// Extracts trimmed thinking/reasoning text from an assistant transcript message.
+///
+/// Native Entropy turns persist reasoning under `reasoning`, while external CLI harnesses
+/// (and OpenAI-compatible exports) persist it under `reasoning_content`.
+fn extract_assistant_reasoning(msg: &Value) -> &str {
+    msg["reasoning"]
+        .as_str()
+        .or_else(|| msg["reasoning_content"].as_str())
+        .unwrap_or("")
+        .trim()
+}
+
 /// Renders the immutable thinking + Markdown content prefix of an assistant message.
 fn render_assistant_prefix_lines(
     msg: &Value,
@@ -3016,7 +3028,7 @@ fn render_assistant_prefix_lines(
     width: usize,
 ) -> Vec<Line<'static>> {
     let mut out = Vec::new();
-    let reasoning = msg["reasoning"].as_str().unwrap_or("").trim();
+    let reasoning = extract_assistant_reasoning(msg);
     let content = msg["content"].as_str().unwrap_or("").trim();
 
     if !reasoning.is_empty() {
@@ -3768,7 +3780,7 @@ fn push_raw_message_lines(
             out.push(Line::default());
         }
         "assistant" => {
-            let reasoning = msg["reasoning"].as_str().unwrap_or("").trim();
+            let reasoning = extract_assistant_reasoning(msg);
             if show_thinking && !reasoning.is_empty() {
                 out.push(Line::from(Span::styled("[thinking]", Style::default().fg(c_muted()))));
                 for line in wrap_plain(reasoning, width) {
@@ -3936,7 +3948,7 @@ pub fn render_message_for_scrollback_with_completed(
             out.push(Line::default());
         }
         "assistant" => {
-            let reasoning = msg["reasoning"].as_str().unwrap_or("").trim();
+            let reasoning = extract_assistant_reasoning(msg);
             let content = msg["content"].as_str().unwrap_or("").trim();
             if !reasoning.is_empty() {
                 render_thinking(&mut out, reasoning, effective_show_thinking, width, false);
@@ -4042,7 +4054,7 @@ pub fn format_plain_transcript(state: &AppState) -> String {
                 out.push_str("\n\n");
             }
             "assistant" => {
-                let reasoning = msg["reasoning"].as_str().unwrap_or("").trim();
+                let reasoning = extract_assistant_reasoning(msg);
                 if state.show_thinking && !reasoning.is_empty() {
                     out.push_str("[thinking]\n");
                     out.push_str(reasoning);

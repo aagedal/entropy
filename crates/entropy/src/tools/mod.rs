@@ -33,14 +33,14 @@ pub(crate) use process::{apply_noninteractive_git_ssh_env, interpolate_shell_tem
 pub(crate) use process::shell_single_quote;
 pub(crate) use process::{
     bash_output_has_failure_footer, build_command_blocking, is_bash_failure_status_line,
-    kill_process_group, kill_process_group_async, spawn_tokio_command,
+    kill_process_group_async, spawn_tokio_command,
 };
 pub use process::{
     BackgroundProcessManager, BackgroundProcessSnapshot, CommandOutput, CommandRunner,
     CustomToolRegistry, DEFAULT_FOREGROUND_BACKGROUND_SECS, DEFAULT_IDLE_BACKGROUND_SECS,
     DEFAULT_TIMEOUT, ForegroundOutcome, HEADLESS_IDLE_BACKGROUND_SECS, LocalShellRunner,
     MAX_CONFIGURABLE_TIMEOUT, MAX_TIMEOUT, OUTPUT_HEAD, OUTPUT_TAIL, OutputCallback,
-    PersistentShellRunner, ToolProvider, run_process, run_process_streaming,
+    PersistentShellRunner, ToolProvider, kill_process_group, run_process, run_process_streaming,
 };
 pub use web::{
     DEFAULT_WEB_FETCH_MAX_CHARS, HARD_WEB_FETCH_MAX_CHARS, WebFetchProvider, html_to_markdown,
