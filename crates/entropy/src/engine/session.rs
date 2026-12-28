@@ -127,7 +127,8 @@ impl BackgroundSubagentManager {
     /// Marks a background sub-agent completed/cancelled and wakes any `wait` calls.
     pub fn finish(&self, chat_id: &str, id: &str, output: String, cancelled: bool) {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get_mut(&Self::key(chat_id, id)) {
+        let finished_key = Self::key(chat_id, id);
+        if let Some(entry) = guard.get_mut(&finished_key) {
             entry.status = if cancelled {
                 BackgroundSubagentStatus::Cancelled
             } else {
@@ -137,17 +138,21 @@ impl BackgroundSubagentManager {
         }
         // Evict oldest completed entries for this chat if past the retention cap so unwaited
         // `status`-only background workers cannot accumulate unbounded outputs in RAM.
-        let mut completed: Vec<(Instant, String)> = guard
+        // Always evict already-delivered entries before undelivered ones, and never evict the
+        // just-finished worker ahead of other candidates.
+        let mut completed: Vec<(bool, bool, Instant, String)> = guard
             .iter()
             .filter(|(_, e)| {
                 e.chat_id == chat_id && e.status != BackgroundSubagentStatus::Running
             })
-            .map(|(k, e)| (e.started_at, k.clone()))
+            .map(|(k, e)| (!e.delivered, k == &finished_key, e.started_at, k.clone()))
             .collect();
         if completed.len() > MAX_RETAINED_DONE_BG_SUBAGENTS_PER_CHAT {
-            completed.sort_by_key(|(t, _)| *t);
+            completed.sort_by_key(|(undelivered, is_just_finished, t, _)| {
+                (*undelivered, *is_just_finished, *t)
+            });
             let excess = completed.len() - MAX_RETAINED_DONE_BG_SUBAGENTS_PER_CHAT;
-            for (_, key) in completed.into_iter().take(excess) {
+            for (_, _, _, key) in completed.into_iter().take(excess) {
                 guard.remove(&key);
             }
         }
@@ -1547,6 +1552,44 @@ mod tests {
         mgr.clear_all_file_trackers();
         assert!(mgr.file_tracker().is_empty());
         assert!(tracker_c.is_empty());
+    }
+
+    #[tokio::test]
+    async fn background_subagent_finish_evicts_delivered_entries_before_undelivered() {
+        let mgr = BackgroundSubagentManager::new();
+        // Start long-running worker bg-1 first (oldest started_at).
+        let (id_long, _cancel_long, _steer_long) = mgr.register("chat-1", "research", "long");
+
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        // Start, finish, and deliver 32 subsequent shorter workers while bg-1 is still running.
+        for i in 0..MAX_RETAINED_DONE_BG_SUBAGENTS_PER_CHAT {
+            let (id, _c, _s) = mgr.register("chat-1", "research", &format!("short-{i}"));
+            mgr.finish("chat-1", &id, format!("out-{i}"), false);
+            let waited = mgr
+                .wait(
+                    "chat-1",
+                    Some(id.as_str()),
+                    std::time::Duration::from_secs(1),
+                    cancel_rx.clone(),
+                )
+                .await;
+            assert!(waited.contains(&format!("out-{i}")), "{waited}");
+        }
+
+        // Now bg-1 finishes; it must NOT be evicted ahead of the 32 already-delivered entries!
+        mgr.finish("chat-1", &id_long, "LONG_WORKER_RESULT".into(), false);
+        let waited_long = mgr
+            .wait(
+                "chat-1",
+                Some(id_long.as_str()),
+                std::time::Duration::from_secs(1),
+                cancel_rx,
+            )
+            .await;
+        assert!(
+            waited_long.contains("LONG_WORKER_RESULT"),
+            "just-finished undelivered worker must not be evicted: {waited_long}"
+        );
     }
 }
 

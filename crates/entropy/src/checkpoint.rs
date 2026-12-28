@@ -137,6 +137,105 @@ fn count_unified_diff_stats(diff: &str) -> (usize, usize, usize) {
     (files, additions, deletions)
 }
 
+/// Collects repo-relative paths emitted in a Git unified diff (`diff --git`, `---`/`+++`,
+/// `rename`/`copy` headers) so hybrid checkpoints do not duplicate files already covered by
+/// `diff_git_trees`.
+fn collect_unified_diff_paths(diff: &str, out: &mut std::collections::HashSet<String>) {
+    let mut in_header = false;
+    let mut pending_diff_git: Option<&str> = None;
+    let mut had_explicit = false;
+    let mut header_seen = std::collections::HashSet::new();
+    let mut header_paths = Vec::new();
+
+    let flush_pending = |in_header: &mut bool,
+                         pending_diff_git: &mut Option<&str>,
+                         had_explicit: &mut bool,
+                         header_seen: &mut std::collections::HashSet<String>,
+                         header_paths: &mut Vec<String>,
+                         out: &mut std::collections::HashSet<String>| {
+        if !*in_header {
+            return;
+        }
+        *in_header = false;
+        if let Some(rest) = pending_diff_git.take()
+            && !*had_explicit
+        {
+            header_seen.clear();
+            header_paths.clear();
+            crate::subagent::parse_diff_git_header(rest, header_seen, header_paths);
+            for p in header_paths.drain(..) {
+                out.insert(p);
+            }
+        }
+        *had_explicit = false;
+    };
+
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush_pending(
+                &mut in_header,
+                &mut pending_diff_git,
+                &mut had_explicit,
+                &mut header_seen,
+                &mut header_paths,
+                out,
+            );
+            in_header = true;
+            pending_diff_git = Some(rest);
+            had_explicit = false;
+            continue;
+        }
+        if !in_header {
+            continue;
+        }
+        if line.starts_with("@@ ") || line == "GIT binary patch" {
+            flush_pending(
+                &mut in_header,
+                &mut pending_diff_git,
+                &mut had_explicit,
+                &mut header_seen,
+                &mut header_paths,
+                out,
+            );
+            continue;
+        }
+        if let Some(raw) = line
+            .strip_prefix("+++ ")
+            .or_else(|| line.strip_prefix("--- "))
+        {
+            had_explicit = true;
+            let path_part = raw.split('\t').next().unwrap_or("");
+            let unescaped = crate::subagent::unescape_git_diff_path(path_part);
+            let path = unescaped
+                .strip_prefix("b/")
+                .or_else(|| unescaped.strip_prefix("a/"))
+                .unwrap_or(&unescaped);
+            if !path.is_empty() && path != "/dev/null" {
+                out.insert(path.to_string());
+            }
+        } else if let Some(raw) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("rename to "))
+            .or_else(|| line.strip_prefix("copy from "))
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            had_explicit = true;
+            let unescaped = crate::subagent::unescape_git_diff_path(raw);
+            if !unescaped.is_empty() {
+                out.insert(unescaped);
+            }
+        }
+    }
+    flush_pending(
+        &mut in_header,
+        &mut pending_diff_git,
+        &mut had_explicit,
+        &mut header_seen,
+        &mut header_paths,
+        out,
+    );
+}
+
 /// Computes the unified diff for `checkpoints[index]` up to the next checkpoint that touched
 /// each file (or the live working tree if no later checkpoint touched it), enforcing
 /// `path_rules.hidden_paths`.
@@ -243,6 +342,9 @@ impl TurnCheckpoint {
         }
 
         let mut combined = String::new();
+        let mut git_emitted_repo_paths: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut git_canon_repo: Option<PathBuf> = None;
         if let (Some(from_tree), Some(repo_root)) = (
             self.git_tree_before.as_deref(),
             self.git_repo_root.as_deref(),
@@ -274,6 +376,8 @@ impl TurnCheckpoint {
                 path_rules,
                 ws_prefix.as_deref(),
             );
+            collect_unified_diff_paths(&filtered, &mut git_emitted_repo_paths);
+            git_canon_repo = Some(canon_repo);
             combined.push_str(&filtered);
         }
 
@@ -296,11 +400,28 @@ impl TurnCheckpoint {
             if validate_checkpoint_target(path, Some(&canon_allowed)).is_err() {
                 continue;
             }
+            let canon_p = std::fs::canonicalize(path).ok();
             if !path_rules.hidden_paths.is_empty()
-                && let Ok(canon_p) = std::fs::canonicalize(path)
-                && path_rules.is_hidden(&canon_p, &rule_roots)
+                && let Some(ref cp) = canon_p
+                && path_rules.is_hidden(cp, &rule_roots)
             {
                 continue;
+            }
+            // In hybrid checkpoints (Git tree + retained force-tracked/un-ignored files), skip any
+            // path already emitted by `diff_git_trees` so hunks and stats are never duplicated.
+            if let Some(ref canon_repo) = git_canon_repo
+                && !git_emitted_repo_paths.is_empty()
+            {
+                let already_in_git = crate::path_rules::strip_prefix_posix_fs(path, canon_repo)
+                    .or_else(|| {
+                        canon_p
+                            .as_deref()
+                            .and_then(|cp| crate::path_rules::strip_prefix_posix_fs(cp, canon_repo))
+                    })
+                    .is_some_and(|rel| git_emitted_repo_paths.contains(rel.as_ref()));
+                if already_in_git {
+                    continue;
+                }
             }
 
             let after_opt: Option<Vec<u8>> = if let Some(next_before) =
@@ -3392,6 +3513,56 @@ mod tests {
             diff_turn_at_in(&cps, 0, &ws, &[ws.clone(), extra.clone()], &rules).unwrap();
         assert_eq!(d_multi.files_changed, 1);
         assert!(d_multi.diff.contains("+new"), "expected extra-folder diff: {}", d_multi.diff);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hybrid_git_and_file_checkpoint_does_not_duplicate_diffs_or_stats() {
+        let root = std::env::temp_dir().join(format!(
+            "entropy-hybrid-ckpt-dedup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        std::fs::write(root.join(".gitignore"), "forced.txt\n").unwrap();
+        let forced = root.join("forced.txt");
+        std::fs::write(&forced, "v1\n").unwrap();
+        run_git(&["add", "-f", ".gitignore", "forced.txt"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let tree_before = capture_git_tree_snapshot(&root).unwrap();
+        let mut cp = TurnCheckpoint::with_git_tree(0, "t0", root.clone(), tree_before);
+        // Simulate hybrid checkpoint where force-tracked gitignored file was also retained in `files`.
+        cp.files.insert(forced.clone(), Some(b"v1\n".to_vec()));
+        std::fs::write(&forced, "v2\n").unwrap();
+
+        let rules = crate::path_rules::PathBoundaryRules::default();
+        let d = diff_turn_at(&[cp], 0, &root, &rules).unwrap();
+        assert_eq!(
+            d.files_changed, 1,
+            "hybrid checkpoint must not duplicate diff section or double-count files_changed:\n{}",
+            d.diff
+        );
+        assert_eq!(d.additions, 1, "additions must not be double-counted:\n{}", d.diff);
+        assert_eq!(d.deletions, 1, "deletions must not be double-counted:\n{}", d.diff);
 
         let _ = std::fs::remove_dir_all(&root);
     }

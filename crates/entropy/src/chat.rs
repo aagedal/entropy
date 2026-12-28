@@ -1685,13 +1685,13 @@ impl Chat {
                         Value::Array(parts) => {
                             for part in parts {
                                 match part.get("type").and_then(Value::as_str) {
-                                    Some("text") => {
+                                    Some("text" | "input_text") => {
                                         if let Some(t) = part.get("text").and_then(Value::as_str) {
                                             out.push_str(&mask(t));
                                             out.push_str("\n\n");
                                         }
                                     }
-                                    Some("image_url") => {
+                                    Some("image_url" | "input_image" | "image") => {
                                         out.push_str("_[Image attachment]_\n\n");
                                     }
                                     _ => {}
@@ -3497,5 +3497,28 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_markdown_includes_input_text_and_input_image_user_parts() {
+        let mut chat = Chat::new("proj");
+        chat.messages.push(json!({
+            "role": "user",
+            "content": [
+                { "type": "input_text", "text": "Inspect this screenshot" },
+                { "type": "input_image", "image_url": "data:image/png;base64,AAAA" },
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "BBBB" } }
+            ]
+        }));
+        let md = chat.export_markdown(None);
+        assert!(
+            md.contains("Inspect this screenshot"),
+            "export_markdown must include input_text parts:\n{md}"
+        );
+        assert_eq!(
+            md.matches("_[Image attachment]_").count(),
+            2,
+            "export_markdown must include input_image and image parts:\n{md}"
+        );
     }
 }

@@ -1019,13 +1019,15 @@ fn is_pruned_stub(content: &str) -> bool {
 struct ToolCallMeta {
     /// Human-readable short description (e.g. `read src/engine.rs:1-200`, `bash "cargo test"`).
     summary: String,
-    /// Normalized file path touched by `read` / `edit` / `write`, if applicable.
+    /// Normalized file path touched by `read` / `edit` / `write` / `apply_patch`, if applicable.
     file_path: Option<String>,
+    /// Additional normalized paths mutated by multi-file tools (`apply_patch`).
+    extra_write_paths: Vec<String>,
     /// True if this call is a `read` (eligible to be marked superseded by a later read/edit/write).
     is_read: bool,
     /// Optional `(offset, limit)` range for `read` calls.
     read_range: Option<(Option<u64>, Option<u64>)>,
-    /// True if this call mutates `file_path` (`edit` or `write`).
+    /// True if this call mutates `file_path` (`edit`, `write`, `apply_patch`, or mutating `lsp`).
     is_write: bool,
     /// Normalized shell command string for `bash` calls (used to prioritize repeated test/build runs).
     bash_command: Option<String>,
@@ -1034,6 +1036,42 @@ struct ToolCallMeta {
 fn normalize_meta_path(raw: &str) -> String {
     let slash = raw.trim().replace('\\', "/");
     slash.strip_prefix("./").unwrap_or(&slash).to_string()
+}
+
+fn extract_apply_patch_modified_paths(parsed: &Value) -> Vec<String> {
+    if parsed
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Vec::new();
+    }
+    let Some(raw_patch) = parsed.get("patch").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let Ok(ops) = crate::tools::parse_patch(raw_patch) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let norm = normalize_meta_path(raw);
+        if !norm.is_empty() && !paths.contains(&norm) {
+            paths.push(norm);
+        }
+    };
+    for op in ops {
+        match op {
+            crate::tools::PatchOp::Add { path, .. }
+            | crate::tools::PatchOp::Delete { path } => push_unique(&path),
+            crate::tools::PatchOp::Update { path, move_to, .. } => {
+                push_unique(&path);
+                if let Some(dest) = move_to {
+                    push_unique(&dest);
+                }
+            }
+        }
+    }
+    paths
 }
 
 /// Maps each message index `i` (for `role == "tool"`) to the metadata of the nearest preceding
@@ -1110,6 +1148,7 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                             ToolCallMeta {
                                 summary,
                                 file_path,
+                                extra_write_paths: Vec::new(),
                                 is_read: true,
                                 read_range: Some((offset, limit)),
                                 is_write: false,
@@ -1121,9 +1160,42 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                             ToolCallMeta {
                                 summary: format!("{name} {target}"),
                                 file_path: path,
+                                extra_write_paths: Vec::new(),
                                 is_read: false,
                                 read_range: None,
                                 is_write: true,
+                                bash_command: None,
+                            }
+                        }
+                        "apply_patch" => {
+                            let mut patched = parsed
+                                .as_ref()
+                                .map(extract_apply_patch_modified_paths)
+                                .unwrap_or_default();
+                            let summary = if patched.is_empty() {
+                                "apply_patch".to_string()
+                            } else if patched.len() == 1 {
+                                format!("apply_patch {}", patched[0])
+                            } else {
+                                format!(
+                                    "apply_patch {} (+{} more)",
+                                    patched[0],
+                                    patched.len() - 1
+                                )
+                            };
+                            let first = if patched.is_empty() {
+                                None
+                            } else {
+                                Some(patched.remove(0))
+                            };
+                            let is_write = first.is_some();
+                            ToolCallMeta {
+                                summary,
+                                file_path: first,
+                                extra_write_paths: patched,
+                                is_read: false,
+                                read_range: None,
+                                is_write,
                                 bash_command: None,
                             }
                         }
@@ -1140,6 +1212,7 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                             ToolCallMeta {
                                 summary,
                                 file_path: None,
+                                extra_write_paths: Vec::new(),
                                 is_read: false,
                                 read_range: None,
                                 is_write: false,
@@ -1154,6 +1227,7 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                             ToolCallMeta {
                                 summary: format!("glob {pattern}"),
                                 file_path: None,
+                                extra_write_paths: Vec::new(),
                                 is_read: false,
                                 read_range: None,
                                 is_write: false,
@@ -1177,6 +1251,7 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                             ToolCallMeta {
                                 summary,
                                 file_path: if is_write { path } else { None },
+                                extra_write_paths: Vec::new(),
                                 is_read: false,
                                 read_range: None,
                                 is_write,
@@ -1194,6 +1269,7 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                             ToolCallMeta {
                                 summary: format!("bash {cmd_clip:?}"),
                                 file_path: None,
+                                extra_write_paths: Vec::new(),
                                 is_read: false,
                                 read_range: None,
                                 is_write: false,
@@ -1208,6 +1284,7 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                             ToolCallMeta {
                                 summary: format!("subagent ({role})"),
                                 file_path: None,
+                                extra_write_paths: Vec::new(),
                                 is_read: false,
                                 read_range: None,
                                 is_write: false,
@@ -1217,6 +1294,7 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                         other => ToolCallMeta {
                             summary: other.to_string(),
                             file_path: None,
+                            extra_write_paths: Vec::new(),
                             is_read: false,
                             read_range: None,
                             is_write: false,
@@ -1611,6 +1689,9 @@ fn find_superseded_tool_indices(
         };
         if meta.is_write {
             seen_writes.insert(path.clone());
+            for extra in &meta.extra_write_paths {
+                seen_writes.insert(extra.clone());
+            }
         } else if meta.is_read {
             let span = read_line_span(meta.read_range.unwrap_or((None, None)));
             let covered_by_later_read = seen_reads
@@ -2354,12 +2435,22 @@ pub fn collect_compacted_files(chat: &Chat, split_index: usize) -> (Vec<String>,
                         modified_set.insert(path);
                     }
                 }
+                "apply_patch" => {
+                    for p in extract_apply_patch_modified_paths(&parsed) {
+                        modified_set.insert(p);
+                    }
+                }
                 "subagent" => {
-                    if let Some(patch) = parsed
-                        .get("apply_patch")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                    let dry_run = parsed
+                        .get("dry_run")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !dry_run
+                        && let Some(patch) = parsed
+                            .get("apply_patch")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                     {
                         modified_set.insert(format!("patch:{patch}"));
                     }
@@ -4045,6 +4136,7 @@ pub const ETA_VALUE: usize = 7007;
         let meta = ToolCallMeta {
             summary: "bash \"cargo test\"".into(),
             file_path: None,
+            extra_write_paths: Vec::new(),
             is_read: false,
             read_range: None,
             is_write: false,
@@ -4064,6 +4156,7 @@ pub const ETA_VALUE: usize = 7007;
         let edit_meta = ToolCallMeta {
             summary: "edit src/wal.rs".into(),
             file_path: Some("src/wal.rs".into()),
+            extra_write_paths: Vec::new(),
             is_read: false,
             read_range: None,
             is_write: true,
@@ -4788,5 +4881,58 @@ pub const ETA_VALUE: usize = 7007;
         assert_eq!(tool_msgs.len(), 2, "must preserve both matching tool results for duplicate id");
         assert_eq!(tool_msgs[0]["content"], "content a");
         assert_eq!(tool_msgs[1]["content"], "content b");
+    }
+
+    #[test]
+    fn apply_patch_tracked_in_compacted_files_and_supersedes_prior_reads() {
+        let mut chat = Chat::new("p1");
+        let patch = "*** Begin Patch\n*** Update File: src/a.rs\n*** Move to: src/b.rs\n@@\n-old\n+new\n*** Add File: src/c.rs\n+hi\n*** End Patch\n";
+        chat.messages = vec![
+            json!({ "role": "user", "content": "patch files" }),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    { "id": "c1", "type": "function", "function": { "name": "read", "arguments": "{\"path\":\"src/a.rs\"}" } }
+                ]
+            }),
+            json!({ "role": "tool", "tool_call_id": "c1", "content": "old" }),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    { "id": "c2", "type": "function", "function": { "name": "apply_patch", "arguments": serde_json::json!({"patch": patch}).to_string() } },
+                    { "id": "c3", "type": "function", "function": { "name": "apply_patch", "arguments": serde_json::json!({"patch": "*** Begin Patch\n*** Add File: src/dry.rs\n+x\n*** End Patch\n", "dry_run": true}).to_string() } },
+                    { "id": "c4", "type": "function", "function": { "name": "subagent", "arguments": serde_json::json!({"apply_patch": "work.patch", "dry_run": true}).to_string() } }
+                ]
+            }),
+            json!({ "role": "tool", "tool_call_id": "c2", "content": "Applied patch." }),
+            json!({ "role": "tool", "tool_call_id": "c3", "content": "Dry run ok." }),
+            json!({ "role": "tool", "tool_call_id": "c4", "content": "Dry run ok." }),
+        ];
+
+        let (read_files, modified_files) = collect_compacted_files(&chat, chat.messages.len());
+        assert!(
+            !read_files.contains(&"src/a.rs".to_string()),
+            "src/a.rs was modified by apply_patch so should move out of read_files: {read_files:?}"
+        );
+        assert!(modified_files.contains(&"src/a.rs".to_string()));
+        assert!(modified_files.contains(&"src/b.rs".to_string()));
+        assert!(modified_files.contains(&"src/c.rs".to_string()));
+        assert!(
+            !modified_files.contains(&"src/dry.rs".to_string()),
+            "dry_run apply_patch must not be recorded as modified"
+        );
+        assert!(
+            !modified_files.iter().any(|p| p.contains("work.patch")),
+            "dry_run subagent apply_patch must not be recorded as modified"
+        );
+
+        let meta = build_tool_call_meta_by_index(&chat.messages);
+        let superseded = find_superseded_tool_indices(&[2, 4, 5, 6], &meta);
+        assert!(
+            superseded.contains(&2),
+            "read of src/a.rs at idx 2 must be superseded by apply_patch at idx 4: {superseded:?}"
+        );
     }
 }
