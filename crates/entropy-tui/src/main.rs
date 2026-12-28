@@ -1160,7 +1160,9 @@ async fn main() -> anyhow::Result<()> {
     };
     cli_overrides.apply(&mut config);
 
-    let spec = cli_overrides.connection_spec(&config);
+    let spec = cli_overrides
+        .connection_spec(&config)
+        .with_workspace_root(workspace_root.clone());
     let resolved_startup_ts = config.effective_toolset(
         spec.profile.as_deref(),
         spec.model.as_deref(),

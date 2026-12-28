@@ -1034,7 +1034,8 @@ impl AppState {
                 None,
                 None,
             )
-            .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs);
+            .with_stream_idle_timeout_override(self.cli_overrides.stream_idle_timeout_secs)
+            .with_workspace_root(self.workspace_root.clone());
             self.connection.connecting = true;
             self.pin_after_connect = false;
             self.persist_after_connect = false;

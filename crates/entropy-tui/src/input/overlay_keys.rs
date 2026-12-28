@@ -3233,7 +3233,8 @@ pub(super) fn handle_overlay_key(
                                 )
                                 .with_stream_idle_timeout_override(
                                     state.cli_overrides.stream_idle_timeout_secs,
-                                );
+                                )
+                                .with_workspace_root(state.workspace_root.clone());
                                 state.connection.connecting = true;
                                 state.pin_after_connect = false;
                                 state.persist_after_connect = true;
@@ -3290,7 +3291,8 @@ pub(super) fn handle_overlay_key(
                                     ConnectionSpec::from_provider_target(&state.config, &opt.kind)
                                         .with_stream_idle_timeout_override(
                                             state.cli_overrides.stream_idle_timeout_secs,
-                                        );
+                                        )
+                                        .with_workspace_root(state.workspace_root.clone());
                                 spec.api_key = Some(key_val);
                                 state.connection.connecting = true;
                                 state.pin_after_connect = false;
@@ -3505,7 +3507,8 @@ pub(super) fn handle_overlay_key(
                                     ConnectionSpec::from_provider_target(&state.config, &opt.kind)
                                         .with_stream_idle_timeout_override(
                                             state.cli_overrides.stream_idle_timeout_secs,
-                                        );
+                                        )
+                                        .with_workspace_root(state.workspace_root.clone());
                                 if spec.api_key.as_deref().is_none_or(|k| k.trim().is_empty())
                                     && opt.is_active
                                     && !state.connection.api_key.trim().is_empty()
@@ -3561,7 +3564,8 @@ pub(super) fn handle_overlay_key(
                                     )
                                     .with_stream_idle_timeout_override(
                                         state.cli_overrides.stream_idle_timeout_secs,
-                                    );
+                                    )
+                                    .with_workspace_root(state.workspace_root.clone());
                                     if spec.api_key.as_deref().is_none_or(|k| k.trim().is_empty())
                                         && opt.is_active
                                         && !state.connection.api_key.trim().is_empty()

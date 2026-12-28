@@ -1137,7 +1137,12 @@ impl AppState {
                 && pending.cli_overrides.url.is_none()
                 && pending.cli_overrides.provider.is_none())
         {
-            Some(pending.cli_overrides.connection_spec(&merged))
+            Some(
+                pending
+                    .cli_overrides
+                    .connection_spec(&merged)
+                    .with_workspace_root(self.workspace_root.clone()),
+            )
         } else {
             None
         };
@@ -2302,7 +2307,7 @@ impl AppState {
         let connect = if (!cli_locked_endpoint && next_spec != prev_spec)
             || self.connection.connecting
         {
-            Some(next_spec)
+            Some(next_spec.with_workspace_root(self.workspace_root.clone()))
         } else {
             None
         };

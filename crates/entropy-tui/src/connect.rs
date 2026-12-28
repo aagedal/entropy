@@ -39,6 +39,8 @@ pub struct ConnectionSpec {
     pub cli_headers: BTreeMap<String, String>,
     /// Optional external CLI harness specification (ACP v1, Claude Code CLI, or Codex CLI).
     pub external_harness: Option<ExternalHarnessSpec>,
+    /// Active workspace root passed to external CLI harness probes instead of process `cwd`.
+    pub workspace_root: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for ConnectionSpec {
@@ -62,11 +64,17 @@ impl std::fmt::Debug for ConnectionSpec {
             .field("request_overrides", &self.request_overrides)
             .field("cli_header_keys", &cli_header_keys)
             .field("external_harness", &self.external_harness)
+            .field("workspace_root", &self.workspace_root)
             .finish()
     }
 }
 
 impl ConnectionSpec {
+    /// Sets the workspace root used when probing external CLI harnesses.
+    pub fn with_workspace_root(mut self, workspace_root: impl Into<std::path::PathBuf>) -> Self {
+        self.workspace_root = Some(workspace_root.into());
+        self
+    }
     /// Applies an explicit CLI/env `--stream-idle-timeout` override on top of config/profile resolution.
     pub fn with_stream_idle_timeout_override(mut self, secs: Option<u64>) -> Self {
         if let Some(secs) = secs {
@@ -216,6 +224,7 @@ impl ConnectionSpec {
                 },
                 cli_headers: BTreeMap::new(),
                 external_harness: None,
+                workspace_root: None,
             };
         }
 
@@ -243,6 +252,7 @@ impl ConnectionSpec {
                 request_overrides: RequestOverrides::default(),
                 cli_headers: BTreeMap::new(),
                 external_harness: Some(ext_spec),
+                workspace_root: None,
             };
         }
         let env_url = if resolved.base_url.is_none() {
@@ -325,6 +335,7 @@ impl ConnectionSpec {
             request_overrides: resolved.request_overrides,
             cli_headers: BTreeMap::new(),
             external_harness: None,
+            workspace_root: None,
         }
     }
 
@@ -401,6 +412,7 @@ impl ConnectionSpec {
             request_overrides: RequestOverrides::default(),
             cli_headers: BTreeMap::new(),
             external_harness: Some(preset.to_spec()),
+            workspace_root: None,
         }
     }
 
@@ -446,6 +458,7 @@ impl ConnectionSpec {
             },
             cli_headers: BTreeMap::new(),
             external_harness: None,
+            workspace_root: None,
         }
     }
 
@@ -561,6 +574,7 @@ impl ConnectionSpec {
             },
             cli_headers: BTreeMap::new(),
             external_harness: None,
+            workspace_root: None,
         }
     }
 }
@@ -946,7 +960,8 @@ impl Connection {
 /// Resolves a [`ConnectionSpec`] asynchronously (external harness probe, explicit URL/provider/profile, or fast local probe).
 pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
     if let Some(ext) = spec.external_harness.clone() {
-        let probe = crate::harness::probe_external_harness(&ext, None).await;
+        let probe =
+            crate::harness::probe_external_harness(&ext, spec.workspace_root.as_deref()).await;
         let model = spec
             .model
             .filter(|s| !s.trim().is_empty())
@@ -1975,5 +1990,147 @@ mod tests {
             url_spec.api_key.is_none(),
             "same-host custom api_key_env must not fall back to preset default env key"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_connection_spec_forwards_workspace_root_to_external_harness_probe() {
+        let python = {
+            #[cfg(windows)]
+            {
+                if entropy::find_binary_on_path("python").is_some() {
+                    "python".to_string()
+                } else {
+                    "python3".to_string()
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if entropy::find_binary_on_path("python3").is_some() {
+                    "python3".to_string()
+                } else {
+                    "python".to_string()
+                }
+            }
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-connect-probe-cwd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let expected_cwd = std::fs::canonicalize(&dir).unwrap();
+        let acp_marker = dir.join("acp-cwd.txt");
+        let codex_marker = dir.join("codex-cwd.txt");
+
+        let acp_script = r#"
+import json, os, sys
+marker = sys.argv[1]
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}), flush=True)
+    elif method == "session/new":
+        with open(marker, "w", encoding="utf-8") as f:
+            f.write(os.getcwd() + "\n" + msg["params"].get("cwd", ""))
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "sessionId": "s1",
+                "models": {
+                    "currentModelId": "acp-probe-model",
+                    "availableModels": [{"modelId": "acp-probe-model", "name": "ACP Probe"}]
+                }
+            }
+        }), flush=True)
+        break
+"#;
+
+        let acp_spec = ConnectionSpec {
+            external_harness: Some(ExternalHarnessSpec {
+                kind: ExternalHarnessKind::Acp,
+                command: python.clone(),
+                args: vec![
+                    "-u".into(),
+                    "-c".into(),
+                    acp_script.into(),
+                    acp_marker.to_string_lossy().into_owned(),
+                ],
+                env: BTreeMap::new(),
+            }),
+            ..Default::default()
+        }
+        .with_workspace_root(&dir);
+
+        let acp_conn = resolve_connection_spec(acp_spec).await;
+        assert!(acp_conn.reachable, "ACP probe should succeed: {:?}", acp_conn.startup_warning);
+        assert_eq!(acp_conn.model, "acp-probe-model");
+        let acp_recorded = std::fs::read_to_string(&acp_marker).unwrap();
+        let mut acp_lines = acp_recorded.lines();
+        let acp_proc_cwd = std::fs::canonicalize(acp_lines.next().unwrap()).unwrap();
+        let acp_param_cwd = std::fs::canonicalize(acp_lines.next().unwrap()).unwrap();
+        assert_eq!(acp_proc_cwd, expected_cwd);
+        assert_eq!(acp_param_cwd, expected_cwd);
+
+        let codex_script = r#"
+import json, os, sys
+marker = sys.argv[1]
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        with open(marker, "w", encoding="utf-8") as f:
+            f.write(os.getcwd())
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"userAgent": "codex-mock"}}), flush=True)
+    elif method == "initialized":
+        continue
+    elif method == "model/list":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"data": [{"id": "codex-probe-model", "model": "codex-probe-model", "isDefault": True}]}
+        }), flush=True)
+    elif method == "mcpServerStatus/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"data": []}}), flush=True)
+        break
+"#;
+
+        let codex_spec = ConnectionSpec {
+            external_harness: Some(ExternalHarnessSpec {
+                kind: ExternalHarnessKind::Codex,
+                command: python,
+                args: vec![
+                    "-u".into(),
+                    "-c".into(),
+                    codex_script.into(),
+                    codex_marker.to_string_lossy().into_owned(),
+                ],
+                env: BTreeMap::new(),
+            }),
+            ..Default::default()
+        }
+        .with_workspace_root(&dir);
+
+        let codex_conn = resolve_connection_spec(codex_spec).await;
+        assert!(codex_conn.reachable, "Codex probe should succeed: {:?}", codex_conn.startup_warning);
+        assert_eq!(codex_conn.model, "codex-probe-model");
+        let codex_proc_cwd =
+            std::fs::canonicalize(std::fs::read_to_string(&codex_marker).unwrap().trim()).unwrap();
+        assert_eq!(codex_proc_cwd, expected_cwd);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

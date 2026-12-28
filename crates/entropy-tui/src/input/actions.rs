@@ -71,7 +71,10 @@ pub(crate) fn dispatch_action(
                 let _ = tx.send(TuiEvent::EndpointProbed { seq, result });
             });
         }
-        CommandAction::Connect(spec) => {
+        CommandAction::Connect(mut spec) => {
+            if spec.workspace_root.is_none() {
+                spec.workspace_root = Some(state.workspace_root.clone());
+            }
             state.connect_seq = state.connect_seq.wrapping_add(1);
             state.models_seq = state.models_seq.wrapping_add(1);
             let seq = state.connect_seq;
@@ -100,7 +103,10 @@ pub(crate) fn dispatch_action(
                 });
             });
         }
-        CommandAction::ConnectAndMcpReconnect(spec) => {
+        CommandAction::ConnectAndMcpReconnect(mut spec) => {
+            if spec.workspace_root.is_none() {
+                spec.workspace_root = Some(state.workspace_root.clone());
+            }
             crate::spawn_mcp_connect_with_pending(state, tx);
             state.connect_seq = state.connect_seq.wrapping_add(1);
             state.models_seq = state.models_seq.wrapping_add(1);
@@ -1041,7 +1047,10 @@ pub(crate) fn dispatch_action(
             if reconnect_mcp {
                 crate::spawn_mcp_connect_with_pending(state, tx);
             }
-            if let Some(spec) = connect {
+            if let Some(mut spec) = connect {
+                if spec.workspace_root.is_none() {
+                    spec.workspace_root = Some(state.workspace_root.clone());
+                }
                 state.connection.connecting = true;
                 state.pin_after_connect = false;
                 state.persist_after_connect = false;
@@ -1097,7 +1106,10 @@ pub(crate) fn dispatch_action(
             if reconnect_mcp {
                 crate::spawn_mcp_connect_with_pending(state, tx);
             }
-            if let Some(spec) = connect {
+            if let Some(mut spec) = connect {
+                if spec.workspace_root.is_none() {
+                    spec.workspace_root = Some(state.workspace_root.clone());
+                }
                 state.connection.connecting = true;
                 state.pin_after_connect = false;
                 state.persist_after_connect = false;
