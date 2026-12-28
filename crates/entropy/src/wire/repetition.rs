@@ -605,25 +605,16 @@ mod unit_tests {
             .expect("numbered-step repetition spiral must be caught");
         assert_eq!(hit.kind, RepetitionKind::SlidingWindow);
 
-        // Distinct struct fields with repeated serde boilerplate must NOT trip the detector.
+        // Distinct struct fields (including digit-suffixed identifiers) inside a code fence with
+        // repeated serde boilerplate must NOT trip the sliding-tail detector.
         let mut det_code = RepetitionDetector::new(RepetitionChannel::Content);
-        let mut code = String::new();
-        for field in [
-            "alpha_name",
-            "beta_count",
-            "gamma_flag",
-            "delta_path",
-            "epsilon_url",
-            "zeta_limit",
-            "eta_timeout",
-            "theta_mode",
-            "iota_scope",
-            "kappa_token",
-        ] {
+        let mut code = String::from("```rust\npub struct Config {\n");
+        for i in 1..=10 {
             code.push_str(&format!(
-                "#[serde(default, skip_serializing_if = \"Option::is_none\")]\npub {field}: Option<String>,\n"
+                "    #[serde(default, skip_serializing_if = \"Option::is_none\")]\n    pub field_{i}: Option<String>,\n"
             ));
         }
+        code.push_str("}\n```\n");
         assert!(
             det_code.check(&code).is_none(),
             "repeated serde attributes with distinct field names must not trigger repetition abort"
