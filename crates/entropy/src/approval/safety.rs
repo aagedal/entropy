@@ -451,8 +451,8 @@ pub fn is_destructive_infra_or_sql_command(command: &str) -> Option<&'static str
 }
 
 fn is_destructive_infra_or_sql_inner(command: &str, depth: usize) -> Option<&'static str> {
-    if depth > 3 {
-        return None;
+    if depth > 4 {
+        return Some("excessively nested or unbalanced shell quoting/substitution");
     }
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -466,7 +466,10 @@ fn is_destructive_infra_or_sql_inner(command: &str, depth: usize) -> Option<&'st
         return Some("destructive SQL (`DROP`/`TRUNCATE`)");
     }
 
-    let (segments, _) = split_shell_segments_checked(trimmed);
+    let (segments, seg_depth_exceeded) = split_shell_segments_checked(trimmed);
+    if seg_depth_exceeded {
+        return Some("excessively nested or unbalanced shell quoting/substitution");
+    }
     let mut parsed_for_pipes: Vec<Vec<String>> = Vec::with_capacity(segments.len());
     for seg in &segments {
         let (tokens, _) = shell_split_unquote_for_deny_with_herestrings(seg);

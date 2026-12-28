@@ -2124,3 +2124,36 @@ fn linux_bwrap_and_landlock_enforce_globstar_directory_rules() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn google_application_credentials_path_is_added_to_sensitive_targets() {
+    let base = std::env::temp_dir().join(format!(
+        "entropy-gcp-creds-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let home = base.join("home");
+    let ws = base.join("ws");
+    let gcp_key = home.join("keys").join("gcp-sa.json");
+    std::fs::create_dir_all(gcp_key.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(&gcp_key, "{}").unwrap();
+
+    let gcp_str = gcp_key.to_string_lossy().into_owned();
+    let targets = super::paths::sensitive_targets_with_env(Some(&home), Some(&ws), |k| {
+        if k == "GOOGLE_APPLICATION_CREDENTIALS" {
+            Some(gcp_str.clone())
+        } else {
+            None
+        }
+    });
+    assert!(
+        targets.contains(&gcp_key),
+        "expected GOOGLE_APPLICATION_CREDENTIALS target in sensitive targets: {targets:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

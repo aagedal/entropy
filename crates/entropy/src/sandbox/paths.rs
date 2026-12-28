@@ -499,6 +499,7 @@ pub(super) fn custom_env_sensitive_targets_with_env(
         "DOCKER_CONFIG",
         "AWS_SHARED_CREDENTIALS_FILE",
         "AWS_CONFIG_FILE",
+        "GOOGLE_APPLICATION_CREDENTIALS",
     ] {
         if let Some(path) = env_get(var).and_then(|v| expand_env_override_path(&v, home)) {
             push_custom(path);

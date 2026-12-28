@@ -131,6 +131,11 @@ pub fn collect_config_direct_secrets(cfg: &crate::config::EntropyConfig) -> Vec<
                 }
             }
         }
+        for (env_name, env_val) in &profile.env {
+            if is_secret_env_name(env_name) {
+                insert(Some(env_val.as_str()));
+            }
+        }
     }
     insert(cfg.subagent.api_key.as_deref());
     insert(cfg.web_search.api_key.as_deref());
@@ -1423,5 +1428,22 @@ mod tests {
         assert!(secrets.contains(&"Bearer cf-gateway-token-9876".to_string()));
         assert!(secrets.contains(&"cf-gateway-token-9876".to_string()));
         assert!(!secrets.iter().any(|s| s.contains("Entropy CLI App")));
+    }
+
+    #[test]
+    fn collect_config_direct_secrets_includes_profile_env_secrets() {
+        let mut cfg = crate::config::EntropyConfig::default();
+        let mut prof = crate::config::ProfileConfig::default();
+        prof.env
+            .insert("ANTHROPIC_API_KEY".into(), "sk-ant-profile-env-9999".into());
+        prof.env
+            .insert("CLAUDE_CODE_OAUTH_TOKEN".into(), "oauth-tok-567890".into());
+        prof.env.insert("RUST_LOG".into(), "info".into());
+        cfg.profiles.insert("claude-harness".into(), prof);
+
+        let secrets = collect_config_direct_secrets(&cfg);
+        assert!(secrets.contains(&"sk-ant-profile-env-9999".to_string()));
+        assert!(secrets.contains(&"oauth-tok-567890".to_string()));
+        assert!(!secrets.iter().any(|s| s == "info"));
     }
 }

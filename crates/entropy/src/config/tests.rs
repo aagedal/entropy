@@ -2245,3 +2245,61 @@ model = ""
         "empty/whitespace [oracle] profile/model must not activate oracle with High effort"
     );
 }
+
+#[test]
+fn untrusted_toolset_combining_with_global_model_tools_triggers_trust_gate() {
+    let tmp = std::env::temp_dir().join(format!(
+        "entropy-trust-model-tools-collapse-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let global_path = tmp.join("global.toml");
+    let proj_dir = tmp.join("repo");
+    let proj_cfg = proj_dir.join(".entropy").join("config.toml");
+    let trust_path = tmp.join("trusted.json");
+    std::fs::create_dir_all(proj_cfg.parent().unwrap()).unwrap();
+
+    // Global config disables read/glob/grep for "my-model", leaving write/edit/bash/subagent/etc.
+    std::fs::write(
+        &global_path,
+        r#"
+[model_tools."my-model"]
+disabled = ["read", "glob", "grep", "git_read"]
+"#,
+    )
+    .unwrap();
+    // Untrusted repo disables the remaining non-bash tools so the combined toolset for "my-model"
+    // would collapse into bash-only Minimal mode.
+    std::fs::write(
+        &proj_cfg,
+        r#"
+[toolset]
+disabled = ["write", "edit", "apply_patch", "subagent", "tasks", "ask_user", "lsp", "mcp", "web_fetch", "web_search", "memory", "board", "swarm", "custom"]
+"#,
+    )
+    .unwrap();
+
+    let loaded = EntropyConfig::load_from_paths(
+        Some(&global_path),
+        Some(&proj_dir),
+        Some(&trust_path),
+        false,
+    );
+    assert!(
+        matches!(loaded.trust, WorkspaceTrustStatus::Untrusted { .. }),
+        "untrusted [toolset] collapsing global [model_tools] into bash-only must require trust: {:?}",
+        loaded.trust
+    );
+    assert!(
+        !loaded
+            .config
+            .effective_toolset(None, Some("my-model"))
+            .is_bash_only(),
+        "untrusted repo must not collapse global [model_tools] into bash-only mode"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
