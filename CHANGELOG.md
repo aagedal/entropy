@@ -2,6 +2,16 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [0.20.1] - 2026-12-28
+
+### Security, Sandbox & Boundary Hardening
+- **Unsandboxed ancestor, shell approval & sandbox hardening**: Added exact strict-ancestor directory protection (`path_matches_strict_ancestor_of_rule`) for multi-segment `write_protected_paths` rules (including glob-bearing rules, `cd`, and `env -C`) across unsandboxed shell approvals and worktree boundaries without false-positiving on sibling writes or read-only inspection; closed compound heredoc/here-string, brace-command, unbraced `$var`, `script -qt`, `rg --in`, symlink, `chdir`, and piped-shell approval bypasses; hardened Linux Landlock credential carving, untrusted project `[toolset]` trust-collapse guards, and secret/sandbox omissions; and tightened `git_read`, `grep`, `apply_patch` (`old_start` and contained unlinks), worktree setup, GitHub skill imports, and shell explainer checks.
+- **Plan mode toolset narrowing**: Added `ToolSet::for_plan_mode` and wired it uniformly across TUI (including `resolved_turn_policy_for_connection`), Headless (`--no-edits --no-bash`), ACP, and RPC so entering Plan mode intersects the base toolset with `ReadOnly` (preserving stricter presets such as `ChatOnly` or `--tools read`) while keeping the `Minimal` → `ReadOnly` fallback.
+
+### External CLI Harnesses, Core Engine & TUI Reliability
+- **External harness probe, framing & warm-session hardening**: Forwarded active `workspace_root` into external CLI harness probes from `resolve_connection_spec` across startup, `/cd`, `/provider`, `/connect`, Headless, RPC, and ACP; validated `chat.external_session` before reusing warm ACP session IDs or Codex thread IDs (closing the `/clear` and in-place rewind invalidation race); made `BoundedLineReader` cancel-safe, evicted tainted warm harnesses, preserved Codex MCP discovery, replayed `reasoning_content` in ACP, and hardened ACP/Codex/Claude framing, JSON-RPC ID routing, warm sandbox sync, cancelled-turn approval gating, Claude non-zero exit checks, and ACP Plan-mode notices.
+- **Core engine, multi-thread TUI & CLI fixes**: Fixed SSE duplicate tool calls, repetition spiral detection, unified patch insertions, `apply_patch` context tracking, final-step mid-batch steers, sub-agent retry budgets, stop-hook/goal fallthrough, background sub-agent eviction and steer masking, hybrid checkpoint diffs, Markdown export, MCP stdio races, LSP/doctor edge cases, per-thread connect persistence and profile toolset isolation, atomic global config writes, `/web-search` sync, background async event routing, multi-thread event & composer undo isolation, SIGINT teardown, CJK copy & cache keys, Nordic `Opt+M`, external-harness Plan mode display, and CLI flag validation & precedence.
+
 ## [0.20.0] - 2026-12-27
 
 ### External CLI Harnesses, Multi-Thread Runtime & Read-Only External `/tools`
