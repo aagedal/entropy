@@ -4273,3 +4273,96 @@ fn piped_and_process_substituted_echo_printf_into_shell_are_inspected() {
         ApprovalDecision::Allow
     );
 }
+
+#[test]
+fn cd_and_env_chdir_relative_targets_are_caught_by_dangerous_command_deny() {
+    let rules = ApprovalRules::default();
+    for cmd in [
+        "cd / && rm -rf etc",
+        "env -C / rm -rf usr",
+        "env --chdir=/ rm -rf home",
+        "cd / && chmod -R 777 etc",
+        "pushd / && rm -rf var",
+    ] {
+        let args = json!({ "command": cmd }).to_string();
+        assert!(
+            matches!(
+                rules.evaluate("bash", &args, ApprovalPolicy::Never, None, &[], &[], false),
+                ApprovalDecision::Deny { .. }
+            ),
+            "expected Deny for `{cmd}`"
+        );
+    }
+
+    // Relative delete inside a non-critical workspace subdir must not false-positive.
+    let safe = json!({ "command": "cd subdir && rm -rf cache" }).to_string();
+    assert_eq!(
+        rules.evaluate("bash", &safe, ApprovalPolicy::Never, None, &[], &[], false),
+        ApprovalDecision::Allow
+    );
+}
+
+#[test]
+fn path_rules_catch_brace_expansion_in_cd_and_piped_unsandboxed_bulk_readers() {
+    let rules = ApprovalRules {
+        hidden_paths: vec!["config/secrets.json".into()],
+        ..Default::default()
+    };
+    assert!(
+        rules.bash_command_touches_hidden_path("cd config{,} && cat secrets.json", None),
+        "brace-expanded cd target must fail closed"
+    );
+    assert!(
+        rules.bash_command_touches_hidden_path("env -C config{,} cat secrets.json", None),
+        "brace-expanded env -C target must fail closed"
+    );
+    assert!(
+        rules.bash_command_unsandboxed_bulk_reader_with_hidden_paths("echo 'rg secret' | sh"),
+        "piped echo bulk reader into sh must be caught when sandbox does not enforce path rules"
+    );
+    assert!(
+        rules.bash_command_unsandboxed_bulk_reader_with_hidden_paths("printf 'ls -la\\n' | bash"),
+        "piped printf bulk reader into bash must be caught when sandbox does not enforce path rules"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_escape_catches_dash_prefixed_targets_bundled_flags_and_piped_shell() {
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!(
+        "entropy-symlink-bypass-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let ws = root.join("ws");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let secret = outside.join("secret.txt");
+    std::fs::write(&secret, "topsecret\n").unwrap();
+
+    symlink(&secret, ws.join("-k")).unwrap();
+    symlink(&secret, ws.join("escape_link")).unwrap();
+
+    let ws_canon = std::fs::canonicalize(&ws).unwrap();
+    let rules = ApprovalRules::default();
+    for cmd in [
+        "rg a -- -k",
+        "wc -- -k",
+        "tar -xf./escape_link",
+        "echo 'cat ./escape_link' | sh",
+    ] {
+        let args = json!({ "command": cmd }).to_string();
+        assert!(
+            rules.bash_command_escapes_workspace_via_symlink(&args, &ws_canon),
+            "expected symlink escape detection for `{cmd}`"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

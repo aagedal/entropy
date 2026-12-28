@@ -292,6 +292,23 @@ fn bash_command_escapes_workspace_via_symlink_depth(
     if seg_depth_exceeded {
         return true;
     }
+    let mut pipe_tokens: Vec<Vec<String>> = Vec::with_capacity(segments.len());
+    for seg in &segments {
+        let (raw_tokens, _) = shell_split_unquote_for_deny_with_herestrings(seg);
+        let stripped_start = raw_tokens.len() - strip_env_and_wrappers(&raw_tokens).len();
+        pipe_tokens.push(raw_tokens[stripped_start..].to_vec());
+    }
+    let pipe_slices: Vec<&[String]> = pipe_tokens.iter().map(Vec::as_slice).collect();
+    for piped in extract_piped_echo_printf_commands(cmd, &pipe_slices) {
+        if bash_command_escapes_workspace_via_symlink_depth(
+            &piped,
+            initial_dir,
+            check_path_escape,
+            depth + 1,
+        ) {
+            return true;
+        }
+    }
     let mut effective_dir = initial_dir.to_path_buf();
     let mut prev_dir: Option<std::path::PathBuf> = None;
     let mut dir_stack: Vec<std::path::PathBuf> = Vec::new();
@@ -322,9 +339,9 @@ fn bash_command_escapes_workspace_via_symlink_depth(
             }
             seg_dir = next_dir;
         }
-        let check_candidate_str = |raw: &str, base_dir: &std::path::Path| -> bool {
+        let check_candidate_str = |raw: &str, base_dir: &std::path::Path, allow_dash: bool| -> bool {
             let check_one = |cand: &str| -> bool {
-                if cand.is_empty() || cand.starts_with('-') {
+                if cand.is_empty() || (!allow_dash && cand.starts_with('-')) {
                     return false;
                 }
                 let p = if std::path::Path::new(cand).is_absolute() {
@@ -366,47 +383,84 @@ fn bash_command_escapes_workspace_via_symlink_depth(
         } else {
             Some(exec_candidate.into_iter().chain(tokens.iter().skip(1)))
         };
+        let mut after_double_dash = false;
         for tok in candidate_iter
             .into_iter()
             .flatten()
             .chain(redir_targets.iter())
             .chain(herestring_tokens.iter())
         {
+            if !after_double_dash && tok == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if after_double_dash {
+                if check_candidate_str(tok, &seg_dir, true) {
+                    return true;
+                }
+                continue;
+            }
             let primary = tok.strip_prefix("--").map_or(tok.as_str(), |rest| {
                 rest.split_once('=').map_or("", |(_, v)| v)
             });
-            if check_candidate_str(primary, &seg_dir) {
+            if check_candidate_str(primary, &seg_dir, false) {
                 return true;
             }
             if let Some((_, rhs)) = tok.split_once('=')
-                && check_candidate_str(rhs, &seg_dir)
+                && check_candidate_str(rhs, &seg_dir, false)
             {
                 return true;
             }
             if let Some((_, rhs)) = tok.split_once(':')
-                && check_candidate_str(rhs, &seg_dir)
+                && check_candidate_str(rhs, &seg_dir, false)
             {
                 return true;
             }
             let stripped = tok.trim_start_matches(['@', '<', '>']);
-            if stripped.len() < tok.len() && check_candidate_str(stripped, &seg_dir) {
+            if stripped.len() < tok.len() && check_candidate_str(stripped, &seg_dir, false) {
                 return true;
             }
-            // Inspect attached short-flag path payloads (e.g. `-f./symlink`, `-C./symlink`, `-d@./symlink`).
+            // Inspect attached short-flag path payloads (e.g. `-f./symlink`, `-C./symlink`,
+            // `-d@./symlink`, and bundled forms such as `tar -xf./symlink` or `curl -fsSLo./symlink`).
             if tok.starts_with('-')
                 && !tok.starts_with("--")
                 && tok.len() > 2
                 && tok.is_char_boundary(2)
             {
-                let payload = &tok[2..];
-                if check_candidate_str(payload, &seg_dir) {
+                let check_payload = |payload: &str| -> bool {
+                    if payload.is_empty() {
+                        return false;
+                    }
+                    if check_candidate_str(payload, &seg_dir, false) {
+                        return true;
+                    }
+                    let payload_stripped = payload.trim_start_matches(['@', '<', '>']);
+                    payload_stripped.len() < payload.len()
+                        && check_candidate_str(payload_stripped, &seg_dir, false)
+                };
+                if check_payload(&tok[2..]) {
                     return true;
                 }
-                let payload_stripped = payload.trim_start_matches(['@', '<', '>']);
-                if payload_stripped.len() < payload.len()
-                    && check_candidate_str(payload_stripped, &seg_dir)
-                {
-                    return true;
+                let bytes = tok.as_bytes();
+                let scan_limit = bytes.len().min(10);
+                for pos in 1..scan_limit {
+                    let b = bytes[pos];
+                    if !b.is_ascii_alphabetic() {
+                        break;
+                    }
+                    if pos > 1
+                        && matches!(
+                            b,
+                            b'o' | b'O' | b'f' | b'C' | b'd' | b'T' | b'K' | b'E' | b'w' | b'i'
+                                | b'r' | b'c' | b'F' | b'I' | b'e' | b'm' | b's' | b'a' | b'b'
+                                | b'H' | b'L' | b'p' | b't' | b'x'
+                        )
+                        && pos + 1 < bytes.len()
+                        && tok.is_char_boundary(pos + 1)
+                        && check_payload(&tok[pos + 1..])
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -697,6 +751,30 @@ fn bash_command_touches_path_rules_depth(
         let mut seg_cwd = effective_cwd.clone();
         let mut seg_cwd_abs_or_parent = effective_cwd_abs_or_parent;
         for chdir in extract_env_chdir_dirs(&tokens[..stripped_start]) {
+            if chdir.contains('{') && chdir.contains('}') {
+                match expand_brace_candidates(chdir, 64, 4) {
+                    None => return true,
+                    Some(expanded) => {
+                        for cand in &expanded {
+                            let c_abs = is_abs(cand);
+                            let c_dir = match seg_cwd.as_deref() {
+                                Some(base) if !c_abs => {
+                                    normalize_candidate(&format!("{base}/{cand}"))
+                                }
+                                _ => normalize_candidate(cand),
+                            };
+                            let c_abs_or_parent =
+                                c_abs || seg_cwd_abs_or_parent || is_parent_rel(&c_dir);
+                            if matches_norm_or_suffix(&c_dir, c_abs_or_parent) {
+                                return true;
+                            }
+                        }
+                        if expanded.len() > 1 {
+                            return true;
+                        }
+                    }
+                }
+            }
             let target_abs = is_abs(chdir);
             let next_dir = match seg_cwd.as_deref() {
                 Some(base) if !target_abs => normalize_candidate(&format!("{base}/{chdir}")),
@@ -717,6 +795,33 @@ fn bash_command_touches_path_rules_depth(
             let first_base = normalize_cmd_basename(first);
             if first_base == "cd" || first_base == "pushd" {
                 if let Some(target) = extract_cd_or_pushd_target(orig_tokens) {
+                    if target.contains('{') && target.contains('}') {
+                        match expand_brace_candidates(target, 64, 4) {
+                            None => return true,
+                            Some(expanded) => {
+                                for cand in &expanded {
+                                    let c_abs = is_abs(cand);
+                                    let c_dir = match seg_cwd.as_deref() {
+                                        Some(base) if !c_abs => {
+                                            normalize_candidate(&format!("{base}/{cand}"))
+                                        }
+                                        _ => normalize_candidate(cand),
+                                    };
+                                    let c_abs_or_parent =
+                                        c_abs || seg_cwd_abs_or_parent || is_parent_rel(&c_dir);
+                                    if matches_norm_or_suffix(&c_dir, c_abs_or_parent) {
+                                        return true;
+                                    }
+                                }
+                                if expanded.len() > 1 {
+                                    // Multi-branch brace expansion on `cd`/`pushd` (e.g.
+                                    // `cd config{,} && cat secrets.json`) leaves the resulting
+                                    // working directory ambiguous across shells; fail closed.
+                                    return true;
+                                }
+                            }
+                        }
+                    }
                     let target_abs = is_abs(target);
                     let next_dir = match seg_cwd.as_deref() {
                         Some(base) if !target_abs => {
@@ -894,6 +999,19 @@ impl ApprovalRules {
         let (segments, seg_depth_exceeded) = split_shell_segments_checked(command);
         if seg_depth_exceeded {
             return true;
+        }
+        let mut pipe_tokens: Vec<Vec<String>> = Vec::with_capacity(segments.len());
+        for seg in &segments {
+            let (raw_tokens, _) = shell_split_unquote_for_deny_with_herestrings(seg);
+            let stripped_start = raw_tokens.len() - strip_env_and_wrappers(&raw_tokens).len();
+            pipe_tokens.push(raw_tokens[stripped_start..].to_vec());
+        }
+        let pipe_slices: Vec<&[String]> = pipe_tokens.iter().map(Vec::as_slice).collect();
+        for piped in extract_piped_echo_printf_commands(command, &pipe_slices) {
+            if self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(&piped, depth + 1)
+            {
+                return true;
+            }
         }
         for seg in segments {
             if segment_has_unquoted_glob(&seg) {

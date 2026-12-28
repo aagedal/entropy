@@ -7,7 +7,7 @@ use super::shell_parse::{
     split_shell_segments_checked, strip_env_and_wrappers, tokens_invoke_shell,
 };
 
-fn is_dangerous_rm_segment(tokens: &[String]) -> bool {
+fn is_dangerous_rm_segment(tokens: &[String], base_dir: Option<&str>) -> bool {
     let Some(first) = tokens.first().map(String::as_str) else {
         return false;
     };
@@ -46,9 +46,45 @@ fn is_dangerous_rm_segment(tokens: &[String]) -> bool {
     if !recursive {
         return false;
     }
-    targets
-        .into_iter()
-        .any(|t| is_critical_system_target(t) || is_workspace_wiping_rm_target(t))
+    targets.into_iter().any(|t| {
+        if is_critical_system_target(t) || is_workspace_wiping_rm_target(t) {
+            return true;
+        }
+        if let Some(resolved) = resolve_target_against_dir(base_dir, t) {
+            return is_critical_system_target(&resolved)
+                || is_workspace_wiping_rm_target(&resolved);
+        }
+        false
+    })
+}
+
+fn resolve_target_against_dir(base_dir: Option<&str>, target: &str) -> Option<String> {
+    let dir = base_dir?.trim();
+    if dir.is_empty()
+        || target.is_empty()
+        || target.starts_with('/')
+        || target.starts_with('~')
+        || target.starts_with('$')
+    {
+        return None;
+    }
+    let joined = if dir == "/" {
+        format!("/{target}")
+    } else {
+        format!("{}/{target}", dir.trim_end_matches('/'))
+    };
+    Some(joined)
+}
+
+fn update_tracked_dir(cur: Option<&str>, target: &str) -> Option<String> {
+    let t = target.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.starts_with('/') || t.starts_with('~') || t.starts_with('$') {
+        return Some(t.to_string());
+    }
+    resolve_target_against_dir(cur, t).or_else(|| Some(t.to_string()))
 }
 
 /// Targets that wipe the entire current working directory or its git repository (`rm -rf .`,
@@ -1381,6 +1417,10 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
         }
     }
 
+    let mut effective_dir: Option<String> = None;
+    let mut prev_dir: Option<Option<String>> = None;
+    let mut dir_stack: Vec<Option<String>> = Vec::new();
+
     for (raw_tokens, herestrings, stripped_start) in parsed_segments {
         let orig_tokens = &raw_tokens[stripped_start..];
         let tokens: Vec<String> = orig_tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
@@ -1389,6 +1429,40 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
         };
         let first_base_owned = normalize_cmd_basename(first);
         let first_base = first_base_owned.as_str();
+
+        // Track per-segment `env -C <dir>` / `env --chdir=<dir>` wrapper directory changes and
+        // cross-segment `cd`/`pushd`/`popd` so `cd / && rm -rf etc` or `env -C / chmod -R 777 usr`
+        // cannot bypass critical-system target matching.
+        let mut seg_dir = effective_dir.clone();
+        for chdir in extract_env_chdir_dirs(&raw_tokens[..stripped_start]) {
+            seg_dir = update_tracked_dir(seg_dir.as_deref(), chdir);
+        }
+        if first_base == "cd" || first_base == "pushd" {
+            if let Some(target) = extract_cd_or_pushd_target(orig_tokens) {
+                let next = update_tracked_dir(seg_dir.as_deref(), target);
+                if first_base == "pushd" {
+                    dir_stack.push(effective_dir.clone());
+                } else {
+                    prev_dir = Some(effective_dir.clone());
+                }
+                effective_dir = next;
+            } else if first_base == "cd" {
+                if orig_tokens.iter().skip(1).any(|t| t == "-") {
+                    if let Some(prev) = prev_dir.replace(effective_dir.clone()) {
+                        effective_dir = prev;
+                    }
+                } else if orig_tokens.len() == 1 {
+                    prev_dir = Some(effective_dir.clone());
+                    effective_dir = Some("~".to_string());
+                }
+            }
+            continue;
+        } else if first_base == "popd" {
+            if let Some(prev) = dir_stack.pop() {
+                effective_dir = prev;
+            }
+            continue;
+        }
 
         // Recursively inspect `env -S`/`-iS "<cmd>"`, `eval "<cmd>"`, and
         // `sh`/`bash`/`zsh`/`dash`/`fish` `-c "<cmd>"` or `<<< "<cmd>"` payloads.
@@ -1432,9 +1506,13 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
                 return Some("destructive file deletion via `find -delete`");
             }
             let find_roots = find_starting_paths(orig_tokens);
-            let find_targets_critical_or_workspace = find_roots
-                .iter()
-                .any(|p| is_critical_system_target(p) || is_workspace_wiping_rm_target(p));
+            let find_targets_critical_or_workspace = find_roots.iter().any(|p| {
+                is_critical_system_target(p)
+                    || is_workspace_wiping_rm_target(p)
+                    || resolve_target_against_dir(seg_dir.as_deref(), p).is_some_and(|r| {
+                        is_critical_system_target(&r) || is_workspace_wiping_rm_target(&r)
+                    })
+            });
             for inner in find_exec_commands(orig_tokens, &tokens) {
                 if let Some(reason) = match_builtin_dangerous_depth(&inner, depth + 1) {
                     return Some(reason);
@@ -1474,9 +1552,11 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
                 .any(|t| matches!(t.as_str(), "777" | "0777" | "a+rwx" | "a=rwx"));
             if has_recursive
                 && has_world_write
-                && tokens[1..]
-                    .iter()
-                    .any(|t| is_critical_system_target(t))
+                && tokens[1..].iter().any(|t| {
+                    is_critical_system_target(t)
+                        || resolve_target_against_dir(seg_dir.as_deref(), t)
+                            .is_some_and(|r| is_critical_system_target(&r))
+                })
             {
                 return Some("destructive recursive `chmod 777` on root/home/system path");
             }
@@ -1492,7 +1572,7 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
             return Some("dangerous low-level disk/fork operation");
         }
 
-        if is_dangerous_rm_segment(&tokens) {
+        if is_dangerous_rm_segment(&tokens, seg_dir.as_deref()) {
             return Some("destructive recursive delete of root/home (`rm -rf`)");
         }
 

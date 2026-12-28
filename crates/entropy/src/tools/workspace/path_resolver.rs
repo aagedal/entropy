@@ -559,6 +559,134 @@ pub(super) fn write_file_contained(
     Ok(())
 }
 
+/// Removes a regular file strictly contained within canonical writable `root`.
+///
+/// On Unix, walks from `root` using `openat(..., O_DIRECTORY | O_NOFOLLOW)` and removes the
+/// leaf via `unlinkat(dir_fd, name, 0)`, closing TOCTOU symlink-swap races.
+#[cfg(unix)]
+pub(super) fn remove_file_contained(root: &Path, target: &Path) -> std::io::Result<()> {
+    use std::ffi::{CString, OsStr};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Component;
+
+    let rel = target.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "target escapes writable root",
+        )
+    })?;
+    let mut parts: Vec<&OsStr> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(name) => parts.push(name),
+            Component::CurDir => {}
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "invalid path component",
+                ));
+            }
+        }
+    }
+    let (&file_name, parent_parts) = parts.split_last().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty target filename")
+    })?;
+
+    let root_c = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in root path"))?;
+    // SAFETY: `root_c` is a valid NUL-terminated path string.
+    let root_raw = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `root_raw >= 0` is a freshly opened owned file descriptor.
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+    for part in parent_parts {
+        let part_c = CString::new(part.as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path component")
+        })?;
+        // SAFETY: `dir_fd` is a valid directory fd and `part_c` is a single component name.
+        let next_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                part_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `next_raw >= 0` is a freshly opened owned directory fd.
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+    }
+
+    let file_c = CString::new(file_name.as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in filename")
+    })?;
+    // SAFETY: `dir_fd` is a valid directory fd and `file_c` is a single component name.
+    if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), file_c.as_ptr(), 0) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn remove_file_contained(root: &Path, target: &Path) -> std::io::Result<()> {
+    let rel = target.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "target escapes writable root",
+        )
+    })?;
+    let Some(file_name) = target.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing file name",
+        ));
+    };
+    let canon_root = std::fs::canonicalize(root)?;
+    let mut canon_parent = canon_root.clone();
+    if let Some(rel_parent) = rel.parent() {
+        for comp in rel_parent.components() {
+            match comp {
+                std::path::Component::Normal(name) => {
+                    let next = canon_parent.join(name);
+                    let meta = std::fs::symlink_metadata(&next)?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "refusing to traverse symlink or non-directory parent",
+                        ));
+                    }
+                    let canon_next = std::fs::canonicalize(&next)?;
+                    if !canon_next.starts_with(&canon_root) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "target parent escapes writable root",
+                        ));
+                    }
+                    canon_parent = canon_next;
+                }
+                std::path::Component::CurDir => {}
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "invalid path component",
+                    ));
+                }
+            }
+        }
+    }
+    std::fs::remove_file(canon_parent.join(file_name))
+}
+
 #[cfg(not(unix))]
 pub(super) fn write_file_contained(
     root: &Path,

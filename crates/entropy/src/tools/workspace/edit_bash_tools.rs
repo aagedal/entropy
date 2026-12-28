@@ -15,7 +15,8 @@ use super::git_snapshot::{
     is_host_fs_cancelled_err, record_git_bash_changes,
 };
 use super::path_resolver::{
-    Access, read_bounded_file_bytes, read_bounded_from_file, write_file_contained,
+    Access, read_bounded_file_bytes, read_bounded_from_file, remove_file_contained,
+    write_file_contained,
 };
 use super::super::process::{CommandRunner, DEFAULT_TIMEOUT, ForegroundOutcome, OutputCallback};
 use super::super::{clip, tail_diagnostic};
@@ -1224,6 +1225,9 @@ impl Workspace {
 
         // Stage 2: Commit validated operations with checkpoints, HostFileSystem support, and
         // reverse-order rollback on mid-batch failure.
+        if *cancel.borrow() {
+            return Err("Cancelled before committing patch.".into());
+        }
         let mut applied_indices: Vec<usize> = Vec::with_capacity(planned.len());
         let mut commit_err: Option<String> = None;
 
@@ -1238,7 +1242,10 @@ impl Workspace {
                     ..
                 } => {
                     if let Some(c) = &self.checkpoint {
-                        c.record_before_write(path);
+                        let c = Arc::clone(c);
+                        let p_c = path.clone();
+                        let _ = tokio::task::spawn_blocking(move || c.record_before_write(&p_c))
+                            .await;
                     }
                     let wrote_via_host = if let Some(host_fs) = &self.host_fs {
                         host_fs
@@ -1268,6 +1275,7 @@ impl Workspace {
                     Ok(())
                 }
                 PlannedOp::Move {
+                    src_root,
                     src_path,
                     src_shown,
                     dst_root,
@@ -1277,8 +1285,14 @@ impl Workspace {
                     ..
                 } => {
                     if let Some(c) = &self.checkpoint {
-                        c.record_before_write(src_path);
-                        c.record_before_write(dst_path);
+                        let c = Arc::clone(c);
+                        let s_c = src_path.clone();
+                        let d_c = dst_path.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            c.record_before_write(&s_c);
+                            c.record_before_write(&d_c);
+                        })
+                        .await;
                     }
                     let wrote_via_host = if let Some(host_fs) = &self.host_fs {
                         host_fs
@@ -1301,10 +1315,11 @@ impl Workspace {
                         .map_err(|e| format!("apply_patch move write task failed: {e}"))??;
                     }
                     if src_path != dst_path {
+                        let src_root_c = src_root.clone();
                         let src_c = src_path.clone();
                         let src_s = src_shown.clone();
                         if let Err(e) = tokio::task::spawn_blocking(move || {
-                            std::fs::remove_file(&src_c)
+                            remove_file_contained(&src_root_c, &src_c)
                                 .map_err(|e| format!("Error removing moved source `{src_s}`: {e}"))
                         })
                         .await
@@ -1313,7 +1328,12 @@ impl Workspace {
                         {
                             // Best-effort undo of the newly created destination file before
                             // cascading rollback of earlier ops.
-                            let _ = std::fs::remove_file(dst_path);
+                            let dst_root_c = dst_root.clone();
+                            let dst_c = dst_path.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = remove_file_contained(&dst_root_c, &dst_c);
+                            })
+                            .await;
                             Err(e)
                         } else {
                             self.read_tracker.remove(src_path);
@@ -1325,14 +1345,20 @@ impl Workspace {
                         Ok(())
                     }
                 }
-                PlannedOp::Delete { path, shown, .. } => {
+                PlannedOp::Delete {
+                    root, path, shown, ..
+                } => {
                     if let Some(c) = &self.checkpoint {
-                        c.record_before_write(path);
+                        let c = Arc::clone(c);
+                        let p_c = path.clone();
+                        let _ = tokio::task::spawn_blocking(move || c.record_before_write(&p_c))
+                            .await;
                     }
+                    let root_c = root.clone();
                     let path_c = path.clone();
                     let shown_c = shown.clone();
                     tokio::task::spawn_blocking(move || {
-                        std::fs::remove_file(&path_c)
+                        remove_file_contained(&root_c, &path_c)
                             .map_err(|e| format!("Error deleting `{shown_c}`: {e}"))
                     })
                     .await
@@ -1363,10 +1389,11 @@ impl Workspace {
                         ..
                     } => {
                         if *is_new {
+                            let r_c = root.clone();
                             let p = path.clone();
                             let s = shown.clone();
                             let r = tokio::task::spawn_blocking(move || {
-                                std::fs::remove_file(&p)
+                                remove_file_contained(&r_c, &p)
                                     .map_err(|e| format!("rollback remove `{s}`: {e}"))
                             })
                             .await
@@ -1407,6 +1434,7 @@ impl Workspace {
                         src_root,
                         src_path,
                         src_shown,
+                        dst_root,
                         dst_path,
                         dst_shown,
                         before,
@@ -1433,10 +1461,11 @@ impl Workspace {
                             .map_err(|e| format!("rollback task failed: {e}"))??;
                         }
                         if dst_path != src_path {
+                            let dr = dst_root.clone();
                             let dp = dst_path.clone();
                             let ds = dst_shown.clone();
                             let _ = tokio::task::spawn_blocking(move || {
-                                std::fs::remove_file(&dp)
+                                remove_file_contained(&dr, &dp)
                                     .map_err(|e| format!("rollback remove `{ds}`: {e}"))
                             })
                             .await;
@@ -1451,16 +1480,26 @@ impl Workspace {
                         shown,
                         before,
                     } => {
-                        let root_c = root.clone();
-                        let path_c = path.clone();
-                        let shown_c = shown.clone();
-                        let bytes = before.as_bytes().to_vec();
-                        tokio::task::spawn_blocking(move || {
-                            write_file_contained(&root_c, &path_c, &bytes, true)
-                                .map_err(|e| format!("rollback `{shown_c}`: {e}"))
-                        })
-                        .await
-                        .map_err(|e| format!("rollback task failed: {e}"))??;
+                        let restored_host = if let Some(host_fs) = &self.host_fs {
+                            host_fs
+                                .write_text_file(path, before)
+                                .await
+                                .map_err(|e| format!("rollback `{shown}`: {e}"))?
+                        } else {
+                            false
+                        };
+                        if !restored_host {
+                            let root_c = root.clone();
+                            let path_c = path.clone();
+                            let shown_c = shown.clone();
+                            let bytes = before.as_bytes().to_vec();
+                            tokio::task::spawn_blocking(move || {
+                                write_file_contained(&root_c, &path_c, &bytes, true)
+                                    .map_err(|e| format!("rollback `{shown_c}`: {e}"))
+                            })
+                            .await
+                            .map_err(|e| format!("rollback task failed: {e}"))??;
+                        }
                         self.read_tracker.record(path, before.as_bytes());
                         Ok(())
                     }
