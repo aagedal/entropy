@@ -6,8 +6,8 @@ use super::LinuxSandboxBackend;
 use super::paths::{
     HomeSensitiveContext, collect_nonsensitive_home_entries, is_safe_custom_sensitive_target,
     is_safe_sandbox_temp_dir, is_sensitive_path, is_shared_system_temp_dir,
-    is_system_denylisted_path, path_starts_with_fs, resolve_best_effort, resolve_best_effort_depth,
-    sensitive_targets,
+    is_system_denylisted_path, path_eq_fs, path_starts_with_fs, resolve_best_effort,
+    resolve_best_effort_depth, sensitive_targets,
 };
 
 /// If `resolv_path` resolves to a regular file under `run_prefix` (outside `/run/systemd/resolve`),
@@ -701,6 +701,24 @@ fn build_linux_landlock_policy_with_rules_impl(
     }
     let precollected_targets = precollected_checked.map(|(h, r, _)| (h, r));
 
+    // Precompute canonical home & sensitive targets once before adding read-only system prefixes
+    // so additive Landlock rules on `/var/lib`, `/opt`, `/nix`, `/etc`, or `/var/cache` carve out
+    // `$HOME` (e.g. CI runner homes under `/var/lib/gitlab-runner` or `/opt/runner`) and any
+    // env-referenced credentials located under those prefixes (e.g. `KUBECONFIG=/etc/...`).
+    let canon_home = home_dir.map(resolve_best_effort);
+    let mut home_ctx = home_dir.map(|h| HomeSensitiveContext::new(h, Some(workspace_root)));
+    if let (Some(ctx), Some((hidden_hits, _))) = (home_ctx.as_mut(), precollected_targets.as_ref()) {
+        for (h_path, _) in hidden_hits {
+            if !h_path.starts_with(&ws) {
+                ctx.add_extra_sensitive(h_path.clone());
+            }
+        }
+    }
+    let sensitive_resolved: Vec<PathBuf> = sensitive_targets(home_dir, Some(workspace_root))
+        .into_iter()
+        .map(|p| resolve_best_effort(&p))
+        .collect();
+
     // Standard system prefixes needed for shells, compilers, shared libraries, and DNS/certs.
     // Omit blanket `/run` (D-Bus/Docker/SSH sockets) and blanket `/proc` (which exposes
     // `/proc/$PPID/environ` and other host processes' environments when running without a PID
@@ -742,8 +760,8 @@ fn build_linux_landlock_policy_with_rules_impl(
         } else {
             resolve_best_effort(Path::new(sys_dir))
         };
+        let mut excluded: Vec<&Path> = Vec::new();
         if !path_rules.is_empty() {
-            let mut excluded: Vec<&Path> = Vec::new();
             if path_starts_with_fs(&ws, &target) {
                 excluded.push(ws.as_path());
             }
@@ -754,17 +772,28 @@ fn build_linux_landlock_policy_with_rules_impl(
                     }
                 }
             }
-            if !excluded.is_empty() {
-                if !excluded.contains(&target.as_path()) {
-                    carve_paths_from_readonly_ancestor(
-                        &target,
-                        &excluded,
-                        &mut read_only_paths,
-                        &mut read_dir_only_paths,
-                    );
-                }
-                continue;
+        }
+        if let Some(ch) = canon_home.as_ref()
+            && path_starts_with_fs(ch, &target)
+            && !excluded.contains(&ch.as_path())
+        {
+            excluded.push(ch.as_path());
+        }
+        for s_path in &sensitive_resolved {
+            if path_starts_with_fs(s_path, &target) && !excluded.contains(&s_path.as_path()) {
+                excluded.push(s_path.as_path());
             }
+        }
+        if !excluded.is_empty() {
+            if !excluded.iter().any(|e| path_eq_fs(e, &target)) {
+                carve_paths_from_readonly_ancestor(
+                    &target,
+                    &excluded,
+                    &mut read_only_paths,
+                    &mut read_dir_only_paths,
+                );
+            }
+            continue;
         }
         push_unique(&mut read_only_paths, target);
     }
@@ -774,17 +803,6 @@ fn build_linux_landlock_policy_with_rules_impl(
             resolved_resolv_conf_under(Path::new("/etc/resolv.conf"), Path::new("/run"))
         {
             push_unique(&mut read_only_paths, resolv_target);
-        }
-    }
-
-    // Precompute canonical home & sensitive targets once so `$HOME` enumeration is O(entries)
-    // instead of repeating O(entries * relpaths) `resolve_best_effort` syscalls.
-    let mut home_ctx = home_dir.map(|h| HomeSensitiveContext::new(h, Some(workspace_root)));
-    if let (Some(ctx), Some((hidden_hits, _))) = (home_ctx.as_mut(), precollected_targets.as_ref()) {
-        for (h_path, _) in hidden_hits {
-            if !h_path.starts_with(&ws) {
-                ctx.add_extra_sensitive(h_path.clone());
-            }
         }
     }
 

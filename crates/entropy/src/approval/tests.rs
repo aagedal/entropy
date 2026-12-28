@@ -4451,3 +4451,123 @@ fn hard_deny_propagates_dir_into_embedded_piped_cwd_and_env_split_string() {
         "excessive nesting must fail closed in is_destructive_infra_or_sql_command"
     );
 }
+
+#[test]
+fn compound_heredoc_herestring_brace_unbraced_var_script_qt_and_rg_in_are_hardened() {
+    let rules = ApprovalRules::default();
+
+    // 1. Compound-command quoted heredocs and here-strings must be inspected when body invokes a shell.
+    for cmd in [
+        "(sh) <<'EOF'\nrm -rf /\nEOF",
+        "{ sh; } <<'EOF'\nrm -rf /\nEOF",
+        "if true; then sh; fi <<'EOF'\nrm -rf /\nEOF",
+        "(sh) <<< 'rm -rf /'",
+        "{ sh; } <<< 'rm -rf /'",
+        "if true; then sh; fi <<< 'rm -rf /'",
+        "for i in 1; do bash; done <<< 'sudo id'",
+    ] {
+        assert!(
+            rules.check_denied_command(cmd).is_some(),
+            "compound shell heredoc/here-string must be hard-denied: {cmd:?}"
+        );
+    }
+    // Non-shell command heredoc/here-string after a prior shell command must NOT false-positive.
+    assert!(
+        rules
+            .check_denied_command("sh -c 'true'; cat <<'EOF'\nrm -rf /\nEOF")
+            .is_none(),
+        "plain `cat <<'EOF'` after a prior `sh -c` must not be misclassified as shell input"
+    );
+    assert!(
+        rules
+            .check_denied_command("sh -c 'true'; cat <<< 'rm -rf /'")
+            .is_none(),
+        "plain `cat <<< '...'` after a prior `sh -c` must not be misclassified as shell input"
+    );
+
+    // 2. Single-token Bash brace expansions for commands and flags must be caught.
+    for cmd in [
+        "{rm,-rf,/}",
+        "{sudo,id}",
+        "rm {-rf,/}",
+        "rm -{r,f} /",
+        "{\"rm\",-rf,/}",
+    ] {
+        assert!(
+            rules.check_denied_command(cmd).is_some(),
+            "single-token brace expansion must be hard-denied: {cmd:?}"
+        );
+    }
+    assert!(
+        is_destructive_infra_or_sql_command("{terraform,destroy}").is_some(),
+        "`{{terraform,destroy}}` must be detected as destructive infra"
+    );
+    assert!(
+        rules.check_denied_command("echo '{rm,-rf,/}'").is_none(),
+        "single-quoted brace text must not false-positive"
+    );
+    assert!(
+        rules.check_denied_command("echo \"{rm,-rf,/}\"").is_none(),
+        "double-quoted brace text must not false-positive"
+    );
+    assert!(
+        rules.check_denied_command("rm -rf /tmp/{a,b}").is_none(),
+        "safe /tmp brace expansion must remain allowed"
+    );
+
+    // 3. macOS/BSD `script` wrapper with bundled `-t` flag (`-qt 0`) must strip to wrapped command.
+    assert!(
+        rules
+            .check_denied_command("script -qt 0 /dev/null rm -rf /")
+            .is_some(),
+        "`script -qt 0 /dev/null rm -rf /` must be hard-denied"
+    );
+    assert!(
+        rules
+            .check_denied_command("script -qt 0 /dev/null sudo id")
+            .is_some(),
+        "`script -qt 0 /dev/null sudo id` must be hard-denied"
+    );
+
+    // 4. Unbraced `$var` expansion before `/` or `/*` must be excised just like `${var}`.
+    for cmd in [
+        "rm -rf $x/",
+        "rm -rf \"$x/\"",
+        "rm -rf $x/*",
+        "rm -rf \"$x\"/.",
+        "rm -rf $1/",
+    ] {
+        assert!(
+            rules.check_denied_command(cmd).is_some(),
+            "unbraced unset var expansion must be hard-denied: {cmd:?}"
+        );
+    }
+    for safe_cmd in [
+        "rm -rf $TMPDIR/build",
+        "rm -rf \"$TMPDIR/build\"",
+        "rm -rf \"$TMPDIR\"/build",
+        "echo $x/",
+    ] {
+        assert!(
+            rules.check_denied_command(safe_cmd).is_none(),
+            "safe `$TMPDIR/subpath` or `echo` must not false-positive: {safe_cmd:?}"
+        );
+    }
+
+    // 5. `rg --in` / `rg --in0` read file paths from disk and must not be auto-allowed.
+    for cmd in [
+        "rg --in paths.txt .",
+        "rg --in=paths.txt foo",
+        "rg --in0 paths.txt .",
+        "rg --in0=paths.txt foo",
+    ] {
+        assert!(
+            !is_builtin_safe_command(cmd, false),
+            "`rg --in`/`--in0` must not be auto-allowed: {cmd:?}"
+        );
+    }
+    assert!(
+        is_builtin_safe_command("rg --line-number foo src/", false),
+        "normal `rg` invocation must remain auto-allowed"
+    );
+}

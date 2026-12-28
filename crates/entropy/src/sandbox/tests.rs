@@ -2157,3 +2157,31 @@ fn google_application_credentials_path_is_added_to_sensitive_targets() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn linux_landlock_carves_home_located_under_system_prefix() {
+    let ws = PathBuf::from("/tmp/entropy-landlock-ws-sys-home");
+    let home = PathBuf::from("/var/lib/entropy-test-runner-home");
+    let tmp = PathBuf::from("/tmp");
+
+    let policy = super::linux::build_linux_landlock_policy_with_rules(
+        &ws,
+        Some(&home),
+        &tmp,
+        false,
+        &[],
+        &crate::path_rules::PathBoundaryRules::default(),
+    );
+
+    let var_lib = super::paths::resolve_best_effort(Path::new("/var/lib"));
+    assert!(
+        !policy.read_only_paths.contains(&var_lib),
+        "Landlock must not grant blanket read-only access to `/var/lib` when `$HOME` lives under it: {:?}",
+        policy.read_only_paths
+    );
+    assert!(
+        !policy.read_only_paths.contains(&home),
+        "Landlock must not grant blanket read-only access to `$HOME` itself: {:?}",
+        policy.read_only_paths
+    );
+}
