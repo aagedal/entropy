@@ -146,10 +146,33 @@ pub fn diff_turn_at(
     workspace_root: &Path,
     path_rules: &crate::path_rules::PathBoundaryRules,
 ) -> anyhow::Result<TurnDiff> {
+    diff_turn_at_in(
+        checkpoints,
+        index,
+        workspace_root,
+        &[workspace_root.to_path_buf()],
+        path_rules,
+    )
+}
+
+/// Variant of [`diff_turn_at`] accepting explicit `allowed_roots` for multi-folder workspaces so
+/// edits in extra writable folders are included in the diff while still validating containment.
+pub fn diff_turn_at_in(
+    checkpoints: &[TurnCheckpoint],
+    index: usize,
+    workspace_root: &Path,
+    allowed_roots: &[PathBuf],
+    path_rules: &crate::path_rules::PathBoundaryRules,
+) -> anyhow::Result<TurnDiff> {
     let Some(cp) = checkpoints.get(index) else {
         anyhow::bail!("turn checkpoint index {index} out of range");
     };
-    cp.diff_against_following(&checkpoints[index + 1..], workspace_root, path_rules)
+    cp.diff_against_following_in(
+        &checkpoints[index + 1..],
+        workspace_root,
+        allowed_roots,
+        path_rules,
+    )
 }
 
 impl TurnCheckpoint {
@@ -180,9 +203,44 @@ impl TurnCheckpoint {
         workspace_root: &Path,
         path_rules: &crate::path_rules::PathBoundaryRules,
     ) -> anyhow::Result<TurnDiff> {
+        self.diff_against_following_in(
+            following,
+            workspace_root,
+            &[workspace_root.to_path_buf()],
+            path_rules,
+        )
+    }
+
+    /// Variant of [`Self::diff_against_following`] validating per-file snapshots against all
+    /// `allowed_roots` (for multi-folder workspaces).
+    pub fn diff_against_following_in(
+        &self,
+        following: &[TurnCheckpoint],
+        workspace_root: &Path,
+        allowed_roots: &[PathBuf],
+        path_rules: &crate::path_rules::PathBoundaryRules,
+    ) -> anyhow::Result<TurnDiff> {
         let canon_ws = std::fs::canonicalize(workspace_root)
             .unwrap_or_else(|_| workspace_root.to_path_buf());
-        let roots = [canon_ws.clone(), workspace_root.to_path_buf()];
+        let mut canon_allowed: Vec<PathBuf> = Vec::with_capacity(allowed_roots.len().max(1));
+        for root in allowed_roots {
+            let c = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            if !canon_allowed.contains(&c) {
+                canon_allowed.push(c);
+            }
+        }
+        if !canon_allowed.contains(&canon_ws) {
+            canon_allowed.insert(0, canon_ws.clone());
+        }
+        let mut rule_roots = canon_allowed.clone();
+        for root in allowed_roots {
+            if !rule_roots.contains(root) {
+                rule_roots.push(root.clone());
+            }
+        }
+        if !rule_roots.iter().any(|r| r == workspace_root) {
+            rule_roots.push(workspace_root.to_path_buf());
+        }
 
         let mut combined = String::new();
         if let (Some(from_tree), Some(repo_root)) = (
@@ -230,17 +288,17 @@ impl TurnCheckpoint {
         }
 
         for (path, before_opt) in &self.files {
-            if !path_rules.hidden_paths.is_empty() && path_rules.is_hidden(path, &roots) {
+            if !path_rules.hidden_paths.is_empty() && path_rules.is_hidden(path, &rule_roots) {
                 continue;
             }
-            // Validate containment against workspace root so malformed checkpoints cannot probe
-            // arbitrary host files.
-            if validate_checkpoint_target(path, Some(&roots[..1])).is_err() {
+            // Validate containment against allowed workspace roots so malformed checkpoints cannot
+            // probe arbitrary host files.
+            if validate_checkpoint_target(path, Some(&canon_allowed)).is_err() {
                 continue;
             }
             if !path_rules.hidden_paths.is_empty()
                 && let Ok(canon_p) = std::fs::canonicalize(path)
-                && path_rules.is_hidden(&canon_p, &roots)
+                && path_rules.is_hidden(&canon_p, &rule_roots)
             {
                 continue;
             }
@@ -3301,5 +3359,40 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn diff_turn_at_in_includes_extra_writable_folder_edits() {
+        let root = std::env::temp_dir().join(format!(
+            "entropy-turn-diff-extra-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws = root.join("ws");
+        let extra = root.join("extra");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+        let extra_file = extra.join("shared.rs");
+        std::fs::write(&extra_file, "old\n").unwrap();
+
+        let rec = CheckpointRecorder::new(0, "t0");
+        rec.record_before_write(&extra_file);
+        std::fs::write(&extra_file, "new\n").unwrap();
+        let cp = rec.finish().unwrap();
+
+        let rules = crate::path_rules::PathBoundaryRules::default();
+        let cps = vec![cp];
+        let d_single = diff_turn_at(&cps, 0, &ws, &rules).unwrap();
+        assert_eq!(d_single.files_changed, 0);
+
+        let d_multi =
+            diff_turn_at_in(&cps, 0, &ws, &[ws.clone(), extra.clone()], &rules).unwrap();
+        assert_eq!(d_multi.files_changed, 1);
+        assert!(d_multi.diff.contains("+new"), "expected extra-folder diff: {}", d_multi.diff);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -2998,7 +2998,8 @@ pub(crate) fn child_has_exited_unreaped(pid: Option<u32>) -> bool {
     }
 }
 
-pub(crate) fn kill_process_group(pid: Option<u32>) {
+/// Terminates the process group (Unix) or process tree (Windows) rooted at `pid`.
+pub fn kill_process_group(pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid
         && pid > 0

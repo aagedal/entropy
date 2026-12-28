@@ -15,7 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use entropy::{
@@ -24,16 +24,24 @@ use entropy::{
     SessionManager, ToolCall, TurnMetrics, find_binary_on_path,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc, watch};
 
 /// Maximum stderr lines retained from an external harness child process for error diagnostics.
 pub(crate) const MAX_STDERR_TAIL_LINES: usize = 24;
+/// Maximum bytes retained per stderr line from an external harness child process.
+const MAX_STDERR_LINE_BYTES: usize = 4 * 1024;
 /// Maximum line length accepted from an external harness stdout JSON stream (16 MiB).
 pub(crate) const MAX_HARNESS_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// Default context window hint when an external harness does not report its context size yet.
 pub(crate) const DEFAULT_EXTERNAL_CONTEXT_WINDOW: u64 = 200_000;
+/// Maximum warm ACP or Codex child processes kept alive concurrently.
+const MAX_HARNESS_SESSIONS: usize = 8;
+/// Default timeout for external harness JSON-RPC setup/control requests.
+pub(crate) const HARNESS_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Grace period after sending a cancel/interrupt before force-killing an unresponsive harness.
+pub(crate) const HARNESS_CANCEL_GRACE: Duration = Duration::from_secs(4);
 
 /// Provenance of a tool or capability surfaced in the read-only external-harness `/tools` overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -106,12 +114,17 @@ pub struct ExternalTurnRequest {
     pub store: ChatStore,
 }
 
+struct WarmSession<T> {
+    proc: Arc<Mutex<T>>,
+    last_used: Instant,
+}
+
 /// Persistent process manager for warm external CLI harness sessions (ACP & Codex app-server),
 /// keyed by `(chat_id, spec, workspace_root)`, plus live-discovered tool catalogs per harness spec.
 #[derive(Default)]
 pub struct ExternalHarnessRuntime {
-    acp_sessions: Mutex<HashMap<SessionKey, Arc<Mutex<acp_client::AcpClientProcess>>>>,
-    codex_sessions: Mutex<HashMap<SessionKey, Arc<Mutex<codex::CodexClientProcess>>>>,
+    acp_sessions: Mutex<HashMap<SessionKey, WarmSession<acp_client::AcpClientProcess>>>,
+    codex_sessions: Mutex<HashMap<SessionKey, WarmSession<codex::CodexClientProcess>>>,
     discovered_tools: std::sync::Mutex<HashMap<HarnessToolsKey, Vec<ExternalToolInfo>>>,
 }
 
@@ -347,20 +360,46 @@ impl ExternalHarnessRuntime {
         spec: &ExternalHarnessSpec,
         workspace_root: &Path,
     ) -> anyhow::Result<Arc<Mutex<acp_client::AcpClientProcess>>> {
-        let mut map = self.acp_sessions.lock().await;
-        if let Some(existing) = map.get(&key) {
+        let existing = {
+            let mut map = self.acp_sessions.lock().await;
+            if let Some(entry) = map.get_mut(&key) {
+                entry.last_used = Instant::now();
+                Some(Arc::clone(&entry.proc))
+            } else {
+                None
+            }
+        };
+        if let Some(existing) = existing {
             let alive = {
                 let mut proc = existing.lock().await;
                 proc.is_alive()
             };
             if alive {
-                return Ok(Arc::clone(existing));
+                return Ok(existing);
             }
-            map.remove(&key);
+            let mut map = self.acp_sessions.lock().await;
+            if map
+                .get(&key)
+                .is_some_and(|e| Arc::ptr_eq(&e.proc, &existing))
+            {
+                map.remove(&key);
+            }
         }
         let spawned = acp_client::AcpClientProcess::spawn(spec, workspace_root).await?;
         let arc = Arc::new(Mutex::new(spawned));
-        map.insert(key, Arc::clone(&arc));
+        let mut map = self.acp_sessions.lock().await;
+        if let Some(raced) = map.get_mut(&key) {
+            raced.last_used = Instant::now();
+            return Ok(Arc::clone(&raced.proc));
+        }
+        evict_idle_sessions_if_full(&mut map, MAX_HARNESS_SESSIONS);
+        map.insert(
+            key,
+            WarmSession {
+                proc: Arc::clone(&arc),
+                last_used: Instant::now(),
+            },
+        );
         Ok(arc)
     }
 
@@ -406,20 +445,46 @@ impl ExternalHarnessRuntime {
         spec: &ExternalHarnessSpec,
         workspace_root: &Path,
     ) -> anyhow::Result<Arc<Mutex<codex::CodexClientProcess>>> {
-        let mut map = self.codex_sessions.lock().await;
-        if let Some(existing) = map.get(&key) {
+        let existing = {
+            let mut map = self.codex_sessions.lock().await;
+            if let Some(entry) = map.get_mut(&key) {
+                entry.last_used = Instant::now();
+                Some(Arc::clone(&entry.proc))
+            } else {
+                None
+            }
+        };
+        if let Some(existing) = existing {
             let alive = {
                 let mut proc = existing.lock().await;
                 proc.is_alive()
             };
             if alive {
-                return Ok(Arc::clone(existing));
+                return Ok(existing);
             }
-            map.remove(&key);
+            let mut map = self.codex_sessions.lock().await;
+            if map
+                .get(&key)
+                .is_some_and(|e| Arc::ptr_eq(&e.proc, &existing))
+            {
+                map.remove(&key);
+            }
         }
         let spawned = codex::CodexClientProcess::spawn(spec, workspace_root).await?;
         let arc = Arc::new(Mutex::new(spawned));
-        map.insert(key, Arc::clone(&arc));
+        let mut map = self.codex_sessions.lock().await;
+        if let Some(raced) = map.get_mut(&key) {
+            raced.last_used = Instant::now();
+            return Ok(Arc::clone(&raced.proc));
+        }
+        evict_idle_sessions_if_full(&mut map, MAX_HARNESS_SESSIONS);
+        map.insert(
+            key,
+            WarmSession {
+                proc: Arc::clone(&arc),
+                last_used: Instant::now(),
+            },
+        );
         Ok(arc)
     }
 
@@ -618,8 +683,8 @@ pub(crate) async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
-/// Builds a `tokio::process::Command` for spawning an external harness subprocess with piped stdio
-/// and `kill_on_drop(true)`.
+/// Builds a `tokio::process::Command` for spawning an external harness subprocess with piped stdio,
+/// isolated process group on Unix, stripped terminal-resume token, and `kill_on_drop(true)`.
 pub(crate) fn build_harness_command(
     spec: &ExternalHarnessSpec,
     extra_args: &[String],
@@ -633,30 +698,83 @@ pub(crate) fn build_harness_command(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     cmd.kill_on_drop(true);
+    cmd.env_remove("OSC7577_TOKEN");
+    #[cfg(unix)]
+    cmd.process_group(0);
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
     cmd
 }
 
-/// Spawns a background reader that captures the trailing stderr lines of a child process.
+fn evict_idle_sessions_if_full<T>(map: &mut HashMap<SessionKey, WarmSession<T>>, max_sessions: usize) {
+    while map.len() >= max_sessions {
+        let victim = map
+            .iter()
+            .filter(|(_, v)| v.proc.try_lock().is_ok())
+            .min_by_key(|(_, v)| v.last_used)
+            .map(|(k, _)| k.clone());
+        let Some(key) = victim else {
+            break;
+        };
+        map.remove(&key);
+    }
+}
+
+/// Spawns a background reader that captures the trailing stderr lines of a child process with a
+/// hard per-line byte cap so noisy or newline-less stderr cannot grow memory unboundedly.
 pub(crate) fn spawn_stderr_collector<R: AsyncRead + Unpin + Send + 'static>(
-    stderr: R,
+    mut stderr: R,
 ) -> Arc<Mutex<VecDeque<String>>> {
     let tail = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_TAIL_LINES)));
     let tail_bg = Arc::clone(&tail);
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        let mut chunk = [0u8; 4096];
+        let mut cur_line: Vec<u8> = Vec::with_capacity(256);
+        let mut truncated = false;
+        let flush_line = |line_bytes: &mut Vec<u8>, was_truncated: &mut bool| -> Option<String> {
+            let mut s = String::from_utf8_lossy(line_bytes).trim().to_string();
+            line_bytes.clear();
+            let trunc = std::mem::replace(was_truncated, false);
+            if s.is_empty() {
+                return None;
             }
-            let mut guard = tail_bg.lock().await;
-            if guard.len() >= MAX_STDERR_TAIL_LINES {
-                guard.pop_front();
+            if trunc {
+                s.push('…');
             }
-            guard.push_back(trimmed.to_string());
+            Some(s)
+        };
+        loop {
+            match stderr.read(&mut chunk).await {
+                Ok(0) => {
+                    if let Some(line) = flush_line(&mut cur_line, &mut truncated) {
+                        let mut guard = tail_bg.lock().await;
+                        if guard.len() >= MAX_STDERR_TAIL_LINES {
+                            guard.pop_front();
+                        }
+                        guard.push_back(line);
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    for &b in &chunk[..n] {
+                        if b == b'\n' {
+                            if let Some(line) = flush_line(&mut cur_line, &mut truncated) {
+                                let mut guard = tail_bg.lock().await;
+                                if guard.len() >= MAX_STDERR_TAIL_LINES {
+                                    guard.pop_front();
+                                }
+                                guard.push_back(line);
+                            }
+                        } else if cur_line.len() < MAX_STDERR_LINE_BYTES {
+                            cur_line.push(b);
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
         }
     });
     tail
@@ -673,41 +791,73 @@ pub(crate) async fn format_stderr_tail(tail: &Arc<Mutex<VecDeque<String>>>) -> S
     }
 }
 
-/// Reads a single newline-delimited UTF-8 line with a hard byte ceiling (`MAX_HARNESS_LINE_BYTES`).
-pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    buf: &mut Vec<u8>,
-) -> anyhow::Result<Option<String>> {
-    buf.clear();
-    loop {
-        let available = reader
-            .fill_buf()
-            .await
-            .context("reading external harness stdout")?;
-        if available.is_empty() {
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            break;
+/// Cancel-safe bounded line reader for external harness stdio streams.
+///
+/// Retaining the partial line buffer inside `self` guarantees that cancelling `next_line().await`
+/// inside `tokio::select!` or `tokio::time::timeout` never discards bytes already consumed from
+/// the underlying [`tokio::io::AsyncBufRead`].
+pub(crate) struct BoundedLineReader<R> {
+    reader: R,
+    buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl<R: tokio::io::AsyncBufRead + Unpin> BoundedLineReader<R> {
+    pub(crate) fn new(reader: R, max_bytes: usize) -> Self {
+        Self {
+            reader,
+            buf: Vec::with_capacity(8192),
+            max_bytes,
         }
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
-            if buf.len().saturating_add(take) > MAX_HARNESS_LINE_BYTES {
-                bail!("external harness emitted a single line exceeding {MAX_HARNESS_LINE_BYTES} bytes");
-            }
-            buf.extend_from_slice(&available[..take]);
-            reader.consume(take);
-            break;
-        }
-        let n = available.len();
-        if buf.len().saturating_add(n) > MAX_HARNESS_LINE_BYTES {
-            bail!("external harness emitted a single line exceeding {MAX_HARNESS_LINE_BYTES} bytes");
-        }
-        buf.extend_from_slice(available);
-        reader.consume(n);
     }
-    let line = String::from_utf8_lossy(buf).trim_end_matches(['\r', '\n']).to_string();
-    Ok(Some(line))
+
+    pub(crate) async fn next_line(&mut self) -> anyhow::Result<Option<String>> {
+        loop {
+            let available = self
+                .reader
+                .fill_buf()
+                .await
+                .context("reading external harness stdout")?;
+            if available.is_empty() {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                let take = pos + 1;
+                if self.buf.len().saturating_add(take) > self.max_bytes {
+                    self.reader.consume(take);
+                    self.buf.clear();
+                    bail!(
+                        "external harness emitted a single line exceeding {} bytes",
+                        self.max_bytes
+                    );
+                }
+                self.buf.extend_from_slice(&available[..take]);
+                self.reader.consume(take);
+                break;
+            }
+            let n = available.len();
+            if self.buf.len().saturating_add(n) > self.max_bytes {
+                self.buf.clear();
+                bail!(
+                    "external harness emitted a single line exceeding {} bytes",
+                    self.max_bytes
+                );
+            }
+            self.buf.extend_from_slice(available);
+            self.reader.consume(n);
+        }
+        let line = String::from_utf8_lossy(&self.buf)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
+        self.buf.clear();
+        if self.buf.capacity() > 64 * 1024 {
+            self.buf.shrink_to(8192);
+        }
+        Ok(Some(line))
+    }
 }
 
 /// Extracts plain text from a canonical Entropy OpenAI-format user message JSON value.

@@ -289,10 +289,12 @@ impl RepetitionDetector {
                 // Verify the segments between consecutive occurrences actually repeat (a true loop
                 // has identical or low-diversity periods, whereas repeated code boilerplate like
                 // `#[serde(...)]` attributes precedes distinct field definitions on every period).
+                // Normalize standalone numeric counters (e.g. `Step 1:`, `Attempt 2:`) so numbered
+                // repetition spirals still collapse while distinct identifiers remain distinct.
                 let total_periods = matches.len().saturating_sub(1);
                 let mut distinct_periods = std::collections::HashSet::with_capacity(total_periods);
                 for w in matches.windows(2) {
-                    distinct_periods.insert(&tail[w[0]..w[1]]);
+                    distinct_periods.insert(normalize_period_counters(&tail[w[0]..w[1]]));
                 }
                 if total_periods >= 2 && distinct_periods.len() * 2 > total_periods {
                     continue;
@@ -403,6 +405,34 @@ pub fn apply_repetition_abort(
     reply.calls.clear();
     reply.stop_reason = Some(StopReason::RepetitionLoop);
     reply.repetition_abort = Some(abort);
+}
+
+fn normalize_period_counters(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphabetic() || bytes[i - 1] == b'_');
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let next_is_ident =
+                j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_');
+            if !prev_is_ident && !next_is_ident {
+                out.push('#');
+            } else {
+                out.push_str(&s[i..j]);
+            }
+            i = j;
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn is_ignored_line(trimmed: &str) -> bool {
@@ -559,5 +589,35 @@ mod unit_tests {
 
         // Shrinking the buffer also resets cleanly.
         assert!(det.check("ok").is_none());
+    }
+
+    #[test]
+    fn sliding_tail_catches_incrementing_counter_spirals_without_breaking_struct_fields() {
+        let mut det = RepetitionDetector::new(RepetitionChannel::Reasoning);
+        let mut spiral = String::new();
+        for i in 1..=12 {
+            spiral.push_str(&format!(
+                "Step {i}: Wait, let me double check the configuration file and verify every single invariant carefully.\n"
+            ));
+        }
+        let hit = det
+            .check(&spiral)
+            .expect("numbered-step repetition spiral must be caught");
+        assert_eq!(hit.kind, RepetitionKind::SlidingWindow);
+
+        // Distinct struct fields (including digit-suffixed identifiers) inside a code fence with
+        // repeated serde boilerplate must NOT trip the sliding-tail detector.
+        let mut det_code = RepetitionDetector::new(RepetitionChannel::Content);
+        let mut code = String::from("```rust\npub struct Config {\n");
+        for i in 1..=10 {
+            code.push_str(&format!(
+                "    #[serde(default, skip_serializing_if = \"Option::is_none\")]\n    pub field_{i}: Option<String>,\n"
+            ));
+        }
+        code.push_str("}\n```\n");
+        assert!(
+            det_code.check(&code).is_none(),
+            "repeated serde attributes with distinct field names must not trigger repetition abort"
+        );
     }
 }

@@ -369,6 +369,13 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         err
     };
 
+    if connection.is_external_harness() {
+        let msg = format!(
+            "External CLI harness `{}` is not supported in headless `-p` mode; select a native API profile or pass `--url` and `--model`.",
+            connection.source_label
+        );
+        return Err(emit_early_err(anyhow::anyhow!(msg)));
+    }
     if !connection.is_ready() {
         let msg = connection
             .startup_warning

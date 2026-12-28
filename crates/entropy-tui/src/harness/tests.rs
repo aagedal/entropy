@@ -1058,3 +1058,291 @@ fn external_tools_record_evicts_catalog_placeholders_and_claude_ignores_null_sch
         "explicit null input_schema should fall back to non-null inputSchema"
     );
 }
+
+#[tokio::test]
+async fn bounded_line_reader_is_cancel_safe_across_partial_chunks() {
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    let (mut writer, reader) = tokio::io::duplex(256);
+    let mut lr = super::BoundedLineReader::new(BufReader::new(reader), 1024 * 1024);
+
+    // Write the first 12 KiB without a newline, then cancel `next_line` via a ready branch.
+    let part1 = "a".repeat(12 * 1024);
+    let part2 = "b".repeat(4 * 1024);
+    let writer_task = tokio::spawn(async move {
+        writer.write_all(part1.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        writer.write_all(part2.as_bytes()).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        writer.flush().await.unwrap();
+    });
+
+    // Trigger cancellation after some bytes from `part1` have already been consumed.
+    let mut cancelled_once = false;
+    let line = loop {
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)), if !cancelled_once => {
+                cancelled_once = true;
+                continue;
+            }
+            res = lr.next_line() => break res.unwrap().unwrap(),
+        }
+    };
+    writer_task.await.unwrap();
+    assert!(cancelled_once);
+    assert_eq!(line.len(), 16 * 1024);
+    assert!(line.starts_with(&"a".repeat(12 * 1024)));
+    assert!(line.ends_with(&"b".repeat(4 * 1024)));
+}
+
+#[tokio::test]
+async fn acp_driver_handles_id_collision_null_error_and_steer_request_id() {
+    // Mock ACP agent that:
+    // 1. Includes `"error": null` on successful responses.
+    // 2. Sends a reverse request `session/request_permission` whose `id` intentionally collides
+    //    with the client's `session/prompt` request `id`.
+    // 3. Verifies a mid-turn steer `session/prompt` arrives with a non-null JSON-RPC `id`.
+    let script = r#"
+import json, sys
+
+steer_had_id = False
+prompt_id = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0", "id": mid, "error": None,
+            "result": {"protocolVersion": 1, "agentCapabilities": {}}
+        }), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc": "2.0", "id": mid, "error": None,
+            "result": {"sessionId": "acp-collide-1"}
+        }), flush=True)
+    elif method == "session/set_mode":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": None, "result": {}}), flush=True)
+    elif method == "session/prompt":
+        meta = msg.get("params", {}).get("_meta", {})
+        if meta.get("steer"):
+            steer_had_id = mid is not None
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": None, "result": {}}), flush=True)
+            print(json.dumps({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": {
+                    "sessionId": "acp-collide-1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": f"steer_id={steer_had_id}"}
+                    }
+                }
+            }), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "id": prompt_id, "error": None, "result": {"stopReason": "end_turn"}}), flush=True)
+        else:
+            prompt_id = mid
+            # Send a reverse request with the EXACT SAME numeric ID as `prompt_id`!
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "id": prompt_id,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {"toolCallId": "tc1", "title": "echo ok"},
+                    "options": [{"optionId": "allow", "kind": "allow_once", "name": "Allow"}]
+                }
+            }), flush=True)
+    elif method is None and mid == prompt_id:
+        # Permission response received; emit a thought chunk then wait for steer.
+        print(json.dumps({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": {
+                "sessionId": "acp-collide-1",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "thinking through collision"}
+                }
+            }
+        }), flush=True)
+"#;
+    let dir = temp_dir("acp-collide");
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p");
+    chat.id = "acp-collide".into();
+    let rt = ExternalHarnessRuntime::new();
+    let sessions = SessionManager::new();
+    let sink = Arc::new(RecordingSink::default());
+    let sink_dyn: Arc<dyn EventSink> = sink.clone();
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+    let (_fu_tx, fu_rx) = mpsc::unbounded_channel();
+
+    // Queue a steer shortly after the turn starts so the mock verifies its `"id"`.
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let _ = steer_tx.send(json!({ "role": "user", "content": "pivot now" }));
+    });
+
+    let req = ExternalTurnRequest {
+        spec: ExternalHarnessSpec {
+            kind: ExternalHarnessKind::Acp,
+            command: python_bin(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: BTreeMap::new(),
+        },
+        provider_id: Some("mock-acp".into()),
+        workspace_root: dir.clone(),
+        prompt: "run".into(),
+        model: None,
+        reasoning_effort: ReasoningEffort::Auto,
+        reasoning_summary: ReasoningSummary::Auto,
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        plan_mode: false,
+        store,
+    };
+
+    rt.run_turn(&sessions, sink_dyn, req, &mut chat, stop_rx, steer_rx, fu_rx)
+        .await
+        .expect("ACP turn should survive reverse-request ID collision and null errors");
+
+    let assistant_msg = chat
+        .messages
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .expect("assistant message persisted");
+    assert!(
+        assistant_msg["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("steer_id=True"),
+        "steer request must include a JSON-RPC id; got: {assistant_msg}"
+    );
+    assert_eq!(
+        assistant_msg["reasoning_content"].as_str(),
+        Some("thinking through collision")
+    );
+    rt.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn codex_warm_session_reapplies_sandbox_on_plan_mode_switch() {
+    let script = r#"
+import json, sys
+
+last_sandbox = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {})
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": None, "result": {}}), flush=True)
+    elif method == "thread/start":
+        last_sandbox = params.get("sandbox")
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": None, "result": {"thread": {"id": "th-sb-1"}}}), flush=True)
+    elif method == "thread/resume":
+        last_sandbox = params.get("sandbox")
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": None, "result": {"thread": {"id": params.get("threadId")}}}), flush=True)
+    elif method == "turn/start":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": None, "result": {"turn": {"id": "turn-1"}}}), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0", "method": "item/agentMessage/delta",
+            "params": {"delta": f"sandbox={last_sandbox}"}
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0", "method": "turn/completed",
+            "params": {"turn": {"id": "turn-1", "status": "completed"}}
+        }), flush=True)
+    elif method == "mcpServerStatus/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": None, "result": {"data": []}}), flush=True)
+"#;
+    let dir = temp_dir("codex-sandbox-switch");
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p");
+    chat.id = "codex-sb".into();
+    let rt = ExternalHarnessRuntime::new();
+    let sessions = SessionManager::new();
+    let spec = ExternalHarnessSpec {
+        kind: ExternalHarnessKind::Codex,
+        command: python_bin(),
+        args: vec!["-u".into(), "-c".into(), script.into()],
+        env: BTreeMap::new(),
+    };
+
+    // Turn 1: Build mode with Off sandbox -> "danger-full-access".
+    let sink1: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
+    let (_s1_tx, s1_rx) = watch::channel(false);
+    let (_st1_tx, st1_rx) = mpsc::unbounded_channel();
+    let (_f1_tx, f1_rx) = mpsc::unbounded_channel();
+    rt.run_turn(
+        &sessions,
+        sink1,
+        ExternalTurnRequest {
+            spec: spec.clone(),
+            provider_id: Some("codex".into()),
+            workspace_root: dir.clone(),
+            prompt: "turn 1".into(),
+            model: None,
+            reasoning_effort: ReasoningEffort::Auto,
+            reasoning_summary: ReasoningSummary::Auto,
+            approvals: ApprovalPolicy::Never,
+            sandbox: SandboxMode::Off,
+            plan_mode: false,
+            store: store.clone(),
+        },
+        &mut chat,
+        s1_rx,
+        st1_rx,
+        f1_rx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("sandbox=danger-full-access")
+    );
+
+    // Turn 2 on the SAME warm Codex session: switch to Plan mode -> must re-apply "read-only".
+    let sink2: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
+    let (_s2_tx, s2_rx) = watch::channel(false);
+    let (_st2_tx, st2_rx) = mpsc::unbounded_channel();
+    let (_f2_tx, f2_rx) = mpsc::unbounded_channel();
+    rt.run_turn(
+        &sessions,
+        sink2,
+        ExternalTurnRequest {
+            spec,
+            provider_id: Some("codex".into()),
+            workspace_root: dir.clone(),
+            prompt: "turn 2".into(),
+            model: None,
+            reasoning_effort: ReasoningEffort::Auto,
+            reasoning_summary: ReasoningSummary::Auto,
+            approvals: ApprovalPolicy::Never,
+            sandbox: SandboxMode::Off,
+            plan_mode: true,
+            store,
+        },
+        &mut chat,
+        s2_rx,
+        st2_rx,
+        f2_rx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("sandbox=read-only")
+    );
+
+    rt.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

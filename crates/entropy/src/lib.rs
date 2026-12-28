@@ -66,7 +66,7 @@ pub use chat::{
 };
 pub use checkpoint::{
     CheckpointRecorder, RestoreReport, TurnCheckpoint, TurnDiff, capture_git_tree_snapshot,
-    diff_git_trees, diff_turn_at, restore_git_tree_snapshot,
+    diff_git_trees, diff_turn_at, diff_turn_at_in, restore_git_tree_snapshot,
 };
 pub use config::{
     CompactionConfig, CustomModelPricing, CustomToolConfig, DEFAULT_MAX_CONVERSATION_WIDTH,

@@ -823,6 +823,12 @@ impl Connection {
             && !self.missing_required_key()
     }
 
+    /// True when the active connection targets a ready native HTTP LLM endpoint (not an external
+    /// CLI harness).
+    pub fn has_native_endpoint(&self) -> bool {
+        self.external_harness.is_none() && self.is_ready()
+    }
+
     /// True if this connection points at a known non-local API endpoint that requires a missing API key.
     pub fn missing_required_key(&self) -> bool {
         if self.external_harness.is_some() {

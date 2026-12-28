@@ -1581,6 +1581,9 @@ async fn run_subagent_loop_with_capabilities_body(
                     let combined = format!("[Coordinator steer]\n{}", steers.join("\n"));
                     let steer_msg = json!({ "role": "user", "content": combined });
                     messages.push(steer_msg.clone());
+                    if wire == crate::WireProtocol::OpenAiCompletions {
+                        last_reported_prompt_tokens = None;
+                    }
                     save_child_message(
                         persistence,
                         &mut child_chat,
@@ -1856,6 +1859,9 @@ async fn run_subagent_loop_with_capabilities_body(
                         let combined = format!("[Coordinator steer]\n{}", late_steers.join("\n"));
                         let steer_msg = json!({ "role": "user", "content": combined });
                         messages.push(steer_msg.clone());
+                        if wire == crate::WireProtocol::OpenAiCompletions {
+                            last_reported_prompt_tokens = None;
+                        }
                         save_child_message(
                             persistence,
                             &mut child_chat,
@@ -1936,7 +1942,34 @@ async fn run_subagent_loop_with_capabilities_body(
                         .await;
                         continue;
                     }
-                    close_bg_steers(sessions, &mut steer_rx);
+                    if step + 1 < max_steps {
+                        let late_steers = try_close_or_drain_bg_steers(sessions, &mut steer_rx);
+                        if !late_steers.is_empty() {
+                            let combined = format!("[Coordinator steer]\n{}", late_steers.join("\n"));
+                            let steer_msg = json!({ "role": "user", "content": combined });
+                            messages.push(steer_msg.clone());
+                            if wire == crate::WireProtocol::OpenAiCompletions {
+                                last_reported_prompt_tokens = None;
+                            }
+                            save_child_message(
+                                persistence,
+                                &mut child_chat,
+                                steer_msg,
+                                "running",
+                                combine_persisted_usage(
+                                    prior_usage,
+                                    has_prior_usage,
+                                    run_usage,
+                                    has_run_usage,
+                                ),
+                                started_at,
+                            )
+                            .await;
+                            continue;
+                        }
+                    } else {
+                        close_bg_steers(sessions, &mut steer_rx);
+                    }
                     let base = "Sub-agent response was truncated at the token limit before producing a final summary.".to_string();
                     workspace
                         .stop_background_processes_and_wait(Duration::from_secs(2))
@@ -2062,6 +2095,9 @@ async fn run_subagent_loop_with_capabilities_body(
                         let combined = format!("[Coordinator steer]\n{}", late_steers.join("\n"));
                         let steer_msg = json!({ "role": "user", "content": combined });
                         messages.push(steer_msg.clone());
+                        if wire == crate::WireProtocol::OpenAiCompletions {
+                            last_reported_prompt_tokens = None;
+                        }
                         save_child_message(
                             persistence,
                             &mut child_chat,
@@ -3957,6 +3993,13 @@ impl SubagentHandler for DefaultSubagentHandler {
                     return "Error: background sub-agents require an active session manager.".into();
                 };
                 let bg = sessions.background_subagents();
+                const MAX_ACTIVE_BG_SUBAGENTS_PER_CHAT: usize = 16;
+                if bg.running_count_for_chat(&chat_id) >= MAX_ACTIVE_BG_SUBAGENTS_PER_CHAT {
+                    return format!(
+                        "Error: maximum concurrent background sub-agents ({MAX_ACTIVE_BG_SUBAGENTS_PER_CHAT}) reached for this chat. Wait for or cancel an existing worker first."
+                    );
+                }
+                let bg_sem = bg.concurrency_semaphore(&chat_id, self.max_concurrency());
                 let (bg_id, steer_rx, own_cancel) =
                     bg.register(&chat_id, &req.role, req.mode.label());
                 if *cancel.borrow() {
@@ -4007,6 +4050,41 @@ impl SubagentHandler for DefaultSubagentHandler {
                         chat_id: spawn_chat_id.clone(),
                         id: spawn_id.clone(),
                         armed: true,
+                    };
+                    let mut wait_cancel = own_cancel.clone();
+                    let _permit = if *wait_cancel.borrow() {
+                        finish_guard.armed = false;
+                        bg_for_task.finish(
+                            &spawn_chat_id,
+                            &spawn_id,
+                            "Stopped by user.".into(),
+                            true,
+                        );
+                        return;
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = async {
+                                while !*wait_cancel.borrow() {
+                                    if wait_cancel.changed().await.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                            } => {
+                                finish_guard.armed = false;
+                                bg_for_task.finish(
+                                    &spawn_chat_id,
+                                    &spawn_id,
+                                    "Stopped by user.".into(),
+                                    true,
+                                );
+                                return;
+                            }
+                            permit = bg_sem.acquire_owned() => match permit {
+                                Ok(p) => p,
+                                Err(_) => return,
+                            },
+                        }
                     };
                     let (summary, _) = Box::pin(run_subagent_loop_with_swarm_inner(
                         &project_name,

@@ -690,7 +690,10 @@ pub(crate) fn dispatch_action(
         CommandAction::GitCommit { message, stage_all } => {
             let root = state.workspace_root.clone();
             let ws_seq = state.workspace_seq;
-            let endpoint = state.connection.is_ready().then(|| state.connection.endpoint());
+            let endpoint = state
+                .connection
+                .has_native_endpoint()
+                .then(|| state.connection.endpoint());
             let commit_path_rules = state.config.permissions.path_boundary_rules();
             let commit_masker = endpoint
                 .as_ref()
@@ -794,7 +797,10 @@ pub(crate) fn dispatch_action(
         CommandAction::GitPr { title, draft } => {
             let root = state.workspace_root.clone();
             let ws_seq = state.workspace_seq;
-            let endpoint = state.connection.is_ready().then(|| state.connection.endpoint());
+            let endpoint = state
+                .connection
+                .has_native_endpoint()
+                .then(|| state.connection.endpoint());
             let pr_path_rules = state.config.permissions.path_boundary_rules();
             let pr_masker = endpoint
                 .as_ref()
