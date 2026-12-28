@@ -4571,3 +4571,156 @@ fn compound_heredoc_herestring_brace_unbraced_var_script_qt_and_rg_in_are_harden
         "normal `rg` invocation must remain auto-allowed"
     );
 }
+
+#[test]
+fn unsandboxed_write_protected_paths_protect_exact_strict_ancestors_without_sibling_false_positives() {
+    let ws = std::env::temp_dir().join(format!(
+        "entropy-ancestor-wp-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+    std::fs::create_dir_all(ws.join("a/b/c")).unwrap();
+    std::fs::create_dir_all(ws.join("packages/web/workflows")).unwrap();
+
+    let rules = ApprovalRules {
+        write_protected_paths: vec![
+            ".github/workflows/".into(),
+            "a/b/c/".into(),
+            "packages/*/workflows/".into(),
+        ],
+        allow_commands: vec![
+            "mv".into(),
+            "rm".into(),
+            "chmod".into(),
+            "touch".into(),
+            "echo".into(),
+            "ls".into(),
+        ],
+        ..Default::default()
+    };
+
+    // 1. Mutating commands targeting an exact strict ancestor MUST be flagged (both in
+    // `bash_command_mutates_write_protected_path` and in unsandboxed `check_worktree_bash_boundary`).
+    for cmd in [
+        "mv .github .github_bak",
+        "mv ./.github .github_bak",
+        "mv .github/ .github_bak",
+        "rm -rf .github",
+        "chmod 000 .github",
+        "mv .github{,_bak}",
+        "cd .github && chmod 000 .",
+        "env -C .github chmod 000 .",
+        "cd .github && mv ../.github ../.github_bak",
+        "mv a a_bak",
+        "mv a/b a/b_bak",
+        "cd a && mv b b_bak",
+        "env -C a mv b b_bak",
+        "cd a/b && mv ../b ../b_bak",
+        "mv packages packages_bak",
+        "mv packages/web packages/web_bak",
+        "chmod 000 packages/web",
+    ] {
+        assert!(
+            rules.bash_command_mutates_write_protected_path(cmd, None),
+            "expected ancestor mutation to be flagged: `{cmd}`"
+        );
+        let args = json!({ "command": cmd }).to_string();
+        assert!(
+            matches!(
+                rules.evaluate("bash", &args, ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask | ApprovalDecision::Deny { .. }
+            ),
+            "expected Ask/Deny for ancestor mutation `{cmd}`"
+        );
+        assert!(
+            rules.check_worktree_bash_boundary(&args, &ws, false).is_some(),
+            "expected unsandboxed worktree boundary block for `{cmd}`"
+        );
+    }
+
+    // Explicit `cwd` pointing at an ancestor with `.` mutation must also be flagged.
+    assert!(
+        rules.bash_command_mutates_write_protected_path("chmod 000 .", Some(".github")),
+        "expected `chmod 000 .` with cwd=.github to be flagged"
+    );
+    let cwd_dot_args = json!({ "command": "chmod 000 .", "cwd": ".github" }).to_string();
+    assert!(
+        rules
+            .check_worktree_bash_boundary(&cwd_dot_args, &ws, false)
+            .is_some(),
+        "expected worktree boundary block for `chmod 000 .` in cwd=.github"
+    );
+
+    // 2. Sibling files inside the ancestor directory must NOT false-positive.
+    for cmd in [
+        "echo hi > .github/ISSUE_TEMPLATE.md",
+        "touch .github/README.md",
+        "cd .github && touch ISSUE_TEMPLATE.md",
+        "env -C .github touch README.md",
+        "touch a/sibling.txt",
+        "touch a/b/sibling.txt",
+        "cd a && touch sibling.txt",
+        "touch packages/web/README.md",
+    ] {
+        assert!(
+            !rules.bash_command_mutates_write_protected_path(cmd, None),
+            "sibling write inside ancestor must NOT be flagged: `{cmd}`"
+        );
+        let args = json!({ "command": cmd }).to_string();
+        assert!(
+            rules.check_worktree_bash_boundary(&args, &ws, false).is_none(),
+            "sibling write inside ancestor must stay allowed in unsandboxed worktree: `{cmd}`"
+        );
+    }
+    assert!(
+        !rules.bash_command_mutates_write_protected_path("touch README.md", Some(".github")),
+        "sibling write with cwd=.github must NOT be flagged"
+    );
+
+    // 3. Built-in read-only commands on the ancestor directory must remain allowed.
+    for cmd in ["ls .github", "ls -la .github", "ls a/b", "ls packages/web"] {
+        assert!(
+            !rules.bash_command_mutates_write_protected_path(cmd, None),
+            "read-only command on ancestor must remain allowed: `{cmd}`"
+        );
+        let args = json!({ "command": cmd }).to_string();
+        assert_eq!(
+            rules.evaluate("bash", &args, ApprovalPolicy::Commands, None, &[], &[], false),
+            ApprovalDecision::Allow,
+            "read-only command `{cmd}` must auto-allow"
+        );
+        assert!(
+            rules.check_worktree_bash_boundary(&args, &ws, false).is_none(),
+            "read-only command `{cmd}` must pass unsandboxed worktree boundary"
+        );
+    }
+
+    // 4. Direct unit checks for `path_matches_strict_ancestor_of_rule`, including `**` globs.
+    assert!(crate::path_rules::path_matches_strict_ancestor_of_rule(
+        ".github",
+        ".github/workflows/"
+    ));
+    assert!(!crate::path_rules::path_matches_strict_ancestor_of_rule(
+        ".github/ISSUE_TEMPLATE.md",
+        ".github/workflows/"
+    ));
+    assert!(crate::path_rules::path_matches_strict_ancestor_of_rule(
+        "packages",
+        "packages/**/workflows/"
+    ));
+    assert!(!crate::path_rules::path_matches_strict_ancestor_of_rule(
+        "packages/web/README.md",
+        "packages/**/workflows/"
+    ));
+    assert!(crate::path_rules::path_matches_strict_ancestor_of_rule(
+        "packages/x/sub",
+        "packages/**/sub/workflows/"
+    ));
+    assert!(!crate::path_rules::path_matches_strict_ancestor_of_rule(
+        "tests",
+        "tests/"
+    ));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
