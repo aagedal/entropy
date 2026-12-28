@@ -75,11 +75,17 @@ pub(crate) fn dispatch_action(
             state.connect_seq = state.connect_seq.wrapping_add(1);
             state.models_seq = state.models_seq.wrapping_add(1);
             let seq = state.connect_seq;
+            let chat_id = state.chat.id.clone();
+            state.thread_connect_seq.insert(chat_id.clone(), seq);
+            state
+                .thread_models_seq
+                .insert(chat_id.clone(), state.models_seq);
             let tx = tx.clone();
             tokio::spawn(async move {
                 let conn = resolve_connection_spec(spec).await;
                 let _ = tx.send(TuiEvent::Connected {
                     seq,
+                    chat_id: Some(chat_id),
                     connection: conn,
                 });
             });
@@ -89,11 +95,17 @@ pub(crate) fn dispatch_action(
             state.connect_seq = state.connect_seq.wrapping_add(1);
             state.models_seq = state.models_seq.wrapping_add(1);
             let seq = state.connect_seq;
+            let chat_id = state.chat.id.clone();
+            state.thread_connect_seq.insert(chat_id.clone(), seq);
+            state
+                .thread_models_seq
+                .insert(chat_id.clone(), state.models_seq);
             let tx = tx.clone();
             tokio::spawn(async move {
                 let conn = resolve_connection_spec(spec).await;
                 let _ = tx.send(TuiEvent::Connected {
                     seq,
+                    chat_id: Some(chat_id),
                     connection: conn,
                 });
             });
@@ -335,6 +347,7 @@ pub(crate) fn dispatch_action(
             let parsed_args = parse_mcp_prompt_cli_args(&raw_args, prompt_info.as_ref());
             let label = format!("{server}:{name}");
             let mcp_seq = state.mcp_seq;
+            let chat_id = state.chat.id.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
                 let res = mcp
@@ -356,6 +369,7 @@ pub(crate) fn dispatch_action(
                     .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(TuiEvent::McpPromptResolved {
                     seq: mcp_seq,
+                    chat_id,
                     label,
                     result: res,
                 });
@@ -698,6 +712,7 @@ pub(crate) fn dispatch_action(
             let commit_masker = endpoint
                 .as_ref()
                 .map(|ep| crate::build_secret_masker(&state.config, ep));
+            let chat_id = state.chat.id.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
                 let effective_stage_all = match stage_all {
@@ -726,6 +741,7 @@ pub(crate) fn dispatch_action(
                             Ok(drafted) => {
                                 let _ = tx.send(TuiEvent::CommitDraftReady {
                                     seq: ws_seq,
+                                    chat_id,
                                     message: drafted,
                                     stage_all: effective_stage_all,
                                 });
@@ -1018,6 +1034,7 @@ pub(crate) fn dispatch_action(
                     let conn = resolve_connection_spec(spec).await;
                     let _ = tx.send(TuiEvent::Connected {
                         seq: connect_seq,
+                        chat_id: None,
                         connection: conn,
                     });
                 });
@@ -1073,6 +1090,7 @@ pub(crate) fn dispatch_action(
                     let conn = resolve_connection_spec(spec).await;
                     let _ = tx.send(TuiEvent::Connected {
                         seq: connect_seq,
+                        chat_id: None,
                         connection: conn,
                     });
                 });

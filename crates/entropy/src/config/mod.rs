@@ -1393,9 +1393,46 @@ impl EntropyConfig {
             .with_context(|| format!("saving {}", path.display()))
     }
 
+    /// Returns `true` if `after` collapses any non-bash-only `(profile, model)` combination in
+    /// `before` (checking default, all configured profiles, all configured `model_tools` keys,
+    /// configured profile models, and optional `extra_model`) into bash-only (Minimal) mode.
+    fn toolset_collapses_to_bash_only(before: &Self, after: &Self, extra_model: Option<&str>) -> bool {
+        let mut models: Vec<Option<&str>> = vec![None];
+        if let Some(m) = extra_model {
+            models.push(Some(m));
+        }
+        for m in before.model_tools.keys() {
+            if !models.contains(&Some(m.as_str())) {
+                models.push(Some(m.as_str()));
+            }
+        }
+        for prof in before.profiles.values() {
+            if let Some(m) = prof.model.as_deref()
+                && !models.contains(&Some(m))
+            {
+                models.push(Some(m));
+            }
+        }
+        for model in &models {
+            if !before.effective_toolset(None, *model).is_bash_only()
+                && after.effective_toolset(None, *model).is_bash_only()
+            {
+                return true;
+            }
+            for p in before.profiles.keys() {
+                if !before.effective_toolset(Some(p), *model).is_bash_only()
+                    && after.effective_toolset(Some(p), *model).is_bash_only()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Checks whether safe untrusted `[toolset]` / `[model_tools]` narrowings would collapse any
-    /// non-bash-only global or profile toolset into bash-only (Minimal) mode, promoting any such
-    /// entry to `sensitive_items` so it requires explicit workspace trust.
+    /// non-bash-only global, profile, or `model_tools` toolset into bash-only (Minimal) mode,
+    /// promoting any such entry to `sensitive_items` so it requires explicit workspace trust.
     fn gate_untrusted_bash_only_collapse(global: &Self, split: &mut ProjectConfigSplit) {
         let mut after_toolset = global.clone();
         if !split.safe.toolset.is_empty() {
@@ -1403,13 +1440,7 @@ impl EntropyConfig {
             if !mask.is_empty() {
                 let mut probe = global.clone();
                 probe.toolset.merge_over(mask);
-                let collapses = (!global.effective_toolset(None, None).is_bash_only()
-                    && probe.effective_toolset(None, None).is_bash_only())
-                    || global.profiles.keys().any(|p| {
-                        !global.effective_toolset(Some(p), None).is_bash_only()
-                            && probe.effective_toolset(Some(p), None).is_bash_only()
-                    });
-                if collapses {
+                if Self::toolset_collapses_to_bash_only(global, &probe, None) {
                     split.safe.toolset = crate::tools::ToolSetConfig::default();
                     split.sensitive_items.push(
                         "[toolset] (narrows global toolset into minimal bash-only mode)".into(),
@@ -1438,21 +1469,7 @@ impl EntropyConfig {
             } else {
                 probe.model_tools.insert(model_name.clone(), mask);
             }
-            let collapses = (!after_toolset
-                .effective_toolset(None, Some(model_name))
-                .is_bash_only()
-                && probe
-                    .effective_toolset(None, Some(model_name))
-                    .is_bash_only())
-                || after_toolset.profiles.keys().any(|p| {
-                    !after_toolset
-                        .effective_toolset(Some(p), Some(model_name))
-                        .is_bash_only()
-                        && probe
-                            .effective_toolset(Some(p), Some(model_name))
-                            .is_bash_only()
-                });
-            if collapses {
+            if Self::toolset_collapses_to_bash_only(&after_toolset, &probe, Some(model_name)) {
                 offending_models.push(model_name.clone());
             }
         }
@@ -1474,21 +1491,10 @@ impl EntropyConfig {
         if !proj_toolset.is_empty() {
             let mask = proj_toolset.restrictive_disable_mask();
             if !mask.is_empty() {
-                let prev = self.toolset.clone();
-                let base_before = self.effective_toolset(None, None);
-                let prof_before: Vec<(String, bool)> = self
-                    .profiles
-                    .keys()
-                    .map(|p| (p.clone(), self.effective_toolset(Some(p), None).is_bash_only()))
-                    .collect();
-                self.toolset.merge_over(mask);
-                let collapsed = (!base_before.is_bash_only()
-                    && self.effective_toolset(None, None).is_bash_only())
-                    || prof_before.iter().any(|(p, was_bash_only)| {
-                        !was_bash_only && self.effective_toolset(Some(p), None).is_bash_only()
-                    });
-                if collapsed {
-                    self.toolset = prev;
+                let mut probe = self.clone();
+                probe.toolset.merge_over(mask);
+                if !Self::toolset_collapses_to_bash_only(self, &probe, None) {
+                    self.toolset = probe.toolset;
                 }
             }
         }
@@ -1500,45 +1506,21 @@ impl EntropyConfig {
             if mask.is_empty() {
                 continue;
             }
-            let base_before = self.effective_toolset(None, Some(&model));
-            let prof_before: Vec<(String, bool)> = self
-                .profiles
-                .keys()
-                .map(|p| {
-                    (
-                        p.clone(),
-                        self.effective_toolset(Some(p), Some(&model)).is_bash_only(),
-                    )
-                })
-                .collect();
             let existing_key = self
                 .model_tools
                 .keys()
                 .find(|k| k.trim().eq_ignore_ascii_case(model.trim()))
                 .cloned();
-            let prev_entry = existing_key
-                .as_ref()
-                .and_then(|k| self.model_tools.get(k).cloned());
+            let mut probe = self.clone();
             if let Some(ref key) = existing_key {
-                if let Some(existing) = self.model_tools.get_mut(key) {
+                if let Some(existing) = probe.model_tools.get_mut(key) {
                     existing.merge_over(mask);
                 }
             } else {
-                self.model_tools.insert(model.clone(), mask);
+                probe.model_tools.insert(model.clone(), mask);
             }
-            let collapsed = (!base_before.is_bash_only()
-                && self.effective_toolset(None, Some(&model)).is_bash_only())
-                || prof_before.iter().any(|(p, was_bash_only)| {
-                    !was_bash_only && self.effective_toolset(Some(p), Some(&model)).is_bash_only()
-                });
-            if collapsed {
-                if let Some(key) = existing_key {
-                    if let Some(prev) = prev_entry {
-                        self.model_tools.insert(key, prev);
-                    }
-                } else {
-                    self.model_tools.remove(&model);
-                }
+            if !Self::toolset_collapses_to_bash_only(self, &probe, Some(&model)) {
+                self.model_tools = probe.model_tools;
             }
         }
     }

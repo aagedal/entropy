@@ -2205,6 +2205,7 @@ async fn run_turn_inner(
                 }
                 continue;
             }
+            let mut stop_hook_failed = false;
             if let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::Stop)
                 && !*stopped.borrow()
@@ -2250,6 +2251,7 @@ async fn run_turn_inner(
                     }
                     continue;
                 }
+                stop_hook_failed = true;
                 sink.emit(HarnessEvent::Notice {
                     chat: chat.id.clone(),
                     text: format!(
@@ -2259,7 +2261,8 @@ async fn run_turn_inner(
                     ),
                 });
             }
-            if let Some(active_goal) = chat.goal.clone()
+            if !stop_hook_failed
+                && let Some(active_goal) = chat.goal.clone()
                 && !*stopped.borrow()
                 && !reply.is_truncated()
                 && !cut_thought
@@ -3543,6 +3546,12 @@ pub(super) fn replay_policy_for_tool_call(call: &ToolCall, cfg: &TurnConfig) -> 
 fn tool_call_needs_approval(call: &ToolCall, cfg: &TurnConfig) -> bool {
     if call.name == "subagent" && cfg.subagents.is_some() {
         if extract_subagent_apply_patch_path(&call.arguments).is_some() {
+            let dry_run = crate::wire::parse_tool_args_object(&call.arguments)
+                .and_then(|v| v.get("dry_run").and_then(Value::as_bool))
+                .unwrap_or(false);
+            if dry_run {
+                return false;
+            }
             return cfg.approvals == ApprovalPolicy::Everything;
         }
         return !SubagentMode::from_args(&call.arguments).is_readonly()

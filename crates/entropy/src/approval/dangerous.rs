@@ -212,8 +212,114 @@ pub(super) fn expand_brace_candidates(raw: &str, max_candidates: usize, max_dept
                 let alts: Vec<&str> = if has_top_level_comma(inner) {
                     split_top_level_commas(inner)
                 } else if let Some((a, rest)) = inner.split_once("..") {
-                    // Range expression `{start..end[..incr]}`: inspect endpoints.
-                    let b = rest.split_once("..").map_or(rest, |(b, _)| b);
+                    // Range expression `{start..end[..incr]}`: enumerate integer and single-ASCII
+                    // character ranges up to `max_candidates`, failing closed (`None`) when a
+                    // valid range exceeds the candidate budget.
+                    let (b, step_opt) = match rest.split_once("..") {
+                        Some((b, s)) => (b, Some(s)),
+                        None => (rest, None),
+                    };
+                    let step_parsed: Option<Result<i64, ()>> = step_opt.map(|s| {
+                        s.parse::<i64>()
+                            .ok()
+                            .filter(|&v| v != 0)
+                            .ok_or(())
+                    });
+                    if matches!(step_parsed, Some(Err(()))) {
+                        return None;
+                    }
+                    let step_mag = step_parsed
+                        .and_then(Result::ok)
+                        .map(|v| v.unsigned_abs())
+                        .unwrap_or(1);
+
+                    let mut range_alts: Option<Vec<String>> = None;
+                    if let (Ok(start_i), Ok(end_i)) = (a.parse::<i64>(), b.parse::<i64>()) {
+                        let a_digits = a.strip_prefix('-').unwrap_or(a);
+                        let b_digits = b.strip_prefix('-').unwrap_or(b);
+                        let pad_width = if (a_digits.len() > 1 && a_digits.starts_with('0'))
+                            || (b_digits.len() > 1 && b_digits.starts_with('0'))
+                        {
+                            Some(a_digits.len().max(b_digits.len()))
+                        } else {
+                            None
+                        };
+                        let diff = start_i.abs_diff(end_i);
+                        let count = (diff / step_mag).saturating_add(1);
+                        if count as usize > max_candidates.saturating_sub(next.len()) {
+                            return None;
+                        }
+                        let mut vals = Vec::with_capacity(count as usize);
+                        let mut cur = start_i;
+                        let forward = start_i <= end_i;
+                        let step_i = step_mag.min(i64::MAX as u64) as i64;
+                        loop {
+                            let formatted = if let Some(w) = pad_width {
+                                if cur < 0 {
+                                    format!("-{:0width$}", cur.unsigned_abs(), width = w)
+                                } else {
+                                    format!("{cur:0width$}", width = w)
+                                }
+                            } else {
+                                cur.to_string()
+                            };
+                            vals.push(formatted);
+                            if forward {
+                                match cur.checked_add(step_i) {
+                                    Some(n) if n <= end_i => cur = n,
+                                    _ => break,
+                                }
+                            } else {
+                                match cur.checked_sub(step_i) {
+                                    Some(n) if n >= end_i => cur = n,
+                                    _ => break,
+                                }
+                            }
+                        }
+                        range_alts = Some(vals);
+                    } else if a.len() == 1 && b.len() == 1 {
+                        let start_b = a.as_bytes()[0];
+                        let end_b = b.as_bytes()[0];
+                        let diff = start_b.abs_diff(end_b) as u64;
+                        let count = (diff / step_mag).saturating_add(1);
+                        if count as usize > max_candidates.saturating_sub(next.len()) {
+                            return None;
+                        }
+                        let mut vals = Vec::with_capacity(count as usize);
+                        let mut cur = start_b;
+                        let forward = start_b <= end_b;
+                        let step_u8 = step_mag.min(u8::MAX as u64) as u8;
+                        loop {
+                            vals.push((cur as char).to_string());
+                            if forward {
+                                match cur.checked_add(step_u8) {
+                                    Some(n) if n <= end_b => cur = n,
+                                    _ => break,
+                                }
+                            } else {
+                                match cur.checked_sub(step_u8) {
+                                    Some(n) if n >= end_b => cur = n,
+                                    _ => break,
+                                }
+                            }
+                        }
+                        range_alts = Some(vals);
+                    }
+
+                    if let Some(vals) = range_alts {
+                        for alt in vals {
+                            if next.len() >= max_candidates {
+                                return None;
+                            }
+                            let mut combined =
+                                String::with_capacity(prefix.len() + alt.len() + suffix.len());
+                            combined.push_str(prefix);
+                            combined.push_str(&alt);
+                            combined.push_str(suffix);
+                            next.push(combined);
+                        }
+                        continue;
+                    }
                     vec![a, b]
                 } else {
                     vec![inner]
@@ -978,12 +1084,17 @@ fn decode_env_split_string_payload(payload: &str) -> String {
     out
 }
 
-fn reconstruct_env_split_string(payload: &str, trailing: &[String]) -> String {
-    // Reconstruct the full `env` invocation by placing the `-S` payload before remaining argv
-    // tokens so `env -S "FOO=1" sudo id` and `env -S "rm -rf" /` are inspected in full.
+fn reconstruct_env_split_string(leading: &[String], payload: &str, trailing: &[String]) -> String {
+    // Reconstruct the full `env` invocation by preserving any flags preceding `-S` (such as
+    // `-C <dir>` / `--chdir=<dir>`) and placing the `-S` payload before remaining argv tokens so
+    // `env -C / -S "rm -rf etc"`, `env -S "FOO=1" sudo id`, and `env -S "rm -rf" /` are all
+    // inspected in full.
     let decoded_payload = decode_env_split_string_payload(payload);
-    let mut parts = Vec::with_capacity(2 + trailing.len());
+    let mut parts = Vec::with_capacity(2 + leading.len() + trailing.len());
     parts.push("env".to_string());
+    for tok in leading {
+        parts.push(requote_shell_arg_for_env_reconstruct(tok));
+    }
     if !decoded_payload.trim().is_empty() {
         parts.push(decoded_payload);
     }
@@ -1023,8 +1134,9 @@ pub(super) fn extract_embedded_shell_commands(tokens: &[String], herestrings: &[
             }
             if tok.eq_ignore_ascii_case("--split-string") {
                 if let Some(embedded) = tokens.get(i + 1) {
+                    let leading = &tokens[1..i];
                     let trailing = tokens.get(i + 2..).unwrap_or(&[]);
-                    out.push(reconstruct_env_split_string(embedded, trailing));
+                    out.push(reconstruct_env_split_string(leading, embedded, trailing));
                 }
                 break;
             } else if tok.len() >= SPLIT_PREFIX.len()
@@ -1032,19 +1144,21 @@ pub(super) fn extract_embedded_shell_commands(tokens: &[String], herestrings: &[
                     .eq_ignore_ascii_case(SPLIT_PREFIX.as_bytes())
             {
                 let payload = &tok[SPLIT_PREFIX.len()..];
+                let leading = &tokens[1..i];
                 let trailing = tokens.get(i + 1..).unwrap_or(&[]);
-                out.push(reconstruct_env_split_string(payload, trailing));
+                out.push(reconstruct_env_split_string(leading, payload, trailing));
                 break;
             } else if let Some(pos) = find_env_split_string_flag(tok) {
+                let leading = &tokens[1..i];
                 let after_s = &tok[1 + pos + 1..];
                 if after_s.is_empty() {
                     if let Some(embedded) = tokens.get(i + 1) {
                         let trailing = tokens.get(i + 2..).unwrap_or(&[]);
-                        out.push(reconstruct_env_split_string(embedded, trailing));
+                        out.push(reconstruct_env_split_string(leading, embedded, trailing));
                     }
                 } else {
                     let trailing = tokens.get(i + 1..).unwrap_or(&[]);
-                    out.push(reconstruct_env_split_string(after_s, trailing));
+                    out.push(reconstruct_env_split_string(leading, after_s, trailing));
                 }
                 break;
             }
@@ -1354,11 +1468,18 @@ pub(super) fn collect_unquoted_segments_recursive(
     }
 }
 
-pub(super) fn match_builtin_dangerous(raw: &str) -> Option<&'static str> {
-    match_builtin_dangerous_depth(raw, 0)
+pub(super) fn match_builtin_dangerous_with_dir(
+    raw: &str,
+    initial_dir: Option<&str>,
+) -> Option<&'static str> {
+    match_builtin_dangerous_depth(raw, 0, initial_dir)
 }
 
-fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str> {
+fn match_builtin_dangerous_depth(
+    raw: &str,
+    depth: usize,
+    initial_dir: Option<&str>,
+) -> Option<&'static str> {
     if depth > 4 {
         return Some("excessively nested or unbalanced shell quoting/substitution");
     }
@@ -1405,21 +1526,23 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
         parsed_segments.push((raw_tokens, herestrings, stripped_start));
     }
 
-    if has_shell_sink {
+    let piped_commands = if has_shell_sink {
         let slices: Vec<&[String]> = parsed_segments
             .iter()
             .map(|(rt, _, s)| &rt[*s..])
             .collect();
-        for piped in extract_piped_echo_printf_commands(raw, &slices) {
-            if let Some(reason) = match_builtin_dangerous_depth(&piped, depth + 1) {
-                return Some(reason);
-            }
-        }
-    }
+        extract_piped_echo_printf_commands(raw, &slices)
+    } else {
+        Vec::new()
+    };
 
-    let mut effective_dir: Option<String> = None;
+    let mut effective_dir: Option<String> = initial_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let mut prev_dir: Option<Option<String>> = None;
     let mut dir_stack: Vec<Option<String>> = Vec::new();
+    let mut shell_sink_dirs: Vec<Option<String>> = Vec::new();
 
     for (raw_tokens, herestrings, stripped_start) in parsed_segments {
         let orig_tokens = &raw_tokens[stripped_start..];
@@ -1437,6 +1560,12 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
         for chdir in extract_env_chdir_dirs(&raw_tokens[..stripped_start]) {
             seg_dir = update_tracked_dir(seg_dir.as_deref(), chdir);
         }
+        if has_shell_sink
+            && tokens_invoke_shell(orig_tokens)
+            && !shell_sink_dirs.contains(&seg_dir)
+        {
+            shell_sink_dirs.push(seg_dir.clone());
+        }
         if first_base == "cd" || first_base == "pushd" {
             if let Some(target) = extract_cd_or_pushd_target(orig_tokens) {
                 let next = update_tracked_dir(seg_dir.as_deref(), target);
@@ -1451,7 +1580,8 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
                     if let Some(prev) = prev_dir.replace(effective_dir.clone()) {
                         effective_dir = prev;
                     }
-                } else if orig_tokens.len() == 1 {
+                } else {
+                    // `cd`, `cd -P`, `cd -L`, `cd --` with no operand all change to `~`.
                     prev_dir = Some(effective_dir.clone());
                     effective_dir = Some("~".to_string());
                 }
@@ -1467,7 +1597,9 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
         // Recursively inspect `env -S`/`-iS "<cmd>"`, `eval "<cmd>"`, and
         // `sh`/`bash`/`zsh`/`dash`/`fish` `-c "<cmd>"` or `<<< "<cmd>"` payloads.
         for embedded in extract_embedded_shell_commands(orig_tokens, &herestrings) {
-            if let Some(reason) = match_builtin_dangerous_depth(&embedded, depth + 1) {
+            if let Some(reason) =
+                match_builtin_dangerous_depth(&embedded, depth + 1, seg_dir.as_deref())
+            {
                 return Some(reason);
             }
         }
@@ -1480,7 +1612,9 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
         // Walk case-preserving `orig_tokens` so `-P <max-procs>` is distinguished from no-arg `-p`.
         if let Some(idx) = xargs_command_start(orig_tokens) {
             let inner = reconstruct_shell_command(&orig_tokens[idx..]);
-            if let Some(reason) = match_builtin_dangerous_depth(&inner, depth + 1) {
+            if let Some(reason) =
+                match_builtin_dangerous_depth(&inner, depth + 1, seg_dir.as_deref())
+            {
                 return Some(reason);
             }
             // `echo / | xargs rm -rf` has target on stdin, so catch `xargs rm -rf` directly
@@ -1514,7 +1648,9 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
                     })
             });
             for inner in find_exec_commands(orig_tokens, &tokens) {
-                if let Some(reason) = match_builtin_dangerous_depth(&inner, depth + 1) {
+                if let Some(reason) =
+                    match_builtin_dangerous_depth(&inner, depth + 1, seg_dir.as_deref())
+                {
                     return Some(reason);
                 }
                 if find_targets_critical_or_workspace {
@@ -1686,6 +1822,21 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
                     return Some("destructive forced branch deletion (`git branch -D`)");
                 }
                 _ => {}
+            }
+        }
+    }
+
+    if !piped_commands.is_empty() {
+        if shell_sink_dirs.is_empty() {
+            shell_sink_dirs.push(effective_dir);
+        }
+        for piped in &piped_commands {
+            for sink_dir in &shell_sink_dirs {
+                if let Some(reason) =
+                    match_builtin_dangerous_depth(piped, depth + 1, sink_dir.as_deref())
+                {
+                    return Some(reason);
+                }
             }
         }
     }

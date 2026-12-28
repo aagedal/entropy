@@ -286,6 +286,8 @@ pub struct AppState {
     pub search_cancel_gen: Arc<AtomicU64>,
     pub connect_seq: u64,
     pub models_seq: u64,
+    pub(crate) thread_connect_seq: HashMap<String, u64>,
+    pub(crate) thread_models_seq: HashMap<String, u64>,
     pub endpoint_probe_seq: u64,
     pub mcp_seq: u64,
     pub compact_seq: u64,
@@ -553,6 +555,8 @@ impl AppState {
             search_cancel_gen: Arc::new(AtomicU64::new(0)),
             connect_seq: 0,
             models_seq: 0,
+            thread_connect_seq: HashMap::new(),
+            thread_models_seq: HashMap::new(),
             endpoint_probe_seq: 0,
             mcp_seq: 0,
             compact_seq: 0,
@@ -2417,10 +2421,15 @@ impl AppState {
         self.sessions.clear_session_approvals();
 
         // Start a fresh session for the new project and discard all state from the old workspace.
+        self.shutdown_all_external_harnesses();
         self.background_threads.clear();
+        self.thread_connect_seq.clear();
+        self.thread_models_seq.clear();
         self.chat = Chat::new(&self.project_id);
         self.open_thread_order = vec![self.chat.id.clone()];
         self.reset_transient_session_state(true, true);
+        self.composer.reset_for_context_switch("");
+        self.on_composer_edited();
         self.emitted_message_count = 0;
         self.pending_images.clear();
         self.git = None;

@@ -454,7 +454,7 @@ impl AppState {
     pub(crate) fn park_active_thread(&mut self) {
         self.sync_active_thread_registration();
         let composer_draft = self.composer.expanded_text();
-        self.composer.clear();
+        self.composer.reset_for_context_switch("");
         self.on_composer_edited();
 
         let dummy_chat = Chat::new(&self.project_id);
@@ -567,10 +567,7 @@ impl AppState {
         self.expanded_tool_calls = bg.expanded_tool_calls;
         self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
         self.pending_images = bg.pending_images;
-        self.composer.clear();
-        if !bg.composer_draft.is_empty() {
-            self.composer.insert_str(&bg.composer_draft);
-        }
+        self.composer.reset_for_context_switch(&bg.composer_draft);
         self.on_composer_edited();
         self.clear_foreground_ephemeral_ui();
         self.sync_active_thread_registration();
@@ -795,11 +792,15 @@ impl AppState {
                 .map(|bg| bg.chat.title)
                 .unwrap_or_else(|| "thread".into());
             self.open_thread_order.retain(|tid| tid != id);
+            self.thread_connect_seq.remove(id);
+            self.thread_models_seq.remove(id);
             return Ok(title);
         }
 
         let closed_title = self.chat.title.clone();
         self.open_thread_order.retain(|tid| tid != id);
+        self.thread_connect_seq.remove(id);
+        self.thread_models_seq.remove(id);
         if let Some(next_id) = self
             .open_thread_order
             .iter()
@@ -812,7 +813,7 @@ impl AppState {
             // Closing the sole open thread resets to a fresh empty thread.
             self.chat = Chat::new(&self.project_id);
             self.reset_transient_session_state(true, true);
-            self.composer.clear();
+            self.composer.reset_for_context_switch("");
             self.on_composer_edited();
             self.pending_images.clear();
             self.emitted_message_count = 0;
@@ -923,6 +924,15 @@ impl AppState {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 rt.invalidate_chat(&cid).await;
+            });
+        }
+    }
+
+    pub(crate) fn shutdown_all_external_harnesses(&self) {
+        let rt = Arc::clone(&self.external_harness);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                rt.shutdown_all().await;
             });
         }
     }
@@ -1172,18 +1182,12 @@ impl AppState {
             HarnessEvent::Tasks { tasks, .. } => {
                 bg.chat.tasks = tasks;
             }
-            HarnessEvent::State { busy, error, .. } => {
-                bg.busy = busy;
-                if !busy {
-                    bg.streaming_content.clear();
-                    bg.streaming_reasoning.clear();
-                    bg.pending_approval = None;
-                    bg.approval_feedback = None;
-                    bg.pending_question = None;
-                }
-                if let Some(err) = error {
-                    bg.last_error = Some(err.clone());
-                    bg.push_notice(err, true);
+            HarnessEvent::State { busy, .. } => {
+                // Only observe `busy: true` here; `TuiEvent::TurnFinished` is the authoritative
+                // turn-completion signal after `sessions.end_turn()` and `checkpoint.take_finish()`
+                // finish, preventing premature `flush_queued_work()` races and duplicate errors.
+                if busy {
+                    bg.busy = true;
                 }
             }
         }

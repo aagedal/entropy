@@ -205,7 +205,7 @@ fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
     }
 
     // Opt-in macOS Option-composed characters: off leaves symbols free to type; on maps shortcuts.
-    for ch in ['π', '∏', 'µ', 'μ', '®', '∫', 'ƒ', '∂'] {
+    for ch in ['π', '∏', 'µ', 'μ', '’', '®', '∫', 'ƒ', '∂'] {
         assert_eq!(
             match_alt_shortcut_with(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), false),
             None,
@@ -236,9 +236,14 @@ fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
         match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('∂'), KeyModifiers::NONE), true),
         Some(AltShortcut::DeleteWordForward)
     );
+    // Nordic macOS layouts (Norwegian/Swedish/Danish/Finnish) compose Opt+M as `’` (U+2019).
     assert_eq!(
         match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('’'), KeyModifiers::NONE), true),
-        None
+        Some(AltShortcut::Model)
+    );
+    assert_eq!(
+        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('’'), KeyModifiers::ALT), true),
+        Some(AltShortcut::Model)
     );
     // `ç` (French/Portuguese/Turkish) and `ß` (German/Austrian QWERTZ primary key) are
     // legitimately typed in prose and must never trigger CopyPicker or StashDraft.
@@ -4390,6 +4395,7 @@ async fn background_thread_flushes_queued_compact_then_prompt_and_handles_stop_a
     offline_conn.base_url.clear();
     state.apply_event(TuiEvent::Connected {
         seq: state.connect_seq,
+        chat_id: None,
         connection: offline_conn,
     });
     flush_queued_work(&mut state, &tx);
@@ -4467,6 +4473,82 @@ async fn background_thread_flushes_queued_compact_then_prompt_and_handles_stop_a
         "expected Claude Code compaction error notice on background thread, got: {:?}",
         bg.notices
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_mode_flags_conflict_save_profile_clears_harness_and_minimal_clears_model_tools() {
+    use clap::Parser as _;
+
+    // 1. Primary execution modes (--acp, --rpc, -p) must be mutually exclusive.
+    assert!(Cli::try_parse_from(["entropy", "--acp", "-p", "hi"]).is_err());
+    assert!(Cli::try_parse_from(["entropy", "--rpc", "-p", "hi"]).is_err());
+    assert!(Cli::try_parse_from(["entropy", "--acp", "--rpc"]).is_err());
+
+    // 2. CliConfigOverrides with minimal_context must clear cfg.model_tools.
+    let mut cfg = EntropyConfig::default();
+    cfg.model_tools.insert(
+        "qwen3".into(),
+        entropy::ToolSet::from_preset(entropy::ToolPreset::Lean).to_config(),
+    );
+    let overrides = crate::state::CliConfigOverrides {
+        minimal_context: true,
+        ..Default::default()
+    };
+    overrides.apply(&mut cfg);
+    assert!(
+        cfg.model_tools.is_empty(),
+        "minimal_context CLI override must clear [model_tools]"
+    );
+    assert!(cfg.effective_toolset(None, Some("qwen3")).is_bash_only());
+
+    // 3. --save-profile overwriting an external-harness profile with --url must clear harness fields.
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-save-profile-clear-harness-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[profiles.work]
+harness = "acp"
+command = "goose"
+args = ["acp"]
+[profiles.work.env]
+FOO = "bar"
+"#,
+    )
+    .unwrap();
+    save_profile_cli_to(
+        &cfg_path,
+        "work",
+        None,
+        Some("http://127.0.0.1:8001/v1"),
+        None,
+        None,
+        None,
+        Some("qwen3"),
+        None,
+        None,
+        None,
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    let updated = EntropyConfig::load_file(&cfg_path).unwrap();
+    let prof = updated.profiles.get("work").expect("work profile");
+    assert!(prof.harness.is_none());
+    assert!(prof.command.is_none());
+    assert!(prof.args.is_empty());
+    assert!(prof.env.is_empty());
+    assert!(prof.external_harness_spec().is_none());
+    assert_eq!(prof.base_url.as_deref(), Some("http://127.0.0.1:8001/v1"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

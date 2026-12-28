@@ -6427,6 +6427,7 @@ fn multi_thread_archive_preserves_disk_state_close_clears_draft_and_tools_overla
     }
     state.apply_event(crate::state::TuiEvent::Connected {
         seq: state.connect_seq,
+        chat_id: None,
         connection: codex_conn,
     });
     if let Some(Overlay::Tools {

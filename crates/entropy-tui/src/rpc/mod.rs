@@ -644,7 +644,7 @@ where
                             }
                             continue;
                         }
-                        if !cfg.connection.is_ready() {
+                        if !cfg.connection.has_native_endpoint() {
                             write_err(&writer, req_id, "no model connected").await;
                             continue;
                         }
@@ -705,6 +705,7 @@ where
                             &project_name,
                             &project_id,
                             &cfg,
+                            plan_mode,
                             post_edit_check.as_deref(),
                             mcp_manager.clone(),
                             mcp_pending.clone(),
@@ -786,7 +787,7 @@ where
                             write_err(&writer, req_id, "nothing to continue").await;
                             continue;
                         }
-                        if !cfg.connection.is_ready() {
+                        if !cfg.connection.has_native_endpoint() {
                             write_err(&writer, req_id, "no model connected").await;
                             continue;
                         }
@@ -802,6 +803,7 @@ where
                             &project_name,
                             &project_id,
                             &cfg,
+                            plan_mode,
                             post_edit_check.as_deref(),
                             mcp_manager.clone(),
                             mcp_pending.clone(),
@@ -1140,7 +1142,9 @@ where
                             write_err(&writer, req_id, "`question` cannot be empty").await;
                             continue;
                         }
-                        if cfg.connection.missing_required_key() || !cfg.connection.is_ready() {
+                        if cfg.connection.missing_required_key()
+                            || !cfg.connection.has_native_endpoint()
+                        {
                             write_err(&writer, req_id, "model connection is not ready").await;
                             continue;
                         }
@@ -1470,7 +1474,7 @@ where
                             write_err(&writer, req_id, "wait for the active turn before compacting").await;
                             continue;
                         }
-                        if !cfg.connection.is_ready() {
+                        if !cfg.connection.has_native_endpoint() {
                             write_err(&writer, req_id, "no model connected").await;
                             continue;
                         }
@@ -2187,6 +2191,7 @@ fn spawn_rpc_turn(
     project_name: &str,
     project_id: &str,
     cfg: &RpcConfig,
+    plan_mode: bool,
     post_edit_check: Option<&str>,
     mcp: Option<Arc<McpManager>>,
     pending_mcp: Option<Arc<entropy::PendingMcpProvider>>,
@@ -2206,7 +2211,13 @@ fn spawn_rpc_turn(
     ));
     let git_checkpoints_enabled = cfg.config.git_checkpoints_enabled();
     let workspace_root_for_ckpt = cfg.workspace_root.clone();
-    let minimal_context = rpc_minimal_context(cfg);
+    let eff_toolset = if plan_mode {
+        entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly)
+    } else {
+        rpc_effective_toolset(cfg)
+    };
+    let minimal_context =
+        cfg.capabilities.bash && cfg.capabilities.edits && eff_toolset.is_bash_only();
     let discovered_skills = if minimal_context {
         Vec::new()
     } else {
@@ -2224,7 +2235,7 @@ fn spawn_rpc_turn(
         goal: chat.goal.clone(),
         pending_mcp,
         minimal_context,
-        toolset: None,
+        toolset: Some(eff_toolset),
         chat_id: Some(chat.id.clone()),
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(
@@ -2254,7 +2265,6 @@ fn spawn_rpc_turn(
         }
     };
     turn_cfg.max_steps = cfg.max_steps.clamp(1, MAX_STEPS * 4);
-    let eff_toolset = rpc_effective_toolset(cfg);
     turn_cfg.ask_user = eff_toolset.ask_user && !turn_cfg.minimal_context;
 
     let mut chat_clone = chat.clone();

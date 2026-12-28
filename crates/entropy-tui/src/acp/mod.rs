@@ -1513,16 +1513,21 @@ pub(super) async fn spawn_acp_turn(
         workspace_trusted: sess.workspace_trusted,
         goal: sess.chat.goal.clone(),
         pending_mcp: sess.mcp_pending.clone(),
-        minimal_context: acp_effective_toolset(
+        minimal_context: {
+            let ts = acp_effective_toolset(
+                &sess.config,
+                &sess.connection,
+                sess.capabilities,
+                sess.mode == "plan",
+            );
+            ts.is_bash_only() && sess.capabilities.bash && sess.capabilities.edits
+        },
+        toolset: Some(acp_effective_toolset(
             &sess.config,
             &sess.connection,
             sess.capabilities,
             sess.mode == "plan",
-        )
-        .is_bash_only()
-            && sess.capabilities.bash
-            && sess.capabilities.edits,
-        toolset: None,
+        )),
         chat_id: Some(sess.chat.id.clone()),
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(

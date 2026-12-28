@@ -591,18 +591,27 @@ impl Workspace {
 
         tokio::task::spawn_blocking(move || {
             let root = resolver.resolve(&raw_path, Access::Read)?;
-            let root_meta =
-                std::fs::metadata(&root).map_err(|e| format!("{}: {e}", resolver.show(&root)))?;
+            let root_meta = std::fs::symlink_metadata(&root)
+                .map_err(|e| format!("{}: {e}", resolver.show(&root)))?;
+            if root_meta.file_type().is_symlink() {
+                return Err(format!(
+                    "{}: refuses to follow symlink outside validated containment.",
+                    resolver.show(&root)
+                ));
+            }
             let mut allowed_roots: Vec<PathBuf> =
                 resolver.folders.iter().map(|f| f.path.clone()).collect();
             let mut file_iter: Box<dyn Iterator<Item = WalkedFile>> = if root_meta.is_file() {
-                let open_path = std::fs::canonicalize(&root).ok();
-                if let Some(ref canon) = open_path {
-                    allowed_roots.push(canon.clone());
+                // `root` was already canonicalized and validated by `resolver.resolve` (including
+                // read-only offloaded output files and `allowed_read_files`). Never re-canonicalize
+                // here so a TOCTOU symlink swap cannot whitelist an external target; `O_NOFOLLOW`
+                // in `read_bounded_contained_file_into` enforces non-symlink opening directly.
+                if !allowed_roots.iter().any(|r| root.starts_with(r)) {
+                    allowed_roots.push(root.clone());
                 }
                 Box::new(std::iter::once(WalkedFile {
                     display_path: root.clone(),
-                    open_path,
+                    open_path: None,
                 }))
             } else {
                 Box::new(walk_files_in_workspace(

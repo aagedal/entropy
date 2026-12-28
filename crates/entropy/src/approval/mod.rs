@@ -246,7 +246,13 @@ impl ApprovalRules {
                 .get("command")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            if let Some(reason) = self.check_denied_command(cmd) {
+            let effective_cwd = parsed
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(default_bash_cwd);
+            if let Some(reason) = self.check_denied_command_with_cwd(cmd, effective_cwd) {
                 return ApprovalDecision::Deny { reason };
             }
             Some(parsed)
@@ -462,6 +468,14 @@ impl ApprovalRules {
     }
 
     pub fn check_denied_command(&self, command: &str) -> Option<String> {
+        self.check_denied_command_with_cwd(command, None)
+    }
+
+    pub fn check_denied_command_with_cwd(
+        &self,
+        command: &str,
+        cwd: Option<&str>,
+    ) -> Option<String> {
         let trimmed = command.trim();
         if trimmed.is_empty() {
             return None;
@@ -504,7 +518,7 @@ impl ApprovalRules {
         }
 
         if self.default_deny_dangerous
-            && let Some(reason) = match_builtin_dangerous(trimmed)
+            && let Some(reason) = match_builtin_dangerous_with_dir(trimmed, cwd)
         {
             return Some(reason.to_string());
         }

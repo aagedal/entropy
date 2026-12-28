@@ -476,8 +476,22 @@ pub fn apply_hunks_to_text(
             })
             .unwrap_or(search_from);
 
-        let pos = find_subsequence(&lines, &old_seq, hinted_start)
-            .or_else(|| (hinted_start != search_from).then(|| find_subsequence(&lines, &old_seq, search_from)).flatten())
+        // For unified-diff hunks carrying `@@ -old_start,... @@`, prefer matching at or nearest
+        // to the shifted 0-based `old_start` line so repeated boilerplate earlier in the file is
+        // not modified by mistake.
+        let pos = hunk
+            .old_start
+            .and_then(|old_start| {
+                let target = (old_start.saturating_sub(1) as isize + line_delta)
+                    .clamp(0, lines.len() as isize) as usize;
+                find_subsequence_near(&lines, &old_seq, target)
+            })
+            .or_else(|| find_subsequence(&lines, &old_seq, hinted_start))
+            .or_else(|| {
+                (hinted_start != search_from)
+                    .then(|| find_subsequence(&lines, &old_seq, search_from))
+                    .flatten()
+            })
             .or_else(|| find_subsequence(&lines, &old_seq, 0))
             .ok_or_else(|| {
                 let preview = old_seq
@@ -503,6 +517,33 @@ pub fn apply_hunks_to_text(
         out.push_str(eol);
     }
     Ok(out)
+}
+
+fn find_subsequence_near(haystack: &[String], needle: &[&str], target: usize) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    // 1. Exact match at or nearest to `target`.
+    if let Some(best) = haystack
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, w)| w.iter().zip(needle.iter()).all(|(a, b)| a == b))
+        .min_by_key(|(idx, _)| idx.abs_diff(target))
+        .map(|(idx, _)| idx)
+    {
+        return Some(best);
+    }
+    // 2. Trailing-whitespace-trimmed match nearest to `target`.
+    haystack
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, w)| {
+            w.iter()
+                .zip(needle.iter())
+                .all(|(a, b)| a.trim_end() == b.trim_end())
+        })
+        .min_by_key(|(idx, _)| idx.abs_diff(target))
+        .map(|(idx, _)| idx)
 }
 
 fn find_subsequence(haystack: &[String], needle: &[&str], start: usize) -> Option<usize> {
@@ -757,6 +798,49 @@ mod tests {
             PatchOp::Update { path, hunks, .. } => {
                 let res = apply_hunks_to_text(path, "a\nb\nc\n", hunks).unwrap();
                 assert_eq!(res, "HEADER\na\nb\nMIDDLE\nc\n");
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unified_diff_non_empty_hunk_respects_old_start_when_boilerplate_repeats() {
+        let original = "\
+fn a() {
+    let x = 1;
+    return x;
+}
+fn b() {
+    let x = 1;
+    return x;
+}
+";
+        // Targets the second block (lines 6-7), NOT the identical first block (lines 2-3).
+        let patch = "\
+--- a/f.rs
++++ b/f.rs
+@@ -6,2 +6,2 @@
+-    let x = 1;
++    let x = 2;
+     return x;
+";
+        let ops = parse_patch(patch).unwrap();
+        match &ops[0] {
+            PatchOp::Update { path, hunks, .. } => {
+                let res = apply_hunks_to_text(path, original, hunks).unwrap();
+                assert_eq!(
+                    res,
+                    "\
+fn a() {
+    let x = 1;
+    return x;
+}
+fn b() {
+    let x = 2;
+    return x;
+}
+"
+                );
             }
             other => panic!("expected Update, got {other:?}"),
         }

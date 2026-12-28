@@ -628,6 +628,22 @@ impl Composer {
         self.bump_text_gen();
     }
 
+    /// Resets the composer for a thread or workspace context switch, replacing the draft without
+    /// pushing an undo snapshot and clearing `undo_stack`/`redo_stack` so unsent drafts or paste
+    /// chips from another thread/workspace can never be restored via `Ctrl+Z`.
+    pub fn reset_for_context_switch(&mut self, draft: &str) {
+        self.text.clear();
+        self.text.push_str(draft);
+        self.cursor = self.text.len();
+        self.history_idx = None;
+        self.draft_before_history.clear();
+        self.draft_pasted_blocks_before_history.clear();
+        self.pasted_blocks.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.bump_text_gen();
+    }
+
     /// Loads persisted single/multiline prompt history from `~/.config/entropy/history.txt`.
     pub fn load_persisted_history(&mut self) {
         if cfg!(test) {

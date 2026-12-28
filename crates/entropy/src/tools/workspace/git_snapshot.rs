@@ -141,6 +141,10 @@ pub(crate) fn hardened_git_tokio_command(git_root: &Path) -> tokio::process::Com
         "-c",
         "diff.external=",
         "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
         "protocol.ext.allow=never",
     ])
     .current_dir(git_root)

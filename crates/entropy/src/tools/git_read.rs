@@ -70,7 +70,11 @@ impl GitReadProvider {
             return Err("Error: path is outside the workspace folder.".into());
         }
         let roots = [canon_root.clone(), workspace_root.to_path_buf()];
-        if path_rules.is_hidden(&resolved, &roots) || path_rules.is_hidden(&joined, &roots) {
+        let lexical = crate::path_rules::lexical_normalize(&joined);
+        if path_rules.is_hidden(&resolved, &roots)
+            || path_rules.is_hidden(&joined, &roots)
+            || path_rules.is_hidden(&lexical, &roots)
+        {
             return Err(format!(
                 "Error: `{trimmed}` is blocked by a configured hidden path rule."
             ));
@@ -282,7 +286,7 @@ impl ToolProvider for GitReadProvider {
                 .map(|n| (n as usize).clamp(1, MAX_GIT_LOG_LIMIT))
                 .unwrap_or(DEFAULT_GIT_LOG_LIMIT);
 
-            let mut git_args: Vec<String> = vec!["--no-pager".into()];
+            let mut git_args: Vec<String> = vec!["--no-pager".into(), "--literal-pathspecs".into()];
             match op.as_str() {
                 "status" => {
                     git_args.extend([
@@ -632,5 +636,103 @@ mod tests {
             GitReadProvider::extract_git_status_paths("R  café.rs -> 日本語.rs"),
             vec!["café.rs".to_string(), "日本語.rs".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn git_read_blocks_pathspec_magic_mnemonic_prefix_and_lexical_symlink_hidden() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-git-read-hardening-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub/config")).unwrap();
+        std::fs::create_dir_all(dir.join("sibling")).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("git should run");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        std::fs::write(dir.join("sub/in.txt"), "inside\n").unwrap();
+        std::fs::write(dir.join("sub/config/secret.toml"), "secret=1\n").unwrap();
+        std::fs::write(dir.join("sibling/out.txt"), "outside\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        // Enable mnemonicPrefix in repo config to verify `hardened_git_tokio_command` overrides it.
+        run_git(&["config", "diff.mnemonicPrefix", "true"]);
+        std::fs::write(dir.join("sub/in.txt"), "inside_v2\n").unwrap();
+        std::fs::write(dir.join("sub/config/secret.toml"), "secret=LEAKED_VALUE\n").unwrap();
+        std::fs::write(dir.join("sibling/out.txt"), "SIBLING_LEAK\n").unwrap();
+
+        let rules = PathBoundaryRules {
+            hidden_paths: vec!["config/secret.toml".into(), "config/secret_link".into()],
+            write_protected_paths: vec![],
+        };
+        let provider = GitReadProvider::new(dir.join("sub"), rules.clone());
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+
+        // 1. Pathspec magic `:(top)` / `:/...` must NOT escape subdirectory workspace.
+        let top_diff = provider
+            .run("git_read", r#"{"op":"diff","path":":(top)"}"#, rx.clone(), None)
+            .await;
+        assert!(
+            !top_diff.contains("SIBLING_LEAK"),
+            "pathspec magic :(top) leaked sibling diff: {top_diff}"
+        );
+        let slash_status = provider
+            .run(
+                "git_read",
+                r#"{"op":"status","path":":/sibling/out.txt"}"#,
+                rx.clone(),
+                None,
+            )
+            .await;
+        assert!(
+            !slash_status.contains("sibling/out.txt"),
+            "pathspec magic :/ leaked sibling status: {slash_status}"
+        );
+
+        // 2. diff.mnemonicPrefix=true must not bypass hidden_paths filtering.
+        let diff_out = provider
+            .run("git_read", r#"{"op":"diff"}"#, rx, None)
+            .await;
+        assert!(diff_out.contains("inside_v2"), "{diff_out}");
+        assert!(
+            !diff_out.contains("LEAKED_VALUE"),
+            "diff.mnemonicPrefix=true bypassed hidden_paths filter: {diff_out}"
+        );
+
+        // 3. Lexical traversal through `sub/../config/secret_link` symlink to visible file is blocked.
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(dir.join("sub/nested")).unwrap();
+            std::os::unix::fs::symlink(
+                dir.join("sub/in.txt"),
+                dir.join("sub/config/secret_link"),
+            )
+            .unwrap();
+            let err = GitReadProvider::validate_workspace_path(
+                &dir.join("sub"),
+                &rules,
+                "nested/../config/secret_link",
+            )
+            .expect_err("unnormalized path referencing hidden symlink must be blocked");
+            assert!(err.contains("hidden path"), "{err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

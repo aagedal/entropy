@@ -335,15 +335,15 @@ struct Cli {
     session: Option<String>,
 
     /// Run a single prompt non-interactively and print the response to stdout.
-    #[arg(short = 'p', long)]
+    #[arg(short = 'p', long, conflicts_with_all = ["rpc", "acp"])]
     prompt: Option<String>,
 
     /// Run in bidirectional JSON-lines RPC mode over stdin/stdout (sequenced events, steer, approvals, replay).
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["prompt", "acp"])]
     rpc: bool,
 
     /// Run as an Agent Client Protocol (ACP v1) JSON-RPC 2.0 stdio agent (for Zed, T3 Code, Neovim, JetBrains).
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["prompt", "rpc"])]
     acp: bool,
 
     /// Output format for non-interactive `-p` runs: `text` (default) or `jsonl` (structured event stream + summary).
@@ -1354,6 +1354,12 @@ async fn main() -> anyhow::Result<()> {
     if cli.acp {
         warn_untrusted_non_interactive(&loaded.trust);
         let connection = resolve_connection_spec(spec).await;
+        if connection.is_external_harness() {
+            anyhow::bail!(
+                "External CLI harness `{}` is only supported in the interactive TUI (not `--acp`). Select a native provider/profile instead.",
+                connection.source_label
+            );
+        }
         return acp::run_acp_stdio(acp::AcpConfig {
             workspace_root,
             store,
@@ -1373,6 +1379,12 @@ async fn main() -> anyhow::Result<()> {
     if cli.rpc {
         warn_untrusted_non_interactive(&loaded.trust);
         let connection = resolve_connection_spec(spec).await;
+        if connection.is_external_harness() {
+            anyhow::bail!(
+                "External CLI harness `{}` is only supported in the interactive TUI (not `--rpc`). Select a native provider/profile instead.",
+                connection.source_label
+            );
+        }
         return rpc::run_rpc_stdio(rpc::RpcConfig {
             workspace_root,
             store,
@@ -2485,6 +2497,7 @@ async fn tui_event_loop<W: io::Write>(
             let conn = resolve_connection_spec(initial_spec).await;
             let _ = tx.send(TuiEvent::Connected {
                 seq: connect_seq,
+                chat_id: None,
                 connection: conn,
             });
         });
@@ -3565,6 +3578,8 @@ pub(crate) fn spawn_git_probe(
 pub(crate) fn spawn_model_refresh(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
     state.models_seq = state.models_seq.wrapping_add(1);
     let seq = state.models_seq;
+    let chat_id = state.chat.id.clone();
+    state.thread_models_seq.insert(chat_id.clone(), seq);
     if let Some(ext_spec) = state.connection.external_harness.as_deref().cloned() {
         let ws = state.workspace_root.clone();
         let tx = tx.clone();
@@ -3584,7 +3599,11 @@ pub(crate) fn spawn_model_refresh(state: &mut AppState, tx: &mpsc::UnboundedSend
                     format!("External harness `{}` is not found on PATH.", ext_spec.command)
                 }))
             };
-            let _ = tx.send(TuiEvent::ModelsLoaded { seq, result: res });
+            let _ = tx.send(TuiEvent::ModelsLoaded {
+                seq,
+                chat_id: Some(chat_id),
+                result: res,
+            });
         });
         return;
     }
@@ -3592,6 +3611,7 @@ pub(crate) fn spawn_model_refresh(state: &mut AppState, tx: &mpsc::UnboundedSend
     if base_url.trim().is_empty() {
         let _ = tx.send(TuiEvent::ModelsLoaded {
             seq,
+            chat_id: Some(chat_id),
             result: Err(format!(
                 "No endpoint connected. Start a local server and run `/connect`, or press {} (`/provider`).",
                 crate::ui::ALT_P_LABEL
@@ -3613,7 +3633,11 @@ pub(crate) fn spawn_model_refresh(state: &mut AppState, tx: &mpsc::UnboundedSend
         )
         .await
         .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(TuiEvent::ModelsLoaded { seq, result: res });
+        let _ = tx.send(TuiEvent::ModelsLoaded {
+            seq,
+            chat_id: Some(chat_id),
+            result: res,
+        });
     });
 }
 
@@ -4706,7 +4730,19 @@ pub(crate) fn save_profile_cli_to(
     let mut prof = cfg.profiles.get(&name).cloned().unwrap_or_default();
     let prev_provider = prof.provider.clone();
     let prev_base_url = prof.base_url.as_deref().map(entropy::normalize_base_url);
+    let prev_had_harness = prof.harness.is_some()
+        || prof.command.is_some()
+        || !prof.args.is_empty()
+        || !prof.env.is_empty();
     let target_specified = preset.is_some() || normalized_url.is_some();
+    if target_specified {
+        // Saving a native `--url`/`--provider` profile must clear any stale external CLI harness
+        // fields so `ProfileConfig::external_harness_spec()` does not shadow the new endpoint.
+        prof.harness = None;
+        prof.command = None;
+        prof.args.clear();
+        prof.env.clear();
+    }
     if let Some(p) = preset {
         prof.provider = Some(p.id.to_string());
         if normalized_url.is_none() {
@@ -4719,8 +4755,8 @@ pub(crate) fn save_profile_cli_to(
         prof.base_url = Some(u);
     }
     let next_base_url = prof.base_url.as_deref().map(entropy::normalize_base_url);
-    let effective_target_changed =
-        target_specified && (prof.provider != prev_provider || next_base_url != prev_base_url);
+    let effective_target_changed = target_specified
+        && (prev_had_harness || prof.provider != prev_provider || next_base_url != prev_base_url);
     if effective_target_changed {
         // Switching an existing profile to a different provider or endpoint URL must not carry
         // stale credentials, custom headers, or model/context settings over to the new host.

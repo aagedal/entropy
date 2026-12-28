@@ -365,16 +365,12 @@ impl AppState {
                 HarnessEvent::Tasks { chat, tasks } if chat == self.chat.id => {
                     self.chat.tasks = tasks;
                 }
-                HarnessEvent::State { chat, busy, error } if chat == self.chat.id => {
-                    self.busy = busy;
-                    if !busy {
-                        self.clear_streaming();
-                        self.pending_approval = None;
-                        self.approval_feedback = None;
-                        self.pending_question = None;
-                    }
-                    if let Some(err) = error {
-                        self.push_notice(err, true);
+                HarnessEvent::State { chat, busy, .. } if chat == self.chat.id => {
+                    // Only observe `busy: true` here; `TuiEvent::TurnFinished` is the authoritative
+                    // turn-completion signal after `sessions.end_turn()` and `checkpoint.take_finish()`
+                    // finish, preventing premature `flush_queued_work()` races and duplicate errors.
+                    if busy {
+                        self.busy = true;
                     }
                 }
                 _ => {}
@@ -684,6 +680,7 @@ impl AppState {
             }
             TuiEvent::CommitDraftReady {
                 seq,
+                chat_id,
                 message,
                 stage_all,
             } => {
@@ -696,17 +693,48 @@ impl AppState {
                 } else {
                     "staged changes only"
                 };
-                self.composer.clear();
-                self.composer
-                    .insert_str(&format!("/commit {scope_flag} {message}"));
-                self.on_composer_edited();
-                self.slash_dismissed = true;
-                self.push_notice(
-                    format!(
-                        "Drafted commit for {scope_label} — review or edit in composer, then press Enter to commit."
-                    ),
-                    false,
-                );
+                let draft_cmd = format!("/commit {scope_flag} {message}");
+                if chat_id != self.chat.id {
+                    if let Some(bg) = self.background_threads.get_mut(&chat_id) {
+                        if bg.composer_draft.trim().is_empty() {
+                            bg.composer_draft = draft_cmd;
+                            bg.push_notice(
+                                format!(
+                                    "Drafted commit for {scope_label} — review or edit in composer, then press Enter to commit."
+                                ),
+                                false,
+                            );
+                        } else {
+                            bg.push_notice(
+                                format!(
+                                    "Drafted commit for {scope_label} (kept your composer draft): `{draft_cmd}`"
+                                ),
+                                false,
+                            );
+                        }
+                        bg.unread = true;
+                    }
+                    return;
+                }
+                if self.composer.text.trim().is_empty() {
+                    self.composer.clear();
+                    self.composer.insert_str(&draft_cmd);
+                    self.on_composer_edited();
+                    self.slash_dismissed = true;
+                    self.push_notice(
+                        format!(
+                            "Drafted commit for {scope_label} — review or edit in composer, then press Enter to commit."
+                        ),
+                        false,
+                    );
+                } else {
+                    self.push_notice(
+                        format!(
+                            "Drafted commit for {scope_label} (kept your composer draft): `{draft_cmd}`"
+                        ),
+                        false,
+                    );
+                }
             }
             TuiEvent::GitActionFinished {
                 seq,
@@ -1095,8 +1123,53 @@ impl AppState {
                     );
                 }
             }
-            TuiEvent::McpPromptResolved { seq, label, result } => {
+            TuiEvent::McpPromptResolved {
+                seq,
+                chat_id,
+                label,
+                result,
+            } => {
                 if seq != self.mcp_seq {
+                    return;
+                }
+                if chat_id != self.chat.id {
+                    if let Some(bg) = self.background_threads.get_mut(&chat_id) {
+                        match result {
+                            Ok(prompt) => {
+                                let trimmed = prompt.trim();
+                                if trimmed.is_empty() {
+                                    bg.push_notice(
+                                        format!("MCP prompt `/{label}` returned empty content."),
+                                        true,
+                                    );
+                                } else if let Some(existing) = bg.queued_prompt.as_mut() {
+                                    if !existing.text.is_empty() {
+                                        existing.text.push_str("\n\n");
+                                    }
+                                    existing.text.push_str(trimmed);
+                                    for img in std::mem::take(&mut bg.pending_images) {
+                                        if existing.images.len() < entropy::MAX_IMAGES_PER_MESSAGE {
+                                            existing.images.push(img);
+                                        }
+                                    }
+                                } else {
+                                    let images = std::mem::take(&mut bg.pending_images);
+                                    bg.queued_prompt = Some(super::QueuedPrompt {
+                                        text: trimmed.to_string(),
+                                        images,
+                                    });
+                                }
+                                bg.unread = true;
+                            }
+                            Err(err) => {
+                                bg.push_notice(
+                                    format!("MCP prompt `/{label}` failed: {err}"),
+                                    true,
+                                );
+                                bg.unread = true;
+                            }
+                        }
+                    }
                     return;
                 }
                 match result {
@@ -1173,13 +1246,78 @@ impl AppState {
             }
             TuiEvent::Connected {
                 seq,
+                chat_id,
                 connection: conn,
             } => {
-                if seq != self.connect_seq {
+                let is_broadcast = chat_id.is_none();
+                if let Some(ref target_chat_id) = chat_id {
+                    let expected = self
+                        .thread_connect_seq
+                        .get(target_chat_id)
+                        .copied()
+                        .unwrap_or(self.connect_seq);
+                    if seq != expected {
+                        return;
+                    }
+                    if target_chat_id != &self.chat.id {
+                        let Some(bg) = self.background_threads.get_mut(target_chat_id) else {
+                            return;
+                        };
+                        self.models_seq = self.models_seq.wrapping_add(1);
+                        self.thread_models_seq
+                            .insert(target_chat_id.clone(), self.models_seq);
+                        let was_warning = conn.startup_warning.clone();
+                        let reachable = conn.reachable;
+                        let had_prior = !bg.connection.base_url.is_empty()
+                            || bg.connection.is_external_harness()
+                            || !bg.chat.messages.is_empty();
+                        let summary = if let Some(ext) = &conn.external_harness {
+                            if reachable {
+                                Some(format!(
+                                    "Switched to external CLI harness: {} ({} · `{}`). Tools, context, and compaction are managed by the external CLI; some Entropy features are unavailable.",
+                                    conn.source_label,
+                                    ext.kind.protocol_label(),
+                                    ext.command_display(),
+                                ))
+                            } else {
+                                was_warning.or_else(|| {
+                                    Some(format!(
+                                        "External harness `{}` is not installed or not on PATH.",
+                                        ext.command
+                                    ))
+                                })
+                            }
+                        } else if reachable && !conn.model.is_empty() {
+                            Some(format!(
+                                "Connected to {} ({}) · model `{}`.",
+                                conn.source_label, conn.base_url, conn.model
+                            ))
+                        } else {
+                            was_warning
+                                .or_else(|| Some(format!("Updated endpoint to {}.", conn.base_url)))
+                        };
+                        let switched_ext = bg.connection.external_harness != conn.external_harness;
+                        bg.usage_size = conn.context_window;
+                        bg.connection = conn;
+                        if let Some(msg) = summary
+                            && (!reachable || had_prior || bg.connection.startup_warning.is_some())
+                        {
+                            bg.push_notice(msg, !reachable);
+                        }
+                        if switched_ext {
+                            self.invalidate_external_harness_for_chat(target_chat_id);
+                        }
+                        return;
+                    }
+                } else if seq != self.connect_seq {
                     return;
                 }
                 // Invalidate any in-flight `/v1/models` refresh or cache warm started against a prior endpoint.
                 self.models_seq = self.models_seq.wrapping_add(1);
+                if let Some(ref target_chat_id) = chat_id {
+                    self.thread_models_seq
+                        .insert(target_chat_id.clone(), self.models_seq);
+                }
                 self.warm_seq = self.warm_seq.wrapping_add(1);
                 self.cache_warm_in_flight = false;
                 self.last_llm_activity = None;
@@ -1216,11 +1354,15 @@ impl AppState {
                 self.usage_size = conn.context_window;
                 let switched_ext = self.connection.external_harness != conn.external_harness;
                 self.connection = conn.clone();
-                // Propagate initial resolved connection to any background threads still waiting to connect.
-                for bg in self.background_threads.values_mut() {
-                    if bg.connection.connecting {
-                        bg.connection = conn.clone();
-                        bg.usage_size = conn.context_window;
+                // Only initial/workspace-wide broadcast connections propagate to parked threads
+                // still awaiting initial startup discovery; thread-initiated reconnects stay scoped
+                // to their originating thread.
+                if is_broadcast {
+                    for bg in self.background_threads.values_mut() {
+                        if bg.connection.connecting {
+                            bg.connection = conn.clone();
+                            bg.usage_size = conn.context_window;
+                        }
                     }
                 }
                 if switched_ext {
@@ -1315,8 +1457,51 @@ impl AppState {
                     editor.apply_probe_result(seq, result);
                 }
             }
-            TuiEvent::ModelsLoaded { seq, result: res } => {
-                if seq != self.models_seq {
+            TuiEvent::ModelsLoaded {
+                seq,
+                chat_id,
+                result: res,
+            } => {
+                if let Some(ref target_chat_id) = chat_id {
+                    let expected = self
+                        .thread_models_seq
+                        .get(target_chat_id)
+                        .copied()
+                        .unwrap_or(self.models_seq);
+                    if seq != expected {
+                        return;
+                    }
+                    if target_chat_id != &self.chat.id {
+                        let Some(bg) = self.background_threads.get_mut(target_chat_id) else {
+                            return;
+                        };
+                        match res {
+                            Ok(models) => {
+                                bg.connection.reachable = true;
+                                bg.connection.available_models = models.clone();
+                                if bg.connection.model.is_empty()
+                                    && let Some(first) = models
+                                        .iter()
+                                        .find(|m| {
+                                            m.load_status == Some(entropy::ModelLoadStatus::Loaded)
+                                        })
+                                        .or_else(|| models.first())
+                                {
+                                    bg.connection.model = first.id.clone();
+                                    if let Some(ctx) = first.context_window {
+                                        bg.connection.context_window = ctx;
+                                        bg.usage_size = ctx;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                bg.connection.reachable = false;
+                                bg.push_notice(format!("Model refresh failed: {err}"), true);
+                            }
+                        }
+                        return;
+                    }
+                } else if seq != self.models_seq {
                     return;
                 }
                 match res {
@@ -2210,10 +2395,28 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub fn queue_follow_up(&mut self, text: &str) -> bool {
-        let msg = json!({ "role": "user", "content": text });
+        self.queue_follow_up_with_images(text, &[])
+    }
+
+    pub fn queue_follow_up_with_images(
+        &mut self,
+        text: &str,
+        images: &[entropy::ImageAttachment],
+    ) -> bool {
+        if text.trim().is_empty() && images.is_empty() {
+            return false;
+        }
+        let msg = entropy::build_user_message(text, images, None);
         if self.sessions.follow_up(&self.chat.id, msg) {
-            let preview = truncate_inline(text, 64);
+            let preview = if text.trim().is_empty() {
+                format!("[{} image(s)]", images.len())
+            } else if images.is_empty() {
+                truncate_inline(text, 64)
+            } else {
+                format!("{} (+{} image(s))", truncate_inline(text, 50), images.len())
+            };
             self.queued_turn_items.push((false, preview.clone()));
             self.set_info_toast(format!("Follow-up queued: {preview}"));
             true

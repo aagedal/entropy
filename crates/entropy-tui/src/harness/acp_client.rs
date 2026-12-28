@@ -642,17 +642,29 @@ impl AcpClientProcess {
             self.applied_model = Some(model.to_string());
         }
         let target_mode = if req.plan_mode { "plan" } else { "build" };
-        if self.applied_mode.as_deref() != Some(target_mode)
-            && self
+        if self.applied_mode.as_deref() != Some(target_mode) {
+            match self
                 .call_simple_cancellable(
                     "session/set_mode",
                     json!({ "sessionId": session_id, "modeId": target_mode }),
                     Some(&mut stopped),
                 )
                 .await
-                .is_ok()
-        {
-            self.applied_mode = Some(target_mode.to_string());
+            {
+                Ok(_) => {
+                    self.applied_mode = Some(target_mode.to_string());
+                }
+                Err(_) if req.plan_mode && !*stopped.borrow() => {
+                    sink.emit(HarnessEvent::Notice {
+                        chat: chat.id.clone(),
+                        text: format!(
+                            "External ACP harness `{}` did not accept `plan` mode; read-only enforcement depends on the external agent.",
+                            req.spec.command_display()
+                        ),
+                    });
+                }
+                Err(_) => {}
+            }
         }
         if *stopped.borrow() {
             return Ok(());

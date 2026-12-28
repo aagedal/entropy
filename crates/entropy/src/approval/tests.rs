@@ -4366,3 +4366,88 @@ fn symlink_escape_catches_dash_prefixed_targets_bundled_flags_and_piped_shell() 
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn hard_deny_propagates_dir_into_embedded_piped_cwd_and_env_split_string() {
+    let rules = ApprovalRules::default();
+    for cmd in [
+        "cd / && bash -c 'rm -rf etc'",
+        "env -C / sh -c 'rm -rf etc'",
+        "cd / && eval 'rm -rf etc'",
+        "cd / && bash -c 'chmod -R 777 usr'",
+        "cd / && echo 'rm -rf etc' | sh",
+        "echo 'rm -rf etc' | env -C / sh",
+        "cd -P && rm -rf Documents",
+        "cd -- && rm -rf Desktop",
+        "env -C / -S 'rm -rf etc'",
+        "env --chdir=/ -S 'rm -rf etc'",
+        "env -C / --split-string='rm -rf etc'",
+        "rm -rf /{d..f}tc",
+        "rm -rf -- {-..0}",
+    ] {
+        assert!(
+            rules.check_denied_command(cmd).is_some(),
+            "expected hard-deny for `{cmd}`"
+        );
+    }
+
+    // Persistent shell cwd and explicit `cwd` argument must feed into hard-deny even under Never.
+    let rel_args = json!({ "command": "rm -rf etc" }).to_string();
+    assert!(matches!(
+        rules.evaluate_with_default_cwd(
+            "bash",
+            &rel_args,
+            ApprovalPolicy::Never,
+            None,
+            &[],
+            &[],
+            false,
+            Some("/"),
+        ),
+        ApprovalDecision::Deny { .. }
+    ));
+    let explicit_cwd_args = json!({ "command": "rm -rf etc", "cwd": "/" }).to_string();
+    assert!(matches!(
+        rules.evaluate_with_default_cwd(
+            "bash",
+            &explicit_cwd_args,
+            ApprovalPolicy::Never,
+            None,
+            &[],
+            &[],
+            false,
+            None,
+        ),
+        ApprovalDecision::Deny { .. }
+    ));
+
+    // Brace range expansion must catch intermediate hidden targets too.
+    let hidden_rules = ApprovalRules {
+        hidden_paths: vec![".env".into(), "config/secrets.json".into()],
+        ..Default::default()
+    };
+    assert!(
+        hidden_rules.bash_command_touches_hidden_path("cat .{d..f}nv", None),
+        "brace range `.{{d..f}}nv` must match `.env`"
+    );
+    assert!(
+        hidden_rules.bash_command_touches_hidden_path("env -C config -S 'cat secrets.json'", None),
+        "`env -C config -S 'cat secrets.json'` must preserve `-C config`"
+    );
+
+    // Destructive infra/SQL checker must fail closed at deep nesting (depth > 4) and unbalanced quoting.
+    assert!(
+        is_destructive_infra_or_sql_command(
+            r#"eval "eval \"eval 'eval terraform destroy'\"""#
+        )
+        .is_some(),
+        "4-level nested eval around terraform destroy must not fail open"
+    );
+    assert!(
+        is_destructive_infra_or_sql_command(
+            "sh -c 'sh -c \"sh -c \\\"sh -c \\\\\\\"sh -c \\\\\\\\\\\\\\\"echo hi\\\\\\\\\\\\\\\"\\\\\\\"\\\"\"'"
+        )
+        .is_some(),
+        "excessive nesting must fail closed in is_destructive_infra_or_sql_command"
+    );
+}
