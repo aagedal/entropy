@@ -397,8 +397,12 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     let sandbox = config.sandbox_mode().unwrap_or(SandboxMode::Off);
     let active_model =
         (!connection.model.trim().is_empty()).then_some(connection.model.as_str());
-    let effective_toolset =
-        config.effective_toolset(connection.profile.as_deref(), active_model);
+    let in_plan = !capabilities.edits && !capabilities.bash;
+    let effective_toolset = if in_plan {
+        entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly)
+    } else {
+        config.effective_toolset(connection.profile.as_deref(), active_model)
+    };
     let minimal_context =
         effective_toolset.is_bash_only() && capabilities.bash && capabilities.edits;
     let sessions = Arc::new(SessionManager::new());
@@ -550,7 +554,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
             goal: chat.goal.clone(),
             pending_mcp: None,
             minimal_context,
-            toolset: None,
+            toolset: Some(effective_toolset),
             chat_id: Some(chat.id.clone()),
         },
     ) {

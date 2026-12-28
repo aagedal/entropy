@@ -418,6 +418,7 @@ pub(crate) async fn run_claude_turn(
     let mut context_window: u64 = DEFAULT_EXTERNAL_CONTEXT_WINDOW;
     let mut cancel_sent = false;
     let mut result_error: Option<String> = None;
+    let mut saw_result = false;
 
     loop {
         let next_line = tokio::select! {
@@ -702,6 +703,7 @@ pub(crate) async fn run_claude_turn(
                 }
             }
             "result" => {
+                saw_result = true;
                 if let Some(u) = ev.get("usage").and_then(Value::as_object) {
                     let inp = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                     let cr = u
@@ -817,14 +819,16 @@ pub(crate) async fn run_claude_turn(
     if let Some(err) = result_error {
         bail!("Claude Code CLI error: {err}");
     }
-    if !cancel_sent
-        && let Some(status) = exit_status
-        && !status.success()
-        && last_final_text.is_none()
-        && streaming_text.is_empty()
-    {
-        let tail = format_stderr_tail(&stderr_tail).await;
-        bail!("Claude Code CLI exited with {status}{tail}");
+    if !cancel_sent && !saw_result {
+        if let Some(status) = exit_status {
+            if !status.success() {
+                let tail = format_stderr_tail(&stderr_tail).await;
+                bail!("Claude Code CLI exited with {status}{tail}");
+            }
+        } else {
+            let tail = format_stderr_tail(&stderr_tail).await;
+            bail!("Claude Code CLI terminated unexpectedly without a result event{tail}");
+        }
     }
     Ok(())
 }

@@ -336,9 +336,23 @@ impl ExternalHarnessRuntime {
                     bail!("No active Codex session yet — send a prompt first before compacting.");
                 };
                 let key = SessionKey::new(&chat.id, spec, workspace_root);
-                let proc = self.get_or_spawn_codex(key, spec, workspace_root).await?;
-                let mut guard = proc.lock().await;
-                guard.compact_thread(&ext.session_id).await?;
+                let proc = self
+                    .get_or_spawn_codex(key.clone(), spec, workspace_root)
+                    .await?;
+                let res = {
+                    let mut guard = proc.lock().await;
+                    guard.compact_thread(&ext.session_id).await
+                };
+                if res.is_err() {
+                    let mut map = self.codex_sessions.lock().await;
+                    if map
+                        .get(&key)
+                        .is_some_and(|e| Arc::ptr_eq(&e.proc, &proc))
+                    {
+                        map.remove(&key);
+                    }
+                }
+                res?;
                 Ok("Requested Codex remote thread compaction (`thread/compact/start`).".into())
             }
             ExternalHarnessKind::ClaudeCode => {
@@ -430,10 +444,15 @@ impl ExternalHarnessRuntime {
             turn_res
         };
         if res.is_err() {
-            let mut guard = proc.lock().await;
-            if !guard.is_alive() {
-                drop(guard);
-                self.acp_sessions.lock().await.remove(&key);
+            // Evict the warm process on any turn error (timeout, stream desync, line overflow,
+            // cancel during RPC, or child death) so subsequent turns respawn cleanly and resume
+            // via `chat.external_session`.
+            let mut map = self.acp_sessions.lock().await;
+            if map
+                .get(&key)
+                .is_some_and(|e| Arc::ptr_eq(&e.proc, &proc))
+            {
+                map.remove(&key);
             }
         }
         res
@@ -508,7 +527,7 @@ impl ExternalHarnessRuntime {
             let turn_res = guard
                 .run_turn(sessions, sink, &req, chat, stopped, steer_rx, follow_up_rx)
                 .await;
-            if !self.has_live_tools(&req.spec) {
+            if turn_res.is_ok() && guard.is_alive() && !self.has_live_tools(&req.spec) {
                 let tools = guard.list_tools().await;
                 if !tools.is_empty() {
                     self.record_tools(&req.spec, tools);
@@ -517,10 +536,14 @@ impl ExternalHarnessRuntime {
             turn_res
         };
         if res.is_err() {
-            let mut guard = proc.lock().await;
-            if !guard.is_alive() {
-                drop(guard);
-                self.codex_sessions.lock().await.remove(&key);
+            // Evict the warm process on any turn error so subsequent turns respawn cleanly and
+            // resume via `chat.external_session` instead of inheriting a desynchronized stdout.
+            let mut map = self.codex_sessions.lock().await;
+            if map
+                .get(&key)
+                .is_some_and(|e| Arc::ptr_eq(&e.proc, &proc))
+            {
+                map.remove(&key);
             }
         }
         res
@@ -840,7 +863,22 @@ impl<R: tokio::io::AsyncBufRead + Unpin> BoundedLineReader<R> {
             }
             let n = available.len();
             if self.buf.len().saturating_add(n) > self.max_bytes {
+                self.reader.consume(n);
                 self.buf.clear();
+                // Drain the remainder of the oversized line through '\n' or EOF so the stream
+                // stays frame-aligned if the reader is ever inspected again.
+                loop {
+                    let rem = self.reader.fill_buf().await?;
+                    if rem.is_empty() {
+                        break;
+                    }
+                    if let Some(pos) = rem.iter().position(|&b| b == b'\n') {
+                        self.reader.consume(pos + 1);
+                        break;
+                    }
+                    let rem_len = rem.len();
+                    self.reader.consume(rem_len);
+                }
                 bail!(
                     "external harness emitted a single line exceeding {} bytes",
                     self.max_bytes
@@ -1083,6 +1121,9 @@ pub(crate) async fn request_external_approval(
     approvals: ApprovalPolicy,
     stopped: &mut watch::Receiver<bool>,
 ) -> bool {
+    if *stopped.borrow() {
+        return false;
+    }
     if approvals == ApprovalPolicy::Never || sessions.is_auto_allow_session_for_chat(chat_id) {
         return true;
     }

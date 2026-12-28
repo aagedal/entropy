@@ -246,7 +246,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
                 return true;
             }
-            if !sess.connection.is_ready() || sess.connection.missing_required_key() {
+            if !sess.connection.has_native_endpoint() || sess.connection.missing_required_key() {
                 emit_text_chunk(
                     writer,
                     session_id,
@@ -530,7 +530,7 @@ pub(super) async fn try_handle_acp_slash_command(
             true
         }
         "compact" => {
-            if !sess.connection.is_ready() {
+            if !sess.connection.has_native_endpoint() {
                 write_rpc_error(
                     writer,
                     Some(req_id),
@@ -635,7 +635,7 @@ pub(super) async fn try_handle_acp_slash_command(
             true
         }
         "review" => {
-            if !sess.connection.is_ready() {
+            if !sess.connection.has_native_endpoint() {
                 write_rpc_error(
                     writer,
                     Some(req_id),

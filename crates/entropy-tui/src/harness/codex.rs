@@ -987,6 +987,13 @@ impl CodexClientProcess {
                     }
                 }
                 "turn/completed" => {
+                    if let (Some(expected), Some(actual)) = (
+                        active_turn_id.as_deref(),
+                        params["turn"]["id"].as_str(),
+                    ) && actual != expected
+                    {
+                        continue;
+                    }
                     let status = params["turn"]["status"].as_str().unwrap_or("completed");
                     if status == "failed" {
                         let msg = params["turn"]["error"]["message"]

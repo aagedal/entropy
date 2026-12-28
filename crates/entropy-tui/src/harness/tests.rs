@@ -1346,3 +1346,118 @@ for raw in sys.stdin:
     rt.shutdown_all().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn bounded_line_reader_drains_oversized_line_remainder_through_newline() {
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    let (mut writer, reader) = tokio::io::duplex(64);
+    let mut lr = super::BoundedLineReader::new(BufReader::new(reader), 16);
+
+    let writer_task = tokio::spawn(async move {
+        // Oversized line (100 bytes > 16 max) spanning multiple buffer chunks, followed by a clean line.
+        writer.write_all(&b"x".repeat(100)).await.unwrap();
+        writer.write_all(b"\nnext_ok\n").await.unwrap();
+        writer.flush().await.unwrap();
+    });
+
+    let err = lr
+        .next_line()
+        .await
+        .expect_err("oversized line must fail");
+    assert!(err.to_string().contains("exceeding 16 bytes"), "{err}");
+
+    let next = lr.next_line().await.unwrap();
+    assert_eq!(
+        next.as_deref(),
+        Some("next_ok"),
+        "reader must be realigned at the next line after draining oversized line"
+    );
+    writer_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn request_external_approval_denies_when_already_cancelled_even_under_never() {
+    let sessions = SessionManager::new();
+    sessions.set_auto_allow_session_for_chat("chat-cancel", true);
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
+    let (_tx, mut stopped) = watch::channel(true);
+
+    let allowed = super::request_external_approval(
+        &sessions,
+        &sink,
+        "chat-cancel",
+        "call-1",
+        "bash",
+        r#"{"command":"echo hi"}"#,
+        ApprovalPolicy::Never,
+        &mut stopped,
+    )
+    .await;
+    assert!(
+        !allowed,
+        "cancelled turn must never auto-approve reverse tool permissions"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_driver_errors_on_nonzero_exit_without_result_frame_after_partial_text() {
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+print(json.dumps({
+    "type": "stream_event",
+    "session_id": "claude-crash",
+    "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "partial..."}}
+}), flush=True)
+sys.stderr.write("fatal upstream error\n")
+sys.stderr.flush()
+sys.exit(2)
+"#;
+    let dir = temp_dir("claude-crash");
+    let spec = ExternalHarnessSpec {
+        kind: ExternalHarnessKind::ClaudeCode,
+        command: "python3".into(),
+        args: vec!["-u".into(), "-c".into(), script.to_string()],
+        env: BTreeMap::new(),
+    };
+    let rt = ExternalHarnessRuntime::new();
+    let sessions = SessionManager::new();
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    let (_s_tx, s_rx) = watch::channel(false);
+    let (_st_tx, st_rx) = mpsc::unbounded_channel();
+    let (_f_tx, f_rx) = mpsc::unbounded_channel();
+
+    let err = rt
+        .run_turn(
+            &sessions,
+            sink,
+            ExternalTurnRequest {
+                spec,
+                provider_id: Some("claude-code".into()),
+                workspace_root: dir.clone(),
+                prompt: "hello".into(),
+                model: None,
+                reasoning_effort: ReasoningEffort::Auto,
+                reasoning_summary: ReasoningSummary::Auto,
+                approvals: ApprovalPolicy::Never,
+                sandbox: SandboxMode::Off,
+                plan_mode: false,
+                store,
+            },
+            &mut chat,
+            s_rx,
+            st_rx,
+            f_rx,
+        )
+        .await
+        .expect_err("non-zero claude exit without result frame must return an error");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("exited with") && msg.contains("fatal upstream error"),
+        "expected exit code and stderr tail, got: {msg}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
