@@ -340,6 +340,7 @@ impl CliConfigOverrides {
                 prof.minimal_context = None;
                 prof.toolset = entropy::ToolSetConfig::default();
             }
+            cfg.model_tools.clear();
         } else if let Some(ts) = self.toolset {
             cfg.toolset = ts.to_config();
             cfg.minimal_context = ts.is_bash_only().then_some(true);
@@ -421,6 +422,7 @@ pub enum TuiEvent {
     Subagent(SubagentEvent),
     ModelsLoaded {
         seq: u64,
+        chat_id: Option<String>,
         result: Result<Vec<ModelInfo>, String>,
     },
     ExternalToolsLoaded {
@@ -434,6 +436,7 @@ pub enum TuiEvent {
     },
     Connected {
         seq: u64,
+        chat_id: Option<String>,
         connection: Connection,
     },
     SkillsLoaded {
@@ -446,6 +449,7 @@ pub enum TuiEvent {
     },
     CommitDraftReady {
         seq: u64,
+        chat_id: String,
         message: String,
         stage_all: bool,
     },
@@ -490,6 +494,7 @@ pub enum TuiEvent {
     },
     McpPromptResolved {
         seq: u64,
+        chat_id: String,
         label: String,
         result: Result<String, String>,
     },

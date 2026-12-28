@@ -931,6 +931,7 @@ fn async_event_generation_guards_checkpoint_cap_and_subagent_output_cap() {
     stale_conn.model = "stale-model".into();
     state.apply_event(TuiEvent::Connected {
         seq: 2,
+        chat_id: None,
         connection: stale_conn,
     });
     assert_eq!(state.connection.model, "qwen3-coder");
@@ -938,6 +939,7 @@ fn async_event_generation_guards_checkpoint_cap_and_subagent_output_cap() {
     // Stale ModelsLoaded (seq 4) is ignored.
     state.apply_event(TuiEvent::ModelsLoaded {
         seq: 4,
+        chat_id: None,
         result: Ok(vec![ModelInfo::new("old-endpoint-model", None)]),
     });
     assert!(
@@ -1436,10 +1438,15 @@ fn trust_plan_mode_rewind_models_memory_and_provider_target_hardening() {
         entropy::ModelInfo::new("m1", Some(32_000)),
         entropy::ModelInfo::new("m2", Some(64_000)),
     ];
-    state.apply_event(TuiEvent::Connected { seq: 1, connection: conn });
+    state.apply_event(TuiEvent::Connected {
+        seq: 1,
+        chat_id: None,
+        connection: conn,
+    });
     // Stale ModelsLoaded must be ignored without reverting the updated overlay.
     state.apply_event(TuiEvent::ModelsLoaded {
         seq: stale_models_seq,
+        chat_id: None,
         result: Err("stale".into()),
     });
     if let Some(Overlay::Models { items, selected, loading, error, .. }) = state.overlay.as_ref() {
@@ -2471,6 +2478,7 @@ fn provider_model_and_reasoning_changes_persist_across_sessions() {
     auto_conn.auto_detected = true;
     state.apply_event(TuiEvent::Connected {
         seq: 1,
+        chat_id: None,
         connection: auto_conn,
     });
     assert!(!state.persist_after_connect);
@@ -2549,6 +2557,7 @@ fn provider_model_and_reasoning_changes_persist_across_sessions() {
     bogus_conn.auto_detected = false;
     state.apply_event(TuiEvent::Connected {
         seq: 2,
+        chat_id: None,
         connection: bogus_conn,
     });
     assert!(!state.persist_after_connect);
@@ -2939,6 +2948,7 @@ fn slash_cd_switches_workspace_resets_security_boundaries_and_rejects_stale_even
     assert!(state.workspace_files.is_empty());
     state.apply_event(TuiEvent::CommitDraftReady {
         seq: old_seq,
+        chat_id: state.chat.id.clone(),
         message: "stale commit from A".into(),
         stage_all: true,
     });
@@ -3232,6 +3242,7 @@ fn unsandboxed_retry_approval_mcp_ready_cache_invalidation_and_active_dangling_c
     });
     state.apply_event(TuiEvent::McpPromptResolved {
         seq: state.mcp_seq,
+        chat_id: state.chat.id.clone(),
         label: "srv:prompt".into(),
         result: Ok("second".into()),
     });
@@ -5336,6 +5347,161 @@ fn background_thread_receives_review_oracle_agent_btw_and_patch_results() {
             .iter()
             .any(|m| m["content"].as_str() == Some("All clean.")),
         "CustomAgentFinished message must be persisted on background thread"
+    );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn multi_thread_connection_events_composer_undo_state_race_rewind_and_followup_images() {
+    let mut state = test_state();
+    let thread_a = state.chat.id.clone();
+
+    // 1. Composer undo/redo must not leak across thread switches.
+    state.composer.insert_str("secret draft in A");
+    state.composer.clear();
+    state.composer.insert_str("current draft in A");
+    state.open_new_thread(true);
+    let thread_b = state.chat.id.clone();
+    assert_ne!(thread_a, thread_b);
+    assert!(state.composer.text.is_empty());
+    assert!(
+        !state.composer.undo(),
+        "Ctrl+Z in Thread B must not restore Thread A's composer draft"
+    );
+    assert!(state.composer.text.is_empty());
+
+    // 2. Thread-scoped Connected & ModelsLoaded for parked Thread A must not clobber Thread B.
+    state.connection.model = "thread-b-model".into();
+    state.connect_seq = 10;
+    state.models_seq = 20;
+    state.thread_connect_seq.insert(thread_a.clone(), 10);
+    state.thread_models_seq.insert(thread_a.clone(), 20);
+
+    let mut conn_a = state.connection.clone();
+    conn_a.model = "thread-a-model".into();
+    conn_a.context_window = 128_000;
+    state.apply_event(TuiEvent::Connected {
+        seq: 10,
+        chat_id: Some(thread_a.clone()),
+        connection: conn_a,
+    });
+    assert_eq!(state.connection.model, "thread-b-model");
+    assert_eq!(
+        state.background_threads.get(&thread_a).unwrap().connection.model,
+        "thread-a-model"
+    );
+
+    let models_seq_a = *state.thread_models_seq.get(&thread_a).unwrap();
+    state.apply_event(TuiEvent::ModelsLoaded {
+        seq: models_seq_a,
+        chat_id: Some(thread_a.clone()),
+        result: Ok(vec![ModelInfo::new("a-refreshed-model", Some(64_000))]),
+    });
+    assert!(
+        !state
+            .connection
+            .available_models
+            .iter()
+            .any(|m| m.id == "a-refreshed-model"),
+        "ModelsLoaded for parked Thread A must not overwrite Thread B"
+    );
+    assert!(
+        state
+            .background_threads
+            .get(&thread_a)
+            .unwrap()
+            .connection
+            .available_models
+            .iter()
+            .any(|m| m.id == "a-refreshed-model")
+    );
+
+    // 3. McpPromptResolved and CommitDraftReady for Thread A must not touch Thread B's images/composer.
+    state.pending_images.push(entropy::ImageAttachment {
+        name: "b.png".into(),
+        mime: "image/png".into(),
+        base64: "AAAA".into(),
+        size_bytes: 3,
+        path: None,
+        dimensions: None,
+        resized_from: None,
+    });
+    state.composer.insert_str("typing in B");
+    state.apply_event(TuiEvent::McpPromptResolved {
+        seq: state.mcp_seq,
+        chat_id: thread_a.clone(),
+        label: "srv:p".into(),
+        result: Ok("prompt for A".into()),
+    });
+    assert!(state.queued_prompt.is_none());
+    assert_eq!(state.pending_images.len(), 1, "must not steal Thread B's pending image");
+    assert_eq!(
+        state
+            .background_threads
+            .get(&thread_a)
+            .unwrap()
+            .queued_prompt
+            .as_ref()
+            .map(|q| q.text.as_str()),
+        Some("prompt for A")
+    );
+
+    state.apply_event(TuiEvent::CommitDraftReady {
+        seq: state.workspace_seq,
+        chat_id: thread_a.clone(),
+        message: "fix: thing".into(),
+        stage_all: true,
+    });
+    assert_eq!(
+        state.composer.text, "typing in B",
+        "CommitDraftReady for Thread A must not overwrite Thread B's composer"
+    );
+
+    // 4. HarnessEvent::State { busy: false, error } must not prematurely clear busy or duplicate errors.
+    state.busy = true;
+    state.active_turn_id = 42;
+    let notices_before = state.notices.len();
+    state.apply_event(TuiEvent::Harness {
+        turn_id: 42,
+        event: entropy::HarnessEvent::State {
+            chat: thread_b.clone(),
+            busy: false,
+            error: Some("boom".into()),
+        },
+    });
+    assert!(state.busy, "State(busy=false) must defer to TurnFinished");
+    assert_eq!(
+        state.notices.len(),
+        notices_before,
+        "State(error) must not push duplicate error notice before TurnFinished"
+    );
+
+    // 5. queue_follow_up_with_images preserves image attachments (including image-only follow-ups).
+    let (_stopped, _steer_rx, mut follow_up_rx) =
+        state.sessions.begin_turn(&state.chat.id, &state.project_id).unwrap();
+    let img = state.pending_images.pop().unwrap();
+    assert!(state.queue_follow_up_with_images("", &[img]));
+    let queued = follow_up_rx.try_recv().expect("follow-up queued");
+    assert!(
+        queued["content"].is_array(),
+        "image follow-up must send multimodal content array: {queued}"
+    );
+    state.sessions.end_turn(&state.chat.id);
+    state.busy = false;
+
+    // 6. In-place rewind clears `chat.external_session`.
+    state.chat.messages.push(serde_json::json!({ "role": "user", "content": "hi" }));
+    state.chat.messages.push(serde_json::json!({ "role": "assistant", "content": "hello" }));
+    state.chat.external_session = Some(entropy::ExternalSessionMeta {
+        kind: entropy::ExternalHarnessKind::ClaudeCode,
+        provider: Some("claude-code".into()),
+        session_id: "sess-123".into(),
+    });
+    assert!(state.rewind_to_turn(0, true, false));
+    assert!(
+        state.chat.external_session.is_none(),
+        "in-place rewind must clear chat.external_session"
     );
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);

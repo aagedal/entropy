@@ -252,6 +252,11 @@ impl AppState {
             }
             self.chat.messages.truncate(msg_idx);
             self.chat.prune_state = Default::default();
+            let had_external_session = self.chat.external_session.take().is_some();
+            if had_external_session || self.connection.is_external_harness() {
+                let cid = self.chat.id.clone();
+                self.invalidate_external_harness_for_chat(&cid);
+            }
             self.reset_transient_session_state(false, false);
             self.emitted_message_count = self.emitted_message_count.min(msg_idx);
             if let Some(comp) = &self.chat.compaction
@@ -276,7 +281,15 @@ impl AppState {
             } else {
                 String::new()
             };
-            self.push_notice(format!("Rewound chat to message #{msg_idx}{file_note}."), false);
+            let ext_note = if had_external_session {
+                " External CLI session was reset."
+            } else {
+                ""
+            };
+            self.push_notice(
+                format!("Rewound chat to message #{msg_idx}{file_note}.{ext_note}"),
+                false,
+            );
         } else {
             let mut forked = self.chat.fork(msg_idx);
             match self.store.save(&mut forked) {
@@ -948,9 +961,24 @@ impl AppState {
             } else {
                 ""
             };
+            let plan_desc = match self
+                .connection
+                .external_harness
+                .as_deref()
+                .map(|ext| ext.kind)
+            {
+                Some(entropy::ExternalHarnessKind::ClaudeCode) => {
+                    "Claude Code `--permission-mode plan`"
+                }
+                Some(entropy::ExternalHarnessKind::Codex) => "Codex `read-only` sandbox",
+                Some(entropy::ExternalHarnessKind::Acp) => {
+                    "requests ACP `plan` mode best-effort; enforcement depends on the external agent"
+                }
+                None => "read-only: `read`, `glob`, `grep`, `subagent`; fewer schema tokens",
+            };
             self.push_notice(
                 format!(
-                    "Switched to Plan mode (read-only: `read`, `glob`, `grep`, `subagent`; fewer schema tokens). Press Shift+Tab or `/plan` to return to Build mode.{extra}"
+                    "Switched to Plan mode ({plan_desc}). Press Shift+Tab or `/plan` to return to Build mode.{extra}"
                 ),
                 false,
             );

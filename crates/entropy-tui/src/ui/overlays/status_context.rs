@@ -114,7 +114,19 @@ pub(super) fn draw_status_overlay(
     match tab {
         0 => {
             let mode = if state.plan_mode {
-                "Plan (read-only)"
+                match state
+                    .connection
+                    .external_harness
+                    .as_deref()
+                    .map(|ext| ext.kind)
+                {
+                    Some(entropy::ExternalHarnessKind::ClaudeCode) => {
+                        "Plan (Claude --permission-mode plan)"
+                    }
+                    Some(entropy::ExternalHarnessKind::Codex) => "Plan (Codex read-only sandbox)",
+                    Some(entropy::ExternalHarnessKind::Acp) => "Plan (ACP best-effort)",
+                    None => "Plan (read-only)",
+                }
             } else if state.minimal_context {
                 "Minimal (bash-only · auto-run)"
             } else {

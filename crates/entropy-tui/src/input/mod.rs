@@ -116,16 +116,19 @@ pub(crate) fn match_alt_shortcut_with(
     }
 
     // Default macOS terminals (without "Use Option as Meta") translate Opt+P -> `π`,
-    // Opt+M -> `µ`, Opt+R -> `®`, Opt+B -> `∫`, Opt+F -> `ƒ`, and Opt+D -> `∂` with no ALT flag.
+    // Opt+M -> `µ` (US/most layouts) or `’` (Nordic layouts: Norwegian/Swedish/Danish/Finnish),
+    // Opt+R -> `®`, Opt+T -> `†`, Opt+B -> `∫`, Opt+F -> `ƒ`, and Opt+D -> `∂` with no ALT flag.
     // Enabled by default on macOS and opt-in (`macos_option_shortcuts = true`) elsewhere so
-    // Linux/Windows users can still type `µ`/`®` via AltGr unless they opt in for Mac remote sessions.
-    // Note: do NOT match `’` (curly apostrophe), `ç` (French/Portuguese/Turkish), or `ß`
-    // (German/Austrian QWERTZ primary letter key), as users legitimately type/paste them in prose
-    // (use `Alt+S` or `/stash` for draft stashing, and `Alt+C` / `F5` / `/copy` for copy picker).
+    // Linux/Windows users can still type `µ`/`®`/`’` via AltGr unless they opt in for Mac remote
+    // sessions. Pasted prose containing `’` arrives via bracketed paste (`Event::Paste`) and
+    // never triggers shortcuts.
+    // Note: do NOT match `ç` (French/Portuguese/Turkish) or `ß` (German/Austrian QWERTZ primary
+    // letter key), as users legitimately type them directly in prose (use `Alt+S` or `/stash` for
+    // draft stashing, and `Alt+C` / `F5` / `/copy` for copy picker).
     if macos_option_chars {
         match key.code {
             KeyCode::Char('π' | '∏') => return Some(AltShortcut::Provider),
-            KeyCode::Char('µ' | 'μ') => return Some(AltShortcut::Model),
+            KeyCode::Char('µ' | 'μ' | '’') => return Some(AltShortcut::Model),
             KeyCode::Char('®') => return Some(AltShortcut::RawScrollback),
             KeyCode::Char('†') => return Some(AltShortcut::Threads),
             KeyCode::Char('∫') => return Some(AltShortcut::WordLeft),
@@ -514,11 +517,15 @@ pub(crate) fn handle_key_event(
             }
             AltShortcut::FollowUpEnter if state.busy => {
                 let text = state.composer.expanded_text().trim().to_string();
-                if !text.is_empty() {
-                    if state.queue_follow_up(&text) {
-                        let _ = state.composer.take_and_record();
-                        state.on_composer_edited();
+                if !text.is_empty() || !state.pending_images.is_empty() {
+                    let images = std::mem::take(&mut state.pending_images);
+                    if state.queue_follow_up_with_images(&text, &images) {
+                        if !text.is_empty() {
+                            let _ = state.composer.take_and_record();
+                            state.on_composer_edited();
+                        }
                     } else {
+                        state.pending_images = images;
                         state.push_notice(
                             "Cannot queue a follow-up right now (e.g. compaction in progress) — your draft was kept in the composer.",
                             false,
