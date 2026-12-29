@@ -347,6 +347,23 @@ fn extract_stat_line_paths(lhs: &str) -> Vec<String> {
     }
 }
 
+/// Returns `true` for a `--stat` summary line (` 3 files changed, 5 insertions(+), 1 deletion(-)`).
+/// Commit-message lines in `git show` output are indented by four spaces, so a line indented by
+/// more than one space is never treated as a summary.
+fn is_git_stat_summary_line(line: &str) -> bool {
+    let body = line.trim_end_matches(['\n', '\r']);
+    let rest = body.strip_prefix(' ').unwrap_or(body);
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    let after = &rest[digits..];
+    let tail = after
+        .strip_prefix(" files changed")
+        .or_else(|| after.strip_prefix(" file changed"));
+    tail.is_some_and(|t| t.is_empty() || t.starts_with(", "))
+}
+
 /// Strips file lines matching `rules.hidden_paths` from `git diff --stat` / `git show --stat`
 /// output (and omits the aggregate summary line when any hidden file was suppressed so hidden
 /// file counts and churn are not leaked).
@@ -376,13 +393,10 @@ pub(crate) fn filter_git_stat_hidden_paths(
     if suppressed == 0 {
         return stat.to_string();
     }
-    // Drop trailing `N files changed, ...` summary line because its totals include hidden files.
-    if kept.last().is_some_and(|l| {
-        let t = l.trim();
-        t.contains("file changed") || t.contains("files changed")
-    }) {
-        kept.pop();
-    }
+    // Drop `N files changed, ...` summary lines because their totals include hidden files. The
+    // summary is not always the last line: `git show --stat --patch` follows it with a blank line,
+    // and joined multi-block stats (unborn HEAD) carry one summary per block.
+    kept.retain(|l| !is_git_stat_summary_line(l));
     let mut out = kept.concat();
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');

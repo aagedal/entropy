@@ -780,6 +780,30 @@ mod tests {
             "diff.mnemonicPrefix=true bypassed hidden_paths filter: {diff_out}"
         );
 
+        // 2b. Custom diff.srcPrefix/dstPrefix and forced color output must not bypass the filter.
+        run_git(&["config", "diff.srcPrefix", "x/"]);
+        run_git(&["config", "diff.dstPrefix", "y/"]);
+        run_git(&["config", "color.ui", "always"]);
+        let diff_out = provider
+            .run("git_read", r#"{"op":"diff"}"#, rx.clone(), None)
+            .await;
+        assert!(diff_out.contains("inside_v2"), "{diff_out}");
+        assert!(
+            !diff_out.contains("LEAKED_VALUE") && !diff_out.contains('\x1b'),
+            "diff.srcPrefix/color.ui bypassed hidden_paths filter: {diff_out}"
+        );
+        let status_out = provider
+            .run("git_read", r#"{"op":"status"}"#, rx.clone(), None)
+            .await;
+        assert!(status_out.contains("in.txt"), "{status_out}");
+        assert!(
+            !status_out.contains("secret.toml") && !status_out.contains('\x1b'),
+            "color.ui=always bypassed hidden_paths status filter: {status_out}"
+        );
+        for key in ["diff.srcPrefix", "diff.dstPrefix", "color.ui"] {
+            run_git(&["config", "--unset", key]);
+        }
+
         // 3. Lexical traversal through `sub/../config/secret_link` and `/../<ws>/config/secret_link`
         // symlink to visible file must both be blocked.
         #[cfg(unix)]
