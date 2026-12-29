@@ -683,7 +683,11 @@ pub(super) fn wrap_plain_exact(text: &str, max_width: usize) -> Vec<String> {
             // Trailing whitespace is trimmed at line end, so only the visible part must fit.
             if line_start.is_some() && current_w + trimmed_w > max_w {
                 let s = line_start.unwrap();
-                lines.push(para[s..line_end].trim_end().to_string());
+                let pending = para[s..line_end].trim_end();
+                // A pending run of pure indentation would otherwise become a spurious blank row.
+                if !pending.is_empty() {
+                    lines.push(pending.to_string());
+                }
                 line_start = None;
                 current_w = 0;
             }

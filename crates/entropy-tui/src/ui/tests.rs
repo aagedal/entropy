@@ -2624,6 +2624,33 @@ fn grapheme_truncate_and_exact_small_width_wrap() {
     // A word ending exactly at the margin stays on the line; its trailing space is not counted.
     assert_eq!(super::format::wrap_plain_exact("ab cde f", 6), vec!["ab cde", "f"]);
 
+    // Indentation followed by an overflowing token must not emit a blank first row.
+    let long = "x".repeat(30);
+    assert_eq!(
+        super::format::wrap_plain_exact(&format!("        {long}"), 36),
+        vec![long.clone()]
+    );
+    let longer = "y".repeat(50);
+    let rows = super::format::wrap_plain_exact(&format!("    {longer}"), 36);
+    assert!(rows.iter().all(|r| !r.is_empty()), "{rows:?}");
+    assert_eq!(rows.concat(), longer);
+
+    // Diff wrapping never splits inside leading indentation (blank or marker-only rows).
+    let token = "x".repeat(40);
+    let ctx = super::markdown::wrap_with_continuation_prefix(&format!(" {token}"), 36, "↳ ");
+    assert!(ctx[0].starts_with(" x"), "{ctx:?}");
+    assert!(ctx.iter().all(|r| r.trim_start_matches("↳ ").trim() != ""), "{ctx:?}");
+    let add = super::markdown::wrap_with_continuation_prefix(&format!("+    {token}"), 36, "↳ ");
+    assert!(add[0].starts_with("+    x"), "{add:?}");
+    assert_eq!(add.concat().replace("↳ ", "").replace(' ', ""), format!("+{token}"));
+    // Ordinary word breaks still apply after real text.
+    let prose = super::markdown::wrap_with_continuation_prefix(
+        "+    let value = some_function_call(argument_one, argument_two);",
+        36,
+        "↳ ",
+    );
+    assert_eq!(prose[0], "+    let value =", "{prose:?}");
+
     // Token formatting picks the bucket after rounding.
     assert_eq!(super::format::fmt_tokens_detailed(9_994), "9.99k");
     assert_eq!(super::format::fmt_tokens_detailed(9_999), "10.0k");

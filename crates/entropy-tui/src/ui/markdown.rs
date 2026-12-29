@@ -296,6 +296,8 @@ pub(super) fn wrap_with_continuation_prefix(
         let mut take_bytes = 0usize;
         let mut used_w = 0usize;
         let mut last_ws_bytes: Option<usize> = None;
+        let mut non_ws_seen = 0usize;
+        let mut starts_with_text = false;
         for (bi, g) in rest.grapheme_indices(true) {
             let gw = g.width();
             if used_w + gw > budget && take_bytes > 0 {
@@ -304,7 +306,17 @@ pub(super) fn wrap_with_continuation_prefix(
             take_bytes = bi + g.len();
             used_w += gw;
             if g.chars().all(char::is_whitespace) {
-                last_ws_bytes = Some(take_bytes);
+                // Never break inside leading indentation (or right after a lone leading
+                // grapheme such as a diff `+`/`-` marker): that emits an empty or
+                // marker-only row and drops the indentation.
+                if non_ws_seen >= 2 || (non_ws_seen == 1 && !starts_with_text) {
+                    last_ws_bytes = Some(take_bytes);
+                }
+            } else {
+                if non_ws_seen == 0 && bi == 0 {
+                    starts_with_text = true;
+                }
+                non_ws_seen += 1;
             }
         }
         if take_bytes == 0 {
