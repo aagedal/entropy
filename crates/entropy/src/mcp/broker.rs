@@ -7,22 +7,29 @@
 //! Servers are keyed by a SHA-256 digest over `(canonical_workspace, server_name, command, args,
 //! sorted_env)` so distinct workspaces or environments never cross-contaminate.
 
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use tokio::sync::Mutex;
 
 use crate::config::McpServerConfig;
 use super::oauth::sha256;
+#[cfg(unix)]
 use super::stdio::StdioMcpClient;
 
 const BROKER_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const BROKER_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(unix)]
 const MAX_BROKER_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Returns the default local socket path for the shared MCP broker.
@@ -83,6 +90,7 @@ enum BrokerRequest {
     Shutdown,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BrokerResponse {
     ok: bool,
@@ -92,6 +100,7 @@ struct BrokerResponse {
     error: Option<String>,
 }
 
+#[cfg(unix)]
 impl BrokerResponse {
     fn ok(result: Value) -> Self {
         Self {
@@ -110,6 +119,7 @@ impl BrokerResponse {
     }
 }
 
+#[cfg(unix)]
 struct PooledEntry {
     name: String,
     workspace: String,

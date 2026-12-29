@@ -302,13 +302,13 @@ impl HostFileSystem for SshHostFileSystem {
                 ));
             }
             let remote_path = remote_res?;
-            let parent_dir = Path::new(&remote_path)
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| ".".into());
+            let parent_dir = remote_path
+                .rsplit_once('/')
+                .map(|(dir, _)| if dir.is_empty() { "/" } else { dir })
+                .unwrap_or(".");
             let remote_cmd = format!(
                 "mkdir -p -- {} && cat > {}",
-                posix_single_quote(&parent_dir),
+                posix_single_quote(parent_dir),
                 posix_single_quote(&remote_path)
             );
             let mut child = Command::new("ssh")
