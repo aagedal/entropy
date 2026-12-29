@@ -2397,3 +2397,66 @@ disabled = ["write", "edit", "apply_patch", "subagent", "tasks", "ask_user", "ls
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn reasoning_summary_off_alias_and_external_harness_subagent_oracle_rejection() {
+    let raw = r#"
+reasoning_summary = "off"
+
+[profiles.ext]
+harness = "acp"
+command = "goose"
+model = "claude-opus-4-6"
+
+[subagent]
+profile = "ext"
+
+[oracle]
+profile = "ext"
+
+[classifier]
+profile = "ext"
+"#;
+    let cfg: EntropyConfig = toml::from_str(raw).expect("reasoning_summary = \"off\" must parse");
+    assert_eq!(cfg.reasoning_summary, Some(ReasoningSummary::None));
+
+    let parent = ModelEndpoint::new("http://127.0.0.1:8080/v1", "", "local-model", 32_768);
+    assert!(
+        cfg.resolve_subagent_endpoint(&parent).is_none(),
+        "external-harness [subagent].profile must not fall back to parent HTTP endpoint"
+    );
+    assert!(
+        cfg.resolve_oracle_endpoint(&parent).is_none(),
+        "external-harness [oracle].profile must not fall back to parent HTTP endpoint"
+    );
+    assert!(
+        cfg.resolve_classifier_endpoint(&parent).is_none(),
+        "external-harness [classifier].profile must not fall back to parent HTTP endpoint"
+    );
+    assert!(
+        cfg.resolve_profile_endpoint(Some("ext"), None, None, &parent)
+            .is_none(),
+        "external-harness role profile must not fall back to parent HTTP endpoint"
+    );
+
+    let mut warnings = Vec::new();
+    validate_config_warnings(raw, &cfg, None, "test.toml", &mut warnings);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("[oracle].profile") && w.contains("external CLI harness")),
+        "expected oracle external-harness warning: {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("[subagent].profile") && w.contains("external CLI harness")),
+        "expected subagent external-harness warning: {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("[classifier].profile") && w.contains("external CLI harness")),
+        "expected classifier external-harness warning: {warnings:?}"
+    );
+}

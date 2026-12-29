@@ -165,6 +165,13 @@ impl EntropyConfig {
 
         if let Some(name) = sub.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(prof) = self.profiles.get(name) {
+                if prof.is_external_harness() {
+                    tracing::warn!(
+                        profile = name,
+                        "ignoring external CLI harness [subagent].profile; sub-agents require an HTTP model endpoint"
+                    );
+                    return None;
+                }
                 resolved.profile = Some(name.to_string());
                 apply_profile(&mut resolved, prof, name);
             } else if let Some(preset) = find_provider_preset(name) {
@@ -231,6 +238,9 @@ impl EntropyConfig {
             resolved.reasoning_effort = Some(effort);
         }
 
+        if resolved.external_harness.is_some() {
+            return None;
+        }
         Some(Self::finalize_resolved_endpoint(resolved, parent))
     }
 
@@ -252,12 +262,22 @@ impl EntropyConfig {
         let mut resolved = ResolvedEndpointConfig::default();
         if let Some(name) = trimmed_prof {
             if let Some(prof) = self.profiles.get(name) {
+                if prof.is_external_harness() {
+                    tracing::warn!(
+                        profile = name,
+                        "ignoring external CLI harness profile for HTTP endpoint resolution"
+                    );
+                    return None;
+                }
                 resolved.profile = Some(name.to_string());
                 apply_profile(&mut resolved, prof, name);
             } else {
                 let preset = find_provider_preset(name)?;
                 apply_preset(&mut resolved, preset);
             }
+        }
+        if resolved.external_harness.is_some() {
+            return None;
         }
         if let Some(m) = trimmed_model {
             resolved.model = Some(m.to_string());

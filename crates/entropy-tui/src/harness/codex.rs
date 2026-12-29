@@ -305,18 +305,18 @@ impl CodexClientProcess {
         }
         let id = self.next_id;
         self.next_id += 1;
-        if let Err(e) = self
-            .send_json(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": params,
-            }))
-            .await
-        {
-            self.tainted = true;
-            return Err(e);
-        }
+        // Mark tainted before writing/awaiting so dropping this future mid-flight (e.g. via
+        // `tokio::select!`) leaves the process tainted for pool eviction; cleared once the
+        // matching response arrives and the stream is synchronized again.
+        let prev_tainted = self.tainted;
+        self.tainted = true;
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .await?;
 
         let deadline = tokio::time::Instant::now() + HARNESS_RPC_TIMEOUT;
         loop {
@@ -375,6 +375,7 @@ impl CodexClientProcess {
                 continue;
             }
             if val.get("id").and_then(Value::as_u64) == Some(id) {
+                self.tainted = prev_tainted;
                 if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
                     let msg = err["message"].as_str().unwrap_or("Codex RPC error");
                     bail!("Codex `{method}` failed: {msg}");
@@ -473,9 +474,29 @@ impl CodexClientProcess {
         }
     }
 
-    pub(crate) async fn compact_thread(&mut self, thread_id: &str) -> anyhow::Result<()> {
+    pub(crate) async fn compact_thread(
+        &mut self,
+        thread_id: &str,
+        workspace_root: &Path,
+        mut stopped: Option<&mut watch::Receiver<bool>>,
+    ) -> anyhow::Result<()> {
+        if self.active_thread_id.as_deref() != Some(thread_id) {
+            let cwd = workspace_root.to_string_lossy().to_string();
+            let _ = self
+                .call_simple_cancellable(
+                    "thread/resume",
+                    json!({ "threadId": thread_id, "cwd": cwd }),
+                    stopped.as_deref_mut(),
+                )
+                .await?;
+            self.active_thread_id = Some(thread_id.to_string());
+        }
         let _ = self
-            .call_simple("thread/compact/start", json!({ "threadId": thread_id }))
+            .call_simple_cancellable(
+                "thread/compact/start",
+                json!({ "threadId": thread_id }),
+                stopped,
+            )
             .await?;
         Ok(())
     }
@@ -681,6 +702,11 @@ impl CodexClientProcess {
                     if !steer_text.trim().is_empty()
                         && let Some(tid) = active_turn_id.as_deref()
                     {
+                        chat.messages.push(steer_msg.clone());
+                        sink.emit(HarnessEvent::Message {
+                            chat: chat.id.clone(),
+                            message: steer_msg,
+                        });
                         let req_id = self.next_id;
                         self.next_id += 1;
                         let _ = self.send_json(&json!({

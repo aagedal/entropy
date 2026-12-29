@@ -517,10 +517,8 @@ impl ChatStore {
             return Ok(());
         }
         guard.last_seq = my_seq;
-        if guard.archived_override {
-            chat.archived = true;
-        } else if my_seq < guard.unarchived_before_seq {
-            chat.archived = false;
+        if let Some(archived) = guard.archived_override {
+            chat.archived = archived;
         }
         guard.absorb_metrics(
             chat.session_prompt_tokens,
@@ -556,10 +554,8 @@ impl ChatStore {
             if guard.deleted {
                 return Ok(());
             }
-            if guard.archived_override {
-                chat.archived = true;
-            } else if my_seq < guard.unarchived_before_seq {
-                chat.archived = false;
+            if let Some(archived) = guard.archived_override {
+                chat.archived = archived;
             }
             guard.absorb_metrics(
                 chat.session_prompt_tokens,
@@ -594,13 +590,7 @@ impl ChatStore {
             guard.absorb_metrics(snap_prompt, snap_completion, snap_cost);
             // Fallback only for a genuine concurrent `update_session_metrics` or `set_archived`
             // race between serialization and acquiring the write lock above.
-            let desired_archived = if guard.archived_override {
-                Some(true)
-            } else if my_seq < guard.unarchived_before_seq {
-                Some(false)
-            } else {
-                None
-            };
+            let desired_archived = guard.archived_override;
             let need_archive_override =
                 desired_archived.is_some_and(|want| want != snap_archived);
             let final_bytes = if need_archive_override
@@ -686,7 +676,6 @@ impl ChatStore {
         if guard.deleted {
             return Ok(());
         }
-        let unarchive_seq = if archived { 0 } else { gate.reserve_seq() };
         match std::fs::read(&path) {
             Ok(raw) => {
                 let mut on_disk: Chat = serde_json::from_slice(&raw)?;
@@ -699,13 +688,7 @@ impl ChatStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(anyhow::anyhow!("{}: {e}", path.display())),
         }
-        if archived {
-            guard.archived_override = true;
-            guard.unarchived_before_seq = 0;
-        } else {
-            guard.archived_override = false;
-            guard.unarchived_before_seq = unarchive_seq;
-        }
+        guard.archived_override = Some(archived);
         Ok(())
     }
 
@@ -1172,8 +1155,7 @@ impl ChatStore {
                 Err(e) => return Err(e.into()),
             }
             guard.deleted = true;
-            guard.archived_override = false;
-            guard.unarchived_before_seq = 0;
+            guard.archived_override = None;
             guard.last_seq = u64::MAX;
         }
         let _ = std::fs::remove_file(dir.join(format!("{id}.checkpoints.json")));
@@ -2230,14 +2212,21 @@ where
 struct ChatWriteState {
     last_seq: u64,
     deleted: bool,
-    archived_override: bool,
-    unarchived_before_seq: u64,
+    archived_override: Option<bool>,
     max_prompt_tokens: u64,
     max_completion_tokens: u64,
     max_cost_usd: f64,
 }
 
 impl ChatWriteState {
+    fn has_sticky_state(&self) -> bool {
+        self.deleted
+            || self.archived_override.is_some()
+            || self.max_prompt_tokens > 0
+            || self.max_completion_tokens > 0
+            || self.max_cost_usd > 0.0
+    }
+
     fn absorb_metrics(&mut self, prompt: u64, completion: u64, cost_usd: f64) {
         self.max_prompt_tokens = self.max_prompt_tokens.max(prompt);
         self.max_completion_tokens = self.max_completion_tokens.max(completion);
@@ -2285,7 +2274,23 @@ fn chat_write_gate(path: &Path) -> std::sync::Arc<ChatWriteGate> {
         return Arc::clone(existing);
     }
     if map.len() >= 256 {
-        map.retain(|_, v| Arc::strong_count(v) > 1);
+        map.retain(|_, v| {
+            Arc::strong_count(v) > 1
+                || v.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .has_sticky_state()
+        });
+        // Hard safety cap so unbounded long-running processes cannot leak memory forever.
+        if map.len() >= 4096 {
+            map.retain(|_, v| {
+                Arc::strong_count(v) > 1
+                    || v.state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .deleted
+            });
+        }
     }
     let gate = Arc::new(ChatWriteGate::new());
     map.insert(path.to_path_buf(), Arc::clone(&gate));
@@ -3780,5 +3785,35 @@ mod tests {
         let summary_text = wire[0]["content"].as_str().unwrap();
         assert!(summary_text.contains("<user_constraints>"), "{summary_text}");
         assert!(summary_text.contains("don't use regex"), "{summary_text}");
+    }
+
+    #[tokio::test]
+    async fn set_archived_false_protects_against_later_stale_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-chat-unarchive-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ChatStore::at(dir.clone());
+        let mut chat = Chat::new("proj");
+        chat.archived = true;
+        store.save(&mut chat).unwrap();
+        let mut stale_clone = chat.clone();
+
+        store.set_archived("proj", &chat.id, false).unwrap();
+        assert!(!store.load("proj", &chat.id).unwrap().archived);
+
+        // A stale in-memory clone with `archived = true` saving AFTER unarchive must not
+        // re-archive the thread on disk.
+        stale_clone.messages.push(json!({"role": "user", "content": "hi"}));
+        store.save_async(&mut stale_clone).await.unwrap();
+        assert!(
+            !store.load("proj", &chat.id).unwrap().archived,
+            "stale save after set_archived(false) must not re-archive chat"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

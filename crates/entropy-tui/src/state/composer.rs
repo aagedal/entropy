@@ -1460,7 +1460,7 @@ impl AppState {
         let mcp_prompts_len = self
             .mcp_manager
             .as_ref()
-            .map_or(0, |m| m.prompts().len());
+            .map_or(0, |m| m.prompt_count());
         let cache_hit = {
             let cache = self.slash_suggest_cache.borrow();
             cache.valid
@@ -2135,7 +2135,7 @@ impl AppState {
         }
 
         if let Some(mcp) = &self.mcp_manager {
-            for prompt in mcp.prompts() {
+            for prompt in mcp.live_prompts() {
                 let cmd_name = format!("{}:{}", prompt.server, prompt.name);
                 let cmd_lower = cmd_name.to_ascii_lowercase();
                 let is_prefix = query.is_empty()

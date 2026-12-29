@@ -6,7 +6,7 @@ use std::time::Duration;
 use entropy::{compact_chat_with_config, git, handoff_chat};
 use tokio::sync::mpsc;
 
-use crate::connect::resolve_connection_spec;
+use crate::connect::resolve_connection_spec_with_tools;
 use crate::state::{AppState, CommandAction, TuiEvent};
 use crate::{
     resume_interrupted_turn, spawn_git_probe, spawn_model_refresh, submit_user_message,
@@ -94,8 +94,14 @@ pub(crate) fn dispatch_action(
                 .thread_models_seq
                 .insert(chat_id.clone(), state.models_seq);
             let tx = tx.clone();
+            let ext_rt = state.external_harness.clone();
             tokio::spawn(async move {
-                let conn = resolve_connection_spec(spec).await;
+                let (conn, tools) = resolve_connection_spec_with_tools(spec).await;
+                if let Some(ext) = conn.external_harness.as_deref()
+                    && !tools.is_empty()
+                {
+                    ext_rt.record_tools(ext, tools);
+                }
                 let _ = tx.send(TuiEvent::Connected {
                     seq,
                     chat_id: Some(chat_id),
@@ -127,8 +133,14 @@ pub(crate) fn dispatch_action(
                 .thread_models_seq
                 .insert(chat_id.clone(), state.models_seq);
             let tx = tx.clone();
+            let ext_rt = state.external_harness.clone();
             tokio::spawn(async move {
-                let conn = resolve_connection_spec(spec).await;
+                let (conn, tools) = resolve_connection_spec_with_tools(spec).await;
+                if let Some(ext) = conn.external_harness.as_deref()
+                    && !tools.is_empty()
+                {
+                    ext_rt.record_tools(ext, tools);
+                }
                 let _ = tx.send(TuiEvent::Connected {
                     seq,
                     chat_id: Some(chat_id),
@@ -366,10 +378,9 @@ pub(crate) fn dispatch_action(
                 return LoopEffect::None;
             };
             let prompt_info = mcp
-                .prompts()
-                .iter()
-                .find(|p| p.server == server && p.name == name)
-                .cloned();
+                .live_prompts()
+                .into_iter()
+                .find(|p| p.server == server && p.name == name);
             let parsed_args = parse_mcp_prompt_cli_args(&raw_args, prompt_info.as_ref());
             let label = format!("{server}:{name}");
             let mcp_seq = state.mcp_seq;
@@ -1056,11 +1067,18 @@ pub(crate) fn dispatch_action(
                 state.persist_after_connect = false;
                 state.persist_api_key_after_connect = false;
                 state.connect_seq = state.connect_seq.wrapping_add(1);
+                state.broadcast_connect_seq = Some(state.connect_seq);
                 state.models_seq = state.models_seq.wrapping_add(1);
                 let connect_seq = state.connect_seq;
                 let tx = tx.clone();
+                let ext_rt = state.external_harness.clone();
                 tokio::spawn(async move {
-                    let conn = resolve_connection_spec(spec).await;
+                    let (conn, tools) = resolve_connection_spec_with_tools(spec).await;
+                    if let Some(ext) = conn.external_harness.as_deref()
+                        && !tools.is_empty()
+                    {
+                        ext_rt.record_tools(ext, tools);
+                    }
                     let _ = tx.send(TuiEvent::Connected {
                         seq: connect_seq,
                         chat_id: None,
@@ -1115,11 +1133,18 @@ pub(crate) fn dispatch_action(
                 state.persist_after_connect = false;
                 state.persist_api_key_after_connect = false;
                 state.connect_seq = state.connect_seq.wrapping_add(1);
+                state.broadcast_connect_seq = Some(state.connect_seq);
                 state.models_seq = state.models_seq.wrapping_add(1);
                 let connect_seq = state.connect_seq;
                 let tx = tx.clone();
+                let ext_rt = state.external_harness.clone();
                 tokio::spawn(async move {
-                    let conn = resolve_connection_spec(spec).await;
+                    let (conn, tools) = resolve_connection_spec_with_tools(spec).await;
+                    if let Some(ext) = conn.external_harness.as_deref()
+                        && !tools.is_empty()
+                    {
+                        ext_rt.record_tools(ext, tools);
+                    }
                     let _ = tx.send(TuiEvent::Connected {
                         seq: connect_seq,
                         chat_id: None,
@@ -1527,11 +1552,13 @@ fn spawn_compact_task_for_chat(
                 chat_id: chat_id.clone(),
                 tx: Some(tx.clone()),
             };
-            let res = tokio::select! {
-                r = external_harness.compact_session(&ext_spec, &workspace_root, &chat) => {
-                    r.map_err(|e| format!("{e:#}"))
-                }
-                _ = stopped.wait_for(|s| *s) => Err("Compaction cancelled.".into()),
+            let res = match external_harness
+                .compact_session(&ext_spec, &workspace_root, &chat, Some(&mut stopped))
+                .await
+            {
+                Ok(msg) => Ok(msg),
+                Err(_) if *stopped.borrow() => Err("Compaction cancelled.".into()),
+                Err(e) => Err(format!("{e:#}")),
             };
             sessions.end_turn(&chat_id);
             guard.tx = None;

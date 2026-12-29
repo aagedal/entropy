@@ -812,6 +812,7 @@ async fn run_turn_inner(
     );
     let mut doom_guard = DoomLoopGuard::default();
     let mut recovery = TurnRecoveryState::new();
+    let mut seen_call_ids = SeenCallIds::default();
     let mut executed_mutating_tools: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut executed_explicit_tools: std::collections::HashSet<String> =
@@ -1853,7 +1854,7 @@ async fn run_turn_inner(
             // Ensure tool_call IDs are globally unique across `chat.messages` so local servers
             // that reset IDs (`call_0`, `0`, `1`) per turn never collide in `PruneState` or
             // rewrite earlier turns' pruned stubs.
-            ensure_unique_call_ids_in_chat(chat, &mut reply.calls);
+            seen_call_ids.ensure_unique(&chat.messages, &mut reply.calls);
             message["tool_calls"] = json!(
                 reply
                     .calls
@@ -2560,10 +2561,14 @@ async fn run_turn_inner(
                         let sub_sem = sub_sem.clone();
                         let masker = secret_masker.clone();
                         async move {
+                            let mut stopped = stopped;
                             let _permit = if call.name == "subagent"
                                 && let Some(sem) = sub_sem
                             {
-                                sem.acquire_owned().await.ok()
+                                match acquire_owned_cancellable(sem, &mut stopped).await {
+                                    Some(p) => Some(p),
+                                    None => return (false, NOT_RUN.to_string()),
+                                }
                             } else {
                                 None
                             };
@@ -2708,9 +2713,13 @@ async fn run_turn_inner(
                         let ws_main = cfg.workspace.main().to_path_buf();
                         let masker = secret_masker.clone();
                         async move {
+                            let mut stopped = stopped;
                             match auth {
                                 Ok(()) => {
-                                    let _permit = sem.acquire_owned().await.ok();
+                                    let _permit = match acquire_owned_cancellable(sem, &mut stopped).await {
+                                        Some(p) => p,
+                                        None => return (false, NOT_RUN.to_string()),
+                                    };
                                     if *stopped.borrow() {
                                         (false, NOT_RUN.to_string())
                                     } else {
@@ -2950,15 +2959,17 @@ async fn run_turn_inner(
                     Ok(origin) => {
                         executed = true;
                         let emitter = make_output_emitter();
-                        let raw = provider
-                            .run_with_origin(
+                        let raw = run_extra_tool_with_grace(
+                            provider.run_with_origin(
                                 &call.name,
                                 &call.arguments,
                                 origin,
                                 stopped.clone(),
                                 Some(emitter.callback()),
-                            )
-                            .await;
+                            ),
+                            &mut stopped,
+                        )
+                        .await;
                         drop(emitter);
                         mask_and_offload_tool_output(
                             raw,
@@ -3518,41 +3529,96 @@ pub(crate) fn format_resource_meter(
     Some(format!("\n[{}]", parts.join(" · ")))
 }
 
-pub(crate) fn ensure_unique_call_ids_in_messages(messages: &[Value], calls: &mut [ToolCall]) {
-    use std::borrow::Cow;
-    use std::collections::HashSet;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TURN_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Incrementally tracks seen `tool_call_id`s across a turn so uniqueness checks stay O(delta)
+/// instead of rescanning the full transcript on every step.
+#[derive(Default)]
+pub(crate) struct SeenCallIds {
+    ids: std::collections::HashSet<String>,
+    scanned_len: usize,
+}
 
-    let mut existing: HashSet<Cow<'_, str>> = HashSet::new();
-    for msg in messages {
-        if let Some(id) = msg["tool_call_id"].as_str().filter(|s| !s.is_empty()) {
-            existing.insert(Cow::Borrowed(id));
+impl SeenCallIds {
+    pub(crate) fn ensure_unique(&mut self, messages: &[Value], calls: &mut [ToolCall]) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TURN_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        if messages.len() < self.scanned_len {
+            self.ids.clear();
+            self.scanned_len = 0;
         }
-        if let Some(arr) = msg["tool_calls"].as_array() {
-            for c in arr {
-                if let Some(id) = c["id"].as_str().filter(|s| !s.is_empty()) {
-                    existing.insert(Cow::Borrowed(id));
+        for msg in &messages[self.scanned_len..] {
+            if let Some(id) = msg["tool_call_id"].as_str().filter(|s| !s.is_empty()) {
+                self.ids.insert(id.to_string());
+            }
+            if let Some(arr) = msg["tool_calls"].as_array() {
+                for c in arr {
+                    if let Some(id) = c["id"].as_str().filter(|s| !s.is_empty()) {
+                        self.ids.insert(id.to_string());
+                    }
                 }
             }
         }
-    }
-    for call in calls.iter_mut() {
-        if call.id.is_empty() || !existing.insert(Cow::Owned(call.id.clone())) {
-            loop {
-                let seq = TURN_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
-                let candidate = format!("call_u{seq}");
-                if existing.insert(Cow::Owned(candidate.clone())) {
-                    call.id = candidate;
-                    break;
+        self.scanned_len = messages.len();
+        for call in calls.iter_mut() {
+            if call.id.is_empty() || !self.ids.insert(call.id.clone()) {
+                loop {
+                    let seq = TURN_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let candidate = format!("call_u{seq}");
+                    if self.ids.insert(candidate.clone()) {
+                        call.id = candidate;
+                        break;
+                    }
                 }
             }
         }
     }
 }
 
-fn ensure_unique_call_ids_in_chat(chat: &Chat, calls: &mut [ToolCall]) {
-    ensure_unique_call_ids_in_messages(&chat.messages, calls);
+async fn wait_until_stopped(stopped: &mut watch::Receiver<bool>) {
+    if *stopped.borrow() {
+        return;
+    }
+    while stopped.changed().await.is_ok() {
+        if *stopped.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+async fn acquire_owned_cancellable(
+    sem: Arc<tokio::sync::Semaphore>,
+    stopped: &mut watch::Receiver<bool>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if *stopped.borrow() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_until_stopped(stopped) => None,
+        permit = sem.acquire_owned() => permit.ok(),
+    }
+}
+
+async fn run_extra_tool_with_grace<F>(tool_fut: F, stopped: &mut watch::Receiver<bool>) -> String
+where
+    F: std::future::Future<Output = String>,
+{
+    if *stopped.borrow() {
+        return NOT_RUN.to_string();
+    }
+    tokio::pin!(tool_fut);
+    tokio::select! {
+        biased;
+        _ = wait_until_stopped(stopped) => {
+            // Give cooperative providers a short teardown window before dropping the future.
+            match tokio::time::timeout(Duration::from_secs(3), &mut tool_fut).await {
+                Ok(out) => out,
+                Err(_) => NOT_RUN.to_string(),
+            }
+        }
+        out = &mut tool_fut => out,
+    }
 }
 
 fn build_cut_thought_recovery_prompt(reasoning: &str) -> String {
@@ -3818,21 +3884,24 @@ async fn execute_readonly_call(
         return (true, out);
     }
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
+        let mut stopped = stopped;
         let emitter = StreamingOutputEmitter::new(
             sink,
             chat_id.to_string(),
             call.id.clone(),
             &secret_masker,
         );
-        let raw = provider
-            .run_with_origin(
+        let raw = run_extra_tool_with_grace(
+            provider.run_with_origin(
                 &call.name,
                 &call.arguments,
                 crate::approval::ApprovalOrigin::AutoPolicy,
-                stopped,
+                stopped.clone(),
                 Some(emitter.callback()),
-            )
-            .await;
+            ),
+            &mut stopped,
+        )
+        .await;
         drop(emitter);
         let out = mask_and_offload_tool_output(
             raw,

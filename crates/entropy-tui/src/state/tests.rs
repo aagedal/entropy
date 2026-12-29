@@ -5713,3 +5713,125 @@ fn multi_thread_connect_persist_profile_toolset_and_web_search_status_stay_isola
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn multithread_startup_broadcast_minimal_auto_allow_external_followup_and_endpoint_editor() {
+    let mut state = test_state();
+
+    // 1. Startup broadcast (`chat_id: None`) still unblocks parked sibling threads even if the
+    // foreground thread issued its own per-thread connect (which bumped `state.connect_seq`).
+    state.connection.connecting = true;
+    state.connect_seq = 1;
+    state.broadcast_connect_seq = Some(1);
+    let thread_a = state.chat.id.clone();
+    state.open_new_thread(true);
+    let thread_b = state.chat.id.clone();
+    state.switch_to_thread_or_session(&thread_a);
+    assert!(
+        state
+            .background_threads
+            .get(&thread_b)
+            .is_some_and(|bg| bg.connection.connecting)
+    );
+    // Simulate per-thread connect on thread_a bumping `connect_seq` to 2.
+    state.connect_seq = 2;
+    state.thread_connect_seq.insert(thread_a.clone(), 2);
+    let mut startup_conn = state.connection.clone();
+    startup_conn.model = "startup-model".into();
+    startup_conn.connecting = false;
+    state.apply_event(TuiEvent::Connected {
+        seq: 1,
+        chat_id: None,
+        connection: startup_conn,
+    });
+    assert!(
+        state
+            .background_threads
+            .get(&thread_b)
+            .is_some_and(|bg| !bg.connection.connecting && bg.connection.model == "startup-model"),
+        "startup broadcast must unblock sibling thread B even after thread A bumped connect_seq"
+    );
+    assert!(
+        state.connection.connecting,
+        "startup broadcast must not overwrite thread A which has its own thread_connect_seq"
+    );
+
+    // 2. Switching away from a Minimal-profile thread must NOT revoke `[a]` auto-allow on a
+    // sibling thread.
+    state.sessions.set_auto_allow_session_for_chat(&thread_b, true);
+    state.minimal_context = true;
+    state.saved_approvals_before_minimal = Some(entropy::ApprovalPolicy::Commands);
+    state.approvals = entropy::ApprovalPolicy::Never;
+    state.sync_minimal_context_for_active_profile_quiet();
+    assert!(
+        state.sessions.is_auto_allow_session_for_chat(&thread_b),
+        "leaving Minimal mode on thread A must not revoke per-chat auto-allow on sibling thread B"
+    );
+
+    // 3. `Alt+Enter` follow-up on an external CLI harness queues into `queued_prompt` instead of
+    // dropping into `sessions.follow_up`.
+    state.connection.external_harness = Some(Box::new(entropy::ExternalHarnessSpec {
+        kind: entropy::ExternalHarnessKind::ClaudeCode,
+        command: "claude".into(),
+        args: vec![],
+        env: std::collections::BTreeMap::new(),
+    }));
+    state.busy = true;
+    assert!(state.queue_follow_up("run follow-up next"));
+    assert_eq!(
+        state.queued_prompt.as_ref().map(|q| q.text.as_str()),
+        Some("run follow-up next")
+    );
+
+    // 4. `CustomEndpointEditor::build_profile` clears stale external harness fields when converting
+    // an external-harness profile to an HTTP `base_url`.
+    let orig = entropy::ProfileConfig {
+        harness: Some(entropy::ExternalHarnessKind::Acp),
+        command: Some("goose".into()),
+        args: vec!["acp".into()],
+        env: std::collections::BTreeMap::from([("FOO".into(), "1".into())]),
+        ..Default::default()
+    };
+    let mut ed = crate::ui::endpoint_editor::CustomEndpointEditor::from_profile(
+        "my-acp",
+        &orig,
+        vec!["my-acp".into()],
+        false,
+        true,
+    );
+    ed.base_url = "http://127.0.0.1:8080/v1".into();
+    let (_, built) = ed.build_profile().expect("valid HTTP profile");
+    assert!(built.harness.is_none());
+    assert!(built.command.is_none());
+    assert!(built.args.is_empty());
+    assert!(built.env.is_empty());
+    assert!(built.base_url.is_some());
+
+    // 5. Built-in slash commands and aliases stay synchronized with `is_reserved_skill_slug`
+    // and `is_exact_slash_command`.
+    for cmd in [
+        "entropy",
+        "stats",
+        "keys",
+        "shortcuts",
+        "keybindings",
+        "select",
+        "vim",
+        "threads",
+        "thread",
+        "persistent",
+        "automations",
+        "automation",
+        "export",
+    ] {
+        assert!(
+            entropy::skills::is_reserved_skill_slug(cmd),
+            "built-in slash command `{cmd}` must be reserved against skill shadowing"
+        );
+    }
+    assert!(state.is_exact_slash_command("/vim"));
+    assert!(state.is_exact_slash_command("/thread"));
+    assert!(state.is_exact_slash_command("/automation"));
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

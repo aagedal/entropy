@@ -1534,6 +1534,7 @@ async fn run_subagent_loop_with_capabilities_body(
         );
         let mut last_reported_prompt_tokens: Option<u64> = None;
         let mut doom_guard = DoomLoopGuard::default();
+        let mut seen_call_ids = crate::engine::SeenCallIds::default();
         let system = json!({ "role": "system", "content": system_text });
         let mut messages = if prior_messages.is_empty() {
             vec![json!({ "role": "user", "content": initial_user_prompt })]
@@ -1582,6 +1583,13 @@ async fn run_subagent_loop_with_capabilities_body(
                     let combined = format!("[Coordinator steer]\n{masked_body}");
                     let steer_msg = json!({ "role": "user", "content": combined });
                     messages.push(steer_msg.clone());
+                    doom_guard.reset_nudges();
+                    truncation_retried = false;
+                    thinking_only_retried = false;
+                    repetition_retried = false;
+                    malformed_tool_retried = false;
+                    intent_nudged = false;
+                    next_step_effort_override = None;
                     if wire == crate::WireProtocol::OpenAiCompletions {
                         last_reported_prompt_tokens = None;
                     }
@@ -1784,7 +1792,7 @@ async fn run_subagent_loop_with_capabilities_body(
             if reply.content.trim().is_empty() && !reply.refusal.trim().is_empty() {
                 reply.content = format!("Refusal: {}", reply.refusal.trim());
             }
-            crate::engine::ensure_unique_call_ids_in_messages(&messages, &mut reply.calls);
+            seen_call_ids.ensure_unique(&messages, &mut reply.calls);
             let msg = build_assistant_message(&reply, wire, true);
             messages.push(msg.clone());
             let mut persisted_msg = msg;
@@ -1862,6 +1870,13 @@ async fn run_subagent_loop_with_capabilities_body(
                         let combined = format!("[Coordinator steer]\n{masked_body}");
                         let steer_msg = json!({ "role": "user", "content": combined });
                         messages.push(steer_msg.clone());
+                        doom_guard.reset_nudges();
+                        truncation_retried = false;
+                        thinking_only_retried = false;
+                        repetition_retried = false;
+                        malformed_tool_retried = false;
+                        intent_nudged = false;
+                        next_step_effort_override = None;
                         if wire == crate::WireProtocol::OpenAiCompletions {
                             last_reported_prompt_tokens = None;
                         }
@@ -1981,6 +1996,13 @@ async fn run_subagent_loop_with_capabilities_body(
                             let combined = format!("[Coordinator steer]\n{masked_body}");
                             let steer_msg = json!({ "role": "user", "content": combined });
                             messages.push(steer_msg.clone());
+                            doom_guard.reset_nudges();
+                            truncation_retried = false;
+                            thinking_only_retried = false;
+                            repetition_retried = false;
+                            malformed_tool_retried = false;
+                            intent_nudged = false;
+                            next_step_effort_override = None;
                             if wire == crate::WireProtocol::OpenAiCompletions {
                                 last_reported_prompt_tokens = None;
                             }
@@ -2159,6 +2181,13 @@ async fn run_subagent_loop_with_capabilities_body(
                         let combined = format!("[Coordinator steer]\n{masked_body}");
                         let steer_msg = json!({ "role": "user", "content": combined });
                         messages.push(steer_msg.clone());
+                        doom_guard.reset_nudges();
+                        truncation_retried = false;
+                        thinking_only_retried = false;
+                        repetition_retried = false;
+                        malformed_tool_retried = false;
+                        intent_nudged = false;
+                        next_step_effort_override = None;
                         if wire == crate::WireProtocol::OpenAiCompletions {
                             last_reported_prompt_tokens = None;
                         }

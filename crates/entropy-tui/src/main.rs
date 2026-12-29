@@ -48,7 +48,9 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc;
 
-use crate::connect::{Connection, ConnectionSpec, resolve_connection_spec};
+use crate::connect::{
+    Connection, ConnectionSpec, resolve_connection_spec, resolve_connection_spec_with_tools,
+};
 use crate::headless::run_headless;
 use crate::input::{
     AltShortcut, LoopEffect, MouseEffect, handle_key_event, handle_mouse_event,
@@ -131,6 +133,7 @@ enum ReasoningSummaryArg {
     Auto,
     Concise,
     Detailed,
+    #[value(alias = "off")]
     None,
 }
 
@@ -2004,6 +2007,7 @@ pub(crate) fn build_turn_config_with_host(
                     tools: vec![
                         "write".into(),
                         "edit".into(),
+                        "apply_patch".into(),
                         "bash".into(),
                         "lsp".into(),
                         "subagent".into(),
@@ -2692,10 +2696,17 @@ async fn tui_event_loop<W: io::Write>(
     // and the user can immediately type and even queue a prompt before the backend responds.
     {
         state.connect_seq = state.connect_seq.wrapping_add(1);
+        state.broadcast_connect_seq = Some(state.connect_seq);
         let connect_seq = state.connect_seq;
         let tx = tx.clone();
+        let ext_rt = state.external_harness.clone();
         tokio::spawn(async move {
-            let conn = resolve_connection_spec(initial_spec).await;
+            let (conn, tools) = resolve_connection_spec_with_tools(initial_spec).await;
+            if let Some(ext) = conn.external_harness.as_deref()
+                && !tools.is_empty()
+            {
+                ext_rt.record_tools(ext, tools);
+            }
             let _ = tx.send(TuiEvent::Connected {
                 seq: connect_seq,
                 chat_id: None,
@@ -4428,6 +4439,17 @@ fn launch_background_turn_task(
         }
         let provider_id = bg_conn.profile.clone().or_else(|| bg_conn.provider.clone());
         let model = (!bg_conn.model.trim().is_empty()).then(|| bg_conn.model.clone());
+        // Never leak foreground Minimal-context `ApprovalPolicy::Never` into a parked external
+        // harness thread; honour only the user's base approval policy or that chat's `[a]` flag.
+        let bg_ext_approvals = if state.sessions.is_auto_allow_session_for_chat(chat_id) {
+            ApprovalPolicy::Never
+        } else if state.minimal_context {
+            state
+                .saved_approvals_before_minimal
+                .unwrap_or(state.approvals)
+        } else {
+            state.approvals
+        };
         spawn_external_harness_turn_task(
             ext_spec,
             state.sessions.clone(),
@@ -4440,7 +4462,7 @@ fn launch_background_turn_task(
             model,
             bg_conn.reasoning_effort,
             bg_conn.reasoning_summary,
-            state.effective_approvals_for_chat(chat_id),
+            bg_ext_approvals,
             state.sandbox,
             state.plan_mode,
             bg_chat,
@@ -4503,7 +4525,7 @@ fn launch_background_turn_task(
         }
     };
     cfg.max_steps = state.max_steps;
-    cfg.ask_user = state.effective_toolset().ask_user;
+    cfg.ask_user = bg_toolset.ask_user && !bg_minimal_context;
     cfg.persistent = state.persistent_mode;
 
     let turn_id = state.next_unique_turn_id();

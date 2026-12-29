@@ -442,6 +442,11 @@ pub(crate) async fn run_claude_turn(
             Some(steer_msg) = steer_rx.recv() => {
                 let steer_text = super::extract_prompt_text_from_message(&steer_msg);
                 if !steer_text.trim().is_empty() {
+                    chat.messages.push(steer_msg.clone());
+                    sink.emit(HarnessEvent::Message {
+                        chat: chat.id.clone(),
+                        message: steer_msg,
+                    });
                     let steer_env = json!({
                         "type": "user",
                         "message": { "role": "user", "content": steer_text }

@@ -2549,11 +2549,47 @@ fn split_shell_segments_into_inner(
     let mut embedded: Vec<(String, bool)> = Vec::new();
     let mut pending_seg_embedded: Vec<String> = Vec::new();
     let mut pending_heredocs: Vec<ParsedHeredoc> = Vec::new();
-    // Heredoc bodies whose pipeline continued across the heredoc newline (`cat <<'EOF' |\n...\nEOF\nsh`),
-    // stored as `(body, pipeline_group_depth)` until the post-heredoc pipeline completes.
+    // Heredoc bodies (and piped here-strings) whose pipeline continues across a `|`
+    // (`cat <<'EOF' |\n...\nEOF\nsh` or `cat <<< 'rm -rf /' | sh`), stored as
+    // `(body, pipeline_group_depth)` until the pipeline completes.
     let mut pending_piped_heredocs: Vec<(String, usize)> = Vec::new();
+    // Here-strings inside a `{ ...; }` or `( ... )` group that may still be piped into a shell
+    // after the closing `}` or `)` (`{ cat <<< 'rm -rf /'; } | sh`).
+    let mut pending_group_herestrings: Vec<(String, usize, bool)> = Vec::new();
     let mut seg_buf: Option<String> = None;
     let mut group_depth: usize = 0;
+
+    let collect_seg_herestrings = |seg: Option<&str>,
+                                   group_depth: usize,
+                                   is_single_pipe: bool,
+                                   closing_group: bool,
+                                   pending_piped: &mut Vec<(String, usize)>,
+                                   pending_group_hs: &mut Vec<(String, usize, bool)>,
+                                   embedded: &mut Vec<(String, bool)>| {
+        let Some(s) = seg else {
+            return;
+        };
+        if !s.contains("<<<") {
+            return;
+        }
+        let (_, herestrings) = shell_split_unquote_for_deny_with_herestrings(s);
+        if herestrings.is_empty() {
+            return;
+        }
+        if parent_is_shell {
+            for hs in herestrings {
+                embedded.push((hs, true));
+            }
+        } else if is_single_pipe {
+            for hs in herestrings {
+                pending_piped.push((hs, group_depth));
+            }
+        } else if closing_group || group_depth > 0 {
+            for hs in herestrings {
+                pending_group_hs.push((hs, group_depth, closing_group));
+            }
+        }
+    };
 
     let emit_piped_heredocs_if_shell = |seg: Option<&str>,
                                         group_depth: usize,
@@ -2760,6 +2796,32 @@ fn split_shell_segments_into_inner(
         // Unquoted `$(...)` executes an embedded command while keeping the surrounding command
         // segment intact (prevents `rm $() -rf /` or `r$()m -rf /` from splitting around `$()`).
         if b == b'$' && i + 1 < len && bytes[i + 1] == b'(' {
+            let inner_start = i + 2;
+            match scan_dollar_paren_end(input, inner_start, depth + 1) {
+                ScanParenResult::Closed(end_j) => {
+                    pending_seg_embedded.push(input[inner_start..end_j - 1].to_string());
+                    seg_buf
+                        .get_or_insert_with(String::new)
+                        .push_str(&input[seg_start..i]);
+                    at_word_start = false;
+                    i = end_j;
+                    seg_start = end_j;
+                    continue;
+                }
+                ScanParenResult::DepthExceeded | ScanParenResult::Unclosed => {
+                    *depth_exceeded = true;
+                    break;
+                }
+            }
+        }
+
+        // Unquoted `<(...)` (and word-start zsh `=(...)`) process substitutions feed their stdout
+        // into the enclosing command segment; track them in `pending_seg_embedded` so a shell
+        // receiver (`sh <(cat <<< ...)` / `bash <(cat <<'EOF' ...)`) propagates `parent_is_shell`.
+        if (b == b'<' || (b == b'=' && at_word_start))
+            && i + 1 < len
+            && bytes[i + 1] == b'('
+        {
             let inner_start = i + 2;
             match scan_dollar_paren_end(input, inner_start, depth + 1) {
                 ScanParenResult::Closed(end_j) => {
@@ -3066,8 +3128,23 @@ fn split_shell_segments_into_inner(
                         &mut pending_piped_heredocs,
                         &mut embedded,
                     );
+                    collect_seg_herestrings(
+                        seg,
+                        group_depth,
+                        false,
+                        true,
+                        &mut pending_piped_heredocs,
+                        &mut pending_group_herestrings,
+                        &mut embedded,
+                    );
                     group_depth = group_depth.saturating_sub(1);
                     pending_piped_heredocs.retain(|(_, pipe_depth)| group_depth >= *pipe_depth);
+                    for (_, hs_depth, can_pipe) in &mut pending_group_herestrings {
+                        if *hs_depth > group_depth {
+                            *hs_depth = group_depth;
+                            *can_pipe = true;
+                        }
+                    }
                     for hd in &mut pending_heredocs {
                         if !hd.owner_finished {
                             if seg.is_some_and(segment_invokes_shell) {
@@ -3137,8 +3214,23 @@ fn split_shell_segments_into_inner(
                     &mut pending_piped_heredocs,
                     &mut embedded,
                 );
+                collect_seg_herestrings(
+                    seg,
+                    group_depth,
+                    false,
+                    true,
+                    &mut pending_piped_heredocs,
+                    &mut pending_group_herestrings,
+                    &mut embedded,
+                );
                 group_depth = group_depth.saturating_sub(1);
                 pending_piped_heredocs.retain(|(_, pipe_depth)| group_depth >= *pipe_depth);
+                for (_, hs_depth, can_pipe) in &mut pending_group_herestrings {
+                    if *hs_depth > group_depth {
+                        *hs_depth = group_depth;
+                        *can_pipe = true;
+                    }
+                }
                 for hd in &mut pending_heredocs {
                     if !hd.owner_finished {
                         if seg.is_some_and(segment_invokes_shell) {
@@ -3180,9 +3272,33 @@ fn split_shell_segments_into_inner(
                     &mut pending_piped_heredocs,
                     &mut embedded,
                 );
-                if !is_single_pipe {
+                if is_single_pipe {
+                    let mut idx = 0;
+                    while idx < pending_group_herestrings.len() {
+                        if pending_group_herestrings[idx].2
+                            && pending_group_herestrings[idx].1 == group_depth
+                        {
+                            let (body, _, _) = pending_group_herestrings.remove(idx);
+                            pending_piped_heredocs.push((body, group_depth));
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                } else {
                     pending_piped_heredocs.retain(|(_, pipe_depth)| group_depth > *pipe_depth);
+                    pending_group_herestrings.retain(|(_, hs_depth, can_pipe)| {
+                        !(*hs_depth >= group_depth && (*can_pipe || *hs_depth == group_depth))
+                    });
                 }
+                collect_seg_herestrings(
+                    seg,
+                    group_depth,
+                    is_single_pipe,
+                    false,
+                    &mut pending_piped_heredocs,
+                    &mut pending_group_herestrings,
+                    &mut embedded,
+                );
                 for hd in &mut pending_heredocs {
                     if !hd.owner_finished {
                         if seg.is_some_and(segment_invokes_shell)
@@ -3238,6 +3354,15 @@ fn split_shell_segments_into_inner(
         seg,
         group_depth,
         &mut pending_piped_heredocs,
+        &mut embedded,
+    );
+    collect_seg_herestrings(
+        seg,
+        group_depth,
+        false,
+        false,
+        &mut pending_piped_heredocs,
+        &mut pending_group_herestrings,
         &mut embedded,
     );
     if in_single || in_ansi_single || in_double {

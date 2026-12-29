@@ -168,13 +168,18 @@ impl PathBoundaryRules {
 pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
+    let mut has_root = false;
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => {
+                has_root = true;
+                out.push(comp);
+            }
             Component::ParentDir => {
                 if matches!(out.components().next_back(), Some(Component::Normal(_))) {
                     out.pop();
-                } else {
+                } else if !has_root {
                     out.push(comp);
                 }
             }
@@ -911,6 +916,21 @@ mod tests {
         assert!(path_matches_rule("secrets/key.pem", "secrets/**"));
         assert!(!path_matches_rule("secrets_public", "secrets/**"));
         assert!(!path_matches_rule("nested/secrets", "secrets/**"));
+
+        // `lexical_normalize` drops `..` immediately after root (`/.. == /`) while preserving
+        // leading `..` on relative paths.
+        assert_eq!(
+            lexical_normalize(Path::new("/../tmp/ws/config/secret_link")),
+            PathBuf::from("/tmp/ws/config/secret_link")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("/a/../../tmp/ws/config/secret_link")),
+            PathBuf::from("/tmp/ws/config/secret_link")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("../rel/a/../b")),
+            PathBuf::from("../rel/b")
+        );
         assert!(path_matches_rule("nested/secrets", "**/secrets/**"));
         assert!(path_matches_rule("nested/secrets/k", "**/secrets/**"));
         assert!(path_matches_rule("tests", "tests/**"));

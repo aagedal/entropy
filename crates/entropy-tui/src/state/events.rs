@@ -1091,7 +1091,7 @@ impl AppState {
                 self.mcp_statuses = timed_out_statuses.unwrap_or_else(|| mgr.live_statuses());
                 let connected = self.mcp_statuses.iter().filter(|s| s.connected).count();
                 let tool_count = mgr.tool_count();
-                let prompt_count = mgr.prompts().len();
+                let prompt_count = mgr.prompt_count();
                 self.mcp_manager = Some(mgr);
                 self.mcp_pending = None;
                 self.slash_suggest_cache.borrow_mut().valid = false;
@@ -1327,7 +1327,21 @@ impl AppState {
                         }
                         return;
                     }
-                } else if seq != self.connect_seq {
+                } else if seq != self.broadcast_connect_seq.unwrap_or(self.connect_seq) {
+                    return;
+                }
+                if is_broadcast && self.thread_connect_seq.contains_key(&self.chat.id) {
+                    // The foreground thread already issued its own thread-scoped connect; only
+                    // propagate this startup/workspace broadcast to parked threads still waiting
+                    // for initial discovery.
+                    for (bg_id, bg) in self.background_threads.iter_mut() {
+                        if bg.connection.connecting
+                            && !self.thread_connect_seq.contains_key(bg_id)
+                        {
+                            bg.connection = conn.clone();
+                            bg.usage_size = conn.context_window;
+                        }
+                    }
                     return;
                 }
                 // Invalidate any in-flight `/v1/models` refresh or cache warm started against a prior endpoint.
@@ -1376,8 +1390,10 @@ impl AppState {
                 // still awaiting initial startup discovery; thread-initiated reconnects stay scoped
                 // to their originating thread.
                 if is_broadcast {
-                    for bg in self.background_threads.values_mut() {
-                        if bg.connection.connecting {
+                    for (bg_id, bg) in self.background_threads.iter_mut() {
+                        if bg.connection.connecting
+                            && !self.thread_connect_seq.contains_key(bg_id)
+                        {
                             bg.connection = conn.clone();
                             bg.usage_size = conn.context_window;
                         }
@@ -1639,6 +1655,8 @@ impl AppState {
                 match result {
                     Ok(handoff) => {
                         self.clear_chat_runtime_state(&source_chat_id);
+                        self.thread_connect_seq.remove(&source_chat_id);
+                        self.thread_models_seq.remove(&source_chat_id);
                         self.chat = handoff.chat;
                         self.sync_active_thread_registration();
                         self.reset_transient_session_state(true, true);
@@ -2427,6 +2445,37 @@ impl AppState {
     ) -> bool {
         if text.trim().is_empty() && images.is_empty() {
             return false;
+        }
+        // External CLI harness drivers (Claude Code / Codex / ACP) do not chain in-turn
+        // `follow_up_rx` messages; queue them in `self.queued_prompt` instead so `flush_queued_work`
+        // automatically launches the follow-up turn as soon as the current turn completes.
+        if self.connection.is_external_harness() {
+            if !self.busy {
+                return false;
+            }
+            if let Some(existing) = self.queued_prompt.as_mut() {
+                if !text.trim().is_empty() {
+                    if !existing.text.trim().is_empty() {
+                        existing.text.push('\n');
+                    }
+                    existing.text.push_str(text);
+                }
+                existing.images.extend(images.iter().cloned());
+            } else {
+                self.queued_prompt = Some(super::QueuedPrompt {
+                    text: text.to_string(),
+                    images: images.to_vec(),
+                });
+            }
+            let preview = if text.trim().is_empty() {
+                format!("[{} image(s)]", images.len())
+            } else if images.is_empty() {
+                truncate_inline(text, 64)
+            } else {
+                format!("{} (+{} image(s))", truncate_inline(text, 50), images.len())
+            };
+            self.set_info_toast(format!("Follow-up queued (after turn): {preview}"));
+            return true;
         }
         let msg = entropy::build_user_message(text, images, None);
         if self.sessions.follow_up(&self.chat.id, msg) {

@@ -2185,3 +2185,184 @@ fn linux_landlock_carves_home_located_under_system_prefix() {
         policy.read_only_paths
     );
 }
+
+#[test]
+fn sandbox_hardens_bwrap_ancestors_symlink_dirs_protected_links_and_build_vendor_rules() {
+    let base = std::env::temp_dir().join(format!(
+        "entropy-sandbox-hardening-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let ws = base.join("go/src/repo");
+    let extra_go = base.join("go");
+    let tmp = base.join("tmp");
+    std::fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+    std::fs::create_dir_all(ws.join("a_releases/v1")).unwrap();
+    std::fs::create_dir_all(ws.join("links")).unwrap();
+    std::fs::create_dir_all(ws.join("build")).unwrap();
+    std::fs::create_dir_all(ws.join("vendor")).unwrap();
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    std::fs::write(ws.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
+    std::fs::write(ws.join(".github/ISSUE_TEMPLATE.md"), "template\n").unwrap();
+    std::fs::write(ws.join("a_releases/v1/secret.txt"), "SECRET=1\n").unwrap();
+    std::fs::write(ws.join("a_releases/v1/config.toml"), "k = 1\n").unwrap();
+    std::fs::write(ws.join("real_protected.txt"), "protected\n").unwrap();
+    std::fs::write(ws.join("build/.env"), "BUILD_SECRET=1\n").unwrap();
+    std::fs::write(ws.join("vendor/.env"), "VENDOR_SECRET=1\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(ws.join("a_releases/v1"), ws.join("current")).unwrap();
+        std::os::unix::fs::symlink(ws.join("real_protected.txt"), ws.join("links/prot_link"))
+            .unwrap();
+    }
+
+    let ws_canon = super::paths::resolve_best_effort(&ws);
+    let rules = crate::path_rules::PathBoundaryRules {
+        hidden_paths: vec!["current/secret.txt".into(), "**/.env".into()],
+        write_protected_paths: vec![
+            ".github/workflows/".into(),
+            "current/config.toml".into(),
+            "links/prot_link".into(),
+        ],
+    };
+
+    // 1. Bubblewrap args: skip overlapping `extra_writable`, carve `.github` ancestor `--ro-bind`
+    // with writable sibling `.github/ISSUE_TEMPLATE.md`, carve `links/` for symlink protection,
+    // mask `build/.env`, `vendor/.env`, and canonical `releases/v1/.env`.
+    let bwrap_args = super::linux::build_linux_bwrap_args_checked(
+        &ws,
+        None,
+        Some(&tmp),
+        "/bin/sh",
+        "true",
+        false,
+        std::slice::from_ref(&extra_go),
+        &[],
+        None,
+        &rules,
+    )
+    .expect("bwrap args");
+    let extra_go_s = super::paths::resolve_best_effort(&extra_go)
+        .display()
+        .to_string();
+    assert!(
+        !bwrap_args
+            .windows(3)
+            .any(|w| w[0] == "--bind" && w[1] == extra_go_s),
+        "bwrap must skip extra_writable overlapping workspace when path_rules are active: {bwrap_args:?}"
+    );
+    let gh_dir_s = ws_canon.join(".github").display().to_string();
+    let gh_sibling_s = ws_canon
+        .join(".github/ISSUE_TEMPLATE.md")
+        .display()
+        .to_string();
+    let build_env_s = ws_canon.join("build/.env").display().to_string();
+    let vendor_env_s = ws_canon.join("vendor/.env").display().to_string();
+    assert!(
+        bwrap_args
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == gh_dir_s),
+        "bwrap must mount strict ancestor `.github` read-only to prevent rename(2) bypass: {bwrap_args:?}"
+    );
+    assert!(
+        bwrap_args
+            .windows(3)
+            .any(|w| w[0] == "--bind" && w[1] == gh_sibling_s),
+        "bwrap must re-bind non-protected sibling `.github/ISSUE_TEMPLATE.md` writable: {bwrap_args:?}"
+    );
+    assert!(
+        bwrap_args
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == build_env_s),
+        "bwrap must mask build/.env under **/.env: {bwrap_args:?}"
+    );
+    assert!(
+        bwrap_args
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == vendor_env_s),
+        "bwrap must mask vendor/.env under **/.env: {bwrap_args:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        let rel_secret_s = ws_canon.join("a_releases/v1/secret.txt").display().to_string();
+        let rel_cfg_s = ws_canon
+            .join("a_releases/v1/config.toml")
+            .display()
+            .to_string();
+        let links_dir_s = ws_canon.join("links").display().to_string();
+        assert!(
+            bwrap_args
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == rel_secret_s),
+            "bwrap must mask canonical target of symlinked dir rule `current/secret.txt`: {bwrap_args:?}"
+        );
+        assert!(
+            bwrap_args
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == rel_cfg_s),
+            "bwrap must protect canonical target of symlinked dir rule `current/config.toml`: {bwrap_args:?}"
+        );
+        assert!(
+            bwrap_args
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == links_dir_s),
+            "bwrap must carve parent dir `links` read-only so symlink `links/prot_link` cannot be unlinked: {bwrap_args:?}"
+        );
+
+        // 2. Landlock: `links` must be carved (FS_READ_DIR only, NOT read_write_paths) and
+        // `a_releases/v1/config.toml` must be read-only.
+        let ll = super::linux::build_linux_landlock_policy_with_rules(
+            &ws,
+            None,
+            &tmp,
+            false,
+            std::slice::from_ref(&extra_go),
+            &rules,
+        );
+        assert!(
+            !ll.read_write_paths.contains(&ws_canon.join("links")),
+            "Landlock must not grant read_write_paths to `links` holding protected symlink: {:?}",
+            ll.read_write_paths
+        );
+        assert!(
+            ll.read_only_paths
+                .contains(&ws_canon.join("a_releases/v1/config.toml")),
+            "Landlock must protect canonical `a_releases/v1/config.toml`: {:?}",
+            ll.read_only_paths
+        );
+
+        // 3. macOS Seatbelt: must deny canonical `a_releases/v1/secret.txt`, `a_releases/v1/config.toml`,
+        // and emit `**/.env` denies under `$TMPDIR` (`extra_rule_roots`).
+        let sbpl = super::macos::build_macos_seatbelt_profile_inner(
+            &ws,
+            None,
+            &tmp,
+            false,
+            &[],
+            &[],
+            &rules,
+        )
+        .expect("seatbelt profile");
+        assert!(
+            sbpl.contains(&rel_secret_s),
+            "Seatbelt must deny canonical target `a_releases/v1/secret.txt` of symlinked dir rule: {sbpl}"
+        );
+        assert!(
+            sbpl.contains(&rel_cfg_s),
+            "Seatbelt must protect canonical target `a_releases/v1/config.toml` of symlinked dir rule: {sbpl}"
+        );
+        assert!(
+            sbpl.contains("/[tT][mM][pP]/(.*/)?\\.[eE][nN][vV]$"),
+            "Seatbelt must emit `**/.env` denies under extra_rule_roots ($TMPDIR): {sbpl}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -140,6 +140,7 @@ pub enum ReasoningSummary {
     Auto,
     Concise,
     Detailed,
+    #[serde(alias = "off")]
     None,
 }
 

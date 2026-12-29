@@ -1450,8 +1450,25 @@ async fn execute_json_completion_with_retry(
         let read_res: Result<Vec<u8>, (anyhow::Error, bool)> = async {
             let mut buf = Vec::new();
             let mut stream = response.bytes_stream();
+            let mut last_progress_at = Instant::now();
             loop {
-                let next = match with_optional_timeout(opts.idle_timeout, stream.next()).await {
+                let wait_budget = if opts.idle_timeout.is_zero() {
+                    Duration::ZERO
+                } else {
+                    match opts.idle_timeout.checked_sub(last_progress_at.elapsed()) {
+                        Some(rem) if !rem.is_zero() => rem,
+                        _ => {
+                            return Err((
+                                anyhow::anyhow!(
+                                    "timed out reading completion response after {}s ({STREAM_TIMEOUT_HINT})",
+                                    opts.idle_timeout.as_secs().max(1)
+                                ),
+                                true,
+                            ));
+                        }
+                    }
+                };
+                let next = match with_optional_timeout(wait_budget, stream.next()).await {
                     Ok(item) => item,
                     Err(_) => {
                         return Err((
@@ -1479,6 +1496,9 @@ async fn execute_json_completion_with_retry(
                         false,
                     ));
                 }
+                if bytes.iter().any(|b| !b.is_ascii_whitespace()) {
+                    last_progress_at = Instant::now();
+                }
                 buf.extend_from_slice(&bytes);
             }
             Ok(buf)
@@ -1499,8 +1519,19 @@ async fn execute_json_completion_with_retry(
             Err((err, false)) => return Err(err),
         };
 
-        let payload: Value =
-            serde_json::from_slice(&raw_bytes).context("invalid JSON response from model")?;
+        let payload: Value = match serde_json::from_slice(&raw_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                if (raw_bytes.is_empty() || e.is_eof())
+                    && let Some(retry_num) =
+                        consume_retry_budget(&mut remaining_retries, opts.max_retries)
+                {
+                    tokio::time::sleep(retry_backoff(opts.base_backoff, retry_num)).await;
+                    continue;
+                }
+                return Err(anyhow::Error::new(e).context("invalid JSON response from model"));
+            }
+        };
         if let Some(err) = extract_json_error(&payload) {
             let msg = format_structured_json_error(err);
             let full_text = err.to_string();

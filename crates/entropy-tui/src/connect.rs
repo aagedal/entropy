@@ -959,6 +959,14 @@ impl Connection {
 
 /// Resolves a [`ConnectionSpec`] asynchronously (external harness probe, explicit URL/provider/profile, or fast local probe).
 pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
+    resolve_connection_spec_with_tools(spec).await.0
+}
+
+/// Variant of [`resolve_connection_spec`] that also returns any live external-harness tools
+/// discovered during the startup/provider probe so the caller can populate `ExternalHarnessRuntime`.
+pub async fn resolve_connection_spec_with_tools(
+    spec: ConnectionSpec,
+) -> (Connection, Vec<crate::harness::ExternalToolInfo>) {
     if let Some(ext) = spec.external_harness.clone() {
         let probe =
             crate::harness::probe_external_harness(&ext, spec.workspace_root.as_deref()).await;
@@ -981,7 +989,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
         let source_label = spec
             .label
             .unwrap_or_else(|| ext.kind.protocol_label().to_string());
-        return Connection {
+        let conn = Connection {
             base_url: String::new(),
             api_key: String::new(),
             model,
@@ -1005,7 +1013,12 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
             startup_warning: probe.warning,
             external_harness: Some(Box::new(ext)),
         };
+        return (conn, probe.tools);
     }
+    (resolve_http_connection_spec(spec).await, Vec::new())
+}
+
+async fn resolve_http_connection_spec(spec: ConnectionSpec) -> Connection {
 
     if let Some(raw_url) = spec.url.filter(|s| !s.trim().is_empty()) {
         let base_url = normalize_or_keep_query_endpoint(&raw_url);

@@ -4915,3 +4915,65 @@ fn background_subagent_steer_close_helpers_reject_subsequent_steers_atomically()
         .expect_err("steer during synthesis must fail");
     assert!(err2.contains("no longer accepting steers"), "{err2}");
 }
+
+#[test]
+fn stop_project_cancels_idle_chats_background_subagents_and_prunes_state() {
+    let sessions = SessionManager::new();
+    let (_stop, _steer, _fu) = sessions.begin_turn("chat-idle", "proj-del").unwrap();
+    sessions.set_auto_allow_session_for_chat("chat-idle", true);
+    sessions
+        .swarm_board()
+        .write("chat-idle", "k", "v", "agent")
+        .unwrap();
+    let (_sub_id, _rx, bg_cancel) =
+        sessions
+            .background_subagents()
+            .register("chat-idle", "worker", "read_only");
+    // Parent turn finishes while background sub-agent is still running.
+    sessions.end_turn("chat-idle");
+    assert!(!*bg_cancel.borrow(), "bg subagent stays running after end_turn");
+    assert!(sessions.is_auto_allow_session_for_chat("chat-idle"));
+
+    // Deleting the project must cancel & clean up even idle chats belonging to it.
+    sessions.stop_project("proj-del");
+    assert!(
+        *bg_cancel.borrow(),
+        "stop_project must cancel live background sub-agents on idle chats"
+    );
+    assert!(!sessions.is_auto_allow_session_for_chat("chat-idle"));
+    assert!(sessions.swarm_board().list("chat-idle").is_empty());
+}
+
+#[test]
+fn seen_call_ids_incrementally_deduplicates_and_resets_on_truncation() {
+    let mut seen = super::SeenCallIds::default();
+    let mut msgs = vec![json!({
+        "role": "assistant",
+        "tool_calls": [{ "id": "call_1" }]
+    })];
+    let mut calls = vec![
+        ToolCall {
+            id: "call_1".into(),
+            name: "read".into(),
+            arguments: "{}".into(),
+        },
+        ToolCall {
+            id: "call_2".into(),
+            name: "read".into(),
+            arguments: "{}".into(),
+        },
+    ];
+    seen.ensure_unique(&msgs, &mut calls);
+    assert_ne!(calls[0].id, "call_1", "duplicate id must be rewritten");
+    assert_eq!(calls[1].id, "call_2", "fresh id must be preserved");
+
+    // Truncating `msgs` resets the incremental watermark cleanly.
+    msgs.clear();
+    let mut calls2 = vec![ToolCall {
+        id: "call_1".into(),
+        name: "read".into(),
+        arguments: "{}".into(),
+    }];
+    seen.ensure_unique(&msgs, &mut calls2);
+    assert_eq!(calls2[0].id, "call_1");
+}

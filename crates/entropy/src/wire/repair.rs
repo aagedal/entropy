@@ -1191,7 +1191,12 @@ fn find_markdown_fence_ranges(content: &str) -> Vec<(usize, usize)> {
     let mut offset = 0usize;
     for raw_line in content.split_inclusive('\n') {
         let line_len = raw_line.len();
-        let trimmed = raw_line.trim_start();
+        let leading_spaces = raw_line.bytes().take_while(|&b| b == b' ').count();
+        let trimmed = if leading_spaces <= 3 {
+            &raw_line[leading_spaces..]
+        } else {
+            ""
+        };
         let first_char = trimmed.chars().next();
         if matches!(first_char, Some('`' | '~')) {
             let ch = first_char.unwrap();

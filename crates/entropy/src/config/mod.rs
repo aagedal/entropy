@@ -581,18 +581,55 @@ fn validate_config_warnings(
             "`[oracle].tool_enabled = true` in {source_label} is not yet wired for autonomous sub-agent escalation; use `/oracle` instead."
         ));
     }
+    let is_external_harness_target = |prof: &str| -> bool {
+        cfg.profiles
+            .get(prof)
+            .or_else(|| inherited_profiles.and_then(|g| g.get(prof)))
+            .is_some_and(ProfileConfig::is_external_harness)
+            || crate::models::find_harness_preset(prof).is_some()
+    };
     if let Some(prof) = cfg
         .oracle
         .profile
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && !cfg.profiles.contains_key(prof)
-        && !inherited_profiles.is_some_and(|g| g.contains_key(prof))
-        && find_provider_preset(prof).is_none()
+    {
+        if is_external_harness_target(prof) {
+            warnings.push(format!(
+                "`[oracle].profile = \"{prof}\"` in {source_label} refers to an external CLI harness, which cannot back `/oracle` HTTP calls; use an HTTP model profile instead."
+            ));
+        } else if !cfg.profiles.contains_key(prof)
+            && !inherited_profiles.is_some_and(|g| g.contains_key(prof))
+            && find_provider_preset(prof).is_none()
+        {
+            warnings.push(format!(
+                "`[oracle].profile = \"{prof}\"` in {source_label} does not match any `[profiles.*]` or built-in provider preset."
+            ));
+        }
+    }
+    if let Some(prof) = cfg
+        .subagent
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && is_external_harness_target(prof)
     {
         warnings.push(format!(
-            "`[oracle].profile = \"{prof}\"` in {source_label} does not match any `[profiles.*]` or built-in provider preset."
+            "`[subagent].profile = \"{prof}\"` in {source_label} refers to an external CLI harness, which cannot back native sub-agents; use an HTTP model profile instead."
+        ));
+    }
+    if let Some(prof) = cfg
+        .classifier
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && is_external_harness_target(prof)
+    {
+        warnings.push(format!(
+            "`[classifier].profile = \"{prof}\"` in {source_label} refers to an external CLI harness, which cannot back `[classifier]` HTTP calls; use an HTTP model profile instead."
         ));
     }
     for (srv_name, srv) in &cfg.mcp {

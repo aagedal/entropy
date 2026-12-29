@@ -359,6 +359,33 @@ struct TrackedAcpTool {
     output: String,
 }
 
+const MAX_ACP_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+
+fn append_bounded_acp_output(dst: &mut String, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    dst.push_str(chunk);
+    if dst.len() > MAX_ACP_TOOL_OUTPUT_BYTES {
+        let mut cut = dst.len() - MAX_ACP_TOOL_OUTPUT_BYTES;
+        while cut < dst.len() && !dst.is_char_boundary(cut) {
+            cut += 1;
+        }
+        dst.drain(..cut);
+    }
+}
+
+fn truncate_bounded_acp_output(s: &str) -> String {
+    if s.len() <= MAX_ACP_TOOL_OUTPUT_BYTES {
+        return s.to_string();
+    }
+    let mut end = MAX_ACP_TOOL_OUTPUT_BYTES;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n… (truncated)", &s[..end])
+}
+
 impl AcpClientProcess {
     pub(crate) async fn spawn(
         spec: &ExternalHarnessSpec,
@@ -442,18 +469,18 @@ impl AcpClientProcess {
         }
         let id = self.next_id;
         self.next_id += 1;
-        if let Err(e) = self
-            .send_json(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": params,
-            }))
-            .await
-        {
-            self.tainted = true;
-            return Err(e);
-        }
+        // Mark tainted before writing/awaiting so dropping this future mid-flight (e.g. via
+        // `tokio::select!`) leaves the process tainted for pool eviction; cleared once the
+        // matching response arrives and the stream is synchronized again.
+        let prev_tainted = self.tainted;
+        self.tainted = true;
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .await?;
 
         let deadline = tokio::time::Instant::now() + HARNESS_RPC_TIMEOUT;
         loop {
@@ -519,6 +546,7 @@ impl AcpClientProcess {
                 continue;
             }
             if val.get("id").and_then(Value::as_u64) == Some(id) {
+                self.tainted = prev_tainted;
                 if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
                     let msg = err["message"].as_str().unwrap_or("ACP error");
                     bail!("ACP `{method}` failed: {msg}");
@@ -748,6 +776,8 @@ impl AcpClientProcess {
         let mut streaming_thought = String::new();
         let mut tracked_tools: HashMap<String, TrackedAcpTool> = HashMap::new();
         let mut tool_calls_count: usize = 0;
+        let mut pending_steer_ids: std::collections::HashSet<u64> =
+            std::collections::HashSet::new();
         let mut cancel_sent = false;
         let mut cancel_deadline: Option<tokio::time::Instant> = None;
         let mut usage_used: u64 = 0;
@@ -781,8 +811,14 @@ impl AcpClientProcess {
                 Some(steer_msg) = steer_rx.recv() => {
                     let steer_text = super::extract_prompt_text_from_message(&steer_msg);
                     if !steer_text.trim().is_empty() {
+                        chat.messages.push(steer_msg.clone());
+                        sink.emit(HarnessEvent::Message {
+                            chat: chat.id.clone(),
+                            message: steer_msg,
+                        });
                         let steer_id = self.next_id;
                         self.next_id += 1;
+                        pending_steer_ids.insert(steer_id);
                         let _ = self.send_json(&json!({
                             "jsonrpc": "2.0",
                             "id": steer_id,
@@ -814,19 +850,40 @@ impl AcpClientProcess {
                 continue;
             };
 
-            // 1. Response to our `session/prompt` request -> turn finished.
+            // 1. Response to our `session/prompt` request -> turn finished (or steer response).
             // Check `method.is_none()` first so a server-initiated reverse request sharing
             // `prompt_id` in its own ID namespace cannot prematurely end the turn.
             if msg.get("method").is_none()
-                && msg.get("id").and_then(Value::as_u64) == Some(prompt_id)
+                && let Some(resp_id) = msg.get("id").and_then(Value::as_u64)
             {
-                if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
-                    let emsg = err["message"].as_str().unwrap_or("ACP prompt error");
-                    if !cancel_sent {
-                        bail!("ACP prompt failed: {emsg}");
+                if pending_steer_ids.remove(&resp_id) {
+                    if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
+                        let emsg = err["message"]
+                            .as_str()
+                            .unwrap_or("mid-turn steer rejected");
+                        sink.emit(HarnessEvent::Notice {
+                            chat: chat.id.clone(),
+                            text: format!(
+                                "External ACP harness rejected mid-turn steer: {emsg}"
+                            ),
+                        });
                     }
+                    continue;
                 }
-                break;
+                if resp_id == prompt_id {
+                    // Any unanswered steer RPC leaves an unread reply on stdout; taint the
+                    // warm process so the pool evicts it instead of desynchronizing next turn.
+                    if !pending_steer_ids.is_empty() {
+                        self.tainted = true;
+                    }
+                    if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
+                        let emsg = err["message"].as_str().unwrap_or("ACP prompt error");
+                        if !cancel_sent {
+                            bail!("ACP prompt failed: {emsg}");
+                        }
+                    }
+                    break;
+                }
             }
 
             // 2. Reverse request from the ACP agent (e.g. `session/request_permission`).
@@ -925,7 +982,7 @@ impl AcpClientProcess {
                             output: String::new(),
                         };
                         if let Some(chunk) = extract_acp_tool_content(update) {
-                            entry.output.push_str(&chunk);
+                            append_bounded_acp_output(&mut entry.output, &chunk);
                             sink.emit(HarnessEvent::ToolOutput {
                                 chat: chat.id.clone(),
                                 call: call_id.clone(),
@@ -940,7 +997,7 @@ impl AcpClientProcess {
                             let body = if entry.output.trim().is_empty() {
                                 format!("({})", update["status"].as_str().unwrap_or("completed"))
                             } else {
-                                entry.output.clone()
+                                truncate_bounded_acp_output(&entry.output)
                             };
                             emit_tool_result(sink, chat, &call_id, &entry.name, body);
                         }
@@ -965,36 +1022,51 @@ impl AcpClientProcess {
                                 output: String::new(),
                             }
                         });
-                        if let Some(chunk) = extract_acp_tool_content(update)
-                            && !chunk.is_empty()
-                        {
-                            entry.output.push_str(&chunk);
-                            sink.emit(HarnessEvent::ToolOutput {
-                                chat: chat.id.clone(),
-                                call: call_id.clone(),
-                                chunk,
-                            });
-                        }
-                        if let Some(raw_out) = update.get("rawOutput").and_then(Value::as_str)
-                            && entry.output.is_empty()
-                            && !raw_out.is_empty()
-                        {
-                            entry.output.push_str(raw_out);
-                        }
-                        if !entry.completed
-                            && matches!(
-                                update["status"].as_str(),
-                                Some("completed" | "failed" | "cancelled")
-                            )
-                        {
-                            entry.completed = true;
-                            let status = update["status"].as_str().unwrap_or("completed");
-                            let body = if entry.output.trim().is_empty() {
-                                format!("({status})")
-                            } else {
-                                entry.output.clone()
-                            };
-                            emit_tool_result(sink, chat, &call_id, &entry.name, body);
+                        let is_terminal = matches!(
+                            update["status"].as_str(),
+                            Some("completed" | "failed" | "cancelled")
+                        );
+                        let content_chunk = extract_acp_tool_content(update)
+                            .filter(|s| !s.is_empty());
+                        let raw_out = update
+                            .get("rawOutput")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        if is_terminal {
+                            // Terminal `tool_call_update` payloads typically carry the complete
+                            // final tool result; replace accumulated chunks rather than appending
+                            // (falling back to streamed chunks only when no terminal content was
+                            // provided).
+                            if !entry.completed {
+                                entry.completed = true;
+                                let status = update["status"].as_str().unwrap_or("completed");
+                                let final_text = content_chunk
+                                    .as_deref()
+                                    .or(raw_out)
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(truncate_bounded_acp_output)
+                                    .unwrap_or_else(|| {
+                                        if entry.output.trim().is_empty() {
+                                            format!("({status})")
+                                        } else {
+                                            truncate_bounded_acp_output(&entry.output)
+                                        }
+                                    });
+                                emit_tool_result(sink, chat, &call_id, &entry.name, final_text);
+                            }
+                        } else {
+                            if let Some(chunk) = content_chunk {
+                                append_bounded_acp_output(&mut entry.output, &chunk);
+                                sink.emit(HarnessEvent::ToolOutput {
+                                    chat: chat.id.clone(),
+                                    call: call_id.clone(),
+                                    chunk,
+                                });
+                            } else if let Some(raw_s) = raw_out
+                                && entry.output.is_empty()
+                            {
+                                append_bounded_acp_output(&mut entry.output, raw_s);
+                            }
                         }
                     }
                     "plan" => {

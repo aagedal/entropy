@@ -2683,6 +2683,8 @@ impl AppState {
                     Ok(()) => {
                         let old_id = self.chat.id.clone();
                         self.clear_chat_runtime_state(&old_id);
+                        self.thread_connect_seq.remove(&old_id);
+                        self.thread_models_seq.remove(&old_id);
                         self.chat = forked;
                         self.sync_active_thread_registration();
                         self.reset_transient_session_state(true, true);
@@ -3754,13 +3756,13 @@ impl AppState {
                 // Check connected MCP prompts (`/<server>:<prompt> [args]`) before skills.
                 if let Some((srv_raw, prompt_raw)) = other.split_once(':')
                     && let Some((server, name)) = self.mcp_manager.as_ref().and_then(|mcp| {
-                        mcp.prompts()
-                            .iter()
+                        mcp.live_prompts()
+                            .into_iter()
                             .find(|p| {
                                 p.server.eq_ignore_ascii_case(srv_raw)
                                     && p.name.eq_ignore_ascii_case(prompt_raw)
                             })
-                            .map(|p| (p.server.clone(), p.name.clone()))
+                            .map(|p| (p.server, p.name))
                     })
                 {
                     let allowed_mcp = if self.minimal_context {

@@ -1107,8 +1107,158 @@ fn reconstruct_env_split_string(leading: &[String], payload: &str, trailing: &[S
 pub(super) fn is_shell_binary_base(base: &str) -> bool {
     matches!(
         base,
-        "sh" | "bash" | "rbash" | "zsh" | "dash" | "fish" | "ksh" | "mksh" | "ash" | "csh" | "tcsh"
+        "sh" | "bash"
+            | "rbash"
+            | "zsh"
+            | "dash"
+            | "fish"
+            | "ksh"
+            | "mksh"
+            | "ash"
+            | "csh"
+            | "tcsh"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
     )
+}
+
+/// Extracts embedded command payloads from Windows `cmd` / `cmd.exe` (`/c`, `/k`).
+fn extract_cmd_commands(tokens: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        let lower = tok.to_ascii_lowercase();
+        if lower == "/c" || lower == "/k" {
+            if i + 1 < tokens.len() {
+                let payload = tokens[i + 1..].join(" ");
+                if !payload.trim().is_empty() {
+                    out.push(payload);
+                }
+            }
+            break;
+        }
+        if lower.starts_with("/c") || lower.starts_with("/k") {
+            let mut rest = tok[2..].to_string();
+            if i + 1 < tokens.len() {
+                if !rest.is_empty() {
+                    rest.push(' ');
+                }
+                rest.push_str(&tokens[i + 1..].join(" "));
+            }
+            if !rest.trim().is_empty() {
+                out.push(rest);
+            }
+            break;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Decodes a PowerShell `-EncodedCommand` base64 UTF-16LE payload into a UTF-8 string.
+fn decode_powershell_encoded_command(encoded: &str) -> Option<String> {
+    use base64::Engine as _;
+    let cleaned: String = encoded.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(cleaned)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let units: Vec<u16> = pairs
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+/// Extracts embedded command payloads from `powershell` / `pwsh` (`-c`, `-command`, `-encodedcommand`).
+fn extract_powershell_commands(tokens: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        let Some(flag_raw) = tok.strip_prefix('-').or_else(|| tok.strip_prefix('/')) else {
+            break;
+        };
+        let flag = flag_raw.to_ascii_lowercase();
+        if flag.is_empty() || flag == "-" {
+            break;
+        }
+        // `-File` / `-f` executes a script file rather than an inline command string.
+        if flag == "f" || "file".starts_with(flag.as_str()) {
+            break;
+        }
+        // `-Command` accepts unambiguous prefixes (`-c`, `-co`, ..., `-command`) and `-Command:...`.
+        if let Some((name, val)) = flag.split_once(':') {
+            if "command".starts_with(name) && !name.is_empty() {
+                let mut rest = tok[1 + name.len() + 1..].to_string();
+                if i + 1 < tokens.len() {
+                    if !rest.is_empty() {
+                        rest.push(' ');
+                    }
+                    rest.push_str(&tokens[i + 1..].join(" "));
+                }
+                if !rest.trim().is_empty() {
+                    out.push(rest);
+                }
+                break;
+            }
+            if (name == "ec" || ("encodedcommand".starts_with(name) && !name.is_empty()))
+                && !val.is_empty()
+            {
+                if let Some(decoded) = decode_powershell_encoded_command(&tok[1 + name.len() + 1..])
+                    && !decoded.trim().is_empty()
+                {
+                    out.push(decoded);
+                }
+                break;
+            }
+            i += 1;
+            continue;
+        }
+        if "command".starts_with(flag.as_str()) {
+            if i + 1 < tokens.len() {
+                let payload = tokens[i + 1..].join(" ");
+                if !payload.trim().is_empty() {
+                    out.push(payload);
+                }
+            }
+            break;
+        }
+        if flag == "ec" || (flag.starts_with('e') && "encodedcommand".starts_with(flag.as_str())) {
+            if let Some(encoded) = tokens.get(i + 1)
+                && let Some(decoded) = decode_powershell_encoded_command(encoded)
+                && !decoded.trim().is_empty()
+            {
+                out.push(decoded);
+            }
+            break;
+        }
+        let takes_value = matches!(
+            flag.as_str(),
+            "ep" | "executionpolicy"
+                | "inputformat"
+                | "if"
+                | "outputformat"
+                | "of"
+                | "windowstyle"
+                | "w"
+                | "workingdirectory"
+                | "wd"
+                | "configurationname"
+                | "config"
+                | "custompipename"
+                | "settingsfile"
+                | "version"
+                | "v"
+        );
+        i += if takes_value { 2 } else { 1 };
+    }
+    out
 }
 
 pub(super) fn extract_embedded_shell_commands(tokens: &[String], herestrings: &[String]) -> Vec<String> {
@@ -1279,6 +1429,16 @@ pub(super) fn extract_embedded_shell_commands(tokens: &[String], herestrings: &[
         }
         if start < tokens.len() {
             out.push(tokens[start..].join(" "));
+        }
+    } else if first_base == "cmd" {
+        out.extend(extract_cmd_commands(tokens));
+        for hs in herestrings {
+            out.push(hs.clone());
+        }
+    } else if matches!(first_base.as_str(), "powershell" | "pwsh") {
+        out.extend(extract_powershell_commands(tokens));
+        for hs in herestrings {
+            out.push(hs.clone());
         }
     } else if is_shell_binary_base(first_base.as_str()) {
         for embedded in extract_shell_c_commands(tokens) {
