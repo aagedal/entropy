@@ -407,8 +407,12 @@ pub fn lookup_custom_pricing(
 ///
 /// Accepted formats:
 /// - `""`, `"clear"`, `"none"`, `"off"`, `"reset"`, `"unset"` → `Ok(None)` (remove custom rate)
-/// - `"0.08"` or `"$0.08"` → flat `$0.08` per 1M input & output tokens
-/// - `"0.05 / 0.20"`, `"0.05 0.20"`, `"$0.05, $0.20"` → `$0.05` input, `$0.20` output per 1M
+/// - `"0.08"`, `"0,08"` or `"$0.08"` → flat `$0.08` per 1M input & output tokens
+/// - `"0.05 / 0.20"`, `"0.05 0.20"`, `"$0.05, $0.20"`, `"0,05 / 0,20"` → `$0.05` input, `$0.20` output per 1M
+///
+/// Both `.` and `,` are accepted as the decimal mark (rates are capped well below any need for
+/// thousands separators). A `,` acts as the input/output separator only when followed by
+/// whitespace (`"0,05, 0,20"`) or when the token already uses `.` decimals (`"0.05,0.20"`).
 pub fn parse_custom_pricing_input(raw: &str) -> Result<Option<CustomModelPricing>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -419,16 +423,40 @@ pub fn parse_custom_pricing_input(raw: &str) -> Result<Option<CustomModelPricing
     {
         return Ok(None);
     }
-    let parts: Vec<&str> = trimmed
-        .split(|c: char| c.is_whitespace() || c == '/' || c == ',')
-        .map(|s| s.trim().trim_start_matches('$'))
+    let usage_err = || -> String {
+        "Enter `<flat>` or `<input> <output>` in USD per 1M tokens (e.g. `0.05` or `0.05 / 0.20`), or empty to clear."
+            .into()
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for token in trimmed.split(|c: char| c.is_whitespace() || c == '/' || c == ';') {
+        // A trailing comma (`"$0.05, $0.20"`) separates rates rather than marking a decimal.
+        let token = token.trim().trim_end_matches(',');
+        if token.is_empty() {
+            continue;
+        }
+        let commas = token.matches(',').count();
+        let has_dot = token.contains('.');
+        if commas == 0 {
+            parts.push(token.to_string());
+        } else if commas == 1 && !has_dot {
+            // Decimal comma: `0,05` → `0.05`.
+            parts.push(token.replace(',', "."));
+        } else if has_dot {
+            // `.` already marks decimals, so commas separate rates: `0.05,0.20`.
+            parts.extend(token.split(',').filter(|p| !p.is_empty()).map(str::to_string));
+        } else {
+            return Err(format!(
+                "Ambiguous rate `{token}`: separate input and output with ` / ` (e.g. `0,05 / 0,20`)."
+            ));
+        }
+    }
+    let parts: Vec<&str> = parts
+        .iter()
+        .map(|s| s.trim_start_matches('$'))
         .filter(|s| !s.is_empty())
         .collect();
     if parts.is_empty() || parts.len() > 2 {
-        return Err(
-            "Enter `<flat>` or `<input> <output>` in USD per 1M tokens (e.g. `0.05` or `0.05 / 0.20`), or empty to clear."
-                .into(),
-        );
+        return Err(usage_err());
     }
     let parse_rate = |s: &str| -> Result<f64, String> {
         let v: f64 = s
@@ -1104,6 +1132,15 @@ mod tests {
         assert_eq!(pair.output_per_mtok, 0.25);
         assert!(parse_custom_pricing_input("-1.0").is_err());
         assert!(parse_custom_pricing_input("1 2 3").is_err());
+
+        // Decimal commas are accepted alongside decimal points.
+        let comma_flat = parse_custom_pricing_input("0,05").unwrap().unwrap();
+        assert_eq!((comma_flat.input_per_mtok, comma_flat.output_per_mtok), (0.05, 0.05));
+        for input in ["0,05 / 0,25", "0,05 0,25", "$0,05, $0,25", "0.05,0.25", "$0.05, $0.25", "0,05;0,25"] {
+            let p = parse_custom_pricing_input(input).unwrap().unwrap();
+            assert_eq!((p.input_per_mtok, p.output_per_mtok), (0.05, 0.25), "{input}");
+        }
+        assert!(parse_custom_pricing_input("0,05,0,25").is_err());
 
         assert_eq!(csv_escape("simple"), "simple");
         assert_eq!(csv_escape("a,b\"c"), "\"a,b\"\"c\"");
