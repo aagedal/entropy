@@ -1396,6 +1396,36 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
     Ok(reply)
 }
 
+/// Applies endpoint-specific overrides to a non-streaming `complete_text` request body (local
+/// thinking/cache flags vs. stripping `"reasoning_effort": "none"` on third-party cloud gateways).
+pub(crate) fn finalize_text_request_body(
+    wire: WireProtocol,
+    endpoint: &ModelEndpoint,
+    body: &mut Value,
+) {
+    if wire == WireProtocol::OpenAiCompletions {
+        if is_local_url(&endpoint.completions_url) {
+            // Avoid evicting a cached conversation KV slot on one-shot compaction/commit/PR requests.
+            if local_cache_support(&endpoint.completions_url) != LocalCacheSupport::None {
+                body["cache_prompt"] = json!(false);
+            }
+            // Keep local thinking models snappy and prevent thinking tokens from exhausting short
+            // `max_tokens` budgets (e.g. 1024-token compaction summaries, commit/PR drafts, skills).
+            body["reasoning_effort"] = json!("none");
+            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+        } else if let Some(obj) = body.as_object_mut()
+            && obj.get("reasoning_effort").and_then(Value::as_str) == Some("none")
+            && !(is_openai_api_url(&endpoint.completions_url)
+                && supports_openai_none_effort(&endpoint.model))
+        {
+            // Cloud non-reasoning / third-party OpenAI-compatible gateways often reject
+            // `"reasoning_effort": "none"` with HTTP 400.
+            obj.remove("reasoning_effort");
+        }
+    }
+    apply_extra_body_overrides(body, endpoint);
+}
+
 /// Runs a non-streaming, tool-free text completion (used by compaction, commit/PR drafting, skills).
 pub async fn complete_text(
     client: &reqwest::Client,
@@ -1415,17 +1445,7 @@ pub async fn complete_text(
         temperature,
         endpoint.reasoning_effort,
     );
-    if wire == WireProtocol::OpenAiCompletions && is_local_url(&endpoint.completions_url) {
-        // Avoid evicting a cached conversation KV slot on one-shot compaction/commit/PR requests.
-        if local_cache_support(&endpoint.completions_url) != LocalCacheSupport::None {
-            body["cache_prompt"] = json!(false);
-        }
-        // Keep local thinking models snappy and prevent thinking tokens from exhausting short
-        // `max_tokens` budgets (e.g. 1024-token compaction summaries, commit/PR drafts, skills).
-        body["reasoning_effort"] = json!("none");
-        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
-    }
-    apply_extra_body_overrides(&mut body, endpoint);
+    finalize_text_request_body(wire, endpoint, &mut body);
     let opts = StreamOptions::for_endpoint(endpoint);
     let payload = execute_json_completion_with_retry(client, endpoint, wire, &mut body, opts).await?;
     Ok(extract_text_response(wire, &payload))
@@ -2656,6 +2676,7 @@ pub fn build_text_request_with_effort(
                     body["max_completion_tokens"] = json!(max_tokens.saturating_add(1_024));
                     let effort_str = match reasoning_effort {
                         ReasoningEffort::Auto | ReasoningEffort::Off => "low",
+                        ReasoningEffort::XHigh if !supports_openai_xhigh_effort(model) => "high",
                         other => other.config_value(),
                     };
                     body["reasoning_effort"] = json!(effort_str);
@@ -2704,6 +2725,12 @@ pub fn build_text_request_with_effort(
                 false,
                 Some(effective_max),
             );
+            // Stateless single-turn text completions never round-trip encrypted reasoning blocks,
+            // and OpenAI `/v1/responses` rejects `include: ["reasoning.encrypted_content"]` when
+            // `reasoning.effort == "none"`.
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("include");
+            }
             if none_effort {
                 body["reasoning"] = json!({ "effort": "none" });
                 if let Some(t) = temperature {
@@ -2712,6 +2739,7 @@ pub fn build_text_request_with_effort(
             } else if is_reasoning_model {
                 let effort_str = match reasoning_effort {
                     ReasoningEffort::Auto | ReasoningEffort::Off => "low",
+                    ReasoningEffort::XHigh if !supports_openai_xhigh_effort(model) => "high",
                     other => other.config_value(),
                 };
                 body["reasoning"] = json!({ "effort": effort_str });
@@ -2723,19 +2751,25 @@ pub fn build_text_request_with_effort(
         WireProtocol::GoogleGenAi => {
             let msgs = vec![json!({ "role": "user", "content": user_prompt })];
             // `gemini-2.5-pro` / `gemini-3` / `gemini-4` charge thinking tokens against
-            // `maxOutputTokens` and reject `thinkingBudget: 0`, so add headroom on thinking models.
-            let effective_max = if is_gemini_thinking_model(model) && reasoning_effort != ReasoningEffort::Off {
+            // `maxOutputTokens` and reject `thinkingBudget: 0`, so add headroom whenever thinking
+            // remains active (including `Off` on always-thinking Gemini Pro models).
+            let thinking_active = is_gemini_thinking_model(model)
+                && (reasoning_effort != ReasoningEffort::Off
+                    || gemini::is_always_thinking_gemini_model(model));
+            let effective_max = if thinking_active {
                 max_tokens.saturating_add(1_024)
             } else {
                 max_tokens
             };
-            build_gemini_request_with_effort(
+            build_gemini_request_for_model_and_window(
+                model,
                 system_prompt,
                 &msgs,
                 &[],
                 Some(effective_max),
                 temperature,
                 reasoning_effort,
+                None,
             )
         }
     }
