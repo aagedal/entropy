@@ -1363,6 +1363,7 @@ impl AppState {
                     | "side"
                     | "vim"
                     | "thread"
+                    | "automation"
             )
             || self.skills.iter().any(|s| s.name.eq_ignore_ascii_case(&lower))
             || lower.split_once(':').is_some_and(|(srv, name)| {

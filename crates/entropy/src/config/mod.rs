@@ -620,6 +620,18 @@ fn validate_config_warnings(
             "`[subagent].profile = \"{prof}\"` in {source_label} refers to an external CLI harness, which cannot back native sub-agents; use an HTTP model profile instead."
         ));
     }
+    if let Some(prof) = cfg
+        .classifier
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && is_external_harness_target(prof)
+    {
+        warnings.push(format!(
+            "`[classifier].profile = \"{prof}\"` in {source_label} refers to an external CLI harness, which cannot back `[classifier]` HTTP calls; use an HTTP model profile instead."
+        ));
+    }
     for (srv_name, srv) in &cfg.mcp {
         if let Some(oauth) = srv.oauth.as_ref()
             && let Some(flow) = oauth.flow.as_deref().map(str::trim).filter(|s| !s.is_empty())

@@ -5819,6 +5819,9 @@ fn multithread_startup_broadcast_minimal_auto_allow_external_followup_and_endpoi
         "vim",
         "threads",
         "thread",
+        "persistent",
+        "automations",
+        "automation",
         "export",
     ] {
         assert!(
@@ -5828,6 +5831,7 @@ fn multithread_startup_broadcast_minimal_auto_allow_external_followup_and_endpoi
     }
     assert!(state.is_exact_slash_command("/vim"));
     assert!(state.is_exact_slash_command("/thread"));
+    assert!(state.is_exact_slash_command("/automation"));
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

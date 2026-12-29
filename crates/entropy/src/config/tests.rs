@@ -2413,6 +2413,9 @@ profile = "ext"
 
 [oracle]
 profile = "ext"
+
+[classifier]
+profile = "ext"
 "#;
     let cfg: EntropyConfig = toml::from_str(raw).expect("reasoning_summary = \"off\" must parse");
     assert_eq!(cfg.reasoning_summary, Some(ReasoningSummary::None));
@@ -2425,6 +2428,10 @@ profile = "ext"
     assert!(
         cfg.resolve_oracle_endpoint(&parent).is_none(),
         "external-harness [oracle].profile must not fall back to parent HTTP endpoint"
+    );
+    assert!(
+        cfg.resolve_classifier_endpoint(&parent).is_none(),
+        "external-harness [classifier].profile must not fall back to parent HTTP endpoint"
     );
     assert!(
         cfg.resolve_profile_endpoint(Some("ext"), None, None, &parent)
@@ -2445,5 +2452,11 @@ profile = "ext"
             .iter()
             .any(|w| w.contains("[subagent].profile") && w.contains("external CLI harness")),
         "expected subagent external-harness warning: {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("[classifier].profile") && w.contains("external CLI harness")),
+        "expected classifier external-harness warning: {warnings:?}"
     );
 }
