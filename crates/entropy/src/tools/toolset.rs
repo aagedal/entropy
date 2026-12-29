@@ -45,6 +45,7 @@ pub enum ToolId {
     AskUser,
     Memory,
     GitRead,
+    Batch,
     WebFetch,
     WebSearch,
     Lsp,
@@ -54,7 +55,7 @@ pub enum ToolId {
 
 impl ToolId {
     /// Canonical display order for UI overlays and config serialization.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Read,
         Self::Glob,
         Self::Grep,
@@ -69,6 +70,7 @@ impl ToolId {
         Self::AskUser,
         Self::Memory,
         Self::GitRead,
+        Self::Batch,
         Self::WebFetch,
         Self::WebSearch,
         Self::Lsp,
@@ -92,6 +94,7 @@ impl ToolId {
             Self::AskUser => "ask_user",
             Self::Memory => "memory",
             Self::GitRead => "git_read",
+            Self::Batch => "batch",
             Self::WebFetch => "web_fetch",
             Self::WebSearch => "web_search",
             Self::Lsp => "lsp",
@@ -116,6 +119,7 @@ impl ToolId {
             "ask_user" | "ask" => Some(Self::AskUser),
             "memory" | "project_memory" => Some(Self::Memory),
             "git_read" | "git" => Some(Self::GitRead),
+            "batch" | "batch_query" | "codemode" | "code_mode" => Some(Self::Batch),
             "web_fetch" | "webfetch" | "fetch" => Some(Self::WebFetch),
             "web_search" | "websearch" => Some(Self::WebSearch),
             "lsp" => Some(Self::Lsp),
@@ -137,9 +141,13 @@ impl ToolId {
             Self::Subagent | Self::Swarm | Self::Board | Self::Tasks | Self::AskUser | Self::Memory => {
                 ToolCategory::Workflow
             }
-            Self::GitRead | Self::WebFetch | Self::WebSearch | Self::Lsp | Self::Mcp | Self::Custom => {
-                ToolCategory::Optional
-            }
+            Self::GitRead
+            | Self::Batch
+            | Self::WebFetch
+            | Self::WebSearch
+            | Self::Lsp
+            | Self::Mcp
+            | Self::Custom => ToolCategory::Optional,
         }
     }
 
@@ -159,6 +167,7 @@ impl ToolId {
             Self::AskUser => "Interactive multiple-choice clarification prompt",
             Self::Memory => "Read or update durable notes in .entropy/MEMORY.md",
             Self::GitRead => "Read-only Git status, diff, log, show, blame (no shell)",
+            Self::Batch => "Scripted read-only query pipelines (chain glob/grep/read/outline/git)",
             Self::WebFetch => "Fetch bounded HTTP/HTTPS pages as Markdown (network)",
             Self::WebSearch => "Search the web (DuckDuckGo or configured provider)",
             Self::Lsp => "Semantic LSP lookup, diagnostics, and refactors (if active)",
@@ -193,6 +202,7 @@ impl ToolId {
             Self::AskUser => 138,
             Self::Memory => 76,
             Self::GitRead => 98,
+            Self::Batch => 125,
             Self::WebFetch => 82,
             Self::WebSearch => 78,
             Self::Lsp => 170,
@@ -294,6 +304,7 @@ pub struct ToolSet {
     pub ask_user: bool,
     pub memory: bool,
     pub git_read: bool,
+    pub batch: bool,
     pub web_fetch: bool,
     pub web_search: bool,
     pub lsp: bool,
@@ -325,6 +336,7 @@ impl ToolSet {
             ask_user: false,
             memory: false,
             git_read: false,
+            batch: false,
             web_fetch: false,
             web_search: false,
             lsp: false,
@@ -351,6 +363,7 @@ impl ToolSet {
                 ask_user: true,
                 memory: false,
                 git_read: false,
+                batch: false,
                 web_fetch: false,
                 web_search: false,
                 lsp: true,
@@ -372,6 +385,7 @@ impl ToolSet {
                 ask_user: false,
                 memory: false,
                 git_read: false,
+                batch: false,
                 web_fetch: false,
                 web_search: false,
                 lsp: false,
@@ -393,6 +407,7 @@ impl ToolSet {
                 ask_user: false,
                 memory: false,
                 git_read: false,
+                batch: false,
                 web_fetch: false,
                 web_search: false,
                 lsp: false,
@@ -414,6 +429,7 @@ impl ToolSet {
                 ask_user: false,
                 memory: false,
                 git_read: true,
+                batch: false,
                 web_fetch: false,
                 web_search: false,
                 lsp: true,
@@ -436,6 +452,7 @@ impl ToolSet {
                 ask_user: true,
                 memory: true,
                 git_read: true,
+                batch: true,
                 web_fetch: true,
                 web_search: true,
                 lsp: true,
@@ -461,6 +478,7 @@ impl ToolSet {
             ToolId::AskUser => self.ask_user,
             ToolId::Memory => self.memory,
             ToolId::GitRead => self.git_read,
+            ToolId::Batch => self.batch,
             ToolId::WebFetch => self.web_fetch,
             ToolId::WebSearch => self.web_search,
             ToolId::Lsp => self.lsp,
@@ -485,6 +503,7 @@ impl ToolSet {
             ToolId::AskUser => self.ask_user = enabled,
             ToolId::Memory => self.memory = enabled,
             ToolId::GitRead => self.git_read = enabled,
+            ToolId::Batch => self.batch = enabled,
             ToolId::WebFetch => self.web_fetch = enabled,
             ToolId::WebSearch => self.web_search = enabled,
             ToolId::Lsp => self.lsp = enabled,
@@ -515,6 +534,7 @@ impl ToolSet {
             && !self.ask_user
             && !self.memory
             && !self.git_read
+            && !self.batch
             && !self.web_fetch
             && !self.web_search
             && !self.lsp
@@ -538,6 +558,7 @@ impl ToolSet {
             && !self.ask_user
             && !self.memory
             && !self.git_read
+            && !self.batch
             && !self.web_fetch
             && !self.web_search
             && !self.lsp
@@ -587,6 +608,7 @@ impl ToolSet {
             ask_user: self.ask_user && ro.ask_user,
             memory: self.memory && ro.memory,
             git_read: self.git_read && ro.git_read,
+            batch: self.batch && ro.batch,
             web_fetch: self.web_fetch && ro.web_fetch,
             web_search: self.web_search && ro.web_search,
             lsp: self.lsp && ro.lsp,

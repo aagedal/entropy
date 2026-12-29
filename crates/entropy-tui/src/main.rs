@@ -1759,6 +1759,7 @@ pub(crate) fn build_turn_config_with_host(
                 .with_stripped_env(config_secret_env_vars.clone()),
         ));
     }
+    let batch_host_fs = host.host_fs.clone();
     if let Some(host_fs) = host.host_fs {
         workspace = workspace.with_host_fs(host_fs);
     }
@@ -1819,7 +1820,7 @@ pub(crate) fn build_turn_config_with_host(
         (capabilities.subagents && effective_toolset.subagent && !minimal_context).then(|| {
         Arc::new(DefaultSubagentHandler {
             project_name: project_name.to_string(),
-            folders,
+            folders: folders.clone(),
             endpoint: subagent_endpoint,
             observer: subagent_tx.map(|tx| {
                 Arc::new(TuiSubagentObserver { tx }) as Arc<dyn entropy::SubagentObserver>
@@ -1892,6 +1893,32 @@ pub(crate) fn build_turn_config_with_host(
         extra_tools.push(Arc::new(entropy::GitReadProvider::new(
             workspace_root.clone(),
             config.permissions.path_boundary_rules(),
+        )));
+    }
+    if effective_toolset.batch {
+        let mut batch_ws = Workspace::new(&folders, None, false)?
+            .with_path_rules(config.permissions.path_boundary_rules())
+            .with_image_max_dimension(config.effective_image_max_dimension());
+        if let Some(host_fs) = batch_host_fs {
+            batch_ws = batch_ws.with_host_fs(host_fs);
+        }
+        if !discovered_skills.is_empty() {
+            batch_ws = batch_ws
+                .with_allowed_read_files(discovered_skills.iter().map(|s| s.path.clone()));
+        }
+        if let Some(sess) = &sessions {
+            let tracker = match host.chat_id.as_deref() {
+                Some(cid) => sess.file_tracker_for_chat(cid),
+                None => sess.file_tracker(),
+            };
+            batch_ws = batch_ws.with_read_tracker(tracker);
+        }
+        extra_tools.push(Arc::new(entropy::BatchQueryProvider::new(
+            Arc::new(batch_ws),
+            entropy::GitReadProvider::new(
+                workspace_root.clone(),
+                config.permissions.path_boundary_rules(),
+            ),
         )));
     }
     if effective_toolset.memory {

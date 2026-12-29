@@ -194,8 +194,8 @@ pub use wire::{
     visible_stream_prefix, warm_prompt_cache,
 };
 pub use tools::{
-    BackgroundProcessManager, BackgroundProcessSnapshot, BoardEntry, BoardToolProvider,
-    CommandOutput, CommandRunner, CustomToolRegistry, DEFAULT_FOREGROUND_BACKGROUND_SECS,
+    BackgroundProcessManager, BackgroundProcessSnapshot, BatchQueryProvider, BoardEntry,
+    BoardToolProvider, CommandOutput, CommandRunner, CustomToolRegistry, DEFAULT_FOREGROUND_BACKGROUND_SECS,
     DEFAULT_IDLE_BACKGROUND_SECS, DEFAULT_WEB_FETCH_MAX_CHARS, DEFAULT_WEB_SEARCH_MAX_CHARS,
     FileReadTracker, GitReadProvider, HARD_WEB_FETCH_MAX_CHARS, HEADLESS_IDLE_BACKGROUND_SECS,
     HostFileSystem, Kind, LocalShellRunner, MemoryToolProvider, OutputCallback, PathMapper,
