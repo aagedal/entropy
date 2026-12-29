@@ -772,7 +772,12 @@ impl ToolSet {
             } else if let Some(id) = ToolId::parse(part) {
                 out.set(id, true);
             } else if let Some(preset) = ToolPreset::parse(part) {
-                out = Self::from_preset(preset);
+                let preset_set = Self::from_preset(preset);
+                for id in ToolId::ALL {
+                    if preset_set.is_enabled(id) {
+                        out.set(id, true);
+                    }
+                }
             } else {
                 return Err(format!("unknown tool or preset `{part}` in `--tools`"));
             }
@@ -1029,6 +1034,18 @@ mod tests {
 
         let none = ToolSet::parse_cli_spec("none", ToolSet::default()).unwrap();
         assert_eq!(none.enabled_count(), 0);
+
+        // Preset listed after explicit tools unions rather than overwriting earlier items.
+        let unioned = ToolSet::parse_cli_spec("web_search,lean", ToolSet::default()).unwrap();
+        assert!(unioned.web_search && unioned.read && unioned.write && unioned.edit && unioned.bash);
+        let unioned_plus = ToolSet::parse_cli_spec("+web_search,lean", ToolSet::default()).unwrap();
+        assert!(
+            unioned_plus.web_search
+                && unioned_plus.read
+                && unioned_plus.write
+                && unioned_plus.edit
+                && unioned_plus.bash
+        );
 
         assert!(ToolSet::parse_cli_spec("not_a_tool", ToolSet::default()).is_err());
     }

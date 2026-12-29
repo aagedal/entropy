@@ -540,7 +540,7 @@ impl ToolProvider for GitReadProvider {
             let stderr_bytes = err_task.await.unwrap_or_default();
             let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
             let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
-            if !status.success() && !(stdout_truncated && stderr.trim().is_empty()) {
+            if !status.success() && !stdout_truncated {
                 let err_msg = stderr.trim();
                 return format!(
                     "Error: git {} failed: {}",

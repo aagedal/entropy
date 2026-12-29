@@ -185,6 +185,10 @@ impl ToolProvider for BoardToolProvider {
         ReplayPolicy::Unsafe
     }
 
+    fn replay_policy_for_args(&self, name: &str, arguments: &str) -> ReplayPolicy {
+        super::replay_policy_for_args(name, arguments)
+    }
+
     fn run(
         &self,
         _name: &str,
@@ -288,6 +292,18 @@ mod tests {
     async fn board_shares_state_across_providers_in_same_chat() {
         let board = Arc::new(SwarmBoard::new());
         let main_prov = BoardToolProvider::new(Arc::clone(&board), "chat-1", "coordinator");
+        assert_eq!(
+            main_prov.replay_policy_for_args("board", r#"{"op":"list"}"#),
+            ReplayPolicy::Safe
+        );
+        assert_eq!(
+            main_prov.replay_policy_for_args("board", r#"{"op":"read","key":"k"}"#),
+            ReplayPolicy::Safe
+        );
+        assert_eq!(
+            main_prov.replay_policy_for_args("board", r#"{"op":"write","key":"k","value":"v"}"#),
+            ReplayPolicy::Unsafe
+        );
         let worker_prov = BoardToolProvider::new(Arc::clone(&board), "chat-1", "worker-1");
         let other_chat = BoardToolProvider::new(Arc::clone(&board), "chat-2", "coordinator");
         let (_tx, rx) = watch::channel(false);

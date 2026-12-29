@@ -813,9 +813,11 @@ async fn resolve_worktree_subdir(wt_root: &Path, rel_subdir: &Path) -> anyhow::R
     if rel_subdir.as_os_str().is_empty() {
         return Ok(wt_root.to_path_buf());
     }
-    let wt_canon = tokio::fs::canonicalize(wt_root)
-        .await
-        .unwrap_or_else(|_| wt_root.to_path_buf());
+    let wt_canon = strip_windows_verbatim_prefix(
+        tokio::fs::canonicalize(wt_root)
+            .await
+            .unwrap_or_else(|_| wt_root.to_path_buf()),
+    );
     let mut cur = wt_canon.clone();
     for comp in rel_subdir.components() {
         match comp {

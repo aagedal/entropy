@@ -69,8 +69,21 @@ impl SshTarget {
         }
 
         // Split destination from `:port:/remote/path` or `:/remote/path` from the left so
-        // colons inside `remote_path` are preserved intact.
-        let (destination, rest) = if let Some(bracket_end) = trimmed.find(']') {
+        // colons inside `remote_path` are preserved intact. Only enter the bracketed IPv6
+        // branch when the host portion itself starts with `[` (either `[ipv6]:...` or
+        // `user@[ipv6]:...`), so `]` characters inside `remote_path` (e.g. `host:/repo[1]`)
+        // are not misparsed as IPv6 host brackets.
+        let before_first_colon = trimmed.split(':').next().unwrap_or("");
+        let has_bracketed_ipv6_host =
+            trimmed.starts_with('[') || before_first_colon.contains("@[");
+        let (destination, rest) = if has_bracketed_ipv6_host {
+            let bracket_start = trimmed.find('[').unwrap_or(0);
+            let Some(rel_end) = trimmed[bracket_start..].find(']') else {
+                return Err(format!(
+                    "SSH target `{trimmed}` has an unclosed IPv6 `[` bracket (`[user@][ipv6]:/path`)."
+                ));
+            };
+            let bracket_end = bracket_start + rel_end;
             let after_bracket = &trimmed[bracket_end + 1..];
             let Some(rest) = after_bracket.strip_prefix(':') else {
                 return Err(format!(
@@ -192,7 +205,22 @@ impl SshTarget {
             args.push(port.to_string());
         }
         args.push("--".into());
-        args.push(self.destination.clone());
+        // OpenSSH only accepts brackets around IPv6 literals in `ssh://` URIs, not in bare
+        // `[user@]hostname` operands (`dev@[::1]` tries to resolve literal hostname `[::1]`).
+        let cli_destination = if let Some((user, host)) = self.destination.split_once('@')
+            && let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        {
+            format!("{user}@{inner}")
+        } else if let Some(inner) = self
+            .destination
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            inner.to_string()
+        } else {
+            self.destination.clone()
+        };
+        args.push(cli_destination);
         args
     }
 }
@@ -562,6 +590,27 @@ mod tests {
         assert_eq!(t4.destination, "dev@[::1]");
         assert_eq!(t4.port, Some(2222));
         assert_eq!(t4.remote_path, "/srv/repo");
+        // OpenSSH requires unbracketed IPv6 host in `[user@]hostname` operands.
+        assert!(
+            t4.base_ssh_args()
+                .windows(2)
+                .any(|w| w == ["--", "dev@::1"]),
+            "expected unbracketed IPv6 destination in ssh args: {:?}",
+            t4.base_ssh_args()
+        );
+
+        let t5 = SshTarget::parse("[::1]:/srv/repo").unwrap();
+        assert_eq!(t5.destination, "[::1]");
+        assert!(t5.base_ssh_args().windows(2).any(|w| w == ["--", "::1"]));
+
+        // Remote paths containing `]` must not trigger the bracketed IPv6 branch.
+        let t6 = SshTarget::parse("dev@gpu:/srv/repo[1]").unwrap();
+        assert_eq!(t6.destination, "dev@gpu");
+        assert_eq!(t6.remote_path, "/srv/repo[1]");
+
+        let t7 = SshTarget::parse("dev@gpu:/tmp/work[v2]:sub").unwrap();
+        assert_eq!(t7.destination, "dev@gpu");
+        assert_eq!(t7.remote_path, "/tmp/work[v2]:sub");
 
         // Reject option injection, malformed user@host, tilde paths, and shell metacharacters.
         assert!(SshTarget::parse("-oProxyCommand=id:/tmp").is_err());

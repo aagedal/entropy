@@ -620,6 +620,7 @@ fn validate_config_warnings(
                 "`[subagent].profile = \"{prof}\"` in {source_label} refers to an external CLI harness, which cannot back native sub-agents; use an HTTP model profile instead."
             ));
         } else if !cfg.profiles.contains_key(prof)
+            && !inherited_profiles.is_some_and(|g| g.contains_key(prof))
             && crate::models::find_provider_preset(prof).is_none()
         {
             warnings.push(format!(
@@ -639,6 +640,7 @@ fn validate_config_warnings(
                 "`[classifier].profile = \"{prof}\"` in {source_label} refers to an external CLI harness, which cannot back `[classifier]` HTTP calls; use an HTTP model profile instead."
             ));
         } else if !cfg.profiles.contains_key(prof)
+            && !inherited_profiles.is_some_and(|g| g.contains_key(prof))
             && crate::models::find_provider_preset(prof).is_none()
         {
             warnings.push(format!(

@@ -160,6 +160,7 @@ fn parse_structured_patch(text: &str) -> Result<Vec<PatchOp>, String> {
             }
             let mut hunks = Vec::new();
             let mut cur_header: Option<String> = None;
+            let mut cur_old_start: Option<usize> = None;
             let mut cur_lines: Vec<HunkLine> = Vec::new();
             let mut in_hunk = false;
             while i < lines.len() && !is_directive(lines[i]) {
@@ -172,13 +173,20 @@ fn parse_structured_patch(text: &str) -> Result<Vec<PatchOp>, String> {
                     if in_hunk && !cur_lines.is_empty() {
                         hunks.push(PatchHunk {
                             header: cur_header.take(),
-                            old_start: None,
+                            old_start: cur_old_start.take(),
                             lines: std::mem::take(&mut cur_lines),
                         });
                     }
                     in_hunk = true;
-                    let hdr = rest.trim().trim_end_matches("@@").trim();
-                    cur_header = (!hdr.is_empty()).then(|| hdr.to_string());
+                    if let Some((old_start, _, _)) = parse_unified_hunk_header(rest) {
+                        cur_old_start = Some(old_start);
+                        let after = rest.split_once("@@").map(|(_, t)| t.trim()).unwrap_or("");
+                        cur_header = (!after.is_empty()).then(|| after.to_string());
+                    } else {
+                        cur_old_start = None;
+                        let hdr = rest.trim().trim_end_matches("@@").trim();
+                        cur_header = (!hdr.is_empty()).then(|| hdr.to_string());
+                    }
                 } else if let Some(rest) = l.strip_prefix(' ') {
                     in_hunk = true;
                     cur_lines.push(HunkLine::Context(rest.to_string()));
@@ -200,7 +208,7 @@ fn parse_structured_patch(text: &str) -> Result<Vec<PatchOp>, String> {
             if in_hunk && !cur_lines.is_empty() {
                 hunks.push(PatchHunk {
                     header: cur_header,
-                    old_start: None,
+                    old_start: cur_old_start,
                     lines: cur_lines,
                 });
             }
@@ -860,5 +868,48 @@ Binary files a/f.rs and b/f.rs differ
 ";
         let err = parse_patch(hunkless).expect_err("hunkless unified diff update must be rejected");
         assert!(err.to_string().contains("no hunks"), "{err}");
+    }
+
+    #[test]
+    fn structured_patch_parses_unified_hunk_line_numbers_and_trailing_anchor() {
+        // Pure insertion with unified `@@ -2,0 +3,1 @@` must insert after line 2, not at EOF.
+        let ins_patch = "\
+*** Begin Patch
+*** Update File: f.txt
+@@ -2,0 +3,1 @@
++INSERTED
+*** End Patch
+";
+        let ops = parse_patch(ins_patch).unwrap();
+        match &ops[0] {
+            PatchOp::Update { path, hunks, .. } => {
+                assert_eq!(hunks[0].old_start, Some(2));
+                assert_eq!(hunks[0].header, None);
+                let res = apply_hunks_to_text(path, "a\nb\nc\n", hunks).unwrap();
+                assert_eq!(res, "a\nb\nINSERTED\nc\n");
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+
+        // Unified hunk with trailing context anchor preserves both `old_start` and header.
+        let original = "fn a() {\n    let x = 1;\n}\nfn b() {\n    let x = 1;\n}\n";
+        let repl_patch = "\
+*** Begin Patch
+*** Update File: f.rs
+@@ -5,1 +5,1 @@ fn b()
+-    let x = 1;
++    let x = 2;
+*** End Patch
+";
+        let ops2 = parse_patch(repl_patch).unwrap();
+        match &ops2[0] {
+            PatchOp::Update { path, hunks, .. } => {
+                assert_eq!(hunks[0].old_start, Some(5));
+                assert_eq!(hunks[0].header.as_deref(), Some("fn b()"));
+                let res = apply_hunks_to_text(path, original, hunks).unwrap();
+                assert_eq!(res, "fn a() {\n    let x = 1;\n}\nfn b() {\n    let x = 2;\n}\n");
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
     }
 }

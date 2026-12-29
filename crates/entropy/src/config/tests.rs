@@ -2504,3 +2504,35 @@ profile = "ext"
         "expected classifier external-harness warning: {warnings:?}"
     );
 }
+
+#[test]
+fn project_subagent_and_classifier_profiles_inherit_global_profiles_without_warning() {
+    let global_cfg: EntropyConfig = toml::from_str(
+        r#"
+[profiles.fast-local]
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen3-8b"
+"#,
+    )
+    .unwrap();
+    let proj_raw = r#"
+[subagent]
+profile = "fast-local"
+
+[classifier]
+profile = "fast-local"
+"#;
+    let proj_cfg: EntropyConfig = toml::from_str(proj_raw).unwrap();
+    let mut warnings = Vec::new();
+    validate_config_warnings(
+        proj_raw,
+        &proj_cfg,
+        Some(&global_cfg.profiles),
+        ".entropy/config.toml",
+        &mut warnings,
+    );
+    assert!(
+        warnings.is_empty(),
+        "project [subagent]/[classifier] referencing global profile should not warn: {warnings:?}"
+    );
+}
