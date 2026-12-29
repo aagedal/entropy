@@ -201,6 +201,10 @@ pub struct EntropyConfig {
     /// skills are loaded on demand via `/<skill>` slash commands with 0 base prompt tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_load_skills: Option<bool>,
+    /// Opt-in non-blocking post-turn review that stages `.entropy/MEMORY.md` / `SKILL.md`
+    /// suggestions into the pending review queue instead of editing files silently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_review: Option<bool>,
     /// Opt-in deduplicated Git-tree turn checkpoints (`false`/unset by default: uses lightweight
     /// per-file checkpoints capped at 4 MiB per touched file so large monorepos or unignored
     /// binaries never stall turn start/end).
@@ -318,6 +322,7 @@ impl std::fmt::Debug for EntropyConfig {
             image_auto_resize,
             image_max_dimension,
             auto_load_skills,
+            background_review,
             git_checkpoints,
             post_edit_check,
             post_edit_check_timeout_secs,
@@ -384,6 +389,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("image_auto_resize", image_auto_resize)
             .field("image_max_dimension", image_max_dimension)
             .field("auto_load_skills", auto_load_skills)
+            .field("background_review", background_review)
             .field("git_checkpoints", git_checkpoints)
             .field("post_edit_check", post_edit_check)
             .field("post_edit_check_timeout_secs", post_edit_check_timeout_secs)
@@ -471,6 +477,7 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "image_auto_resize",
     "image_max_dimension",
     "auto_load_skills",
+    "background_review",
     "git_checkpoints",
     "post_edit_check",
     "post_edit_check_timeout_secs",
@@ -810,6 +817,14 @@ impl EntropyConfig {
                     .into(),
             ),
             Some(false) => safe.auto_load_skills = Some(false),
+            None => {}
+        }
+        match self.background_review {
+            Some(true) => sensitive.push(
+                "background_review = true (runs post-turn auxiliary model review for memory/skill suggestions)"
+                    .into(),
+            ),
+            Some(false) => safe.background_review = Some(false),
             None => {}
         }
         // Enabling `git_checkpoints` runs full-tree `git add -A` + `git write-tree` on every turn,
@@ -1772,6 +1787,9 @@ impl EntropyConfig {
         }
         if other.auto_load_skills.is_some() {
             self.auto_load_skills = other.auto_load_skills;
+        }
+        if other.background_review.is_some() {
+            self.background_review = other.background_review;
         }
         if other.git_checkpoints.is_some() {
             self.git_checkpoints = other.git_checkpoints;

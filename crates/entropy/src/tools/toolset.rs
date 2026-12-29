@@ -46,6 +46,7 @@ pub enum ToolId {
     Memory,
     GitRead,
     Batch,
+    SessionSearch,
     WebFetch,
     WebSearch,
     Lsp,
@@ -55,7 +56,7 @@ pub enum ToolId {
 
 impl ToolId {
     /// Canonical display order for UI overlays and config serialization.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Read,
         Self::Glob,
         Self::Grep,
@@ -71,6 +72,7 @@ impl ToolId {
         Self::Memory,
         Self::GitRead,
         Self::Batch,
+        Self::SessionSearch,
         Self::WebFetch,
         Self::WebSearch,
         Self::Lsp,
@@ -95,6 +97,7 @@ impl ToolId {
             Self::Memory => "memory",
             Self::GitRead => "git_read",
             Self::Batch => "batch",
+            Self::SessionSearch => "session_search",
             Self::WebFetch => "web_fetch",
             Self::WebSearch => "web_search",
             Self::Lsp => "lsp",
@@ -120,6 +123,7 @@ impl ToolId {
             "memory" | "project_memory" => Some(Self::Memory),
             "git_read" | "git" => Some(Self::GitRead),
             "batch" | "batch_query" | "codemode" | "code_mode" => Some(Self::Batch),
+            "session_search" | "recall" | "history_search" => Some(Self::SessionSearch),
             "web_fetch" | "webfetch" | "fetch" => Some(Self::WebFetch),
             "web_search" | "websearch" => Some(Self::WebSearch),
             "lsp" => Some(Self::Lsp),
@@ -143,6 +147,7 @@ impl ToolId {
             }
             Self::GitRead
             | Self::Batch
+            | Self::SessionSearch
             | Self::WebFetch
             | Self::WebSearch
             | Self::Lsp
@@ -168,6 +173,7 @@ impl ToolId {
             Self::Memory => "Read or update durable notes in .entropy/MEMORY.md",
             Self::GitRead => "Read-only Git status, diff, log, show, blame (no shell)",
             Self::Batch => "Scripted read-only query pipelines (chain glob/grep/read/outline/git)",
+            Self::SessionSearch => "BM25 cross-session transcript search to recall past fixes",
             Self::WebFetch => "Fetch bounded HTTP/HTTPS pages as Markdown (network)",
             Self::WebSearch => "Search the web (DuckDuckGo or configured provider)",
             Self::Lsp => "Semantic LSP lookup, diagnostics, and refactors (if active)",
@@ -203,6 +209,7 @@ impl ToolId {
             Self::Memory => 76,
             Self::GitRead => 98,
             Self::Batch => 125,
+            Self::SessionSearch => 62,
             Self::WebFetch => 82,
             Self::WebSearch => 78,
             Self::Lsp => 170,
@@ -305,6 +312,7 @@ pub struct ToolSet {
     pub memory: bool,
     pub git_read: bool,
     pub batch: bool,
+    pub session_search: bool,
     pub web_fetch: bool,
     pub web_search: bool,
     pub lsp: bool,
@@ -337,6 +345,7 @@ impl ToolSet {
             memory: false,
             git_read: false,
             batch: false,
+            session_search: false,
             web_fetch: false,
             web_search: false,
             lsp: false,
@@ -364,6 +373,7 @@ impl ToolSet {
                 memory: false,
                 git_read: false,
                 batch: false,
+                session_search: false,
                 web_fetch: false,
                 web_search: false,
                 lsp: true,
@@ -386,6 +396,7 @@ impl ToolSet {
                 memory: false,
                 git_read: false,
                 batch: false,
+                session_search: false,
                 web_fetch: false,
                 web_search: false,
                 lsp: false,
@@ -408,6 +419,7 @@ impl ToolSet {
                 memory: false,
                 git_read: false,
                 batch: false,
+                session_search: false,
                 web_fetch: false,
                 web_search: false,
                 lsp: false,
@@ -430,6 +442,7 @@ impl ToolSet {
                 memory: false,
                 git_read: true,
                 batch: false,
+                session_search: false,
                 web_fetch: false,
                 web_search: false,
                 lsp: true,
@@ -453,6 +466,7 @@ impl ToolSet {
                 memory: true,
                 git_read: true,
                 batch: true,
+                session_search: true,
                 web_fetch: true,
                 web_search: true,
                 lsp: true,
@@ -479,6 +493,7 @@ impl ToolSet {
             ToolId::Memory => self.memory,
             ToolId::GitRead => self.git_read,
             ToolId::Batch => self.batch,
+            ToolId::SessionSearch => self.session_search,
             ToolId::WebFetch => self.web_fetch,
             ToolId::WebSearch => self.web_search,
             ToolId::Lsp => self.lsp,
@@ -504,6 +519,7 @@ impl ToolSet {
             ToolId::Memory => self.memory = enabled,
             ToolId::GitRead => self.git_read = enabled,
             ToolId::Batch => self.batch = enabled,
+            ToolId::SessionSearch => self.session_search = enabled,
             ToolId::WebFetch => self.web_fetch = enabled,
             ToolId::WebSearch => self.web_search = enabled,
             ToolId::Lsp => self.lsp = enabled,
@@ -535,6 +551,7 @@ impl ToolSet {
             && !self.memory
             && !self.git_read
             && !self.batch
+            && !self.session_search
             && !self.web_fetch
             && !self.web_search
             && !self.lsp
@@ -559,6 +576,7 @@ impl ToolSet {
             && !self.memory
             && !self.git_read
             && !self.batch
+            && !self.session_search
             && !self.web_fetch
             && !self.web_search
             && !self.lsp
@@ -609,6 +627,7 @@ impl ToolSet {
             memory: self.memory && ro.memory,
             git_read: self.git_read && ro.git_read,
             batch: self.batch && ro.batch,
+            session_search: self.session_search && ro.session_search,
             web_fetch: self.web_fetch && ro.web_fetch,
             web_search: self.web_search && ro.web_search,
             lsp: self.lsp && ro.lsp,

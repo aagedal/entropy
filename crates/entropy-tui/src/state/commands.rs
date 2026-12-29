@@ -2476,6 +2476,67 @@ impl AppState {
                     None => (rest.trim().to_ascii_lowercase(), ""),
                 };
                 match sub.as_str() {
+                    "review" => {
+                        let mut parts = arg.split_whitespace();
+                        let action = parts.next().unwrap_or("").to_ascii_lowercase();
+                        let id_arg = parts.next().and_then(|s| s.parse::<u64>().ok());
+                        match action.as_str() {
+                            "approve" | "apply" | "accept" => {
+                                let Some(id) = id_arg else {
+                                    self.push_notice("Usage: /memory review approve <id>", true);
+                                    return CommandAction::None;
+                                };
+                                match self.pending_reviews.approve(id, &self.workspace_root) {
+                                    Ok(msg) => self.push_notice(msg, false),
+                                    Err(e) => self.push_notice(format!("{e:#}"), true),
+                                }
+                            }
+                            "dismiss" | "reject" | "drop" => {
+                                let Some(id) = id_arg else {
+                                    self.push_notice("Usage: /memory review dismiss <id>", true);
+                                    return CommandAction::None;
+                                };
+                                if self.pending_reviews.dismiss(id) {
+                                    self.push_notice(format!("Dismissed pending suggestion #{id}."), false);
+                                } else {
+                                    self.push_notice(format!("No pending suggestion #{id}."), true);
+                                }
+                            }
+                            "clear" => {
+                                self.pending_reviews.clear();
+                                self.push_notice("Cleared pending memory/skill suggestions.", false);
+                            }
+                            _ => {
+                                if self.pending_reviews.is_empty() {
+                                    self.push_notice(
+                                        "No pending memory/skill suggestions. Enable `background_review = true` in config.toml or run `/learn` to curate notes.",
+                                        false,
+                                    );
+                                } else {
+                                    let mut lines = vec![format!(
+                                        "Pending memory/skill review ({}):",
+                                        self.pending_reviews.len()
+                                    )];
+                                    for item in self.pending_reviews.items() {
+                                        let kind = match &item.target {
+                                            entropy::SuggestionTarget::ProjectMemory => ".entropy/MEMORY.md".to_string(),
+                                            entropy::SuggestionTarget::Skill { name, .. } => format!(".entropy/skills/{name}/SKILL.md"),
+                                        };
+                                        lines.push(format!(
+                                            "  #{} [{}] {} ({})",
+                                            item.id,
+                                            kind,
+                                            entropy::tools::clip(&item.content, 72),
+                                            item.reason
+                                        ));
+                                    }
+                                    lines.push("Run `/memory review approve <id>` or `/memory review dismiss <id>`.".into());
+                                    self.push_notice(lines.join("\n"), false);
+                                }
+                            }
+                        }
+                        CommandAction::None
+                    }
                     "" | "show" => {
                         if let Some(mem) = load_project_memory(&self.workspace_root) {
                             let raw_len = {

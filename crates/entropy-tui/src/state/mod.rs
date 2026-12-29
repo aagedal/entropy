@@ -129,6 +129,8 @@ pub struct AppState {
     /// Lightweight single-turn persistent mode (`/persistent`): nudges verification checks
     /// after file edits before finishing a turn.
     pub persistent_mode: bool,
+    /// Staged memory/skill suggestions awaiting explicit user review (`/memory review`).
+    pub pending_reviews: entropy::PendingReviewQueue,
     /// Minimal context (bash-only) mode: exposes only `bash` and turns off interactive approvals
     /// while keeping catastrophic + non-`/tmp` recursive `rm` safety guards active.
     pub minimal_context: bool,
@@ -459,6 +461,7 @@ impl AppState {
             build_capabilities: capabilities,
             plan_mode,
             persistent_mode: false,
+            pending_reviews: entropy::PendingReviewQueue::default(),
             minimal_context,
             minimal_context_user_override: None,
             was_minimal_before_plan: false,

@@ -466,6 +466,53 @@ pub fn audit_workspace(
         }
     }
 
+    // 4b. Project skill staleness audit (14d stale / 30d archivable).
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let skill_usage = crate::skills::SkillUsageStore::load_default();
+    let project_skills = crate::skills::discover_in_with_trust(
+        Some(workspace_root),
+        &[],
+        workspace_trusted,
+    );
+    let mut stale_names: Vec<String> = Vec::new();
+    let mut archivable_names: Vec<String> = Vec::new();
+    for s in &project_skills {
+        let mtime = std::fs::metadata(&s.path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        match skill_usage.classify_staleness(&s.name, mtime, now_secs) {
+            crate::skills::SkillStaleness::Archivable { days_unused } => {
+                archivable_names.push(format!("/{} ({days_unused}d)", s.name));
+            }
+            crate::skills::SkillStaleness::Stale { days_unused } => {
+                stale_names.push(format!("/{} ({days_unused}d)", s.name));
+            }
+            crate::skills::SkillStaleness::Fresh => {}
+        }
+    }
+    if !archivable_names.is_empty() {
+        findings.push(AuditFinding {
+            severity: AuditSeverity::Tip,
+            category: "Skills",
+            title: format!("{} skill(s) unused for 30+ days", archivable_names.len()),
+            detail: format!("Candidates to archive or remove: {}", archivable_names.join(", ")),
+            suggestion: Some("Review with `/skills` and remove obsolete skills from `.entropy/skills/`.".into()),
+        });
+    } else if !stale_names.is_empty() {
+        findings.push(AuditFinding {
+            severity: AuditSeverity::Tip,
+            category: "Skills",
+            title: format!("{} skill(s) unused for 14+ days", stale_names.len()),
+            detail: format!("Stale skills: {}", stale_names.join(", ")),
+            suggestion: Some("Check `/skills` to keep project skills focused and current.".into()),
+        });
+    }
+
     // 5. Verification / Stop gate & workspace trust.
     let has_stop_hook = resolve_post_edit_check_with_trust(
         config.done_check.as_deref(),

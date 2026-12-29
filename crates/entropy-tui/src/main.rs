@@ -2042,6 +2042,25 @@ pub(crate) fn build_turn_config_with_host(
             ),
         )));
     }
+    if effective_toolset.session_search {
+        let endpoint_secrets = entropy::collect_endpoint_direct_secrets(&endpoint);
+        let mut direct_keys: Vec<(&str, &str)> = Vec::new();
+        for s in &endpoint_secrets {
+            direct_keys.push(("ENDPOINT_SECRET", s.as_str()));
+        }
+        for s in &config_direct_secrets {
+            direct_keys.push(("CONFIG_SECRET", s.as_str()));
+        }
+        let masker = Arc::new(entropy::SecretMasker::from_provider_env(
+            &config_secret_env_vars,
+            &direct_keys,
+        ));
+        extra_tools.push(Arc::new(
+            entropy::SessionSearchProvider::new(store.clone(), project_id)
+                .with_exclude_chat_id(host.chat_id.clone())
+                .with_secret_masker(masker),
+        ));
+    }
     if effective_toolset.memory {
         extra_tools.push(Arc::new(entropy::MemoryToolProvider::new(
             workspace_root.clone(),

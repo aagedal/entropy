@@ -33,6 +33,7 @@ pub mod hooks;
 pub mod import;
 pub mod lsp;
 pub mod mcp;
+pub mod memory_review;
 pub mod mentions;
 pub mod models;
 pub mod path_rules;
@@ -40,6 +41,7 @@ pub mod profile;
 pub mod prompt;
 pub mod sandbox;
 pub mod secrets;
+pub mod session_index;
 pub mod skills;
 pub mod subagent;
 pub mod tools;
@@ -170,12 +172,16 @@ pub use sandbox::{
     build_linux_landlock_policy, build_linux_landlock_policy_with_rules, expand_sandbox_path,
     is_sandbox_denial_output,
 };
+pub use memory_review::{PendingMemorySuggestion, PendingReviewQueue, SuggestionTarget};
 pub use secrets::{
     MIN_MASKABLE_SECRET_LEN, PROVIDER_SECRET_ENV_VARS, SecretMasker, StreamingSecretMasker,
     collect_config_direct_secrets, collect_config_secret_env_vars,
     collect_endpoint_direct_secrets, register_process_stripped_env_vars, strip_provider_env,
 };
-pub use skills::{Skill, SkillScope, format_skill_index, save_edited_skill_in};
+pub use session_index::{SessionSearchHit, SessionSearchProvider, search_sessions_bm25};
+pub use skills::{
+    Skill, SkillScope, SkillStaleness, SkillUsageStore, format_skill_index, save_edited_skill_in,
+};
 pub use subagent::{
     DEFAULT_CLOUD_SUBAGENT_DURATION_SECS, DEFAULT_LOCAL_SUBAGENT_DURATION_SECS,
     DEFAULT_LOCAL_SUBAGENT_STEPS, DefaultSubagentHandler, MAX_SUBAGENT_STEPS, SubagentBudget,

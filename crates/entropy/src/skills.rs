@@ -1075,6 +1075,98 @@ pub(crate) fn unquote_yaml(v: &str) -> String {
     }
 }
 
+/// Curator staleness classification for discovered skills (inspired by Hermes Agent's 14d/30d
+/// skill curator).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillStaleness {
+    Fresh,
+    /// Unused for >= 14 days.
+    Stale { days_unused: u64 },
+    /// Unused for >= 30 days (candidate for archival/pruning).
+    Archivable { days_unused: u64 },
+}
+
+pub const SKILL_STALE_DAYS: u64 = 14;
+pub const SKILL_ARCHIVABLE_DAYS: u64 = 30;
+
+/// Lightweight persistent last-used timestamp map for skills (`~/.config/entropy/skill_usage.json`).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct SkillUsageStore {
+    #[serde(default)]
+    pub last_used: std::collections::BTreeMap<String, u64>,
+}
+
+impl SkillUsageStore {
+    pub fn default_path() -> Option<PathBuf> {
+        let base = directories::BaseDirs::new()?;
+        Some(base.home_dir().join(".config").join("entropy").join("skill_usage.json"))
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn load_default() -> Self {
+        Self::default_path()
+            .map(|p| Self::load_from(&p))
+            .unwrap_or_default()
+    }
+
+    pub fn record_use_at(&mut self, skill_name: &str, epoch_secs: u64) {
+        let slug = slugify(skill_name);
+        if !slug.is_empty() {
+            self.last_used.insert(slug, epoch_secs);
+        }
+    }
+
+    pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
+        let json = serde_json::to_string_pretty(self)?;
+        crate::fs_util::atomic_write_private(path, json.as_bytes())?;
+        Ok(())
+    }
+
+    pub fn record_default_use(skill_name: &str) {
+        let Some(path) = Self::default_path() else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut store = Self::load_from(&path);
+        store.record_use_at(skill_name, now);
+        let _ = store.save_to(&path);
+    }
+
+    /// Classifies how stale `skill_name` is given `now_epoch_secs` (falling back to the skill
+    /// file's `mtime` when the skill has never been explicitly invoked).
+    pub fn classify_staleness(
+        &self,
+        skill_name: &str,
+        file_mtime_secs: Option<u64>,
+        now_epoch_secs: u64,
+    ) -> SkillStaleness {
+        let slug = slugify(skill_name);
+        let reference = self
+            .last_used
+            .get(&slug)
+            .copied()
+            .or(file_mtime_secs)
+            .unwrap_or(now_epoch_secs);
+        let days = now_epoch_secs.saturating_sub(reference) / 86_400;
+        if days >= SKILL_ARCHIVABLE_DAYS {
+            SkillStaleness::Archivable { days_unused: days }
+        } else if days >= SKILL_STALE_DAYS {
+            SkillStaleness::Stale { days_unused: days }
+        } else {
+            SkillStaleness::Fresh
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

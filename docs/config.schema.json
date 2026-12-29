@@ -165,6 +165,10 @@
       "type": "boolean",
       "description": "Automatically include discovered SKILL.md skills in the system prompt index so the agent can proactively use them (default false: skills load on demand via /<skill> with 0 base tokens)."
     },
+    "background_review": {
+      "type": "boolean",
+      "description": "Opt-in non-blocking post-turn review staging proposed memory/skill updates into the pending review queue."
+    },
     "git_checkpoints": {
       "type": "boolean",
       "description": "Opt-in deduplicated Git-tree turn checkpoints via temporary GIT_INDEX_FILE (default false: uses lightweight per-file checkpoints capped at 4 MiB per touched file)."

@@ -378,6 +378,9 @@ impl AppState {
             if effective_ts.batch {
                 tool_defs.push(entropy::BatchQueryProvider::tool_definition());
             }
+            if effective_ts.session_search {
+                tool_defs.push(entropy::SessionSearchProvider::tool_definition());
+            }
             if effective_ts.memory {
                 tool_defs.extend(
                     entropy::MemoryToolProvider::new(
@@ -632,6 +635,7 @@ impl AppState {
             )
             .definitions(),
             ToolId::Batch => vec![entropy::BatchQueryProvider::tool_definition()],
+            ToolId::SessionSearch => vec![entropy::SessionSearchProvider::tool_definition()],
             ToolId::WebFetch => {
                 let cap = entropy::inline_output_cap(self.connection.context_window)
                     .min(DEFAULT_WEB_FETCH_MAX_CHARS);
