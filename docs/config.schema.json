@@ -559,6 +559,25 @@
           "enabled": { "type": "boolean" }
         }
       }
+    },
+    "automations": {
+      "type": "array",
+      "description": "Declarative scheduled automation routines (trust-gated in project configs).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "schedule", "prompt"],
+        "properties": {
+          "name": { "type": "string" },
+          "schedule": { "type": "string" },
+          "prompt": { "type": "string" },
+          "profile": { "type": "string" },
+          "sandbox": { "type": "string", "enum": ["off", "workspace", "workspace-net"] },
+          "approvals": { "type": "string", "enum": ["commands", "everything", "never"] },
+          "max_steps": { "type": "integer", "minimum": 1 },
+          "enabled": { "type": "boolean" }
+        }
+      }
     }
   }
 }

@@ -852,6 +852,9 @@ pub struct TurnConfig {
     /// borderline `ApprovalDecision::Ask` calls are evaluated before prompting the user, failing
     /// closed to human approval on uncertainty or error. Hardcoded denies always run first.
     pub guardian_endpoint: Option<ModelEndpoint>,
+    /// Lightweight single-turn persistent mode (`/persistent` / `--persistent`): keeps iterating
+    /// to verify file edits with real build/test checks before stopping.
+    pub persistent: bool,
     pub max_steps: usize,
 }
 
@@ -882,12 +885,18 @@ impl TurnConfig {
             tasks_enabled: true,
             ask_user: false,
             guardian_endpoint: None,
+            persistent: false,
             max_steps: MAX_STEPS,
         }
     }
 
     pub fn with_guardian_endpoint(mut self, endpoint: Option<ModelEndpoint>) -> Self {
         self.guardian_endpoint = endpoint;
+        self
+    }
+
+    pub fn with_persistent(mut self, enabled: bool) -> Self {
+        self.persistent = enabled;
         self
     }
 

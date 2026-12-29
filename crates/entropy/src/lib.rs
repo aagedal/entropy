@@ -16,6 +16,7 @@
 pub mod agents;
 pub mod approval;
 pub mod attachments;
+pub mod automations;
 pub mod chat;
 pub mod checkpoint;
 pub mod config;
@@ -60,6 +61,7 @@ pub use attachments::{
     DEFAULT_IMAGE_MAX_DIMENSION, ImageAttachment, MAX_IMAGES_PER_MESSAGE, ProcessedImage,
     build_tool_message, build_user_message, encode_tool_image_result, maybe_resize_image_bytes,
 };
+pub use automations::{AutomationConfig, CronSchedule, ScheduleSpec};
 pub use chat::{
     Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, DanglingToolCall, ExportFormat,
     ExternalSessionMeta, ReconcileReport, SubagentMeta, TaskItem, TaskStatus, format_task_list,

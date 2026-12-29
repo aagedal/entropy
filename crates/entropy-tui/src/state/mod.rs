@@ -126,6 +126,9 @@ pub struct AppState {
     pub capabilities: WorkspaceCapabilities,
     pub build_capabilities: WorkspaceCapabilities,
     pub plan_mode: bool,
+    /// Lightweight single-turn persistent mode (`/persistent`): nudges verification checks
+    /// after file edits before finishing a turn.
+    pub persistent_mode: bool,
     /// Minimal context (bash-only) mode: exposes only `bash` and turns off interactive approvals
     /// while keeping catastrophic + non-`/tmp` recursive `rm` safety guards active.
     pub minimal_context: bool,
@@ -455,6 +458,7 @@ impl AppState {
             capabilities,
             build_capabilities: capabilities,
             plan_mode,
+            persistent_mode: false,
             minimal_context,
             minimal_context_user_override: None,
             was_minimal_before_plan: false,
@@ -681,6 +685,9 @@ impl AppState {
         cli_overrides: CliConfigOverrides,
         cli_trust_workspace: bool,
     ) -> Self {
+        if cli_overrides.persistent {
+            self.persistent_mode = true;
+        }
         self.cli_overrides = cli_overrides;
         self.cli_trust_workspace = cli_trust_workspace;
         self.rebuild_lsp_manager();

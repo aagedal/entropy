@@ -816,6 +816,7 @@ async fn run_turn_inner(
         std::collections::HashSet::new();
     let mut executed_explicit_tools: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut mutated_since_last_bash = false;
     const MAX_INTENT_NUDGES: usize = 1;
     const MAX_MALFORMED_TOOL_NUDGES: usize = 2;
     const MAX_STOP_HOOK_RETRIES: usize = 2;
@@ -2361,6 +2362,36 @@ async fn run_turn_inner(
                         });
                     }
                 }
+            } else if cfg.persistent
+                && !*stopped.borrow()
+                && mutated_since_last_bash
+                && recovery.goal_continuations < 2
+                && step + 2 < effective_max_steps
+            {
+                recovery.goal_continuations += 1;
+                mutated_since_last_bash = false;
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: format!(
+                        "Persistent mode: nudging verification pass ({}/2)…",
+                        recovery.goal_continuations
+                    ),
+                });
+                append_and_save(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg.store,
+                    chat,
+                    json!({
+                        "role": "user",
+                        "content": "Persistent mode is active: you modified files without running a verification check afterward. Run the relevant build/test/lint check now, fix any failures, and then present your final verified result."
+                    }),
+                )
+                .await?;
+                if wire == crate::WireProtocol::OpenAiCompletions {
+                    recovery.last_reported_prompt_tokens = None;
+                }
+                continue;
             }
             if let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PostTurn)
@@ -3083,6 +3114,13 @@ async fn run_turn_inner(
                     || is_subagent_apply_patch_mutating;
                 if is_mutating_builtin || is_extra_tool_mutating {
                     executed_mutating_tools.insert(call.name.clone());
+                }
+                if matches!(call.name.as_str(), "write" | "edit" | "apply_patch")
+                    || is_subagent_apply_patch_mutating
+                {
+                    mutated_since_last_bash = true;
+                } else if call.name == "bash" {
+                    mutated_since_last_bash = false;
                 }
                 // Record non-hybrid tools (all custom `[[tools]]`, `mcp__*`, and non-hybrid
                 // builtins) so user-configured `stop` hooks naming them fire, while read-only

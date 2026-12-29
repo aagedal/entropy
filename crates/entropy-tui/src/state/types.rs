@@ -273,6 +273,7 @@ pub struct CliConfigOverrides {
     pub web_fetch: bool,
     pub web_search: bool,
     pub persistent_shell: bool,
+    pub persistent: bool,
     pub minimal_context: bool,
     pub toolset: Option<entropy::ToolSet>,
     pub auto_load_skills: bool,

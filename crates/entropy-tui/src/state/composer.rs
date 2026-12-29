@@ -1044,6 +1044,8 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("plan", "", "Toggle read-only Plan mode vs Build mode (Shift+Tab)", false),
     ("minimal", "[on|off]", "Toggle minimal context (bash-only) mode with auto-approvals (shows security warning)", false),
     ("goal", "<objective|status|clear>", "Autonomous Goal mode: work thoroughly & verify until complete", true),
+    ("persistent", "[on|off]", "Toggle lightweight Persistent mode (verifies edits with build/test before stopping)", false),
+    ("automations", "[list|run <name>]", "Inspect or trigger configured [[automations]] routines", false),
     ("status", "", "Open tabbed live status panel (overview, context/cost, sandbox, tools)", false),
     ("stats", "[csv|json|cost]", "Inspect per-model token usage, API/local costs, and export CSV/JSON", false),
     ("context", "[text|<size>|auto]", "Open visual context breakdown or override context window (e.g. /context 128k)", false),

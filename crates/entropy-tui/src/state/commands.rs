@@ -1779,6 +1779,90 @@ impl AppState {
                     CommandAction::SendPrompt(arg.to_string())
                 }
             }
+            "persistent" => {
+                let arg = rest.trim().to_ascii_lowercase();
+                let next = match arg.as_str() {
+                    "" | "toggle" => !self.persistent_mode,
+                    "on" | "true" | "1" | "enable" => true,
+                    "off" | "false" | "0" | "disable" => false,
+                    _ => {
+                        self.push_notice(
+                            "Usage: /persistent [on|off] — verifies file edits before stopping a turn.",
+                            true,
+                        );
+                        return CommandAction::None;
+                    }
+                };
+                self.persistent_mode = next;
+                self.push_notice(
+                    if next {
+                        "Persistent mode ON: edited turns will verify builds/tests before stopping."
+                    } else {
+                        "Persistent mode OFF."
+                    },
+                    false,
+                );
+                CommandAction::None
+            }
+            "automations" | "automation" => {
+                let arg = rest.trim();
+                if let Some(name) = arg
+                    .strip_prefix("run ")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(auto) = self
+                        .config
+                        .automations
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(name))
+                    {
+                        let prompt = auto.prompt.clone();
+                        self.push_notice(
+                            format!("Running automation `{}` ({})…", auto.name, auto.schedule),
+                            false,
+                        );
+                        return CommandAction::SendPrompt(prompt);
+                    }
+                    self.push_notice(
+                        format!(
+                            "No configured automation named `{name}`. Define [[automations]] in config.toml."
+                        ),
+                        true,
+                    );
+                    return CommandAction::None;
+                }
+                if self.config.automations.is_empty() {
+                    self.push_notice(
+                        "No [[automations]] configured. Add [[automations]] entries in config.toml (name, schedule, prompt) and run with `/automations run <name>` or `entropy --automation <name>`.",
+                        false,
+                    );
+                } else {
+                    let mut lines = vec!["Configured [[automations]]:".to_string()];
+                    for a in &self.config.automations {
+                        let status = if !a.enabled {
+                            "disabled"
+                        } else if a.validate().is_ok() {
+                            "ready"
+                        } else {
+                            "invalid schedule"
+                        };
+                        lines.push(format!(
+                            "  • {} [{}] ({}) — {}",
+                            a.name,
+                            status,
+                            a.schedule,
+                            entropy::tools::clip(a.prompt.trim(), 60)
+                        ));
+                    }
+                    lines.push(
+                        "Run one now via `/automations run <name>` or `entropy --automation <name>`."
+                            .into(),
+                    );
+                    self.push_notice(lines.join("\n"), false);
+                }
+                CommandAction::None
+            }
             "provider" | "providers" | "profile" | "profiles" => {
                 if rest.is_empty() {
                     self.open_providers_overlay();

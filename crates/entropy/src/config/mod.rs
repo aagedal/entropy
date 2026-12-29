@@ -253,6 +253,9 @@ pub struct EntropyConfig {
     /// `post-tool`, `pre-compact`, `stop`, `post-turn`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookConfig>,
+    /// Declarative scheduled automations (`[[automations]]` in `config.toml`, trust-gated in project configs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automations: Vec<crate::automations::AutomationConfig>,
     /// Optional dedicated model/profile routing for read-only sub-agents (`[subagent]`).
     #[serde(default, skip_serializing_if = "SubagentConfig::is_empty")]
     pub subagent: SubagentConfig,
@@ -326,6 +329,7 @@ impl std::fmt::Debug for EntropyConfig {
             lsp,
             tools,
             hooks,
+            automations,
             subagent,
             extra_body,
             headers,
@@ -390,6 +394,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("lsp", lsp)
             .field("tools", tools)
             .field("hooks", hooks)
+            .field("automations", automations)
             .field("subagent", subagent)
             .field("extra_body", extra_body)
             .field("header_keys", &headers.keys().collect::<Vec<_>>())
@@ -475,6 +480,7 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "lsp",
     "tools",
     "hooks",
+    "automations",
     "subagent",
     "extra_body",
     "headers",
@@ -1157,6 +1163,13 @@ impl EntropyConfig {
                 hook.command
             ));
         }
+        // Scheduled automations.
+        for auto in &self.automations {
+            sensitive.push(format!(
+                "[[automations]] `{}` ({})",
+                auto.name, auto.schedule
+            ));
+        }
 
         // Sub-agent endpoint redirection vs. safe budget tuning.
         let sub = &self.subagent;
@@ -1797,6 +1810,17 @@ impl EntropyConfig {
         for hook in other.hooks {
             if !self.hooks.contains(&hook) {
                 self.hooks.push(hook);
+            }
+        }
+        for auto in other.automations {
+            if let Some(pos) = self
+                .automations
+                .iter()
+                .position(|a| a.name.eq_ignore_ascii_case(&auto.name))
+            {
+                self.automations[pos] = auto;
+            } else {
+                self.automations.push(auto);
             }
         }
         self.subagent.merge(other.subagent);

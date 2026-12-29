@@ -476,6 +476,18 @@ struct Cli {
     /// Remove a saved `[profiles.<NAME>]` entry from `~/.config/entropy/config.toml` and exit.
     #[arg(long = "remove-profile", value_name = "NAME")]
     remove_profile: Option<String>,
+
+    /// Enable lightweight Persistent mode (verifies file edits with build/test checks before stopping).
+    #[arg(long)]
+    persistent: bool,
+
+    /// List configured `[[automations]]` routines with schedule validation and exit.
+    #[arg(long = "list-automations")]
+    list_automations: bool,
+
+    /// Run a named `[[automations]]` routine headlessly and exit.
+    #[arg(long = "automation", value_name = "NAME")]
+    automation: Option<String>,
 }
 
 #[tokio::main]
@@ -488,7 +500,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let _offload_cleanup = OffloadCleanupGuard;
     entropy::cleanup_old_binary();
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
 
     if cli.check_update {
         use std::io::IsTerminal as _;
@@ -759,6 +771,86 @@ async fn main() -> anyhow::Result<()> {
     let (raw_workspace_root, missing_dir_notice) =
         resolve_cli_workspace_root(cli.dir.as_deref(), cli.session.is_some())?;
     let trust_store_path = WorkspaceTrustStore::default_path();
+
+    if cli.list_automations {
+        let loaded = EntropyConfig::load_with_trust(
+            Some(&raw_workspace_root),
+            trust_store_path.as_deref(),
+            cli.trust_workspace,
+        );
+        if loaded.config.automations.is_empty() {
+            println!("No [[automations]] configured.");
+        } else {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            for a in &loaded.config.automations {
+                let sched_info = match a.validate() {
+                    Ok(spec) => match spec.next_run_after(now_secs) {
+                        Some(next) => format!("ok (next in {}m)", next.saturating_sub(now_secs) / 60),
+                        None => "ok".into(),
+                    },
+                    Err(e) => format!("invalid: {e}"),
+                };
+                println!(
+                    "{}\tenabled={}\tschedule={}\tstatus={}",
+                    a.name, a.enabled, a.schedule, sched_info
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(auto_name) = cli.automation.clone() {
+        let loaded = EntropyConfig::load_with_trust(
+            Some(&raw_workspace_root),
+            trust_store_path.as_deref(),
+            cli.trust_workspace,
+        );
+        let auto = loaded
+            .config
+            .automations
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(auto_name.trim()))
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Automation `{auto_name}` not found in config (if defined in .entropy/config.toml, pass --trust-workspace)."
+                )
+            })?;
+        if !auto.enabled {
+            anyhow::bail!("Automation `{}` is disabled (`enabled = false`).", auto.name);
+        }
+        auto.validate().map_err(|e| anyhow::anyhow!(e))?;
+        cli.prompt = Some(auto.prompt);
+        if cli.profile.is_none() {
+            cli.profile = auto.profile;
+        }
+        if cli.max_steps.is_none() {
+            cli.max_steps = Some(auto.max_steps.unwrap_or(40));
+        }
+        if cli.approvals.is_none()
+            && let Some(app) = auto.approvals.as_deref()
+        {
+            cli.approvals = match app.trim().to_ascii_lowercase().as_str() {
+                "commands" => Some(ApprovalArg::Commands),
+                "everything" => Some(ApprovalArg::Everything),
+                "never" => Some(ApprovalArg::Never),
+                _ => None,
+            };
+        }
+        if cli.sandbox.is_none()
+            && let Some(sb) = auto.sandbox.as_deref()
+        {
+            cli.sandbox = match sb.trim().to_ascii_lowercase().as_str() {
+                "off" => Some(SandboxArg::Off),
+                "workspace" => Some(SandboxArg::Workspace),
+                "workspace-net" => Some(SandboxArg::WorkspaceNet),
+                _ => None,
+            };
+        }
+    }
 
     if cli.list_profiles {
         let loaded = EntropyConfig::load_with_trust(
@@ -1155,6 +1247,7 @@ async fn main() -> anyhow::Result<()> {
         web_fetch: cli.web_fetch,
         web_search: cli.web_search,
         persistent_shell: cli.persistent_shell,
+        persistent: cli.persistent,
         minimal_context: cli.minimal || cli_toolset.is_some_and(|t| t.is_bash_only()),
         toolset: cli_toolset,
         auto_load_skills: cli.auto_load_skills,
@@ -2051,6 +2144,7 @@ pub(crate) fn build_turn_config_with_host(
         tasks_enabled: effective_toolset.tasks,
         ask_user: false,
         guardian_endpoint,
+        persistent: false,
         max_steps: MAX_STEPS,
     })
 }
@@ -4200,6 +4294,7 @@ fn launch_turn_task(
     };
     cfg.max_steps = state.max_steps;
     cfg.ask_user = state.effective_toolset().ask_user;
+    cfg.persistent = state.persistent_mode;
 
     let turn_id = state.allocate_turn_id();
     state.busy = true;
@@ -4346,6 +4441,7 @@ fn launch_background_turn_task(
     };
     cfg.max_steps = state.max_steps;
     cfg.ask_user = state.effective_toolset().ask_user;
+    cfg.persistent = state.persistent_mode;
 
     let turn_id = state.next_unique_turn_id();
     if let Some(bg) = state.background_threads.get_mut(chat_id) {
