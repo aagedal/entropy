@@ -213,12 +213,22 @@ fn read_bounded_file_slice(
         let label = format!("@{rel_path}#{start_line} (empty file)");
         return Some((label, "(empty file)".into()));
     }
+    // When the file exceeds the read cap, `total_lines` only counts the bytes actually read.
+    let of_lines = if truncated_file {
+        format!("of {total_lines}+ lines; read capped at 2 MiB")
+    } else {
+        format!("of {total_lines} lines")
+    };
     if start_line > total_lines {
-        let label = format!("@{rel_path}#{start_line} (of {total_lines} lines)");
-        return Some((
-            label,
-            format!("(requested start line {start_line} exceeds file length {total_lines})"),
-        ));
+        let label = format!("@{rel_path}#{start_line} ({of_lines})");
+        let detail = if truncated_file {
+            format!(
+                "(requested start line {start_line} is beyond the first {total_lines} lines read; file truncated at 2 MiB)"
+            )
+        } else {
+            format!("(requested start line {start_line} exceeds file length {total_lines})")
+        };
+        return Some((label, detail));
     }
 
     let requested_end = end_line.unwrap_or(total_lines).min(total_lines);
@@ -245,9 +255,9 @@ fn read_bounded_file_slice(
     }
 
     let range_label = if start_line == capped_end {
-        format!("@{rel_path}#{start_line} (of {total_lines} lines)")
+        format!("@{rel_path}#{start_line} ({of_lines})")
     } else {
-        format!("@{rel_path}#{start_line}-{capped_end} (of {total_lines} lines)")
+        format!("@{rel_path}#{start_line}-{capped_end} ({of_lines})")
     };
     Some((range_label, clip(&body, MAX_AT_MENTION_BLOCK_CHARS)))
 }

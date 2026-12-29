@@ -927,6 +927,9 @@ fn infer_provider_label(endpoint_url: &str, is_local: bool) -> String {
     let authority = after_scheme.split(['/', '?']).next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     let lower = host_port.to_ascii_lowercase();
+    // Match `x.ai` on a domain boundary: a bare substring would also match `helix.ai`, `minimax.ai`.
+    let host = lower.split(':').next().unwrap_or("");
+    let is_xai = host == "x.ai" || host.ends_with(".x.ai");
     if lower.contains("anthropic.com") {
         "anthropic".into()
     } else if lower.contains("openai.com") {
@@ -939,7 +942,7 @@ fn infer_provider_label(endpoint_url: &str, is_local: bool) -> String {
         "deepseek".into()
     } else if lower.contains("groq.com") {
         "groq".into()
-    } else if lower.contains("x.ai") {
+    } else if is_xai {
         "xai".into()
     } else if lower.contains("mistral.ai") {
         "mistral".into()
@@ -992,6 +995,14 @@ pub fn format_unix_utc(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn infer_provider_label_matches_xai_only_on_domain_boundary() {
+        assert_eq!(infer_provider_label("https://api.x.ai/v1", false), "xai");
+        assert_eq!(infer_provider_label("https://x.ai:443/v1", false), "xai");
+        assert_ne!(infer_provider_label("https://api.helix.ai/v1", false), "xai");
+        assert_ne!(infer_provider_label("https://api.minimax.ai/v1", false), "xai");
+    }
 
     #[test]
     fn usage_store_persists_aggregates_and_computes_api_and_local_custom_costs() {

@@ -485,7 +485,8 @@ pub fn build_tool_message(call_id: &str, raw_result: &str) -> Value {
     {
         let name = header
             .strip_prefix("[Image: ")
-            .and_then(|rest| rest.split(" (").next())
+            // File names may contain ` (`, e.g. `Screenshot (2).png`, so split at the last one.
+            .map(|rest| rest.rsplit_once(" (").map_or(rest, |(name, _)| name))
             .unwrap_or("image");
         return json!({
             "role": "tool",

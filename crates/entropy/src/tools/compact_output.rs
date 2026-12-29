@@ -649,6 +649,13 @@ fn is_tap_ok_line(line: &str) -> bool {
         return false;
     }
     let after = &rest[digits..];
+    // Keep `# SKIP` / `# TODO` directive lines visible: they are not plain passes.
+    if let Some((_, directive)) = after.split_once('#') {
+        let directive = directive.trim_start().to_ascii_lowercase();
+        if directive.starts_with("skip") || directive.starts_with("todo") {
+            return false;
+        }
+    }
     after.is_empty() || after.starts_with(" - ") || after.starts_with(' ')
 }
 
@@ -747,6 +754,14 @@ fn compact_node_tap_output(lines: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tap_skip_and_todo_directives_are_not_folded_as_passes() {
+        assert!(is_tap_ok_line("ok 1 - adds numbers"));
+        assert!(is_tap_ok_line("ok 2"));
+        assert!(!is_tap_ok_line("ok 3 - needs db # SKIP no database"));
+        assert!(!is_tap_ok_line("ok 4 # todo later"));
+    }
 
     #[test]
     fn strips_ansi_escapes_and_cr_progress_spinners() {
