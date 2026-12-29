@@ -1767,3 +1767,224 @@ for raw in sys.stdin:
     runtime.shutdown_all().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn claude_parallel_tool_uses_emit_single_assistant_message_without_dangling_calls() {
+    let script = r#"
+import json, sys
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    ev = json.loads(raw)
+    if ev.get("type") == "user":
+        print(json.dumps({
+            "type": "assistant",
+            "session_id": "claude-par-1",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Checking two files"},
+                    {"type": "tool_use", "id": "tu_1", "name": "Read", "input": {"file_path": "a.rs"}},
+                    {"type": "tool_use", "id": "tu_2", "name": "Read", "input": {"file_path": "b.rs"}}
+                ]
+            }
+        }), flush=True)
+        print(json.dumps({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": "alpha"},
+                    {"type": "tool_result", "tool_use_id": "tu_2", "content": "beta"}
+                ]
+            }
+        }), flush=True)
+        print(json.dumps({
+            "type": "result",
+            "subtype": "success",
+            "session_id": "claude-par-1",
+            "result": "Done"
+        }), flush=True)
+        break
+"#;
+
+    let dir = temp_dir("claude-parallel-tools");
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("proj");
+    let sessions = Arc::new(SessionManager::new());
+    let sink = Arc::new(RecordingSink::default());
+    let runtime = ExternalHarnessRuntime::new();
+    let (_s, stop_rx) = watch::channel(false);
+    let (_st, steer_rx) = mpsc::unbounded_channel();
+    let (_f, fu_rx) = mpsc::unbounded_channel();
+
+    let req = ExternalTurnRequest {
+        spec: ExternalHarnessSpec {
+            kind: ExternalHarnessKind::ClaudeCode,
+            command: python_bin(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: BTreeMap::new(),
+        },
+        provider_id: Some("claude-code".into()),
+        workspace_root: dir.clone(),
+        prompt: "inspect".into(),
+        model: None,
+        reasoning_effort: ReasoningEffort::Auto,
+        reasoning_summary: ReasoningSummary::Auto,
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        plan_mode: false,
+        store: store.clone(),
+    };
+    runtime
+        .run_turn(&sessions, sink, req, &mut chat, stop_rx, steer_rx, fu_rx)
+        .await
+        .expect("Claude parallel tool_use turn should succeed");
+
+    let assistant_with_tools: Vec<&serde_json::Value> = chat
+        .messages
+        .iter()
+        .filter(|m| m["role"] == "assistant" && m.get("tool_calls").is_some())
+        .collect();
+    assert_eq!(
+        assistant_with_tools.len(),
+        1,
+        "parallel tool_use blocks must be emitted in one assistant message: {:?}",
+        chat.messages
+    );
+    assert_eq!(
+        assistant_with_tools[0]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        chat.dangling_tool_calls().is_empty(),
+        "paired parallel tool calls must not leave dangling calls: {:?}",
+        chat.messages
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn codex_retryable_error_recovers_and_mid_turn_eof_settles_inflight_tools() {
+    let script = r#"
+import json, sys
+
+turn_counter = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"userAgent": "codex-mock"}}), flush=True)
+    elif method == "initialized":
+        continue
+    elif method == "mcpServerStatus/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"data": []}}), flush=True)
+    elif method == "thread/start":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": "thr-1"}}}), flush=True)
+    elif method == "turn/start":
+        turn_counter += 1
+        tid = msg["params"]["threadId"]
+        turn_id = f"turn-{turn_counter}"
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": turn_id}}}), flush=True)
+        if turn_counter == 1:
+            print(json.dumps({
+                "jsonrpc": "2.0", "method": "error",
+                "params": {"willRetry": True, "error": {"message": "429 rate limited"}}
+            }), flush=True)
+            print(json.dumps({
+                "jsonrpc": "2.0", "method": "item/completed",
+                "params": {"threadId": tid, "turnId": turn_id, "completedAtMs": 1, "item": {
+                    "type": "agentMessage", "id": "m-1", "text": "recovered ok"
+                }}
+            }), flush=True)
+            print(json.dumps({
+                "jsonrpc": "2.0", "method": "turn/completed",
+                "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}
+            }), flush=True)
+        else:
+            # Start a tool call and crash before completion.
+            print(json.dumps({
+                "jsonrpc": "2.0", "method": "item/started",
+                "params": {"threadId": tid, "turnId": turn_id, "item": {
+                    "type": "commandExecution", "id": "cmd-crash", "command": "sleep 10"
+                }}
+            }), flush=True)
+            sys.exit(1)
+"#;
+
+    let dir = temp_dir("codex-retry-and-crash");
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("proj");
+    let sessions = Arc::new(SessionManager::new());
+    let sink = Arc::new(RecordingSink::default());
+    let runtime = ExternalHarnessRuntime::new();
+
+    let make_req = |prompt: &str| ExternalTurnRequest {
+        spec: ExternalHarnessSpec {
+            kind: ExternalHarnessKind::Codex,
+            command: python_bin(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: BTreeMap::new(),
+        },
+        provider_id: Some("codex".into()),
+        workspace_root: dir.clone(),
+        prompt: prompt.into(),
+        model: Some("gpt-5.3-codex".into()),
+        reasoning_effort: ReasoningEffort::Auto,
+        reasoning_summary: ReasoningSummary::Auto,
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Workspace,
+        plan_mode: false,
+        store: store.clone(),
+    };
+
+    // Turn 1: retryable error (`willRetry: true`) followed by completion must succeed.
+    let (_s1, stop_rx1) = watch::channel(false);
+    let (_st1, steer_rx1) = mpsc::unbounded_channel();
+    let (_f1, fu_rx1) = mpsc::unbounded_channel();
+    runtime
+        .run_turn(&sessions, sink.clone(), make_req("one"), &mut chat, stop_rx1, steer_rx1, fu_rx1)
+        .await
+        .expect("retryable Codex error followed by turn/completed must succeed");
+    assert!(
+        chat.messages
+            .iter()
+            .any(|m| m["role"] == "assistant" && m["content"] == "recovered ok")
+    );
+
+    // Turn 2: mid-turn unexpected EOF must settle the in-flight tool call as "(error)" and
+    // leave zero dangling tool_calls before returning Err.
+    let (_s2, stop_rx2) = watch::channel(false);
+    let (_st2, steer_rx2) = mpsc::unbounded_channel();
+    let (_f2, fu_rx2) = mpsc::unbounded_channel();
+    let err = runtime
+        .run_turn(&sessions, sink, make_req("two"), &mut chat, stop_rx2, steer_rx2, fu_rx2)
+        .await
+        .expect_err("mid-turn crash must still return Err");
+    assert!(err.to_string().contains("exited unexpectedly"), "{err:#}");
+    assert!(
+        chat.dangling_tool_calls().is_empty(),
+        "mid-turn EOF must settle in-flight tool calls: {:?}",
+        chat.messages
+    );
+    assert!(
+        chat.messages
+            .iter()
+            .any(|m| m["role"] == "tool" && m["tool_call_id"] == "cmd-crash" && m["content"] == "(error)"),
+        "expected settled (error) tool result: {:?}",
+        chat.messages
+    );
+
+    runtime.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

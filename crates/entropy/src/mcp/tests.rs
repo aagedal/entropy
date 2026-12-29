@@ -3305,11 +3305,11 @@ async fn retry_failed_http_servers_preserves_resource_only_server_without_tools_
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // Reserve a free port, drop listener so initial connect fails, then bring up a resource-only
-    // HTTP MCP server that advertises `resources` (NO `tools`) and returns -32601 on `tools/list`.
-    let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = probe_listener.local_addr().unwrap();
-    drop(probe_listener);
+    // Hold the port throughout (rebinding races parallel tests) but drop connections until `up`,
+    // so the initial connect fails. Then serve a resource-only HTTP MCP server that advertises
+    // `resources` (NO `tools`) and returns -32601 on `tools/list`.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
 
     let mut servers = BTreeMap::new();
     servers.insert(
@@ -3321,15 +3321,16 @@ async fn retry_failed_http_servers_preserves_resource_only_server_without_tools_
         },
     );
 
-    let mgr = McpManager::connect_all_with_cache(&servers, &dir, None).await;
-    assert!(!mgr.live_statuses()[0].connected);
-
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let srv_up = Arc::clone(&up);
     let srv = tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
+            if !srv_up.load(std::sync::atomic::Ordering::SeqCst) {
+                continue;
+            }
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 16_384];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -3394,6 +3395,10 @@ async fn retry_failed_http_servers_preserves_resource_only_server_without_tools_
         }
     });
 
+    let mgr = McpManager::connect_all_with_cache(&servers, &dir, None).await;
+    assert!(!mgr.live_statuses()[0].connected);
+
+    up.store(true, std::sync::atomic::Ordering::SeqCst);
     mgr.retry_failed_http_servers().await;
     let st = mgr.live_statuses();
     assert!(

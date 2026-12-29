@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, watch};
 use super::{
     BoundedLineReader, DEFAULT_EXTERNAL_CONTEXT_WINDOW, ExternalHarnessRuntime, ExternalToolInfo,
     ExternalToolSource, ExternalTurnRequest, MAX_HARNESS_LINE_BYTES, build_harness_command,
-    emit_assistant_text, emit_assistant_tool_call, emit_tool_result, emit_turn_metrics,
+    emit_assistant_text, emit_assistant_tool_calls, emit_tool_result, emit_turn_metrics,
     format_stderr_tail, normalize_external_tool_call, persist_external_chat,
     request_external_approval, spawn_stderr_collector,
 };
@@ -418,6 +418,7 @@ pub(crate) async fn run_claude_turn(
     let mut context_window: u64 = DEFAULT_EXTERNAL_CONTEXT_WINDOW;
     let mut cancel_sent = false;
     let mut result_error: Option<String> = None;
+    let mut io_error: Option<anyhow::Error> = None;
     let mut saw_result = false;
 
     loop {
@@ -459,7 +460,13 @@ pub(crate) async fn run_claude_turn(
                 }
                 continue;
             }
-            line_res = reader.next_line() => line_res?,
+            line_res = reader.next_line() => match line_res {
+                Ok(line) => line,
+                Err(e) => {
+                    io_error = Some(e);
+                    break;
+                }
+            },
         };
 
         let Some(line) = next_line else {
@@ -601,18 +608,22 @@ pub(crate) async fn run_claude_turn(
                 };
 
                 if !new_tool_uses.is_empty() {
-                    for (idx, (id, raw_name, input)) in new_tool_uses.into_iter().enumerate() {
+                    let mut normalized_calls = Vec::with_capacity(new_tool_uses.len());
+                    for (id, raw_name, input) in new_tool_uses {
                         let (norm_name, args_str) = normalize_external_tool_call(&raw_name, &input);
-                        let lead_t = (idx == 0 && !combined_text.is_empty())
-                            .then_some(combined_text.as_str());
-                        let lead_r = (idx == 0 && !combined_think.is_empty())
-                            .then_some(combined_think.as_str());
-                        emit_assistant_tool_call(
-                            sink, chat, &id, &norm_name, &args_str, lead_t, lead_r,
-                        );
-                        emitted_tools.insert(id, norm_name);
+                        emitted_tools.insert(id.clone(), norm_name.clone());
+                        normalized_calls.push((id, norm_name, args_str));
                         tool_calls_count += 1;
                     }
+                    let lead_t = (!combined_text.is_empty()).then_some(combined_text.as_str());
+                    let lead_r = (!combined_think.is_empty()).then_some(combined_think.as_str());
+                    emit_assistant_tool_calls(
+                        sink,
+                        chat,
+                        &normalized_calls,
+                        lead_t,
+                        lead_r,
+                    );
                     streaming_text.clear();
                     streaming_thinking.clear();
                     last_final_text = None;
@@ -764,7 +775,10 @@ pub(crate) async fn run_claude_turn(
         let _ = child.start_kill();
     }
 
-    // Settle any emitted tool_use without a tool_result (e.g. if cancelled mid-tool).
+    // Settle any emitted tool_use without a tool_result (e.g. if cancelled or errored mid-tool).
+    let turn_failed = io_error.is_some()
+        || result_error.is_some()
+        || (!cancel_sent && !saw_result);
     for (call_id, name) in emitted_tools {
         if !completed_tools.contains_key(&call_id) {
             emit_tool_result(
@@ -774,6 +788,8 @@ pub(crate) async fn run_claude_turn(
                 &name,
                 if cancel_sent {
                     "(cancelled)".into()
+                } else if turn_failed {
+                    "(error)".into()
                 } else {
                     "(completed)".into()
                 },
@@ -821,6 +837,11 @@ pub(crate) async fn run_claude_turn(
     )
     .await;
 
+    if let Some(err) = io_error
+        && !cancel_sent
+    {
+        return Err(err);
+    }
     if let Some(err) = result_error {
         bail!("Claude Code CLI error: {err}");
     }

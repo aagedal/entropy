@@ -1639,7 +1639,7 @@ pub(super) fn handle_overlay_key(
                                 }
                             }
                         }
-                        KeyCode::Char(c) if no_ctrl_alt && !c.is_control() => {
+                        KeyCode::Char(c) if is_text_char_modifiers(key.modifiers) && !c.is_control() => {
                             prompt.input.push(c);
                             prompt.error = None;
                         }

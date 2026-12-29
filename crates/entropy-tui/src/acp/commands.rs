@@ -672,7 +672,13 @@ pub(super) async fn try_handle_acp_slash_command(
                 endpoint.text_verbosity = verb;
             }
             let store = cfg.store.clone();
-            let lsp = if sess.capabilities.bash && !sess.sandbox.is_enabled() {
+            let eff_ts = super::acp_effective_toolset(
+                &sess.config,
+                &sess.connection,
+                sess.capabilities,
+                sess.mode == "plan",
+            );
+            let lsp = if eff_ts.lsp && sess.capabilities.bash && !sess.sandbox.is_enabled() {
                 sess.lsp_manager.clone()
             } else {
                 None

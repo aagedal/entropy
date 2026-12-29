@@ -1986,7 +1986,7 @@ fn build_acp_session(
     let lsp_auto = entropy::is_lsp_post_edit_mode(session_config.post_edit_check.as_deref());
     let lsp_stripped_env = entropy::collect_config_secret_env_vars(&session_config);
     entropy::register_process_stripped_env_vars(&lsp_stripped_env);
-    let lsp_manager = if initial_minimal || !workspace_trusted {
+    let lsp_manager = if initial_minimal || !initial_ts.lsp || !workspace_trusted {
         None
     } else if lsp_auto || !session_config.lsp.is_empty() {
         let mgr = LspManager::new(&cwd, session_config.lsp.clone(), lsp_auto)

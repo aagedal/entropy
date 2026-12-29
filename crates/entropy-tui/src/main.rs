@@ -2805,7 +2805,9 @@ async fn tui_event_loop<W: io::Write>(
     let mut dirty = true;
     let mut urgent_draw = true;
     const FRAME_BUDGET: Duration = Duration::from_millis(16);
-    let mut last_draw_at = Instant::now() - FRAME_BUDGET;
+    let mut last_draw_at = Instant::now()
+        .checked_sub(FRAME_BUDGET)
+        .unwrap_or_else(Instant::now);
     #[derive(PartialEq, Eq)]
     struct OscResumeKey {
         empty_chat: bool,

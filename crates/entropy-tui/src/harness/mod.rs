@@ -1029,6 +1029,46 @@ pub(crate) fn normalize_external_tool_call(
     (canonical_name, args_str)
 }
 
+/// Emits and records a single assistant message announcing one or more tool calls so Entropy's
+/// transcript renders the live tool cards and preserves OpenAI/Anthropic/Gemini pairing invariants.
+pub(crate) fn emit_assistant_tool_calls(
+    sink: &Arc<dyn EventSink>,
+    chat: &mut Chat,
+    calls: &[(String, String, String)],
+    leading_text: Option<&str>,
+    leading_reasoning: Option<&str>,
+) {
+    if calls.is_empty() {
+        return;
+    }
+    let tool_calls: Vec<Value> = calls
+        .iter()
+        .map(|(call_id, tool_name, arguments)| {
+            json!({
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": tool_name,
+                    "arguments": arguments,
+                }
+            })
+        })
+        .collect();
+    let mut msg = json!({
+        "role": "assistant",
+        "content": leading_text.unwrap_or(""),
+        "tool_calls": tool_calls,
+    });
+    if let Some(r) = leading_reasoning.filter(|s| !s.trim().is_empty()) {
+        msg["reasoning_content"] = Value::String(r.to_string());
+    }
+    chat.messages.push(msg.clone());
+    sink.emit(HarnessEvent::Message {
+        chat: chat.id.clone(),
+        message: msg,
+    });
+}
+
 /// Emits and records an assistant message announcing a tool call so Entropy's transcript renders
 /// the live tool card immediately.
 pub(crate) fn emit_assistant_tool_call(
@@ -1040,26 +1080,13 @@ pub(crate) fn emit_assistant_tool_call(
     leading_text: Option<&str>,
     leading_reasoning: Option<&str>,
 ) {
-    let mut msg = json!({
-        "role": "assistant",
-        "content": leading_text.unwrap_or(""),
-        "tool_calls": [{
-            "id": call_id,
-            "type": "function",
-            "function": {
-                "name": tool_name,
-                "arguments": arguments,
-            }
-        }]
-    });
-    if let Some(r) = leading_reasoning.filter(|s| !s.trim().is_empty()) {
-        msg["reasoning_content"] = Value::String(r.to_string());
-    }
-    chat.messages.push(msg.clone());
-    sink.emit(HarnessEvent::Message {
-        chat: chat.id.clone(),
-        message: msg,
-    });
+    emit_assistant_tool_calls(
+        sink,
+        chat,
+        &[(call_id.to_string(), tool_name.to_string(), arguments.to_string())],
+        leading_text,
+        leading_reasoning,
+    );
 }
 
 /// Emits and records a `role: "tool"` completion result matching a prior `call_id`.

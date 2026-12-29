@@ -722,7 +722,14 @@ impl CodexClientProcess {
                     }
                     continue;
                 }
-                line_res = self.stdout.next_line() => line_res?,
+                line_res = self.stdout.next_line() => match line_res {
+                    Ok(line) => line,
+                    Err(e) => {
+                        self.tainted = true;
+                        turn_error = Some(format!("reading Codex app-server stdout: {e}"));
+                        break;
+                    }
+                },
             };
 
             let Some(line) = next_line else {
@@ -730,7 +737,11 @@ impl CodexClientProcess {
                 if cancel_sent {
                     break;
                 }
-                bail!("Codex app-server exited unexpectedly mid-turn{tail}");
+                self.tainted = true;
+                turn_error = Some(format!(
+                    "Codex app-server exited unexpectedly mid-turn{tail}"
+                ));
+                break;
             };
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -1057,7 +1068,14 @@ impl CodexClientProcess {
                         .as_str()
                         .or_else(|| params["message"].as_str())
                     {
-                        turn_error = Some(text.to_string());
+                        if params["willRetry"].as_bool() == Some(true) {
+                            sink.emit(HarnessEvent::Notice {
+                                chat: chat.id.clone(),
+                                text: format!("[codex] {text} (retrying…)"),
+                            });
+                        } else {
+                            turn_error = Some(text.to_string());
+                        }
                     }
                 }
                 "turn/completed" => {
@@ -1074,6 +1092,8 @@ impl CodexClientProcess {
                             .as_str()
                             .unwrap_or("Codex turn failed");
                         turn_error = Some(msg.to_string());
+                    } else if status == "completed" {
+                        turn_error = None;
                     }
                     break;
                 }
@@ -1091,6 +1111,8 @@ impl CodexClientProcess {
                     &entry.name,
                     if cancel_sent {
                         "(cancelled)".into()
+                    } else if turn_error.is_some() {
+                        "(error)".into()
                     } else {
                         "(completed)".into()
                     },

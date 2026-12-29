@@ -3825,10 +3825,12 @@ async fn authorize_call(
         }
         ApprovalDecision::Ask => {
             let bypass_reason = human_only_reason.or_else(|| {
-                cfg.approval_rules.requires_human_only_review(
+                cfg.approval_rules.requires_human_only_review_in_workspace(
                     &call.name,
                     &call.arguments,
                     default_bash_cwd_owned.as_deref(),
+                    cfg.workspace.main(),
+                    persisted_cwd.as_deref(),
                 )
             });
             if let Some(reason) = bypass_reason {

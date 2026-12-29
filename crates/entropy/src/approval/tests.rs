@@ -4858,3 +4858,72 @@ fn requires_human_only_review_blocks_guardian_bypass_and_apply_patch_dry_run_is_
         "apply_patch dry_run=true is read-only"
     );
 }
+
+#[test]
+fn script_and_flock_wrapper_flag_variants_cannot_bypass_hard_deny() {
+    let rules = ApprovalRules::default();
+    let wrapped = [
+        "script -q -E never -c 'rm -rf /' /dev/null",
+        "script -q -o 1M -c 'rm -rf /' /dev/null",
+        "script -q -m classic -c 'rm -rf /' /dev/null",
+        "script -q /dev/null -c 'rm -rf /'",
+        "script -q /dev/null -- rm -rf /",
+        "script -q -- rm -rf /",
+        "flock --start 0 /tmp/lock rm -rf /",
+        "flock --length 64 /tmp/lock -c 'rm -rf /'",
+    ];
+    for cmd in wrapped {
+        let args = serde_json::json!({ "command": cmd }).to_string();
+        assert!(
+            matches!(
+                rules.evaluate("bash", &args, ApprovalPolicy::Never, None, &[], &[], false),
+                ApprovalDecision::Deny { .. }
+            ),
+            "wrapped catastrophic command must be hard-denied: {cmd}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn requires_human_only_review_in_workspace_blocks_guardian_on_symlink_escape() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "entropy-guardian-symlink-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let ws = tmp.join("ws");
+    let outside = tmp.join("secret.txt");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(&outside, "top-secret").unwrap();
+    symlink(&outside, ws.join("notes.txt")).unwrap();
+
+    let rules = ApprovalRules::default();
+    assert_eq!(
+        rules.requires_human_only_review_in_workspace(
+            "bash",
+            r#"{"command":"cat notes.txt"}"#,
+            None,
+            &ws,
+            None,
+        ),
+        Some("symlink escapes workspace")
+    );
+    assert!(
+        rules
+            .requires_human_only_review_in_workspace(
+                "bash",
+                r#"{"command":"echo hello"}"#,
+                None,
+                &ws,
+                None,
+            )
+            .is_none()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

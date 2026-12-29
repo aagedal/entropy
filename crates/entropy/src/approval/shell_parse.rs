@@ -1213,37 +1213,55 @@ pub(super) fn strip_env_and_wrappers(tokens: &[String]) -> &[String] {
             }
             "script" => {
                 // BSD/macOS: `script [-adFkpqr] [-t time] <typescript> [command [arg ...]]`
-                // Linux util-linux: `script [-aefoq] [-c <cmd>|--command=<cmd>] [typescript]`
+                // Linux util-linux: `script [options] [<file>] [-- <command> [arg ...]]`
+                //                   or `script [options] -c <cmd>|--command=<cmd> [<file>]`
                 // Leave `-c`/`--command` forms intact so `extract_embedded_shell_commands` inspects
                 // the embedded shell string (mirroring `flock`).
-                let mut scan = idx + 1;
-                let mut has_command_flag = false;
-                while scan < tokens.len() && tokens[scan].starts_with('-') {
-                    let arg = tokens[scan].as_str();
-                    scan += 1;
-                    if arg == "--" {
-                        break;
+                let is_script_cmd_flag = |arg: &str| -> bool {
+                    if arg == "-c" || arg == "--command" || arg.starts_with("--command=") {
+                        return true;
                     }
-                    if arg == "-c"
-                        || arg == "--command"
-                        || arg.starts_with("--command=")
-                        || (!arg.starts_with("--") && arg.len() > 1 && arg[1..].contains('c'))
-                    {
-                        has_command_flag = true;
-                        break;
+                    if !arg.starts_with("--") && arg.starts_with('-') && arg.len() > 1 {
+                        let bytes = &arg.as_bytes()[1..];
+                        if let Some(pos) = bytes.iter().position(|&b| b == b'c') {
+                            return bytes[..pos].iter().all(|b| b"adefFkpqr".contains(b));
+                        }
                     }
-                    if matches!(
+                    false
+                };
+                let is_script_val_flag = |arg: &str| -> bool {
+                    matches!(
                         arg,
                         "-I" | "-O"
                             | "-B"
                             | "-T"
+                            | "-E"
+                            | "-o"
+                            | "-m"
                             | "--log-in"
                             | "--log-out"
                             | "--log-io"
                             | "--log-timing"
                             | "--logging-format"
-                    ) && scan < tokens.len()
-                    {
+                            | "--echo"
+                            | "--output-limit"
+                    ) || bundled_short_flag_consumes_next(arg, b"adefFkpqr", b"IOBTEom")
+                };
+                let mut scan = idx + 1;
+                let mut has_command_flag = false;
+                let mut saw_double_dash = false;
+                while scan < tokens.len() && tokens[scan].starts_with('-') {
+                    let arg = tokens[scan].as_str();
+                    scan += 1;
+                    if arg == "--" {
+                        saw_double_dash = true;
+                        break;
+                    }
+                    if is_script_cmd_flag(arg) {
+                        has_command_flag = true;
+                        break;
+                    }
+                    if is_script_val_flag(arg) && scan < tokens.len() {
                         scan += 1;
                     } else if bundled_short_flag_consumes_next(arg, b"adeFkpqr", b"t")
                         && scan + 2 <= tokens.len()
@@ -1258,9 +1276,45 @@ pub(super) fn strip_env_and_wrappers(tokens: &[String]) -> &[String] {
                 if has_command_flag {
                     break;
                 }
-                // Consume `<typescript>` only when a wrapped command follows it.
-                if scan + 1 < tokens.len() {
-                    idx = scan + 1;
+                if saw_double_dash {
+                    // `script [options] -- <command> [arg ...]`: command starts directly after `--`.
+                    if scan < tokens.len() {
+                        idx = scan;
+                    } else {
+                        break;
+                    }
+                } else if scan + 1 < tokens.len() {
+                    // `tokens[scan]` is `<typescript>`. Check for permuted util-linux options
+                    // after `<typescript>` (`script /dev/null -c '<cmd>'` or `script /dev/null -- <cmd>`).
+                    let mut after = scan + 1;
+                    let mut after_double_dash = false;
+                    while after < tokens.len() && tokens[after].starts_with('-') {
+                        let arg = tokens[after].as_str();
+                        after += 1;
+                        if arg == "--" {
+                            after_double_dash = true;
+                            break;
+                        }
+                        if is_script_cmd_flag(arg) {
+                            has_command_flag = true;
+                            break;
+                        }
+                        if is_script_val_flag(arg) && after < tokens.len() {
+                            after += 1;
+                        }
+                    }
+                    if has_command_flag {
+                        break;
+                    }
+                    if after_double_dash {
+                        if after < tokens.len() {
+                            idx = after;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        idx = scan + 1;
+                    }
                 } else {
                     break;
                 }

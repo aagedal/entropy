@@ -86,8 +86,22 @@ impl ToolProvider for MemoryToolProvider {
         policy == crate::engine::ApprovalPolicy::Everything
     }
 
+    fn needs_approval_for_args(
+        &self,
+        name: &str,
+        arguments: &str,
+        policy: crate::engine::ApprovalPolicy,
+    ) -> bool {
+        policy == crate::engine::ApprovalPolicy::Everything
+            && super::replay_policy_for_args(name, arguments) == ReplayPolicy::Unsafe
+    }
+
     fn replay_policy(&self, _name: &str) -> ReplayPolicy {
         ReplayPolicy::Unsafe
+    }
+
+    fn replay_policy_for_args(&self, name: &str, arguments: &str) -> ReplayPolicy {
+        super::replay_policy_for_args(name, arguments)
     }
 
     fn run(
@@ -246,6 +260,24 @@ mod tests {
         let (_tx, rx) = watch::channel(false);
 
         let prov = MemoryToolProvider::new(dir.clone(), PathBoundaryRules::default(), true);
+        assert_eq!(
+            prov.replay_policy_for_args("memory", r#"{"op":"read"}"#),
+            ReplayPolicy::Safe
+        );
+        assert_eq!(
+            prov.replay_policy_for_args("memory", r#"{"op":"add","note":"x"}"#),
+            ReplayPolicy::Unsafe
+        );
+        assert!(!prov.needs_approval_for_args(
+            "memory",
+            r#"{"op":"read"}"#,
+            crate::engine::ApprovalPolicy::Everything
+        ));
+        assert!(prov.needs_approval_for_args(
+            "memory",
+            r#"{"op":"add","note":"x"}"#,
+            crate::engine::ApprovalPolicy::Everything
+        ));
         let empty = prov.run("memory", r#"{"op":"read"}"#, rx.clone(), None).await;
         assert!(empty.contains("no notes yet"), "{empty}");
 

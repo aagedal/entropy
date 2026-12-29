@@ -235,6 +235,9 @@ impl CronSchedule {
     }
 
     pub fn matches_utc(&self, minute: u8, hour: u8, dom: u8, month: u8, dow: u8) -> bool {
+        if minute > 59 || hour > 23 || dom == 0 || dom > 31 || month == 0 || month > 12 {
+            return false;
+        }
         let day_ok = if !self.dom_wildcard && !self.dow_wildcard {
             // Standard Vixie/POSIX cron: when both DOM and DOW are explicitly restricted,
             // match if EITHER condition holds.
@@ -416,6 +419,15 @@ mod tests {
         assert!(dom_or_dow.matches_utc(0, 0, 15, 3, 4)); // DOM matches
         assert!(dom_or_dow.matches_utc(0, 0, 3, 3, 1)); // DOW matches
         assert!(!dom_or_dow.matches_utc(0, 0, 3, 3, 4)); // neither matches
+
+        // Out-of-range fields return false instead of overflowing shift bit-widths.
+        let any_cron = CronSchedule::parse("* * * * *").unwrap();
+        assert!(!any_cron.matches_utc(64, 0, 1, 1, 0));
+        assert!(!any_cron.matches_utc(0, 32, 1, 1, 0));
+        assert!(!any_cron.matches_utc(0, 0, 0, 1, 0));
+        assert!(!any_cron.matches_utc(0, 0, 32, 1, 0));
+        assert!(!any_cron.matches_utc(0, 0, 1, 0, 0));
+        assert!(!any_cron.matches_utc(0, 0, 1, 17, 0));
 
         // Impossible calendar dates and invalid sandbox/approvals/max_steps fail validation.
         let bad_date = AutomationConfig {

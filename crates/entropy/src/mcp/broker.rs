@@ -524,19 +524,33 @@ impl McpBrokerClient {
         name: &str,
         config: &McpServerConfig,
     ) -> anyhow::Result<(String, Value)> {
-        let key = broker_server_key(workspace_root, name, config);
+        let abs_ws = std::fs::canonicalize(workspace_root).unwrap_or_else(|_| {
+            if workspace_root.is_absolute() {
+                workspace_root.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(workspace_root))
+                    .unwrap_or_else(|_| workspace_root.to_path_buf())
+            }
+        });
+        let key = broker_server_key(&abs_ws, name, config);
         let val = self
             .round_trip(
                 &BrokerRequest::Ensure {
                     key: key.clone(),
                     name: name.to_string(),
-                    workspace: workspace_root.display().to_string(),
+                    workspace: abs_ws.display().to_string(),
                     config: Box::new(config.clone()),
                 },
                 BROKER_CALL_TIMEOUT,
             )
             .await?;
-        Ok((key, val.get("tools").cloned().unwrap_or(Value::Null)))
+        let server_key = val
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or(key);
+        Ok((server_key, val.get("tools").cloned().unwrap_or(Value::Null)))
     }
 
     pub async fn call_method(

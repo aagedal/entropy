@@ -783,6 +783,8 @@ impl AcpClientProcess {
         let mut usage_used: u64 = 0;
         let mut usage_size: u64 = DEFAULT_EXTERNAL_CONTEXT_WINDOW;
 
+        let mut turn_error: Option<String> = None;
+
         loop {
             let next_line = tokio::select! {
                 biased;
@@ -832,7 +834,14 @@ impl AcpClientProcess {
                     }
                     continue;
                 }
-                line_res = self.stdout.next_line() => line_res?,
+                line_res = self.stdout.next_line() => match line_res {
+                    Ok(line) => line,
+                    Err(e) => {
+                        self.tainted = true;
+                        turn_error = Some(format!("reading ACP harness stdout: {e}"));
+                        break;
+                    }
+                },
             };
 
             let Some(line) = next_line else {
@@ -840,7 +849,11 @@ impl AcpClientProcess {
                 if cancel_sent {
                     break;
                 }
-                bail!("ACP harness process exited unexpectedly mid-turn{tail}");
+                self.tainted = true;
+                turn_error = Some(format!(
+                    "ACP harness process exited unexpectedly mid-turn{tail}"
+                ));
+                break;
             };
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -879,7 +892,7 @@ impl AcpClientProcess {
                     if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
                         let emsg = err["message"].as_str().unwrap_or("ACP prompt error");
                         if !cancel_sent {
-                            bail!("ACP prompt failed: {emsg}");
+                            turn_error = Some(format!("ACP prompt failed: {emsg}"));
                         }
                     }
                     break;
@@ -1134,6 +1147,8 @@ impl AcpClientProcess {
                 let body = if entry.output.trim().is_empty() {
                     if cancel_sent {
                         "(cancelled)".to_string()
+                    } else if turn_error.is_some() {
+                        "(error)".to_string()
                     } else {
                         "(completed)".to_string()
                     }
@@ -1173,6 +1188,11 @@ impl AcpClientProcess {
             Some(&session_id),
         )
         .await;
+        if let Some(err) = turn_error
+            && !cancel_sent
+        {
+            bail!("{err}");
+        }
         Ok(())
     }
 }

@@ -6459,3 +6459,131 @@ fn consume_gemini_sse_falls_back_to_value_on_unexpected_field_types() {
     assert_eq!(usage.prompt_tokens, 10);
     assert_eq!(usage.completion_tokens, 5);
 }
+
+#[test]
+fn build_text_request_handles_gemini_always_thinking_responses_include_xhigh_and_cloud_none() {
+    // 1. Always-thinking Gemini Pro models must NOT get `thinkingBudget: 0` on `Off`, and must
+    //    keep the +1024 `maxOutputTokens` thinking headroom.
+    let pro_off = build_text_request_with_effort(
+        WireProtocol::GoogleGenAi,
+        "gemini-2.5-pro",
+        "sys",
+        "hi",
+        350,
+        None,
+        ReasoningEffort::Off,
+    );
+    assert_eq!(pro_off["generationConfig"]["maxOutputTokens"], 1_374);
+    assert!(
+        pro_off["generationConfig"].get("thinkingConfig").is_none(),
+        "always-thinking Gemini Pro must not receive thinkingBudget: 0: {pro_off}"
+    );
+
+    let flash_off = build_text_request_with_effort(
+        WireProtocol::GoogleGenAi,
+        "gemini-2.5-flash",
+        "sys",
+        "hi",
+        350,
+        None,
+        ReasoningEffort::Off,
+    );
+    assert_eq!(flash_off["generationConfig"]["maxOutputTokens"], 350);
+    assert_eq!(
+        flash_off["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        0
+    );
+
+    // 2. OpenAI Responses `Off` on `gpt-5` sets `reasoning.effort = "none"` and omits `include`.
+    let resp_none = build_text_request_with_effort(
+        WireProtocol::OpenAiResponses,
+        "gpt-5",
+        "sys",
+        "hi",
+        512,
+        Some(0.2),
+        ReasoningEffort::Off,
+    );
+    assert_eq!(resp_none["reasoning"]["effort"], "none");
+    assert!(
+        resp_none.get("include").is_none(),
+        "stateless complete_text Responses request must omit include: {resp_none}"
+    );
+
+    // 3. `XHigh` clamps to `"high"` on models that do not support `"xhigh"` (`o3`, `gpt-5.1`).
+    let chat_xhigh_o3 = build_text_request_with_effort(
+        WireProtocol::OpenAiCompletions,
+        "o3",
+        "sys",
+        "hi",
+        512,
+        None,
+        ReasoningEffort::XHigh,
+    );
+    assert_eq!(chat_xhigh_o3["reasoning_effort"], "high");
+
+    let resp_xhigh_51 = build_text_request_with_effort(
+        WireProtocol::OpenAiResponses,
+        "gpt-5.1",
+        "sys",
+        "hi",
+        512,
+        None,
+        ReasoningEffort::XHigh,
+    );
+    assert_eq!(resp_xhigh_51["reasoning"]["effort"], "high");
+
+    let resp_xhigh_52 = build_text_request_with_effort(
+        WireProtocol::OpenAiResponses,
+        "gpt-5.2",
+        "sys",
+        "hi",
+        512,
+        None,
+        ReasoningEffort::XHigh,
+    );
+    assert_eq!(resp_xhigh_52["reasoning"]["effort"], "xhigh");
+
+    // 4. Non-local OpenAI-compatible gateways drop `"reasoning_effort": "none"` on non-reasoning
+    //    models, while official OpenAI `gpt-5` keeps it.
+    let mut groq_ep = ModelEndpoint::new(
+        "https://api.groq.com/openai/v1/chat/completions",
+        "k",
+        "llama-3.3-70b-versatile",
+        128_000,
+    );
+    groq_ep.reasoning_effort = ReasoningEffort::Off;
+    let mut groq_body = build_text_request_with_effort(
+        WireProtocol::OpenAiCompletions,
+        &groq_ep.model,
+        "sys",
+        "hi",
+        256,
+        None,
+        groq_ep.reasoning_effort,
+    );
+    finalize_text_request_body(WireProtocol::OpenAiCompletions, &groq_ep, &mut groq_body);
+    assert!(
+        groq_body.get("reasoning_effort").is_none(),
+        "cloud non-reasoning gateway must not receive reasoning_effort=none: {groq_body}"
+    );
+
+    let mut openai_ep = ModelEndpoint::new(
+        "https://api.openai.com/v1/chat/completions",
+        "k",
+        "gpt-5",
+        128_000,
+    );
+    openai_ep.reasoning_effort = ReasoningEffort::Off;
+    let mut openai_body = build_text_request_with_effort(
+        WireProtocol::OpenAiCompletions,
+        &openai_ep.model,
+        "sys",
+        "hi",
+        256,
+        None,
+        openai_ep.reasoning_effort,
+    );
+    finalize_text_request_body(WireProtocol::OpenAiCompletions, &openai_ep, &mut openai_body);
+    assert_eq!(openai_body["reasoning_effort"], "none");
+}
