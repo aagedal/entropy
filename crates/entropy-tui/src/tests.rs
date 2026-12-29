@@ -2164,6 +2164,10 @@ async fn review_regressions_session_key_carryover_persistence_sanitization_and_c
     assert_eq!(crate::state::parse_context_window_arg("0.0001k"), None);
     assert_eq!(crate::state::parse_context_window_arg("1e-9m"), None);
     assert_eq!(crate::state::parse_context_window_arg("64k"), Some(65_536));
+    // Durations just under a minute must not round up to `60.0s`.
+    assert_eq!(crate::state::fmt_duration_ms(59_949), "59.9s");
+    assert_eq!(crate::state::fmt_duration_ms(59_999), "1m 00s");
+    assert_eq!(crate::state::fmt_duration_ms(61_700), "1m 01s");
 
     // 6. `step_context_window` reaches capabilities above 1M and handles models smaller than 4k.
     let (next_up, _) = state.step_context_window(true);
@@ -3905,6 +3909,17 @@ fn delete_confirmations_clear_on_esc_reopen_scroll_and_paste() {
         })
     ));
 
+    // 6. `/mcp` server list: mouse scroll clears a pending "press x again" removal.
+    state.overlay = Some(Overlay::Mcp(crate::state::McpOverlayState {
+        confirm_delete: Some("docs".into()),
+        ..Default::default()
+    }));
+    let _ = input::handle_mouse_event(&mut state, scroll_down);
+    assert!(matches!(
+        &state.overlay,
+        Some(Overlay::Mcp(m)) if m.confirm_delete.is_none()
+    ));
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4586,4 +4601,42 @@ fn resolve_cli_toolset_preserves_web_fetch_and_web_search_flags() {
     let cli3 = Cli::try_parse_from(["entropy", "--tools=-web_fetch", "--web-fetch"]).unwrap();
     let ts3 = resolve_cli_toolset(&cli3, &cfg).unwrap().expect("toolset");
     assert!(!ts3.web_fetch, "explicit -web_fetch must negate web_fetch");
+}
+
+#[test]
+fn parse_mcp_command_line_keeps_windows_paths_and_empty_args() {
+    use crate::state::parse_mcp_command_line as parse;
+    let owned = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+    assert_eq!(
+        parse(r"C:\tools\mcp.exe --stdio"),
+        Some((r"C:\tools\mcp.exe".into(), owned(&["--stdio"])))
+    );
+    assert_eq!(
+        parse(r#""C:\Program Files\nodejs\node.exe" server.js"#),
+        Some((r"C:\Program Files\nodejs\node.exe".into(), owned(&["server.js"])))
+    );
+    assert_eq!(
+        parse(r"\\server\share\mcp.exe"),
+        Some((r"\\server\share\mcp.exe".into(), vec![]))
+    );
+    // Explicit empty arguments survive; POSIX-style escapes of spaces and quotes still work.
+    assert_eq!(
+        parse(r#"uvx srv --prefix "" ''"#),
+        Some(("uvx".into(), owned(&["srv", "--prefix", "", ""])))
+    );
+    assert_eq!(
+        parse(r#"my\ server --name "say \"hi\"" 'it''s'"#),
+        Some(("my server".into(), owned(&["--name", r#"say "hi""#, "its"])))
+    );
+    assert_eq!(
+        parse("npx -y @modelcontextprotocol/server-filesystem ."),
+        Some((
+            "npx".into(),
+            owned(&["-y", "@modelcontextprotocol/server-filesystem", "."])
+        ))
+    );
+    // An empty command is still rejected.
+    assert_eq!(parse(""), None);
+    assert_eq!(parse(r#""" arg"#), None);
 }
