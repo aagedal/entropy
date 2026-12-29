@@ -539,6 +539,7 @@ struct ChatApprovalOverrides {
 #[derive(Default)]
 pub struct SessionManager {
     running: Mutex<HashMap<String, RunningTurn>>,
+    chat_projects: Mutex<HashMap<String, String>>,
     deleted: Mutex<HashSet<String>>,
     approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
     pending_questions: Mutex<HashMap<String, PendingQuestionEntry>>,
@@ -618,6 +619,10 @@ impl SessionManager {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(chat_id);
+            self.chat_projects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(chat_id.to_string(), project_id.to_string());
         }
         Ok((stop_rx, steer_rx, follow_up_rx))
     }
@@ -839,6 +844,10 @@ impl SessionManager {
             let _ = turn.stop.send(true);
         }
         drop(running);
+        self.chat_projects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(chat);
         self.chat_approvals
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -854,18 +863,33 @@ impl SessionManager {
     }
 
     pub fn stop_project(&self, project: &str) {
-        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        let mut deleted = self.deleted.lock().unwrap_or_else(|e| e.into_inner());
-        let mut removed_chats = Vec::new();
-        for (chat, turn) in running.iter() {
-            if turn.project == project {
-                deleted.insert(chat.clone());
-                removed_chats.push(chat.clone());
-                let _ = turn.stop.send(true);
+        let mut removed_chats: HashSet<String> = HashSet::new();
+        {
+            let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            let mut deleted = self.deleted.lock().unwrap_or_else(|e| e.into_inner());
+            for (chat, turn) in running.iter() {
+                if turn.project == project {
+                    deleted.insert(chat.clone());
+                    removed_chats.insert(chat.clone());
+                    let _ = turn.stop.send(true);
+                }
             }
+            // Also include idle chats previously registered under `project` so still-running
+            // background sub-agents, approvals, file trackers, and swarm boards are cleaned up.
+            let mut chat_projects = self
+                .chat_projects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            chat_projects.retain(|chat, proj| {
+                if proj == project {
+                    deleted.insert(chat.clone());
+                    removed_chats.insert(chat.clone());
+                    false
+                } else {
+                    true
+                }
+            });
         }
-        drop(deleted);
-        drop(running);
         if !removed_chats.is_empty() {
             let mut approvals = self
                 .chat_approvals
@@ -881,7 +905,7 @@ impl SessionManager {
             self.pending_questions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .retain(|_, entry| !removed_chats.iter().any(|c| c == &entry.request.chat));
+                .retain(|_, entry| !removed_chats.contains(&entry.request.chat));
             for chat in &removed_chats {
                 self.cancel_all_subagents_for_chat(chat);
                 self.background_subagents.cancel_and_prune_for_chat(chat);
@@ -899,7 +923,6 @@ impl SessionManager {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.cancel_all_subagents();
-        self.background_subagents.cancel_all();
     }
 
     pub fn is_deleted(&self, chat: &str) -> bool {

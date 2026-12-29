@@ -1682,7 +1682,9 @@ fn restore_git_tree_snapshot_with_current(
 
     // Remove newly added files (and prune any newly empty directories blocking restored files)
     // BEFORE `git checkout-index` so file-to-directory replacements restore cleanly.
+    let canon_roots = std::fs::canonicalize(repo_root).ok().map(|r| vec![r]);
     for (_, path) in to_remove {
+        validate_checkpoint_target(&path, canon_roots.as_deref())?;
         if let Ok(meta) = std::fs::symlink_metadata(&path) {
             #[cfg(windows)]
             if meta.permissions().readonly() {
@@ -1691,20 +1693,31 @@ fn restore_git_tree_snapshot_with_current(
                 perms.set_readonly(false);
                 let _ = std::fs::set_permissions(&path, perms);
             }
-            #[cfg(not(windows))]
-            let _ = meta;
-            if std::fs::remove_file(&path).is_ok() {
-                report.removed.push(path.clone());
-                let mut parent = path.parent();
-                while let Some(dir) = parent {
-                    if dir == repo_root || !dir.starts_with(repo_root) {
-                        break;
+            let remove_res = if !meta.file_type().is_symlink() && meta.is_dir() {
+                std::fs::remove_dir(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            match remove_res {
+                Ok(()) => {
+                    report.removed.push(path.clone());
+                    let mut parent = path.parent();
+                    while let Some(dir) = parent {
+                        if dir == repo_root || !dir.starts_with(repo_root) {
+                            break;
+                        }
+                        if std::fs::remove_dir(dir).is_err() {
+                            break;
+                        }
+                        parent = dir.parent();
                     }
-                    if std::fs::remove_dir(dir).is_err() {
-                        break;
-                    }
-                    parent = dir.parent();
                 }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(e) => return Err(e.into()),
             }
         }
     }

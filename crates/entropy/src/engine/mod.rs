@@ -17,7 +17,7 @@ pub use sse::{
     StopReason, StreamReply, TokenUsage, consume_sse_event, find_sse_event_end,
     normalize_inline_thinking, read_delta,
 };
-pub(crate) use turn::{ensure_unique_call_ids_in_messages, recovery_effort_override};
+pub(crate) use turn::{SeenCallIds, recovery_effort_override};
 pub use turn::run_turn;
 
 use std::future::Future;
